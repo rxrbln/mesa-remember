@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,16 +33,23 @@
 
 typedef struct mga_texture_object_s *mgaTextureObjectPtr;
 
+static inline mgaTextureObjectPtr
+mga_tex_obj( struct gl_texture_object *tObj )
+{
+   return (mgaTextureObjectPtr) tObj;
+}
 
 /* Called before a primitive is rendered to make sure the texture
- * state is properly setup.  Texture residence is checked later
- * when we grab the lock.
+ * state is properly setup and the images are in video memory.
  */
 void mgaUpdateTextureState( struct gl_context *ctx );
 
 int mgaUploadTexImages( mgaContextPtr mmesa, mgaTextureObjectPtr t );
 
 void mgaDestroyTexObj( mgaContextPtr mmesa, mgaTextureObjectPtr t );
+
+void mgaSetTexSampler( mgaTextureObjectPtr t,
+                       const struct gl_sampler_object *samp );
 
 void mgaInitTextureFuncs( struct dd_function_table *functions );
 

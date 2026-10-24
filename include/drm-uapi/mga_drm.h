@@ -1,0 +1,290 @@
+/* mga_drm.h -- Public header for the Matrox G200/G400 driver -*- linux-c -*-
+ * Created: Tue Jan 25 01:50:01 1999 by jhartmann@precisioninsight.com
+ *
+ * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
+ * Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California.
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * All rights reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ * VA LINUX SYSTEMS AND/OR ITS SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ *
+ * Authors:
+ *    Jeff Hartmann <jhartmann@valinux.com>
+ *    Keith Whitwell <keith@tungstengraphics.com>
+ *
+ * Rewritten by:
+ *    Gareth Hughes <gareth@valinux.com>
+ *
+ * GEM/TTM based DRI2 interface (driver version 4.x):
+ *    René Rebe <rene@exactco.de>
+ */
+
+#ifndef __MGA_DRM_H__
+#define __MGA_DRM_H__
+
+#include "drm.h"
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+/* WARP pipe selection, see drm_mga_pkt_pipe */
+#define MGA_F			0x1	/* fog */
+#define MGA_A			0x2	/* alpha */
+#define MGA_S			0x4	/* specular */
+#define MGA_T2			0x8	/* multitexture */
+
+#define MGA_WARP_TGZ		0
+#define MGA_WARP_TGZF		(MGA_F)
+#define MGA_WARP_TGZA		(MGA_A)
+#define MGA_WARP_TGZAF		(MGA_F|MGA_A)
+#define MGA_WARP_TGZS		(MGA_S)
+#define MGA_WARP_TGZSF		(MGA_S|MGA_F)
+#define MGA_WARP_TGZSA		(MGA_S|MGA_A)
+#define MGA_WARP_TGZSAF		(MGA_S|MGA_F|MGA_A)
+#define MGA_WARP_T2GZ		(MGA_T2)
+#define MGA_WARP_T2GZF		(MGA_T2|MGA_F)
+#define MGA_WARP_T2GZA		(MGA_T2|MGA_A)
+#define MGA_WARP_T2GZAF		(MGA_T2|MGA_A|MGA_F)
+#define MGA_WARP_T2GZS		(MGA_T2|MGA_S)
+#define MGA_WARP_T2GZSF		(MGA_T2|MGA_S|MGA_F)
+#define MGA_WARP_T2GZSA		(MGA_T2|MGA_S|MGA_A)
+#define MGA_WARP_T2GZSAF	(MGA_T2|MGA_S|MGA_F|MGA_A)
+
+#define MGA_MAX_G200_PIPES	8	/* no multitex */
+#define MGA_MAX_G400_PIPES	16
+#define MGA_MAX_WARP_PIPES	MGA_MAX_G400_PIPES
+
+#define MGA_CARD_TYPE_G200	1
+#define MGA_CARD_TYPE_G400	2
+#define MGA_CARD_TYPE_G450	3	/* not currently used */
+#define MGA_CARD_TYPE_G550	4
+
+#define DRM_MGA_GETPARAM	0x00
+#define DRM_MGA_GEM_CREATE	0x01
+#define DRM_MGA_GEM_MMAP	0x02
+#define DRM_MGA_GEM_WAIT	0x03
+#define DRM_MGA_SUBMIT		0x04
+#define DRM_MGA_FB_RESERVE	0x05
+#define DRM_MGA_ENGINE		0x06
+
+#define DRM_IOCTL_MGA_GETPARAM	 DRM_IOWR(DRM_COMMAND_BASE + DRM_MGA_GETPARAM, struct drm_mga_getparam)
+#define DRM_IOCTL_MGA_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_MGA_GEM_CREATE, struct drm_mga_gem_create)
+#define DRM_IOCTL_MGA_GEM_MMAP	 DRM_IOWR(DRM_COMMAND_BASE + DRM_MGA_GEM_MMAP, struct drm_mga_gem_mmap)
+#define DRM_IOCTL_MGA_GEM_WAIT	 DRM_IOW(DRM_COMMAND_BASE + DRM_MGA_GEM_WAIT, struct drm_mga_gem_wait)
+#define DRM_IOCTL_MGA_SUBMIT	 DRM_IOW(DRM_COMMAND_BASE + DRM_MGA_SUBMIT, struct drm_mga_submit)
+#define DRM_IOCTL_MGA_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_MGA_FB_RESERVE, struct drm_mga_fb_reserve)
+#define DRM_IOCTL_MGA_ENGINE	 DRM_IOW(DRM_COMMAND_BASE + DRM_MGA_ENGINE, struct drm_mga_engine)
+
+#define MGA_PARAM_CARD_TYPE	2	/* MGA_CARD_TYPE_* */
+#define MGA_PARAM_VRAM_SIZE	3	/* bytes of video memory */
+#define MGA_PARAM_VERTEX_MAX	4	/* max payload bytes of one vertex packet */
+#define MGA_PARAM_SGRAM		5	/* block mode fills available */
+#define MGA_PARAM_AGP_SIZE	6	/* bytes of AGP memory for textures, 0 without */
+#define MGA_PARAM_APERTURE_SWAP	7	/* aperture byte swap unit: 0, 2 or 4 bytes */
+
+struct drm_mga_getparam {
+	__u32 param;
+	__u32 pad;
+	__u64 value;		/* out */
+};
+
+/* Placement domain of a buffer object */
+#define MGA_GEM_DOMAIN_VRAM	0x0	/* GPU usable, evicted to system memory */
+#define MGA_GEM_DOMAIN_SYSTEM	0x1	/* CPU only staging memory */
+
+struct drm_mga_gem_create {
+	__u64 size;
+	__u32 flags;		/* MGA_GEM_DOMAIN_* */
+	__u32 handle;		/* out */
+};
+
+struct drm_mga_gem_mmap {
+	__u32 handle;
+	__u32 pad;
+	__u64 offset;		/* out, fake offset for mmap(2) */
+};
+
+#define MGA_GEM_WAIT_NOWAIT	0x1	/* return -EBUSY instead of waiting */
+#define MGA_GEM_WAIT_READ	0x2	/* CPU only reads, wait for GPU writes */
+
+struct drm_mga_gem_wait {
+	__u32 handle;
+	__u32 flags;
+	__s64 timeout_ns;	/* relative, <= 0 waits without timeout */
+};
+
+/*
+ * Byte order.
+ *
+ * Packets and vertex data are host endian 32-bit words, the kernel converts
+ * them for the engine.  CPU mappings of buffers in video memory go through
+ * the frame buffer aperture, whose byte swapping is configured by the display
+ * driver (MGA_PARAM_APERTURE_SWAP, also on little-endian hosts it is usually
+ * 0).  Buffers only used as textures may be placed in AGP memory, which is
+ * not swapped; this is only done while no aperture swapping is active, so the
+ * CPU view of a buffer does not depend on its placement.
+ */
+
+/*
+ * Command submission.
+ *
+ * The command stream is a sequence of packets, each starting with a header
+ * dword built by MGA_PKT().  The kernel translates the packets into primary
+ * DMA, resolves buffer object references (indices into the bo list) into
+ * video memory addresses and validates all accesses against the buffer
+ * bounds.  Hardware state is not preserved between submissions; a context
+ * packet must precede any rendering.
+ */
+#define MGA_PKT(type, ndw)	((type) | ((ndw) << 16))
+#define MGA_PKT_TYPE(hdr)	((hdr) & 0xffff)
+#define MGA_PKT_NDW(hdr)	((hdr) >> 16)
+
+#define MGA_PKT_CONTEXT		0x1	/* struct drm_mga_pkt_context */
+#define MGA_PKT_TEXTURE		0x2	/* struct drm_mga_pkt_texture */
+#define MGA_PKT_PIPE		0x3	/* struct drm_mga_pkt_pipe */
+#define MGA_PKT_CLIP		0x4	/* struct drm_mga_pkt_clip */
+#define MGA_PKT_VERTEX		0x5	/* WARP vertex data, ndw dwords */
+#define MGA_PKT_CLEAR		0x6	/* struct drm_mga_pkt_clear */
+#define MGA_PKT_BLIT		0x7	/* struct drm_mga_pkt_blit */
+
+#define MGA_NO_BO		0xffffffff
+
+/* Render target and 3D state.  Pitch is in pixels and shared by color and
+ * depth buffer; offsets are byte offsets inside the buffer objects.
+ */
+struct drm_mga_pkt_context {
+	__u32 color_bo;
+	__u32 color_offset;
+	__u32 depth_bo;		/* MGA_NO_BO without depth buffer */
+	__u32 depth_offset;
+	__u32 pitch;
+	__u32 width;
+	__u32 height;
+	__u32 maccess;
+	__u32 plnwt;
+	__u32 dwgctl;
+	__u32 alphactrl;
+	__u32 fogcolor;
+	__u32 wflag;
+	__u32 tdualstage0;	/* G400 only */
+	__u32 tdualstage1;	/* G400 only */
+	__u32 fcol;
+	__u32 stencil;		/* G400 only */
+	__u32 stencilctl;	/* G400 only */
+};
+
+/* Texture unit state.  texorg[n] with bit n set in reloc_mask is a byte
+ * offset into the buffer object, otherwise it is passed through (G400
+ * offset selection mode, texorg[1] holding the size of the base level).
+ */
+struct drm_mga_pkt_texture {
+	__u32 unit;
+	__u32 bo;
+	__u32 texorg[5];
+	__u32 reloc_mask;
+	__u32 texctl;
+	__u32 texctl2;
+	__u32 texfilter;
+	__u32 texbordercol;
+	__u32 texwidth;
+	__u32 texheight;
+};
+
+struct drm_mga_pkt_pipe {
+	__u32 pipe;		/* MGA_WARP_* */
+};
+
+/* Clip rectangle for following vertex packets, exclusive x2/y2 */
+struct drm_mga_pkt_clip {
+	__u32 x1, y1;
+	__u32 x2, y2;
+};
+
+/* Solid fill, also used for depth/stencil buffers */
+struct drm_mga_pkt_clear {
+	__u32 bo;
+	__u32 offset;
+	__u32 pitch;		/* pixels */
+	__u32 cpp;
+	__u32 x, y;
+	__u32 width, height;
+	__u32 value;
+	__u32 mask;
+};
+
+/* Screen to screen copy, source and destination may overlap */
+struct drm_mga_pkt_blit {
+	__u32 src_bo;
+	__u32 src_offset;
+	__u32 src_pitch;	/* pixels */
+	__u32 dst_bo;
+	__u32 dst_offset;
+	__u32 dst_pitch;	/* pixels */
+	__u32 cpp;
+	__u32 src_x, src_y;
+	__u32 dst_x, dst_y;
+	__u32 width, height;
+	__u32 planemask;
+};
+
+#define MGA_SUBMIT_BO_READ	0x1
+#define MGA_SUBMIT_BO_WRITE	0x2
+
+struct drm_mga_submit_bo {
+	__u32 handle;
+	__u32 flags;		/* MGA_SUBMIT_BO_* */
+};
+
+struct drm_mga_submit {
+	__u64 bos;		/* struct drm_mga_submit_bo array */
+	__u64 cmds;		/* packet stream */
+	__u32 nr_bos;
+	__u32 cmds_size;	/* bytes */
+	__u32 flags;		/* must be zero */
+	__u32 pad;
+};
+
+/* DRM master only: pin the scanout area at the start of video memory for
+ * the display driver, replacing the console reservation made at load.
+ * Released by a request with size 0 or when the file is closed.
+ */
+struct drm_mga_fb_reserve {
+	__u64 size;
+	__u32 handle;		/* out */
+	__u32 pad;
+};
+
+/* DRM master only: exclusive MMIO engine access for the 2D display driver,
+ * command submission is stalled until released or the file is closed.
+ */
+#define MGA_ENGINE_ACQUIRE	1
+#define MGA_ENGINE_RELEASE	2
+
+struct drm_mga_engine {
+	__u32 op;
+	__u32 pad;
+};
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif

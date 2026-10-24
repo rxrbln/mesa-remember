@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -24,719 +25,447 @@
 
 /**
  * \file mgaioctl.c
- * MGA IOCTL related wrapper functions.
+ * MGA command submission and buffer synchronization.
  *
  * \author Keith Whitwell <keith@tungstengraphics.com>
  * \author Gareth Hughes <gareth@valinux.com>
  */
 
 #include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
 #include "main/mtypes.h"
 #include "main/macros.h"
 #include "main/dd.h"
+#include "main/framebuffer.h"
+#include "main/image.h"
+#include "main/state.h"
+#include "main/stencil.h"
+#include "main/fbobject.h"
 #include "swrast/swrast.h"
 
-#include "main/mm.h"
-#include "drm.h"
-#include "mga_drm.h"
 #include "mgacontext.h"
 #include "mgadd.h"
 #include "mgastate.h"
 #include "mgaioctl.h"
+#include "mgatris.h"
+#include "mgaregs.h"
 
-#include "vblank.h"
+#include "drm-uapi/mga_drm.h"
 
+/* Share of video memory referenced by one submission */
+#define MGA_BATCH_VRAM_PERCENT	70
 
-static int
-mgaSetFence( mgaContextPtr mmesa, uint32_t * fence )
+static void
+mgaSubmit( mgaContextPtr mmesa )
 {
-    int ret = ENOSYS;
+   if (mmesa->cmdbuf.used == 0)
+      return;
 
-    if ( mmesa->driScreen->drm_version.minor >= 2 ) {
-	ret = drmCommandWriteRead( mmesa->driScreen->fd, DRM_MGA_SET_FENCE,
-				   fence, sizeof( uint32_t ));
-	if (ret) {
-	    fprintf(stderr, "drmMgaSetFence: %d\n", ret);
-	    exit(1);
-	}
-    }
+   /* Every submission references the sync buffer, see mgaFinish */
+   if (mmesa->sync_bo)
+      mga_cmdbuf_add_bo(&mmesa->cmdbuf, mmesa->sync_bo, MGA_SUBMIT_BO_READ,
+                        false);
 
-    return ret;
+   if (MGA_DEBUG & DEBUG_VERBOSE_IOCTL)
+      fprintf(stderr, "%s: %u dwords, %u bos\n", __func__,
+              mmesa->cmdbuf.used, mmesa->cmdbuf.nr_bos);
+
+   mga_cmdbuf_submit(&mmesa->cmdbuf, mmesa->mgaScreen->sPriv->fd);
+
+   /* The kernel does not preserve hardware state across submissions. */
+   mmesa->dirty |= MGA_UPLOAD_ALL;
 }
 
-
-static int
-mgaWaitFence( mgaContextPtr mmesa, uint32_t fence, uint32_t * curr_fence )
+/**
+ * Make room for ndw dwords referencing the given buffers in the current
+ * batch, submitting it first if it would exceed the limits.  Buffers only
+ * used as textures may be placed in AGP memory, render targets need video
+ * memory.  Returns GL_FALSE if the buffers can never fit together.
+ */
+GLboolean
+mgaReserveBatch( mgaContextPtr mmesa, struct mga_bo *const *bos,
+                 const bool *texture, unsigned nr_bos, unsigned ndw )
 {
-    int ret = ENOSYS;
+   const mgaScreenPrivate *screen = mmesa->mgaScreen;
+   const uint64_t rt_limit = screen->vram_size * MGA_BATCH_VRAM_PERCENT / 100;
+   const uint64_t limit = (screen->vram_size + screen->agp_size) *
+                          MGA_BATCH_VRAM_PERCENT / 100;
+   struct mga_cmdbuf *cb = &mmesa->cmdbuf;
+   uint64_t rt, tex;
 
-    if ( mmesa->driScreen->drm_version.minor >= 2 ) {
-	uint32_t temp = fence;
-	
-	ret = drmCommandWriteRead( mmesa->driScreen->fd,
-				   DRM_MGA_WAIT_FENCE,
-				   & temp, sizeof( uint32_t ));
-	if (ret) {
-	   fprintf(stderr, "drmMgaSetFence: %d\n", ret);
-	    exit(1);
-	}
+   mga_cmdbuf_extra_size(cb, bos, texture, nr_bos, &rt, &tex);
+   if (cb->rt_size + rt > rt_limit ||
+       cb->rt_size + cb->tex_size + rt + tex > limit ||
+       cb->used + ndw > MGA_CMDBUF_FLUSH_DWORDS)
+      mgaSubmit(mmesa);
 
-	if ( curr_fence ) {
-	    *curr_fence = temp;
-	}
-    }
-
-    return ret;
+   mga_cmdbuf_extra_size(cb, bos, texture, nr_bos, &rt, &tex);
+   return rt <= rt_limit && rt + tex <= limit;
 }
 
-
-static void mga_iload_dma_ioctl(mgaContextPtr mmesa,
-				unsigned long dest,
-				int length)
+/**
+ * Turn the pending vertices into a vertex packet, preceded by any
+ * state changes.
+ */
+void
+mgaFlushVertices( mgaContextPtr mmesa )
 {
-   drmBufPtr buf = mmesa->iload_buffer;
-   drm_mga_iload_t iload;
-   int ret, i;
+   uint32_t *pkt;
+   GLuint ndw = mmesa->vb_used / 4;
 
-   if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)
-      fprintf(stderr, "DRM_IOCTL_MGA_ILOAD idx %d dst %x length %d\n",
-	      buf->idx, (int) dest, length);
+   if (!ndw)
+      return;
 
-   if ( (length & MGA_ILOAD_MASK) != 0 ) {
-      UNLOCK_HARDWARE( mmesa );
-      fprintf( stderr, "%s: Invalid ILOAD datasize (%d), must be "
-	       "multiple of %u.\n", __FUNCTION__, length, MGA_ILOAD_ALIGN );
-      exit( 1 );
+   mmesa->vb_used = 0;
+
+   if (!mmesa->draw_rb || !mmesa->draw_rb->bo)
+      return;
+
+   if (!mgaEmitHwState(mmesa, ndw + 1))
+      return;
+
+   pkt = mga_cmdbuf_packet(&mmesa->cmdbuf, MGA_PKT_VERTEX, ndw);
+   if (pkt)
+      memcpy(pkt, mmesa->vb, ndw * 4);
+}
+
+/**
+ * Flush everything queued so far to the kernel.
+ */
+void
+mgaFlushCmdBuf( mgaContextPtr mmesa )
+{
+   FLUSH_BATCH(mmesa);
+   mgaSubmit(mmesa);
+}
+
+/**
+ * Submit at the end of a frame and wait for the previous frame, so the
+ * application can not queue up an unbounded number of frames.
+ */
+void
+mgaFlushFrame( mgaContextPtr mmesa )
+{
+   struct mga_bo **bo = &mmesa->throttle_bo[mmesa->frame & 1];
+   struct mga_bo *prev = mmesa->throttle_bo[(mmesa->frame + 1) & 1];
+
+   FLUSH_BATCH(mmesa);
+
+   if (mmesa->cmdbuf.used) {
+      if (!*bo)
+         *bo = mga_bo_create(&mmesa->mgaScreen->bom, 4096,
+                             MGA_GEM_DOMAIN_VRAM);
+      if (*bo)
+         mga_cmdbuf_add_bo(&mmesa->cmdbuf, *bo, MGA_SUBMIT_BO_READ, false);
+      mgaSubmit(mmesa);
+      mmesa->frame++;
    }
 
-   iload.idx = buf->idx;
-   iload.dstorg = dest;
-   iload.length = length;
-
-   i = 0;
-   do {
-      ret = drmCommandWrite( mmesa->driFd, DRM_MGA_ILOAD, 
-                             &iload, sizeof(iload) );
-   } while ( ret == -EBUSY && i++ < DRM_MGA_IDLE_RETRY );
-
-   if ( ret < 0 ) {
-      printf("send iload retcode = %d\n", ret);
-      exit(1);
-   }
-
-   mmesa->iload_buffer = 0;
-
-   if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)
-      fprintf(stderr, "finished iload dma put\n");
-
+   if (prev)
+      mga_bo_wait(prev, 0);
 }
 
-drmBufPtr mga_get_buffer_ioctl( mgaContextPtr mmesa )
+/**
+ * Prepare a renderbuffer for CPU access.
+ */
+void
+mgaWaitRenderbuffer( mgaContextPtr mmesa, struct mga_renderbuffer *rb,
+                     GLbitfield mode )
 {
-   int idx = 0;
-   int size = 0;
-   drmDMAReq dma;
-   int retcode;
-   drmBufPtr buf;
+   if (!rb->bo)
+      return;
 
-   if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)
-      fprintf(stderr,  "Getting dma buffer\n");
+   if (mga_cmdbuf_references(&mmesa->cmdbuf, rb->bo) ||
+       (mmesa->vb_used && (rb == mmesa->draw_rb || rb == mmesa->depth_rb)))
+      mgaFlushCmdBuf(mmesa);
 
-   dma.context = mmesa->hHWContext;
-   dma.send_count = 0;
-   dma.send_list = NULL;
-   dma.send_sizes = NULL;
-   dma.flags = 0;
-   dma.request_count = 1;
-   dma.request_size = MGA_BUFFER_SIZE;
-   dma.request_list = &idx;
-   dma.request_sizes = &size;
-   dma.granted_count = 0;
-
-
-   if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)
-      fprintf(stderr, "drmDMA (get) ctx %d count %d size 0x%x\n",
-	   dma.context, dma.request_count,
-	   dma.request_size);
-
-   while (1) {
-      retcode = drmDMA(mmesa->driFd, &dma);
-
-      if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)
-	 fprintf(stderr, "retcode %d sz %d idx %d count %d\n",
-		 retcode,
-		 dma.request_sizes[0],
-		 dma.request_list[0],
-		 dma.granted_count);
-
-      if (retcode == 0 &&
-	  dma.request_sizes[0] &&
-	  dma.granted_count)
-	 break;
-
-      if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)
-	 fprintf(stderr, "\n\nflush");
-
-      UPDATE_LOCK( mmesa, DRM_LOCK_FLUSH | DRM_LOCK_QUIESCENT );
-   }
-
-   buf = &(mmesa->mgaScreen->bufs->list[idx]);
-   buf->used = 0;
-
-   if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)
-      fprintf(stderr,
-	   "drmDMA (get) returns size[0] 0x%x idx[0] %d\n"
-	   "dma_buffer now: buf idx: %d size: %d used: %d addr %p\n",
-	   dma.request_sizes[0], dma.request_list[0],
-	   buf->idx, buf->total,
-	   buf->used, buf->address);
-
-   if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)
-      fprintf(stderr, "finished getbuffer\n");
-
-   return buf;
+   mga_bo_wait(rb->bo, (mode & GL_MAP_WRITE_BIT) ? 0 : MGA_GEM_WAIT_READ);
 }
 
+/**
+ * Screen to screen copy between two renderbuffers of the same format.
+ * Coordinates are buffer relative.
+ */
+GLboolean
+mgaBlit( mgaContextPtr mmesa,
+         struct mga_renderbuffer *src, GLint srcx, GLint srcy,
+         struct mga_renderbuffer *dst, GLint dstx, GLint dsty,
+         GLsizei width, GLsizei height )
+{
+   struct drm_mga_pkt_blit *blit;
+   struct mga_bo *bos[2] = { src->bo, dst->bo };
+   static const bool tex[2] = { false, false };
 
+   if (!src->bo || !dst->bo || src->cpp != dst->cpp ||
+       (src->pitch / src->cpp) % 8 || (dst->pitch / dst->cpp) % 8 ||
+       src->pitch / src->cpp >= 4096 || dst->pitch / dst->cpp >= 4096)
+      return GL_FALSE;
 
+   FLUSH_BATCH(mmesa);
+
+   if (!mgaReserveBatch(mmesa, bos, tex, 2, 1 + sizeof(*blit) / 4))
+      return GL_FALSE;
+
+   blit = (struct drm_mga_pkt_blit *)
+      mga_cmdbuf_packet(&mmesa->cmdbuf, MGA_PKT_BLIT, sizeof(*blit) / 4);
+   if (!blit)
+      return GL_FALSE;
+
+   blit->src_bo = mga_cmdbuf_add_bo(&mmesa->cmdbuf, src->bo,
+                                    MGA_SUBMIT_BO_READ, false);
+   blit->src_offset = 0;
+   blit->src_pitch = src->pitch / src->cpp;
+   blit->dst_bo = mga_cmdbuf_add_bo(&mmesa->cmdbuf, dst->bo,
+                                    MGA_SUBMIT_BO_WRITE, false);
+   blit->dst_offset = 0;
+   blit->dst_pitch = dst->pitch / dst->cpp;
+   blit->cpp = dst->cpp;
+   blit->src_x = srcx;
+   blit->src_y = srcy;
+   blit->dst_x = dstx;
+   blit->dst_y = dsty;
+   blit->width = width;
+   blit->height = height;
+   blit->planemask = ~0;
+
+   /* Restore the 3D state before the next primitive */
+   mmesa->dirty |= MGA_UPLOAD_ALL;
+   return GL_TRUE;
+}
+
+static GLboolean
+mgaClearBuffer( mgaContextPtr mmesa, struct mga_renderbuffer *rb,
+                GLint x, GLint y, GLint w, GLint h,
+                GLuint value, GLuint mask )
+{
+   struct drm_mga_pkt_clear *clear;
+   static const bool tex = false;
+
+   if (!rb->bo || (rb->pitch / rb->cpp) % 8 || rb->pitch / rb->cpp >= 4096)
+      return GL_FALSE;
+
+   if (!mgaReserveBatch(mmesa, &rb->bo, &tex, 1, 1 + sizeof(*clear) / 4))
+      return GL_FALSE;
+
+   clear = (struct drm_mga_pkt_clear *)
+      mga_cmdbuf_packet(&mmesa->cmdbuf, MGA_PKT_CLEAR, sizeof(*clear) / 4);
+   if (!clear)
+      return GL_FALSE;
+
+   /* Replicate 16 bit values over the 32 bit color register */
+   if (rb->cpp == 2) {
+      value = (value & 0xffff) | (value << 16);
+      mask = (mask & 0xffff) | (mask << 16);
+   }
+
+   clear->bo = mga_cmdbuf_add_bo(&mmesa->cmdbuf, rb->bo,
+                                 MGA_SUBMIT_BO_WRITE, false);
+   clear->offset = 0;
+   clear->pitch = rb->pitch / rb->cpp;
+   clear->cpp = rb->cpp;
+   clear->x = x;
+   clear->y = y;
+   clear->width = w;
+   clear->height = h;
+   clear->value = value;
+   clear->mask = mask;
+
+   mmesa->dirty |= MGA_UPLOAD_ALL;
+   return GL_TRUE;
+}
 
 static void
 mgaClear( struct gl_context *ctx, GLbitfield mask )
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
-   __DRIdrawable *dPriv = mmesa->driDrawable;
-   GLuint flags = 0;
-   GLuint clear_color = mmesa->ClearColor;
-   GLuint clear_depth = 0;
-   GLuint color_mask = 0;
-   GLuint depth_mask = 0;
-   int ret;
-   int i;
-   static int nrclears;
-   drm_mga_clear_t clear;
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
    GLint cx, cy, cw, ch;
+   GLuint i;
 
+   mgaPrepareRender( mmesa );
    FLUSH_BATCH( mmesa );
 
-   if ( mask & BUFFER_BIT_FRONT_LEFT ) {
-      flags |= MGA_FRONT;
-      color_mask = mmesa->setup.plnwt;
-      mask &= ~BUFFER_BIT_FRONT_LEFT;
+   if (!_mesa_is_winsys_fbo(fb) || (mmesa->Fallback & MGA_FALLBACK_DISABLE)) {
+      _swrast_Clear( ctx, mask );
+      return;
    }
 
-   if ( mask & BUFFER_BIT_BACK_LEFT ) {
-      flags |= MGA_BACK;
-      color_mask = mmesa->setup.plnwt;
-      mask &= ~BUFFER_BIT_BACK_LEFT;
-   }
+   cx = fb->_Xmin;
+   cy = fb->_Ymin;
+   cw = fb->_Xmax - cx;
+   ch = fb->_Ymax - cy;
+   if (cw <= 0 || ch <= 0)
+      return;
 
-   if ( (mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask ) {
-      flags |= MGA_DEPTH;
-      clear_depth = (mmesa->ClearDepth & mmesa->depth_clear_mask);
-      depth_mask |= mmesa->depth_clear_mask;
-      mask &= ~BUFFER_BIT_DEPTH;
-   }
+   /* flip top to bottom */
+   cy = fb->Height - cy - ch;
 
-   if ( (mask & BUFFER_BIT_STENCIL) && mmesa->hw_stencil ) {
-      flags |= MGA_DEPTH;
-      clear_depth |= (ctx->Stencil.Clear & mmesa->stencil_clear_mask);
-      depth_mask |= mmesa->stencil_clear_mask;
-      mask &= ~BUFFER_BIT_STENCIL;
-   }
+   for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
+      gl_buffer_index idx = fb->_ColorDrawBufferIndexes[i];
+      struct gl_renderbuffer *rb = fb->_ColorDrawBuffers[i];
+      struct mga_renderbuffer *mrb;
+      const GLfloat *c = ctx->Color.ClearColor.f;
+      GLubyte ub[4], m[4];
+      int j;
 
-   if ( flags ) {
-      LOCK_HARDWARE( mmesa );
+      if (idx == BUFFER_NONE || !rb || !(mask & BITFIELD_BIT(idx)))
+         continue;
 
-      /* compute region after locking: */
-      cx = ctx->DrawBuffer->_Xmin;
-      cy = ctx->DrawBuffer->_Ymin;
-      cw = ctx->DrawBuffer->_Xmax - cx;
-      ch = ctx->DrawBuffer->_Ymax - cy;
-
-      if ( mmesa->dirty_cliprects )
-	 mgaUpdateRects( mmesa, (MGA_FRONT | MGA_BACK) );
-
-      /* flip top to bottom */
-      cy = dPriv->h-cy-ch;
-      cx += mmesa->drawX;
-      cy += mmesa->drawY;
-
-      if ( MGA_DEBUG & DEBUG_VERBOSE_IOCTL )
-	 fprintf( stderr, "Clear, bufs %x nbox %d\n",
-		  (int)flags, (int)mmesa->numClipRects );
-
-      for (i = 0 ; i < mmesa->numClipRects ; )
-      {
-	 int nr = MIN2(i + MGA_NR_SAREA_CLIPRECTS, mmesa->numClipRects);
-	 drm_clip_rect_t *box = mmesa->pClipRects;
-	 drm_clip_rect_t *b = mmesa->sarea->boxes;
-	 int n = 0;
-
-	 if (cw != dPriv->w || ch != dPriv->h) {
-            /* clear subregion */
-	    for ( ; i < nr ; i++) {
-	       GLint x = box[i].x1;
-	       GLint y = box[i].y1;
-	       GLint w = box[i].x2 - x;
-	       GLint h = box[i].y2 - y;
-
-	       if (x < cx) w -= cx - x, x = cx;
-	       if (y < cy) h -= cy - y, y = cy;
-	       if (x + w > cx + cw) w = cx + cw - x;
-	       if (y + h > cy + ch) h = cy + ch - y;
-	       if (w <= 0) continue;
-	       if (h <= 0) continue;
-
-	       b->x1 = x;
-	       b->y1 = y;
-	       b->x2 = x + w;
-	       b->y2 = y + h;
-	       b++;
-	       n++;
-	    }
-	 } else {
-            /* clear whole window */
-	    for ( ; i < nr ; i++) {
-	       *b++ = box[i];
-	       n++;
-	    }
-	 }
-
-
-	 if ( MGA_DEBUG & DEBUG_VERBOSE_IOCTL )
-	    fprintf( stderr,
-		     "DRM_IOCTL_MGA_CLEAR flag 0x%x color %x depth %x nbox %d\n",
-		     flags, clear_color, clear_depth, mmesa->sarea->nbox );
-
-	 mmesa->sarea->nbox = n;
-
-         clear.flags = flags;
-         clear.clear_color = clear_color;
-         clear.clear_depth = clear_depth;
-         clear.color_mask = color_mask;
-         clear.depth_mask = depth_mask;
-         ret = drmCommandWrite( mmesa->driFd, DRM_MGA_CLEAR,
-                                 &clear, sizeof(clear));
-	 if ( ret ) {
-	    fprintf( stderr, "send clear retcode = %d\n", ret );
-	    exit( 1 );
-	 }
-	 if ( MGA_DEBUG & DEBUG_VERBOSE_IOCTL )
-	    fprintf( stderr, "finished clear %d\n", ++nrclears );
+      mrb = mga_renderbuffer(rb);
+      for (j = 0; j < 4; j++) {
+         UNCLAMPED_FLOAT_TO_UBYTE(ub[j], c[j]);
+         m[j] = GET_COLORMASK_BIT(ctx->Color.ColorMask, i, j) ? 0xff : 0;
       }
 
-      UNLOCK_HARDWARE( mmesa );
-      mmesa->dirty |= MGA_UPLOAD_CLIPRECTS|MGA_UPLOAD_CONTEXT;
+      if (mgaClearBuffer(mmesa, mrb, cx, cy, cw, ch,
+                         mgaPackColor(mrb->cpp, ub[0], ub[1], ub[2], ub[3]),
+                         mgaPackColor(mrb->cpp, m[0], m[1], m[2], m[3]))) {
+         mask &= ~BITFIELD_BIT(idx);
+         if (idx == BUFFER_FRONT_LEFT)
+            mmesa->front_buffer_dirty = GL_TRUE;
+      }
    }
 
-   if (mask) 
+   if (mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL) && mmesa->depth_rb) {
+      struct mga_renderbuffer *drb = mmesa->depth_rb;
+      GLuint value = 0, wmask = 0;
+      GLbitfield done = 0;
+
+      if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask) {
+         GLuint maxval = (drb->cpp == 2) ? 0xffff : 0xffffff;
+         GLuint z = (GLuint) (ctx->Depth.Clear * maxval);
+
+         value |= (drb->cpp == 2) ? z : (z << 8);
+         wmask |= mmesa->depth_clear_mask;
+         done |= BUFFER_BIT_DEPTH;
+      } else if (mask & BUFFER_BIT_DEPTH) {
+         done |= BUFFER_BIT_DEPTH;
+      }
+
+      if ((mask & BUFFER_BIT_STENCIL) && mmesa->hw_stencil) {
+         value |= ctx->Stencil.Clear & mmesa->stencil_clear_mask;
+         wmask |= ctx->Stencil.WriteMask[0] & mmesa->stencil_clear_mask;
+         done |= BUFFER_BIT_STENCIL;
+      }
+
+      if (!wmask || mgaClearBuffer(mmesa, drb, cx, cy, cw, ch, value, wmask))
+         mask &= ~done;
+   }
+
+   if (mask)
       _swrast_Clear( ctx, mask );
 }
 
-
-/**
- * Wait for the previous frame of rendering has completed.
- * 
- * \param mmesa  Hardware context pointer.
- *
- * \bug
- * The loop in this function should have some sort of a timeout mechanism.
- *
- * \warning
- * This routine used to assume that the hardware lock was held on entry.  It
- * now assumes that the lock is \b not held on entry.
- */
-
-static void mgaWaitForFrameCompletion( mgaContextPtr mmesa )
+static void
+mgaFinish( struct gl_context *ctx )
 {
-    if ( mgaWaitFence( mmesa, mmesa->last_frame_fence, NULL ) == ENOSYS ) {
-	unsigned wait = 0;
-	GLuint last_frame;
-	GLuint last_wrap;
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
 
+   ctx->Driver.Flush(ctx, 0);
 
-	LOCK_HARDWARE( mmesa );
-	last_frame = mmesa->sarea->last_frame.head;
-	last_wrap = mmesa->sarea->last_frame.wrap;
-
-	/* The DMA routines in the kernel track a couple values in the SAREA
-	 * that we use here.  The number of times that the primary DMA buffer
-	 * has "wrapped" around is tracked in last_wrap.  In addition, the
-	 * wrap count and the buffer position at the end of the last frame are
-	 * stored in last_frame.wrap and last_frame.head.
-	 * 
-	 * By comparing the wrap counts and the current DMA pointer value
-	 * (read directly from the hardware) to last_frame.head, we can
-	 * determine when the graphics processor has processed all of the
-	 * commands for the last frame.
-	 * 
-	 * In this case "last frame" means the frame of the *previous* swap-
-	 * buffers call.  This is done to prevent queuing a second buffer swap
-	 * before the previous swap is executed.
-	 */
-	while ( 1 ) {
-	    if ( last_wrap < mmesa->sarea->last_wrap ||
-		 ( last_wrap == mmesa->sarea->last_wrap &&
-		   last_frame <= (MGA_READ( MGAREG_PRIMADDRESS ) -
-				  mmesa->primary_offset) ) ) {
-		break;
-	    }
-	    if ( 0 ) {
-		wait++;
-		fprintf( stderr, "   last: head=0x%06x wrap=%d\n",
-			 last_frame, last_wrap );
-		fprintf( stderr, "   head: head=0x%06lx wrap=%d\n",
-			 (long)(MGA_READ( MGAREG_PRIMADDRESS ) - mmesa->primary_offset),
-			 mmesa->sarea->last_wrap );
-	    }
-	    UPDATE_LOCK( mmesa, DRM_LOCK_FLUSH );
-
-	    UNLOCK_HARDWARE( mmesa );
-	    DO_USLEEP( 1 );
-	    LOCK_HARDWARE( mmesa );
-	}
-	if ( wait )
-	  fprintf( stderr, "\n" );
-
-	UNLOCK_HARDWARE( mmesa );
-    }
+   if (mmesa->sync_bo)
+      mga_bo_wait(mmesa->sync_bo, 0);
 }
 
-
-/*
- * Copy the back buffer to the front buffer.
- */
-void mgaCopyBuffer( __DRIdrawable *dPriv )
+static void
+mgaFlush( struct gl_context *ctx, unsigned gallium_flush_flags )
 {
-   mgaContextPtr mmesa;
-   drm_clip_rect_t *pbox;
-   GLint nbox;
-   GLint ret;
-   GLint i;
-   GLboolean   missed_target;
-   __DRIscreen *psp = dPriv->driScreenPriv;
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   __DRIcontext *driContext = mmesa->driContext;
 
-   assert(dPriv);
-   assert(dPriv->driContextPriv);
-   assert(dPriv->driContextPriv->driverPrivate);
+   mgaFlushCmdBuf( mmesa );
 
-   mmesa = (mgaContextPtr) dPriv->driContextPriv->driverPrivate;
+   if (mmesa->front_buffer_dirty && _mesa_is_winsys_fbo(ctx->DrawBuffer)) {
+      __DRIscreen *const screen = mmesa->mgaScreen->sPriv;
 
-   FLUSH_BATCH( mmesa );
+      if (screen->dri2.loader && screen->dri2.loader->base.version >= 2 &&
+          screen->dri2.loader->flushFrontBuffer &&
+          driContext->driDrawablePriv &&
+          driContext->driDrawablePriv->loaderPrivate) {
+         (*screen->dri2.loader->flushFrontBuffer)(driContext->driDrawablePriv,
+                       driContext->driDrawablePriv->loaderPrivate);
 
-   mgaWaitForFrameCompletion( mmesa );
-   driWaitForVBlank( dPriv, & missed_target );
-   if ( missed_target ) {
-      mmesa->swap_missed_count++;
-      (void) (*psp->systemTime->getUST)( & mmesa->swap_missed_ust );
-   }
-   LOCK_HARDWARE( mmesa );
-
-   /* Use the frontbuffer cliprects
-    */
-   if (mmesa->dirty_cliprects & MGA_FRONT)
-      mgaUpdateRects( mmesa, MGA_FRONT );
-
-
-   pbox = dPriv->pClipRects;
-   nbox = dPriv->numClipRects;
-
-   for (i = 0 ; i < nbox ; )
-   {
-      int nr = MIN2(i + MGA_NR_SAREA_CLIPRECTS, dPriv->numClipRects);
-      drm_clip_rect_t *b = mmesa->sarea->boxes;
-
-      mmesa->sarea->nbox = nr - i;
-
-      for ( ; i < nr ; i++)
-	 *b++ = pbox[i];
-
-      if (0)
-	 fprintf(stderr, "DRM_IOCTL_MGA_SWAP\n");
-
-      ret = drmCommandNone( mmesa->driFd, DRM_MGA_SWAP );
-      if ( ret ) {
-	 printf("send swap retcode = %d\n", ret);
-	 exit(1);
+         /* Only clear while front buffer rendering is still in effect */
+         if (!_mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+            mmesa->front_buffer_dirty = GL_FALSE;
       }
    }
-
-   (void) mgaSetFence( mmesa, & mmesa->last_frame_fence );
-   UNLOCK_HARDWARE( mmesa );
-
-   mmesa->dirty |= MGA_UPLOAD_CLIPRECTS;
-   mmesa->swap_count++;
-   (void) (*psp->systemTime->getUST)( & mmesa->swap_ust );
 }
-
 
 /**
- * Implement the hardware-specific portion of \c glFinish.
- *
- * Flushes all pending commands to the hardware and wait for them to finish.
- * 
- * \param ctx  Context where the \c glFinish command was issued.
- *
- * \sa glFinish, mgaFlush, mgaFlushDMA
+ * CopyPixels with the blitter, without zoom, pixel transfer or per
+ * fragment operations.
  */
-static void mgaFinish( struct gl_context *ctx  )
+static GLboolean
+mgaTryCopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
+		  GLsizei width, GLsizei height,
+		  GLint dstx, GLint dsty, GLenum type )
 {
-    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
-    uint32_t  fence;
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct gl_framebuffer *read_fb = ctx->ReadBuffer;
+   struct mga_renderbuffer *src, *dst;
+   GLint orig_dstx, orig_dsty, orig_srcx, orig_srcy;
 
+   if (type != GL_COLOR ||
+       !_mesa_is_winsys_fbo(fb) || !_mesa_is_winsys_fbo(read_fb) ||
+       fb->_NumColorDrawBuffers != 1 || !fb->_ColorDrawBuffers[0] ||
+       !read_fb->_ColorReadBuffer ||
+       ctx->_ImageTransferState ||
+       ctx->Depth.Test || _mesa_stencil_is_enabled(ctx) ||
+       ctx->Fog.Enabled || ctx->Texture._MaxEnabledTexImageUnit != -1 ||
+       ctx->Color.AlphaEnabled || ctx->Color.BlendEnabled ||
+       ctx->Color.ColorLogicOpEnabled ||
+       GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf ||
+       ctx->Pixel.ZoomX != 1.0F || ctx->Pixel.ZoomY != 1.0F)
+      return GL_FALSE;
 
-    LOCK_HARDWARE( mmesa );
-    if ( mmesa->vertex_dma_buffer != NULL ) {
-	mgaFlushVerticesLocked( mmesa );
-    }
+   dst = mga_renderbuffer(fb->_ColorDrawBuffers[0]);
+   src = mga_renderbuffer(read_fb->_ColorReadBuffer);
+   if (!src->bo || !dst->bo)
+      return GL_FALSE;
 
-    if ( mgaSetFence( mmesa, & fence ) == 0 ) {
-	UNLOCK_HARDWARE( mmesa );
-	(void) mgaWaitFence( mmesa, fence, NULL );
-    }
-    else {
-	if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL) {
-	    fprintf(stderr, "mgaRegetLockQuiescent\n");
-	}
+   mgaPrepareRender( mmesa );
+   _mesa_update_state( ctx );
 
-	UPDATE_LOCK( mmesa, DRM_LOCK_QUIESCENT | DRM_LOCK_FLUSH );
-	UNLOCK_HARDWARE( mmesa );
-    }
+   /* Clip to destination buffer. */
+   orig_dstx = dstx;
+   orig_dsty = dsty;
+   if (!_mesa_clip_to_region(fb->_Xmin, fb->_Ymin, fb->_Xmax, fb->_Ymax,
+			     &dstx, &dsty, &width, &height))
+      return GL_TRUE;
+   srcx += dstx - orig_dstx;
+   srcy += dsty - orig_dsty;
+
+   /* Clip to source buffer. */
+   orig_srcx = srcx;
+   orig_srcy = srcy;
+   if (!_mesa_clip_to_region(0, 0, read_fb->Width, read_fb->Height,
+			     &srcx, &srcy, &width, &height))
+      return GL_TRUE;
+   dstx += srcx - orig_srcx;
+   dsty += srcy - orig_srcy;
+
+   /* Window system buffers are stored top to bottom */
+   if (!mgaBlit( mmesa, src, srcx, read_fb->Height - srcy - height,
+		 dst, dstx, fb->Height - dsty - height, width, height ))
+      return GL_FALSE;
+
+   if (_mesa_is_front_buffer_drawing(fb))
+      mmesa->front_buffer_dirty = GL_TRUE;
+
+   return GL_TRUE;
 }
 
-
-/**
- * Flush all commands upto at least a certain point to the hardware.
- *
- * \note
- * The term "wait" in the name of this function is misleading.  It doesn't
- * actually wait for anything.  It just makes sure that the commands have
- * been flushed to the hardware.
- *
- * \warning
- * As the name implies, this function assumes that the hardware lock is
- * held on entry.
- */
-void mgaWaitAgeLocked( mgaContextPtr mmesa, int age  )
+static void
+mgaCopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
+	       GLsizei width, GLsizei height,
+	       GLint dstx, GLint dsty, GLenum type )
 {
-   if (GET_DISPATCH_AGE(mmesa) < age) {
-      UPDATE_LOCK( mmesa, DRM_LOCK_FLUSH );
-   }
-}
-
-
-static GLboolean intersect_rect( drm_clip_rect_t *out,
-				 const drm_clip_rect_t *a,
-				 const drm_clip_rect_t *b )
-{
-   *out = *a;
-   if (b->x1 > out->x1) out->x1 = b->x1;
-   if (b->y1 > out->y1) out->y1 = b->y1;
-   if (b->x2 < out->x2) out->x2 = b->x2;
-   if (b->y2 < out->y2) out->y2 = b->y2;
-
-   return ((out->x1 < out->x2) && (out->y1 < out->y2));
-}
-
-
-
-
-static void age_mmesa( mgaContextPtr mmesa, int age )
-{
-   if (mmesa->CurrentTexObj[0]) mmesa->CurrentTexObj[0]->age = age;
-   if (mmesa->CurrentTexObj[1]) mmesa->CurrentTexObj[1]->age = age;
-}
-
-
-void mgaFlushVerticesLocked( mgaContextPtr mmesa )
-{
-   drm_clip_rect_t *pbox = mmesa->pClipRects;
-   int nbox = mmesa->numClipRects;
-   drmBufPtr buffer = mmesa->vertex_dma_buffer;
-   drm_mga_vertex_t vertex;
-   int i;
-
-   mmesa->vertex_dma_buffer = 0;
-
-   if (!buffer)
-      return;
-
-   if (mmesa->dirty_cliprects & mmesa->draw_buffer)
-      mgaUpdateRects( mmesa, mmesa->draw_buffer );
-
-   if (mmesa->dirty & ~MGA_UPLOAD_CLIPRECTS)
-      mgaEmitHwStateLocked( mmesa );
-
-   /* FIXME: Workaround bug in kernel module.
-    */
-   mmesa->sarea->dirty |= MGA_UPLOAD_CONTEXT;
-
-   if (!nbox)
-      buffer->used = 0;
-
-   if (nbox >= MGA_NR_SAREA_CLIPRECTS)
-      mmesa->dirty |= MGA_UPLOAD_CLIPRECTS;
-
-#if 0
-   if (!buffer->used || !(mmesa->dirty & MGA_UPLOAD_CLIPRECTS))
-   {
-      if (nbox == 1)
-	 mmesa->sarea->nbox = 0;
-      else
-	 mmesa->sarea->nbox = nbox;
-
-      if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)
-	 fprintf(stderr, "Firing vertex -- case a nbox %d\n", nbox);
-
-      vertex.idx = buffer->idx;
-      vertex.used = buffer->used;
-      vertex.discard = 1;
-      drmCommandWrite( mmesa->driFd, DRM_MGA_VERTEX, 
-                       &vertex, sizeof(drmMGAVertex) );
-
-      age_mmesa(mmesa, mmesa->sarea->last_enqueue);
-   }
-   else
-#endif
-   {
-      for (i = 0 ; i < nbox ; )
-      {
-	 int nr = MIN2(i + MGA_NR_SAREA_CLIPRECTS, nbox);
-	 drm_clip_rect_t *b = mmesa->sarea->boxes;
-	 int discard = 0;
-
-	 if (mmesa->scissor) {
-	    mmesa->sarea->nbox = 0;
-
-	    for ( ; i < nr ; i++) {
-	       *b = pbox[i];
-	       if (intersect_rect(b, b, &mmesa->scissor_rect)) {
-		  mmesa->sarea->nbox++;
-		  b++;
-	       }
-	    }
-
-	    /* Culled?
-	     */
-	    if (!mmesa->sarea->nbox) {
-	       if (nr < nbox) continue;
-	       buffer->used = 0;
-	    }
-	 } else {
-	    mmesa->sarea->nbox = nr - i;
-	    for ( ; i < nr ; i++)
-	       *b++ = pbox[i];
-	 }
-
-	 /* Finished with the buffer?
-	  */
-	 if (nr == nbox)
-	    discard = 1;
-
-	 mmesa->sarea->dirty |= MGA_UPLOAD_CLIPRECTS;
-
-         vertex.idx = buffer->idx;
-         vertex.used = buffer->used;
-         vertex.discard = discard;
-         drmCommandWrite( mmesa->driFd, DRM_MGA_VERTEX,
-                          &vertex, sizeof(vertex) );
-
-	 age_mmesa(mmesa, mmesa->sarea->last_enqueue);
-      }
-   }
-
-   mmesa->dirty &= ~MGA_UPLOAD_CLIPRECTS;
-}
-
-void mgaFlushVertices( mgaContextPtr mmesa )
-{
-   LOCK_HARDWARE( mmesa );
-   mgaFlushVerticesLocked( mmesa );
-   UNLOCK_HARDWARE( mmesa );
-}
-
-
-void mgaFireILoadLocked( mgaContextPtr mmesa,
-			 GLuint offset, GLuint length )
-{
-   if (!mmesa->iload_buffer) {
-      fprintf(stderr, "mgaFireILoad: no buffer\n");
-      return;
-   }
-
-   if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)
-      fprintf(stderr, "mgaFireILoad idx %d ofs 0x%x length %d\n",
-	      mmesa->iload_buffer->idx, (int)offset, (int)length );
-
-   mga_iload_dma_ioctl( mmesa, offset, length );
-}
-
-void mgaGetILoadBufferLocked( mgaContextPtr mmesa )
-{
-   if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)
-      fprintf(stderr, "mgaGetIloadBuffer (buffer now %p)\n",
-              (void *) mmesa->iload_buffer);
-
-   mmesa->iload_buffer = mga_get_buffer_ioctl( mmesa );
-}
-
-
-/**
- * Implement the hardware-specific portion of \c glFlush.
- *
- * \param ctx  Context to be flushed.
- *
- * \sa glFlush, mgaFinish, mgaFlushDMA
- */
-static void mgaFlush( struct gl_context *ctx )
-{
-    mgaContextPtr mmesa = MGA_CONTEXT( ctx );
-
-
-    LOCK_HARDWARE( mmesa );
-    if ( mmesa->vertex_dma_buffer != NULL ) {
-	mgaFlushVerticesLocked( mmesa );
-    }
-
-    UPDATE_LOCK( mmesa, DRM_LOCK_FLUSH );
-    UNLOCK_HARDWARE( mmesa );
-}
-
-
-int mgaFlushDMA( int fd, drmLockFlags flags )
-{
-   drm_lock_t lock;
-   int ret, i = 0;
-
-   memset( &lock, 0, sizeof(lock) );
-
-   lock.flags = flags & (DRM_LOCK_QUIESCENT | DRM_LOCK_FLUSH 
-			 | DRM_LOCK_FLUSH_ALL);
-
-   do {
-      ret = drmCommandWrite( fd, DRM_MGA_FLUSH, &lock, sizeof(lock) );
-   } while ( ret && errno == EBUSY && i++ < DRM_MGA_IDLE_RETRY );
-
-   if ( ret == 0 )
-      return 0;
-   if ( errno != EBUSY )
-      return -errno;
-
-   if ( lock.flags & DRM_LOCK_QUIESCENT ) {
-      /* Only keep trying if we need quiescence.
-       */
-      lock.flags &= ~(DRM_LOCK_FLUSH | DRM_LOCK_FLUSH_ALL);
-
-      do {
-         ret = drmCommandWrite( fd, DRM_MGA_FLUSH, &lock, sizeof(lock) );
-      } while ( ret && errno == EBUSY && i++ < DRM_MGA_IDLE_RETRY );
-   }
-
-   if ( ret == 0 ) {
-      return 0;
-   } else {
-      return -errno;
-   }
+   if (!mgaTryCopyPixels( ctx, srcx, srcy, width, height, dstx, dsty, type ))
+      _swrast_CopyPixels( ctx, srcx, srcy, width, height, dstx, dsty, type );
 }
 
 void mgaInitIoctlFuncs( struct dd_function_table *functions )
@@ -744,4 +473,5 @@ void mgaInitIoctlFuncs( struct dd_function_table *functions )
    functions->Clear = mgaClear;
    functions->Flush = mgaFlush;
    functions->Finish = mgaFinish;
+   functions->CopyPixels = mgaCopyPixels;
 }

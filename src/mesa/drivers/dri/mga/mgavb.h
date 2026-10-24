@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -33,33 +34,12 @@
 #include "swrast/swrast.h"
 
 #define _MGA_NEW_RASTERSETUP (_NEW_TEXTURE |			\
-			      _DD_NEW_SEPARATE_SPECULAR |	\
-			      _DD_NEW_TRI_UNFILLED |		\
-			      _DD_NEW_TRI_LIGHT_TWOSIDE |	\
+			      _NEW_LIGHT |			\
 			      _NEW_FOG)
 
-
 extern void mgaChooseVertexState( struct gl_context *ctx );
-extern void mgaCheckTexSizes( struct gl_context *ctx );
-extern void mgaBuildVertices( struct gl_context *ctx, 
-			      GLuint start, 
-			      GLuint count,
-			      GLuint newinputs );
-
-extern void mgaPrintSetupFlags(char *msg, GLuint flags );
-
+extern GLboolean mgaSetVertexFormat( struct gl_context *ctx );
 extern void mgaInitVB( struct gl_context *ctx );
 extern void mgaFreeVB( struct gl_context *ctx );
-
-extern void *mga_emit_contiguous_verts( struct gl_context *ctx,
-					GLuint start,
-					GLuint count,
-					void *dest );
-
-extern void mga_translate_vertex(struct gl_context *ctx, 
-				 const mgaVertex *src, 
-				 SWvertex *dst);
-
-extern void mga_print_vertex( struct gl_context *ctx, const mgaVertex *v );
 
 #endif

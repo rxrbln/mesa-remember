@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -28,11 +29,13 @@
 #include "main/mtypes.h"
 #include "main/macros.h"
 #include "main/colormac.h"
-#include "main/mm.h"
+#include "main/state.h"
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
+#include "tnl/tnl.h"
 #include "tnl/t_context.h"
 #include "tnl/t_pipeline.h"
+#include "tnl/t_vertex.h"
 
 #include "mgacontext.h"
 #include "mgaioctl.h"
@@ -47,25 +50,14 @@ static void mgaRenderPrimitive( struct gl_context *ctx, GLenum prim );
  ***********************************************************************/
 
 
-#if defined (USE_X86_ASM)
-#define EMIT_VERT( j, vb, vertex_size, v )		\
-do {	int __tmp;					\
-	__asm__ __volatile__( "rep ; movsl"		\
-			 : "=%c" (j), "=D" (vb), "=S" (__tmp)		\
-			 : "0" (vertex_size), 		\
-			   "D" ((long)vb), 		\
-			   "S" ((long)v));		\
-} while (0)
-#else
 #define EMIT_VERT( j, vb, vertex_size, v )	\
 do {						\
    for ( j = 0 ; j < vertex_size ; j++ )	\
       vb[j] = (v)->ui[j];			\
    vb += vertex_size;				\
 } while (0)
-#endif
 
-static void INLINE mga_draw_triangle( mgaContextPtr mmesa,
+static inline void mga_draw_triangle( mgaContextPtr mmesa,
 					   mgaVertexPtr v0,
 					   mgaVertexPtr v1,
 					   mgaVertexPtr v2 )
@@ -80,7 +72,7 @@ static void INLINE mga_draw_triangle( mgaContextPtr mmesa,
 }
 
 
-static void INLINE mga_draw_quad( mgaContextPtr mmesa,
+static inline void mga_draw_quad( mgaContextPtr mmesa,
 				       mgaVertexPtr v0,
 				       mgaVertexPtr v1,
 				       mgaVertexPtr v2,
@@ -99,12 +91,12 @@ static void INLINE mga_draw_quad( mgaContextPtr mmesa,
 }
 
 
-static INLINE void mga_draw_point( mgaContextPtr mmesa,
+static inline void mga_draw_point( mgaContextPtr mmesa,
 					mgaVertexPtr tmp )
 {
-   const GLfloat sz = 0.5 * CLAMP(mmesa->glCtx->Point.Size,
-                                  mmesa->glCtx->Const.MinPointSize,
-                                  mmesa->glCtx->Const.MaxPointSize);
+   const GLfloat sz = 0.5 * CLAMP(mmesa->glCtx.Point.Size,
+                                  mmesa->glCtx.Const.MinPointSize,
+                                  mmesa->glCtx.Const.MaxPointSize);
    const int vertex_size = mmesa->vertex_size;
    GLuint *vb = mgaAllocDmaLow( mmesa, 6 * 4 * vertex_size );
    int j;
@@ -158,16 +150,16 @@ static INLINE void mga_draw_point( mgaContextPtr mmesa,
 }
 
 
-static INLINE void mga_draw_line( mgaContextPtr mmesa,
+static inline void mga_draw_line( mgaContextPtr mmesa,
 				      mgaVertexPtr v0,
 				      mgaVertexPtr v1 )
 {
    GLuint vertex_size = mmesa->vertex_size;
    GLuint *vb = mgaAllocDmaLow( mmesa, 6 * 4 * vertex_size );
    GLfloat dx, dy, ix, iy;
-   const GLfloat width = CLAMP(mmesa->glCtx->Line.Width,
-                               mmesa->glCtx->Const.MinLineWidth,
-                               mmesa->glCtx->Const.MaxLineWidth);
+   const GLfloat width = CLAMP(mmesa->glCtx.Line.Width,
+                               mmesa->glCtx.Const.MinLineWidth,
+                               mmesa->glCtx.Const.MaxLineWidth);
    GLint j;
 
 #if 0
@@ -285,12 +277,16 @@ mga_fallback_tri( mgaContextPtr mmesa,
 		   mgaVertex *v1, 
 		   mgaVertex *v2 )
 {
-   struct gl_context *ctx = mmesa->glCtx;
+   struct gl_context *ctx = &mmesa->glCtx;
    SWvertex v[3];
-   mga_translate_vertex( ctx, v0, &v[0] );
-   mga_translate_vertex( ctx, v1, &v[1] );
-   mga_translate_vertex( ctx, v2, &v[2] );
+
+   FLUSH_BATCH( mmesa );
+   _swsetup_Translate( ctx, v0, &v[0] );
+   _swsetup_Translate( ctx, v1, &v[1] );
+   _swsetup_Translate( ctx, v2, &v[2] );
+   _swrast_render_start( ctx );
    _swrast_Triangle( ctx, &v[0], &v[1], &v[2] );
+   _swrast_render_finish( ctx );
 }
 
 
@@ -299,11 +295,15 @@ mga_fallback_line( mgaContextPtr mmesa,
 		    mgaVertex *v0,
 		    mgaVertex *v1 )
 {
-   struct gl_context *ctx = mmesa->glCtx;
+   struct gl_context *ctx = &mmesa->glCtx;
    SWvertex v[2];
-   mga_translate_vertex( ctx, v0, &v[0] );
-   mga_translate_vertex( ctx, v1, &v[1] );
+
+   FLUSH_BATCH( mmesa );
+   _swsetup_Translate( ctx, v0, &v[0] );
+   _swsetup_Translate( ctx, v1, &v[1] );
+   _swrast_render_start( ctx );
    _swrast_Line( ctx, &v[0], &v[1] );
+   _swrast_render_finish( ctx );
 }
 
 
@@ -311,10 +311,14 @@ static void
 mga_fallback_point( mgaContextPtr mmesa, 
 		     mgaVertex *v0 )
 {
-   struct gl_context *ctx = mmesa->glCtx;
+   struct gl_context *ctx = &mmesa->glCtx;
    SWvertex v[1];
-   mga_translate_vertex( ctx, v0, &v[0] );
+
+   FLUSH_BATCH( mmesa );
+   _swsetup_Translate( ctx, v0, &v[0] );
+   _swrast_render_start( ctx );
    _swrast_Point( ctx, &v[0] );
+   _swrast_render_finish( ctx );
 }
 
 /***********************************************************************
@@ -354,7 +358,7 @@ static struct {
 #define TAB rast_tab
 
 
-#define DEPTH_SCALE mmesa->depth_scale
+#define DEPTH_SCALE 1.0
 #define UNFILLED_TRI unfilled_tri
 #define UNFILLED_QUAD unfilled_quad
 #define VERT_X(_v) _v->v.x
@@ -634,28 +638,16 @@ static void mgaRenderClippedPoly( struct gl_context *ctx, const GLuint *elts, GL
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
    TNLcontext *tnl = TNL_CONTEXT(ctx);
-   struct vertex_buffer *VB = &tnl->vb;
    GLuint prim = mmesa->render_primitive;
 
    /* Render the new vertices as an unclipped polygon. 
     */
-   {
-      GLuint *tmp = VB->Elts;
-      VB->Elts = (GLuint *)elts;
-      tnl->Driver.Render.PrimTabElts[GL_POLYGON]( ctx, 0, n, PRIM_BEGIN|PRIM_END );
-      VB->Elts = tmp;
-   }
+   _tnl_RenderClippedPolygon( ctx, elts, n );
 
    /* Restore the render primitive
     */
    if (prim != GL_POLYGON)
       tnl->Driver.Render.PrimitiveNotify( ctx, prim );
-}
-
-static void mgaRenderClippedLine( struct gl_context *ctx, GLuint ii, GLuint jj )
-{
-   TNLcontext *tnl = TNL_CONTEXT(ctx);
-   tnl->Driver.Render.Line( ctx, ii, jj );
 }
 
 static void mgaFastRenderClippedPoly( struct gl_context *ctx, const GLuint *elts, 
@@ -680,6 +672,16 @@ static void mgaFastRenderClippedPoly( struct gl_context *ctx, const GLuint *elts
 /**********************************************************************/
 
 
+#define DD_FLATSHADE         (1 << 0)
+#define DD_TRI_LIGHT_TWOSIDE (1 << 1)
+#define DD_TRI_UNFILLED      (1 << 2)
+#define DD_TRI_SMOOTH        (1 << 3)
+#define DD_TRI_STIPPLE       (1 << 4)
+#define DD_TRI_OFFSET        (1 << 5)
+#define DD_LINE_SMOOTH       (1 << 6)
+#define DD_LINE_STIPPLE      (1 << 7)
+#define DD_POINT_SMOOTH      (1 << 8)
+
 #define POINT_FALLBACK (DD_POINT_SMOOTH)
 #define LINE_FALLBACK (DD_LINE_SMOOTH | DD_LINE_STIPPLE)
 #define TRI_FALLBACK (DD_TRI_SMOOTH | DD_TRI_UNFILLED)
@@ -691,7 +693,20 @@ void mgaChooseRenderState(struct gl_context *ctx)
 {
    TNLcontext *tnl = TNL_CONTEXT(ctx);
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
-   GLuint flags = ctx->_TriangleCaps;
+   GLuint flags =
+      ((ctx->Light.ShadeModel == GL_FLAT) ? DD_FLATSHADE : 0) |
+      ((ctx->Light.Enabled &&
+        ctx->Light.Model.TwoSide) ? DD_TRI_LIGHT_TWOSIDE : 0) |
+      ((ctx->Polygon.FrontMode != GL_FILL ||
+        ctx->Polygon.BackMode != GL_FILL) ? DD_TRI_UNFILLED : 0) |
+      (ctx->Polygon.SmoothFlag ? DD_TRI_SMOOTH : 0) |
+      (ctx->Polygon.StippleFlag ? DD_TRI_STIPPLE : 0) |
+      ((ctx->Polygon.OffsetPoint ||
+        ctx->Polygon.OffsetLine ||
+        ctx->Polygon.OffsetFill) ? DD_TRI_OFFSET : 0) |
+      (ctx->Line.SmoothFlag ? DD_LINE_SMOOTH : 0) |
+      (ctx->Line.StippleFlag ? DD_LINE_STIPPLE : 0) |
+      (ctx->Point.SmoothFlag ? DD_POINT_SMOOTH : 0);
    GLuint index = 0;
 
    if (flags & (ANY_FALLBACK_FLAGS|ANY_RASTER_FLAGS|DD_TRI_STIPPLE)) {
@@ -744,7 +759,7 @@ void mgaChooseRenderState(struct gl_context *ctx)
       } else {
 	 tnl->Driver.Render.PrimTabVerts = _tnl_render_tab_verts;
 	 tnl->Driver.Render.PrimTabElts = _tnl_render_tab_elts;
-	 tnl->Driver.Render.ClippedLine = mgaRenderClippedLine;
+	 tnl->Driver.Render.ClippedLine = _tnl_RenderClippedLine;
 	 tnl->Driver.Render.ClippedPolygon = mgaRenderClippedPoly;
       }
    }
@@ -813,11 +828,23 @@ static void mgaRenderPrimitive( struct gl_context *ctx, GLenum prim )
 
    mmesa->render_primitive = prim;
 
-   if (rprim == GL_TRIANGLES && (ctx->_TriangleCaps & DD_TRI_UNFILLED))
+   if (rprim == GL_TRIANGLES && (ctx->Polygon.FrontMode != GL_FILL ||
+				 ctx->Polygon.BackMode != GL_FILL))
       return;
        
    if (mmesa->raster_primitive != rprim) {
       mgaRasterPrimitive( ctx, rprim, MGA_WA_TRIANGLES );
+   }
+}
+
+static void mgaRenderStart( struct gl_context *ctx )
+{
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+
+   /* Projective texture coordinates need the software rasterizer */
+   if (!mgaSetVertexFormat( ctx )) {
+      mgaFallback( ctx, MGA_FALLBACK_TEXTURE, GL_TRUE );
+      tnl->Driver.Render.Start( ctx );
    }
 }
 
@@ -878,10 +905,15 @@ void mgaFallback( struct gl_context *ctx, GLuint bit, GLboolean mode )
       mmesa->Fallback &= ~bit;
       if (oldfallback == bit) {
 	 _swrast_flush( ctx );
-	 tnl->Driver.Render.Start = mgaCheckTexSizes;
+	 tnl->Driver.Render.Start = mgaRenderStart;
 	 tnl->Driver.Render.PrimitiveNotify = mgaRenderPrimitive;
 	 tnl->Driver.Render.Finish = mgaRenderFinish;
-	 tnl->Driver.Render.BuildVertices = mgaBuildVertices;
+	 tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
+	 tnl->Driver.Render.CopyPV = _tnl_copy_pv;
+	 tnl->Driver.Render.Interp = _tnl_interp;
+	 _tnl_invalidate_vertex_state( ctx, ~0 );
+	 _tnl_invalidate_vertices( ctx, ~0 );
+	 mmesa->vertex_size = 0;
 	 mmesa->NewGLState |= (_MGA_NEW_RENDERSTATE |
 			       _MGA_NEW_RASTERSETUP);
          if (MGA_DEBUG & DEBUG_VERBOSE_FALLBACK) {
@@ -905,10 +937,11 @@ void mgaDDInitTriFuncs( struct gl_context *ctx )
 
    mmesa->RenderIndex = ~0;
 	
-   tnl->Driver.Render.Start              = mgaCheckTexSizes;
+   tnl->Driver.Render.Start              = mgaRenderStart;
    tnl->Driver.Render.Finish             = mgaRenderFinish; 
    tnl->Driver.Render.PrimitiveNotify    = mgaRenderPrimitive;
    tnl->Driver.Render.ResetLineStipple   = _swrast_ResetLineStipple;
-   tnl->Driver.Render.BuildVertices      = mgaBuildVertices;
-   tnl->Driver.Render.Multipass		 = NULL;
+   tnl->Driver.Render.BuildVertices      = _tnl_build_vertices;
+   tnl->Driver.Render.CopyPV             = _tnl_copy_pv;
+   tnl->Driver.Render.Interp             = _tnl_interp;
 }

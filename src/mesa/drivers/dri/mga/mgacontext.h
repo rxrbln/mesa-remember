@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -29,30 +30,29 @@
 #define MGALIB_INC
 
 #include <stdint.h>
-#include "drm.h"
-#include "mga_drm.h"
 #include "dri_util.h"
-#include "xf86drm.h"
 #include "main/mtypes.h"
-#include "main/mm.h"
-#include "main/colormac.h"
 #include "main/macros.h"
-#include "texmem.h"
-#include "xmlconfig.h"
+#include "main/colormac.h"
+#include "util/u_endian.h"
+#include "math/m_matrix.h"
+#include "tnl/t_vertex.h"
+#include "swrast/s_context.h"
+#include "util/xmlconfig.h"
+
+#include "drm-uapi/mga_drm.h"
+#include "mga_bo.h"
+#include "mga_cmdbuf.h"
 
 #define MGA_SET_FIELD(reg,mask,val)  reg = ((reg) & (mask)) | ((val) & ~(mask))
 #define MGA_FIELD(field,val) (((val) << (field ## _SHIFT)) & ~(field ## _MASK))
 #define MGA_GET_FIELD(field, val) ((val & ~(field ## _MASK)) >> (field ## _SHIFT))
 
 #define MGA_IS_G200(mmesa) (mmesa->mgaScreen->chipset == MGA_CARD_TYPE_G200)
-#define MGA_IS_G400(mmesa) (mmesa->mgaScreen->chipset == MGA_CARD_TYPE_G400)
+#define MGA_IS_G400(mmesa) (mmesa->mgaScreen->chipset != MGA_CARD_TYPE_G200)
 
 
-/* SoftwareFallback
- *    - texture env GL_BLEND -- can be fixed
- *    - 1D and 3D textures
- *    - incomplete textures
- *    - GL_DEPTH_FUNC == GL_NEVER not in h/w
+/* Reasons to disable hardware rasterization.
  */
 #define MGA_FALLBACK_TEXTURE        0x1
 #define MGA_FALLBACK_DRAW_BUFFER    0x2
@@ -65,7 +65,19 @@
 #define MGA_FALLBACK_DISABLE        0x100
 
 
-/* Use the templated vertex formats:
+/* State to be (re-)emitted with the next vertex packet.
+ */
+#define MGA_UPLOAD_CONTEXT	0x1
+#define MGA_UPLOAD_TEX0		0x2
+#define MGA_UPLOAD_TEX1		0x4
+#define MGA_UPLOAD_PIPE		0x8
+#define MGA_UPLOAD_CLIPRECTS	0x100
+#define MGA_UPLOAD_ALL		(MGA_UPLOAD_CONTEXT | MGA_UPLOAD_TEX0 | \
+				 MGA_UPLOAD_TEX1 | MGA_UPLOAD_PIPE |	\
+				 MGA_UPLOAD_CLIPRECTS)
+
+
+/* Use the templated vertex format:
  */
 #define TAG(x) mga##x
 #include "tnl_dd/t_dd_vertex.h"
@@ -80,7 +92,6 @@ typedef void (*mga_line_func)( mgaContextPtr, mgaVertex *, mgaVertex * );
 typedef void (*mga_point_func)( mgaContextPtr, mgaVertex * );
 
 
-
 /* Texture environment color
  */
 #define RGB_ZERO(c)   (((c) & 0xffffff) == 0x000000)
@@ -90,65 +101,59 @@ typedef void (*mga_point_func)( mgaContextPtr, mgaVertex * );
 #define RGBA_EQUAL(c) ((c) == PACK_COLOR_8888( (c) & 0xff, (c) & 0xff, \
                                                (c) & 0xff, (c) & 0xff ))
 
-struct mga_texture_object_s;
 struct mga_screen_private_s;
 
 #define G200_TEX_MAXLEVELS 5
 #define G400_TEX_MAXLEVELS 11
 
+/* 3D state, see drm_mga_pkt_context */
+typedef struct {
+   unsigned int maccess;
+   unsigned int plnwt;
+   unsigned int dwgctl;
+   unsigned int alphactrl;
+   unsigned int fogcolor;
+   unsigned int wflag;
+   unsigned int tdualstage0;
+   unsigned int tdualstage1;
+   unsigned int fcol;
+   unsigned int stencil;
+   unsigned int stencilctl;
+} mga_context_regs_t;
+
+/* Texture unit state, see drm_mga_pkt_texture */
+typedef struct {
+   unsigned int texctl;
+   unsigned int texctl2;
+   unsigned int texfilter;
+   unsigned int texbordercol;
+   unsigned int texorg;
+   unsigned int texorg1;
+   unsigned int texorg2;
+   unsigned int texorg3;
+   unsigned int texorg4;
+   unsigned int texwidth;
+   unsigned int texheight;
+} mga_texture_regs_t;
+
 typedef struct mga_texture_object_s
 {
-   driTextureObject   base;
+   struct gl_texture_object base;
 
-   /* The G200 only has the ability to use 5 mipmap levels (including the
-    * base level).  The G400 does not have this restriction, but it still
-    * only has 5 offset pointers in the hardware.  The trick on the G400 is
-    * upto the first 4 offset pointers point to mipmap levels.  The last
-    * offset pointer tells how large the preceeding mipmap is.  This value is
-    * then used to determine where the remaining mipmaps are.
-    * 
-    * For example, if the first offsets[0] through offsets[2] are used as
-    * pointers, then offset[3] will be the size of the mipmap pointed to by
-    * offsets[2].  So mipmap level 3 will be at (offsets[2]+offsets[3]).  For
-    * each successive mipmap level, offsets[3] is divided by 4 and added to
-    * the previous address.  So mipmap level 4 will be at 
-    * (offsets[2]+offsets[3]+(offsets[3] / 4)).
-    * 
-    * The last pointer is selected by setting TO_texorgoffsetsel in its
-    * pointer.  In the previous example, offset[2] would have
-    * TO_texorgoffsetsel or'ed in before writing it to the hardware.
-    * 
-    * In the current driver all of the mipmaps are packed together linearly
-    * with mipmap level 0.  Therefore offsets[0] points to the base of the
-    * texture (and has TO_texorgoffsetsel or'ed in), and offsets[1] is the
-    * size of the base texture.
-    *
-    * There is a possible optimization available here.  At times the driver
-    * may not be able to allocate a single block of memory for the complete
-    * texture without ejecting some other textures from memory.  It may be
-    * possible to put some of the lower mipmap levels (i.e., the larger
-    * mipmaps) in memory separate from the higher levels.
-    *
-    * The implementation should be fairly obvious, but getting "right" would
-    * likely be non-trivial.  A first allocation for the entire texture would
-    * be attempted with a flag that says "don't eject other textures."  If
-    * that failed, an additional allocation would be attmpted for just the
-    * base map.  The process would repeat with the block of lower maps.  The
-    * tricky parts would be in detecting when some of the levels had been
-    * ejected from texture memory by other textures and preventing the
-    * 4th allocation (for all the smallest mipmap levels) from kicking out
-    * any of the first three.
-    * 
-    * This array holds G400_TEX_MAXLEVELS pointers to remove an if-statement
-    * in a loop in mgaSetTexImages.  Values past G200_TEX_MAXLEVELS are not
-    * used.
+   /* All mipmap levels are packed into one buffer object.  The G200
+    * has five offset pointers, one per level.  The G400 computes the
+    * address of each level from the base address and the size of the
+    * base level (offset selection mode):  texorg points to level 0 with
+    * TO_texorgoffsetsel set and texorg1 holds the size of level 0.
     */
+   struct mga_bo     *bo;
    GLuint             offsets[G400_TEX_MAXLEVELS];
+   GLuint             totalSize;
+   GLint              firstLevel, lastLevel;
+   GLboolean          dirty;		/* system images changed */
+   GLuint             reloc_mask;
 
-   int                texelBytes;
-   GLuint             age;
-
-   drm_mga_texture_regs_t setup;
+   mga_texture_regs_t setup;
 
    /* If one texture dimension wraps with GL_CLAMP and the other with
     * GL_CLAMP_TO_EDGE, we have to fallback to software.  We would also have
@@ -177,11 +182,30 @@ struct mga_hw_state {
    GLuint   alpha_sel;
 };
 
-struct mga_context_t {
+struct mga_renderbuffer {
+   struct swrast_renderbuffer base;
 
-   struct gl_context *glCtx;
-   unsigned int lastStamp;		/* fullscreen breaks dpriv->laststamp,
-					 * need to shadow it here. */
+   struct mga_bo *bo;
+   unsigned int cpp;
+   unsigned int pitch;		/* bytes */
+   __DRIdrawable *dPriv;
+
+   /* Byte order conversion staging of a mapping, see mga_swap.h */
+   GLubyte *map_buffer;
+   GLbitfield map_mode;
+   GLuint map_row, map_rows;
+};
+
+struct mga_framebuffer {
+   struct gl_framebuffer base;
+   struct mga_renderbuffer *color_rb[2];
+   struct mga_renderbuffer *depth_rb;
+};
+
+struct mga_context_t {
+   struct gl_context glCtx;
+   __DRIcontext *driContext;
+   struct mga_screen_private_s *mgaScreen;
 
    /* Hardware state management
     */
@@ -189,22 +213,17 @@ struct mga_context_t {
 
    /* Bookkeeping for texturing
     */
-   unsigned           nr_heaps;
-   driTexHeap       * texture_heaps[ MGA_NR_TEX_HEAPS ];
-   driTextureObject   swapped;
-
    struct mga_texture_object_s *CurrentTexObj[2];
-
 
    /* Map GL texture units onto hardware.
     */
    GLuint tmu_source[2];
-   
+
    int texture_depth;
 
    /* Manage fallbacks
     */
-   GLuint Fallback;  
+   GLuint Fallback;
 
    /* Texture environment color.
     */
@@ -212,110 +231,74 @@ struct mga_context_t {
    GLboolean fcol_used;
    GLboolean force_dualtex;
 
-   /* Rasterization state 
+   /* Rasterization state
     */
-   GLuint SetupNewInputs;
-   GLuint SetupIndex;
    GLuint RenderIndex;
-   
    GLuint hw_primitive;
    GLenum raster_primitive;
    GLenum render_primitive;
 
    GLubyte *verts;
-   GLint vertex_stride_shift;
-   GLuint vertex_format;		
-   GLuint vertex_size;
+   GLuint vertex_format;		/* WARP pipe */
+   GLuint vertex_size;		/* dwords */
+   struct tnl_attr_map vertex_attrs[VERT_ATTRIB_MAX];
+   GLuint vertex_attr_count;
+   GLbitfield64 tnl_index_bitset;
+   GLmatrix ViewportMatrix;
 
-   /* Fallback rasterization functions 
+   /* Fallback rasterization functions
     */
    mga_point_func draw_point;
    mga_line_func draw_line;
    mga_tri_func draw_tri;
 
-
    /* Manage driver and hardware state
     */
-   GLuint        NewGLState; 
+   GLuint        NewGLState;
    GLuint        dirty;
-
-   drm_mga_context_regs_t setup;
-
-   GLuint        ClearColor;
-   GLuint        ClearDepth;
+   mga_context_regs_t setup;
    GLuint        poly_stipple;
-   GLfloat       depth_scale;
-
    GLuint        depth_clear_mask;
    GLuint        stencil_clear_mask;
    GLuint        hw_stencil;
    GLuint        haveHwStipple;
-   GLfloat       hw_viewport[16];
 
-   /* Dma buffers
+   /* Current render target
     */
-   drmBufPtr  vertex_dma_buffer;
-   drmBufPtr  iload_buffer;
+   struct mga_renderbuffer *draw_rb;
+   struct mga_renderbuffer *depth_rb;
+   struct drm_mga_pkt_clip clip;
+   GLboolean front_buffer_dirty;
 
-   int64_t swap_ust;
-   int64_t swap_missed_ust;
-
-   GLuint swap_count;
-   GLuint swap_missed_count;
-
-   uint32_t last_frame_fence;
-
-   /* Drawable, cliprect and scissor information
+   /* Vertex data of the next vertex packet
     */
-   int dirty_cliprects;		/* which sets of cliprects are uptodate? */
-   int draw_buffer;		/* which buffer are we rendering to */
-   unsigned int drawOffset;		/* draw buffer address in  space */
-   int readOffset;
-   int drawX, drawY;		/* origin of drawable in draw buffer */
-   int lastX, lastY;		/* detect DSTORG bug */
-   GLuint numClipRects;		/* cliprects for the draw buffer */
-   drm_clip_rect_t *pClipRects;
-   drm_clip_rect_t draw_rect;
-   drm_clip_rect_t scissor_rect;
-   int scissor;
+   GLuint *vb;
+   GLuint vb_used;		/* bytes */
+   GLuint vb_size;		/* bytes */
 
-   drm_clip_rect_t tmp_boxes[2][MGA_NR_SAREA_CLIPRECTS];
+   struct mga_cmdbuf cmdbuf;
 
-
-   /* Texture aging and DMA based aging.
+   /* Referenced by every submission to wait for all rendering, and
+    * alternating per-frame buffers to throttle the command queue
     */
-   unsigned int texAge[MGA_NR_TEX_HEAPS];/* texture LRU age  */
-   unsigned int dirtyAge;		/* buffer age for synchronization */
-
-   GLuint primary_offset;
-
-   /* Mirrors of some DRI state.
-    */
-   drm_context_t hHWContext;
-   drm_hw_lock_t *driHwLock;
-   int driFd;
-   __DRIdrawable *driDrawable;
-   __DRIdrawable *driReadable;
-
-   __DRIscreen *driScreen;
-   struct mga_screen_private_s *mgaScreen;
-   drm_mga_sarea_t *sarea;
+   struct mga_bo *sync_bo;
+   struct mga_bo *throttle_bo[2];
+   unsigned frame;
 
    /* Configuration cache
     */
    driOptionCache optionCache;
 };
 
-#define MGA_CONTEXT(ctx) ((mgaContextPtr)(ctx->DriverCtx))
+#define MGA_CONTEXT(ctx) ((mgaContextPtr)(ctx))
 
+static inline struct mga_renderbuffer *
+mga_renderbuffer(struct gl_renderbuffer *rb)
+{
+   return (struct mga_renderbuffer *) rb;
+}
 
-
-
-/* ================================================================
- * Debugging:
- */
 #define DO_DEBUG		1
-
 #if DO_DEBUG
 extern int MGA_DEBUG;
 #else
@@ -328,7 +311,7 @@ extern int MGA_DEBUG;
 #define DEBUG_VERBOSE_TEXTURE   0x08
 #define DEBUG_VERBOSE_FALLBACK	0x10
 
-static INLINE GLuint mgaPackColor(GLuint cpp,
+static inline GLuint mgaPackColor(GLuint cpp,
                                   GLubyte r, GLubyte g,
                                   GLubyte b, GLubyte a)
 {
@@ -342,13 +325,9 @@ static INLINE GLuint mgaPackColor(GLuint cpp,
    }
 }
 
-
-/*
- * Subpixel offsets for window coordinates:
- */
+/* Pixel center relative to the WARP setup engine */
 #define SUBPIXEL_X (-0.5F)
 #define SUBPIXEL_Y (-0.5F + 0.125)
-
 
 #define MGA_WA_TRIANGLES     0x18000000
 #define MGA_WA_TRISTRIP_T0   0x02010200

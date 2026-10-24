@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -29,25 +30,34 @@
  * \author Keith Whitwell <keith@tungstengraphics.com>
  */
 
+#include <stdbool.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include "drm.h"
-#include "mga_drm.h"
+#include <string.h>
+#include <xf86drm.h>
+
+#include "drm-uapi/mga_drm.h"
 #include "mga_xmesa.h"
+#include "main/api_exec.h"
 #include "main/context.h"
-#include "main/simple_list.h"
-#include "main/imports.h"
+#include "main/extensions.h"
 #include "main/framebuffer.h"
+#include "main/fbobject.h"
+#include "main/state.h"
 #include "main/renderbuffer.h"
+#include "main/version.h"
+#include "main/vtxfmt.h"
+#include "util/u_memory.h"
+#include "util/debug.h"
 
 #include "swrast/swrast.h"
+#include "swrast/s_renderbuffer.h"
 #include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
 #include "vbo/vbo.h"
 
-#include "tnl/t_pipeline.h"
-
 #include "drivers/common/driverfuncs.h"
+#include "drivers/common/meta.h"
 
 #include "mgadd.h"
 #include "mgastate.h"
@@ -56,361 +66,40 @@
 #include "mgaioctl.h"
 #include "mgatris.h"
 #include "mgavb.h"
-#include "mgapixel.h"
-#include "mga_dri.h"
 
 #include "utils.h"
-#include "vblank.h"
-
-#include "drirenderbuffer.h"
 
 #include "GL/internal/dri_interface.h"
 
-#define need_GL_ARB_vertex_array_object
-#define need_GL_ARB_vertex_program
-#define need_GL_EXT_fog_coord
-#define need_GL_EXT_gpu_program_parameters
-#define need_GL_EXT_secondary_color
-#if 0
-#define need_GL_EXT_paletted_texture
-#endif
-#define need_GL_APPLE_vertex_array_object
-#define need_GL_NV_vertex_program
-#include "main/remap_helper.h"
-
 /* MGA configuration
  */
-#include "xmlpool.h"
-
-PUBLIC const char __driConfigOptions[] =
-DRI_CONF_BEGIN
-    DRI_CONF_SECTION_PERFORMANCE
-        DRI_CONF_VBLANK_MODE(DRI_CONF_VBLANK_DEF_INTERVAL_0)
-    DRI_CONF_SECTION_END
+static const driOptionDescription mga_driconf[] = {
     DRI_CONF_SECTION_QUALITY
         DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
         DRI_CONF_COLOR_REDUCTION(DRI_CONF_COLOR_REDUCTION_DITHER)
     DRI_CONF_SECTION_END
-    DRI_CONF_SECTION_SOFTWARE
-        DRI_CONF_ARB_VERTEX_PROGRAM(true)
-        DRI_CONF_NV_VERTEX_PROGRAM(true)
-    DRI_CONF_SECTION_END
     DRI_CONF_SECTION_DEBUG
         DRI_CONF_NO_RAST(false)
     DRI_CONF_SECTION_END
-DRI_CONF_END;
-static const GLuint __driNConfigOptions = 6;
+};
+
+static char *
+mga_driconf_get_xml(const char *driver_name)
+{
+   return driGetOptionsXml(mga_driconf, ARRAY_SIZE(mga_driconf));
+}
+
+static const __DRIconfigOptionsExtension mga_config_options = {
+   .base = { __DRI_CONFIG_OPTIONS, 2 },
+   .xml = NULL,
+   .getXml = mga_driconf_get_xml,
+};
 
 #ifndef MGA_DEBUG
 int MGA_DEBUG = 0;
 #endif
 
-static const __DRIconfig **
-mgaFillInModes( __DRIscreen *psp,
-		unsigned pixel_bits, unsigned depth_bits,
-		unsigned stencil_bits, GLboolean have_back_buffer )
-{
-    __DRIconfig **configs;
-    struct gl_config * m;
-    unsigned depth_buffer_factor;
-    unsigned back_buffer_factor;
-    GLenum fb_format;
-    GLenum fb_type;
-    int i;
-
-    /* GLX_SWAP_COPY_OML is only supported because the MGA driver doesn't
-     * support pageflipping at all.
-     */
-    static const GLenum back_buffer_modes[] = {
-	GLX_NONE, GLX_SWAP_UNDEFINED_OML, GLX_SWAP_COPY_OML
-    };
-
-    uint8_t depth_bits_array[3];
-    uint8_t stencil_bits_array[3];
-    uint8_t msaa_samples_array[1];
-
-
-    depth_bits_array[0] = 0;
-    depth_bits_array[1] = depth_bits;
-    depth_bits_array[2] = depth_bits;
-    
-    /* Just like with the accumulation buffer, always provide some modes
-     * with a stencil buffer.  It will be a sw fallback, but some apps won't
-     * care about that.
-     */
-    stencil_bits_array[0] = 0;
-    stencil_bits_array[1] = 0;
-    stencil_bits_array[2] = (stencil_bits == 0) ? 8 : stencil_bits;
-
-    msaa_samples_array[0] = 0;
-
-    depth_buffer_factor = ((depth_bits != 0) || (stencil_bits != 0)) ? 3 : 1;
-    back_buffer_factor  = (have_back_buffer) ? 2 : 1;
-
-    if ( pixel_bits == 16 ) {
-        fb_format = GL_RGB;
-        fb_type = GL_UNSIGNED_SHORT_5_6_5;
-    }
-    else {
-        fb_format = GL_BGR;
-        fb_type = GL_UNSIGNED_INT_8_8_8_8_REV;
-    }
-
-    configs = driCreateConfigs(fb_format, fb_type,
-			       depth_bits_array, stencil_bits_array,
-			       depth_buffer_factor,
-			       back_buffer_modes, back_buffer_factor,
-                               msaa_samples_array, 1, GL_TRUE);
-    if (configs == NULL) {
-	fprintf( stderr, "[%s:%u] Error creating FBConfig!\n",
-		 __func__, __LINE__ );
-	return NULL;
-    }
-
-   /* Mark the visual as slow if there are "fake" stencil bits.
-    */
-   for (i = 0; configs[i]; i++) {
-      m = &configs[i]->modes;
-      if ((m->stencilBits != 0) && (m->stencilBits != stencil_bits)) {
-         m->visualRating = GLX_SLOW_CONFIG;
-      }
-   }
-
-   return (const __DRIconfig **) configs;
-}
-
-const __DRIextension *mgaScreenExtensions[] = {
-    &driReadDrawableExtension,
-    &driSwapControlExtension.base,
-    &driMediaStreamCounterExtension.base,
-    NULL
-};
-
-static GLboolean
-mgaInitDriver(__DRIscreen *sPriv)
-{
-   mgaScreenPrivate *mgaScreen;
-   MGADRIPtr         serverInfo = (MGADRIPtr)sPriv->pDevPriv;
-
-   if (sPriv->devPrivSize != sizeof(MGADRIRec)) {
-      fprintf(stderr,"\nERROR!  sizeof(MGADRIRec) does not match passed size from device driver\n");
-      return GL_FALSE;
-   }
-
-   /* Allocate the private area */
-   mgaScreen = (mgaScreenPrivate *)MALLOC(sizeof(mgaScreenPrivate));
-   if (!mgaScreen) {
-      __driUtilMessage("Couldn't malloc screen struct");
-      return GL_FALSE;
-   }
-
-   mgaScreen->sPriv = sPriv;
-   sPriv->private = (void *)mgaScreen;
-
-   if (sPriv->drm_version.minor >= 1) {
-      int ret;
-      drm_mga_getparam_t gp;
-
-      gp.param = MGA_PARAM_IRQ_NR;
-      gp.value = &mgaScreen->irq;
-      mgaScreen->irq = 0;
-
-      ret = drmCommandWriteRead( sPriv->fd, DRM_MGA_GETPARAM,
-				    &gp, sizeof(gp));
-      if (ret) {
-	    fprintf(stderr, "drmMgaGetParam (MGA_PARAM_IRQ_NR): %d\n", ret);
-	    FREE(mgaScreen);
-	    sPriv->private = NULL;
-	    return GL_FALSE;
-      }
-   }
-
-   sPriv->extensions = mgaScreenExtensions;
-
-   if (serverInfo->chipset != MGA_CARD_TYPE_G200 &&
-       serverInfo->chipset != MGA_CARD_TYPE_G400) {
-      FREE(mgaScreen);
-      sPriv->private = NULL;
-      __driUtilMessage("Unrecognized chipset");
-      return GL_FALSE;
-   }
-
-
-   mgaScreen->chipset = serverInfo->chipset;
-   mgaScreen->cpp = serverInfo->cpp;
-
-   mgaScreen->agpMode = serverInfo->agpMode;
-
-   mgaScreen->frontPitch = serverInfo->frontPitch;
-   mgaScreen->frontOffset = serverInfo->frontOffset;
-   mgaScreen->backOffset = serverInfo->backOffset;
-   mgaScreen->backPitch  =  serverInfo->backPitch;
-   mgaScreen->depthOffset = serverInfo->depthOffset;
-   mgaScreen->depthPitch  =  serverInfo->depthPitch;
-
-
-   /* The only reason that the MMIO region needs to be accessable and the
-    * primary DMA region base address needs to be known is so that the driver
-    * can busy wait for certain DMA operations to complete (see
-    * mgaWaitForFrameCompletion in mgaioctl.c).
-    *
-    * Starting with MGA DRM version 3.2, these are completely unneeded as
-    * there is a new, in-kernel mechanism for handling the wait.
-    */
-
-   if (mgaScreen->sPriv->drm_version.minor < 2) {
-      mgaScreen->mmio.handle = serverInfo->registers.handle;
-      mgaScreen->mmio.size = serverInfo->registers.size;
-      if ( drmMap( sPriv->fd,
-		   mgaScreen->mmio.handle, mgaScreen->mmio.size,
-		   &mgaScreen->mmio.map ) < 0 ) {
-	 FREE( mgaScreen );
-	 sPriv->private = NULL;
-	 __driUtilMessage( "Couldn't map MMIO registers" );
-	 return GL_FALSE;
-      }
-
-      mgaScreen->primary.handle = serverInfo->primary.handle;
-      mgaScreen->primary.size = serverInfo->primary.size;
-   }
-   else {
-      (void) memset( & mgaScreen->primary, 0, sizeof( mgaScreen->primary ) );
-      (void) memset( & mgaScreen->mmio, 0, sizeof( mgaScreen->mmio ) );
-   }
-
-   mgaScreen->textureOffset[MGA_CARD_HEAP] = serverInfo->textureOffset;
-   mgaScreen->textureOffset[MGA_AGP_HEAP] = (serverInfo->agpTextureOffset |
-					     PDEA_pagpxfer_enable | 1);
-
-   mgaScreen->textureSize[MGA_CARD_HEAP] = serverInfo->textureSize;
-   mgaScreen->textureSize[MGA_AGP_HEAP] = serverInfo->agpTextureSize;
-
-   
-   /* The texVirtual array stores the base addresses in the CPU's address
-    * space of the texture memory pools.  The base address of the on-card
-    * memory pool is calculated as an offset of the base of video memory.  The
-    * AGP texture pool has to be mapped into the processes address space by
-    * the DRM. 
-    */
-
-   mgaScreen->texVirtual[MGA_CARD_HEAP] = (char *)(mgaScreen->sPriv->pFB +
-					   serverInfo->textureOffset);
-
-   if ( serverInfo->agpTextureSize > 0 ) {
-      if (drmMap(sPriv->fd, serverInfo->agpTextureOffset,
-		 serverInfo->agpTextureSize,
-		 (drmAddress *)&mgaScreen->texVirtual[MGA_AGP_HEAP]) != 0) {
-	 FREE(mgaScreen);
-	 sPriv->private = NULL;
-	 __driUtilMessage("Couldn't map agptexture region");
-	 return GL_FALSE;
-      }
-   }
-
-
-   /* For calculating setupdma addresses.
-    */
-
-   mgaScreen->bufs = drmMapBufs(sPriv->fd);
-   if (!mgaScreen->bufs) {
-      FREE(mgaScreen);
-      sPriv->private = NULL;
-      __driUtilMessage("Couldn't map dma buffers");
-      return GL_FALSE;
-   }
-   mgaScreen->sarea_priv_offset = serverInfo->sarea_priv_offset;
-
-   /* parse information in __driConfigOptions */
-   driParseOptionInfo (&mgaScreen->optionCache,
-		       __driConfigOptions, __driNConfigOptions);
-
-   return GL_TRUE;
-}
-
-
-static void
-mgaDestroyScreen(__DRIscreen *sPriv)
-{
-   mgaScreenPrivate *mgaScreen = (mgaScreenPrivate *) sPriv->private;
-
-   if (MGA_DEBUG&DEBUG_VERBOSE_DRI)
-      fprintf(stderr, "mgaDestroyScreen\n");
-
-   drmUnmapBufs(mgaScreen->bufs);
-
-
-   /* free all option information */
-   driDestroyOptionInfo (&mgaScreen->optionCache);
-
-   FREE(mgaScreen);
-   sPriv->private = NULL;
-}
-
-
-extern const struct tnl_pipeline_stage _mga_render_stage;
-
-static const struct tnl_pipeline_stage *mga_pipeline[] = {
-   &_tnl_vertex_transform_stage, 
-   &_tnl_normal_transform_stage, 
-   &_tnl_lighting_stage,	
-   &_tnl_fog_coordinate_stage,
-   &_tnl_texgen_stage, 
-   &_tnl_texture_transform_stage, 
-   &_tnl_vertex_program_stage,
-
-				/* REMOVE: point attenuation stage */
-#if 0
-   &_mga_render_stage,		/* ADD: unclipped rastersetup-to-dma */
-                                /* Need new ioctl for wacceptseq */
-#endif
-   &_tnl_render_stage,		
-   0,
-};
-
-
-static const struct dri_extension g400_extensions[] =
-{
-   { "GL_ARB_multitexture",           NULL },
-   { "GL_ARB_texture_env_add",        NULL },
-   { "GL_ARB_texture_env_combine",    NULL },
-   { "GL_ARB_texture_env_crossbar",   NULL },
-   { "GL_EXT_texture_env_combine",    NULL },
-   { "GL_EXT_texture_edge_clamp",     NULL },
-   { "GL_ATI_texture_env_combine3",   NULL },
-   { NULL,                            NULL }
-};
-
-static const struct dri_extension card_extensions[] =
-{
-   { "GL_ARB_texture_rectangle",      NULL },
-   { "GL_ARB_vertex_array_object",    GL_ARB_vertex_array_object_functions },
-   { "GL_EXT_blend_logic_op",         NULL },
-   { "GL_EXT_fog_coord",              GL_EXT_fog_coord_functions },
-   /* paletted_textures currently doesn't work, but we could fix them later */
-#if defined( need_GL_EXT_paletted_texture )
-   { "GL_EXT_shared_texture_palette", NULL },
-   { "GL_EXT_paletted_texture",       GL_EXT_paletted_texture_functions },
-#endif
-   { "GL_EXT_secondary_color",        GL_EXT_secondary_color_functions },
-   { "GL_EXT_stencil_wrap",           NULL },
-   { "GL_APPLE_vertex_array_object",  GL_APPLE_vertex_array_object_functions },
-   { "GL_MESA_ycbcr_texture",         NULL },
-   { NULL,                            NULL }
-};
-
-static const struct dri_extension ARB_vp_extensions[] = {
-   { "GL_ARB_vertex_program",         GL_ARB_vertex_program_functions },
-   { "GL_EXT_gpu_program_parameters", GL_EXT_gpu_program_parameters_functions },
-   { NULL,                            NULL }
-};
-
-static const struct dri_extension NV_vp_extensions[] = {
-   { "GL_NV_vertex_program",          GL_NV_vertex_program_functions },
-   { "GL_NV_vertex_program1_1",       NULL },
-   { NULL,                            NULL }
-};
-
-static const struct dri_debug_control debug_control[] =
+static const struct debug_control debug_control[] =
 {
     { "fall",  DEBUG_VERBOSE_FALLBACK },
     { "tex",   DEBUG_VERBOSE_TEXTURE },
@@ -421,111 +110,325 @@ static const struct dri_debug_control debug_control[] =
 };
 
 
+static int
+mgaGetParam( int fd, uint32_t param, uint64_t *value )
+{
+   struct drm_mga_getparam gp;
+   int ret;
+
+   memset( &gp, 0, sizeof(gp) );
+   gp.param = param;
+   ret = drmCommandWriteRead( fd, DRM_MGA_GETPARAM, &gp, sizeof(gp) );
+   if (ret == 0)
+      *value = gp.value;
+   return ret;
+}
+
+
+static const __DRIconfig **
+mgaFillInModes( void )
+{
+   static const mesa_format formats[3] = {
+      MESA_FORMAT_B5G6R5_UNORM,
+      MESA_FORMAT_B8G8R8X8_UNORM,
+      MESA_FORMAT_B8G8R8A8_UNORM
+   };
+   /* GLX_SWAP_COPY_OML is not supported, the window system may flip. */
+   static const GLenum back_buffer_modes[] = {
+      __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
+   };
+   /* Depth buffers match the color depth like on the DRI1 driver */
+   static const uint8_t depth16[] = { 0, 16 }, stencil16[] = { 0, 0 };
+   static const uint8_t depth32[] = { 0, 24, 24 }, stencil32[] = { 0, 0, 8 };
+   uint8_t msaa_samples_array[1] = { 0 };
+   __DRIconfig **configs = NULL;
+   unsigned i;
+
+   for (i = 0; i < ARRAY_SIZE(formats); i++) {
+      const GLboolean is16 = formats[i] == MESA_FORMAT_B5G6R5_UNORM;
+      __DRIconfig **new_configs;
+
+      new_configs = driCreateConfigs(formats[i],
+				     is16 ? depth16 : depth32,
+				     is16 ? stencil16 : stencil32,
+				     is16 ? ARRAY_SIZE(depth16) : ARRAY_SIZE(depth32),
+				     back_buffer_modes,
+				     ARRAY_SIZE(back_buffer_modes),
+				     msaa_samples_array,
+				     ARRAY_SIZE(msaa_samples_array),
+				     GL_TRUE, GL_FALSE);
+      configs = driConcatConfigs(configs, new_configs);
+   }
+
+   if (configs == NULL)
+      fprintf( stderr, "[%s:%u] Error creating FBConfig!\n",
+	       __func__, __LINE__ );
+
+   return (const __DRIconfig **) configs;
+}
+
+
+static void
+mgaDRI2Flush( __DRIdrawable *drawable )
+{
+   mgaContextPtr mmesa;
+
+   if (!drawable->driContextPriv || !drawable->driContextPriv->driverPrivate)
+      return;
+
+   mmesa = (mgaContextPtr) drawable->driContextPriv->driverPrivate;
+   mgaFlushFrame( mmesa );
+   mmesa->glCtx.Driver.Flush( &mmesa->glCtx, 0 );
+}
+
+static const struct __DRI2flushExtensionRec mgaFlushExtension = {
+   .base = { __DRI2_FLUSH, 3 },
+
+   .flush               = mgaDRI2Flush,
+   .invalidate          = dri2InvalidateDrawable,
+};
+
+
+static int
+mgaQueryRendererInteger( __DRIscreen *psp, int param, unsigned int *value )
+{
+   mgaScreenPrivate *screen = (mgaScreenPrivate *) psp->driverPrivate;
+
+   switch (param) {
+   case __DRI2_RENDERER_VENDOR_ID:
+      value[0] = 0x102b;
+      return 0;
+   case __DRI2_RENDERER_DEVICE_ID:
+      value[0] = 0xffffffff;
+      return 0;
+   case __DRI2_RENDERER_ACCELERATED:
+      value[0] = 1;
+      return 0;
+   case __DRI2_RENDERER_VIDEO_MEMORY:
+      value[0] = screen->vram_size >> 20;
+      return 0;
+   case __DRI2_RENDERER_UNIFIED_MEMORY_ARCHITECTURE:
+      value[0] = 0;
+      return 0;
+   default:
+      return driQueryRendererIntegerCommon( psp, param, value );
+   }
+}
+
+static int
+mgaQueryRendererString( __DRIscreen *psp, int param, const char **value )
+{
+   mgaScreenPrivate *screen = (mgaScreenPrivate *) psp->driverPrivate;
+
+   switch (param) {
+   case __DRI2_RENDERER_VENDOR_ID:
+      value[0] = "VA Linux Systems Inc.";
+      return 0;
+   case __DRI2_RENDERER_DEVICE_ID:
+      value[0] = mgaGetRendererString( screen );
+      return 0;
+   default:
+      return -1;
+   }
+}
+
+static const __DRI2rendererQueryExtension mgaRendererQueryExtension = {
+   .base = { __DRI2_RENDERER_QUERY, 1 },
+
+   .queryInteger        = mgaQueryRendererInteger,
+   .queryString         = mgaQueryRendererString
+};
+
+
+static const __DRIextension *mgaScreenExtensions[] = {
+    &dri2ConfigQueryExtension.base,
+    &mgaFlushExtension.base,
+    &mgaRendererQueryExtension.base,
+    &dri2NoErrorExtension.base,
+    NULL
+};
+
+
+static void
+mgaDestroyScreen( __DRIscreen *sPriv )
+{
+   mgaScreenPrivate *mgaScreen = (mgaScreenPrivate *) sPriv->driverPrivate;
+
+   if (MGA_DEBUG&DEBUG_VERBOSE_DRI)
+      fprintf(stderr, "mgaDestroyScreen\n");
+
+   if (!mgaScreen)
+      return;
+
+   mga_bo_manager_fini( &mgaScreen->bom );
+
+   /* free all option information */
+   driDestroyOptionInfo( &mgaScreen->optionCache );
+
+   free( mgaScreen );
+   sPriv->driverPrivate = NULL;
+}
+
+
+/**
+ * This is the driver specific part of the createNewScreen entry point.
+ *
+ * \return the struct gl_config supported by this driver
+ */
+static const __DRIconfig **
+mgaInitScreen( __DRIscreen *sPriv )
+{
+   mgaScreenPrivate *mgaScreen;
+   uint64_t value;
+
+#if DO_DEBUG
+   MGA_DEBUG = parse_debug_string( getenv( "MGA_DEBUG" ), debug_control );
+#endif
+
+   mgaScreen = calloc( 1, sizeof(*mgaScreen) );
+   if (!mgaScreen)
+      return NULL;
+
+   mgaScreen->sPriv = sPriv;
+   sPriv->driverPrivate = mgaScreen;
+
+   if (mgaGetParam( sPriv->fd, MGA_PARAM_CARD_TYPE, &value )) {
+      fprintf( stderr, "mga: kernel driver without DRI2 support\n" );
+      goto fail;
+   }
+   mgaScreen->chipset = value;
+
+   if (mgaScreen->chipset != MGA_CARD_TYPE_G200 &&
+       mgaScreen->chipset != MGA_CARD_TYPE_G400 &&
+       mgaScreen->chipset != MGA_CARD_TYPE_G450 &&
+       mgaScreen->chipset != MGA_CARD_TYPE_G550) {
+      fprintf( stderr, "mga: unrecognized chipset %d\n", mgaScreen->chipset );
+      goto fail;
+   }
+
+   if (mgaGetParam( sPriv->fd, MGA_PARAM_VRAM_SIZE, &mgaScreen->vram_size ) ||
+       mgaGetParam( sPriv->fd, MGA_PARAM_VERTEX_MAX, &value ))
+      goto fail;
+   mgaScreen->vertex_max = value & ~3;
+
+   if (mgaGetParam( sPriv->fd, MGA_PARAM_SGRAM, &value ) == 0)
+      mgaScreen->sgram = value != 0;
+
+   if (mgaGetParam( sPriv->fd, MGA_PARAM_AGP_SIZE, &value ) == 0)
+      mgaScreen->agp_size = value;
+
+   if (mgaGetParam( sPriv->fd, MGA_PARAM_APERTURE_SWAP, &value ) == 0)
+      mgaScreen->aperture_swap = value;
+
+   if (!mga_bo_manager_init( &mgaScreen->bom, sPriv->fd ))
+      goto fail;
+
+   /* parse information in __driConfigOptions */
+   driParseOptionInfo( &mgaScreen->optionCache, mga_driconf,
+		       ARRAY_SIZE(mga_driconf) );
+
+   sPriv->extensions = mgaScreenExtensions;
+   sPriv->max_gl_compat_version = 13;
+
+   return mgaFillInModes();
+
+fail:
+   free( mgaScreen );
+   sPriv->driverPrivate = NULL;
+   return NULL;
+}
+
+
 static GLboolean
 mgaCreateContext( gl_api api,
 		  const struct gl_config *mesaVis,
-                  __DRIcontext *driContextPriv,
-                  void *sharedContextPrivate )
+		  __DRIcontext *driContextPriv,
+		  const struct __DriverContextConfig *ctx_config,
+		  unsigned *error,
+		  void *sharedContextPrivate )
 {
-   int i;
-   unsigned   maxlevels;
    struct gl_context *ctx, *shareCtx;
    mgaContextPtr mmesa;
    __DRIscreen *sPriv = driContextPriv->driScreenPriv;
-   mgaScreenPrivate *mgaScreen = (mgaScreenPrivate *)sPriv->private;
-   drm_mga_sarea_t *saPriv = (drm_mga_sarea_t *)(((char*)sPriv->pSAREA)+
-					      mgaScreen->sarea_priv_offset);
+   mgaScreenPrivate *mgaScreen = (mgaScreenPrivate *)sPriv->driverPrivate;
    struct dd_function_table functions;
 
    if (MGA_DEBUG&DEBUG_VERBOSE_DRI)
       fprintf(stderr, "mgaCreateContext\n");
 
-   /* allocate mga context */
-   mmesa = (mgaContextPtr) CALLOC(sizeof(mgaContext));
-   if (!mmesa) {
+   if (ctx_config->flags & ~(__DRI_CTX_FLAG_DEBUG | __DRI_CTX_FLAG_NO_ERROR)) {
+      *error = __DRI_CTX_ERROR_UNKNOWN_FLAG;
       return GL_FALSE;
    }
 
-   /* Init default driver functions then plug in our Radeon-specific functions
+   if (ctx_config->attribute_mask) {
+      *error = __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE;
+      return GL_FALSE;
+   }
+
+   /* allocate mga context */
+   mmesa = align_calloc( sizeof(*mmesa), 16 );
+   if (!mmesa) {
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
+      return GL_FALSE;
+   }
+
+   mmesa->mgaScreen = mgaScreen;
+   mmesa->driContext = driContextPriv;
+
+   /* Parse configuration files */
+   driParseConfigFiles( &mmesa->optionCache, &mgaScreen->optionCache,
+			sPriv->myNum, "mga", NULL, NULL, NULL, 0, NULL, 0 );
+
+   /* Init default driver functions then plug in our MGA-specific functions
     * (the texture functions are especially important)
     */
    _mesa_init_driver_functions( &functions );
+   _tnl_init_driver_draw_function( &functions );
    mgaInitDriverFuncs( &functions );
    mgaInitTextureFuncs( &functions );
    mgaInitIoctlFuncs( &functions );
+   mgaInitRenderbufferFuncs( &functions );
 
    /* Allocate the Mesa context */
    if (sharedContextPrivate)
-      shareCtx = ((mgaContextPtr) sharedContextPrivate)->glCtx;
-   else 
+      shareCtx = &((mgaContextPtr) sharedContextPrivate)->glCtx;
+   else
       shareCtx = NULL;
-   mmesa->glCtx = _mesa_create_context(API_OPENGL, mesaVis, shareCtx,
-                                       &functions, (void *) mmesa);
-   if (!mmesa->glCtx) {
-      FREE(mmesa);
+
+   if (!_mesa_initialize_context( &mmesa->glCtx, api, mesaVis, shareCtx,
+				  &functions )) {
+      driDestroyOptionCache( &mmesa->optionCache );
+      align_free( mmesa );
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
       return GL_FALSE;
    }
+
+   ctx = &mmesa->glCtx;
    driContextPriv->driverPrivate = mmesa;
+   driContextSetFlags( ctx, ctx_config->flags );
 
-   /* Init mga state */
-   mmesa->hHWContext = driContextPriv->hHWContext;
-   mmesa->driFd = sPriv->fd;
-   mmesa->driHwLock = &sPriv->pSAREA->lock;
-
-   mmesa->mgaScreen = mgaScreen;
-   mmesa->driScreen = sPriv;
-   mmesa->sarea = (void *)saPriv;
-
-   /* Parse configuration files */
-   driParseConfigFiles (&mmesa->optionCache, &mgaScreen->optionCache,
-                        sPriv->myNum, "mga");
-
-   (void) memset( mmesa->texture_heaps, 0, sizeof( mmesa->texture_heaps ) );
-   make_empty_list( & mmesa->swapped );
-
-   mmesa->nr_heaps = mgaScreen->texVirtual[MGA_AGP_HEAP] ? 2 : 1;
-   for ( i = 0 ; i < mmesa->nr_heaps ; i++ ) {
-      mmesa->texture_heaps[i] = driCreateTextureHeap( i, mmesa,
-	    mgaScreen->textureSize[i],
-	    6,
-	    MGA_NR_TEX_REGIONS,
-	    (drmTextureRegionPtr)mmesa->sarea->texList[i],
-	    &mmesa->sarea->texAge[i],
-	    &mmesa->swapped,
-	    sizeof( mgaTextureObject_t ),
-	    (destroy_texture_object_t *) mgaDestroyTexObj );
-   }
+   _mesa_meta_init( ctx );
 
    /* Set the maximum texture size small enough that we can guarentee
     * that both texture units can bind a maximal texture and have them
     * on the card at once.
     */
-   ctx = mmesa->glCtx;
    if ( mgaScreen->chipset == MGA_CARD_TYPE_G200 ) {
       ctx->Const.MaxTextureUnits = 1;
-      ctx->Const.MaxTextureImageUnits = 1;
-      ctx->Const.MaxTextureCoordUnits = 1;
-      maxlevels = G200_TEX_MAXLEVELS;
-
    }
    else {
       ctx->Const.MaxTextureUnits = 2;
-      ctx->Const.MaxTextureImageUnits = 2;
-      ctx->Const.MaxTextureCoordUnits = 2;
-      maxlevels = G400_TEX_MAXLEVELS;
    }
+   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits =
+      ctx->Const.MaxTextureUnits;
+   ctx->Const.MaxTextureCoordUnits = ctx->Const.MaxTextureUnits;
+   ctx->Const.MaxCombinedTextureImageUnits = ctx->Const.MaxTextureUnits;
 
-   driCalculateMaxTextureLevels( mmesa->texture_heaps,
-				 mmesa->nr_heaps,
-				 & ctx->Const,
-				 4,
-				 11, /* max 2D texture size is 2048x2048 */
-				 0,  /* 3D textures unsupported. */
-				 0,  /* cube textures unsupported. */
-				 11, /* max texture rect size is 2048x2048 */
-				 maxlevels,
-				 GL_FALSE,
-				 0 );
+   ctx->Const.MaxTextureSize = 2048;
+   ctx->Const.MaxTextureRectSize = 2048;
+   ctx->Const.Max3DTextureLevels = 9;
+   ctx->Const.StripTextureBorder = GL_TRUE;
 
    ctx->Const.MinLineWidth = 1.0;
    ctx->Const.MinLineWidthAA = 1.0;
@@ -534,6 +437,8 @@ mgaCreateContext( gl_api api,
    ctx->Const.LineWidthGranularity = 1.0;
 
    ctx->Const.MaxDrawBuffers = 1;
+   ctx->Const.MaxColorAttachments = 1;
+   ctx->Const.MaxRenderbufferSize = 2048;
 
    mmesa->texture_depth = driQueryOptioni (&mmesa->optionCache,
 					   "texture_depth");
@@ -543,51 +448,37 @@ mgaCreateContext( gl_api api,
    mmesa->hw_stencil = mesaVis->stencilBits && mesaVis->depthBits == 24;
 
    switch (mesaVis->depthBits) {
-   case 16: 
-      mmesa->depth_scale = 1.0/(GLdouble)0xffff; 
-      mmesa->depth_clear_mask = ~0;
-      mmesa->ClearDepth = 0xffff;
+   case 16:
+      mmesa->depth_clear_mask = 0xffff;
       break;
    case 24:
-      mmesa->depth_scale = 1.0/(GLdouble)0xffffff;
       if (mmesa->hw_stencil) {
 	 mmesa->depth_clear_mask = 0xffffff00;
 	 mmesa->stencil_clear_mask = 0x000000ff;
       } else
 	 mmesa->depth_clear_mask = ~0;
-      mmesa->ClearDepth = 0xffffff00;
       break;
-   case 32:
-      mmesa->depth_scale = 1.0/(GLdouble)0xffffffff;
+   default:
       mmesa->depth_clear_mask = ~0;
-      mmesa->ClearDepth = 0xffffffff;
       break;
    };
 
    mmesa->haveHwStipple = GL_FALSE;
    mmesa->RenderIndex = -1;		/* impossible value */
-   mmesa->dirty = ~0;
-   mmesa->vertex_format = 0;   
+   mmesa->dirty = MGA_UPLOAD_ALL;
    mmesa->CurrentTexObj[0] = 0;
    mmesa->CurrentTexObj[1] = 0;
    mmesa->tmu_source[0] = 0;
    mmesa->tmu_source[1] = 1;
 
-   mmesa->texAge[0] = 0;
-   mmesa->texAge[1] = 0;
-   
+   _math_matrix_ctr( &mmesa->ViewportMatrix );
+
    /* Initialize the software rasterizer and helper modules.
     */
    _swrast_CreateContext( ctx );
-   _vbo_CreateContext( ctx );
+   _vbo_CreateContext( ctx, false );
    _tnl_CreateContext( ctx );
-   
    _swsetup_CreateContext( ctx );
-
-   /* Install the customized pipeline:
-    */
-   _tnl_destroy_pipeline( ctx );
-   _tnl_install_pipeline( ctx, mga_pipeline );
 
    /* Configure swrast and T&L to match hardware characteristics:
     */
@@ -596,97 +487,114 @@ mgaCreateContext( gl_api api,
    _tnl_allow_pixel_fog( ctx, GL_FALSE );
    _tnl_allow_vertex_fog( ctx, GL_TRUE );
 
-   mmesa->primary_offset = mmesa->mgaScreen->primary.handle;
+   ctx->Extensions.MESA_ycbcr_texture = true;
+   ctx->Extensions.NV_texture_rectangle = true;
 
-   ctx->DriverCtx = (void *) mmesa;
-   mmesa->glCtx = ctx;
-
-   driInitExtensions( ctx, card_extensions, GL_FALSE );
-
-   if (MGA_IS_G400(MGA_CONTEXT(ctx))) {
-      driInitExtensions( ctx, g400_extensions, GL_FALSE );
+   if (MGA_IS_G400(mmesa)) {
+      ctx->Extensions.ARB_texture_env_combine = true;
+      ctx->Extensions.ARB_texture_env_crossbar = true;
+      ctx->Extensions.ATI_texture_env_combine3 = true;
    }
 
-   if ( driQueryOptionb( &mmesa->optionCache, "arb_vertex_program" ) ) {
-      driInitExtensions(ctx, ARB_vp_extensions, GL_FALSE);
-   }
-   
-   if ( driQueryOptionb( &mmesa->optionCache, "nv_vertex_program" ) ) {
-      driInitExtensions( ctx, NV_vp_extensions, GL_FALSE );
-   }
-
-	
-   /* XXX these should really go right after _mesa_init_driver_functions() */
    mgaDDInitStateFuncs( ctx );
    mgaDDInitSpanFuncs( ctx );
-   mgaDDInitPixelFuncs( ctx );
    mgaDDInitTriFuncs( ctx );
 
    mgaInitVB( ctx );
    mgaInitState( mmesa );
 
-   driContextPriv->driverPrivate = (void *) mmesa;
-
-#if DO_DEBUG
-   MGA_DEBUG = driParseDebugString( getenv( "MGA_DEBUG" ),
-				    debug_control );
-#endif
-
-   (*sPriv->systemTime->getUST)( & mmesa->swap_ust );
+   mga_cmdbuf_init( &mmesa->cmdbuf );
+   mmesa->vb_size = mgaScreen->vertex_max;
+   mmesa->vb = malloc( mmesa->vb_size );
+   mmesa->sync_bo = mga_bo_create( &mgaScreen->bom, 4096,
+				   MGA_GEM_DOMAIN_VRAM );
+   if (!mmesa->vb || !mmesa->sync_bo) {
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
+      goto fail;
+   }
 
    if (driQueryOptionb(&mmesa->optionCache, "no_rast")) {
       fprintf(stderr, "disabling 3D acceleration\n");
-      FALLBACK(mmesa->glCtx, MGA_FALLBACK_DISABLE, 1);
+      FALLBACK(ctx, MGA_FALLBACK_DISABLE, 1);
    }
 
+   _mesa_override_extensions( ctx );
+   _mesa_compute_version( ctx );
+   if (ctx->Version < ctx_config->major_version * 10 +
+		      ctx_config->minor_version) {
+      *error = __DRI_CTX_ERROR_BAD_VERSION;
+      goto fail;
+   }
+
+   /* Exec table initialization requires the version to be computed */
+   _mesa_initialize_dispatch_tables( ctx );
+   _mesa_initialize_vbo_vtxfmt( ctx );
+
+   *error = __DRI_CTX_ERROR_SUCCESS;
    return GL_TRUE;
+
+fail:
+   driContextPriv->driverPrivate = NULL;
+   _swsetup_DestroyContext( ctx );
+   _tnl_DestroyContext( ctx );
+   _vbo_DestroyContext( ctx );
+   _swrast_DestroyContext( ctx );
+   _mesa_meta_free( ctx );
+   _mesa_free_context_data( ctx, true );
+   mga_bo_unref( mmesa->sync_bo );
+   mga_cmdbuf_fini( &mmesa->cmdbuf );
+   free( mmesa->vb );
+   driDestroyOptionCache( &mmesa->optionCache );
+   align_free( mmesa );
+   return GL_FALSE;
 }
 
 static void
-mgaDestroyContext(__DRIcontext *driContextPriv)
+mgaDestroyContext( __DRIcontext *driContextPriv )
 {
    mgaContextPtr mmesa = (mgaContextPtr) driContextPriv->driverPrivate;
+   GET_CURRENT_CONTEXT(cur);
+   struct gl_context *ctx;
+   unsigned i;
 
    if (MGA_DEBUG&DEBUG_VERBOSE_DRI)
       fprintf( stderr, "[%s:%d] mgaDestroyContext start\n",
 	       __FILE__, __LINE__ );
 
    assert(mmesa); /* should never be null */
-   if (mmesa) {
-      GLboolean   release_texture_heaps;
+   if (!mmesa)
+      return;
 
+   ctx = &mmesa->glCtx;
 
-      release_texture_heaps = (mmesa->glCtx->Shared->RefCount == 1);
-      _swsetup_DestroyContext( mmesa->glCtx );
-      _tnl_DestroyContext( mmesa->glCtx );
-      _vbo_DestroyContext( mmesa->glCtx );
-      _swrast_DestroyContext( mmesa->glCtx );
+   mgaFlushCmdBuf( mmesa );
 
-      mgaFreeVB( mmesa->glCtx );
+   _mesa_meta_free( ctx );
 
-      /* free the Mesa context */
-      mmesa->glCtx->DriverCtx = NULL;
-      _mesa_destroy_context(mmesa->glCtx);
-       
-      if ( release_texture_heaps ) {
-         /* This share group is about to go away, free our private
-          * texture object data.
-          */
-         int i;
+   if (cur == ctx)
+      _mesa_make_current( NULL, NULL, NULL );
 
-         for ( i = 0 ; i < mmesa->nr_heaps ; i++ ) {
-	    driDestroyTextureHeap( mmesa->texture_heaps[ i ] );
-	    mmesa->texture_heaps[ i ] = NULL;
-         }
+   _swsetup_DestroyContext( ctx );
+   _tnl_DestroyContext( ctx );
+   _vbo_DestroyContext( ctx );
+   _swrast_DestroyContext( ctx );
 
-	 assert( is_empty_list( & mmesa->swapped ) );
-      }
+   mgaFreeVB( ctx );
 
-      /* free the option cache */
-      driDestroyOptionCache (&mmesa->optionCache);
+   /* free the Mesa context data */
+   _mesa_free_context_data( ctx, true );
 
-      FREE(mmesa);
-   }
+   mga_cmdbuf_fini( &mmesa->cmdbuf );
+   mga_bo_unref( mmesa->sync_bo );
+   for (i = 0; i < 2; i++)
+      mga_bo_unref( mmesa->throttle_bo[i] );
+   free( mmesa->vb );
+
+   /* free the option cache */
+   driDestroyOptionCache( &mmesa->optionCache );
+
+   align_free( mmesa );
+   driContextPriv->driverPrivate = NULL;
 
    if (MGA_DEBUG&DEBUG_VERBOSE_DRI)
       fprintf( stderr, "[%s:%d] mgaDestroyContext done\n",
@@ -694,312 +602,315 @@ mgaDestroyContext(__DRIcontext *driContextPriv)
 }
 
 
+/**
+ * Create the Mesa framebuffer and renderbuffers for a given window/drawable.
+ */
 static GLboolean
 mgaCreateBuffer( __DRIscreen *driScrnPriv,
                  __DRIdrawable *driDrawPriv,
                  const struct gl_config *mesaVis,
                  GLboolean isPixmap )
 {
-   mgaScreenPrivate *screen = (mgaScreenPrivate *) driScrnPriv->private;
+   const GLboolean swStencil = mesaVis->stencilBits > 0 &&
+			       mesaVis->depthBits != 24;
+   struct mga_framebuffer *mfb;
+   mesa_format rgbFormat;
 
-   if (isPixmap) {
+   if (isPixmap)
       return GL_FALSE; /* not implemented */
+
+   mfb = CALLOC_STRUCT( mga_framebuffer );
+   if (!mfb)
+      return GL_FALSE;
+
+   _mesa_initialize_window_framebuffer( &mfb->base, mesaVis );
+
+   if (mesaVis->redBits == 5)
+      rgbFormat = MESA_FORMAT_B5G6R5_UNORM;
+   else if (mesaVis->alphaBits == 0)
+      rgbFormat = MESA_FORMAT_B8G8R8X8_UNORM;
+   else
+      rgbFormat = MESA_FORMAT_B8G8R8A8_UNORM;
+
+   mfb->color_rb[0] = mga_create_renderbuffer( rgbFormat, driDrawPriv );
+   _mesa_attach_and_own_rb( &mfb->base, BUFFER_FRONT_LEFT,
+			    &mfb->color_rb[0]->base.Base );
+
+   if (mesaVis->doubleBufferMode) {
+      mfb->color_rb[1] = mga_create_renderbuffer( rgbFormat, driDrawPriv );
+      _mesa_attach_and_own_rb( &mfb->base, BUFFER_BACK_LEFT,
+			       &mfb->color_rb[1]->base.Base );
    }
-   else {
-      GLboolean swStencil = (mesaVis->stencilBits > 0 && 
-			     mesaVis->depthBits != 24);
 
-#if 0
-      driDrawPriv->driverPrivate = (void *) 
-         _mesa_create_framebuffer(mesaVis,
-                                  GL_FALSE,  /* software depth buffer? */
-                                  swStencil,
-                                  mesaVis->accumRedBits > 0,
-                                  mesaVis->alphaBits > 0 );
-#else
-      struct gl_framebuffer *fb = _mesa_create_framebuffer(mesaVis);
-
-      {
-         driRenderbuffer *frontRb
-            = driNewRenderbuffer(MESA_FORMAT_ARGB8888,
-                                 NULL,
-                                 screen->cpp,
-                                 screen->frontOffset, screen->frontPitch,
-                                 driDrawPriv);
-         mgaSetSpanFunctions(frontRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_FRONT_LEFT, &frontRb->Base);
-      }
-
-      if (mesaVis->doubleBufferMode) {
-         driRenderbuffer *backRb
-            = driNewRenderbuffer(MESA_FORMAT_ARGB8888,
-                                 NULL,
-                                 screen->cpp,
-                                 screen->backOffset, screen->backPitch,
-                                 driDrawPriv);
-         mgaSetSpanFunctions(backRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_BACK_LEFT, &backRb->Base);
-      }
-
-      if (mesaVis->depthBits == 16) {
-         driRenderbuffer *depthRb
-            = driNewRenderbuffer(MESA_FORMAT_Z16,
-                                 NULL,
-                                 screen->cpp,
-                                 screen->depthOffset, screen->depthPitch,
-                                 driDrawPriv);
-         mgaSetSpanFunctions(depthRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-      }
-      else if (mesaVis->depthBits == 24) {
-         /* XXX is this right? */
-         if (mesaVis->stencilBits) {
-            driRenderbuffer *depthRb
-               = driNewRenderbuffer(MESA_FORMAT_Z24_S8,
-                                    NULL,
-                                    screen->cpp,
-                                    screen->depthOffset, screen->depthPitch,
-                                    driDrawPriv);
-            mgaSetSpanFunctions(depthRb, mesaVis);
-            _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-         }
-         else {
-            driRenderbuffer *depthRb
-               = driNewRenderbuffer(MESA_FORMAT_Z32,
-                                    NULL,
-                                    screen->cpp,
-                                    screen->depthOffset, screen->depthPitch,
-                                    driDrawPriv);
-            mgaSetSpanFunctions(depthRb, mesaVis);
-            _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-         }
-      }
-      else if (mesaVis->depthBits == 32) {
-         driRenderbuffer *depthRb
-            = driNewRenderbuffer(MESA_FORMAT_Z32,
-                                 NULL,
-                                 screen->cpp,
-                                 screen->depthOffset, screen->depthPitch,
-                                 driDrawPriv);
-         mgaSetSpanFunctions(depthRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-      }
-
-      if (mesaVis->stencilBits > 0 && !swStencil) {
-         driRenderbuffer *stencilRb
-            = driNewRenderbuffer(MESA_FORMAT_S8,
-                                 NULL,
-                                 screen->cpp,
-                                 screen->depthOffset, screen->depthPitch,
-                                 driDrawPriv);
-         mgaSetSpanFunctions(stencilRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_STENCIL, &stencilRb->Base);
-      }
-
-      _mesa_add_soft_renderbuffers(fb,
-                                   GL_FALSE, /* color */
-                                   GL_FALSE, /* depth */
-                                   swStencil,
-                                   mesaVis->accumRedBits > 0,
-                                   GL_FALSE, /* alpha */
-                                   GL_FALSE /* aux */);
-      driDrawPriv->driverPrivate = (void *) fb;
-#endif
-
-      return (driDrawPriv->driverPrivate != NULL);
+   /* Depth/stencil are allocated by the driver with the color pitch */
+   if (mesaVis->depthBits == 24 && mesaVis->stencilBits == 8) {
+      mfb->depth_rb = mga_create_renderbuffer( MESA_FORMAT_Z24_UNORM_S8_UINT,
+					       driDrawPriv );
+      _mesa_attach_and_own_rb( &mfb->base, BUFFER_DEPTH,
+			       &mfb->depth_rb->base.Base );
+      _mesa_attach_and_reference_rb( &mfb->base, BUFFER_STENCIL,
+				     &mfb->depth_rb->base.Base );
+   } else if (mesaVis->depthBits == 24) {
+      mfb->depth_rb = mga_create_renderbuffer( MESA_FORMAT_Z24_UNORM_X8_UINT,
+					       driDrawPriv );
+      _mesa_attach_and_own_rb( &mfb->base, BUFFER_DEPTH,
+			       &mfb->depth_rb->base.Base );
+   } else if (mesaVis->depthBits == 16) {
+      mfb->depth_rb = mga_create_renderbuffer( MESA_FORMAT_Z_UNORM16,
+					       driDrawPriv );
+      _mesa_attach_and_own_rb( &mfb->base, BUFFER_DEPTH,
+			       &mfb->depth_rb->base.Base );
    }
+
+   _swrast_add_soft_renderbuffers( &mfb->base,
+				   GL_FALSE, /* color */
+				   GL_FALSE, /* depth */
+				   swStencil,
+				   mesaVis->accumRedBits > 0,
+				   GL_FALSE /* alpha */ );
+
+   driDrawPriv->driverPrivate = mfb;
+   return GL_TRUE;
 }
 
 
 static void
-mgaDestroyBuffer(__DRIdrawable *driDrawPriv)
+mgaDestroyBuffer( __DRIdrawable *driDrawPriv )
 {
    _mesa_reference_framebuffer((struct gl_framebuffer **)(&(driDrawPriv->driverPrivate)), NULL);
 }
 
-static void
-mgaSwapBuffers(__DRIdrawable *dPriv)
-{
-   if (dPriv->driContextPriv && dPriv->driContextPriv->driverPrivate) {
-      mgaContextPtr mmesa;
-      struct gl_context *ctx;
-      mmesa = (mgaContextPtr) dPriv->driContextPriv->driverPrivate;
-      ctx = mmesa->glCtx;
 
-      if (ctx->Visual.doubleBufferMode) {
-         _mesa_notifySwapBuffers( ctx );
-         mgaCopyBuffer( dPriv );
-      }
-   } else {
-      /* XXX this shouldn't be an error but we can't handle it for now */
-      _mesa_problem(NULL, "%s: drawable has no context!\n", __FUNCTION__);
-   }
+static unsigned
+mga_bits_per_pixel( const struct mga_renderbuffer *rb )
+{
+   return _mesa_get_format_bytes( rb->base.Base.Format ) * 8;
 }
 
-static GLboolean
-mgaUnbindContext(__DRIcontext *driContextPriv)
-{
-   mgaContextPtr mmesa = (mgaContextPtr) driContextPriv->driverPrivate;
-   if (mmesa)
-      mmesa->dirty = ~0;
-
-   return GL_TRUE;
-}
-
-/* This looks buggy to me - the 'b' variable isn't used anywhere...
- * Hmm - It seems that the drawable is already hooked in to
- * driDrawablePriv.
- *
- * But why are we doing context initialization here???
+/**
+ * Fetch the color buffers from the window system and allocate a depth
+ * buffer with the pitch of the color buffers.
  */
-static GLboolean
-mgaMakeCurrent(__DRIcontext *driContextPriv,
-               __DRIdrawable *driDrawPriv,
-               __DRIdrawable *driReadPriv)
+void
+mga_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
 {
-   if (driContextPriv) {
-      mgaContextPtr mmesa = (mgaContextPtr) driContextPriv->driverPrivate;
+   __DRIscreen *screen = context->driScreenPriv;
+   mgaContextPtr mmesa = (mgaContextPtr) context->driverPrivate;
+   mgaScreenPrivate *mgaScreen = mmesa->mgaScreen;
+   struct mga_framebuffer *mfb = drawable->driverPrivate;
+   struct mga_renderbuffer *crb, *drb = mfb->depth_rb;
+   unsigned int attachments[2 * 2];
+   __DRIbuffer *buffers;
+   int i = 0, count;
 
-      if (mmesa->driDrawable != driDrawPriv) {
-	 if (driDrawPriv->swap_interval == (unsigned)-1) {
-	    driDrawPriv->vblFlags = (mmesa->mgaScreen->irq == 0)
-	       ? VBLANK_FLAG_NO_IRQ
-	       : driGetDefaultVBlankFlags(&mmesa->optionCache);
+   /* Set this up front, so that in case our buffers get invalidated
+    * while we're getting new buffers, we don't clobber the stamp and
+    * thus ignore the invalidate.
+    */
+   drawable->lastStamp = drawable->dri2.stamp;
 
-	    driDrawableInitVBlank( driDrawPriv );
-	 }
+   if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
+       !screen->dri2.loader->getBuffersWithFormat)
+      return;
 
-	 mmesa->driDrawable = driDrawPriv;
-	 mmesa->dirty = ~0; 
-	 mmesa->dirty_cliprects = (MGA_FRONT|MGA_BACK); 
+   FLUSH_BATCH( mmesa );
+
+   if (mfb->color_rb[0] &&
+       (_mesa_is_front_buffer_drawing(&mfb->base) ||
+	_mesa_is_front_buffer_reading(&mfb->base) || !mfb->color_rb[1])) {
+      attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
+      attachments[i++] = mga_bits_per_pixel(mfb->color_rb[0]);
+   }
+
+   if (mfb->color_rb[1]) {
+      attachments[i++] = __DRI_BUFFER_BACK_LEFT;
+      attachments[i++] = mga_bits_per_pixel(mfb->color_rb[1]);
+   }
+
+   buffers = screen->dri2.loader->getBuffersWithFormat(drawable,
+						       &drawable->w,
+						       &drawable->h,
+						       attachments, i / 2,
+						       &count,
+						       drawable->loaderPrivate);
+   if (buffers == NULL)
+      return;
+
+   for (i = 0; i < count; i++) {
+      struct mga_renderbuffer *rb;
+      struct mga_bo *bo;
+
+      switch (buffers[i].attachment) {
+      case __DRI_BUFFER_FRONT_LEFT:
+      case __DRI_BUFFER_FAKE_FRONT_LEFT:
+	 rb = mfb->color_rb[0];
+	 break;
+      case __DRI_BUFFER_BACK_LEFT:
+	 rb = mfb->color_rb[1];
+	 break;
+      default:
+	 fprintf(stderr, "mga: unhandled buffer attachment %d\n",
+		 buffers[i].attachment);
+	 continue;
       }
 
-      mmesa->driReadable = driReadPriv;
+      if (rb == NULL)
+	 continue;
 
-      _mesa_make_current(mmesa->glCtx,
-                         (struct gl_framebuffer *) driDrawPriv->driverPrivate,
-                         (struct gl_framebuffer *) driReadPriv->driverPrivate);
+      rb->pitch = buffers[i].pitch;
+      rb->cpp = buffers[i].cpp;
+
+      if (rb->bo && rb->bo->name == buffers[i].name)
+	 continue;
+
+      if (MGA_DEBUG & DEBUG_VERBOSE_DRI)
+	 fprintf(stderr, "attaching buffer %d, at %d, cpp %d, pitch %d\n",
+		 buffers[i].name, buffers[i].attachment,
+		 buffers[i].cpp, buffers[i].pitch);
+
+      bo = mga_bo_open_name( &mgaScreen->bom, buffers[i].name );
+      mga_bo_reference( &rb->bo, bo );
+      mga_bo_unref( bo );
    }
-   else {
-      _mesa_make_current(NULL, NULL, NULL);
-   }
 
-   return GL_TRUE;
-}
+   /* The depth buffer shares the PITCH register with the color buffer */
+   crb = mfb->color_rb[1] ? mfb->color_rb[1] : mfb->color_rb[0];
+   if (drb && crb && crb->bo && crb->cpp && drawable->h > 0) {
+      const unsigned pitch = crb->pitch / crb->cpp * drb->cpp;
+      const uint64_t size = (uint64_t) pitch * drawable->h;
 
-
-void mgaGetLock( mgaContextPtr mmesa, GLuint flags )
-{
-   __DRIdrawable *dPriv = mmesa->driDrawable;
-   drm_mga_sarea_t *sarea = mmesa->sarea;
-   int me = mmesa->hHWContext;
-   int i;
-
-   drmGetLock(mmesa->driFd, mmesa->hHWContext, flags);
-
-   DRI_VALIDATE_DRAWABLE_INFO( mmesa->driScreen, dPriv );
-   if (*(dPriv->pStamp) != mmesa->lastStamp) {
-      mmesa->lastStamp = *(dPriv->pStamp);
-      mmesa->SetupNewInputs |= VERT_BIT_POS;
-      mmesa->dirty_cliprects = (MGA_FRONT|MGA_BACK);
-      mgaUpdateRects( mmesa, (MGA_FRONT|MGA_BACK) );
-      driUpdateFramebufferSize(mmesa->glCtx, dPriv);
+      if (!drb->bo || drb->pitch != pitch || drb->bo->size < size) {
+	 struct mga_bo *bo = mga_bo_create( &mgaScreen->bom,
+					    ALIGN(size, 4096),
+					    MGA_GEM_DOMAIN_VRAM );
+	 mga_bo_reference( &drb->bo, bo );
+	 mga_bo_unref( bo );
+	 drb->pitch = pitch;
+      }
    }
 
    mmesa->dirty |= MGA_UPLOAD_CONTEXT | MGA_UPLOAD_CLIPRECTS;
-
-   mmesa->sarea->dirty |= MGA_UPLOAD_CONTEXT;
-
-   if (sarea->ctxOwner != me) {
-      mmesa->dirty |= (MGA_UPLOAD_CONTEXT | MGA_UPLOAD_TEX0 |
-		       MGA_UPLOAD_TEX1 | MGA_UPLOAD_PIPE);
-      sarea->ctxOwner=me;
-   }
-
-   for ( i = 0 ; i < mmesa->nr_heaps ; i++ ) {
-      DRI_AGE_TEXTURES( mmesa->texture_heaps[ i ] );
-   }
+   driUpdateFramebufferSize( &mmesa->glCtx, drawable );
 }
 
-
-/**
- * This is the driver specific part of the createNewScreen entry point.
- * 
- * \todo maybe fold this into intelInitDriver
- *
- * \return the struct gl_config supported by this driver
+/*
+ * Check if drawable has been invalidated by dri2InvalidateDrawable().
+ * Update renderbuffers if so. This prevents a client from accessing
+ * a backbuffer that has a swap pending but not yet completed.
  */
-static const __DRIconfig **mgaInitScreen(__DRIscreen *psp)
+void
+mgaPrepareRender( mgaContextPtr mmesa )
 {
-   static const __DRIversion ddx_expected = { 1, 2, 0 };
-   static const __DRIversion dri_expected = { 4, 0, 0 };
-   static const __DRIversion drm_expected = { 3, 0, 0 };
-   MGADRIPtr dri_priv = (MGADRIPtr) psp->pDevPriv;
+   __DRIcontext *driContext = mmesa->driContext;
+   __DRIdrawable *drawable;
+   __DRIscreen *screen = driContext->driScreenPriv;
 
-   if ( ! driCheckDriDdxDrmVersions2( "MGA",
-				      &psp->dri_version, & dri_expected,
-				      &psp->ddx_version, & ddx_expected,
-				      &psp->drm_version, & drm_expected ) )
-      return NULL;
+   if (!screen->dri2.loader)
+      return;
 
+   drawable = driContext->driDrawablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.draw_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+	 mga_update_renderbuffers( driContext, drawable );
 
-   if (!mgaInitDriver(psp))
-       return NULL;
-
-   return mgaFillInModes( psp,
-			  dri_priv->cpp * 8,
-			  (dri_priv->cpp == 2) ? 16 : 24,
-			  (dri_priv->cpp == 2) ? 0  : 8,
-			  (dri_priv->backOffset != dri_priv->depthOffset) );
-}
-
-
-/**
- * Get information about previous buffer swaps.
- */
-static int
-getSwapInfo( __DRIdrawable *dPriv, __DRIswapInfo * sInfo )
-{
-   mgaContextPtr  mmesa;
-
-   if ( (dPriv == NULL) || (dPriv->driContextPriv == NULL)
-	|| (dPriv->driContextPriv->driverPrivate == NULL)
-	|| (sInfo == NULL) ) {
-      return -1;
+      mgaUpdateDrawBuffer( &mmesa->glCtx );
+      driContext->dri2.draw_stamp = drawable->dri2.stamp;
    }
 
-   mmesa = (mgaContextPtr) dPriv->driContextPriv->driverPrivate;
-   sInfo->swap_count = mmesa->swap_count;
-   sInfo->swap_ust = mmesa->swap_ust;
-   sInfo->swap_missed_count = mmesa->swap_missed_count;
-
-   sInfo->swap_missed_usage = (sInfo->swap_missed_count != 0)
-       ? driCalculateSwapUsage( dPriv, 0, mmesa->swap_missed_ust )
-       : 0.0;
-
-   return 0;
+   drawable = driContext->driReadablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.read_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+	 mga_update_renderbuffers( driContext, drawable );
+      driContext->dri2.read_stamp = drawable->dri2.stamp;
+   }
 }
 
-const struct __DriverAPIRec driDriverAPI = {
+
+static GLboolean
+mgaUnbindContext( __DRIcontext *driContextPriv )
+{
+   /* Unset current context and dispatch table */
+   _mesa_make_current( NULL, NULL, NULL );
+
+   return GL_TRUE;
+}
+
+static GLboolean
+mgaMakeCurrent( __DRIcontext *driContextPriv,
+		__DRIdrawable *driDrawPriv,
+		__DRIdrawable *driReadPriv )
+{
+   GET_CURRENT_CONTEXT(curCtx);
+   struct gl_framebuffer *drfb, *readfb;
+   mgaContextPtr mmesa;
+
+   mmesa = driContextPriv ? (mgaContextPtr) driContextPriv->driverPrivate
+			  : NULL;
+
+   /* Pending commands to the previous context are flushed before it is
+    * released.
+    */
+   if (curCtx && (mgaContextPtr) curCtx != mmesa)
+      _mesa_flush( curCtx );
+
+   if (!mmesa) {
+      _mesa_make_current( NULL, NULL, NULL );
+      return GL_TRUE;
+   }
+
+   if (driDrawPriv == NULL && driReadPriv == NULL) {
+      drfb = _mesa_get_incomplete_framebuffer();
+      readfb = drfb;
+   } else {
+      drfb = driDrawPriv->driverPrivate;
+      readfb = driReadPriv->driverPrivate;
+   }
+
+   if (driDrawPriv) {
+      mga_update_renderbuffers( driContextPriv, driDrawPriv );
+      driContextPriv->dri2.draw_stamp = driDrawPriv->dri2.stamp;
+   }
+   if (driReadPriv && driDrawPriv != driReadPriv) {
+      mga_update_renderbuffers( driContextPriv, driReadPriv );
+      driContextPriv->dri2.read_stamp = driReadPriv->dri2.stamp;
+   }
+
+   _mesa_make_current( &mmesa->glCtx, drfb, readfb );
+   _mesa_update_state( &mmesa->glCtx );
+   mgaUpdateDrawBuffer( &mmesa->glCtx );
+
+   return GL_TRUE;
+}
+
+
+static const struct __DriverAPIRec mga_driver_api = {
    .InitScreen      = mgaInitScreen,
    .DestroyScreen   = mgaDestroyScreen,
    .CreateContext   = mgaCreateContext,
    .DestroyContext  = mgaDestroyContext,
    .CreateBuffer    = mgaCreateBuffer,
    .DestroyBuffer   = mgaDestroyBuffer,
-   .SwapBuffers     = mgaSwapBuffers,
    .MakeCurrent     = mgaMakeCurrent,
    .UnbindContext   = mgaUnbindContext,
-   .GetSwapInfo     = getSwapInfo,
-   .GetDrawableMSC  = driDrawableGetMSC32,
-   .WaitForMSC      = driWaitForMSC32,
-   .WaitForSBC      = NULL,
-   .SwapBuffersMSC  = NULL
+};
+
+static const struct __DRIDriverVtableExtensionRec mga_vtable = {
+   .base = { __DRI_DRIVER_VTABLE, 1 },
+   .vtable = &mga_driver_api,
 };
 
 /* This is the table of extensions that the loader will dlsym() for. */
-PUBLIC const __DRIextension *__driDriverExtensions[] = {
+static const __DRIextension *mga_driver_extensions[] = {
     &driCoreExtension.base,
-    &driLegacyExtension.base,
+    &driDRI2Extension.base,
+    &mga_config_options.base,
+    &mga_vtable.base,
     NULL
 };
+
+PUBLIC const __DRIextension **__driDriverGetExtensions_mga(void)
+{
+   globalDriverAPI = &mga_driver_api;
+
+   return mga_driver_extensions;
+}

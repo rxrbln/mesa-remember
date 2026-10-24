@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -25,17 +26,20 @@
  *    Keith Whitwell <keith@tungstengraphics.com>
  */
 
-#include "main/glheader.h"
+#include <stdlib.h>
+#include <string.h>
 
-#include "main/mm.h"
+#include "main/glheader.h"
+#include "main/formats.h"
+#include "main/macros.h"
+#include "main/mtypes.h"
+
 #include "mgacontext.h"
 #include "mgatex.h"
 #include "mgaregs.h"
 #include "mgaioctl.h"
 #include "mga_xmesa.h"
-
-#include "main/imports.h"
-#include "main/simple_list.h"
+#include "mga_swap.h"
 
 /**
  * Destroy any device-dependent state associated with the texture.  This may
@@ -44,235 +48,117 @@
 void
 mgaDestroyTexObj( mgaContextPtr mmesa, mgaTextureObjectPtr t )
 {
-    unsigned   i;
+   unsigned   i;
 
+   if ( mmesa != NULL ) {
+      for ( i = 0 ; i < 2 ; i++ ) {
+	 if ( t == mmesa->CurrentTexObj[ i ] )
+	    mmesa->CurrentTexObj[ i ] = NULL;
+      }
+   }
 
-    /* See if it was the driver's current object.
-     */
-
-    if ( mmesa != NULL )
-    { 
-	if ( t->age > mmesa->dirtyAge )
-	    mmesa->dirtyAge = t->age;
-
-	for ( i = 0 ; i < mmesa->glCtx->Const.MaxTextureUnits ; i++ )
-	{
-	    if ( t == mmesa->CurrentTexObj[ i ] ) {
-		mmesa->CurrentTexObj[ i ] = NULL;
-	    }
-	}
-    }
+   /* Pending submissions hold their own reference */
+   mga_bo_reference( &t->bo, NULL );
 }
 
 
 /**
- * Upload a texture image from system memory to either on-card or AGP
- * memory.  Uploads to on-card memory are performed using an ILOAD operation.
- * This is used for both initial loading of the entire image, and texSubImage
- * updates.
- *
- * Performed with the hardware lock held.
- * 
- * Even though this function is named "upload subimage," the entire image
- * is uploaded.
- * 
- * \param mmesa  Driver context.
- * \param t      Texture to be uploaded.
- * \param hwlevel  Mipmap level of the texture to be uploaded.
- * 
- * \bug As mentioned above, this fuction actually copies the entier mipmap
- *      level.  There should be a version of this function that performs
- *      sub-rectangle uploads.  This will perform quite a bit better if only
- *      a small portion of a larger texture has been updated.  Care would
- *      need to be take with such an implementation once glCopyTexImage has
- *      been hardware accelerated.
+ * Copy one mipmap level from the system memory image into the buffer
+ * object.  Levels are stored with a pitch of their width.
  */
-static void mgaUploadSubImage( mgaContextPtr mmesa,
-			       mgaTextureObjectPtr t, GLint hwlevel )
+static void mgaUploadLevel( mgaContextPtr mmesa, mgaTextureObjectPtr t,
+			    GLubyte *map, GLint hwlevel )
 {
-   struct gl_texture_image * texImage;
-   unsigned     offset;
-   unsigned     texelBytes;
-   unsigned     length;
-   const int level = hwlevel + t->base.firstLevel;
+   struct gl_context *ctx = &mmesa->glCtx;
+   const int level = hwlevel + t->firstLevel;
+   struct gl_texture_image *texImage = t->base.Image[0][level];
+   GLubyte *src, *dst, *tmp = NULL;
+   GLint srcStride, row, rowBytes;
+   unsigned elem, swap;
 
-
-   if ( (hwlevel < 0) 
-	|| (hwlevel >= (MGA_IS_G200(mmesa) 
-		      ? G200_TEX_MAXLEVELS : G400_TEX_MAXLEVELS)) ) {
-      fprintf( stderr, "[%s:%d] level = %d\n", __FILE__, __LINE__, level );
+   if ( texImage == NULL )
       return;
-   }
 
-   texImage = t->base.tObj->Image[0][level];
-   if ( texImage == NULL ) {
-      fprintf( stderr, "[%s:%d] Image[%d] = NULL\n", __FILE__, __LINE__,
-	       level );
+   rowBytes = _mesa_format_row_stride( texImage->TexFormat, texImage->Width );
+   elem = mga_format_elem_size( texImage->TexFormat );
+   swap = mmesa->mgaScreen->aperture_swap;
+
+   ctx->Driver.MapTextureImage( ctx, texImage, 0, 0, 0,
+				texImage->Width, texImage->Height,
+				GL_MAP_READ_BIT, &src, &srcStride );
+   if (!src)
       return;
-   }
 
+   dst = map + t->offsets[hwlevel];
 
-   if (texImage->Data == NULL) {
-      fprintf(stderr, "null texture image data tObj %p level %d\n",
-	      (void *) t->base.tObj, level);
-      return;
-   }
-
-
-   /* find the proper destination offset for this level */
-   if ( MGA_IS_G200(mmesa) ) {
-      offset = (t->base.memBlock->ofs + t->offsets[hwlevel]);
-   }
-   else {
-      unsigned  i;
-
-      offset = t->base.memBlock->ofs;
-      for ( i = 0 ; i < hwlevel ; i++ ) {
-	 offset += (t->offsets[1] >> (i * 2));
+   /* Swap units may span rows, stage the level packed first */
+   if ( mga_swap_needed( elem, swap ) ) {
+      tmp = calloc( 1, ALIGN( rowBytes * texImage->Height, 4 ) );
+      if ( !tmp ) {
+	 ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
+	 return;
       }
+      dst = tmp;
    }
 
+   for ( row = 0 ; row < (GLint) texImage->Height ; row++ ) {
+      memcpy( dst, src, rowBytes );
+      dst += rowBytes;
+      src += srcStride;
+   }
 
-   /* Copy the texture from system memory to a memory space that can be
-    * directly used by the hardware for texturing.
-    */
+   ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
 
-   texelBytes = _mesa_get_format_bytes(texImage->TexFormat);
-   length = texImage->Width * texImage->Height * texelBytes;
-   if ( t->base.heap->heapId == MGA_CARD_HEAP ) {
-      unsigned  tex_offset = 0;
-      unsigned  to_copy;
-
-
-      /* We may not be able to upload the entire texture in one batch due to
-       * register limits or dma buffer limits.  Split the copy up into maximum
-       * sized chunks.
-       */
-
-      offset += mmesa->mgaScreen->textureOffset[ t->base.heap->heapId ];
-      while ( length != 0 ) {
-	 mgaGetILoadBufferLocked( mmesa );
-
-	 /* The kernel ILOAD ioctl requires that the lenght be an even multiple
-	  * of MGA_ILOAD_ALIGN.
-	  */
-	 length = ((length) + MGA_ILOAD_MASK) & ~MGA_ILOAD_MASK;
-
-	 to_copy = MIN2( length, MGA_BUFFER_SIZE );
-	 (void) memcpy( mmesa->iload_buffer->address,
-			(GLubyte *) texImage->Data + tex_offset, to_copy );
-
-	 if ( MGA_DEBUG & DEBUG_VERBOSE_TEXTURE )
-	     fprintf(stderr, "[%s:%d] address/size = 0x%08lx/%d\n",
-		     __FILE__, __LINE__,
-		     (long) (offset + tex_offset),
-		     to_copy );
-
-	 mgaFireILoadLocked( mmesa, offset + tex_offset, to_copy );
-	 tex_offset += to_copy;
-	 length -= to_copy;
-      }
-   } else {
-      /* FIXME: the sync for direct copy reduces speed.. */
-      /* This works, is slower for uploads to card space and needs
-       * additional synchronization with the dma stream.
-       */
-       
-      UPDATE_LOCK(mmesa, DRM_LOCK_FLUSH | DRM_LOCK_QUIESCENT);
-
-      memcpy( mmesa->mgaScreen->texVirtual[t->base.heap->heapId] + offset,
-	      texImage->Data, length );
-
-      if ( MGA_DEBUG & DEBUG_VERBOSE_TEXTURE )
-	 fprintf(stderr, "[%s:%d] address/size = 0x%08lx/%d\n",
-		 __FILE__, __LINE__,
-		 (long) (mmesa->mgaScreen->texVirtual[t->base.heap->heapId] 
-			 + offset),
-		 length);
+   if ( tmp ) {
+      mga_copy_swapped( map + t->offsets[hwlevel], tmp,
+			ALIGN( rowBytes * texImage->Height, 4 ), elem, swap );
+      free( tmp );
    }
 }
 
 
 /**
- * Upload the texture images associated with texture \a t.  This might
- * require the allocation of texture memory.
- * 
- * \param mmesa Context pointer
- * \param t Texture to be uploaded
+ * Make sure the texture images are current in their buffer object.
+ *
+ * A buffer object still in use by the GPU is replaced instead of waiting
+ * for it to become idle.  All levels are uploaded at once.
  */
-
 int mgaUploadTexImages( mgaContextPtr mmesa, mgaTextureObjectPtr t )
 {
+   const int numLevels = t->lastLevel - t->firstLevel + 1;
+   GLubyte *map;
    int i;
-   int ofs;
 
+   if ( (t == NULL) || (t->totalSize == 0) )
+      return -1;
 
-   if ( (t == NULL) || (t->base.totalSize == 0) )
+   if ( t->bo && !t->dirty && t->bo->size >= t->totalSize )
       return 0;
 
-   LOCK_HARDWARE( mmesa );
-
-   if (t->base.memBlock == NULL ) {
-      int heap;
-
-      heap = driAllocateTexture( mmesa->texture_heaps, mmesa->nr_heaps,
-				 (driTextureObject *) t );
-      if ( heap == -1 ) {
-	 UNLOCK_HARDWARE( mmesa );
+   if ( !t->bo || t->bo->size < t->totalSize ||
+	mga_cmdbuf_references( &mmesa->cmdbuf, t->bo ) ||
+	mga_bo_busy( t->bo ) ) {
+      struct mga_bo *bo = mga_bo_create( &mmesa->mgaScreen->bom,
+					 ALIGN( t->totalSize, 4096 ),
+					 MGA_GEM_DOMAIN_VRAM );
+      if ( !bo )
 	 return -1;
-      }
 
-      assert(t->base.memBlock);
-      ofs = mmesa->mgaScreen->textureOffset[ heap ]
-	   + t->base.memBlock->ofs;
-
-      if ( MGA_IS_G200(mmesa) ) {
-	 t->setup.texorg  = ofs;
-	 t->setup.texorg1 = ofs + t->offsets[1];
-	 t->setup.texorg2 = ofs + t->offsets[2];
-	 t->setup.texorg3 = ofs + t->offsets[3];
-	 t->setup.texorg4 = ofs + t->offsets[4];
-      }
-      else {
-	 t->setup.texorg  = ofs | TO_texorgoffsetsel;
-	 t->setup.texorg1 = t->offsets[1];
-	 t->setup.texorg2 = 0;
-	 t->setup.texorg3 = 0;
-	 t->setup.texorg4 = 0;
-      }
-
-      mmesa->dirty |= MGA_UPLOAD_CONTEXT;
+      mga_bo_reference( &t->bo, NULL );
+      t->bo = bo;
    }
 
-   /* Let the world know we've used this memory recently.
-    */
-   driUpdateTextureLRU( (driTextureObject *) t );
+   map = mga_bo_map( t->bo );
+   if ( !map )
+      return -1;
 
    if (MGA_DEBUG&DEBUG_VERBOSE_TEXTURE)
-      fprintf(stderr, "[%s:%d] dispatch age: %d age freed memory: %d\n",
-	      __FILE__, __LINE__,
-	      GET_DISPATCH_AGE(mmesa), mmesa->dirtyAge);
+      fprintf(stderr, "[%s:%d] upload %d levels, %u bytes\n",
+	      __FILE__, __LINE__, numLevels, t->totalSize);
 
-   if (mmesa->dirtyAge >= GET_DISPATCH_AGE(mmesa))
-      mgaWaitAgeLocked( mmesa, mmesa->dirtyAge );
+   for ( i = 0 ; i < numLevels ; i++ )
+      mgaUploadLevel( mmesa, t, map, i );
 
-   if (t->base.dirty_images[0]) {
-      const int numLevels = t->base.lastLevel - t->base.firstLevel + 1;
-
-      if (MGA_DEBUG&DEBUG_VERBOSE_TEXTURE)
-	 fprintf(stderr, "[%s:%d] dirty_images[0] = 0x%04x\n",
-		 __FILE__, __LINE__, t->base.dirty_images[0] );
-
-      for (i = 0 ; i < numLevels ; i++) {
-	 if ( (t->base.dirty_images[0] & (1U << i)) != 0 ) {
-	    mgaUploadSubImage( mmesa, t, i );
-	 }
-      }
-      t->base.dirty_images[0] = 0;
-   }
-
-
-   UNLOCK_HARDWARE( mmesa );
-
+   t->dirty = GL_FALSE;
    return 0;
 }

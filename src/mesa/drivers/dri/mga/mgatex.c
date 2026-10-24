@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,23 +27,24 @@
  */
 
 #include "main/glheader.h"
-#include "main/mm.h"
 #include "main/colormac.h"
 #include "main/context.h"
 #include "main/enums.h"
-#include "main/simple_list.h"
-#include "main/imports.h"
 #include "main/macros.h"
+#include "main/mipmap.h"
+#include "main/samplerobj.h"
 #include "main/texstore.h"
+#include "main/texformat.h"
+#include "util/u_memory.h"
 #include "main/teximage.h"
 #include "main/texobj.h"
+#include "swrast/swrast.h"
 
 #include "mgacontext.h"
 #include "mgatex.h"
 #include "mgaregs.h"
 #include "mgaioctl.h"
-
-#include "xmlpool.h"
+#include "mga_xmesa.h"
 
 /**
  * Set the texture wrap modes.
@@ -58,6 +60,7 @@ mgaSetTexWrapping( mgaTextureObjectPtr t, GLenum swrap, GLenum twrap )
 {
    GLboolean  is_clamp = GL_FALSE;
    GLboolean  is_clamp_to_edge = GL_FALSE;
+   GLboolean  unsupported = GL_FALSE;
 
    t->setup.texctl &= (TMC_clampu_MASK & TMC_clampv_MASK);
    t->setup.texctl2 &= (TMC_borderen_MASK);
@@ -74,7 +77,8 @@ mgaSetTexWrapping( mgaTextureObjectPtr t, GLenum swrap, GLenum twrap )
       is_clamp_to_edge = GL_TRUE;
       break;
    default:
-      _mesa_problem(NULL, "bad S wrap mode in %s", __FUNCTION__);
+      unsupported = GL_TRUE;
+      break;
    }
 
    switch( twrap ) {
@@ -89,14 +93,15 @@ mgaSetTexWrapping( mgaTextureObjectPtr t, GLenum swrap, GLenum twrap )
       is_clamp_to_edge = GL_TRUE;
       break;
    default:
-      _mesa_problem(NULL, "bad T wrap mode in %s", __FUNCTION__);
+      unsupported = GL_TRUE;
+      break;
    }
 
    if ( is_clamp ) {
       t->setup.texctl2 |= TMC_borderen_enable;
    }
 
-   t->border_fallback = (is_clamp && is_clamp_to_edge);
+   t->border_fallback = (is_clamp && is_clamp_to_edge) || unsupported;
 }
 
 
@@ -160,9 +165,22 @@ static void mgaSetTexBorderColor(mgaTextureObjectPtr t, const GLfloat color[4])
 }
 
 
-static gl_format
-mgaChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
-		        GLenum format, GLenum type )
+/**
+ * Update the wrap, filter and border color state from the sampler in
+ * effect for the texture unit.
+ */
+void
+mgaSetTexSampler( mgaTextureObjectPtr t, const struct gl_sampler_object *samp )
+{
+   mgaSetTexWrapping( t, samp->Attrib.WrapS, samp->Attrib.WrapT );
+   mgaSetTexFilter( t, samp->Attrib.MinFilter, samp->Attrib.MagFilter );
+   mgaSetTexBorderColor( t, samp->Attrib.state.border_color.f );
+}
+
+
+static mesa_format
+mgaChooseTextureFormat( struct gl_context *ctx, GLenum target,
+                        GLint internalFormat, GLenum format, GLenum type )
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
    const GLboolean do32bpt =
@@ -178,15 +196,15 @@ mgaChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
       switch ( type ) {
       case GL_UNSIGNED_INT_10_10_10_2:
       case GL_UNSIGNED_INT_2_10_10_10_REV:
-	 return do32bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB1555;
+	 return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G5R5A1_UNORM;
       case GL_UNSIGNED_SHORT_4_4_4_4:
       case GL_UNSIGNED_SHORT_4_4_4_4_REV:
-	 return MESA_FORMAT_ARGB4444;
+	 return MESA_FORMAT_B4G4R4A4_UNORM;
       case GL_UNSIGNED_SHORT_5_5_5_1:
       case GL_UNSIGNED_SHORT_1_5_5_5_REV:
-	 return MESA_FORMAT_ARGB1555;
+	 return MESA_FORMAT_B5G5R5A1_UNORM;
       default:
-         return do32bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB4444;
+         return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
       }
 
    case 3:
@@ -195,15 +213,15 @@ mgaChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
       switch ( type ) {
       case GL_UNSIGNED_SHORT_4_4_4_4:
       case GL_UNSIGNED_SHORT_4_4_4_4_REV:
-	 return MESA_FORMAT_ARGB4444;
+	 return MESA_FORMAT_B4G4R4A4_UNORM;
       case GL_UNSIGNED_SHORT_5_5_5_1:
       case GL_UNSIGNED_SHORT_1_5_5_5_REV:
-	 return MESA_FORMAT_ARGB1555;
+	 return MESA_FORMAT_B5G5R5A1_UNORM;
       case GL_UNSIGNED_SHORT_5_6_5:
       case GL_UNSIGNED_SHORT_5_6_5_REV:
-	 return MESA_FORMAT_RGB565;
+	 return MESA_FORMAT_B5G6R5_UNORM;
       default:
-         return do32bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_RGB565;
+         return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G6R5_UNORM;
       }
 
    case GL_RGBA8:
@@ -211,25 +229,25 @@ mgaChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_RGBA12:
    case GL_RGBA16:
       return !force16bpt ?
-	  MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB4444;
+	  MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_RGBA4:
    case GL_RGBA2:
-      return MESA_FORMAT_ARGB4444;
+      return MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_RGB5_A1:
-      return MESA_FORMAT_ARGB1555;
+      return MESA_FORMAT_B5G5R5A1_UNORM;
 
    case GL_RGB8:
    case GL_RGB10:
    case GL_RGB12:
    case GL_RGB16:
-      return !force16bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_RGB565;
+      return !force16bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G6R5_UNORM;
 
    case GL_RGB5:
    case GL_RGB4:
    case GL_R3_G3_B2:
-      return MESA_FORMAT_RGB565;
+      return MESA_FORMAT_B5G6R5_UNORM;
 
    case GL_ALPHA:
    case GL_ALPHA4:
@@ -238,7 +256,7 @@ mgaChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_ALPHA16:
    case GL_COMPRESSED_ALPHA:
       /* FIXME: This will report incorrect component sizes... */
-      return MGA_IS_G400(mmesa) ? MESA_FORMAT_AL88 : MESA_FORMAT_ARGB4444;
+      return MGA_IS_G400(mmesa) ? MESA_FORMAT_LA_UNORM8 : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case 1:
    case GL_LUMINANCE:
@@ -248,7 +266,7 @@ mgaChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_LUMINANCE16:
    case GL_COMPRESSED_LUMINANCE:
       /* FIXME: This will report incorrect component sizes... */
-      return MGA_IS_G400(mmesa) ? MESA_FORMAT_AL88 : MESA_FORMAT_RGB565;
+      return MGA_IS_G400(mmesa) ? MESA_FORMAT_LA_UNORM8 : MESA_FORMAT_B5G6R5_UNORM;
 
    case 2:
    case GL_LUMINANCE_ALPHA:
@@ -260,7 +278,7 @@ mgaChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_LUMINANCE16_ALPHA16:
    case GL_COMPRESSED_LUMINANCE_ALPHA:
       /* FIXME: This will report incorrect component sizes... */
-      return MGA_IS_G400(mmesa) ? MESA_FORMAT_AL88 : MESA_FORMAT_ARGB4444;
+      return MGA_IS_G400(mmesa) ? MESA_FORMAT_LA_UNORM8 : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_INTENSITY:
    case GL_INTENSITY4:
@@ -269,7 +287,7 @@ mgaChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_INTENSITY16:
    case GL_COMPRESSED_INTENSITY:
       /* FIXME: This will report incorrect component sizes... */
-      return MGA_IS_G400(mmesa) ? MESA_FORMAT_I8 : MESA_FORMAT_ARGB4444;
+      return MGA_IS_G400(mmesa) ? MESA_FORMAT_I_UNORM8 : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_YCBCR_MESA:
       if (MGA_IS_G400(mmesa) &&
@@ -279,60 +297,48 @@ mgaChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
       else
          return MESA_FORMAT_YCBCR_REV;
 
-   case GL_COLOR_INDEX:
-   case GL_COLOR_INDEX1_EXT:
-   case GL_COLOR_INDEX2_EXT:
-   case GL_COLOR_INDEX4_EXT:
-   case GL_COLOR_INDEX8_EXT:
-   case GL_COLOR_INDEX12_EXT:
-   case GL_COLOR_INDEX16_EXT:
-      return MESA_FORMAT_CI8;
-
    default:
-      _mesa_problem( ctx, "unexpected texture format in %s", __FUNCTION__ );
-      return MESA_FORMAT_NONE;
+      return _mesa_choose_tex_format( ctx, target, internalFormat,
+                                      format, type );
    }
-
-   return MESA_FORMAT_NONE; /* never get here */
 }
 
 
-
-
-/**
- * Allocate space for and load the mesa images into the texture memory block.
- * This will happen before drawing with a new texture, or drawing with a
- * texture after it was swapped out or teximaged again.
- */
-
-static mgaTextureObjectPtr
-mgaAllocTexObj( struct gl_texture_object *tObj )
+static struct gl_texture_object *
+mgaNewTextureObject( struct gl_context *ctx, GLuint name, GLenum target )
 {
-   mgaTextureObjectPtr t;
+   mgaTextureObjectPtr t = CALLOC_STRUCT( mga_texture_object_s );
+
+   if ( t == NULL )
+      return NULL;
+
+   _mesa_initialize_texture_object( ctx, &t->base, name, target );
+
+   /* Initialize non-image-dependent parts of the state:
+    */
+   t->setup.texctl = TMC_takey_1 | TMC_tamask_0;
+   t->setup.texctl2 = TMC_ckstransdis_enable;
+   t->setup.texfilter = TF_filteralpha_enable | TF_uvoffset_OGL;
+   t->border_fallback = GL_FALSE;
+   t->texenv_fallback = GL_FALSE;
+   t->dirty = GL_TRUE;
+
+   mgaSetTexSampler( t, &t->base.Sampler );
+
+   return &t->base;
+}
 
 
-   t = CALLOC( sizeof( *t ) );
-   tObj->DriverData = t;
-   if ( t != NULL ) {
-      /* Initialize non-image-dependent parts of the state:
-       */
-      t->base.tObj = tObj;
+static void mgaDeleteTexture( struct gl_context *ctx,
+                              struct gl_texture_object *tObj )
+{
+   mgaContextPtr mmesa = MGA_CONTEXT( ctx );
 
-      t->setup.texctl = TMC_takey_1 | TMC_tamask_0;
-      t->setup.texctl2 = TMC_ckstransdis_enable;
-      t->setup.texfilter = TF_filteralpha_enable | TF_uvoffset_OGL;
+   FLUSH_BATCH( mmesa );
+   mgaDestroyTexObj( mmesa, mga_tex_obj( tObj ) );
 
-      t->border_fallback = GL_FALSE;
-      t->texenv_fallback = GL_FALSE;
-
-      make_empty_list( & t->base );
-
-      mgaSetTexWrapping( t, tObj->Sampler.WrapS, tObj->Sampler.WrapT );
-      mgaSetTexFilter( t, tObj->Sampler.MinFilter, tObj->Sampler.MagFilter );
-      mgaSetTexBorderColor( t, tObj->Sampler.BorderColor.f );
-   }
-
-   return( t );
+   /* Free mipmap images and the texture object itself */
+   _mesa_delete_texture_object(ctx, tObj);
 }
 
 
@@ -340,14 +346,18 @@ static void mgaTexEnv( struct gl_context *ctx, GLenum target,
 			 GLenum pname, const GLfloat *param )
 {
    GLuint unit = ctx->Texture.CurrentUnit;
-   struct gl_texture_unit *texUnit = &ctx->Texture.Unit[unit];
+   struct gl_fixedfunc_texture_unit *texUnit =
+      &ctx->Texture.FixedFuncUnit[unit];
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
 
    switch( pname ) {
    case GL_TEXTURE_ENV_COLOR: {
       GLubyte c[4];
 
-      UNCLAMPED_FLOAT_TO_RGBA_CHAN( c, texUnit->EnvColor );
+      UNCLAMPED_FLOAT_TO_UBYTE(c[0], texUnit->EnvColor[0]);
+      UNCLAMPED_FLOAT_TO_UBYTE(c[1], texUnit->EnvColor[1]);
+      UNCLAMPED_FLOAT_TO_UBYTE(c[2], texUnit->EnvColor[2]);
+      UNCLAMPED_FLOAT_TO_UBYTE(c[3], texUnit->EnvColor[3]);
       mmesa->envcolor[unit] = PACK_COLOR_8888( c[3], c[0], c[1], c[2] );
       break;
    }
@@ -355,173 +365,31 @@ static void mgaTexEnv( struct gl_context *ctx, GLenum target,
 }
 
 
-static void mgaTexImage2D( struct gl_context *ctx, GLenum target, GLint level,
-			    GLint internalFormat,
-			    GLint width, GLint height, GLint border,
-			    GLenum format, GLenum type, const GLvoid *pixels,
-			    const struct gl_pixelstore_attrib *packing,
-			    struct gl_texture_object *texObj,
-			    struct gl_texture_image *texImage )
-{
-   driTextureObject * t = (driTextureObject *) texObj->DriverData;
-
-   if ( t != NULL ) {
-      driSwapOutTextureObject( t );
-   } 
-   else {
-      t = (driTextureObject *) mgaAllocTexObj( texObj );
-      if ( t == NULL ) {
-	 _mesa_error( ctx, GL_OUT_OF_MEMORY, "glTexImage2D" );
-	 return;
-      }
-   }
-
-   _mesa_store_teximage2d( ctx, target, level, internalFormat,
-			   width, height, border, format, type,
-			   pixels, packing, texObj, texImage );
-   level -= t->firstLevel;
-   if (level >= 0)
-      t->dirty_images[0] |= (1UL << level);
-}
-
-static void mgaTexSubImage2D( struct gl_context *ctx, 
-			       GLenum target,
-			       GLint level,	
-			       GLint xoffset, GLint yoffset,
-			       GLsizei width, GLsizei height,
-			       GLenum format, GLenum type,
-			       const GLvoid *pixels,
-			       const struct gl_pixelstore_attrib *packing,
-			       struct gl_texture_object *texObj,
-			       struct gl_texture_image *texImage )
-{
-   driTextureObject * t = (driTextureObject *) texObj->DriverData;
-
-   assert( t ); /* this _should_ be true */
-   if ( t != NULL ) {
-      driSwapOutTextureObject( t );
-   } 
-   else {
-      t = (driTextureObject *) mgaAllocTexObj( texObj );
-      if ( t == NULL ) {
-	 _mesa_error( ctx, GL_OUT_OF_MEMORY, "glTexImage2D" );
-	 return;
-      }
-   }
-
-   _mesa_store_texsubimage2d(ctx, target, level, xoffset, yoffset, width, 
-			     height, format, type, pixels, packing, texObj,
-			     texImage);
-   level -= t->firstLevel;
-   if (level >= 0)
-      t->dirty_images[0] |= (1UL << level);
-}
-
-
-/**
- * Changes variables and flags for a state update, which will happen at the
- * next UpdateTextureState
+/* Every write to a texture image goes through here, the video memory
+ * copy is refreshed before the texture is used next.
  */
-
 static void
-mgaTexParameter( struct gl_context *ctx, GLenum target,
-		   struct gl_texture_object *tObj,
-		   GLenum pname, const GLfloat *params )
+mgaMapTextureImage( struct gl_context *ctx, struct gl_texture_image *texImage,
+                    GLuint slice, GLuint x, GLuint y, GLuint w, GLuint h,
+                    GLbitfield mode, GLubyte **map, GLint *stride )
 {
-   mgaContextPtr mmesa = MGA_CONTEXT( ctx );
-   mgaTextureObjectPtr t = (mgaTextureObjectPtr) tObj->DriverData;
-
-   /* If we don't have a hardware texture, it will be automatically
-    * created with current state before it is used, so we don't have
-    * to do anything now 
-    */
-   if ( (t == NULL) ||
-        (target != GL_TEXTURE_2D &&
-         target != GL_TEXTURE_RECTANGLE_NV) ) {
-      return;
+   if (mode & GL_MAP_WRITE_BIT) {
+      mga_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+      MGA_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
    }
 
-   switch (pname) {
-   case GL_TEXTURE_MIN_FILTER:
-      driSwapOutTextureObject( (driTextureObject *) t );
-      /* FALLTHROUGH */
-   case GL_TEXTURE_MAG_FILTER:
-      FLUSH_BATCH(mmesa);
-      mgaSetTexFilter( t, tObj->Sampler.MinFilter, tObj->Sampler.MagFilter );
-      break;
-
-   case GL_TEXTURE_WRAP_S:
-   case GL_TEXTURE_WRAP_T:
-      FLUSH_BATCH(mmesa);
-      mgaSetTexWrapping(t,tObj->Sampler.WrapS,tObj->Sampler.WrapT);
-      break;
-
-   case GL_TEXTURE_BORDER_COLOR:
-      FLUSH_BATCH(mmesa);
-      mgaSetTexBorderColor(t, tObj->Sampler.BorderColor.f);
-      break;
-
-   case GL_TEXTURE_BASE_LEVEL:
-   case GL_TEXTURE_MAX_LEVEL:
-   case GL_TEXTURE_MIN_LOD:
-   case GL_TEXTURE_MAX_LOD:
-      /* This isn't the most efficient solution but there doesn't appear to
-       * be a nice alternative.  Since there's no LOD clamping,
-       * we just have to rely on loading the right subset of mipmap levels
-       * to simulate a clamped LOD.
-       */
-      driSwapOutTextureObject( (driTextureObject *) t );
-      break;
-
-   default:
-      return;
-   }
+   _swrast_map_teximage( ctx, texImage, slice, x, y, w, h, mode, map, stride );
 }
 
 
-static void
-mgaBindTexture( struct gl_context *ctx, GLenum target,
-		  struct gl_texture_object *tObj )
+static GLboolean
+mgaAllocTextureImageBuffer( struct gl_context *ctx,
+                            struct gl_texture_image *texImage )
 {
-   assert( (target != GL_TEXTURE_2D && target != GL_TEXTURE_RECTANGLE_NV) ||
-           (tObj->DriverData != NULL) );
-}
+   mga_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+   MGA_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
 
-
-static void
-mgaDeleteTexture( struct gl_context *ctx, struct gl_texture_object *tObj )
-{
-   mgaContextPtr mmesa = MGA_CONTEXT( ctx );
-   driTextureObject * t = (driTextureObject *) tObj->DriverData;
-
-   if ( t ) {
-      if ( mmesa ) {
-	 FLUSH_BATCH( mmesa );
-      }
-
-      driDestroyTextureObject( t );
-   }
-
-   /* Free mipmap images and the texture object itself */
-   _mesa_delete_texture_object(ctx, tObj);
-}
-
-
-/**
- * Allocate a new texture object.
- * Called via ctx->Driver.NewTextureObject.
- * Note: this function will be called during context creation to
- * allocate the default texture objects.
- * Note: we could use containment here to 'derive' the driver-specific
- * texture object from the core mesa gl_texture_object.  Not done at this time.
- */
-static struct gl_texture_object *
-mgaNewTextureObject( struct gl_context *ctx, GLuint name, GLenum target )
-{
-   struct gl_texture_object *obj;
-   obj = _mesa_new_texture_object(ctx, name, target);
-   mgaAllocTexObj( obj );
-   return obj;
+   return _swrast_alloc_texture_image_buffer( ctx, texImage );
 }
 
 
@@ -529,12 +397,10 @@ void
 mgaInitTextureFuncs( struct dd_function_table *functions )
 {
    functions->ChooseTextureFormat	= mgaChooseTextureFormat;
-   functions->TexImage2D		= mgaTexImage2D;
-   functions->TexSubImage2D		= mgaTexSubImage2D;
-   functions->BindTexture		= mgaBindTexture;
    functions->NewTextureObject		= mgaNewTextureObject;
    functions->DeleteTexture		= mgaDeleteTexture;
-   functions->IsTextureResident		= driIsTextureResident;
    functions->TexEnv			= mgaTexEnv;
-   functions->TexParameter		= mgaTexParameter;
+   functions->MapTextureImage		= mgaMapTextureImage;
+   functions->AllocTextureImageBuffer	= mgaAllocTextureImageBuffer;
+   functions->GenerateMipmap		= _mesa_generate_mipmap;
 }

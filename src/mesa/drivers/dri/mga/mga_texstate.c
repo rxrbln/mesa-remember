@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * (c) Copyright IBM Corporation 2002
  * All Rights Reserved.
  *
@@ -29,10 +30,9 @@
 
 #include "main/context.h"
 #include "main/enums.h"
+#include "main/formats.h"
 #include "main/macros.h"
-#include "main/mm.h"
-#include "main/imports.h"
-#include "main/simple_list.h"
+#include "main/samplerobj.h"
 
 #include "mgacontext.h"
 #include "mgatex.h"
@@ -40,98 +40,86 @@
 #include "mgatris.h"
 #include "mgaioctl.h"
 
-#define MGA_USE_TABLE_FOR_FORMAT
-#ifdef MGA_USE_TABLE_FOR_FORMAT
-#define TMC_nr_tformat (MESA_FORMAT_YCBCR_REV + 1)
-static const unsigned TMC_tformat[ TMC_nr_tformat ] =
+static GLuint
+mgaTexFormat( mesa_format format )
 {
-    [MESA_FORMAT_ARGB8888] = TMC_tformat_tw32,
-    [MESA_FORMAT_RGB565]   = TMC_tformat_tw16,
-    [MESA_FORMAT_ARGB4444] = TMC_tformat_tw12,
-    [MESA_FORMAT_ARGB1555] = TMC_tformat_tw15,
-    [MESA_FORMAT_AL88]     = TMC_tformat_tw8al,
-    [MESA_FORMAT_I8]       = TMC_tformat_tw8a,
-    [MESA_FORMAT_CI8]      = TMC_tformat_tw8 ,
-    [MESA_FORMAT_YCBCR]     = TMC_tformat_tw422uyvy,
-    [MESA_FORMAT_YCBCR_REV] = TMC_tformat_tw422,
-};
-#endif
+   switch ( format ) {
+   case MESA_FORMAT_B8G8R8A8_UNORM: return TMC_tformat_tw32;
+   case MESA_FORMAT_B5G6R5_UNORM:   return TMC_tformat_tw16;
+   case MESA_FORMAT_B4G4R4A4_UNORM: return TMC_tformat_tw12;
+   case MESA_FORMAT_B5G5R5A1_UNORM: return TMC_tformat_tw15;
+   case MESA_FORMAT_LA_UNORM8:      return TMC_tformat_tw8al;
+   case MESA_FORMAT_I_UNORM8:       return TMC_tformat_tw8a;
+   case MESA_FORMAT_YCBCR:          return TMC_tformat_tw422uyvy;
+   case MESA_FORMAT_YCBCR_REV:      return TMC_tformat_tw422;
+   default:                         return ~0;
+   }
+}
 
-static void
-mgaSetTexImages( mgaContextPtr mmesa,
-		 const struct gl_texture_object * tObj )
+static GLboolean
+mgaIsMipmapFilter( GLenum minf )
 {
-    mgaTextureObjectPtr t = (mgaTextureObjectPtr) tObj->DriverData;
-    struct gl_texture_image *baseImage = tObj->Image[0][ tObj->BaseLevel ];
+   return minf != GL_NEAREST && minf != GL_LINEAR;
+}
+
+/**
+ * Compute the mipmap layout and the image dependent register state, and
+ * bring the buffer object up to date.
+ */
+static GLboolean
+mgaSetTexImages( mgaContextPtr mmesa,
+		 struct gl_texture_object * tObj,
+		 const struct gl_sampler_object *samp )
+{
+    mgaTextureObjectPtr t = mga_tex_obj( tObj );
+    struct gl_texture_image *baseImage = tObj->Image[0][ tObj->Attrib.BaseLevel ];
     GLint totalSize;
     GLint width, height;
     GLint i;
-    GLint numLevels;
+    GLint numLevels, firstLevel, lastLevel;
     GLint log2Width, log2Height;
-    GLuint txformat = 0;
+    GLuint txformat;
     GLint ofs;
 
-    /* Set the hardware texture format
-     */
-#ifndef MGA_USE_TABLE_FOR_FORMAT
-    switch (baseImage->TexFormat->MesaFormat) {
+    txformat = mgaTexFormat( baseImage->TexFormat );
+    if ( txformat == ~0u )
+       return GL_FALSE;
 
-	case MESA_FORMAT_ARGB8888: txformat = TMC_tformat_tw32;	break;
-	case MESA_FORMAT_RGB565:   txformat = TMC_tformat_tw16; break;
-	case MESA_FORMAT_ARGB4444: txformat = TMC_tformat_tw12;	break;
-	case MESA_FORMAT_ARGB1555: txformat = TMC_tformat_tw15; break;
-	case MESA_FORMAT_AL88:     txformat = TMC_tformat_tw8al; break;
-	case MESA_FORMAT_I8:       txformat = TMC_tformat_tw8a; break;
-	case MESA_FORMAT_CI8:      txformat = TMC_tformat_tw8;  break;
-        case MESA_FORMAT_YCBCR:    txformat  = TMC_tformat_tw422uyvy; break;
-        case MESA_FORMAT_YCBCR_REV: txformat = TMC_tformat_tw422; break;
+   firstLevel = tObj->Attrib.BaseLevel;
+   if ( mgaIsMipmapFilter( samp->Attrib.MinFilter ) )
+      lastLevel = MIN2( firstLevel + baseImage->MaxNumLevels - 1,
+			tObj->Attrib.MaxLevel );
+   else
+      lastLevel = firstLevel;
 
-	default:
-	_mesa_problem(NULL, "unexpected texture format in %s", __FUNCTION__);
-	return;
-    }
-#else
-    if ( (baseImage->TexFormat >= TMC_nr_tformat)
-	 || (TMC_tformat[ baseImage->TexFormat ] == 0) )
-    {
-	_mesa_problem(NULL, "unexpected texture format in %s", __FUNCTION__);
-	return;
-    }
-
-    txformat = TMC_tformat[ baseImage->TexFormat ];
-
-#endif /* MGA_USE_TABLE_FOR_FORMAT */
-
-   driCalculateTextureFirstLastLevel( (driTextureObject *) t );
    if (tObj->Target == GL_TEXTURE_RECTANGLE_NV) {
       log2Width = 0;
       log2Height = 0;
    } else {
-      log2Width  = tObj->Image[0][t->base.firstLevel]->WidthLog2;
-      log2Height = tObj->Image[0][t->base.firstLevel]->HeightLog2;
+      log2Width  = baseImage->WidthLog2;
+      log2Height = baseImage->HeightLog2;
    }
 
-   width = tObj->Image[0][t->base.firstLevel]->Width;
-   height = tObj->Image[0][t->base.firstLevel]->Height;
+   width = baseImage->Width;
+   height = baseImage->Height;
 
-   numLevels = MIN2( t->base.lastLevel - t->base.firstLevel + 1,
+   numLevels = MIN2( lastLevel - firstLevel + 1,
                      MGA_IS_G200(mmesa) ? G200_TEX_MAXLEVELS : G400_TEX_MAXLEVELS);
 
 
    totalSize = 0;
    for ( i = 0 ; i < numLevels ; i++ ) {
       const struct gl_texture_image * const texImage = 
-	  tObj->Image[0][ i + t->base.firstLevel ];
+	  tObj->Image[0][ i + firstLevel ];
       int size;
 
-      if (texImage == NULL)
+      if (texImage == NULL || texImage->TexFormat != baseImage->TexFormat)
 	 break;
 
-      size = texImage->Width * texImage->Height *
-         _mesa_get_format_bytes(baseImage->TexFormat);
+      size = _mesa_format_row_stride( texImage->TexFormat, texImage->Width ) *
+	 texImage->Height;
 
       t->offsets[i] = totalSize;
-      t->base.dirty_images[0] |= (1<<i);
 
       /* All mipmaps must be 32-byte aligned */
       totalSize += (size + 31) & ~31;
@@ -148,10 +136,15 @@ mgaSetTexImages( mgaContextPtr mmesa,
       }
    }
 
-   /* save these values */
+   /* save these values, a changed layout needs a new upload */
    numLevels = i;
-   t->base.lastLevel = t->base.firstLevel + numLevels - 1;
-   t->base.totalSize = totalSize;
+   if ( t->firstLevel != firstLevel ||
+	t->lastLevel != firstLevel + numLevels - 1 ||
+	t->totalSize != (GLuint) totalSize )
+      t->dirty = GL_TRUE;
+   t->firstLevel = firstLevel;
+   t->lastLevel = firstLevel + numLevels - 1;
+   t->totalSize = totalSize;
 
    /* setup hardware register values */
    t->setup.texctl &= (TMC_tformat_MASK & TMC_tpitch_MASK 
@@ -188,7 +181,30 @@ mgaSetTexImages( mgaContextPtr mmesa,
 			 MGA_FIELD(TH_rfh, (10 - log2Height - 8) & 63 ) |
 			 MGA_FIELD(TH_th, (log2Height + ofs ) | 0x40 ));
 
-   mgaUploadTexImages( mmesa, t );
+   /* Texture origins are relative to the buffer object, see reloc_mask */
+   if ( MGA_IS_G200(mmesa) ) {
+      const GLint last = t->lastLevel - t->firstLevel;
+
+      /* Unused levels point at the last one, all five are relocated */
+      t->setup.texorg  = t->offsets[0];
+      t->setup.texorg1 = t->offsets[MIN2(1, last)];
+      t->setup.texorg2 = t->offsets[MIN2(2, last)];
+      t->setup.texorg3 = t->offsets[MIN2(3, last)];
+      t->setup.texorg4 = t->offsets[MIN2(4, last)];
+      t->reloc_mask = 0x1f;
+   }
+   else {
+      /* texorg1 is the size of the base level */
+      t->setup.texorg  = t->offsets[0] | TO_texorgoffsetsel;
+      t->setup.texorg1 = t->lastLevel > t->firstLevel ? t->offsets[1]
+						      : t->totalSize;
+      t->setup.texorg2 = 0;
+      t->setup.texorg3 = 0;
+      t->setup.texorg4 = 0;
+      t->reloc_mask = 0x1;
+   }
+
+   return mgaUploadTexImages( mmesa, t ) == 0;
 }
 
 
@@ -200,8 +216,8 @@ static void mgaUpdateTextureEnvG200( struct gl_context *ctx, GLuint unit )
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
    struct gl_texture_object *tObj = ctx->Texture.Unit[0]._Current;
-   mgaTextureObjectPtr t = (mgaTextureObjectPtr) tObj->DriverData;
-   GLenum format = tObj->Image[0][tObj->BaseLevel]->_BaseFormat;
+   mgaTextureObjectPtr t = mga_tex_obj( tObj );
+   GLenum format = tObj->Image[0][tObj->Attrib.BaseLevel]->_BaseFormat;
 
    if (tObj != ctx->Texture.Unit[0].CurrentTex[TEXTURE_2D_INDEX] &&
        tObj != ctx->Texture.Unit[0].CurrentTex[TEXTURE_RECT_INDEX])
@@ -213,7 +229,7 @@ static void mgaUpdateTextureEnvG200( struct gl_context *ctx, GLuint unit )
                          TMC_idecal_enable |
                          TMC_decaldis_enable);
 
-   switch (ctx->Texture.Unit[0].EnvMode) {
+   switch (ctx->Texture.FixedFuncUnit[0].EnvMode) {
    case GL_REPLACE:
       if (format == GL_ALPHA)
          t->setup.texctl2 |= TMC_idecal_enable;
@@ -256,6 +272,8 @@ static void mgaUpdateTextureEnvG200( struct gl_context *ctx, GLuint unit )
       break;
 
    default:
+      /* GL_ADD and GL_COMBINE need the G400 combiners */
+      t->texenv_fallback = GL_TRUE;
       break;
    }
 }
@@ -533,7 +551,7 @@ static GLboolean mgaUpdateTextureEnvBlend( struct gl_context *ctx, int unit )
    const struct gl_texture_unit *texUnit = &ctx->Texture.Unit[source];
    const struct gl_texture_object *tObj = texUnit->_Current;
    GLuint *reg = ((GLuint *)&mmesa->setup.tdualstage0 + unit);
-   GLenum format = tObj->Image[0][tObj->BaseLevel]->_BaseFormat;
+   GLenum format = tObj->Image[0][tObj->Attrib.BaseLevel]->_BaseFormat;
 
    *reg = 0;
 
@@ -573,7 +591,7 @@ static GLboolean mgaUpdateTextureEnvBlend( struct gl_context *ctx, int unit )
        (format != GL_INTENSITY || ALPHA_ZERO(mmesa->envcolor[source])))
       return GL_TRUE; /* all done */
 
-   if (ctx->Texture._EnabledUnits == 0x03)
+   if (ctx->Texture._EnabledCoordUnits == 0x03)
       return GL_FALSE; /* need both units */
 
    mmesa->force_dualtex = GL_TRUE;
@@ -627,16 +645,16 @@ static void mgaUpdateTextureEnvG400( struct gl_context *ctx, GLuint unit )
    mgaContextPtr mmesa = MGA_CONTEXT( ctx );
    const int source = mmesa->tmu_source[unit];
    const struct gl_texture_unit *texUnit = &ctx->Texture.Unit[source];
-   const struct gl_texture_object *tObj = texUnit->_Current;
+   struct gl_texture_object *tObj = texUnit->_Current;
    GLuint *reg = ((GLuint *)&mmesa->setup.tdualstage0 + unit);
-   mgaTextureObjectPtr t = (mgaTextureObjectPtr) tObj->DriverData;
-   GLenum format = tObj->Image[0][tObj->BaseLevel]->_BaseFormat;
+   mgaTextureObjectPtr t = mga_tex_obj( tObj );
+   GLenum format = tObj->Image[0][tObj->Attrib.BaseLevel]->_BaseFormat;
 
    if (tObj != ctx->Texture.Unit[source].CurrentTex[TEXTURE_2D_INDEX] &&
        tObj != ctx->Texture.Unit[source].CurrentTex[TEXTURE_RECT_INDEX])
       return;
 
-   switch (ctx->Texture.Unit[source].EnvMode) {
+   switch (ctx->Texture.FixedFuncUnit[source].EnvMode) {
    case GL_REPLACE:
       if (format == GL_ALPHA) {
          *reg = g400_alpha_combine[unit][MGA_REPLACE];
@@ -662,7 +680,7 @@ static void mgaUpdateTextureEnvG400( struct gl_context *ctx, GLuint unit )
          *reg = g400_color_combine[unit][MGA_DECAL];
       } else if (format == GL_RGBA) {
          *reg = g400_color_alpha_combine[unit][MGA_DECAL];
-         if (ctx->Texture._EnabledUnits != 0x03) {
+         if (ctx->Texture._EnabledCoordUnits != 0x03) {
             /* Linear blending mode needs dual texturing enabled */
             *(reg+1) = (TD0_color_arg2_prevstage |
                         TD0_color_sel_arg2 |
@@ -725,20 +743,13 @@ static void disable_tex( struct gl_context *ctx, int unit )
 
    /* Texture unit disabled */
 
-   if ( mmesa->CurrentTexObj[unit] != NULL ) {
-      /* The old texture is no longer bound to this texture unit.
-       * Mark it as such.
-       */
-
-      mmesa->CurrentTexObj[unit]->base.bound &= ~(1UL << unit);
-      mmesa->CurrentTexObj[unit] = NULL;
-   }
+   mmesa->CurrentTexObj[unit] = NULL;
 
    if ( unit != 0 && !mmesa->force_dualtex ) {
       mmesa->setup.tdualstage1 = mmesa->setup.tdualstage0;
    }
 
-   if ( ctx->Texture._EnabledUnits == 0 ) {
+   if ( ctx->Texture._EnabledCoordUnits == 0 ) {
       mmesa->setup.dwgctl &= DC_opcod_MASK;
       mmesa->setup.dwgctl |= DC_opcod_trap;
       mmesa->hw.alpha_sel = AC_alphasel_diffused;
@@ -751,21 +762,14 @@ static GLboolean enable_tex( struct gl_context *ctx, int unit )
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
    const int source = mmesa->tmu_source[unit];
-   const struct gl_texture_unit *texUnit = &ctx->Texture.Unit[source];
-   const struct gl_texture_object *tObj = texUnit->_Current;
-   mgaTextureObjectPtr t = (mgaTextureObjectPtr) tObj->DriverData;
+   struct gl_texture_object *tObj = ctx->Texture.Unit[source]._Current;
+   const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, source);
 
-   /* Upload teximages (not pipelined)
+   /* Layout and upload are checked each time, the sampler may change the
+    * number of mipmap levels.
     */
-   if (t->base.dirty_images[0]) {
-      FLUSH_BATCH( mmesa );
-      mgaSetTexImages( mmesa, tObj );
-      if ( t->base.memBlock == NULL ) {
-	 return GL_FALSE;
-      }
-   }
-
-   return GL_TRUE;
+   FLUSH_BATCH( mmesa );
+   return mgaSetTexImages( mmesa, tObj, samp );
 }
 
 static GLboolean update_tex_common( struct gl_context *ctx, int unit )
@@ -774,31 +778,16 @@ static GLboolean update_tex_common( struct gl_context *ctx, int unit )
    const int source = mmesa->tmu_source[unit];
    const struct gl_texture_unit *texUnit = &ctx->Texture.Unit[source];
    struct gl_texture_object	*tObj = texUnit->_Current;
-   mgaTextureObjectPtr t = (mgaTextureObjectPtr) tObj->DriverData;
+   mgaTextureObjectPtr t = mga_tex_obj( tObj );
 
    /* Fallback if there's a texture border */
-   if ( tObj->Image[0][tObj->BaseLevel]->Border > 0 ) {
+   if ( tObj->Image[0][tObj->Attrib.BaseLevel]->Border > 0 ) {
       return GL_FALSE;
    }
 
+   mmesa->CurrentTexObj[unit] = t;
 
-   /* Update state if this is a different texture object to last
-    * time.
-    */
-   if ( mmesa->CurrentTexObj[unit] != t ) {
-      if ( mmesa->CurrentTexObj[unit] != NULL ) {
-	 /* The old texture is no longer bound to this texture unit.
-	  * Mark it as such.
-	  */
-
-	 mmesa->CurrentTexObj[unit]->base.bound &= ~(1UL << unit);
-      }
-
-      mmesa->CurrentTexObj[unit] = t;
-      t->base.bound |= (1UL << unit);
-
-      driUpdateTextureLRU( (driTextureObject *) t ); /* done too often */
-   }
+   mgaSetTexSampler( t, _mesa_get_samplerobj(ctx, source) );
 
    /* register setup */
    if ( unit == 1 ) {
@@ -813,9 +802,6 @@ static GLboolean update_tex_common( struct gl_context *ctx, int unit )
    mmesa->setup.dwgctl &= DC_opcod_MASK;
    mmesa->setup.dwgctl |= DC_opcod_texture_trap;
 
-   /* FIXME: The Radeon has some cached state so that it can avoid calling
-    * FIXME: UpdateTextureEnv in some cases.  Is that possible here?
-    */
    if (MGA_IS_G400(mmesa)) {
       /* G400: Regardless of texture env mode, we use the alpha from the
        * texture unit (AC_alphasel_fromtex) since it will have already
@@ -831,7 +817,7 @@ static GLboolean update_tex_common( struct gl_context *ctx, int unit )
    }
 
    t->setup.texctl2 &= TMC_dualtex_MASK;
-   if (ctx->Texture._EnabledUnits == 0x03 || mmesa->force_dualtex) {
+   if (ctx->Texture._EnabledCoordUnits == 0x03 || mmesa->force_dualtex) {
       t->setup.texctl2 |= TMC_dualtex_enable;
    }
 
@@ -846,15 +832,15 @@ static GLboolean updateTextureUnit( struct gl_context *ctx, int unit )
 {
    mgaContextPtr mmesa = MGA_CONTEXT( ctx );
    const int source = mmesa->tmu_source[unit];
-   const struct gl_texture_unit *texUnit = &ctx->Texture.Unit[source];
+   const struct gl_texture_object *tObj = ctx->Texture.Unit[source]._Current;
 
 
-   if ( texUnit->_ReallyEnabled == TEXTURE_2D_BIT ||
-        texUnit->_ReallyEnabled == TEXTURE_RECT_BIT ) {
+   if ( tObj && (tObj->Target == GL_TEXTURE_2D ||
+		 tObj->Target == GL_TEXTURE_RECTANGLE) ) {
       return(enable_tex( ctx, unit ) &&
 	     update_tex_common( ctx, unit ));
    }
-   else if ( texUnit->_ReallyEnabled ) {
+   else if ( tObj ) {
       return GL_FALSE;
    }
    else {
@@ -882,7 +868,7 @@ void mgaUpdateTextureState( struct gl_context *ctx )
    mmesa->tmu_source[0] = 0;
    mmesa->tmu_source[1] = 1;
 
-   if ((ctx->Texture._EnabledUnits & 0x03) == 0x02) {
+   if ((ctx->Texture._EnabledCoordUnits & 0x03) == 0x02) {
       /* only texture 1 enabled */
       mmesa->tmu_source[0] = 1;
       mmesa->tmu_source[1] = 0;

@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,9 +27,10 @@
  */
 
 
+#include <stdio.h>
+#include <string.h>
+
 #include "main/mtypes.h"
-#include "main/framebuffer.h"
-#include "main/mm.h"
 
 #include "mgacontext.h"
 #include "mgadd.h"
@@ -40,23 +42,29 @@
  ***************************************/
 
 
+const char *mgaGetRendererString( const mgaScreenPrivate *screen )
+{
+   static char buffer[128];
+
+   driGetRendererString( buffer,
+			 screen->chipset == MGA_CARD_TYPE_G550 ? "G550" :
+			 screen->chipset == MGA_CARD_TYPE_G400 ? "G400" :
+			 screen->chipset == MGA_CARD_TYPE_G200 ? "G200" : "MGA",
+			 0 );
+   strcat( buffer, " DRI2" );
+   return buffer;
+}
+
 static const GLubyte *mgaGetString( struct gl_context *ctx, GLenum name )
 {
    mgaContextPtr mmesa = MGA_CONTEXT( ctx );
-   static char buffer[128];
-   unsigned   offset;
 
    switch ( name ) {
    case GL_VENDOR:
       return (GLubyte *) "VA Linux Systems Inc.";
 
    case GL_RENDERER:
-      offset = driGetRendererString( buffer, 
-				     MGA_IS_G400(mmesa) ? "G400" :
-				     MGA_IS_G200(mmesa) ? "G200" : "MGA",
-				     mmesa->mgaScreen->agpMode );
-
-      return (GLubyte *)buffer;
+      return (GLubyte *) mgaGetRendererString( mmesa->mgaScreen );
 
    default:
       return NULL;

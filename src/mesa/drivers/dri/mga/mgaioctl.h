@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,79 +33,46 @@
 #include "mgacontext.h"
 #include "mga_xmesa.h"
 
-void mgaCopyBuffer( __DRIdrawable *dPriv );
-void mgaWaitForVBlank( mgaContextPtr mmesa );
-
-void mgaGetILoadBufferLocked( mgaContextPtr mmesa );
-void mgaFireILoadLocked( mgaContextPtr mmesa,
-			 GLuint offset, GLuint length );
-
-void mgaWaitAgeLocked( mgaContextPtr mmesa, int age );
-
 void mgaFlushVertices( mgaContextPtr mmesa );
-void mgaFlushVerticesLocked( mgaContextPtr mmesa );
-int mgaFlushDMA( int fd, drmLockFlags flags );
+void mgaFlushCmdBuf( mgaContextPtr mmesa );
+void mgaFlushFrame( mgaContextPtr mmesa );
+GLboolean mgaReserveBatch( mgaContextPtr mmesa, struct mga_bo *const *bos,
+                           const bool *texture, unsigned nr_bos,
+                           unsigned ndw );
+void mgaWaitRenderbuffer( mgaContextPtr mmesa, struct mga_renderbuffer *rb,
+                          GLbitfield mode );
+GLboolean mgaBlit( mgaContextPtr mmesa,
+                   struct mga_renderbuffer *src, GLint srcx, GLint srcy,
+                   struct mga_renderbuffer *dst, GLint dstx, GLint dsty,
+                   GLsizei width, GLsizei height );
 
 void mgaInitIoctlFuncs( struct dd_function_table *functions );
 
 #define FLUSH_BATCH(mmesa) do {						\
-        if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)  				\
-              fprintf(stderr, "FLUSH_BATCH in %s\n", __FUNCTION__);	\
-	if (mmesa->vertex_dma_buffer) mgaFlushVertices(mmesa);		\
+	if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)  				\
+	      fprintf(stderr, "FLUSH_BATCH in %s\n", __func__);	\
+	if ((mmesa)->vb_used) mgaFlushVertices(mmesa);			\
 } while (0)
 
 #define MGA_STATECHANGE(mmesa, flag) do {	\
    FLUSH_BATCH(mmesa);				\
-   mmesa->dirty |= flag;			\
+   (mmesa)->dirty |= flag;			\
 } while (0)
 
-
-extern drmBufPtr mga_get_buffer_ioctl( mgaContextPtr mmesa );
-
-static INLINE
+static inline
 GLuint *mgaAllocDmaLow( mgaContextPtr mmesa, int bytes )
 {
    GLuint *head;
 
-   /* If there is no DMA buffer currently allocated or the currently
-    * allocated DMA buffer doesn't have enough room left for this request,
-    * a new buffer will need to be allocated.
-    */
-   if ( (mmesa->vertex_dma_buffer == NULL)
-	|| ((mmesa->vertex_dma_buffer->used + bytes) 
-	    > mmesa->vertex_dma_buffer->total) ) {
-      LOCK_HARDWARE( mmesa );
+   assert(bytes <= (int)mmesa->vb_size);
 
-      /* In the case where the existing buffer does not have enough room,
-       * we need to flush it out to the hardware.
-       */
-      if ( mmesa->vertex_dma_buffer != NULL ) {
-	 mgaFlushVerticesLocked( mmesa );
-      }
-	   
-      mmesa->vertex_dma_buffer = mga_get_buffer_ioctl( mmesa );
-      UNLOCK_HARDWARE( mmesa );
-   }
+   /* Vertex packets are flushed whole, primitives never straddle two. */
+   if ( mmesa->vb_used + bytes > mmesa->vb_size )
+      mgaFlushVertices( mmesa );
 
-   head = (GLuint *)((char *)mmesa->vertex_dma_buffer->address +
-		      mmesa->vertex_dma_buffer->used);
-
-   mmesa->vertex_dma_buffer->used += bytes;
+   head = (GLuint *)((char *)mmesa->vb + mmesa->vb_used);
+   mmesa->vb_used += bytes;
    return head;
 }
-
-
-#define UPDATE_LOCK( mmesa, flags )					\
-do {									\
-   GLint ret = mgaFlushDMA( mmesa->driFd, flags );			\
-   if ( ret < 0 ) {							\
-      drmCommandNone( mmesa->driFd, DRM_MGA_RESET );			\
-      UNLOCK_HARDWARE( mmesa );						\
-      fprintf( stderr, "%s: flush return = %s (%d), flags = 0x%08x\n",	\
-	       __FUNCTION__, strerror( -ret ), -ret,			\
-	       (unsigned)(flags) );					\
-      exit( 1 );							\
-   }									\
-} while (0)
 
 #endif

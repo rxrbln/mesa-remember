@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -37,15 +38,11 @@ extern void mgaRasterPrimitive( struct gl_context *ctx, GLenum prim, GLuint hwpr
 extern void mgaFallback( struct gl_context *ctx, GLuint bit, GLboolean mode );
 #define FALLBACK( ctx, bit, mode ) mgaFallback( ctx, bit, mode )
 
-#define _MGA_NEW_RENDERSTATE (_DD_NEW_POINT_SMOOTH |		\
-			      _DD_NEW_LINE_SMOOTH |		\
-			      _DD_NEW_LINE_STIPPLE |		\
-			      _DD_NEW_TRI_SMOOTH |		\
-			      _DD_NEW_FLATSHADE |		\
-			      _DD_NEW_TRI_LIGHT_TWOSIDE |	\
-			      _DD_NEW_TRI_OFFSET |		\
-			      _DD_NEW_TRI_UNFILLED |		\
-			      _DD_NEW_TRI_STIPPLE |		\
+#define _MGA_NEW_RENDERSTATE (_NEW_LINE |			\
+			      _NEW_POINT |			\
+			      _NEW_POLYGON |			\
+			      _NEW_LIGHT |			\
+			      _NEW_PROGRAM |			\
 			      _NEW_POLYGONSTIPPLE)
 
 #endif

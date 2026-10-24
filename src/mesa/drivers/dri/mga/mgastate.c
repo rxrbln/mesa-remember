@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -29,8 +30,10 @@
 #include "main/mtypes.h"
 #include "main/colormac.h"
 #include "main/dd.h"
-#include "main/mm.h"
+#include "main/framebuffer.h"
+#include "main/fbobject.h"
 #include "main/state.h"
+#include "main/viewport.h"
 
 #include "mgacontext.h"
 #include "mgadd.h"
@@ -40,6 +43,7 @@
 #include "mgatris.h"
 #include "mgaioctl.h"
 #include "mgaregs.h"
+#include "mga_xmesa.h"
 
 #include "swrast/swrast.h"
 #include "vbo/vbo.h"
@@ -48,8 +52,8 @@
 #include "tnl/t_pipeline.h"
 #include "swrast_setup/swrast_setup.h"
 
-#include "xmlpool.h"
-#include "drirenderbuffer.h"
+
+#define PACK_COLOR_888(r, g, b) (((r) << 16) | ((g) << 8) | (b))
 
 
 static void updateSpecularLighting( struct gl_context *ctx );
@@ -115,7 +119,7 @@ static void mgaDDAlphaFunc(struct gl_context *ctx, GLenum func, GLfloat ref)
 static void updateBlendLogicOp(struct gl_context *ctx)
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
-   GLboolean logicOp = _mesa_rgba_logicop_enabled(ctx);
+   GLboolean logicOp = ctx->Color.ColorLogicOpEnabled;
 
    MGA_STATECHANGE( mmesa, MGA_UPLOAD_CONTEXT );
 
@@ -198,7 +202,7 @@ static void mgaDDBlendFuncSeparate( struct gl_context *ctx, GLenum sfactorRGB,
    mmesa->hw.blend_func = (src | dst);
 
    FALLBACK( ctx, MGA_FALLBACK_BLEND,
-             ctx->Color.BlendEnabled && !_mesa_rgba_logicop_enabled(ctx) &&
+             ctx->Color.BlendEnabled && !ctx->Color.ColorLogicOpEnabled &&
              mmesa->hw.blend_func == (AC_src_src_alpha_sat | AC_dst_zero) );
 }
 
@@ -251,23 +255,6 @@ static void mgaDDDepthMask(struct gl_context *ctx, GLboolean flag)
 }
 
 
-static void mgaDDClearDepth(struct gl_context *ctx, GLclampd d)
-{
-   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
-
-   /* Select the Z depth.  The ~ is used because the _MASK values in the
-    * MGA driver are used to mask OFF the selected bits.  In this case,
-    * we want to mask off everything except the MA_zwidth bits.
-    */
-   switch (mmesa->setup.maccess & ~MA_zwidth_MASK) {
-   case MA_zwidth_16: mmesa->ClearDepth = d * 0x0000ffff; break;
-   case MA_zwidth_24: mmesa->ClearDepth = d * 0xffffff00; break;
-   case MA_zwidth_32: mmesa->ClearDepth = d * 0xffffffff; break;
-   default: return;
-   }
-}
-
-
 /* =============================================================
  * Fog
  */
@@ -293,38 +280,37 @@ static void mgaDDFogfv(struct gl_context *ctx, GLenum pname, const GLfloat *para
  */
 
 
+/* Clip rectangle in buffer coordinates: the drawable intersected with
+ * the scissor rectangle.
+ */
 void mgaUpdateClipping(const struct gl_context *ctx)
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   const struct gl_framebuffer *fb = ctx->DrawBuffer;
+   int x1 = fb->_Xmin;
+   int x2 = fb->_Xmax;
+   int y1 = fb->_Ymin;
+   int y2 = fb->_Ymax;
 
-   if (mmesa->driDrawable)
-   {
-      int x1 = mmesa->driDrawable->x + ctx->Scissor.X;
-      int y1 = mmesa->driDrawable->y + mmesa->driDrawable->h
-	 - (ctx->Scissor.Y + ctx->Scissor.Height);
-      int x2 = x1 + ctx->Scissor.Width;
-      int y2 = y1 + ctx->Scissor.Height;
-
-      if (x1 < 0) x1 = 0;
-      if (y1 < 0) y1 = 0;
-      if (x2 < 0) x2 = 0;
-      if (y2 < 0) y2 = 0;
-
-      mmesa->scissor_rect.x1 = x1;
-      mmesa->scissor_rect.y1 = y1;
-      mmesa->scissor_rect.x2 = x2;
-      mmesa->scissor_rect.y2 = y2;
-
-      mmesa->dirty |= MGA_UPLOAD_CLIPRECTS;
+   if (_mesa_is_winsys_fbo(fb)) {
+      y1 = fb->Height - fb->_Ymax;
+      y2 = fb->Height - fb->_Ymin;
    }
+
+   mmesa->clip.x1 = MAX2(x1, 0);
+   mmesa->clip.y1 = MAX2(y1, 0);
+   mmesa->clip.x2 = MAX2(x2, 0);
+   mmesa->clip.y2 = MAX2(y2, 0);
+
+   mmesa->dirty |= MGA_UPLOAD_CLIPRECTS;
 }
 
 
-static void mgaDDScissor( struct gl_context *ctx, GLint x, GLint y,
-			  GLsizei w, GLsizei h )
+static void mgaDDScissor( struct gl_context *ctx )
 {
-   if ( ctx->Scissor.Enabled ) {
+   if ( ctx->Scissor.EnableFlags ) {
       FLUSH_BATCH( MGA_CONTEXT(ctx) );	/* don't pipeline cliprect changes */
+      _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
       mgaUpdateClipping( ctx );
    }
 }
@@ -369,21 +355,31 @@ static void mgaDDCullFaceFrontFace(struct gl_context *ctx, GLenum unused)
  * Masks
  */
 
+static GLuint mgaPlaneMask( struct gl_context *ctx, GLuint cpp )
+{
+   GLuint mask = mgaPackColor(cpp,
+			      GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 0) * 0xff,
+			      GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 1) * 0xff,
+			      GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 2) * 0xff,
+			      GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 3) * 0xff);
+
+   if (cpp == 2)
+      mask = mask | (mask << 16);
+
+   return mask;
+}
+
 static void mgaDDColorMask(struct gl_context *ctx, 
 			   GLboolean r, GLboolean g, 
 			   GLboolean b, GLboolean a )
 {
    mgaContextPtr mmesa = MGA_CONTEXT( ctx );
-   mgaScreenPrivate *mgaScreen = mmesa->mgaScreen;
-   GLuint mask = mgaPackColor(mgaScreen->cpp,
-			      ctx->Color.ColorMask[0][RCOMP],
-			      ctx->Color.ColorMask[0][GCOMP],
-			      ctx->Color.ColorMask[0][BCOMP],
-			      ctx->Color.ColorMask[0][ACOMP]);
+   GLuint mask;
 
-   if (mgaScreen->cpp == 2)
-      mask = mask | (mask << 16);
+   if (!mmesa->draw_rb)
+      return;
 
+   mask = mgaPlaneMask(ctx, mmesa->draw_rb->cpp);
    if (mmesa->setup.plnwt != mask) {
       MGA_STATECHANGE( mmesa, MGA_UPLOAD_CONTEXT );
       mmesa->setup.plnwt = mask;      
@@ -680,30 +676,29 @@ mgaDDStencilOpSeparate(struct gl_context *ctx, GLenum face, GLenum fail, GLenum 
 void mgaCalcViewport( struct gl_context *ctx )
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
-   const GLfloat *v = ctx->Viewport._WindowMap.m;
-   GLfloat *m = mmesa->hw_viewport;
+   float scale[3], translate[3];
 
-   /* See also mga_translate_vertex.
+   _mesa_get_viewport_xform(ctx, 0, scale, translate);
+
+   if (_mesa_is_winsys_fbo(ctx->DrawBuffer)) {
+      scale[1] = -scale[1];
+      translate[1] = ctx->DrawBuffer->Height - translate[1];
+   }
+
+   /* See also SUBPIXEL_X/Y, the WARP expects depth in [0, 1].
     */
-   m[MAT_SX] =   v[MAT_SX];
-   m[MAT_TX] =   v[MAT_TX] + mmesa->drawX + SUBPIXEL_X;
-   m[MAT_SY] = - v[MAT_SY];
-   m[MAT_TY] = - v[MAT_TY] + mmesa->driDrawable->h + mmesa->drawY + SUBPIXEL_Y;
-   m[MAT_SZ] =   v[MAT_SZ] * mmesa->depth_scale;
-   m[MAT_TZ] =   v[MAT_TZ] * mmesa->depth_scale;
+   translate[0] += SUBPIXEL_X;
+   translate[1] += SUBPIXEL_Y;
 
-   mmesa->SetupNewInputs = ~0;
+   _math_matrix_viewport(&mmesa->ViewportMatrix, scale, translate, 1.0);
 }
 
-static void mgaViewport( struct gl_context *ctx, 
-			  GLint x, GLint y, 
-			  GLsizei width, GLsizei height )
+static void mgaViewport( struct gl_context *ctx )
 {
    mgaCalcViewport( ctx );
 }
 
-static void mgaDepthRange( struct gl_context *ctx, 
-			    GLclampd nearval, GLclampd farval )
+static void mgaDepthRange( struct gl_context *ctx )
 {
    mgaCalcViewport( ctx );
 }
@@ -713,21 +708,6 @@ static void mgaDepthRange( struct gl_context *ctx,
  * Miscellaneous
  */
 
-static void mgaDDClearColor(struct gl_context *ctx, 
-			    const GLfloat color[4] )
-{
-   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
-   GLubyte c[4];
-   CLAMPED_FLOAT_TO_UBYTE(c[0], color[0]);
-   CLAMPED_FLOAT_TO_UBYTE(c[1], color[1]);
-   CLAMPED_FLOAT_TO_UBYTE(c[2], color[2]);
-   CLAMPED_FLOAT_TO_UBYTE(c[3], color[3]);
-
-   mmesa->ClearColor = mgaPackColor( mmesa->mgaScreen->cpp,
-				     c[0], c[1], c[2], c[3]);
-}
-
-
 /* Fallback to swrast for select and feedback.
  */
 static void mgaRenderMode( struct gl_context *ctx, GLenum mode )
@@ -736,7 +716,7 @@ static void mgaRenderMode( struct gl_context *ctx, GLenum mode )
 }
 
 
-static void mgaDDLogicOp( struct gl_context *ctx, GLenum opcode )
+static void mgaDDLogicOp( struct gl_context *ctx, enum gl_logicop_mode opcode )
 {
    mgaContextPtr mmesa = MGA_CONTEXT( ctx );
 
@@ -745,88 +725,86 @@ static void mgaDDLogicOp( struct gl_context *ctx, GLenum opcode )
 }
 
 
-static void mga_set_cliprects(mgaContextPtr mmesa)
-{
-   __DRIdrawable *driDrawable = mmesa->driDrawable;
-
-   if ((mmesa->draw_buffer != MGA_FRONT)
-       || (driDrawable->numBackClipRects == 0)) {
-      if (driDrawable->numClipRects == 0) {
-	  static drm_clip_rect_t zeroareacliprect = {0,0,0,0};
-	  mmesa->numClipRects = 1;
-	  mmesa->pClipRects = &zeroareacliprect;
-      } else {
-	  mmesa->numClipRects = driDrawable->numClipRects;
-	  mmesa->pClipRects = driDrawable->pClipRects;
-      }
-      mmesa->drawX = driDrawable->x;
-      mmesa->drawY = driDrawable->y;
-   } else {
-      mmesa->numClipRects = driDrawable->numBackClipRects;
-      mmesa->pClipRects = driDrawable->pBackClipRects;
-      mmesa->drawX = driDrawable->backX;
-      mmesa->drawY = driDrawable->backY;
-   }
-
-   mmesa->setup.dstorg = mmesa->drawOffset;
-   mmesa->dirty |= MGA_UPLOAD_CONTEXT | MGA_UPLOAD_CLIPRECTS;
-}
-
-
-void mgaUpdateRects( mgaContextPtr mmesa, GLuint buffers )
-{
-   __DRIdrawable *const driDrawable = mmesa->driDrawable;
-   __DRIdrawable *const driReadable = mmesa->driReadable;
-
-   mmesa->dirty_cliprects = 0;	
-
-   driUpdateFramebufferSize(mmesa->glCtx, driDrawable);
-   if (driDrawable != driReadable) {
-      driUpdateFramebufferSize(mmesa->glCtx, driReadable);
-   }
-
-   mga_set_cliprects(mmesa);
-
-   mgaUpdateClipping( mmesa->glCtx );
-   mgaCalcViewport( mmesa->glCtx );
-}
-
-
-static void mgaDDDrawBuffer(struct gl_context *ctx, GLenum mode )
+/* Select the render target, falling back to software for buffers the
+ * hardware can not render to.
+ */
+void mgaUpdateDrawBuffer( struct gl_context *ctx )
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct mga_renderbuffer *rb = NULL;
+   struct mga_renderbuffer *drb = NULL;
+   GLboolean fallback = GL_FALSE;
 
    FLUSH_BATCH( mmesa );
 
-   if (ctx->DrawBuffer->_NumColorDrawBuffers != 1) {
-      /* GL_NONE or GL_FRONT_AND_BACK or stereo left&right, etc */
-      FALLBACK( ctx, MGA_FALLBACK_DRAW_BUFFER, GL_TRUE );
-      return;
+   if (!_mesa_is_winsys_fbo(fb) || fb->_NumColorDrawBuffers != 1) {
+      /* GL_NONE or GL_FRONT_AND_BACK or user framebuffer objects */
+      fallback = GL_TRUE;
+   } else {
+      switch ( fb->_ColorDrawBufferIndexes[0] ) {
+      case BUFFER_FRONT_LEFT:
+      case BUFFER_BACK_LEFT:
+	 rb = mga_renderbuffer(fb->_ColorDrawBuffers[0]);
+	 break;
+      default:
+	 fallback = GL_TRUE;
+	 break;
+      }
    }
 
-   switch ( ctx->DrawBuffer->_ColorDrawBufferIndexes[0] ) {
-   case BUFFER_FRONT_LEFT:
-      mmesa->setup.dstorg = mmesa->mgaScreen->frontOffset;
-      mmesa->draw_buffer = MGA_FRONT;
-      break;
-   case BUFFER_BACK_LEFT:
-      mmesa->setup.dstorg = mmesa->mgaScreen->backOffset;
-      mmesa->draw_buffer = MGA_BACK;
-      break;
-   default:
-      FALLBACK( ctx, MGA_FALLBACK_DRAW_BUFFER, GL_TRUE );
-      return;
+   /* The PITCH register is shared by color and depth buffer */
+   if (rb && (!rb->bo || (rb->cpp != 2 && rb->cpp != 4) ||
+	      (rb->pitch / rb->cpp) % 32 || rb->pitch / rb->cpp >= 4096 ||
+	      rb->base.Base.Width > rb->pitch / rb->cpp ||
+	      rb->base.Base.Height > 4096))
+      fallback = GL_TRUE;
+
+   if (rb && !fallback && fb->Visual.depthBits) {
+      drb = ((struct mga_framebuffer *) fb)->depth_rb;
+      if (!drb || !drb->bo ||
+	  drb->pitch / drb->cpp != rb->pitch / rb->cpp)
+	 fallback = GL_TRUE;
    }
 
-   mmesa->dirty |= MGA_UPLOAD_CONTEXT;
-   mga_set_cliprects(mmesa);
-   FALLBACK(ctx, MGA_FALLBACK_DRAW_BUFFER, GL_FALSE);
+   if (fallback) {
+      rb = NULL;
+      drb = NULL;
+   }
+
+   if (rb != mmesa->draw_rb || drb != mmesa->depth_rb)
+      mmesa->dirty |= MGA_UPLOAD_CONTEXT | MGA_UPLOAD_CLIPRECTS;
+
+   mmesa->draw_rb = rb;
+   mmesa->depth_rb = drb;
+
+   if (rb) {
+      mmesa->setup.maccess &= MA_pwidth_MASK;
+      mmesa->setup.maccess |= (rb->cpp == 2) ? MA_pwidth_16 : MA_pwidth_32;
+      mmesa->setup.plnwt = mgaPlaneMask(ctx, rb->cpp);
+   }
+
+   /* Without depth buffer zwidth must not exceed the color cpp */
+   mmesa->setup.maccess &= MA_zwidth_MASK;
+   if (drb)
+      mmesa->setup.maccess |= (drb->cpp == 2) ? MA_zwidth_16 : MA_zwidth_24;
+
+   mgaUpdateClipping( ctx );
+   mgaCalcViewport( ctx );
+
+   FALLBACK( ctx, MGA_FALLBACK_DRAW_BUFFER, fallback );
+}
+
+
+static void mgaDDDrawBuffer(struct gl_context *ctx )
+{
+   mgaUpdateDrawBuffer( ctx );
 }
 
 
 static void mgaDDReadBuffer(struct gl_context *ctx, GLenum mode )
 {
-   /* nothing, until we implement h/w glRead/CopyPixels or CopyTexImage */
+   /* nothing, reads are done by mapping the renderbuffer */
 }
 
 
@@ -864,7 +842,7 @@ static void mgaDDEnable(struct gl_context *ctx, GLenum cap, GLboolean state)
 
    case GL_SCISSOR_TEST:
       FLUSH_BATCH( mmesa );
-      mmesa->scissor = state;
+      _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
       mgaUpdateClipping( ctx );
       break;
 
@@ -904,6 +882,7 @@ static void mgaDDEnable(struct gl_context *ctx, GLenum cap, GLboolean state)
       else {
 	 FALLBACK( ctx, MGA_FALLBACK_STENCIL, state );
       }
+      break;
    default:
       break;
    }
@@ -915,34 +894,87 @@ static void mgaDDEnable(struct gl_context *ctx, GLenum cap, GLboolean state)
 
 static void mgaDDPrintDirty( const char *msg, GLuint state )
 {
-   fprintf(stderr, "%s (0x%03x): %s%s%s%s%s%s%s\n",
+   fprintf(stderr, "%s (0x%03x): %s%s%s%s%s\n",
 	   msg,
 	   (unsigned int) state,
-	   (state & MGA_WAIT_AGE)          ? "wait-age " : "",
-	   (state & MGA_UPLOAD_TEX0IMAGE)  ? "upload-tex0-img " : "",
-	   (state & MGA_UPLOAD_TEX1IMAGE)  ? "upload-tex1-img " : "",
 	   (state & MGA_UPLOAD_CONTEXT)    ? "upload-ctx " : "",
 	   (state & MGA_UPLOAD_TEX0)       ? "upload-tex0 " : "",
 	   (state & MGA_UPLOAD_TEX1)       ? "upload-tex1 " : "",
-	   (state & MGA_UPLOAD_PIPE)       ? "upload-pipe " : ""
+	   (state & MGA_UPLOAD_PIPE)       ? "upload-pipe " : "",
+	   (state & MGA_UPLOAD_CLIPRECTS)  ? "upload-clip " : ""
       );
 }
 
-/* Push the state into the sarea and/or texture memory.
- */
-void mgaEmitHwStateLocked( mgaContextPtr mmesa )
+static void mgaEmitTexture( mgaContextPtr mmesa, int unit )
 {
-   drm_mga_sarea_t *sarea = mmesa->sarea;
-   struct gl_context * ctx = mmesa->glCtx;
+   mgaTextureObject_t *t = mmesa->CurrentTexObj[unit];
+   struct drm_mga_pkt_texture *tex;
+
+   tex = (struct drm_mga_pkt_texture *)
+      mga_cmdbuf_packet( &mmesa->cmdbuf, MGA_PKT_TEXTURE, sizeof(*tex) / 4 );
+   if (!tex)
+      return;
+
+   tex->unit = unit;
+   tex->bo = mga_cmdbuf_add_bo( &mmesa->cmdbuf, t->bo, MGA_SUBMIT_BO_READ,
+				 true );
+   tex->texorg[0] = t->setup.texorg;
+   tex->texorg[1] = t->setup.texorg1;
+   tex->texorg[2] = t->setup.texorg2;
+   tex->texorg[3] = t->setup.texorg3;
+   tex->texorg[4] = t->setup.texorg4;
+   tex->reloc_mask = t->reloc_mask;
+   tex->texctl = t->setup.texctl;
+   tex->texctl2 = (t->setup.texctl2 & ~TMC_specen_enable) | mmesa->hw.specen;
+   tex->texfilter = t->setup.texfilter;
+   tex->texbordercol = t->setup.texbordercol;
+   tex->texwidth = t->setup.texwidth;
+   tex->texheight = t->setup.texheight;
+}
+
+/* Emit the dirty state ahead of ndw dwords of vertex data.
+ */
+GLboolean mgaEmitHwState( mgaContextPtr mmesa, unsigned ndw )
+{
+   struct gl_context * ctx = &mmesa->glCtx;
+   struct mga_renderbuffer *rb = mmesa->draw_rb;
+   struct mga_renderbuffer *drb = mmesa->depth_rb;
+   struct mga_bo *bos[4];
+   bool tex[4];
+   unsigned nr_bos = 0, extra, i;
+
+   tex[nr_bos] = false;
+   bos[nr_bos++] = rb->bo;
+   if (drb) {
+      tex[nr_bos] = false;
+      bos[nr_bos++] = drb->bo;
+   }
+   for (i = 0; i < 2; i++) {
+      if (mmesa->CurrentTexObj[i]) {
+	 tex[nr_bos] = true;
+	 bos[nr_bos++] = mmesa->CurrentTexObj[i]->bo;
+      }
+   }
+
+   extra = (1 + sizeof(struct drm_mga_pkt_context) / 4) +
+	   2 * (1 + sizeof(struct drm_mga_pkt_texture) / 4) +
+	   (1 + sizeof(struct drm_mga_pkt_pipe) / 4) +
+	   (1 + sizeof(struct drm_mga_pkt_clip) / 4);
+
+   if (!mgaReserveBatch( mmesa, bos, tex, nr_bos, extra + ndw )) {
+      fprintf(stderr, "mga: render target and textures exceed video memory\n");
+      return GL_FALSE;
+   }
 
    if (MGA_DEBUG & DEBUG_VERBOSE_MSG)
-      mgaDDPrintDirty( __FUNCTION__, mmesa->dirty );
+      mgaDDPrintDirty( __func__, mmesa->dirty );
 
    if (mmesa->dirty & MGA_UPLOAD_CONTEXT) {
+      struct drm_mga_pkt_context *c;
+
       mmesa->setup.wflag = _CULL_DISABLE;
       if (mmesa->raster_primitive == GL_TRIANGLES) {
-	 if ((ctx->Texture.Unit[0]._ReallyEnabled == TEXTURE_2D_BIT &&
-	      ctx->Texture.Unit[1]._ReallyEnabled == TEXTURE_2D_BIT)) {
+	 if (ctx->Texture._EnabledCoordUnits == 0x3) {
 	    mmesa->setup.wflag = mmesa->hw.cull_dualtex;
 	 }
 	 else {
@@ -959,11 +991,11 @@ void mgaEmitHwStateLocked( mgaContextPtr mmesa )
        * Z-write mode.  Otherwise, use whatever is set in hw.zmode.
        */
       mmesa->setup.dwgctl &= (DC_zmode_MASK & DC_atype_MASK);
-      mmesa->setup.dwgctl |= (ctx->Depth.Test)
+      mmesa->setup.dwgctl |= (ctx->Depth.Test && drb)
 	  ? mmesa->hw.zmode : (DC_zmode_nozcmp | DC_atype_i);
 
       mmesa->setup.dwgctl &= DC_bop_MASK;
-      mmesa->setup.dwgctl |= _mesa_rgba_logicop_enabled(ctx)
+      mmesa->setup.dwgctl |= ctx->Color.ColorLogicOpEnabled
 	  ? mmesa->hw.rop : mgarop_NoBLK[ GL_COPY & 0x0f ];
 
       mmesa->setup.alphactrl &= AC_src_MASK & AC_dst_MASK & AC_atmode_MASK
@@ -974,36 +1006,74 @@ void mgaEmitHwStateLocked( mgaContextPtr mmesa )
 	 ((AC_src_one | AC_dst_zero) & ~mmesa->hw.blend_func_enable) |
 	 mmesa->hw.alpha_sel;
 
-      memcpy( &sarea->context_state, &mmesa->setup, sizeof(mmesa->setup));
+      c = (struct drm_mga_pkt_context *)
+	 mga_cmdbuf_packet( &mmesa->cmdbuf, MGA_PKT_CONTEXT, sizeof(*c) / 4 );
+      if (!c)
+	 return GL_FALSE;
+
+      c->color_bo = mga_cmdbuf_add_bo( &mmesa->cmdbuf, rb->bo,
+				       MGA_SUBMIT_BO_WRITE, false );
+      c->color_offset = 0;
+      if (drb) {
+	 c->depth_bo = mga_cmdbuf_add_bo( &mmesa->cmdbuf, drb->bo,
+					  MGA_SUBMIT_BO_READ |
+					  MGA_SUBMIT_BO_WRITE, false );
+	 c->depth_offset = 0;
+      } else {
+	 c->depth_bo = MGA_NO_BO;
+	 c->depth_offset = 0;
+      }
+      c->pitch = rb->pitch / rb->cpp;
+      c->width = rb->base.Base.Width;
+      c->height = rb->base.Base.Height;
+      c->maccess = mmesa->setup.maccess;
+      c->plnwt = mmesa->setup.plnwt;
+      c->dwgctl = mmesa->setup.dwgctl;
+      c->alphactrl = mmesa->setup.alphactrl;
+      c->fogcolor = mmesa->setup.fogcolor;
+      c->wflag = mmesa->setup.wflag;
+      c->tdualstage0 = mmesa->setup.tdualstage0;
+      c->tdualstage1 = mmesa->setup.tdualstage1;
+      c->fcol = mmesa->setup.fcol;
+      c->stencil = mmesa->setup.stencil;
+      c->stencilctl = mmesa->setup.stencilctl;
+
+      mmesa->dirty |= MGA_UPLOAD_CLIPRECTS;
    }
 
-   if ((mmesa->dirty & MGA_UPLOAD_TEX0) && mmesa->CurrentTexObj[0]) {
-      memcpy(&sarea->tex_state[0],
-	     &mmesa->CurrentTexObj[0]->setup,
-	     sizeof(sarea->tex_state[0]));
-   }
+   if ((mmesa->dirty & MGA_UPLOAD_TEX0) && mmesa->CurrentTexObj[0])
+      mgaEmitTexture( mmesa, 0 );
 
-   if ((mmesa->dirty & MGA_UPLOAD_TEX1) && mmesa->CurrentTexObj[1]) {
-      memcpy(&sarea->tex_state[1],
-	     &mmesa->CurrentTexObj[1]->setup,
-	     sizeof(sarea->tex_state[1]));
-   }
-
-   if (mmesa->dirty & (MGA_UPLOAD_TEX0 | MGA_UPLOAD_TEX1)) {
-      sarea->tex_state[0].texctl2 &= ~TMC_specen_enable;
-      sarea->tex_state[1].texctl2 &= ~TMC_specen_enable;
-      sarea->tex_state[0].texctl2 |= mmesa->hw.specen;
-      sarea->tex_state[1].texctl2 |= mmesa->hw.specen;
-   }
+   if ((mmesa->dirty & MGA_UPLOAD_TEX1) && mmesa->CurrentTexObj[1] &&
+       MGA_IS_G400(mmesa))
+      mgaEmitTexture( mmesa, 1 );
 
    if (mmesa->dirty & MGA_UPLOAD_PIPE) {
-/*        mmesa->sarea->wacceptseq = mmesa->hw_primitive; */
-      mmesa->sarea->warp_pipe = mmesa->vertex_format;
-      mmesa->sarea->vertsize = mmesa->vertex_size;
+      struct drm_mga_pkt_pipe *pipe = (struct drm_mga_pkt_pipe *)
+	 mga_cmdbuf_packet( &mmesa->cmdbuf, MGA_PKT_PIPE, sizeof(*pipe) / 4 );
+      if (!pipe)
+	 return GL_FALSE;
+      pipe->pipe = mmesa->vertex_format;
    }
 
-   mmesa->sarea->dirty |= mmesa->dirty;
-   mmesa->dirty &= MGA_UPLOAD_CLIPRECTS;
+   if (mmesa->dirty & MGA_UPLOAD_CLIPRECTS) {
+      struct drm_mga_pkt_clip *clip = (struct drm_mga_pkt_clip *)
+	 mga_cmdbuf_packet( &mmesa->cmdbuf, MGA_PKT_CLIP, sizeof(*clip) / 4 );
+      if (!clip)
+	 return GL_FALSE;
+      clip->x1 = MIN2(mmesa->clip.x1, rb->base.Base.Width);
+      clip->y1 = MIN2(mmesa->clip.y1, rb->base.Base.Height);
+      clip->x2 = MIN2(mmesa->clip.x2, rb->base.Base.Width);
+      clip->y2 = MIN2(mmesa->clip.y2, rb->base.Base.Height);
+   }
+
+   mmesa->dirty = 0;
+
+   if (rb->base.Base.Name == 0 &&
+       mmesa->glCtx.DrawBuffer->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)
+      mmesa->front_buffer_dirty = GL_TRUE;
+
+   return GL_TRUE;
 }
 
 /* =============================================================
@@ -1015,6 +1085,15 @@ static void mgaDDValidateState( struct gl_context *ctx )
    mgaContextPtr mmesa = MGA_CONTEXT( ctx );
 
    FLUSH_BATCH( mmesa );
+
+   if (mmesa->NewGLState & _NEW_BUFFERS) {
+      mgaUpdateDrawBuffer(ctx);
+   }
+
+   if (mmesa->NewGLState & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT)) {
+      mgaUpdateClipping(ctx);
+      mgaCalcViewport(ctx);
+   }
 
    if (mmesa->NewGLState & _NEW_TEXTURE) {
       mgaUpdateTextureState(ctx);
@@ -1034,11 +1113,15 @@ static void mgaDDValidateState( struct gl_context *ctx )
 }
 
 
-static void mgaDDInvalidateState( struct gl_context *ctx, GLuint new_state )
+static void mgaDDInvalidateState( struct gl_context *ctx )
 {
+   GLuint new_state = ctx->NewState;
+
+   if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
+      _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
+
    _swrast_InvalidateState( ctx, new_state );
    _swsetup_InvalidateState( ctx, new_state );
-   _vbo_InvalidateState( ctx, new_state );
    _tnl_InvalidateState( ctx, new_state );
    MGA_CONTEXT(ctx)->NewGLState |= new_state;
 }
@@ -1048,12 +1131,10 @@ static void mgaRunPipeline( struct gl_context *ctx )
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
 
+   mgaPrepareRender( mmesa );
+
    if (mmesa->NewGLState) {
       mgaDDValidateState( ctx );
-   }
-
-   if (mmesa->dirty) {
-       mgaEmitHwStateLocked( mmesa );
    }
 
    _tnl_run_pipeline( ctx );
@@ -1062,22 +1143,7 @@ static void mgaRunPipeline( struct gl_context *ctx )
 
 void mgaInitState( mgaContextPtr mmesa )
 {
-   mgaScreenPrivate *mgaScreen = mmesa->mgaScreen;
-   struct gl_context *ctx = mmesa->glCtx;
-
-   if (ctx->Visual.doubleBufferMode) {
-      /* use back buffer by default */
-      mmesa->draw_buffer = MGA_BACK;
-      mmesa->drawOffset = mmesa->mgaScreen->backOffset;
-      mmesa->readOffset = mmesa->mgaScreen->backOffset;
-      mmesa->setup.dstorg = mgaScreen->backOffset;
-   } else {
-      /* use front buffer by default */
-      mmesa->draw_buffer = MGA_FRONT;
-      mmesa->drawOffset = mmesa->mgaScreen->frontOffset;
-      mmesa->readOffset = mmesa->mgaScreen->frontOffset;
-      mmesa->setup.dstorg = mgaScreen->frontOffset;
-   }
+   struct gl_context *ctx = &mmesa->glCtx;
 
    mmesa->setup.maccess = (MA_memreset_disable |
 			   MA_fogen_disable |
@@ -1087,31 +1153,6 @@ void mgaInitState( mgaContextPtr mmesa )
    if (driQueryOptioni (&mmesa->optionCache, "color_reduction") !=
        DRI_CONF_COLOR_REDUCTION_DITHER)
       mmesa->setup.maccess |= MA_nodither_enable;
-
-   switch (mmesa->mgaScreen->cpp) {
-   case 2:
-      mmesa->setup.maccess |= MA_pwidth_16;
-      break;
-   case 4:
-      mmesa->setup.maccess |= MA_pwidth_32;
-      break;
-   default:
-      fprintf( stderr, "Error: unknown cpp %d, exiting...\n",
-	       mmesa->mgaScreen->cpp );
-      exit( 1 );
-   }
-
-   switch (mmesa->glCtx->Visual.depthBits) {
-   case 16:
-      mmesa->setup.maccess |= MA_zwidth_16;
-      break;
-   case 24:
-      mmesa->setup.maccess |= MA_zwidth_24;
-      break;
-   case 32:
-      mmesa->setup.maccess |= MA_zwidth_32;
-      break;
-   }
 
    mmesa->hw.blend_func = AC_src_one | AC_dst_zero;
    mmesa->hw.blend_func_enable = 0;
@@ -1155,7 +1196,7 @@ void mgaInitState( mgaContextPtr mmesa )
    mmesa->setup.tdualstage0 = 0;
    mmesa->setup.tdualstage1 = 0;
    mmesa->setup.fcol = 0;
-   mmesa->dirty |= MGA_UPLOAD_CONTEXT;
+   mmesa->dirty |= MGA_UPLOAD_ALL;
 
    mmesa->envcolor[0] = 0;
    mmesa->envcolor[1] = 0;
@@ -1180,8 +1221,6 @@ void mgaDDInitStateFuncs( struct gl_context *ctx )
 
    ctx->Driver.DrawBuffer = mgaDDDrawBuffer;
    ctx->Driver.ReadBuffer = mgaDDReadBuffer;
-   ctx->Driver.ClearColor = mgaDDClearColor;
-   ctx->Driver.ClearDepth = mgaDDClearDepth;
    ctx->Driver.LogicOpcode = mgaDDLogicOp;
 
    ctx->Driver.PolygonStipple = mgaDDPolygonStipple;

@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -28,12 +29,11 @@
 #ifndef _MGA_SPAN_H
 #define _MGA_SPAN_H
 
-#include "drirenderbuffer.h"
+#include "mgacontext.h"
 
+extern struct mga_renderbuffer *
+mga_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv );
+extern void mgaInitRenderbufferFuncs( struct dd_function_table *functions );
 extern void mgaDDInitSpanFuncs( struct gl_context *ctx );
-
-extern void
-mgaSetSpanFunctions(driRenderbuffer *rb, const struct gl_config *vis);
-
 
 #endif

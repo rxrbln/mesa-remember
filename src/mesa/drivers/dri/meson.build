@@ -1,4 +1,5 @@
 # Copyright © 2017 Intel Corporation
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
 
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -47,6 +48,11 @@ if with_dri_nouveau
   subdir('nouveau')
   _dri_drivers += libnouveau_vieux
   _dri_link += 'nouveau_vieux_dri.so'
+endif
+if with_dri_mga
+  subdir('mga')
+  _dri_drivers += libmga
+  _dri_link += 'mga_dri.so'
 endif
 
 if _dri_drivers != []

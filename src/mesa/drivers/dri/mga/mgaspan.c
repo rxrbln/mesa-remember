@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -25,203 +26,210 @@
  *    Keith Whitwell <keith@tungstengraphics.com>
  */
 
+#include <stdlib.h>
+
 #include "main/mtypes.h"
+#include "main/formats.h"
+#include "main/renderbuffer.h"
+#include "main/fbobject.h"
+#include "main/framebuffer.h"
+#include "swrast/swrast.h"
+#include "swrast/s_context.h"
+#include "swrast/s_renderbuffer.h"
+#include "util/u_memory.h"
+
 #include "mgadd.h"
 #include "mgacontext.h"
-#include "mgaspan.h"
 #include "mgaioctl.h"
-#include "swrast/swrast.h"
+#include "mgaspan.h"
+#include "mga_xmesa.h"
+#include "mga_swap.h"
 
-#define DBG 0
-
-#define LOCAL_VARS					\
-   mgaContextPtr mmesa = MGA_CONTEXT(ctx);		\
-   __DRIscreen *sPriv = mmesa->driScreen;	\
-   driRenderbuffer *drb = (driRenderbuffer *) rb;	\
-   const __DRIdrawable *dPriv = drb->dPriv;	\
-   GLuint pitch = drb->pitch;				\
-   GLuint height = dPriv->h;				\
-   char *buf = (char *)(sPriv->pFB +			\
-			drb->offset +			\
-			dPriv->x * drb->cpp +		\
-			dPriv->y * pitch);		\
-   GLuint p;						\
-   (void) buf; (void) p
+#define MGA_RB_CLASS 0x6d676172	/* "mgar" */
 
 
-
-#define LOCAL_DEPTH_VARS						\
-   mgaContextPtr mmesa = MGA_CONTEXT(ctx);				\
-   __DRIscreen *sPriv = mmesa->driScreen;			\
-   driRenderbuffer *drb = (driRenderbuffer *) rb;			\
-   const __DRIdrawable *dPriv = drb->dPriv;			\
-   GLuint pitch = drb->pitch;						\
-   GLuint height = dPriv->h;						\
-   char *buf = (char *)(sPriv->pFB +					\
-			drb->offset +					\
-			dPriv->x * drb->cpp +				\
-			dPriv->y * pitch)
-
-#define LOCAL_STENCIL_VARS LOCAL_DEPTH_VARS 
-
-#define HW_LOCK()
-
-/* FIXME could/should we use dPriv->numClipRects like the other drivers? */
-#define HW_CLIPLOOP()						\
-  do {								\
-    int _nc = mmesa->numClipRects;				\
-    while (_nc--) {						\
-       int minx = mmesa->pClipRects[_nc].x1 - mmesa->drawX;	\
-       int miny = mmesa->pClipRects[_nc].y1 - mmesa->drawY;	\
-       int maxx = mmesa->pClipRects[_nc].x2 - mmesa->drawX;	\
-       int maxy = mmesa->pClipRects[_nc].y2 - mmesa->drawY;
-
-#define HW_ENDCLIPLOOP()			\
-    }						\
-  } while (0)
-
-#define HW_UNLOCK()
-
-
-
-#define Y_FLIP(_y) (height - _y - 1)
-
-/* 16 bit, RGB565 color spanline and pixel functions
- */
-#define SPANTMP_PIXEL_FMT GL_RGB
-#define SPANTMP_PIXEL_TYPE GL_UNSIGNED_SHORT_5_6_5
-
-#define TAG(x)    mga##x##_565
-#define TAG2(x,y) mga##x##_565##y
-#include "spantmp2.h"
-
-/* 32 bit, ARGB8888 color spanline and pixel functions
- */
-#define SPANTMP_PIXEL_FMT GL_BGRA
-#define SPANTMP_PIXEL_TYPE GL_UNSIGNED_INT_8_8_8_8_REV
-
-#define TAG(x)    mga##x##_8888
-#define TAG2(x,y) mga##x##_8888##y
-#include "spantmp2.h"
-
-
-/* 16 bit depthbuffer functions.
- */
-#define VALUE_TYPE GLushort
-
-#define WRITE_DEPTH( _x, _y, d )	\
-   *(GLushort *)(buf + (_x)*2 + (_y)*pitch) = d;
-
-#define READ_DEPTH( d, _x, _y )		\
-   d = *(GLushort *)(buf + (_x)*2 + (_y)*pitch);
-
-#define TAG(x) mga##x##_z16
-#include "depthtmp.h"
-
-
-
-
-/* 32 bit depthbuffer functions.
- */
-#define VALUE_TYPE GLuint
-
-#define WRITE_DEPTH( _x, _y, d )	\
-   *(GLuint *)(buf + (_x)*4 + (_y)*pitch) = d;
-
-#define READ_DEPTH( d, _x, _y )		\
-   d = *(GLuint *)(buf + (_x)*4 + (_y)*pitch);
-
-#define TAG(x) mga##x##_z32
-#include "depthtmp.h"
-
-
-
-/* 24/8 bit interleaved depth/stencil functions
- */
-#define VALUE_TYPE GLuint
-
-#define WRITE_DEPTH( _x, _y, d ) {			\
-   GLuint tmp = *(GLuint *)(buf + (_x)*4 + (_y)*pitch);	\
-   tmp &= 0xff;						\
-   tmp |= (d) << 8;					\
-   *(GLuint *)(buf + (_x)*4 + (_y)*pitch) = tmp;		\
+static void
+mgaDeleteRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
+{
+   free( mga_renderbuffer(rb)->map_buffer );
+   mga_bo_reference( &mga_renderbuffer(rb)->bo, NULL );
+   _mesa_delete_renderbuffer( ctx, rb );
 }
 
-#define READ_DEPTH( d, _x, _y )	{				\
-   d = (*(GLuint *)(buf + (_x)*4 + (_y)*pitch) & ~0xff) >> 8;	\
+/* Window renderbuffers are sized by the window system, see
+ * mga_update_renderbuffers.
+ */
+static GLboolean
+mgaAllocWindowStorage( struct gl_context *ctx, struct gl_renderbuffer *rb,
+		       GLenum internalFormat, GLuint width, GLuint height )
+{
+   rb->Width = width;
+   rb->Height = height;
+   rb->InternalFormat = internalFormat;
+   return GL_TRUE;
 }
 
-#define TAG(x) mga##x##_z24_s8
-#include "depthtmp.h"
+struct mga_renderbuffer *
+mga_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv )
+{
+   struct mga_renderbuffer *mrb = CALLOC_STRUCT( mga_renderbuffer );
+   struct gl_renderbuffer *rb;
 
-#define WRITE_STENCIL( _x, _y, d ) {			\
-   GLuint tmp = *(GLuint *)(buf + _x*4 + _y*pitch);	\
-   tmp &= 0xffffff00;					\
-   tmp |= d & 0xff;					\
-   *(GLuint *)(buf + _x*4 + _y*pitch) = tmp;		\
+   if (!mrb)
+      return NULL;
+
+   rb = &mrb->base.Base;
+   _mesa_init_renderbuffer( rb, 0 );
+   rb->ClassID = MGA_RB_CLASS;
+   rb->Format = format;
+   rb->_BaseFormat = _mesa_get_format_base_format( format );
+   rb->InternalFormat = _mesa_get_format_base_format( format );
+   rb->Delete = mgaDeleteRenderbuffer;
+   rb->AllocStorage = mgaAllocWindowStorage;
+
+   mrb->cpp = _mesa_get_format_bytes( format );
+   mrb->dPriv = driDrawPriv;
+   return mrb;
 }
 
-#define READ_STENCIL( d, _x, _y )		\
-   d = *(GLuint *)(buf + _x*4 + _y*pitch) & 0xff;
+static void
+mgaMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
+		    GLuint x, GLuint y, GLuint w, GLuint h,
+		    GLbitfield mode, GLubyte **out_map, GLint *out_stride,
+		    bool flip_y )
+{
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   struct mga_renderbuffer *mrb = mga_renderbuffer(rb);
+   GLubyte *map;
+   GLint stride;
 
-#define TAG(x) mga##x##_z24_s8
-#include "stenciltmp.h"
+   if (rb->ClassID != MGA_RB_CLASS) {
+      _swrast_map_soft_renderbuffer( ctx, rb, x, y, w, h, mode,
+				     out_map, out_stride, flip_y );
+      return;
+   }
+
+   /* driver does not support GL_FRAMEBUFFER_FLIP_Y_MESA */
+   assert((rb->Name == 0) == flip_y);
+
+   if (!mrb->bo) {
+      *out_map = NULL;
+      *out_stride = 0;
+      return;
+   }
+
+   mgaWaitRenderbuffer( mmesa, mrb, mode );
+
+   map = mga_bo_map( mrb->bo );
+   if (!map) {
+      *out_map = NULL;
+      *out_stride = 0;
+      return;
+   }
+
+   stride = mrb->pitch;
+
+   /* Map a converted copy of the rows if the byte order differs */
+   if (mga_swap_needed( mrb->cpp, mmesa->mgaScreen->aperture_swap )) {
+      const GLuint row = (rb->Name == 0) ? rb->Height - y - h : y;
+
+      mrb->map_buffer = malloc( (size_t) h * stride );
+      if (!mrb->map_buffer) {
+	 *out_map = NULL;
+	 *out_stride = 0;
+	 return;
+      }
+      mga_copy_swapped( mrb->map_buffer, map + (size_t) row * stride,
+			(size_t) h * stride, mrb->cpp,
+			mmesa->mgaScreen->aperture_swap );
+      mrb->map_mode = mode;
+      mrb->map_row = row;
+      mrb->map_rows = h;
+
+      map = mrb->map_buffer;
+      if (rb->Name == 0) {
+	 map += stride * (h - 1);
+	 stride = -stride;
+      }
+      *out_map = map + x * mrb->cpp;
+      *out_stride = stride;
+      return;
+   }
+
+   /* Window system buffers are stored top to bottom */
+   if (rb->Name == 0) {
+      map += stride * (rb->Height - 1);
+      stride = -stride;
+   }
+
+   map += x * mrb->cpp;
+   map += (GLint) y * stride;
+
+   *out_map = map;
+   *out_stride = stride;
+}
+
+static void
+mgaUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
+{
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   struct mga_renderbuffer *mrb = mga_renderbuffer(rb);
+
+   if (rb->ClassID != MGA_RB_CLASS) {
+      _swrast_unmap_soft_renderbuffer( ctx, rb );
+      return;
+   }
+
+   if (!mrb->map_buffer)
+      return;
+
+   if (mrb->map_mode & GL_MAP_WRITE_BIT) {
+      GLubyte *map = mga_bo_map( mrb->bo );
+
+      if (map)
+	 mga_copy_swapped( map + (size_t) mrb->map_row * mrb->pitch,
+			   mrb->map_buffer, (size_t) mrb->map_rows * mrb->pitch,
+			   mrb->cpp, mmesa->mgaScreen->aperture_swap );
+   }
+
+   free( mrb->map_buffer );
+   mrb->map_buffer = NULL;
+}
 
 
 static void
 mgaSpanRenderStart( struct gl_context *ctx )
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
-   FLUSH_BATCH( mmesa );
-   LOCK_HARDWARE_QUIESCENT( mmesa );
+
+   mgaFlushCmdBuf( mmesa );
+   _swrast_span_render_start( ctx );
 }
 
 static void
 mgaSpanRenderFinish( struct gl_context *ctx )
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+
    _swrast_flush( ctx );
-   UNLOCK_HARDWARE( mmesa );
+   _swrast_span_render_finish( ctx );
+
+   if (_mesa_is_winsys_fbo(ctx->DrawBuffer) &&
+       _mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+      mmesa->front_buffer_dirty = GL_TRUE;
 }
 
-/**
- * Initialize the driver callbacks for the read / write span functions.
- *
- * \bug
- * To really support RGB888 and RGBA8888 visuals, we need separate read and
- * write routines for 888 and 8888.  We also need to determine whether or not
- * the visual has destination alpha.
- */
+
+void mgaInitRenderbufferFuncs( struct dd_function_table *functions )
+{
+   functions->MapRenderbuffer = mgaMapRenderbuffer;
+   functions->UnmapRenderbuffer = mgaUnmapRenderbuffer;
+}
+
 void mgaDDInitSpanFuncs( struct gl_context *ctx )
 {
    struct swrast_device_driver *swdd = _swrast_GetDeviceDriverReference(ctx);
+
    swdd->SpanRenderStart = mgaSpanRenderStart;
    swdd->SpanRenderFinish = mgaSpanRenderFinish;
-}
-
-
-/**
- * Plug in the Get/Put routines for the given driRenderbuffer.
- */
-void
-mgaSetSpanFunctions(driRenderbuffer *drb, const struct gl_config *vis)
-{
-   if (drb->Base.Format == MESA_FORMAT_RGB565) {
-      mgaInitPointers_565(&drb->Base);
-   }
-   else if (drb->Base.Format == MESA_FORMAT_ARGB8888) {
-      mgaInitPointers_8888(&drb->Base);
-   }
-   else if (drb->Base.Format == MESA_FORMAT_Z16) {
-      mgaInitDepthPointers_z16(&drb->Base);
-   }
-   else if (drb->Base.Format == MESA_FORMAT_Z24_S8) {
-      mgaInitDepthPointers_z24_s8(&drb->Base);
-   }
-   else if (drb->Base.Format == MESA_FORMAT_Z32) {
-      mgaInitDepthPointers_z32(&drb->Base);
-   }
-   else if (drb->Base.Format == MESA_FORMAT_S8) {
-      mgaInitStencilPointers_z24_s8(&drb->Base);
-   }
 }

@@ -1,5 +1,6 @@
 /*
  * Copyright 2000-2001 VA Linux Systems, Inc.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -30,6 +31,9 @@
 
 #include "main/context.h"
 
+struct mga_screen_private_s;
+
 extern void mgaInitDriverFuncs( struct dd_function_table *functions );
+extern const char *mgaGetRendererString( const struct mga_screen_private_s *screen );
 
 #endif

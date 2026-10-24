@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2003 Ville Syrjala
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -45,7 +46,8 @@ GLboolean mgaUpdateTextureEnvCombine( struct gl_context *ctx, int unit )
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
    const int source = mmesa->tmu_source[unit];
-   const struct gl_texture_unit *texUnit = &ctx->Texture.Unit[source];
+   const struct gl_fixedfunc_texture_unit *texUnit =
+      &ctx->Texture.FixedFuncUnit[source];
    GLuint *reg = ((GLuint *)&mmesa->setup.tdualstage0 + unit);
    GLuint numColorArgs = 0, numAlphaArgs = 0;
    GLuint arg1[3], arg2[3], alpha[3];
@@ -109,7 +111,7 @@ GLboolean mgaUpdateTextureEnvCombine( struct gl_context *ctx, int unit )
             arg2[i] |= ARG_DISABLE;
             alpha[i] |= TD0_color_alpha_currtex;
          } else {
-            if (ctx->Texture._EnabledUnits != 0x03) {
+            if (ctx->Texture._EnabledCoordUnits != 0x03) {
                /* disable texturing */
                mmesa->setup.dwgctl &= DC_opcod_MASK;
                mmesa->setup.dwgctl |= DC_opcod_trap;
@@ -124,7 +126,7 @@ GLboolean mgaUpdateTextureEnvCombine( struct gl_context *ctx, int unit )
          break;
       case GL_TEXTURE1:
          if (source == 0) {
-            if (ctx->Texture._EnabledUnits != 0x03) {
+            if (ctx->Texture._EnabledCoordUnits != 0x03) {
                /* disable texturing */
                mmesa->setup.dwgctl &= DC_opcod_MASK;
                mmesa->setup.dwgctl |= DC_opcod_trap;
@@ -408,7 +410,7 @@ GLboolean mgaUpdateTextureEnvCombine( struct gl_context *ctx, int unit )
                   TD0_color_alpha2inv_enable);
       }
 
-      if (ctx->Texture._EnabledUnits != 0x03) {
+      if (ctx->Texture._EnabledCoordUnits != 0x03) {
          /* Linear blending mode needs dualtex enabled */
          *(reg+1) = (TD0_color_arg2_prevstage |
                      TD0_color_sel_arg2 |
@@ -525,7 +527,7 @@ GLboolean mgaUpdateTextureEnvCombine( struct gl_context *ctx, int unit )
             arg1[i] |= 0;
             arg2[i] |= ARG_DISABLE;
          } else {
-            if (ctx->Texture._EnabledUnits != 0x03) {
+            if (ctx->Texture._EnabledCoordUnits != 0x03) {
                /* disable texturing */
                mmesa->setup.dwgctl &= DC_opcod_MASK;
                mmesa->setup.dwgctl |= DC_opcod_trap;
@@ -539,7 +541,7 @@ GLboolean mgaUpdateTextureEnvCombine( struct gl_context *ctx, int unit )
          break;
       case GL_TEXTURE1:
          if (source == 0) {
-            if (ctx->Texture._EnabledUnits != 0x03) {
+            if (ctx->Texture._EnabledCoordUnits != 0x03) {
                /* disable texturing */
                mmesa->setup.dwgctl &= DC_opcod_MASK;
                mmesa->setup.dwgctl |= DC_opcod_trap;
