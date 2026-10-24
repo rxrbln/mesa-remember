@@ -3,6 +3,7 @@
  *
  * Copyright (C) 1999-2008  Brian Paul   All Rights Reserved.
  * Copyright (C) 2009  VMware, Inc.  All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -1041,23 +1042,25 @@ put_values(struct gl_context *ctx, struct gl_renderbuffer *rb,
            GLuint count, const GLint x[], const GLint y[],
            const void *values, const GLubyte *mask)
 {
-   struct swrast_renderbuffer *srb = swrast_renderbuffer(rb);
    GLuint i;
 
+   /* The unsigned stride of util_format_write_* can not express the
+    * negative row stride of y-flipped buffers, address the pixel here.
+    */
    for (i = 0; i < count; i++) {
       if (mask[i]) {
+         GLubyte *dst = _swrast_pixel_address(rb, x[i], y[i]);
+
          if (datatype == GL_UNSIGNED_BYTE) {
             util_format_write_4ub(rb->Format,
                                   (uint8_t *)values + 4 * i, 0,
-                                  srb->Map, srb->RowStride,
-                                  x[i], y[i], 1, 1);
+                                  dst, 0, 0, 0, 1, 1);
          }
          else {
             assert(datatype == GL_FLOAT);
             util_format_write_4(rb->Format,
                                 (float *)values + 4 * i, 0,
-                                srb->Map, srb->RowStride,
-                                x[i], y[i], 1, 1);
+                                dst, 0, 0, 0, 1, 1);
          }
       }
    }
