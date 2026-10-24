@@ -690,7 +690,12 @@ void mgaCalcViewport( struct gl_context *ctx )
    translate[0] += SUBPIXEL_X;
    translate[1] += SUBPIXEL_Y;
 
-   _math_matrix_viewport(&mmesa->ViewportMatrix, scale, translate, 1.0);
+   /* The hardware stores z * 2^n, scale to z * (2^n - 1) like clears and
+    * readbacks so equal depths compare equal
+    */
+   _math_matrix_viewport(&mmesa->ViewportMatrix, scale, translate,
+			 ctx->DrawBuffer->_DepthMaxF /
+			 (ctx->DrawBuffer->_DepthMaxF + 1.0f));
 }
 
 static void mgaViewport( struct gl_context *ctx )
