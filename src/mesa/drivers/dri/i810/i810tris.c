@@ -221,11 +221,11 @@ static struct {
 
 #define VERT_SET_RGBA( v, c )  					\
 do {								\
-   i810_color_t *color = (i810_color_t *)&((v)->ui[4]);		\
-   UNCLAMPED_FLOAT_TO_UBYTE(color->red, (c)[0]);		\
-   UNCLAMPED_FLOAT_TO_UBYTE(color->green, (c)[1]);		\
-   UNCLAMPED_FLOAT_TO_UBYTE(color->blue, (c)[2]);		\
-   UNCLAMPED_FLOAT_TO_UBYTE(color->alpha, (c)[3]);		\
+   i810_color_t *vc = (i810_color_t *)&((v)->ui[4]);		\
+   UNCLAMPED_FLOAT_TO_UBYTE(vc->red, (c)[0]);			\
+   UNCLAMPED_FLOAT_TO_UBYTE(vc->green, (c)[1]);			\
+   UNCLAMPED_FLOAT_TO_UBYTE(vc->blue, (c)[2]);			\
+   UNCLAMPED_FLOAT_TO_UBYTE(vc->alpha, (c)[3]);			\
 } while (0)
 
 #define VERT_COPY_RGBA( v0, v1 ) v0->ui[4] = v1->ui[4]
