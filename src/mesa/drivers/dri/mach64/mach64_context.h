@@ -41,6 +41,7 @@
 #include "main/macros.h"
 #include "main/colormac.h"
 #include "util/u_endian.h"
+#include "util/u_math.h"
 #include "util/xmlconfig.h"
 #include "swrast/s_context.h"
 
@@ -290,28 +291,17 @@ GLboolean mach64UnbindContext( __DRIcontext *driContextPriv );
 /* ================================================================
  * Byte ordering
  */
+/* The vertex data is a little-endian register write stream */
 #if UTIL_ARCH_LITTLE_ENDIAN
-#define LE32_IN( x )		( *(GLuint *)(x) )
-#define LE32_IN_FLOAT( x )	( *(GLfloat *)(x) )
-#define LE32_OUT( x, y )	do { *(GLuint *)(x) = (y); } while (0)
-#define LE32_OUT_FLOAT( x, y )	do { *(GLfloat *)(x) = (y); } while (0)
+#define MACH64_LE32( v )	(v)
 #else
-#include <byteswap.h>
-
-#define LE32_IN( x )		bswap_32( *(GLuint *)(x) )
-#define LE32_IN_FLOAT( x )						\
-({									\
-   GLuint __tmp = bswap_32( *(GLuint *)(x) );				\
-   *(GLfloat *)&__tmp;							\
-})
-#define LE32_OUT( x, y )	do { *(GLuint *)(x) = bswap_32( y ); } while (0)
-#define LE32_OUT_FLOAT( x, y )						\
-do {									\
-   GLuint __tmp;							\
-   *(GLfloat *)&__tmp = (y);						\
-   *(GLuint *)(x) = bswap_32( __tmp );					\
-} while (0)
+#define MACH64_LE32( v )	util_bswap32( v )
 #endif
+
+#define LE32_IN( x )		MACH64_LE32( *(GLuint *)(x) )
+#define LE32_IN_FLOAT( x )	uif( LE32_IN( x ) )
+#define LE32_OUT( x, y )	do { *(GLuint *)(x) = MACH64_LE32( y ); } while (0)
+#define LE32_OUT_FLOAT( x, y )	LE32_OUT( x, fui( y ) )
 
 /* ================================================================
  * Debugging:
