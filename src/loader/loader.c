@@ -154,6 +154,17 @@ is_kernel_mach64(int fd)
    return is_mach64;
 }
 
+/* Other S3 devices (Savage, Chrome) are not driven by s3virge */
+bool
+is_kernel_s3virge(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_s3virge = kernel_driver && strcmp(kernel_driver, "s3virge") == 0;
+
+   free(kernel_driver);
+   return is_s3virge;
+}
+
 #if defined(HAVE_LIBDRM)
 int
 loader_open_render_node(const char *name)
