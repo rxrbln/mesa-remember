@@ -73,11 +73,19 @@ static const int glint_chip_ids[] = {
    0x0008, /* GLINT Gamma */
 };
 
+static const int i810_chip_ids[] = {
+   0x7121, /* i810 */
+   0x7123, /* i810 DC-100 */
+   0x7125, /* i810E */
+   0x1132, /* i815 */
+};
+
 bool is_nouveau_vieux(int fd);
 bool is_kernel_i915(int fd);
 bool is_kernel_mga(int fd);
 bool is_kernel_mach64(int fd);
 bool is_kernel_s3virge(int fd);
+bool is_kernel_i810(int fd);
 
 static const struct {
    int vendor_id;
@@ -86,6 +94,7 @@ static const struct {
    int num_chips_ids;
    bool (*predicate)(int fd);
 } driver_map[] = {
+   { 0x8086, "i810", i810_chip_ids, ARRAY_SIZE(i810_chip_ids), is_kernel_i810 },
    { 0x8086, "i830", i830_chip_ids, ARRAY_SIZE(i830_chip_ids) },
    { 0x8086, "i915", i915_chip_ids, ARRAY_SIZE(i915_chip_ids) },
    { 0x8086, "i965", i965_chip_ids, ARRAY_SIZE(i965_chip_ids) },

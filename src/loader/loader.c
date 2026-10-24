@@ -165,6 +165,17 @@ is_kernel_s3virge(int fd)
    return is_s3virge;
 }
 
+/* Intel i810/i815 share the vendor ID with the i915 driven chips */
+bool
+is_kernel_i810(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_i810 = kernel_driver && strcmp(kernel_driver, "i810") == 0;
+
+   free(kernel_driver);
+   return is_i810;
+}
+
 #if defined(HAVE_LIBDRM)
 int
 loader_open_render_node(const char *name)
