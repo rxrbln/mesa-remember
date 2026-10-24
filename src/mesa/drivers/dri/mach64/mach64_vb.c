@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,12 +27,13 @@
  * Authors:
  *	Gareth Hughes <gareth@valinux.com>
  *	Leif Delgass <ldelgass@retinalburn.net>
- *	Jos� Fonseca <j_r_fonseca@yahoo.co.uk>
+ *	José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
 
 #include "main/glheader.h"
 #include "main/mtypes.h"
-#include "main/imports.h"
+#include "main/state.h"
+#include "util/u_memory.h"
 #include "main/macros.h"
 #include "main/colormac.h"
 
@@ -42,6 +44,26 @@
 #include "mach64_vb.h"
 #include "mach64_ioctl.h"
 #include "mach64_tris.h"
+
+/* Interpolation helpers removed from the core macros */
+#define INTERP_UB( t, dstub, outub, inub )		\
+do {							\
+   GLfloat inf = UBYTE_TO_FLOAT( inub );		\
+   GLfloat outf = UBYTE_TO_FLOAT( outub );		\
+   GLfloat dstf = LINTERP( t, outf, inf );		\
+   UNCLAMPED_FLOAT_TO_UBYTE( dstub, dstf );		\
+} while (0)
+
+#define INTERP_F( t, dstf, outf, inf )			\
+   dstf = LINTERP( t, outf, inf )
+
+/* Two sided lighting and unfilled polygons need the extra vertex data */
+static GLboolean mach64NeedExtras( const struct gl_context *ctx )
+{
+   return (ctx->Light.Enabled && ctx->Light.Model.TwoSide) ||
+	  ctx->Polygon.FrontMode != GL_FILL ||
+	  ctx->Polygon.BackMode != GL_FILL;
+}
 
 
 #define MACH64_TEX1_BIT       0x1
@@ -101,24 +123,15 @@ static struct {
 #define HAVE_PTEX_VERTICES  0
 
 #define UNVIEWPORT_VARS						\
-   const GLfloat dx = - (GLfloat)mmesa->drawX - SUBPIXEL_X;	\
-   const GLfloat dy = (mmesa->driDrawable->h +			\
-		       (GLfloat)mmesa->drawY  + SUBPIXEL_Y);	\
+   const GLfloat dx = - SUBPIXEL_X;				\
+   const GLfloat dy = ctx->DrawBuffer->Height + SUBPIXEL_Y;	\
    const GLfloat sz = 1.0 / mmesa->depth_scale
 
-#if MACH64_NATIVE_VTXFMT
    
 #define UNVIEWPORT_X(x)    ((GLfloat)(x) / 4.0)  +  dx
 #define UNVIEWPORT_Y(y)  - ((GLfloat)(y) / 4.0)  +  dy
 #define UNVIEWPORT_Z(z)    (GLfloat)((z) >> 15)  *  sz
 
-#else
-
-#define UNVIEWPORT_X(x)    x  +  dx;
-#define UNVIEWPORT_Y(y)  - y  +  dy;
-#define UNVIEWPORT_Z(z)    z  *  sz;
-
-#endif
 
 #define PTEX_FALLBACK() FALLBACK(MACH64_CONTEXT(ctx), MACH64_FALLBACK_TEXTURE, 1)
 
@@ -132,24 +145,16 @@ static struct {
  *         Generate  pv-copying and translation functions              *
  ***********************************************************************/
 
-#if MACH64_NATIVE_VTXFMT
 
 #define TAG(x) mach64_##x
 #include "mach64_native_vb.c"
 
-#else
-
-#define TAG(x) mach64_##x
-#include "tnl_dd/t_dd_vb.c"
-
-#endif
 
 /***********************************************************************
  *             Generate vertex emit and interp functions               *
  ***********************************************************************/
 
 
-#if MACH64_NATIVE_VTXFMT
 
 #define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT)
 #define TAG(x) x##_wg
@@ -291,149 +296,6 @@ static struct {
 #define TAG(x) x##_gfst0t1
 #include "mach64_native_vbtmp.h"
 
-#else
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT)
-#define TAG(x) x##_wg
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_SPEC_BIT)
-#define TAG(x) x##_wgs
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_TEX0_BIT)
-#define TAG(x) x##_wgt0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_TEX0_BIT|MACH64_TEX1_BIT)
-#define TAG(x) x##_wgt0t1
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_TEX0_BIT|MACH64_PTEX_BIT)
-#define TAG(x) x##_wgpt0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_SPEC_BIT|MACH64_TEX0_BIT)
-#define TAG(x) x##_wgst0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_SPEC_BIT|MACH64_TEX0_BIT|\
-             MACH64_TEX1_BIT)
-#define TAG(x) x##_wgst0t1
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_SPEC_BIT|MACH64_TEX0_BIT|\
-             MACH64_PTEX_BIT)
-#define TAG(x) x##_wgspt0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_FOG_BIT)
-#define TAG(x) x##_wgf
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_FOG_BIT|MACH64_SPEC_BIT)
-#define TAG(x) x##_wgfs
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_FOG_BIT|MACH64_TEX0_BIT)
-#define TAG(x) x##_wgft0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_FOG_BIT|MACH64_TEX0_BIT|\
-             MACH64_TEX1_BIT)
-#define TAG(x) x##_wgft0t1
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_FOG_BIT|MACH64_TEX0_BIT|\
-             MACH64_PTEX_BIT)
-#define TAG(x) x##_wgfpt0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_FOG_BIT|MACH64_SPEC_BIT|\
-             MACH64_TEX0_BIT)
-#define TAG(x) x##_wgfst0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_FOG_BIT|MACH64_SPEC_BIT|\
-             MACH64_TEX0_BIT|MACH64_TEX1_BIT)
-#define TAG(x) x##_wgfst0t1
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_XYZW_BIT|MACH64_RGBA_BIT|MACH64_FOG_BIT|MACH64_SPEC_BIT|\
-             MACH64_TEX0_BIT|MACH64_PTEX_BIT)
-#define TAG(x) x##_wgfspt0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_TEX0_BIT)
-#define TAG(x) x##_t0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_TEX0_BIT|MACH64_TEX1_BIT)
-#define TAG(x) x##_t0t1
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_FOG_BIT)
-#define TAG(x) x##_f
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_FOG_BIT|MACH64_TEX0_BIT)
-#define TAG(x) x##_ft0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_FOG_BIT|MACH64_TEX0_BIT|MACH64_TEX1_BIT)
-#define TAG(x) x##_ft0t1
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_RGBA_BIT)
-#define TAG(x) x##_g
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_RGBA_BIT|MACH64_SPEC_BIT)
-#define TAG(x) x##_gs
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_RGBA_BIT|MACH64_TEX0_BIT)
-#define TAG(x) x##_gt0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_RGBA_BIT|MACH64_TEX0_BIT|MACH64_TEX1_BIT)
-#define TAG(x) x##_gt0t1
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_RGBA_BIT|MACH64_SPEC_BIT|MACH64_TEX0_BIT)
-#define TAG(x) x##_gst0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_RGBA_BIT|MACH64_SPEC_BIT|MACH64_TEX0_BIT|MACH64_TEX1_BIT)
-#define TAG(x) x##_gst0t1
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_RGBA_BIT|MACH64_FOG_BIT)
-#define TAG(x) x##_gf
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_RGBA_BIT|MACH64_FOG_BIT|MACH64_SPEC_BIT)
-#define TAG(x) x##_gfs
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_RGBA_BIT|MACH64_FOG_BIT|MACH64_TEX0_BIT)
-#define TAG(x) x##_gft0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_RGBA_BIT|MACH64_FOG_BIT|MACH64_TEX0_BIT|MACH64_TEX1_BIT)
-#define TAG(x) x##_gft0t1
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_RGBA_BIT|MACH64_FOG_BIT|MACH64_SPEC_BIT|MACH64_TEX0_BIT)
-#define TAG(x) x##_gfst0
-#include "mach64_vbtmp.h"
-
-#define IND (MACH64_RGBA_BIT|MACH64_FOG_BIT|MACH64_SPEC_BIT|MACH64_TEX0_BIT|\
-             MACH64_TEX1_BIT)
-#define TAG(x) x##_gfst0t1
-#include "mach64_vbtmp.h"
-
-#endif
 
 static void init_setup_tab( void )
 {
@@ -503,8 +365,7 @@ void mach64CheckTexSizes( struct gl_context *ctx )
       mmesa->SetupNewInputs = ~0;
       mmesa->SetupIndex |= MACH64_PTEX_BIT;
 
-      if (!mmesa->Fallback &&
-	  !(ctx->_TriangleCaps & (DD_TRI_LIGHT_TWOSIDE|DD_TRI_UNFILLED))) {
+      if (!mmesa->Fallback && !mach64NeedExtras( ctx )) {
 	 tnl->Driver.Render.Interp = setup_tab[mmesa->SetupIndex].interp;
 	 tnl->Driver.Render.CopyPV = setup_tab[mmesa->SetupIndex].copy_pv;
       }
@@ -563,23 +424,22 @@ void mach64ChooseVertexState( struct gl_context *ctx )
    mach64ContextPtr mmesa = MACH64_CONTEXT( ctx );
    GLuint ind = MACH64_XYZW_BIT|MACH64_RGBA_BIT;
    
-   if (ctx->_TriangleCaps & DD_SEPARATE_SPECULAR)
+   if (_mesa_need_secondary_color( ctx ))
       ind |= MACH64_SPEC_BIT;
 
    if (ctx->Fog.Enabled)
       ind |= MACH64_FOG_BIT;
 
-   if (ctx->Texture._EnabledUnits) {
+   if (ctx->Texture._EnabledCoordUnits) {
       ind |= MACH64_TEX0_BIT;
-      if (ctx->Texture.Unit[0]._ReallyEnabled &&
-	  ctx->Texture.Unit[1]._ReallyEnabled) {
+      if ((ctx->Texture._EnabledCoordUnits & 0x3) == 0x3) {
 	 ind |= MACH64_TEX1_BIT;
       }
    }
 
    mmesa->SetupIndex = ind;
 
-   if (ctx->_TriangleCaps & (DD_TRI_LIGHT_TWOSIDE|DD_TRI_UNFILLED)) {
+   if (mach64NeedExtras( ctx )) {
       tnl->Driver.Render.Interp = mach64_interp_extras;
       tnl->Driver.Render.CopyPV = mach64_copy_pv_extras;
    } else {
@@ -589,7 +449,7 @@ void mach64ChooseVertexState( struct gl_context *ctx )
 
 #if 0
    if (MACH64_DEBUG & DEBUG_VERBOSE_MSG) {
-      mach64PrintSetupFlags( __FUNCTION__, ind );
+      mach64PrintSetupFlags( __func__, ind );
   }
 #endif
 
@@ -619,7 +479,7 @@ void mach64InitVB( struct gl_context *ctx )
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
    GLuint size = TNL_CONTEXT(ctx)->vb.Size;
 
-   mmesa->verts = (GLubyte *)_mesa_align_malloc(size * 4 * 16, 32);
+   mmesa->verts = (GLubyte *)align_malloc(size * 4 * 16, 32);
 
    {
       static int firsttime = 1;
@@ -635,7 +495,7 @@ void mach64FreeVB( struct gl_context *ctx )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
    if (mmesa->verts) {
-      _mesa_align_free(mmesa->verts);
+      align_free(mmesa->verts);
       mmesa->verts = 0;
    }
 }

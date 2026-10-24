@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,640 +27,260 @@
  * Authors:
  *	Gareth Hughes <gareth@valinux.com>
  *	Leif Delgass <ldelgass@retinalburn.net>
- *	Jos�Fonseca <j_r_fonseca@yahoo.co.uk>
+ *	José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
+
 #include <errno.h>
+#include <string.h>
+
+#include "main/macros.h"
+#include "main/framebuffer.h"
+#include "main/image.h"
+#include "main/state.h"
+#include "main/stencil.h"
+#include "main/fbobject.h"
+#include "swrast/swrast.h"
 
 #include "mach64_context.h"
 #include "mach64_state.h"
 #include "mach64_ioctl.h"
 #include "mach64_tex.h"
 
-#include "main/imports.h"
-#include "main/macros.h"
+/* Share of video memory referenced by one submission */
+#define MACH64_BATCH_VRAM_PERCENT	70
 
-#include "swrast/swrast.h"
-
-#include "vblank.h"
-
-#define MACH64_TIMEOUT        10 /* the DRM already has a timeout, so keep this small */
-
-
-/* =============================================================
- * Hardware vertex buffer handling
- */
-
-/* Get a new VB from the pool of vertex buffers in AGP space.
- */
-drmBufPtr mach64GetBufferLocked( mach64ContextPtr mmesa )
+static void
+mach64Submit( mach64ContextPtr mmesa )
 {
-   int fd = mmesa->mach64Screen->driScreen->fd;
-   int index = 0;
-   int size = 0;
-   drmDMAReq dma;
-   drmBufPtr buf = NULL;
-   int to = 0;
-   int ret;
-
-   dma.context = mmesa->hHWContext;
-   dma.send_count = 0;
-   dma.send_list = NULL;
-   dma.send_sizes = NULL;
-   dma.flags = 0;
-   dma.request_count = 1;
-   dma.request_size = MACH64_BUFFER_SIZE;
-   dma.request_list = &index;
-   dma.request_sizes = &size;
-   dma.granted_count = 0;
-
-   while ( !buf && ( to++ < MACH64_TIMEOUT ) ) {
-      ret = drmDMA( fd, &dma );
-
-      if ( ret == 0 ) {
-	 buf = &mmesa->mach64Screen->buffers->list[index];
-	 buf->used = 0;
-#if ENABLE_PERF_BOXES
-	 /* Bump the performance counter */
-	 mmesa->c_vertexBuffers++;
-#endif
-	 return buf;
-      }
-   }
-
-   if ( !buf ) {
-      drmCommandNone( fd, DRM_MACH64_RESET );
-      UNLOCK_HARDWARE( mmesa );
-      fprintf( stderr, "Error: Could not get new VB... exiting\n" );
-      exit( -1 );
-   }
-
-   return buf;
-}
-
-void mach64FlushVerticesLocked( mach64ContextPtr mmesa )
-{
-   drm_clip_rect_t *pbox = mmesa->pClipRects;
-   int nbox = mmesa->numClipRects;
-   void *buffer = mmesa->vert_buf;
-   int count = mmesa->vert_used;
-   int prim = mmesa->hw_primitive;
-   int fd = mmesa->driScreen->fd;
-   drm_mach64_vertex_t vertex;
-   int i;
-
-   mmesa->num_verts = 0;
-   mmesa->vert_used = 0;
-
-   if ( !count )
+   if (mmesa->cmdbuf.used == 0)
       return;
 
-   if ( mmesa->dirty & ~MACH64_UPLOAD_CLIPRECTS )
-      mach64EmitHwStateLocked( mmesa );
+   /* Every submission references the sync buffer, see mach64Finish */
+   if (mmesa->sync_bo)
+      mach64_cmdbuf_add_bo(&mmesa->cmdbuf, mmesa->sync_bo,
+                           MACH64_SUBMIT_BO_READ, false);
 
-   if ( !nbox )
-      count = 0;
+   if (MACH64_DEBUG & DEBUG_VERBOSE_IOCTL)
+      fprintf(stderr, "%s: %u dwords, %u bos\n", __func__,
+              mmesa->cmdbuf.used, mmesa->cmdbuf.nr_bos);
 
-   if ( nbox > MACH64_NR_SAREA_CLIPRECTS )
-      mmesa->dirty |= MACH64_UPLOAD_CLIPRECTS;
+   mach64_cmdbuf_submit(&mmesa->cmdbuf, mmesa->mach64Screen->driScreen->fd);
 
-   if ( !count || !(mmesa->dirty & MACH64_UPLOAD_CLIPRECTS) ) {
-      int to = 0;
-      int ret;
-
-      /* FIXME: Is this really necessary */
-      if ( nbox == 1 )
-	 mmesa->sarea->nbox = 0;
-      else
-	 mmesa->sarea->nbox = nbox;
-
-      vertex.prim = prim;
-      vertex.buf = buffer;
-      vertex.used = count;
-      vertex.discard = 1;
-      do {
-	 ret = drmCommandWrite( fd, DRM_MACH64_VERTEX,
-				&vertex, sizeof(drm_mach64_vertex_t) );
-      } while ( ( ret == -EAGAIN ) && ( to++ < MACH64_TIMEOUT ) );
-      if ( ret ) {
-	 UNLOCK_HARDWARE( mmesa );
-	 fprintf( stderr, "Error flushing vertex buffer: return = %d\n", ret );
-	 exit( -1 );
-      }
-
-   } else {
-
-      for ( i = 0 ; i < nbox ; ) {
-	 int nr = MIN2( i + MACH64_NR_SAREA_CLIPRECTS, nbox );
-	 drm_clip_rect_t *b = mmesa->sarea->boxes;
-	 int discard = 0;
-	 int to = 0;
-	 int ret;
-
-	 mmesa->sarea->nbox = nr - i;
-	 for ( ; i < nr ; i++ ) {
-	    *b++ = pbox[i];
-	 }
-
-	 /* Finished with the buffer?
-	  */
-	 if ( nr == nbox ) {
-	    discard = 1;
-	 }
-
-	 mmesa->sarea->dirty |= MACH64_UPLOAD_CLIPRECTS;
-	 
-	 vertex.prim = prim;
-	 vertex.buf = buffer;
-	 vertex.used = count;
-	 vertex.discard = discard;
-	 do {
-	    ret = drmCommandWrite( fd, DRM_MACH64_VERTEX,
-				   &vertex, sizeof(drm_mach64_vertex_t) );
-	 } while ( ( ret == -EAGAIN ) && ( to++ < MACH64_TIMEOUT ) );
-	 if ( ret ) {
-	    UNLOCK_HARDWARE( mmesa );
-	    fprintf( stderr, "Error flushing vertex buffer: return = %d\n", ret );
-	    exit( -1 );
-	 }
-      }
-   }
-
-   mmesa->dirty &= ~MACH64_UPLOAD_CLIPRECTS;
+   /* The kernel does not preserve hardware state across submissions. */
+   mmesa->dirty |= MACH64_UPLOAD_ALL;
 }
 
-/* ================================================================
- * Texture uploads
+/**
+ * Make room for ndw dwords referencing the given buffers in the current
+ * batch, submitting it first if it would exceed the limits.  Buffers only
+ * used as textures may be placed in AGP memory, render targets need video
+ * memory.  Returns GL_FALSE if the buffers can never fit together.
  */
-
-void mach64FireBlitLocked( mach64ContextPtr mmesa, void *buffer,
-			   GLint offset, GLint pitch, GLint format,
-			   GLint x, GLint y, GLint width, GLint height )
+GLboolean
+mach64ReserveBatch( mach64ContextPtr mmesa, struct mach64_bo *const *bos,
+                    const bool *texture, unsigned nr_bos, unsigned ndw )
 {
-   drm_mach64_blit_t blit;
-   int to = 0;
-   int ret;
+   const mach64ScreenRec *screen = mmesa->mach64Screen;
+   const uint64_t rt_limit = screen->vram_size * MACH64_BATCH_VRAM_PERCENT / 100;
+   const uint64_t limit = (screen->vram_size + screen->agp_size) *
+                          MACH64_BATCH_VRAM_PERCENT / 100;
+   struct mach64_cmdbuf *cb = &mmesa->cmdbuf;
+   uint64_t rt, tex;
 
-   blit.buf = buffer;
-   blit.offset = offset;
-   blit.pitch = pitch;
-   blit.format = format;
-   blit.x = x;
-   blit.y = y;
-   blit.width = width;
-   blit.height = height;
+   mach64_cmdbuf_extra_size(cb, bos, texture, nr_bos, &rt, &tex);
+   if (cb->rt_size + rt > rt_limit ||
+       cb->rt_size + cb->tex_size + rt + tex > limit ||
+       cb->used + ndw > MACH64_CMDBUF_FLUSH_DWORDS)
+      mach64Submit(mmesa);
 
-   do {
-      ret = drmCommandWrite( mmesa->driFd, DRM_MACH64_BLIT, 
-			     &blit, sizeof(drm_mach64_blit_t) );
-   } while ( ( ret == -EAGAIN ) && ( to++ < MACH64_TIMEOUT ) );
-
-   if ( ret ) {
-      UNLOCK_HARDWARE( mmesa );
-      fprintf( stderr, "DRM_MACH64_BLIT: return = %d\n", ret );
-      exit( -1 );
-   }
+   mach64_cmdbuf_extra_size(cb, bos, texture, nr_bos, &rt, &tex);
+   return rt <= rt_limit && rt + tex <= limit;
 }
 
-
-/* ================================================================
- * SwapBuffers with client-side throttling
+/**
+ * Turn the pending vertices into a vertex packet, preceded by any
+ * state changes.
  */
-static void delay( void ) {
-/* Prevent an optimizing compiler from removing a spin loop */
+void
+mach64FlushVertices( mach64ContextPtr mmesa )
+{
+   uint32_t *pkt;
+   GLuint ndw = mmesa->vert_used / 4;
+
+   mmesa->num_verts = 0;
+   if (!ndw)
+      return;
+
+   mmesa->vert_used = 0;
+
+   if (!mmesa->draw_rb || !mmesa->draw_rb->bo)
+      return;
+
+   if (!mach64EmitHwState(mmesa, ndw + 1))
+      return;
+
+   /* The payload stays in the little-endian bus master format */
+   pkt = mach64_cmdbuf_packet(&mmesa->cmdbuf, MACH64_PKT_VERTEX, ndw);
+   if (pkt)
+      memcpy(pkt, mmesa->vert_buf, ndw * 4);
+
+   if (MACH64_DEBUG & DEBUG_ALWAYS_SYNC)
+      mach64FlushCmdBuf(mmesa);
 }
 
-/* Throttle the frame rate -- only allow MACH64_MAX_QUEUED_FRAMES
- * pending swap buffers requests at a time.
- *
- * GH: We probably don't want a timeout here, as we can wait as
- * long as we want for a frame to complete.  If it never does, then
- * the card has locked.
+/**
+ * Flush everything queued so far to the kernel.
  */
-static int mach64WaitForFrameCompletion( mach64ContextPtr mmesa )
+void
+mach64FlushCmdBuf( mach64ContextPtr mmesa )
 {
-   int fd = mmesa->driFd;
-   int i;
-   int wait = 0;
-   int frames;
-
-   while ( 1 ) {
-      drm_mach64_getparam_t gp;
-      int ret;
-
-      if ( mmesa->sarea->frames_queued < MACH64_MAX_QUEUED_FRAMES ) {
-	 break;
-      }
-
-      if (MACH64_DEBUG & DEBUG_NOWAIT) {
-	 return 1;
-      }
-
-      gp.param = MACH64_PARAM_FRAMES_QUEUED;
-      gp.value = &frames; /* also copied into sarea->frames_queued by DRM */
-
-      ret = drmCommandWriteRead( fd, DRM_MACH64_GETPARAM, &gp, sizeof(gp) );
-
-      if ( ret ) {
-	 UNLOCK_HARDWARE( mmesa );
-	 fprintf( stderr, "DRM_MACH64_GETPARAM: return = %d\n", ret );
-	 exit( -1 );
-      }
-
-      /* Spin in place a bit so we aren't hammering the register */
-      wait++;
-
-      for ( i = 0 ; i < 1024 ; i++ ) {
-	 delay();
-      }
-
-   }
-
-   return wait;
+   FLUSH_BATCH(mmesa);
+   mach64Submit(mmesa);
 }
 
-/* Copy the back color buffer to the front color buffer.
+/**
+ * Submit at the end of a frame and wait for the previous frame, so the
+ * application can not queue up an unbounded number of frames.
  */
-void mach64CopyBuffer( __DRIdrawable *dPriv )
+void
+mach64FlushFrame( mach64ContextPtr mmesa )
 {
-   mach64ContextPtr mmesa;
-   GLint nbox, i, ret;
-   drm_clip_rect_t *pbox;
-   GLboolean missed_target;
+   struct mach64_bo **bo = &mmesa->throttle_bo[mmesa->frame & 1];
+   struct mach64_bo *prev = mmesa->throttle_bo[(mmesa->frame + 1) & 1];
 
-   assert(dPriv);
-   assert(dPriv->driContextPriv);
-   assert(dPriv->driContextPriv->driverPrivate);
+   FLUSH_BATCH(mmesa);
 
-   mmesa = (mach64ContextPtr) dPriv->driContextPriv->driverPrivate;
-
-   if ( MACH64_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "\n********************************\n" );
-      fprintf( stderr, "\n%s( %p )\n\n",
-	       __FUNCTION__, mmesa->glCtx );
-      fflush( stderr );
+   if (mmesa->cmdbuf.used) {
+      if (!*bo)
+         *bo = mach64_bo_create(&mmesa->mach64Screen->bom, 4096,
+                                MACH64_GEM_DOMAIN_VRAM);
+      if (*bo)
+         mach64_cmdbuf_add_bo(&mmesa->cmdbuf, *bo, MACH64_SUBMIT_BO_READ,
+                              false);
+      mach64Submit(mmesa);
+      mmesa->frame++;
    }
 
-   /* Flush any outstanding vertex buffers */
-   FLUSH_BATCH( mmesa );
-
-   LOCK_HARDWARE( mmesa );
-
-   /* Throttle the frame rate -- only allow one pending swap buffers
-    * request at a time.
-    */
-   if ( !mach64WaitForFrameCompletion( mmesa ) ) {
-      mmesa->hardwareWentIdle = 1;
-   } else {
-      mmesa->hardwareWentIdle = 0;
-   }
-
-#if ENABLE_PERF_BOXES
-   if ( mmesa->boxes ) {
-      mach64PerformanceBoxesLocked( mmesa );
-   }
-#endif
-
-   UNLOCK_HARDWARE( mmesa );
-   driWaitForVBlank( dPriv, &missed_target );
-   LOCK_HARDWARE( mmesa );
-
-   /* use front buffer cliprects */
-   nbox = dPriv->numClipRects;
-   pbox = dPriv->pClipRects;
-
-   for ( i = 0 ; i < nbox ; ) {
-      GLint nr = MIN2( i + MACH64_NR_SAREA_CLIPRECTS , nbox );
-      drm_clip_rect_t *b = mmesa->sarea->boxes;
-      GLint n = 0;
-
-      for ( ; i < nr ; i++ ) {
-	 *b++ = pbox[i];
-	 n++;
-      }
-      mmesa->sarea->nbox = n;
-
-      ret = drmCommandNone( mmesa->driFd, DRM_MACH64_SWAP );
-
-      if ( ret ) {
-	 UNLOCK_HARDWARE( mmesa );
-	 fprintf( stderr, "DRM_MACH64_SWAP: return = %d\n", ret );
-	 exit( -1 );
-      }
-   }
-
-   if ( MACH64_DEBUG & DEBUG_ALWAYS_SYNC ) {
-      mach64WaitForIdleLocked( mmesa );
-   }
-
-   UNLOCK_HARDWARE( mmesa );
-
-   mmesa->dirty |= (MACH64_UPLOAD_CONTEXT |
-		    MACH64_UPLOAD_MISC |
-		    MACH64_UPLOAD_CLIPRECTS);
-
-#if ENABLE_PERF_BOXES
-   /* Log the performance counters if necessary */
-   mach64PerformanceCounters( mmesa );
-#endif
+   if (prev && !(MACH64_DEBUG & DEBUG_NOWAIT))
+      mach64_bo_wait(prev, 0);
 }
 
-#if ENABLE_PERF_BOXES
-/* ================================================================
- * Performance monitoring
+/**
+ * Prepare a renderbuffer for CPU access.
  */
-
-void mach64PerformanceCounters( mach64ContextPtr mmesa )
+void
+mach64WaitRenderbuffer( mach64ContextPtr mmesa, struct mach64_renderbuffer *rb,
+                        GLbitfield mode )
 {
+   if (!rb->bo)
+      return;
 
-   if (MACH64_DEBUG & DEBUG_VERBOSE_COUNT) {
-      /* report performance counters */
-      fprintf( stderr, "mach64CopyBuffer: vertexBuffers:%i drawWaits:%i clears:%i\n",
-	       mmesa->c_vertexBuffers, mmesa->c_drawWaits, mmesa->c_clears );
-   }
+   if (mach64_cmdbuf_references(&mmesa->cmdbuf, rb->bo) ||
+       (mmesa->vert_used && (rb == mmesa->draw_rb || rb == mmesa->depth_rb)))
+      mach64FlushCmdBuf(mmesa);
 
-   mmesa->c_vertexBuffers = 0;
-   mmesa->c_drawWaits = 0;
-   mmesa->c_clears = 0;
-
-   if ( mmesa->c_textureSwaps || mmesa->c_textureBytes || mmesa->c_agpTextureBytes ) {
-      if (MACH64_DEBUG & DEBUG_VERBOSE_COUNT) {
-	 fprintf( stderr, "    textureSwaps:%i  textureBytes:%i agpTextureBytes:%i\n",
-		  mmesa->c_textureSwaps, mmesa->c_textureBytes, mmesa->c_agpTextureBytes );
-      }
-      mmesa->c_textureSwaps = 0;
-      mmesa->c_textureBytes = 0;
-      mmesa->c_agpTextureBytes = 0;
-   }
-
-   mmesa->c_texsrc_agp = 0;
-   mmesa->c_texsrc_card = 0;
-
-   if (MACH64_DEBUG & DEBUG_VERBOSE_COUNT)
-      fprintf( stderr, "---------------------------------------------------------\n" );
+   mach64_bo_wait(rb->bo, (mode & GL_MAP_WRITE_BIT) ? 0 : MACH64_GEM_WAIT_READ);
 }
 
-
-void mach64PerformanceBoxesLocked( mach64ContextPtr mmesa )
+static GLuint
+mach64RenderFormat( GLuint cpp )
 {
-   GLint ret;
-   drm_mach64_clear_t clear;
-   GLint x, y, w, h;
-   GLuint color;
-   GLint nbox;
-   GLint x1, y1, x2, y2;
-   drm_clip_rect_t *b = mmesa->sarea->boxes;
-
-   /* save cliprects */
-   nbox = mmesa->sarea->nbox;
-   x1 = b[0].x1;
-   y1 = b[0].y1;
-   x2 = b[0].x2;
-   y2 = b[0].y2;
- 
-   /* setup a single cliprect and call the clear ioctl for each box */
-   mmesa->sarea->nbox = 1;
-
-   w = h = 8;
-   x = mmesa->drawX;
-   y = mmesa->drawY;
-   b[0].x1 = x;
-   b[0].x2 = x + w;
-   b[0].y1 = y;
-   b[0].y2 = y + h;
-
-   clear.flags = MACH64_BACK;
-   clear.clear_depth = 0;
-
-   /* Red box if DDFinish was called to wait for rendering to complete */
-   if ( mmesa->c_drawWaits ) {
-      color = mach64PackColor( mmesa->mach64Screen->cpp, 255, 0, 0, 0 );
-      
-      clear.x = x;
-      clear.y = y;
-      clear.w = w;
-      clear.h = h;
-      clear.clear_color = color;
-
-      ret = drmCommandWrite( mmesa->driFd, DRM_MACH64_CLEAR,
-			     &clear, sizeof(drm_mach64_clear_t) );
-
-      if (ret < 0) {
-	 UNLOCK_HARDWARE( mmesa );
-	 fprintf( stderr, "DRM_MACH64_CLEAR: return = %d\n", ret );
-	 exit( -1 );
-      }
-
-   }
-
-   x += w;
-   b[0].x1 = x;
-   b[0].x2 = x + w;
-
-   /* draw a green box if we had to wait for previous frame(s) to complete */
-   if ( !mmesa->hardwareWentIdle ) {
-      color = mach64PackColor( mmesa->mach64Screen->cpp, 0, 255, 0, 0 );
-      
-      clear.x = x;
-      clear.y = y;
-      clear.w = w;
-      clear.h = h;
-      clear.clear_color = color;
-
-      ret = drmCommandWrite( mmesa->driFd, DRM_MACH64_CLEAR,
-			     &clear, sizeof(drm_mach64_clear_t) );
-
-      if (ret < 0) {
-	 UNLOCK_HARDWARE( mmesa );
-	 fprintf( stderr, "DRM_MACH64_CLEAR: return = %d\n", ret );
-	 exit( -1 );
-      }
-
-   }
-
-   x += w;
-   w = 20;
-   b[0].x1 = x;
-
-   /* show approx. ratio of AGP/card textures used - Blue = AGP, Purple = Card */
-   if ( mmesa->c_texsrc_agp || mmesa->c_texsrc_card ) {
-      color = mach64PackColor( mmesa->mach64Screen->cpp, 0, 0, 255, 0 );
-      w = ((GLfloat)mmesa->c_texsrc_agp / (GLfloat)(mmesa->c_texsrc_agp + mmesa->c_texsrc_card))*20;
-      if (w > 1) {
-
-	 b[0].x2 = x + w;
-
-	 clear.x = x;
-	 clear.y = y;
-	 clear.w = w;
-	 clear.h = h;
-	 clear.clear_color = color;
-
-	 ret = drmCommandWrite( mmesa->driFd, DRM_MACH64_CLEAR,
-				&clear, sizeof(drm_mach64_clear_t) );
-
-	 if (ret < 0) {
-	    UNLOCK_HARDWARE( mmesa );
-	    fprintf( stderr, "DRM_MACH64_CLEAR: return = %d\n", ret );
-	    exit( -1 );
-	 }
-      }
-
-      x += w;
-      w = 20 - w;
-
-      if (w > 1) {
-	 b[0].x1 = x;
-	 b[0].x2 = x + w;
-
-	 color = mach64PackColor( mmesa->mach64Screen->cpp, 255, 0, 255, 0 );
-
-	 clear.x = x;
-	 clear.y = y;
-	 clear.w = w;
-	 clear.h = h;
-	 clear.clear_color = color;
-
-	 ret = drmCommandWrite( mmesa->driFd, DRM_MACH64_CLEAR,
-				&clear, sizeof(drm_mach64_clear_t) );
-
-	 if (ret < 0) {
-	    UNLOCK_HARDWARE( mmesa );
-	    fprintf( stderr, "DRM_MACH64_CLEAR: return = %d\n", ret );
-	    exit( -1 );
-	 }
-      }
-   }  
-
-   x += w;
-   w = 8;
-   b[0].x1 = x;
-   b[0].x2 = x + w;
-
-   /* Yellow box if we swapped textures */
-   if ( mmesa->c_textureSwaps ) {
-      color = mach64PackColor( mmesa->mach64Screen->cpp, 255, 255, 0, 0 );
-
-      clear.x = x;
-      clear.y = y;
-      clear.w = w;
-      clear.h = h;
-      clear.clear_color = color;
-
-      ret = drmCommandWrite( mmesa->driFd, DRM_MACH64_CLEAR,
-				&clear, sizeof(drm_mach64_clear_t) );
-
-      if (ret < 0) {
-	 UNLOCK_HARDWARE( mmesa );
-	 fprintf( stderr, "DRM_MACH64_CLEAR: return = %d\n", ret );
-	 exit( -1 );
-      }
-      
-   }
-
-   h = 4;
-   x += 8;
-   b[0].x1 = x;
-   b[0].y2 = y + h;
-
-   /* Purple bar for card memory texture blits/uploads */
-   if ( mmesa->c_textureBytes ) {
-      color = mach64PackColor( mmesa->mach64Screen->cpp, 255, 0, 255, 0 );
-      w = mmesa->c_textureBytes / 16384;
-      if ( w <= 0 ) 
-	 w = 1; 
-      if (w > (mmesa->driDrawable->w - 44))
-	 w = mmesa->driDrawable->w - 44;
-
-      b[0].x2 = x + w;
-
-      clear.x = x;
-      clear.y = y;
-      clear.w = w;
-      clear.h = h;
-      clear.clear_color = color;
-
-      ret = drmCommandWrite( mmesa->driFd, DRM_MACH64_CLEAR,
-				&clear, sizeof(drm_mach64_clear_t) );
-
-      if (ret < 0) {
-	 UNLOCK_HARDWARE( mmesa );
-	 fprintf( stderr, "DRM_MACH64_CLEAR: return = %d\n", ret );
-	 exit( -1 );
-      }
-   }
-
-   /* Blue bar for AGP memory texture blits/uploads */
-   if ( mmesa->c_agpTextureBytes ) {
-      color = mach64PackColor( mmesa->mach64Screen->cpp, 0, 0, 255, 0 );
-      w = mmesa->c_agpTextureBytes / 16384;
-      if ( w <= 0 ) 
-	 w = 1; 
-      if (w > (mmesa->driDrawable->w - 44))
-	 w = mmesa->driDrawable->w - 44;
-
-      y += 4;
-      b[0].x2 = x + w;
-      b[0].y1 = y;
-      b[0].y2 = y + h;
-
-      clear.x = x;
-      clear.y = y;
-      clear.w = w;
-      clear.h = h;
-      clear.clear_color = color;
-
-      ret = drmCommandWrite( mmesa->driFd, DRM_MACH64_CLEAR,
-				&clear, sizeof(drm_mach64_clear_t) );
-
-      if (ret < 0) {
-	 UNLOCK_HARDWARE( mmesa );
-	 fprintf( stderr, "DRM_MACH64_CLEAR: return = %d\n", ret );
-	 exit( -1 );
-      }
-   }
-
-   /* Pink bar for number of vertex buffers used */
-   if ( mmesa->c_vertexBuffers ) {
-      color = mach64PackColor( mmesa->mach64Screen->cpp, 196, 128, 128, 0 );
-
-      w = mmesa->c_vertexBuffers;
-      if (w > (mmesa->driDrawable->w))
-	 w = mmesa->driDrawable->w;
-
-      h = 8;
-      x = mmesa->drawX;
-      y = mmesa->drawY + 8;
-      b[0].x1 = x;
-      b[0].x2 = x + w;
-      b[0].y1 = y;
-      b[0].y2 = y + h;
-
-      clear.x = x;
-      clear.y = y;
-      clear.w = w;
-      clear.h = h;
-      clear.clear_color = color;
-
-      ret = drmCommandWrite( mmesa->driFd, DRM_MACH64_CLEAR,
-				&clear, sizeof(drm_mach64_clear_t) );
-
-      if (ret < 0) {
-	 UNLOCK_HARDWARE( mmesa );
-	 fprintf( stderr, "DRM_MACH64_CLEAR: return = %d\n", ret );
-	 exit( -1 );
-      }
-   }
-
-   /* restore cliprects */
-   mmesa->sarea->nbox = nbox;
-   b[0].x1 = x1;
-   b[0].y1 = y1;
-   b[0].x2 = x2;
-   b[0].y2 = y2;
-
+   return cpp == 2 ? MACH64_DATATYPE_RGB565 : MACH64_DATATYPE_ARGB8888;
 }
 
-#endif
+/* Surfaces the engine can address, see the kernel limits */
+static GLboolean
+mach64SurfaceOk( const struct mach64_renderbuffer *rb )
+{
+   const GLuint pitch = rb->cpp ? rb->pitch / rb->cpp : 0;
+
+   return rb->bo && (rb->cpp == 2 || rb->cpp == 4) &&
+	  pitch && pitch % 8 == 0 && pitch <= 4088;
+}
+
+/**
+ * Screen to screen copy between two renderbuffers of the same format.
+ * Coordinates are buffer relative.
+ */
+GLboolean
+mach64Blit( mach64ContextPtr mmesa,
+            struct mach64_renderbuffer *src, GLint srcx, GLint srcy,
+            struct mach64_renderbuffer *dst, GLint dstx, GLint dsty,
+            GLsizei width, GLsizei height )
+{
+   struct drm_mach64_pkt_blit *blit;
+   struct mach64_bo *bos[2] = { src->bo, dst->bo };
+   static const bool tex[2] = { false, false };
+
+   if (!mach64SurfaceOk(src) || !mach64SurfaceOk(dst) || src->cpp != dst->cpp)
+      return GL_FALSE;
+
+   FLUSH_BATCH(mmesa);
+
+   if (!mach64ReserveBatch(mmesa, bos, tex, 2, 1 + sizeof(*blit) / 4))
+      return GL_FALSE;
+
+   blit = (struct drm_mach64_pkt_blit *)
+      mach64_cmdbuf_packet(&mmesa->cmdbuf, MACH64_PKT_BLIT, sizeof(*blit) / 4);
+   if (!blit)
+      return GL_FALSE;
+
+   blit->src_bo = mach64_cmdbuf_add_bo(&mmesa->cmdbuf, src->bo,
+                                       MACH64_SUBMIT_BO_READ, false);
+   blit->src_offset = 0;
+   blit->src_pitch = src->pitch / src->cpp;
+   blit->dst_bo = mach64_cmdbuf_add_bo(&mmesa->cmdbuf, dst->bo,
+                                       MACH64_SUBMIT_BO_WRITE, false);
+   blit->dst_offset = 0;
+   blit->dst_pitch = dst->pitch / dst->cpp;
+   blit->format = mach64RenderFormat(dst->cpp);
+   blit->src_x = srcx;
+   blit->src_y = srcy;
+   blit->dst_x = dstx;
+   blit->dst_y = dsty;
+   blit->width = width;
+   blit->height = height;
+   blit->write_mask = ~0;
+
+   /* Restore the 3D state before the next primitive */
+   mmesa->dirty |= MACH64_UPLOAD_ALL;
+   return GL_TRUE;
+}
+
+static GLboolean
+mach64ClearBuffer( mach64ContextPtr mmesa, struct mach64_renderbuffer *rb,
+                   GLint x, GLint y, GLint w, GLint h,
+                   GLuint value, GLuint mask )
+{
+   struct drm_mach64_pkt_clear *clear;
+   static const bool tex = false;
+
+   if (!mach64SurfaceOk(rb))
+      return GL_FALSE;
+
+   if (!mach64ReserveBatch(mmesa, &rb->bo, &tex, 1, 1 + sizeof(*clear) / 4))
+      return GL_FALSE;
+
+   clear = (struct drm_mach64_pkt_clear *)
+      mach64_cmdbuf_packet(&mmesa->cmdbuf, MACH64_PKT_CLEAR, sizeof(*clear) / 4);
+   if (!clear)
+      return GL_FALSE;
+
+   clear->bo = mach64_cmdbuf_add_bo(&mmesa->cmdbuf, rb->bo,
+                                    MACH64_SUBMIT_BO_WRITE, false);
+   clear->offset = 0;
+   clear->pitch = rb->pitch / rb->cpp;
+   clear->format = mach64RenderFormat(rb->cpp);
+   clear->x = x;
+   clear->y = y;
+   clear->width = w;
+   clear->height = h;
+   clear->value = value;
+   clear->write_mask = mask;
+
+   mmesa->dirty |= MACH64_UPLOAD_ALL;
+   return GL_TRUE;
+}
 
 /* ================================================================
  * Buffer clear
@@ -668,265 +289,186 @@ void mach64PerformanceBoxesLocked( mach64ContextPtr mmesa )
 static void mach64DDClear( struct gl_context *ctx, GLbitfield mask )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT( ctx );
-   __DRIdrawable *dPriv = mmesa->driDrawable;
-   drm_mach64_clear_t clear;
-   GLuint flags = 0;
-   GLint i;
-   GLint ret;
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
    GLint cx, cy, cw, ch;
+   GLuint i;
 
    if ( MACH64_DEBUG & DEBUG_VERBOSE_API ) {
       fprintf( stderr, "mach64DDClear\n");
    }
 
-#if ENABLE_PERF_BOXES
-   /* Bump the performance counter */
-   mmesa->c_clears++;
-#endif
-
+   mach64PrepareRender( mmesa );
    FLUSH_BATCH( mmesa );
 
-   /* The only state changes we care about here are the RGBA colormask
-    * and scissor/clipping.  We'll just update that state, if needed.
-    */
-   if ( mmesa->new_state & (MACH64_NEW_MASKS | MACH64_NEW_CLIP) ) {
-      const GLuint save_state = mmesa->new_state;
-      mmesa->new_state &= (MACH64_NEW_MASKS | MACH64_NEW_CLIP);
-      mach64DDUpdateHWState( ctx );
-      mmesa->new_state = save_state & ~(MACH64_NEW_MASKS | MACH64_NEW_CLIP);
-   }
-
-   if ( mask & BUFFER_BIT_FRONT_LEFT ) {
-      flags |= MACH64_FRONT;
-      mask &= ~BUFFER_BIT_FRONT_LEFT;
-   }
-
-   if ( mask & BUFFER_BIT_BACK_LEFT ) {
-      flags |= MACH64_BACK;
-      mask &= ~BUFFER_BIT_BACK_LEFT;
-   }
-
-   if ( ( mask & BUFFER_BIT_DEPTH ) && ctx->Depth.Mask ) {
-      flags |= MACH64_DEPTH;
-      mask &= ~BUFFER_BIT_DEPTH;
-   }
-
-   if ( mask )
+   if (!_mesa_is_winsys_fbo(fb) || (mmesa->Fallback & MACH64_FALLBACK_DISABLE)) {
       _swrast_Clear( ctx, mask );
+      return;
+   }
 
-   if ( !flags )
+   cx = fb->_Xmin;
+   cy = fb->_Ymin;
+   cw = fb->_Xmax - cx;
+   ch = fb->_Ymax - cy;
+   if (cw <= 0 || ch <= 0)
       return;
 
-   LOCK_HARDWARE( mmesa );
-
-   /* compute region after locking: */
-   cx = ctx->DrawBuffer->_Xmin;
-   cy = ctx->DrawBuffer->_Ymin;
-   cw = ctx->DrawBuffer->_Xmax - cx;
-   ch = ctx->DrawBuffer->_Ymax - cy;
-
    /* Flip top to bottom */
-   cx += mmesa->drawX;
-   cy  = mmesa->drawY + dPriv->h - cy - ch;
+   cy = fb->Height - cy - ch;
 
-   /* HACK?
-    */
-   if ( mmesa->dirty & ~MACH64_UPLOAD_CLIPRECTS ) {
-      mach64EmitHwStateLocked( mmesa );
-   }
+   for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
+      gl_buffer_index idx = fb->_ColorDrawBufferIndexes[i];
+      struct gl_renderbuffer *rb = fb->_ColorDrawBuffers[i];
+      struct mach64_renderbuffer *mrb;
+      const GLfloat *c = ctx->Color.ClearColor.f;
+      GLubyte ub[4], m[4];
+      int j;
 
-   for ( i = 0 ; i < mmesa->numClipRects ; ) {
-      int nr = MIN2( i + MACH64_NR_SAREA_CLIPRECTS, mmesa->numClipRects );
-      drm_clip_rect_t *box = mmesa->pClipRects;
-      drm_clip_rect_t *b = mmesa->sarea->boxes;
-      GLint n = 0;
+      if (idx == BUFFER_NONE || !rb || !(mask & BITFIELD_BIT(idx)))
+         continue;
 
-      if (cw != dPriv->w || ch != dPriv->h) {
-         /* clear subregion */
-	 for ( ; i < nr ; i++ ) {
-	    GLint x = box[i].x1;
-	    GLint y = box[i].y1;
-	    GLint w = box[i].x2 - x;
-	    GLint h = box[i].y2 - y;
-
-	    if ( x < cx ) w -= cx - x, x = cx;
-	    if ( y < cy ) h -= cy - y, y = cy;
-	    if ( x + w > cx + cw ) w = cx + cw - x;
-	    if ( y + h > cy + ch ) h = cy + ch - y;
-	    if ( w <= 0 ) continue;
-	    if ( h <= 0 ) continue;
-
-	    b->x1 = x;
-	    b->y1 = y;
-	    b->x2 = x + w;
-	    b->y2 = y + h;
-	    b++;
-	    n++;
-	 }
-      } else {
-         /* clear whole window */
-	 for ( ; i < nr ; i++ ) {
-	    *b++ = box[i];
-	    n++;
-	 }
+      mrb = mach64_renderbuffer(rb);
+      for (j = 0; j < 4; j++) {
+         UNCLAMPED_FLOAT_TO_UBYTE(ub[j], c[j]);
+         m[j] = GET_COLORMASK_BIT(ctx->Color.ColorMask, i, j) ? 0xff : 0;
       }
 
-      mmesa->sarea->nbox = n;
-
-      if ( MACH64_DEBUG & DEBUG_VERBOSE_IOCTL ) {
-	 fprintf( stderr,
-		  "DRM_MACH64_CLEAR: flag 0x%x color %x depth %x nbox %d\n",
-		  flags,
-		  (GLuint)mmesa->ClearColor,
-		  (GLuint)mmesa->ClearDepth,
-		  mmesa->sarea->nbox );
-      }
-
-      clear.flags = flags;
-      clear.x = cx;
-      clear.y = cy;
-      clear.w = cw;
-      clear.h = ch;
-      clear.clear_color = mmesa->ClearColor;
-      clear.clear_depth = mmesa->ClearDepth;
-
-      ret = drmCommandWrite( mmesa->driFd, DRM_MACH64_CLEAR,
-			     &clear, sizeof(drm_mach64_clear_t) );
-
-      if ( ret ) {
-	 UNLOCK_HARDWARE( mmesa );
-	 fprintf( stderr, "DRM_MACH64_CLEAR: return = %d\n", ret );
-	 exit( -1 );
+      if (mach64ClearBuffer(mmesa, mrb, cx, cy, cw, ch,
+                            mach64PackColor(mrb->cpp, ub[0], ub[1], ub[2], ub[3]),
+                            mach64PackColor(mrb->cpp, m[0], m[1], m[2], m[3]))) {
+         mask &= ~BITFIELD_BIT(idx);
+         if (idx == BUFFER_FRONT_LEFT)
+            mmesa->front_buffer_dirty = GL_TRUE;
       }
    }
 
-   UNLOCK_HARDWARE( mmesa );
+   /* The depth buffer is always 16 bit */
+   if ((mask & BUFFER_BIT_DEPTH) && mmesa->depth_rb) {
+      if (!ctx->Depth.Mask ||
+          mach64ClearBuffer(mmesa, mmesa->depth_rb, cx, cy, cw, ch,
+                            (GLuint) (ctx->Depth.Clear * 0xffff), 0xffff))
+         mask &= ~BUFFER_BIT_DEPTH;
+   }
 
-   mmesa->dirty |= (MACH64_UPLOAD_CONTEXT |
-		    MACH64_UPLOAD_MISC |
-		    MACH64_UPLOAD_CLIPRECTS);
-
+   if (mask)
+      _swrast_Clear( ctx, mask );
 }
 
-
-void mach64WaitForIdleLocked( mach64ContextPtr mmesa )
+static void
+mach64Finish( struct gl_context *ctx )
 {
-   int fd = mmesa->driFd;
-   int to = 0;
-   int ret;
+   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
 
-   do {
-      ret = drmCommandNone( fd, DRM_MACH64_IDLE );
-   } while ( ( ret == -EBUSY ) && ( to++ < MACH64_TIMEOUT ) );
+   ctx->Driver.Flush(ctx, 0);
 
-   if ( ret < 0 ) {
-      drmCommandNone( fd, DRM_MACH64_RESET );
-      UNLOCK_HARDWARE( mmesa );
-      fprintf( stderr, "Error: Mach64 timed out... exiting\n" );
-      exit( -1 );
+   if (mmesa->sync_bo)
+      mach64_bo_wait(mmesa->sync_bo, 0);
+}
+
+static void
+mach64Flush( struct gl_context *ctx, unsigned gallium_flush_flags )
+{
+   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
+   __DRIcontext *driContext = mmesa->driContext;
+
+   mach64FlushCmdBuf( mmesa );
+
+   /* Teardown binds the context without a drawable */
+   if (mmesa->front_buffer_dirty && ctx->DrawBuffer &&
+       _mesa_is_winsys_fbo(ctx->DrawBuffer)) {
+      __DRIscreen *const screen = mmesa->mach64Screen->driScreen;
+
+      if (screen->dri2.loader && screen->dri2.loader->base.version >= 2 &&
+          screen->dri2.loader->flushFrontBuffer &&
+          driContext->driDrawablePriv &&
+          driContext->driDrawablePriv->loaderPrivate) {
+         /* The loader flushes this context again while copying, rendering
+          * to the front buffer sets the flag again
+          */
+         mmesa->front_buffer_dirty = GL_FALSE;
+         (*screen->dri2.loader->flushFrontBuffer)(driContext->driDrawablePriv,
+                       driContext->driDrawablePriv->loaderPrivate);
+      }
    }
 }
 
-/* Flush the DMA queue to the hardware */
-void mach64FlushDMALocked( mach64ContextPtr mmesa )
+/**
+ * CopyPixels with the blitter, without zoom, pixel transfer or per
+ * fragment operations.
+ */
+static GLboolean
+mach64TryCopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
+                     GLsizei width, GLsizei height,
+                     GLint dstx, GLint dsty, GLenum type )
 {
-   int fd = mmesa->driFd;
-   int ret;
+   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct gl_framebuffer *read_fb = ctx->ReadBuffer;
+   struct mach64_renderbuffer *src, *dst;
+   GLint orig_dstx, orig_dsty, orig_srcx, orig_srcy;
 
-   ret = drmCommandNone( fd, DRM_MACH64_FLUSH );
+   if (type != GL_COLOR ||
+       !_mesa_is_winsys_fbo(fb) || !_mesa_is_winsys_fbo(read_fb) ||
+       fb->_NumColorDrawBuffers != 1 || !fb->_ColorDrawBuffers[0] ||
+       !read_fb->_ColorReadBuffer ||
+       ctx->_ImageTransferState ||
+       ctx->Depth.Test || _mesa_stencil_is_enabled(ctx) ||
+       ctx->Fog.Enabled || ctx->Texture._MaxEnabledTexImageUnit != -1 ||
+       ctx->Color.AlphaEnabled || ctx->Color.BlendEnabled ||
+       ctx->Color.ColorLogicOpEnabled ||
+       GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf ||
+       ctx->Pixel.ZoomX != 1.0F || ctx->Pixel.ZoomY != 1.0F)
+      return GL_FALSE;
 
-   if ( ret < 0 ) {
-      drmCommandNone( fd, DRM_MACH64_RESET );
-      UNLOCK_HARDWARE( mmesa );
-      fprintf( stderr, "Error flushing DMA... exiting\n" );
-      exit( -1 );
-   }
+   dst = mach64_renderbuffer(fb->_ColorDrawBuffers[0]);
+   src = mach64_renderbuffer(read_fb->_ColorReadBuffer);
+   if (!src->bo || !dst->bo)
+      return GL_FALSE;
 
-   mmesa->dirty |= (MACH64_UPLOAD_CONTEXT |
-		    MACH64_UPLOAD_MISC |
-		    MACH64_UPLOAD_CLIPRECTS);
+   mach64PrepareRender( mmesa );
+   _mesa_update_state( ctx );
 
+   /* Clip to destination buffer. */
+   orig_dstx = dstx;
+   orig_dsty = dsty;
+   if (!_mesa_clip_to_region(fb->_Xmin, fb->_Ymin, fb->_Xmax, fb->_Ymax,
+                             &dstx, &dsty, &width, &height))
+      return GL_TRUE;
+   srcx += dstx - orig_dstx;
+   srcy += dsty - orig_dsty;
+
+   /* Clip to source buffer. */
+   orig_srcx = srcx;
+   orig_srcy = srcy;
+   if (!_mesa_clip_to_region(0, 0, read_fb->Width, read_fb->Height,
+                             &srcx, &srcy, &width, &height))
+      return GL_TRUE;
+   dstx += srcx - orig_srcx;
+   dsty += srcy - orig_srcy;
+
+   /* Window system buffers are stored top to bottom */
+   if (!mach64Blit( mmesa, src, srcx, read_fb->Height - srcy - height,
+                    dst, dstx, fb->Height - dsty - height, width, height ))
+      return GL_FALSE;
+
+   if (_mesa_is_front_buffer_drawing(fb))
+      mmesa->front_buffer_dirty = GL_TRUE;
+
+   return GL_TRUE;
 }
 
-/* For client-side state emits - currently unused */
-void mach64UploadHwStateLocked( mach64ContextPtr mmesa )
+static void
+mach64CopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
+                  GLsizei width, GLsizei height,
+                  GLint dstx, GLint dsty, GLenum type )
 {
-   drm_mach64_sarea_t *sarea = mmesa->sarea;
-   
-   drm_mach64_context_regs_t *regs = &sarea->context_state;
-   unsigned int dirty = sarea->dirty;
-   CARD32 offset = ((regs->tex_size_pitch & 0xf0) >> 2);
-
-   DMALOCALS;
-
-   DMAGETPTR( 19*2 );
-
-   if ( dirty & MACH64_UPLOAD_MISC ) {
-      DMAOUTREG( MACH64_DP_MIX, regs->dp_mix );
-      DMAOUTREG( MACH64_DP_SRC, regs->dp_src );
-      DMAOUTREG( MACH64_CLR_CMP_CNTL, regs->clr_cmp_cntl );
-      DMAOUTREG( MACH64_GUI_TRAJ_CNTL, regs->gui_traj_cntl );
-      DMAOUTREG( MACH64_SC_LEFT_RIGHT, regs->sc_left_right );
-      DMAOUTREG( MACH64_SC_TOP_BOTTOM, regs->sc_top_bottom );
-      sarea->dirty &= ~MACH64_UPLOAD_MISC;
-   }
-
-   if ( dirty & MACH64_UPLOAD_DST_OFF_PITCH ) {
-      DMAOUTREG( MACH64_DST_OFF_PITCH, regs->dst_off_pitch );
-      sarea->dirty &= ~MACH64_UPLOAD_DST_OFF_PITCH;
-   }
-   if ( dirty & MACH64_UPLOAD_Z_OFF_PITCH ) {
-      DMAOUTREG( MACH64_Z_OFF_PITCH, regs->z_off_pitch );
-      sarea->dirty &= ~MACH64_UPLOAD_Z_OFF_PITCH;
-   }
-   if ( dirty & MACH64_UPLOAD_Z_ALPHA_CNTL ) {
-      DMAOUTREG( MACH64_Z_CNTL, regs->z_cntl );
-      DMAOUTREG( MACH64_ALPHA_TST_CNTL, regs->alpha_tst_cntl );
-      sarea->dirty &= ~MACH64_UPLOAD_Z_ALPHA_CNTL;
-   }
-   if ( dirty & MACH64_UPLOAD_SCALE_3D_CNTL ) {
-      DMAOUTREG( MACH64_SCALE_3D_CNTL, regs->scale_3d_cntl );
-      sarea->dirty &= ~MACH64_UPLOAD_SCALE_3D_CNTL;
-   }
-   if ( dirty & MACH64_UPLOAD_DP_FOG_CLR ) {
-      DMAOUTREG( MACH64_DP_FOG_CLR, regs->dp_fog_clr );
-      sarea->dirty &= ~MACH64_UPLOAD_DP_FOG_CLR;
-   }
-   if ( dirty & MACH64_UPLOAD_DP_WRITE_MASK ) {
-      DMAOUTREG( MACH64_DP_WRITE_MASK, regs->dp_write_mask );
-      sarea->dirty &= ~MACH64_UPLOAD_DP_WRITE_MASK;
-   }
-   if ( dirty & MACH64_UPLOAD_DP_PIX_WIDTH ) {
-      DMAOUTREG( MACH64_DP_PIX_WIDTH, regs->dp_pix_width );
-      sarea->dirty &= ~MACH64_UPLOAD_DP_PIX_WIDTH;
-   }
-   if ( dirty & MACH64_UPLOAD_SETUP_CNTL ) {
-      DMAOUTREG( MACH64_SETUP_CNTL, regs->setup_cntl );
-      sarea->dirty &= ~MACH64_UPLOAD_SETUP_CNTL;
-   }
-
-   if ( dirty & MACH64_UPLOAD_TEXTURE ) {
-      DMAOUTREG( MACH64_TEX_SIZE_PITCH, regs->tex_size_pitch );
-      DMAOUTREG( MACH64_TEX_CNTL, regs->tex_cntl );
-      DMAOUTREG( MACH64_SECONDARY_TEX_OFF, regs->secondary_tex_off );
-      DMAOUTREG( MACH64_TEX_0_OFF + offset, regs->tex_offset );
-      sarea->dirty &= ~MACH64_UPLOAD_TEXTURE;
-   }
-
-#if 0
-   if ( dirty & MACH64_UPLOAD_CLIPRECTS ) {
-      DMAOUTREG( MACH64_SC_LEFT_RIGHT, regs->sc_left_right );
-      DMAOUTREG( MACH64_SC_TOP_BOTTOM, regs->sc_top_bottom );
-      sarea->dirty &= ~MACH64_UPLOAD_CLIPRECTS;
-   }
-#endif
-
-   sarea->dirty = 0;
-
-   DMAADVANCE();
+   if (!mach64TryCopyPixels( ctx, srcx, srcy, width, height, dstx, dsty, type ))
+      _swrast_CopyPixels( ctx, srcx, srcy, width, height, dstx, dsty, type );
 }
 
 void mach64InitIoctlFuncs( struct dd_function_table *functions )
 {
-    functions->Clear = mach64DDClear;
+   functions->Clear = mach64DDClear;
+   functions->Flush = mach64Flush;
+   functions->Finish = mach64Finish;
+   functions->CopyPixels = mach64CopyPixels;
 }

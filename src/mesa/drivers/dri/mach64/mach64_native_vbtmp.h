@@ -4,6 +4,7 @@
  * Version:  3.5
  *
  * Copyright (C) 1999-2001  Brian Paul   All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -26,7 +27,7 @@
  *    Keith Whitwell <keithw@valinux.com>
  *
  * Adapted to Mach64 by:
- *    Jos� Fonseca <j_r_fonseca@yahoo.co.uk>
+ *    José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
 
 
@@ -98,7 +99,7 @@ static void TAG(emit)( struct gl_context *ctx,
    (void) s; /* Quiet compiler */
 #endif
 /*     fprintf(stderr, "%s(big) importable %d %d..%d\n",  */
-/*  	   __FUNCTION__, VB->importable_data, start, end); */
+/*  	   __func__, VB->importable_data, start, end); */
 
 #if DO_TEX1
    {
@@ -293,7 +294,7 @@ static void TAG(emit)( struct gl_context *ctx,
 	    
 	    if (MACH64_DEBUG & DEBUG_VERBOSE_PRIMS) {
 	       fprintf( stderr, "%s: vert %d: %.2f %.2f %.2f %x\n",
-			__FUNCTION__,
+			__func__,
 			i,
 			(LE32_IN( p ) >> 16)/4.0,
 			(LE32_IN( p ) & 0xffff)/4.0,
@@ -500,7 +501,7 @@ static void TAG(interp)( struct gl_context *ctx,
 
    if (MACH64_DEBUG & DEBUG_VERBOSE_PRIMS) {
       fprintf( stderr, "%s: dst vert: %.2f %.2f %.2f %x\n",
-	       __FUNCTION__,
+	       __func__,
 	       (GLshort)(LE32_IN( dst ) >> 16)/4.0,
 	       (GLshort)(LE32_IN( dst ) & 0xffff)/4.0,
 	       LE32_IN( dst - 2 )/65536.0,

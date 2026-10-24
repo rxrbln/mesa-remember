@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,11 +32,11 @@
 #ifndef __MACH64_SPAN_H__
 #define __MACH64_SPAN_H__
 
-#include "drirenderbuffer.h"
+#include "mach64_context.h"
 
 extern void mach64DDInitSpanFuncs( struct gl_context *ctx );
-
-extern void
-mach64SetSpanFunctions(driRenderbuffer *rb, const struct gl_config *vis);
+extern void mach64InitRenderbufferFuncs( struct dd_function_table *functions );
+extern struct mach64_renderbuffer *
+mach64_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv );
 
 #endif

@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,13 +27,23 @@
  * Authors:
  *	Gareth Hughes <gareth@valinux.com>
  *	Leif Delgass <ldelgass@retinalburn.net>
- *	Jos�Fonseca <j_r_fonseca@yahoo.co.uk>
+ *	José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
 
+#include <stdlib.h>
+#include <string.h>
+
 #include "main/glheader.h"
+#include "main/api_exec.h"
 #include "main/context.h"
-#include "main/simple_list.h"
-#include "main/imports.h"
+#include "main/extensions.h"
+#include "main/fbobject.h"
+#include "main/framebuffer.h"
+#include "main/state.h"
+#include "main/version.h"
+#include "main/vtxfmt.h"
+#include "util/u_memory.h"
+#include "util/debug.h"
 
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
@@ -42,6 +53,7 @@
 #include "tnl/t_pipeline.h"
 
 #include "drivers/common/driverfuncs.h"
+#include "drivers/common/meta.h"
 
 #include "mach64_context.h"
 #include "mach64_ioctl.h"
@@ -53,13 +65,12 @@
 #include "mach64_vb.h"
 
 #include "utils.h"
-#include "vblank.h"
 
 #ifndef MACH64_DEBUG
 int MACH64_DEBUG = (0);
 #endif
 
-static const struct dri_debug_control debug_control[] =
+static const struct debug_control debug_control[] =
 {
     { "sync",   DEBUG_ALWAYS_SYNC },
     { "api",    DEBUG_VERBOSE_API },
@@ -74,160 +85,113 @@ static const struct dri_debug_control debug_control[] =
     { NULL,    0 }
 };
 
-static const struct dri_extension card_extensions[] =
-{
-    { "GL_ARB_multitexture",               NULL },
-    { "GL_EXT_texture_edge_clamp",         NULL },
-    { "GL_MESA_ycbcr_texture",             NULL },
-    { NULL,                                NULL }
-};
-
 
 /* Create the device specific context.
   */
 GLboolean mach64CreateContext( gl_api api,
 			       const struct gl_config *glVisual,
 			       __DRIcontext *driContextPriv,
-                               void *sharedContextPrivate )
+			       const struct __DriverContextConfig *ctx_config,
+			       unsigned *error,
+			       void *sharedContextPrivate )
 {
    struct gl_context *ctx, *shareCtx;
    __DRIscreen *driScreen = driContextPriv->driScreenPriv;
    struct dd_function_table functions;
    mach64ContextPtr mmesa;
    mach64ScreenPtr mach64Screen;
-   int i, heap;
-   GLuint *c_textureSwapsPtr = NULL;
 
 #if DO_DEBUG
-   MACH64_DEBUG = driParseDebugString(getenv("MACH64_DEBUG"), debug_control);
+   MACH64_DEBUG = parse_debug_string(getenv("MACH64_DEBUG"), debug_control);
 #endif
 
-   /* Allocate the mach64 context */
-   mmesa = (mach64ContextPtr) CALLOC( sizeof(*mmesa) );
-   if ( !mmesa ) 
+   if (ctx_config->flags & ~(__DRI_CTX_FLAG_DEBUG | __DRI_CTX_FLAG_NO_ERROR)) {
+      *error = __DRI_CTX_ERROR_UNKNOWN_FLAG;
       return GL_FALSE;
+   }
+
+   if (ctx_config->attribute_mask) {
+      *error = __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE;
+      return GL_FALSE;
+   }
+
+   /* Allocate the mach64 context */
+   mmesa = align_calloc( sizeof(*mmesa), 16 );
+   if ( !mmesa ) {
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
+      return GL_FALSE;
+   }
+
+   mach64Screen = mmesa->mach64Screen = (mach64ScreenPtr)driScreen->driverPrivate;
+   mmesa->driContext = driContextPriv;
+
+   /* Parse configuration files */
+   driParseConfigFiles( &mmesa->optionCache, &mach64Screen->optionCache,
+			driScreen->myNum, "mach64", NULL, NULL, NULL, 0,
+			NULL, 0 );
 
    /* Init default driver functions then plug in our Mach64-specific functions
     * (the texture functions are especially important)
     */
    _mesa_init_driver_functions( &functions );
+   _tnl_init_driver_draw_function( &functions );
    mach64InitDriverFuncs( &functions );
    mach64InitIoctlFuncs( &functions );
    mach64InitTextureFuncs( &functions );
+   mach64InitRenderbufferFuncs( &functions );
 
    /* Allocate the Mesa context */
    if (sharedContextPrivate)
-      shareCtx = ((mach64ContextPtr) sharedContextPrivate)->glCtx;
-   else 
+      shareCtx = &((mach64ContextPtr) sharedContextPrivate)->glCtx;
+   else
       shareCtx = NULL;
-   mmesa->glCtx = _mesa_create_context(API_OPENGL, glVisual, shareCtx, 
-					&functions, (void *)mmesa);
-   if (!mmesa->glCtx) {
-      FREE(mmesa);
+
+   if (!_mesa_initialize_context( &mmesa->glCtx, api, glVisual, shareCtx,
+				  &functions )) {
+      driDestroyOptionCache( &mmesa->optionCache );
+      align_free( mmesa );
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
       return GL_FALSE;
    }
+
+   ctx = &mmesa->glCtx;
    driContextPriv->driverPrivate = mmesa;
-   ctx = mmesa->glCtx;
+   driContextSetFlags( ctx, ctx_config->flags );
 
-   mmesa->driContext = driContextPriv;
-   mmesa->driScreen = driScreen;
-   mmesa->driDrawable = NULL;
-   mmesa->hHWContext = driContextPriv->hHWContext;
-   mmesa->driHwLock = &driScreen->pSAREA->lock;
-   mmesa->driFd = driScreen->fd;
+   _mesa_meta_init( ctx );
 
-   mach64Screen = mmesa->mach64Screen = (mach64ScreenPtr)driScreen->private;
-
-   /* Parse configuration files */
-   driParseConfigFiles (&mmesa->optionCache, &mach64Screen->optionCache,
-                        mach64Screen->driScreen->myNum, "mach64");
-
-   mmesa->sarea = (drm_mach64_sarea_t *)((char *)driScreen->pSAREA +
-				    sizeof(drm_sarea_t));
+   mmesa->cpp = glVisual->rgbBits > 16 ? 4 : 2;
 
    mmesa->CurrentTexObj[0] = NULL;
    mmesa->CurrentTexObj[1] = NULL;
 
-   (void) memset( mmesa->texture_heaps, 0, sizeof( mmesa->texture_heaps ) );
-   make_empty_list( &mmesa->swapped );
-
-   mmesa->firstTexHeap = mach64Screen->firstTexHeap;
-   mmesa->lastTexHeap = mach64Screen->firstTexHeap + mach64Screen->numTexHeaps;
-
-   for ( i = mmesa->firstTexHeap ; i < mmesa->lastTexHeap ; i++ ) {
-      mmesa->texture_heaps[i] = driCreateTextureHeap( i, mmesa,
-	    mach64Screen->texSize[i],
-	    6, /* align to 64-byte boundary, use 12 for page-size boundary */
-	    MACH64_NR_TEX_REGIONS,
-	    (drmTextureRegionPtr)mmesa->sarea->tex_list[i],
-	    &mmesa->sarea->tex_age[i],
-	    &mmesa->swapped,
-	    sizeof( mach64TexObj ),
-	    (destroy_texture_object_t *) mach64DestroyTexObj );
-
-#if ENABLE_PERF_BOXES
-      c_textureSwapsPtr = & mmesa->c_textureSwaps;
-#endif
-      driSetTextureSwapCounterLocation( mmesa->texture_heaps[i],
-					c_textureSwapsPtr );
-   }
-
    mmesa->RenderIndex = -1;		/* Impossible value */
-   mmesa->vert_buf = NULL;
    mmesa->num_verts = 0;
    mmesa->new_state = MACH64_NEW_ALL;
    mmesa->dirty = MACH64_UPLOAD_ALL;
 
-   /* Set the maximum texture size small enough that we can
-    * guarentee that both texture units can bind a maximal texture
-    * and have them both in memory (on-card or AGP) at once.
-    * Test for 2 textures * bytes/texel * size * size.  There's no
-    * need to account for mipmaps since we only upload one level.
+   /* Only the base level of up to 1024x1024 texels is used, both textures
+    * must be in video or AGP memory at once.
     */
-
    ctx->Const.MaxTextureUnits = 2;
-   ctx->Const.MaxTextureImageUnits = 2;
+   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 2;
    ctx->Const.MaxTextureCoordUnits = 2;
+   ctx->Const.MaxCombinedTextureImageUnits = 2;
+   ctx->Const.MaxTextureSize = 1024;
+   ctx->Const.Max3DTextureLevels = 1;
+   ctx->Const.MaxCubeTextureLevels = 1;
+   ctx->Const.StripTextureBorder = GL_TRUE;
+
    ctx->Const.MaxDrawBuffers = 1;
+   ctx->Const.MaxColorAttachments = 1;
+   ctx->Const.MaxRenderbufferSize = 4088;
 
-   heap = mach64Screen->IsPCI ? MACH64_CARD_HEAP : MACH64_AGP_HEAP;
-
-   driCalculateMaxTextureLevels( & mmesa->texture_heaps[heap],
-				 1,
-				 & ctx->Const,
-				 mach64Screen->cpp,
-				 10, /* max 2D texture size is 1024x1024 */
-				 0,  /* 3D textures unsupported. */
-				 0,  /* cube textures unsupported. */
-				 0,  /* texture rectangles unsupported. */
-				 1,  /* mipmapping unsupported. */
-				 GL_TRUE, /* need to have both textures in
-					     either local or AGP memory */
-				 0 );
-
-#if ENABLE_PERF_BOXES
-   mmesa->boxes = ( getenv( "LIBGL_PERFORMANCE_BOXES" ) != NULL );
-#endif
-
-   /* Allocate the vertex buffer
-    */
-   mmesa->vert_buf = _mesa_align_malloc(MACH64_BUFFER_SIZE, 32);
-   if ( !mmesa->vert_buf )
-      return GL_FALSE;
-   mmesa->vert_used = 0;
-   mmesa->vert_total = MACH64_BUFFER_SIZE;
-   
    /* Initialize the software rasterizer and helper modules.
     */
    _swrast_CreateContext( ctx );
-   _vbo_CreateContext( ctx );
+   _vbo_CreateContext( ctx, false );
    _tnl_CreateContext( ctx );
    _swsetup_CreateContext( ctx );
-
-   /* Install the customized pipeline:
-    */
-/*     _tnl_destroy_pipeline( ctx ); */
-/*     _tnl_install_pipeline( ctx, mach64_pipeline ); */
 
    /* Configure swrast and T&L to match hardware characteristics:
     */
@@ -236,7 +200,7 @@ GLboolean mach64CreateContext( gl_api api,
    _tnl_allow_pixel_fog( ctx, GL_FALSE );
    _tnl_allow_vertex_fog( ctx, GL_TRUE );
 
-   driInitExtensions( ctx, card_extensions, GL_TRUE );
+   ctx->Extensions.MESA_ycbcr_texture = true;
 
    mach64InitVB( ctx );
    mach64InitTriFuncs( ctx );
@@ -244,16 +208,52 @@ GLboolean mach64CreateContext( gl_api api,
    mach64DDInitSpanFuncs( ctx );
    mach64DDInitState( mmesa );
 
-   mmesa->do_irqs = (mmesa->mach64Screen->irq && !getenv("MACH64_NO_IRQS"));
-
-   driContextPriv->driverPrivate = (void *)mmesa;
+   mach64_cmdbuf_init( &mmesa->cmdbuf );
+   mmesa->vert_total = mach64Screen->vertex_max;
+   mmesa->vert_used = 0;
+   mmesa->vert_buf = malloc( mmesa->vert_total );
+   mmesa->sync_bo = mach64_bo_create( &mach64Screen->bom, 4096,
+				      MACH64_GEM_DOMAIN_VRAM );
+   if ( !mmesa->verts || !mmesa->vert_buf || !mmesa->sync_bo ) {
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
+      goto fail;
+   }
 
    if (driQueryOptionb(&mmesa->optionCache, "no_rast")) {
       fprintf(stderr, "disabling 3D acceleration\n");
       FALLBACK(mmesa, MACH64_FALLBACK_DISABLE, 1);
    }
 
+   _mesa_override_extensions( ctx );
+   _mesa_compute_version( ctx );
+   if (ctx->Version < ctx_config->major_version * 10 +
+		      ctx_config->minor_version) {
+      *error = __DRI_CTX_ERROR_BAD_VERSION;
+      goto fail;
+   }
+
+   /* Exec table initialization requires the version to be computed */
+   _mesa_initialize_dispatch_tables( ctx );
+   _mesa_initialize_vbo_vtxfmt( ctx );
+
+   *error = __DRI_CTX_ERROR_SUCCESS;
    return GL_TRUE;
+
+fail:
+   driContextPriv->driverPrivate = NULL;
+   _swsetup_DestroyContext( ctx );
+   _tnl_DestroyContext( ctx );
+   _vbo_DestroyContext( ctx );
+   _swrast_DestroyContext( ctx );
+   mach64FreeVB( ctx );
+   _mesa_meta_free( ctx );
+   _mesa_free_context_data( ctx, true );
+   mach64_bo_unref( mmesa->sync_bo );
+   mach64_cmdbuf_fini( &mmesa->cmdbuf );
+   free( mmesa->vert_buf );
+   driDestroyOptionCache( &mmesa->optionCache );
+   align_free( mmesa );
+   return GL_FALSE;
 }
 
 /* Destroy the device specific context.
@@ -261,45 +261,183 @@ GLboolean mach64CreateContext( gl_api api,
 void mach64DestroyContext( __DRIcontext *driContextPriv  )
 {
    mach64ContextPtr mmesa = (mach64ContextPtr) driContextPriv->driverPrivate;
+   GET_CURRENT_CONTEXT(cur);
+   struct gl_context *ctx;
+   unsigned i;
 
    assert(mmesa);  /* should never be null */
-   if ( mmesa ) {
-      GLboolean   release_texture_heaps;
+   if ( !mmesa )
+      return;
 
-      release_texture_heaps = (mmesa->glCtx->Shared->RefCount == 1);
+   ctx = &mmesa->glCtx;
 
-      _swsetup_DestroyContext( mmesa->glCtx );
-      _tnl_DestroyContext( mmesa->glCtx );
-      _vbo_DestroyContext( mmesa->glCtx );
-      _swrast_DestroyContext( mmesa->glCtx );
+   mach64FlushCmdBuf( mmesa );
 
-      if (release_texture_heaps) {
-         /* This share group is about to go away, free our private
-          * texture object data.
-          */
-         int i;
+   _mesa_meta_free( ctx );
 
-         for ( i = mmesa->firstTexHeap ; i < mmesa->lastTexHeap ; i++ ) {
-	    driDestroyTextureHeap( mmesa->texture_heaps[i] );
-	    mmesa->texture_heaps[i] = NULL;
-         }
+   if (cur == ctx)
+      _mesa_make_current( NULL, NULL, NULL );
 
-	 assert( is_empty_list( & mmesa->swapped ) );
+   _swsetup_DestroyContext( ctx );
+   _tnl_DestroyContext( ctx );
+   _vbo_DestroyContext( ctx );
+   _swrast_DestroyContext( ctx );
+
+   mach64FreeVB( ctx );
+
+   /* free the Mesa context data */
+   _mesa_free_context_data( ctx, true );
+
+   mach64_cmdbuf_fini( &mmesa->cmdbuf );
+   mach64_bo_unref( mmesa->sync_bo );
+   for (i = 0; i < 2; i++)
+      mach64_bo_unref( mmesa->throttle_bo[i] );
+   free( mmesa->vert_buf );
+
+   driDestroyOptionCache( &mmesa->optionCache );
+
+   align_free( mmesa );
+   driContextPriv->driverPrivate = NULL;
+}
+
+
+/**
+ * Fetch the color buffers from the window system and allocate a depth
+ * buffer of the drawable size.
+ */
+void
+mach64_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
+{
+   __DRIscreen *screen = context->driScreenPriv;
+   mach64ContextPtr mmesa = (mach64ContextPtr) context->driverPrivate;
+   mach64ScreenPtr mach64Screen = mmesa->mach64Screen;
+   struct mach64_framebuffer *mfb = drawable->driverPrivate;
+   struct mach64_renderbuffer *drb = mfb->depth_rb;
+   unsigned int attachments[2 * 2];
+   __DRIbuffer *buffers;
+   int i = 0, count;
+
+   /* Set this up front, so that in case our buffers get invalidated
+    * while we're getting new buffers, we don't clobber the stamp and
+    * thus ignore the invalidate.
+    */
+   drawable->lastStamp = drawable->dri2.stamp;
+
+   if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
+       !screen->dri2.loader->getBuffersWithFormat)
+      return;
+
+   FLUSH_BATCH( mmesa );
+
+   if (mfb->color_rb[0] &&
+       (_mesa_is_front_buffer_drawing(&mfb->base) ||
+	_mesa_is_front_buffer_reading(&mfb->base) || !mfb->color_rb[1])) {
+      attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
+      attachments[i++] = mfb->color_rb[0]->cpp * 8;
+   }
+
+   if (mfb->color_rb[1]) {
+      attachments[i++] = __DRI_BUFFER_BACK_LEFT;
+      attachments[i++] = mfb->color_rb[1]->cpp * 8;
+   }
+
+   buffers = screen->dri2.loader->getBuffersWithFormat(drawable,
+						       &drawable->w,
+						       &drawable->h,
+						       attachments, i / 2,
+						       &count,
+						       drawable->loaderPrivate);
+   if (buffers == NULL)
+      return;
+
+   for (i = 0; i < count; i++) {
+      struct mach64_renderbuffer *rb;
+      struct mach64_bo *bo;
+
+      switch (buffers[i].attachment) {
+      case __DRI_BUFFER_FRONT_LEFT:
+      case __DRI_BUFFER_FAKE_FRONT_LEFT:
+	 rb = mfb->color_rb[0];
+	 break;
+      case __DRI_BUFFER_BACK_LEFT:
+	 rb = mfb->color_rb[1];
+	 break;
+      default:
+	 fprintf(stderr, "mach64: unhandled buffer attachment %d\n",
+		 buffers[i].attachment);
+	 continue;
       }
 
-      mach64FreeVB( mmesa->glCtx );
+      if (rb == NULL)
+	 continue;
 
-      /* Free the vertex buffer */
-      if ( mmesa->vert_buf )
-	 _mesa_align_free( mmesa->vert_buf );
-      
-      /* free the Mesa context */
-      mmesa->glCtx->DriverCtx = NULL;
-      _mesa_destroy_context(mmesa->glCtx);
+      rb->pitch = buffers[i].pitch;
+      rb->cpp = buffers[i].cpp;
 
-      FREE( mmesa );
+      if (rb->bo && rb->bo->name == buffers[i].name)
+	 continue;
+
+      if (MACH64_DEBUG & DEBUG_VERBOSE_DRI)
+	 fprintf(stderr, "attaching buffer %d, at %d, cpp %d, pitch %d\n",
+		 buffers[i].name, buffers[i].attachment,
+		 buffers[i].cpp, buffers[i].pitch);
+
+      bo = mach64_bo_open_name( &mach64Screen->bom, buffers[i].name );
+      mach64_bo_reference( &rb->bo, bo );
+      mach64_bo_unref( bo );
+   }
+
+   /* The depth buffer has its own pitch, a multiple of 8 pixels */
+   if (drb && drawable->w > 0 && drawable->h > 0) {
+      const unsigned pitch = ALIGN(drawable->w, 32) * drb->cpp;
+      const uint64_t size = (uint64_t) pitch * drawable->h;
+
+      if (!drb->bo || drb->pitch != pitch || drb->bo->size < size) {
+	 struct mach64_bo *bo = mach64_bo_create( &mach64Screen->bom,
+						  ALIGN(size, 4096),
+						  MACH64_GEM_DOMAIN_VRAM );
+	 mach64_bo_reference( &drb->bo, bo );
+	 mach64_bo_unref( bo );
+	 drb->pitch = pitch;
+      }
+   }
+
+   mmesa->dirty |= MACH64_UPLOAD_CONTEXT | MACH64_UPLOAD_CLIPRECTS;
+   driUpdateFramebufferSize( &mmesa->glCtx, drawable );
+}
+
+/*
+ * Check if drawable has been invalidated by dri2InvalidateDrawable().
+ * Update renderbuffers if so. This prevents a client from accessing
+ * a backbuffer that has a swap pending but not yet completed.
+ */
+void
+mach64PrepareRender( mach64ContextPtr mmesa )
+{
+   __DRIcontext *driContext = mmesa->driContext;
+   __DRIdrawable *drawable;
+   __DRIscreen *screen = driContext->driScreenPriv;
+
+   if (!screen->dri2.loader)
+      return;
+
+   drawable = driContext->driDrawablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.draw_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+	 mach64_update_renderbuffers( driContext, drawable );
+
+      mach64UpdateDrawBuffer( &mmesa->glCtx );
+      driContext->dri2.draw_stamp = drawable->dri2.stamp;
+   }
+
+   drawable = driContext->driReadablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.read_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+	 mach64_update_renderbuffers( driContext, drawable );
+      driContext->dri2.read_stamp = drawable->dri2.stamp;
    }
 }
+
 
 /* Force the context `c' to be the current context and associate with it
  * buffer `b'.
@@ -309,39 +447,47 @@ mach64MakeCurrent( __DRIcontext *driContextPriv,
                  __DRIdrawable *driDrawPriv,
                  __DRIdrawable *driReadPriv )
 {
-   if ( driContextPriv ) {
-      GET_CURRENT_CONTEXT(ctx);
-      mach64ContextPtr oldMach64Ctx = ctx ? MACH64_CONTEXT(ctx) : NULL;
-      mach64ContextPtr newMach64Ctx = (mach64ContextPtr) driContextPriv->driverPrivate;
+   GET_CURRENT_CONTEXT(curCtx);
+   struct gl_framebuffer *drfb, *readfb;
+   mach64ContextPtr mmesa;
 
-      if ( newMach64Ctx != oldMach64Ctx ) {
-	 newMach64Ctx->new_state |= MACH64_NEW_CONTEXT;
-	 newMach64Ctx->dirty = MACH64_UPLOAD_ALL;
-      }
+   mmesa = driContextPriv ? (mach64ContextPtr) driContextPriv->driverPrivate
+			  : NULL;
 
-      
-      if ( newMach64Ctx->driDrawable != driDrawPriv ) {
-	 if (driDrawPriv->swap_interval == (unsigned)-1) {
-	    driDrawPriv->vblFlags = (newMach64Ctx->do_irqs)
-	       ? driGetDefaultVBlankFlags(&newMach64Ctx->optionCache)
-	       : VBLANK_FLAG_NO_IRQ;
+   /* Pending commands to the previous context are flushed before it is
+    * released.
+    */
+   if (curCtx && (mach64ContextPtr) curCtx != mmesa)
+      _mesa_flush( curCtx );
 
-	    driDrawableInitVBlank( driDrawPriv );
-	 }
-
-	 newMach64Ctx->driDrawable = driDrawPriv;
-	 mach64CalcViewport( newMach64Ctx->glCtx );
-      }
-
-      _mesa_make_current( newMach64Ctx->glCtx,
-                          (struct gl_framebuffer *) driDrawPriv->driverPrivate,
-                          (struct gl_framebuffer *) driReadPriv->driverPrivate );
-
-
-      newMach64Ctx->new_state |=  MACH64_NEW_CLIP;
-   } else {
+   if (!mmesa) {
       _mesa_make_current( NULL, NULL, NULL );
+      return GL_TRUE;
    }
+
+   if (driDrawPriv == NULL && driReadPriv == NULL) {
+      drfb = _mesa_get_incomplete_framebuffer();
+      readfb = drfb;
+   } else {
+      drfb = driDrawPriv->driverPrivate;
+      readfb = driReadPriv->driverPrivate;
+   }
+
+   if (driDrawPriv) {
+      mach64_update_renderbuffers( driContextPriv, driDrawPriv );
+      driContextPriv->dri2.draw_stamp = driDrawPriv->dri2.stamp;
+   }
+   if (driReadPriv && driDrawPriv != driReadPriv) {
+      mach64_update_renderbuffers( driContextPriv, driReadPriv );
+      driContextPriv->dri2.read_stamp = driReadPriv->dri2.stamp;
+   }
+
+   mmesa->new_state |= MACH64_NEW_CONTEXT | MACH64_NEW_CLIP;
+   mmesa->dirty = MACH64_UPLOAD_ALL;
+
+   _mesa_make_current( &mmesa->glCtx, drfb, readfb );
+   _mesa_update_state( &mmesa->glCtx );
+   mach64UpdateDrawBuffer( &mmesa->glCtx );
 
    return GL_TRUE;
 }
@@ -352,5 +498,8 @@ mach64MakeCurrent( __DRIcontext *driContextPriv,
 GLboolean
 mach64UnbindContext( __DRIcontext *driContextPriv )
 {
+   /* Unset current context and dispatch table */
+   _mesa_make_current( NULL, NULL, NULL );
+
    return GL_TRUE;
 }

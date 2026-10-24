@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -30,6 +31,8 @@
 
 #ifndef __MACH64_DD_H__
 #define __MACH64_DD_H__
+
+#include "main/dd.h"
 
 extern void mach64InitDriverFuncs( struct dd_function_table *functions );
 

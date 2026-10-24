@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,7 +27,7 @@
  * Authors:
  *	Gareth Hughes <gareth@valinux.com>
  *	Leif Delgass <ldelgass@retinalburn.net>
- *	Jos�Fonseca <j_r_fonseca@yahoo.co.uk>
+ *	José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
 
 #include "mach64_context.h"
@@ -38,6 +39,10 @@
 
 #include "main/enums.h"
 #include "main/colormac.h"
+#include "main/framebuffer.h"
+#include "main/fbobject.h"
+#include "main/state.h"
+#include "main/viewport.h"
 #include "swrast/swrast.h"
 #include "vbo/vbo.h"
 #include "tnl/tnl.h"
@@ -173,15 +178,15 @@ static void mach64UpdateAlphaMode( struct gl_context *ctx )
 
    if ( mmesa->setup.alpha_tst_cntl != a ) {
       mmesa->setup.alpha_tst_cntl = a;
-      mmesa->dirty |= MACH64_UPLOAD_Z_ALPHA_CNTL;
+      mmesa->dirty |= MACH64_UPLOAD_CONTEXT;
    }
    if ( mmesa->setup.scale_3d_cntl != s ) {
       mmesa->setup.scale_3d_cntl = s;
-      mmesa->dirty |= MACH64_UPLOAD_SCALE_3D_CNTL;
+      mmesa->dirty |= MACH64_UPLOAD_CONTEXT;
    }
    if ( mmesa->setup.dp_write_mask != m ) {
       mmesa->setup.dp_write_mask = m;
-      mmesa->dirty |= MACH64_UPLOAD_DP_WRITE_MASK;
+      mmesa->dirty |= MACH64_UPLOAD_CONTEXT;
    }
 }
 
@@ -235,7 +240,7 @@ static void mach64UpdateZMode( struct gl_context *ctx )
    GLuint z = mmesa->setup.z_cntl;
 
    if ( MACH64_DEBUG & DEBUG_VERBOSE_MSG ) {
-      fprintf( stderr, "%s:\n", __FUNCTION__ );
+      fprintf( stderr, "%s:\n", __func__ );
    }
 
    if ( ctx->Depth.Test ) {
@@ -281,7 +286,7 @@ static void mach64UpdateZMode( struct gl_context *ctx )
 
    if ( mmesa->setup.z_cntl != z ) {
       mmesa->setup.z_cntl = z;
-      mmesa->dirty |= MACH64_UPLOAD_Z_ALPHA_CNTL;
+      mmesa->dirty |= MACH64_UPLOAD_CONTEXT;
    }
 }
 
@@ -300,16 +305,6 @@ static void mach64DDDepthMask( struct gl_context *ctx, GLboolean flag )
    FLUSH_BATCH( mmesa );
    mmesa->new_state |= MACH64_NEW_DEPTH;
 }
-
-static void mach64DDClearDepth( struct gl_context *ctx, GLclampd d )
-{
-   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-
-   /* Always have a 16-bit depth buffer.
-    */
-   mmesa->ClearDepth = d * 0xffff;
-}
-
 
 /* =============================================================
  * Fog
@@ -357,11 +352,11 @@ static void mach64UpdateFogAttrib( struct gl_context *ctx )
 
    if ( mmesa->setup.dp_fog_clr != col ) {
       mmesa->setup.dp_fog_clr = col;
-      mmesa->dirty |= MACH64_UPLOAD_DP_FOG_CLR;
+      mmesa->dirty |= MACH64_UPLOAD_CONTEXT;
    }
    if ( mmesa->setup.scale_3d_cntl != s ) {
       mmesa->setup.scale_3d_cntl = s;
-      mmesa->dirty |= MACH64_UPLOAD_SCALE_3D_CNTL;
+      mmesa->dirty |= MACH64_UPLOAD_CONTEXT;
    }
 
 }
@@ -379,81 +374,28 @@ static void mach64DDFogfv( struct gl_context *ctx, GLenum pname, const GLfloat *
  * Clipping
  */
 
+/* The scissor in drawable coordinates, the window system buffers are
+ * stored top to bottom
+ */
 static void mach64UpdateClipping( struct gl_context *ctx )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   mach64ScreenPtr mach64Screen = mmesa->mach64Screen;
+   const struct gl_framebuffer *fb = ctx->DrawBuffer;
+   int x1 = fb->_Xmin;
+   int x2 = fb->_Xmax;
+   int y1 = fb->Height - fb->_Ymax;
+   int y2 = fb->Height - fb->_Ymin;
 
-   if ( mmesa->driDrawable ) {
-      __DRIdrawable *drawable = mmesa->driDrawable;
-      int x1 = 0;
-      int y1 = 0;
-      int x2 = drawable->w - 1;
-      int y2 = drawable->h - 1;
+   mmesa->clip.x1 = MAX2(x1, 0);
+   mmesa->clip.y1 = MAX2(y1, 0);
+   mmesa->clip.x2 = MAX2(x2, 0);
+   mmesa->clip.y2 = MAX2(y2, 0);
 
-      if ( ctx->Scissor.Enabled ) {
-	 if ( ctx->Scissor.X > x1 ) {
-	    x1 = ctx->Scissor.X;
-	 }
-	 if ( drawable->h - ctx->Scissor.Y - ctx->Scissor.Height > y1 ) {
-	    y1 = drawable->h - ctx->Scissor.Y - ctx->Scissor.Height;
-	 }
-	 if ( ctx->Scissor.X + ctx->Scissor.Width - 1 < x2 ) {
-	    x2 = ctx->Scissor.X + ctx->Scissor.Width - 1;
-	 }
-	 if ( drawable->h - ctx->Scissor.Y - 1 < y2 ) {
-	    y2 = drawable->h - ctx->Scissor.Y - 1;
-	 }
-      }
-
-      x1 += drawable->x;
-      y1 += drawable->y;
-      x2 += drawable->x;
-      y2 += drawable->y;
-
-      /* clamp to screen borders */
-      if (x1 < 0) x1 = 0;
-      if (y1 < 0) y1 = 0;
-      if (x2 < 0) x2 = 0;
-      if (y2 < 0) y2 = 0;
-      if (x2 > mach64Screen->width-1) x2 = mach64Screen->width-1;
-      if (y2 > mach64Screen->height-1) y2 = mach64Screen->height-1;
-
-      if ( MACH64_DEBUG & DEBUG_VERBOSE_MSG ) {
-	 fprintf( stderr, "%s: drawable %3d %3d %3d %3d\n",
-		  __FUNCTION__,
-		  drawable->x,
-		  drawable->y,
-		  drawable->w,
-		  drawable->h );
-	 fprintf( stderr, "%s:  scissor %3d %3d %3d %3d\n",
-		  __FUNCTION__,
-		  ctx->Scissor.X,
-		  ctx->Scissor.Y,
-		  ctx->Scissor.Width,
-		  ctx->Scissor.Height );
-	 fprintf( stderr, "%s:    final %3d %3d %3d %3d\n",
-		  __FUNCTION__, x1, y1, x2, y2 );
-	 fprintf( stderr, "\n" );
-      }
-
-      mmesa->setup.sc_top_bottom = ((y1 << 0) |
-				    (y2 << 16));
-
-      mmesa->setup.sc_left_right = ((x1 << 0) |
-				    (x2 << 16));
-
-       /* UPLOAD_MISC reduces the dirty state, we just need to
-       * emit the scissor to the SAREA.  We need to dirty cliprects
-       * since the scissor and cliprects are intersected to update the
-       * single hardware scissor
-       */
-      mmesa->dirty |= MACH64_UPLOAD_MISC | MACH64_UPLOAD_CLIPRECTS;
-   }
+   mmesa->dirty |= MACH64_UPLOAD_CLIPRECTS;
 }
 
-static void mach64DDScissor( struct gl_context *ctx,
-			     GLint x, GLint y, GLsizei w, GLsizei h )
+
+static void mach64DDScissor( struct gl_context *ctx )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
 
@@ -523,16 +465,16 @@ static void mach64UpdateMasks( struct gl_context *ctx )
 
    /* mach64 can't color mask with alpha blending enabled */
    if ( !ctx->Color.BlendEnabled ) {
-      mask = mach64PackColor( mmesa->mach64Screen->cpp,
-			      ctx->Color.ColorMask[0][RCOMP],
-			      ctx->Color.ColorMask[0][GCOMP],
-			      ctx->Color.ColorMask[0][BCOMP],
-			      ctx->Color.ColorMask[0][ACOMP] );
+      mask = mach64PackColor( mmesa->cpp,
+			      GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 0) * 0xff,
+			      GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 1) * 0xff,
+			      GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 2) * 0xff,
+			      GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 3) * 0xff );
    }
 
    if ( mmesa->setup.dp_write_mask != mask ) {
       mmesa->setup.dp_write_mask = mask;
-      mmesa->dirty |= MACH64_UPLOAD_DP_WRITE_MASK;
+      mmesa->dirty |= MACH64_UPLOAD_CONTEXT;
    }
 }
 
@@ -561,11 +503,10 @@ static void mach64UpdateSpecularLighting( struct gl_context *ctx )
    GLuint a = mmesa->setup.alpha_tst_cntl;
 
    if ( MACH64_DEBUG & DEBUG_VERBOSE_MSG ) {
-      fprintf( stderr, "%s:\n", __FUNCTION__ );
+      fprintf( stderr, "%s:\n", __func__ );
    }
 
-   if ( ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR  &&
-        ctx->Light.Enabled ) {
+   if ( _mesa_need_secondary_color( ctx ) ) {
       a |=  MACH64_SPECULAR_LIGHT_EN;
    } else {
       a &= ~MACH64_SPECULAR_LIGHT_EN;
@@ -573,7 +514,7 @@ static void mach64UpdateSpecularLighting( struct gl_context *ctx )
 
    if ( mmesa->setup.alpha_tst_cntl != a ) {
       mmesa->setup.alpha_tst_cntl = a;
-      mmesa->dirty |= MACH64_UPLOAD_Z_ALPHA_CNTL;
+      mmesa->dirty |= MACH64_UPLOAD_CONTEXT;
       mmesa->new_state |= MACH64_NEW_CONTEXT;
    }
 }
@@ -611,7 +552,7 @@ static void mach64DDShadeModel( struct gl_context *ctx, GLenum mode )
       FLUSH_BATCH( mmesa );
       mmesa->setup.setup_cntl = s;
 
-      mmesa->dirty |= MACH64_UPLOAD_SETUP_CNTL;
+      mmesa->dirty |= MACH64_UPLOAD_CONTEXT;
    }
 }
 
@@ -624,30 +565,28 @@ static void mach64DDShadeModel( struct gl_context *ctx, GLenum mode )
 void mach64CalcViewport( struct gl_context *ctx )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   const GLfloat *v = ctx->Viewport._WindowMap.m;
    GLfloat *m = mmesa->hw_viewport;
+   float scale[3], translate[3];
 
-   /* See also mach64_translate_vertex.
-    */
-   m[MAT_SX] =   v[MAT_SX];
-   m[MAT_TX] =   v[MAT_TX] + (GLfloat)mmesa->drawX + SUBPIXEL_X;
-   m[MAT_SY] = - v[MAT_SY];
-   m[MAT_TY] = - v[MAT_TY] + mmesa->driDrawable->h + (GLfloat)mmesa->drawY + SUBPIXEL_Y;
-   m[MAT_SZ] =   v[MAT_SZ] * mmesa->depth_scale;
-   m[MAT_TZ] =   v[MAT_TZ] * mmesa->depth_scale;
+   _mesa_get_viewport_xform(ctx, 0, scale, translate);
+
+   /* The 16-bit depth buffer, see also mach64_translate_vertex */
+   m[MAT_SX] =   scale[0];
+   m[MAT_TX] =   translate[0] + SUBPIXEL_X;
+   m[MAT_SY] = - scale[1];
+   m[MAT_TY] = - translate[1] + ctx->DrawBuffer->Height + SUBPIXEL_Y;
+   m[MAT_SZ] =   scale[2] * 65535.0F * mmesa->depth_scale;
+   m[MAT_TZ] =   translate[2] * 65535.0F * mmesa->depth_scale;
 
    mmesa->SetupNewInputs = ~0;
 }
 
-static void mach64Viewport( struct gl_context *ctx,
-			  GLint x, GLint y,
-			  GLsizei width, GLsizei height )
+static void mach64Viewport( struct gl_context *ctx )
 {
    mach64CalcViewport( ctx );
 }
 
-static void mach64DepthRange( struct gl_context *ctx,
-			    GLclampd nearval, GLclampd farval )
+static void mach64DepthRange( struct gl_context *ctx )
 {
    mach64CalcViewport( ctx );
 }
@@ -657,107 +596,85 @@ static void mach64DepthRange( struct gl_context *ctx,
  * Miscellaneous
  */
 
-static void mach64DDClearColor( struct gl_context *ctx,
-				const GLfloat color[4] )
+static void mach64DDLogicOpCode( struct gl_context *ctx,
+				 enum gl_logicop_mode opcode )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   GLubyte c[4];
-   
-   CLAMPED_FLOAT_TO_UBYTE(c[0], color[0]);
-   CLAMPED_FLOAT_TO_UBYTE(c[1], color[1]);
-   CLAMPED_FLOAT_TO_UBYTE(c[2], color[2]);
-   CLAMPED_FLOAT_TO_UBYTE(c[3], color[3]);
 
-   mmesa->ClearColor = mach64PackColor( mmesa->mach64Screen->cpp,
-					c[0], c[1], c[2], c[3] );
-}
-
-static void mach64DDLogicOpCode( struct gl_context *ctx, GLenum opcode )
-{
-   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   
    if ( ctx->Color.ColorLogicOpEnabled ) {
       FLUSH_BATCH( mmesa );
 
-      FALLBACK( mmesa, MACH64_FALLBACK_LOGICOP, opcode != GL_COPY);
+      FALLBACK( mmesa, MACH64_FALLBACK_LOGICOP, opcode != COLOR_LOGICOP_COPY );
    }
 }
 
-void mach64SetCliprects( struct gl_context *ctx, GLenum mode )
+/* Select the render target, falling back to software for buffers the
+ * hardware can not render to.
+ */
+void mach64UpdateDrawBuffer( struct gl_context *ctx )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   __DRIdrawable *dPriv = mmesa->driDrawable;
-
-   switch ( mode ) {
-   case GL_FRONT_LEFT:
-      mmesa->numClipRects = dPriv->numClipRects;
-      mmesa->pClipRects = dPriv->pClipRects;
-      mmesa->drawX = dPriv->x;
-      mmesa->drawY = dPriv->y;
-      break;
-   case GL_BACK_LEFT:
-      if ( dPriv->numBackClipRects == 0 ) {
-	 mmesa->numClipRects = dPriv->numClipRects;
-	 mmesa->pClipRects = dPriv->pClipRects;
-	 mmesa->drawX = dPriv->x;
-	 mmesa->drawY = dPriv->y;
-      } else {
-	 mmesa->numClipRects = dPriv->numBackClipRects;
-	 mmesa->pClipRects = dPriv->pBackClipRects;
-	 mmesa->drawX = dPriv->backX;
-	 mmesa->drawY = dPriv->backY;
-      }
-      break;
-   default:
-      return;
-   }
-
-   mach64UpdateClipping( ctx );
-
-   mmesa->dirty |= MACH64_UPLOAD_CLIPRECTS;
-}
-
-static void mach64DDDrawBuffer( struct gl_context *ctx, GLenum mode )
-{
-   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct mach64_renderbuffer *rb = NULL;
+   struct mach64_renderbuffer *drb = NULL;
+   GLboolean fallback = GL_FALSE;
 
    FLUSH_BATCH( mmesa );
 
-   if (ctx->DrawBuffer->_NumColorDrawBuffers != 1) {
-      /* GL_NONE or GL_FRONT_AND_BACK or stereo left&right, etc */
-      FALLBACK( mmesa, MACH64_FALLBACK_DRAW_BUFFER, GL_TRUE );
-      return;
+   if (!_mesa_is_winsys_fbo(fb) || fb->_NumColorDrawBuffers != 1) {
+      /* GL_NONE or GL_FRONT_AND_BACK or user framebuffer objects */
+      fallback = GL_TRUE;
+   } else {
+      switch ( fb->_ColorDrawBufferIndexes[0] ) {
+      case BUFFER_FRONT_LEFT:
+      case BUFFER_BACK_LEFT:
+	 rb = mach64_renderbuffer(fb->_ColorDrawBuffers[0]);
+	 break;
+      default:
+	 fallback = GL_TRUE;
+	 break;
+      }
    }
 
-   switch ( ctx->DrawBuffer->_ColorDrawBufferIndexes[0] ) {
-   case BUFFER_FRONT_LEFT:
-      FALLBACK( mmesa, MACH64_FALLBACK_DRAW_BUFFER, GL_FALSE );
-      mach64SetCliprects( ctx, GL_FRONT_LEFT );
-      if (MACH64_DEBUG & DEBUG_VERBOSE_MSG)
-	 fprintf(stderr,"%s: BUFFER_BIT_FRONT_LEFT\n", __FUNCTION__);
-      break;
-   case BUFFER_BACK_LEFT:
-      FALLBACK( mmesa, MACH64_FALLBACK_DRAW_BUFFER, GL_FALSE );
-      mach64SetCliprects( ctx, GL_BACK_LEFT );
-      if (MACH64_DEBUG & DEBUG_VERBOSE_MSG)
-	 fprintf(stderr,"%s: BUFFER_BIT_BACK_LEFT\n", __FUNCTION__);
-      break;
-   default:
-      FALLBACK( mmesa, MACH64_FALLBACK_DRAW_BUFFER, GL_TRUE );
-      if (MACH64_DEBUG & DEBUG_VERBOSE_MSG)
-	 fprintf(stderr,"%s: fallback (mode=%d)\n", __FUNCTION__, mode);
-      break;
+   /* Render target limits of the kernel, see drm_mach64_pkt_context */
+   if (rb && (!rb->bo || (rb->cpp != 2 && rb->cpp != 4) ||
+	      (rb->pitch / rb->cpp) % 8 || rb->pitch / rb->cpp > 4088 ||
+	      rb->base.Base.Width > rb->pitch / rb->cpp ||
+	      rb->base.Base.Height > 16384))
+      fallback = GL_TRUE;
+
+   if (rb && !fallback && fb->Visual.depthBits) {
+      drb = ((struct mach64_framebuffer *) fb)->depth_rb;
+      if (!drb || !drb->bo ||
+	  rb->base.Base.Width > drb->pitch / drb->cpp)
+	 fallback = GL_TRUE;
    }
 
-   mmesa->setup.dst_off_pitch = (((mmesa->drawPitch/8) << 22) |
-				 (mmesa->drawOffset >> 3));
+   if (fallback) {
+      rb = NULL;
+      drb = NULL;
+   }
 
-   mmesa->dirty |= MACH64_UPLOAD_DST_OFF_PITCH;
+   if (rb != mmesa->draw_rb || drb != mmesa->depth_rb)
+      mmesa->dirty |= MACH64_UPLOAD_ALL;
+
+   mmesa->draw_rb = rb;
+   mmesa->depth_rb = drb;
+
+   mach64UpdateClipping( ctx );
+   mach64CalcViewport( ctx );
+
+   FALLBACK( mmesa, MACH64_FALLBACK_DRAW_BUFFER, fallback );
+}
+
+static void mach64DDDrawBuffer( struct gl_context *ctx )
+{
+   mach64UpdateDrawBuffer( ctx );
 }
 
 static void mach64DDReadBuffer( struct gl_context *ctx, GLenum mode )
 {
-   /* nothing, until we implement h/w glRead/CopyPixels or CopyTexImage */
+   /* nothing, reads are done by mapping the renderbuffer */
 }
 
 /* =============================================================
@@ -770,7 +687,7 @@ static void mach64DDEnable( struct gl_context *ctx, GLenum cap, GLboolean state 
 
    if ( MACH64_DEBUG & DEBUG_VERBOSE_API ) {
       fprintf( stderr, "%s( %s = %s )\n",
-	       __FUNCTION__, _mesa_lookup_enum_by_nr( cap ),
+	       __func__, _mesa_enum_to_string( cap ),
 	       state ? "GL_TRUE" : "GL_FALSE" );
    }
 
@@ -782,7 +699,7 @@ static void mach64DDEnable( struct gl_context *ctx, GLenum cap, GLboolean state 
 
    case GL_BLEND:
       FLUSH_BATCH( mmesa );
-      mmesa->new_state |= MACH64_NEW_ALPHA;
+      mmesa->new_state |= MACH64_NEW_ALPHA | MACH64_NEW_MASKS;
 
       /* enable(GL_BLEND) affects ColorLogicOpEnabled.
        */
@@ -808,7 +725,7 @@ static void mach64DDEnable( struct gl_context *ctx, GLenum cap, GLboolean state 
 
 	 if ( ctx->Color.DitherFlag ) {
 	    /* Dithering causes problems w/ 24bpp depth */
-	    if ( mmesa->mach64Screen->cpp == 4 )
+	    if ( mmesa->cpp == 4 )
 	       s |=  MACH64_ROUND_EN;
 	    else
 	       s |=  MACH64_DITHER_EN;
@@ -819,7 +736,7 @@ static void mach64DDEnable( struct gl_context *ctx, GLenum cap, GLboolean state 
 
 	 if ( mmesa->setup.scale_3d_cntl != s ) {
 	    mmesa->setup.scale_3d_cntl = s;
-	    mmesa->dirty |= ( MACH64_UPLOAD_SCALE_3D_CNTL );
+	    mmesa->dirty |= MACH64_UPLOAD_CONTEXT;
 	 }
       } while (0);
       break;
@@ -837,12 +754,13 @@ static void mach64DDEnable( struct gl_context *ctx, GLenum cap, GLboolean state 
       break;
 
    case GL_LIGHTING:
+   case GL_COLOR_SUM_EXT:
+      FLUSH_BATCH( mmesa );
       mach64UpdateSpecularLighting(ctx);
       break;
 
    case GL_SCISSOR_TEST:
       FLUSH_BATCH( mmesa );
-      mmesa->scissor = state;
       mmesa->new_state |= MACH64_NEW_CLIP;
       break;
 
@@ -880,77 +798,162 @@ static void mach64DDRenderMode( struct gl_context *ctx, GLenum mode )
 static void mach64DDPrintDirty( const char *msg, GLuint state )
 {
    fprintf( stderr,
-	    "%s: (0x%x) %s%s%s%s%s%s%s%s%s%s%s%s\n",
+	    "%s: (0x%x) %s%s%s\n",
 	    msg,
 	    state,
-	    (state & MACH64_UPLOAD_DST_OFF_PITCH) ? "dst_off_pitch, " : "",
-	    (state & MACH64_UPLOAD_Z_ALPHA_CNTL)  ? "z_alpha_cntl, " : "",
-	    (state & MACH64_UPLOAD_SCALE_3D_CNTL) ? "scale_3d_cntl, " : "",
-	    (state & MACH64_UPLOAD_DP_FOG_CLR)    ? "dp_fog_clr, " : "",
-	    (state & MACH64_UPLOAD_DP_WRITE_MASK) ? "dp_write_mask, " : "",
-	    (state & MACH64_UPLOAD_DP_PIX_WIDTH)  ? "dp_pix_width, " : "",
-	    (state & MACH64_UPLOAD_SETUP_CNTL)    ? "setup_cntl, " : "",
-	    (state & MACH64_UPLOAD_MISC)          ? "misc, " : "",
-	    (state & MACH64_UPLOAD_TEXTURE)       ? "texture, " : "",
-	    (state & MACH64_UPLOAD_TEX0IMAGE)     ? "tex0 image, " : "",
-	    (state & MACH64_UPLOAD_TEX1IMAGE)     ? "tex1 image, " : "",
-	    (state & MACH64_UPLOAD_CLIPRECTS)     ? "cliprects, " : "" );
+	    (state & MACH64_UPLOAD_CONTEXT)	? "context, " : "",
+	    (state & MACH64_UPLOAD_TEXTURE)	? "texture, " : "",
+	    (state & MACH64_UPLOAD_CLIPRECTS)	? "cliprects, " : "" );
+}
+
+static GLuint
+mach64RenderFormat( GLuint cpp )
+{
+   return cpp == 2 ? MACH64_DATATYPE_RGB565 : MACH64_DATATYPE_ARGB8888;
 }
 
 /*
- * Load the current context's state into the hardware.
- *
- * NOTE: Be VERY careful about ensuring the context state is marked for
- * upload, the only place it shouldn't be uploaded is when the setup
- * state has changed in ReducedPrimitiveChange as this comes right after
- * a state update.
- *
- * Blits of any type should always upload the context and masks after
- * they are done.
+ * Emit the dirty state ahead of ndw dwords of vertex data.  A context
+ * packet resets the texture and clip state in the kernel, so they are
+ * emitted with it.
  */
-void mach64EmitHwStateLocked( mach64ContextPtr mmesa )
+GLboolean mach64EmitHwState( mach64ContextPtr mmesa, unsigned ndw )
 {
-   drm_mach64_sarea_t *sarea = mmesa->sarea;
-   drm_mach64_context_regs_t *regs = &(mmesa->setup);
-   mach64TexObjPtr t0 = mmesa->CurrentTexObj[0];
-   mach64TexObjPtr t1 = mmesa->CurrentTexObj[1];
+   struct mach64_renderbuffer *rb = mmesa->draw_rb;
+   struct mach64_renderbuffer *drb = mmesa->depth_rb;
+   mach64TexObjPtr t[2] = { mmesa->CurrentTexObj[0],
+			    mmesa->multitex ? mmesa->CurrentTexObj[1] : NULL };
+   struct mach64_bo *bos[4];
+   bool tex[4];
+   unsigned nr_bos = 0, extra, i;
+
+   tex[nr_bos] = false;
+   bos[nr_bos++] = rb->bo;
+   if (drb) {
+      tex[nr_bos] = false;
+      bos[nr_bos++] = drb->bo;
+   }
+   for (i = 0; i < 2; i++) {
+      if (t[i] && t[i]->bo) {
+	 tex[nr_bos] = true;
+	 bos[nr_bos++] = t[i]->bo;
+      }
+   }
+
+   extra = (1 + sizeof(struct drm_mach64_pkt_context) / 4) +
+	   (1 + sizeof(struct drm_mach64_pkt_texture) / 4) +
+	   (1 + sizeof(struct drm_mach64_pkt_clip) / 4);
+
+   if (!mach64ReserveBatch( mmesa, bos, tex, nr_bos, extra + ndw )) {
+      fprintf(stderr, "mach64: render target and textures exceed video memory\n");
+      return GL_FALSE;
+   }
+
+   if (mmesa->dirty & MACH64_UPLOAD_CONTEXT)
+      mmesa->dirty |= MACH64_UPLOAD_TEXTURE | MACH64_UPLOAD_CLIPRECTS;
 
    if ( MACH64_DEBUG & DEBUG_VERBOSE_MSG ) {
-      mach64DDPrintDirty( __FUNCTION__, mmesa->dirty );
+      mach64DDPrintDirty( __func__, mmesa->dirty );
    }
 
-   if ( t0 && t1 && mmesa->mach64Screen->numTexHeaps > 1 ) {
-      if (t0->heap != t1->heap || 
-	     (mmesa->dirty & MACH64_UPLOAD_TEX0IMAGE) ||
-	     (mmesa->dirty & MACH64_UPLOAD_TEX1IMAGE))
-	 mach64UploadMultiTexImages( mmesa, t0, t1 );
-   } else {
-      if ( mmesa->dirty & MACH64_UPLOAD_TEX0IMAGE ) {
-	 if ( t0 ) mach64UploadTexImages( mmesa, t0 );
+   if (mmesa->dirty & MACH64_UPLOAD_CONTEXT) {
+      struct drm_mach64_pkt_context *c;
+
+      c = (struct drm_mach64_pkt_context *)
+	 mach64_cmdbuf_packet( &mmesa->cmdbuf, MACH64_PKT_CONTEXT,
+			       sizeof(*c) / 4 );
+      if (!c)
+	 return GL_FALSE;
+
+      c->color_bo = mach64_cmdbuf_add_bo( &mmesa->cmdbuf, rb->bo,
+					  MACH64_SUBMIT_BO_WRITE, false );
+      c->color_offset = 0;
+      c->color_pitch = rb->pitch / rb->cpp;
+      c->color_format = mach64RenderFormat( rb->cpp );
+      if (drb) {
+	 c->depth_bo = mach64_cmdbuf_add_bo( &mmesa->cmdbuf, drb->bo,
+					     MACH64_SUBMIT_BO_READ |
+					     MACH64_SUBMIT_BO_WRITE, false );
+	 c->depth_pitch = drb->pitch / drb->cpp;
+      } else {
+	 c->depth_bo = MACH64_NO_BO;
+	 c->depth_pitch = 0;
       }
-      if ( mmesa->dirty & MACH64_UPLOAD_TEX1IMAGE ) {
-	 if ( t1 ) mach64UploadTexImages( mmesa, t1 );
+      c->depth_offset = 0;
+      c->width = rb->base.Base.Width;
+      c->height = rb->base.Base.Height;
+      c->z_cntl = drb ? mmesa->setup.z_cntl : 0;
+      c->alpha_tst_cntl = mmesa->setup.alpha_tst_cntl;
+      c->scale_3d_cntl = mmesa->setup.scale_3d_cntl;
+      c->setup_cntl = mmesa->setup.setup_cntl;
+      c->dp_mix = mmesa->setup.dp_mix;
+      c->dp_write_mask = mmesa->setup.dp_write_mask;
+      c->dp_fog_clr = mmesa->setup.dp_fog_clr;
+   }
+
+   if ((mmesa->dirty & MACH64_UPLOAD_TEXTURE) && t[0] && t[0]->bo) {
+      struct drm_mach64_pkt_texture *p;
+
+      p = (struct drm_mach64_pkt_texture *)
+	 mach64_cmdbuf_packet( &mmesa->cmdbuf, MACH64_PKT_TEXTURE,
+			       sizeof(*p) / 4 );
+      if (!p)
+	 return GL_FALSE;
+
+      p->tex_cntl = mmesa->setup.tex_cntl;
+      p->pad = 0;
+      for (i = 0; i < 2; i++) {
+	 if (!t[i] || !t[i]->bo) {
+	    p->unit[i].bo = MACH64_NO_BO;
+	    p->unit[i].offset = 0;
+	    p->unit[i].format = 0;
+	    p->unit[i].log2_width = 0;
+	    p->unit[i].log2_height = 0;
+	    continue;
+	 }
+	 p->unit[i].bo = mach64_cmdbuf_add_bo( &mmesa->cmdbuf, t[i]->bo,
+					       MACH64_SUBMIT_BO_READ, true );
+	 p->unit[i].offset = 0;
+	 p->unit[i].format = t[i]->textureFormat;
+	 p->unit[i].log2_width = t[i]->widthLog2;
+	 p->unit[i].log2_height = t[i]->heightLog2;
       }
    }
 
-   if ( mmesa->dirty & (MACH64_UPLOAD_CONTEXT | MACH64_UPLOAD_MISC) ) {
-      memcpy( &sarea->context_state, regs,
-	      MACH64_NR_CONTEXT_REGS * sizeof(GLuint) );
-   }
+   if (mmesa->dirty & MACH64_UPLOAD_CLIPRECTS) {
+      const GLuint x1 = MIN2(mmesa->clip.x1, rb->base.Base.Width);
+      const GLuint y1 = MIN2(mmesa->clip.y1, rb->base.Base.Height);
+      const GLuint x2 = MIN2(mmesa->clip.x2, rb->base.Base.Width);
+      const GLuint y2 = MIN2(mmesa->clip.y2, rb->base.Base.Height);
+      struct drm_mach64_pkt_clip *clip;
 
-   if ( mmesa->dirty & MACH64_UPLOAD_TEXTURE ) {
-      mach64EmitTexStateLocked( mmesa, t0, t1 );
-   }
+      /* An empty scissor draws nothing, the vertices are dropped */
+      if (x1 >= x2 || y1 >= y2) {
+	 mmesa->dirty = MACH64_UPLOAD_CLIPRECTS;
+	 return GL_FALSE;
+      }
 
-   sarea->vertsize = mmesa->vertex_size;
+      clip = (struct drm_mach64_pkt_clip *)
+	 mach64_cmdbuf_packet( &mmesa->cmdbuf, MACH64_PKT_CLIP,
+			       sizeof(*clip) / 4 );
+      if (!clip)
+	 return GL_FALSE;
+      clip->x1 = x1;
+      clip->y1 = y1;
+      clip->x2 = x2;
+      clip->y2 = y2;
+   }
 
    /* Turn off the texture cache flushing.
     */
    mmesa->setup.tex_cntl &= ~MACH64_TEX_CACHE_FLUSH;
+   mmesa->dirty = 0;
 
-   sarea->dirty |= mmesa->dirty;
+   if (rb->base.Base.Name == 0 &&
+       mmesa->glCtx.DrawBuffer->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)
+      mmesa->front_buffer_dirty = GL_TRUE;
 
-   mmesa->dirty &= MACH64_UPLOAD_CLIPRECTS;
+   return GL_TRUE;
 }
 
 static void mach64DDPrintState( const char *msg, GLuint flags )
@@ -977,7 +980,7 @@ void mach64DDUpdateHWState( struct gl_context *ctx )
    int new_state = mmesa->new_state;
 
    if ( MACH64_DEBUG & DEBUG_VERBOSE_MSG ) {
-      fprintf( stderr, "%s:\n", __FUNCTION__ );
+      fprintf( stderr, "%s:\n", __func__ );
    }
 
    if ( new_state )
@@ -987,7 +990,7 @@ void mach64DDUpdateHWState( struct gl_context *ctx )
       mmesa->new_state = 0;
 
       if ( MACH64_DEBUG & DEBUG_VERBOSE_MSG )
-	 mach64DDPrintState( __FUNCTION__, new_state );
+	 mach64DDPrintState( __func__, new_state );
 
       /* Update the various parts of the context's state.
        */
@@ -1017,60 +1020,64 @@ void mach64DDUpdateHWState( struct gl_context *ctx )
    }
 }
 
-
-static void mach64DDInvalidateState( struct gl_context *ctx, GLuint new_state )
+/* Driver state derived from the core state, the per state hooks above
+ * cover the same state but are not the only way it changes
+ */
+static void mach64DDInvalidateState( struct gl_context *ctx )
 {
+   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
+   GLuint new_state = ctx->NewState;
+
+   if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
+      _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
+
    _swrast_InvalidateState( ctx, new_state );
    _swsetup_InvalidateState( ctx, new_state );
-   _vbo_InvalidateState( ctx, new_state );
    _tnl_InvalidateState( ctx, new_state );
-   MACH64_CONTEXT(ctx)->NewGLState |= new_state;
+   mmesa->NewGLState |= new_state;
+
+   if (new_state & _NEW_COLOR)
+      mmesa->new_state |= MACH64_NEW_ALPHA | MACH64_NEW_MASKS | MACH64_NEW_FOG;
+   if (new_state & _NEW_DEPTH)
+      mmesa->new_state |= MACH64_NEW_DEPTH;
+   if (new_state & _NEW_FOG)
+      mmesa->new_state |= MACH64_NEW_FOG;
+   if (new_state & _NEW_POLYGON)
+      mmesa->new_state |= MACH64_NEW_CULL;
+   if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
+      mmesa->new_state |= MACH64_NEW_CLIP | MACH64_NEW_WINDOW;
+   if (new_state & (_NEW_TEXTURE_OBJECT | _NEW_TEXTURE_STATE | _NEW_FOG))
+      mmesa->new_state |= MACH64_NEW_TEXTURE;
+}
+
+/* Validate the derived state ahead of rendering */
+void mach64DDValidateState( struct gl_context *ctx )
+{
+   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
+
+   if (mmesa->NewGLState & _NEW_BUFFERS)
+      mach64UpdateDrawBuffer( ctx );
+
+   if (mmesa->NewGLState & (_NEW_LIGHT | _NEW_PROGRAM))
+      mach64UpdateSpecularLighting( ctx );
+
+   if (mmesa->new_state)
+      mach64DDUpdateHWState( ctx );
 }
 
 
 /* Initialize the context's hardware state */
 void mach64DDInitState( mach64ContextPtr mmesa )
 {
-   GLuint format;
-
-   switch ( mmesa->mach64Screen->cpp ) {
-   case 2:
-      format = MACH64_DATATYPE_RGB565;
-      break;
-   case 4:
-      format = MACH64_DATATYPE_ARGB8888;
-      break;
-   default:
-      fprintf( stderr, "Error: Unsupported pixel depth... exiting\n" );
-      exit( -1 );
-   }
-
    /* Always have a 16-bit depth buffer
     * but Z coordinates are specified in 16.1 format to the setup engine.
     */
    mmesa->depth_scale = 2.0;
 
-   mmesa->ClearColor = 0x00000000;
-   mmesa->ClearDepth = 0x0000ffff;
-
    mmesa->Fallback = 0;
-
-   if ( mmesa->glCtx->Visual.doubleBufferMode ) {
-      mmesa->drawOffset = mmesa->readOffset = mmesa->mach64Screen->backOffset;
-      mmesa->drawPitch  = mmesa->readPitch  = mmesa->mach64Screen->backPitch;
-   } else {
-      mmesa->drawOffset = mmesa->readOffset = mmesa->mach64Screen->frontOffset;
-      mmesa->drawPitch  = mmesa->readPitch  = mmesa->mach64Screen->frontPitch;
-   }
 
    /* Harware state:
     */
-   mmesa->setup.dst_off_pitch = (((mmesa->drawPitch/8) << 22) |
-				 (mmesa->drawOffset >> 3));
-
-   mmesa->setup.z_off_pitch = (((mmesa->mach64Screen->depthPitch/8) << 22) |
-			       (mmesa->mach64Screen->depthOffset >> 3));
-
    mmesa->setup.z_cntl = (MACH64_Z_TEST_LESS |
 			  MACH64_Z_MASK_EN);
 
@@ -1096,39 +1103,18 @@ void mach64DDInitState( mach64ContextPtr mmesa )
    /* GL spec says dithering initially enabled, but dithering causes
     * problems w/ 24bpp depth
     */
-   if ( mmesa->mach64Screen->cpp == 4 )
+   if ( mmesa->cpp == 4 )
       mmesa->setup.scale_3d_cntl |= MACH64_ROUND_EN;
    else
       mmesa->setup.scale_3d_cntl |= MACH64_DITHER_EN;
 
-   mmesa->setup.sc_left_right = 0x1fff0000;
-   mmesa->setup.sc_top_bottom = 0x3fff0000;
-
    mmesa->setup.dp_fog_clr    = 0x00ffffff;
    mmesa->setup.dp_write_mask = 0xffffffff;
 
-   mmesa->setup.dp_pix_width = ((format << 0) |
-				(format << 4) |
-				(format << 8) |
-				(format << 16) |
-				(format << 28));
-
    mmesa->setup.dp_mix = (MACH64_BKGD_MIX_S |
 			  MACH64_FRGD_MIX_S);
-   mmesa->setup.dp_src = (MACH64_BKGD_SRC_3D |
-			  MACH64_FRGD_SRC_3D |
-			  MACH64_MONO_SRC_ONE);
 
-   mmesa->setup.clr_cmp_cntl  = 0x00000000;
-   mmesa->setup.gui_traj_cntl = (MACH64_DST_X_LEFT_TO_RIGHT |
-				 MACH64_DST_Y_TOP_TO_BOTTOM);
-
-   mmesa->setup.setup_cntl = (MACH64_FLAT_SHADE_OFF |
-			      MACH64_SOLID_MODE_OFF |
-			      MACH64_LOG_MAX_INC_ADJ);
    mmesa->setup.setup_cntl = 0;
-
-   mmesa->setup.tex_size_pitch = 0x00000000;
 
    mmesa->setup.tex_cntl = ((0 << MACH64_LOD_BIAS_SHIFT) |
 			    (0 << MACH64_COMP_FACTOR_SHIFT) |
@@ -1137,17 +1123,15 @@ void mach64DDInitState( mach64ContextPtr mmesa )
 			    MACH64_COMP_FILTER_NEAREST |
 			    /* MACH64_TEXTURE_TILING | */
 #ifdef MACH64_PREMULT_TEXCOORDS
-			    MACH64_TEX_ST_DIRECT | 
+			    MACH64_TEX_ST_DIRECT |
 #endif
 			    MACH64_TEX_SRC_LOCAL |
 			    MACH64_TEX_UNCOMPRESSED |
 			    MACH64_TEX_CACHE_FLUSH |
 			    MACH64_TEX_CACHE_SIZE_4K);
 
-   mmesa->setup.secondary_tex_off = 0x00000000;
-   mmesa->setup.tex_offset = 0x00000000;
-
    mmesa->new_state = MACH64_NEW_ALL;
+   mmesa->dirty = MACH64_UPLOAD_ALL;
 }
 
 /* Initialize the driver's state functions.
@@ -1156,7 +1140,6 @@ void mach64DDInitStateFuncs( struct gl_context *ctx )
 {
    ctx->Driver.UpdateState		= mach64DDInvalidateState;
 
-   ctx->Driver.ClearColor		= mach64DDClearColor;
    ctx->Driver.DrawBuffer		= mach64DDDrawBuffer;
    ctx->Driver.ReadBuffer		= mach64DDReadBuffer;
 
@@ -1164,23 +1147,18 @@ void mach64DDInitStateFuncs( struct gl_context *ctx )
    ctx->Driver.AlphaFunc		= mach64DDAlphaFunc;
    ctx->Driver.BlendEquationSeparate	= mach64DDBlendEquationSeparate;
    ctx->Driver.BlendFuncSeparate	= mach64DDBlendFuncSeparate;
-   ctx->Driver.ClearDepth		= mach64DDClearDepth;
    ctx->Driver.CullFace			= mach64DDCullFace;
    ctx->Driver.FrontFace		= mach64DDFrontFace;
    ctx->Driver.DepthFunc		= mach64DDDepthFunc;
    ctx->Driver.DepthMask		= mach64DDDepthMask;
    ctx->Driver.Enable			= mach64DDEnable;
    ctx->Driver.Fogfv			= mach64DDFogfv;
-   ctx->Driver.Hint			= NULL;
-   ctx->Driver.Lightfv			= NULL;
    ctx->Driver.LightModelfv		= mach64DDLightModelfv;
    ctx->Driver.LogicOpcode		= mach64DDLogicOpCode;
-   ctx->Driver.PolygonMode		= NULL;
-   ctx->Driver.PolygonStipple		= NULL;
    ctx->Driver.RenderMode		= mach64DDRenderMode;
    ctx->Driver.Scissor			= mach64DDScissor;
    ctx->Driver.ShadeModel		= mach64DDShadeModel;
-   
+
    ctx->Driver.DepthRange		= mach64DepthRange;
    ctx->Driver.Viewport			= mach64Viewport;
 }

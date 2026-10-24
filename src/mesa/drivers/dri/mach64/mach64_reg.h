@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,7 +27,7 @@
  * Authors:
  *	Gareth Hughes <gareth@valinux.com>
  *	Leif Delgass <ldelgass@retinalburn.net>
- *	Jos� Fonseca <j_r_fonseca@yahoo.co.uk>
+ *	José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
 
 #ifndef __MACH64_REG_H__
@@ -56,13 +57,6 @@
 #define MMSELECT0(r)	( ((r)<<2) + DWMREG0 )
 #define MMSELECT1(r)	( ( (((r) & 0xff)<<2) + DWMREG1 ) )
 #define MMSELECT(r)	( ISMMREG0(r) ? MMSELECT0(r) : MMSELECT1(r) )
-
-/* FIXME: If register reads are necessary, we should account for endianess here */
-#define MACH64_BASE(reg)	((CARD32)(mmesa->mach64Screen->mmio.map))
-#define MACH64_ADDR(reg)	(MACH64_BASE(reg) + reg)
-
-#define MACH64_DEREF(reg)	*(__volatile__ CARD32 *)MACH64_ADDR(reg)
-#define MACH64_READ(reg)	MACH64_DEREF(reg)
 
 
 /* ================================================================

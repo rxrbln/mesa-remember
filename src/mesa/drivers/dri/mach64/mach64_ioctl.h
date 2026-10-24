@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,7 +27,7 @@
  * Authors:
  *	Gareth Hughes <gareth@valinux.com>
  *	Leif Delgass <ldelgass@retinalburn.net>
- *	Jos� Fonseca <j_r_fonseca@yahoo.co.uk>
+ *	José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
 
 #ifndef __MACH64_IOCTL_H__
@@ -34,61 +35,27 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 
-#include "mach64_dri.h"
+#include "mach64_context.h"
 #include "mach64_reg.h"
-#include "mach64_lock.h"
 
-#define MACH64_BUFFER_MAX_DWORDS	(MACH64_BUFFER_SIZE / sizeof(CARD32))
+void mach64FlushVertices( mach64ContextPtr mmesa );
+void mach64FlushCmdBuf( mach64ContextPtr mmesa );
+void mach64FlushFrame( mach64ContextPtr mmesa );
+GLboolean mach64ReserveBatch( mach64ContextPtr mmesa,
+                              struct mach64_bo *const *bos,
+                              const bool *texture, unsigned nr_bos,
+                              unsigned ndw );
+void mach64WaitRenderbuffer( mach64ContextPtr mmesa,
+                             struct mach64_renderbuffer *rb,
+                             GLbitfield mode );
+GLboolean mach64Blit( mach64ContextPtr mmesa,
+                      struct mach64_renderbuffer *src, GLint srcx, GLint srcy,
+                      struct mach64_renderbuffer *dst, GLint dstx, GLint dsty,
+                      GLsizei width, GLsizei height );
 
-
-extern drmBufPtr mach64GetBufferLocked( mach64ContextPtr mmesa );
-extern void mach64FlushVerticesLocked( mach64ContextPtr mmesa );
-extern void mach64FlushDMALocked( mach64ContextPtr mmesa );
-extern void mach64UploadHwStateLocked( mach64ContextPtr mmesa );
-
-static INLINE void *mach64AllocDmaLow( mach64ContextPtr mmesa, int bytes )
-{
-   CARD32 *head;
-
-   if ( mmesa->vert_used + bytes > mmesa->vert_total ) {
-      LOCK_HARDWARE( mmesa );
-      mach64FlushVerticesLocked( mmesa );
-      UNLOCK_HARDWARE( mmesa );
-   }
-
-   head = (CARD32 *)((char *)mmesa->vert_buf + mmesa->vert_used);
-   mmesa->vert_used += bytes;
-
-   return head;
-}
-
-static INLINE void *mach64AllocDmaLocked( mach64ContextPtr mmesa, int bytes )
-{
-   CARD32 *head;
-
-   if ( mmesa->vert_used + bytes > mmesa->vert_total ) {
-      mach64FlushVerticesLocked( mmesa );
-   }
-
-   head = (CARD32 *)((char *)mmesa->vert_buf + mmesa->vert_used);
-   mmesa->vert_used += bytes;
-
-   return head;
-}
-
-extern void mach64FireBlitLocked( mach64ContextPtr mmesa, void *buffer,
-				  GLint offset, GLint pitch, GLint format,
-				  GLint x, GLint y, GLint width, GLint height );
-
-extern void mach64CopyBuffer( __DRIdrawable *dPriv );
-#if ENABLE_PERF_BOXES
-extern void mach64PerformanceCounters( mach64ContextPtr mmesa );
-extern void mach64PerformanceBoxesLocked( mach64ContextPtr mmesa );
-#endif
-extern void mach64WaitForIdleLocked( mach64ContextPtr mmesa );
-
-extern void mach64InitIoctlFuncs( struct dd_function_table *functions );
+void mach64InitIoctlFuncs( struct dd_function_table *functions );
 
 /* ================================================================
  * Helper macros:
@@ -97,55 +64,26 @@ extern void mach64InitIoctlFuncs( struct dd_function_table *functions );
 #define FLUSH_BATCH( mmesa )						\
 do {									\
    if ( MACH64_DEBUG & DEBUG_VERBOSE_IOCTL )				\
-      fprintf( stderr, "FLUSH_BATCH in %s\n", __FUNCTION__ );		\
-   if ( mmesa->vert_used ) {						\
+      fprintf( stderr, "FLUSH_BATCH in %s\n", __func__ );		\
+   if ( (mmesa)->vert_used ) {						\
       mach64FlushVertices( mmesa );					\
    }									\
 } while (0)
 
-/* According to a comment in ATIMach64Sync (atimach64.c) in the DDX:
- *
- * "For VTB's and later, the first CPU read of the framebuffer will return
- * zeroes [...] This appears to be due to some kind of engine
- * caching of framebuffer data I haven't found any way of disabling, or
- * otherwise circumventing."
- */
-#define FINISH_DMA_LOCKED( mmesa )					\
-do {									\
-   CARD32 _tmp;								\
-   if ( MACH64_DEBUG & DEBUG_VERBOSE_IOCTL )				\
-      fprintf( stderr, "FINISH_DMA_LOCKED in %s\n", __FUNCTION__ );	\
-   if ( mmesa->vert_used ) {						\
-      mach64FlushVerticesLocked( mmesa );				\
-   }									\
-   mach64WaitForIdleLocked( mmesa );					\
-   /* pre-read framebuffer to counter caching problem */		\
-   _tmp = *(volatile CARD32 *)mmesa->driScreen->pFB;			\
-} while (0)
+static inline void *mach64AllocDmaLow( mach64ContextPtr mmesa, int bytes )
+{
+   CARD32 *head;
 
-#define FLUSH_DMA_LOCKED( mmesa )					\
-do {									\
-   if ( MACH64_DEBUG & DEBUG_VERBOSE_IOCTL )				\
-      fprintf( stderr, "FLUSH_DMA_LOCKED in %s\n", __FUNCTION__ );	\
-   if ( mmesa->vert_used ) {						\
-      mach64FlushVerticesLocked( mmesa );				\
-   }									\
-   mach64FlushDMALocked( mmesa );					\
-} while (0)
+   assert( bytes <= (int) mmesa->vert_total );
 
-#define mach64FlushVertices( mmesa )					\
-do {									\
-   LOCK_HARDWARE( mmesa );						\
-   mach64FlushVerticesLocked( mmesa );					\
-   UNLOCK_HARDWARE( mmesa );						\
-} while (0)
+   /* Vertex packets are flushed whole, primitives never straddle two */
+   if ( mmesa->vert_used + bytes > mmesa->vert_total )
+      mach64FlushVertices( mmesa );
 
-#define mach64WaitForIdle( mmesa )		\
-do {						\
-   LOCK_HARDWARE( mmesa );			\
-   mach64WaitForIdleLocked( mmesa );		\
-   UNLOCK_HARDWARE( mmesa );			\
-} while (0)
+   head = (CARD32 *)((char *)mmesa->vert_buf + mmesa->vert_used);
+   mmesa->vert_used += bytes;
 
+   return head;
+}
 
 #endif /* __MACH64_IOCTL_H__ */

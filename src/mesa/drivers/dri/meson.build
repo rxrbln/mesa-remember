@@ -59,6 +59,11 @@ if with_dri_glint
   _dri_drivers += libglint
   _dri_link += 'glint_dri.so'
 endif
+if with_dri_mach64
+  subdir('mach64')
+  _dri_drivers += libmach64
+  _dri_link += 'mach64_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

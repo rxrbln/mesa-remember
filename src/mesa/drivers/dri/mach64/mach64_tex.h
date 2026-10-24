@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,26 +27,22 @@
  * Authors:
  *	Gareth Hughes <gareth@valinux.com>
  *	Leif Delgass <ldelgass@retinalburn.net>
- *	Jos� Fonseca <j_r_fonseca@yahoo.co.uk>
+ *	José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
 
 #ifndef __MACH64_TEX_H__
 #define __MACH64_TEX_H__
 
+#include "mach64_context.h"
+
 extern void mach64UpdateTextureState( struct gl_context *ctx );
 
-extern void mach64UploadTexImages( mach64ContextPtr mach64ctx,
-				   mach64TexObjPtr t );
+extern int mach64UploadTexImages( mach64ContextPtr mmesa, mach64TexObjPtr t );
 
-extern void mach64UploadMultiTexImages( mach64ContextPtr mach64ctx,
-					mach64TexObjPtr t0, mach64TexObjPtr t1 );
+extern void mach64DestroyTexObj( mach64ContextPtr mmesa, mach64TexObjPtr t );
 
-extern void mach64DestroyTexObj( mach64ContextPtr mach64ctx,
-				 mach64TexObjPtr t );
-
-extern void mach64EmitTexStateLocked( mach64ContextPtr mmesa,
-				      mach64TexObjPtr t0,
-				      mach64TexObjPtr t1 );
+extern void mach64SetTexSampler( mach64TexObjPtr t,
+				 const struct gl_sampler_object *samp );
 
 extern void mach64InitTextureFuncs( struct dd_function_table *functions );
 
@@ -72,7 +69,7 @@ extern void mach64InitTextureFuncs( struct dd_function_table *functions );
 #define MACH64PACKCOLOR4444(r, g, b, a)					\
    ((((a) & 0xf0) << 8) | (((r) & 0xf0) << 4) | ((g) & 0xf0) | ((b) >> 4))
 
-static INLINE GLuint mach64PackColor( GLuint cpp,
+static inline GLuint mach64PackColor( GLuint cpp,
                                       GLubyte r, GLubyte g,
                                       GLubyte b, GLubyte a )
 {

@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,73 +27,59 @@
  * Authors:
  *	Gareth Hughes <gareth@valinux.com>
  *	Leif Delgass <ldelgass@retinalburn.net>
- *	Jos� Fonseca <j_r_fonseca@yahoo.co.uk>
+ *	José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
 
 #include "main/glheader.h"
-#include "main/imports.h"
 #include "main/context.h"
 #include "main/macros.h"
+#include "main/samplerobj.h"
 
 #include "mach64_context.h"
 #include "mach64_ioctl.h"
 #include "mach64_tris.h"
 #include "mach64_tex.h"
 
-static void mach64SetTexImages( mach64ContextPtr mmesa,
-                              const struct gl_texture_object *tObj )
+/* Datatype of a texture format, 0 if the hardware can not texture from it */
+static GLint mach64TexFormat( mesa_format format )
 {
-   mach64TexObjPtr t = (mach64TexObjPtr) tObj->DriverData;
-   struct gl_texture_image *baseImage = tObj->Image[0][tObj->BaseLevel];
-   int totalSize;
+   switch ( format ) {
+   case MESA_FORMAT_B8G8R8A8_UNORM:	return MACH64_DATATYPE_ARGB8888;
+   case MESA_FORMAT_B4G4R4A4_UNORM:	return MACH64_DATATYPE_ARGB4444;
+   case MESA_FORMAT_B5G6R5_UNORM:	return MACH64_DATATYPE_RGB565;
+   case MESA_FORMAT_B5G5R5A1_UNORM:	return MACH64_DATATYPE_ARGB1555;
+   case MESA_FORMAT_YCBCR:		return MACH64_DATATYPE_YVYU422;
+   case MESA_FORMAT_YCBCR_REV:		return MACH64_DATATYPE_VYUY422;
+   default:				return 0;
+   }
+}
 
-   assert(t);
-   assert(baseImage);
+/* Only the base level is used, with a pitch of its width */
+static GLboolean mach64SetTexImages( mach64ContextPtr mmesa,
+				     struct gl_texture_object *tObj )
+{
+   mach64TexObjPtr t = mach64_tex_obj( tObj );
+   struct gl_texture_image *baseImage = tObj->Image[0][tObj->Attrib.BaseLevel];
+   GLuint totalSize;
 
    if ( MACH64_DEBUG & DEBUG_VERBOSE_API )
-      fprintf( stderr, "%s( %p )\n", __FUNCTION__, tObj );
+      fprintf( stderr, "%s( %p )\n", __func__, (void *) tObj );
 
-   switch (baseImage->TexFormat) {
-   case MESA_FORMAT_ARGB8888:
-      t->textureFormat = MACH64_DATATYPE_ARGB8888;
-      break;
-   case MESA_FORMAT_ARGB4444:
-      t->textureFormat = MACH64_DATATYPE_ARGB4444;
-      break;
-   case MESA_FORMAT_RGB565:
-      t->textureFormat = MACH64_DATATYPE_RGB565;
-      break;
-   case MESA_FORMAT_ARGB1555:
-      t->textureFormat = MACH64_DATATYPE_ARGB1555;
-      break;
-   case MESA_FORMAT_RGB332:
-      t->textureFormat = MACH64_DATATYPE_RGB332;
-      break;
-   case MESA_FORMAT_RGB888:
-      t->textureFormat = MACH64_DATATYPE_RGB8;
-      break;
-   case MESA_FORMAT_CI8:
-      t->textureFormat = MACH64_DATATYPE_CI8;
-      break;
-   case MESA_FORMAT_YCBCR:
-      t->textureFormat = MACH64_DATATYPE_YVYU422;
-      break;
-   case MESA_FORMAT_YCBCR_REV:
-      t->textureFormat = MACH64_DATATYPE_VYUY422;
-      break;
-   default:
-      _mesa_problem(mmesa->glCtx, "Bad texture format in %s", __FUNCTION__);
-   };
+   t->textureFormat = mach64TexFormat( baseImage->TexFormat );
+   if ( !t->textureFormat || baseImage->WidthLog2 > 10 ||
+	baseImage->HeightLog2 > 10 ||
+	baseImage->Width != 1u << baseImage->WidthLog2 ||
+	baseImage->Height != 1u << baseImage->HeightLog2 )
+      return GL_FALSE;
 
    totalSize = ( baseImage->Height *
 		 baseImage->Width *
 		 _mesa_get_format_bytes(baseImage->TexFormat) );
 
    totalSize = (totalSize + 31) & ~31;
-
-   t->base.totalSize = totalSize;
-   t->base.firstLevel = tObj->BaseLevel;
-   t->base.lastLevel = tObj->BaseLevel;
+   if ( t->totalSize != totalSize )
+      t->dirty = GL_TRUE;
+   t->totalSize = totalSize;
 
    /* Set the texture format */
    if ( ( baseImage->_BaseFormat == GL_RGBA ) ||
@@ -105,21 +92,24 @@ static void mach64SetTexImages( mach64ContextPtr mmesa,
 
    t->widthLog2 = baseImage->WidthLog2;
    t->heightLog2 = baseImage->HeightLog2;
-   t->maxLog2 = baseImage->MaxLog2;
+   t->maxLog2 = baseImage->MaxNumLevels - 1;
+
+   return mach64UploadTexImages( mmesa, t ) == 0;
 }
 
 static void mach64UpdateTextureEnv( struct gl_context *ctx, int unit )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
    GLint source = mmesa->tmu_source[unit];
-   const struct gl_texture_unit *texUnit = &ctx->Texture.Unit[source];
-   const struct gl_texture_object *tObj = texUnit->_Current;
-   const GLenum format = tObj->Image[0][tObj->BaseLevel]->_BaseFormat;
+   const struct gl_fixedfunc_texture_unit *texUnit =
+      &ctx->Texture.FixedFuncUnit[source];
+   const struct gl_texture_object *tObj = ctx->Texture.Unit[source]._Current;
+   const GLenum format = tObj->Image[0][tObj->Attrib.BaseLevel]->_BaseFormat;
    GLuint s = mmesa->setup.scale_3d_cntl;
 
    if ( MACH64_DEBUG & DEBUG_VERBOSE_API ) {
       fprintf( stderr, "%s( %p, %d )\n",
-	       __FUNCTION__, ctx, unit );
+	       __func__, ctx, unit );
    }
 
 /*                 REPLACE  MODULATE   DECAL              GL_BLEND
@@ -231,7 +221,7 @@ static void mach64UpdateTextureEnv( struct gl_context *ctx, int unit )
 
       if ( mmesa->setup.scale_3d_cntl != s ) {
 	 mmesa->setup.scale_3d_cntl = s;
-	 mmesa->dirty |= MACH64_UPLOAD_SCALE_3D_CNTL;
+	 mmesa->dirty |= MACH64_UPLOAD_CONTEXT;
       }
 
    } else {
@@ -289,139 +279,116 @@ static void mach64UpdateTextureUnit( struct gl_context *ctx, int unit )
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
    int source = mmesa->tmu_source[unit];
    const struct gl_texture_unit *texUnit = &ctx->Texture.Unit[source];
-   const struct gl_texture_object *tObj = ctx->Texture.Unit[source]._Current;
-   mach64TexObjPtr t = tObj->DriverData;
-   GLuint d = mmesa->setup.dp_pix_width;
+   struct gl_texture_object *tObj = texUnit->_Current;
+   mach64TexObjPtr t;
    GLuint s = mmesa->setup.scale_3d_cntl;
 
    assert(unit == 0 || unit == 1);  /* only two tex units */
 
    if ( MACH64_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s( %p, %d ) enabled=0x%x 0x%x\n",
-	       __FUNCTION__, ctx, unit, ctx->Texture.Unit[0]._ReallyEnabled,
-	       ctx->Texture.Unit[1]._ReallyEnabled);
+      fprintf( stderr, "%s( %p, %d ) enabled=0x%x\n",
+	       __func__, (void *) ctx, unit, ctx->Texture._EnabledCoordUnits );
    }
 
-   if (texUnit->_ReallyEnabled & (TEXTURE_1D_BIT | TEXTURE_2D_BIT)) {
-
-      assert(t);  /* should have driver tex data by now */
-
-      /* Fallback if there's a texture border */
-      if ( tObj->Image[0][tObj->BaseLevel]->Border > 0 ) {
-         FALLBACK( mmesa, MACH64_FALLBACK_TEXTURE, GL_TRUE );
-         return;
-      }
-
-      /* Upload teximages */
-      if (t->base.dirty_images[0]) {
-         mach64SetTexImages( mmesa, tObj );
-	 mmesa->dirty |= (MACH64_UPLOAD_TEX0IMAGE << unit);
-      }
-
-      /* Bind to the given texture unit */
-      mmesa->CurrentTexObj[unit] = t;
-      t->base.bound |= (1 << unit);
-
-      if ( t->base.memBlock )
-         driUpdateTextureLRU( (driTextureObject *) t ); /* XXX: should be locked! */
-
-      /* register setup */
-      if ( unit == 0 ) {
-         d &= ~MACH64_SCALE_PIX_WIDTH_MASK;
-         d |= (t->textureFormat << 28);
-   
-         s &= ~(MACH64_TEXTURE_DISABLE |
-		MACH64_TEX_CACHE_SPLIT |
-		MACH64_TEX_BLEND_FCN_MASK |
-		MACH64_TEX_MAP_AEN);
-   
-         if ( mmesa->multitex ) {
-	    s |= MACH64_TEX_BLEND_FCN_TRILINEAR | MACH64_TEX_CACHE_SPLIT;
-         } else if ( t->BilinearMin ) {
-	    s |= MACH64_TEX_BLEND_FCN_LINEAR;
-         } else {
-	    s |= MACH64_TEX_BLEND_FCN_NEAREST;
-         }
-         if ( t->BilinearMag ) {
-	    s |=  MACH64_BILINEAR_TEX_EN;
-         } else {
-	    s &= ~MACH64_BILINEAR_TEX_EN;
-         }
-   
-         if ( t->hasAlpha ) {
-	    s |= MACH64_TEX_MAP_AEN;
-         }
-   
-         mmesa->setup.tex_cntl &= ~(MACH64_TEXTURE_CLAMP_S |
-				    MACH64_TEXTURE_CLAMP_T |
-				    MACH64_SECONDARY_STW);
-   
-         if ( t->ClampS ) {
-	    mmesa->setup.tex_cntl |= MACH64_TEXTURE_CLAMP_S;
-         }
-         if ( t->ClampT ) {
-	    mmesa->setup.tex_cntl |= MACH64_TEXTURE_CLAMP_T;
-         }
-   
-         mmesa->setup.tex_size_pitch |= ((t->widthLog2  << 0) |
-					 (t->maxLog2    << 4) |
-					 (t->heightLog2 << 8));
-      } else {
-         
-         /* Enable texture mapping mode */
-         s &= ~MACH64_TEXTURE_DISABLE;
-   
-         d &= ~MACH64_COMPOSITE_PIX_WIDTH_MASK;
-         d |= (t->textureFormat << 4);
-   
-         mmesa->setup.tex_cntl &= ~(MACH64_COMP_ALPHA |
-				    MACH64_SEC_TEX_CLAMP_S |
-				    MACH64_SEC_TEX_CLAMP_T);
-         mmesa->setup.tex_cntl |= (MACH64_TEXTURE_COMPOSITE |
-				   MACH64_SECONDARY_STW);
-   
-         if ( t->BilinearMin ) {
-	    mmesa->setup.tex_cntl |= MACH64_COMP_BLEND_BILINEAR;
-         } else {
-	    mmesa->setup.tex_cntl &= ~MACH64_COMP_BLEND_BILINEAR;
-         }
-         if ( t->BilinearMag ) {
-	    mmesa->setup.tex_cntl |=  MACH64_COMP_FILTER_BILINEAR;
-         } else {
-	    mmesa->setup.tex_cntl &= ~MACH64_COMP_FILTER_BILINEAR;
-         }
-         
-         if ( t->hasAlpha ) {
-	    mmesa->setup.tex_cntl |= MACH64_COMP_ALPHA;
-         }
-         if ( t->ClampS ) {
-	    mmesa->setup.tex_cntl |= MACH64_SEC_TEX_CLAMP_S;
-         }
-         if ( t->ClampT ) {
-	    mmesa->setup.tex_cntl |= MACH64_SEC_TEX_CLAMP_T;
-         }
-   
-         mmesa->setup.tex_size_pitch |= ((t->widthLog2  << 16) |
-					 (t->maxLog2    << 20) |
-					 (t->heightLog2 << 24));
-      }
-   
-      if ( mmesa->setup.scale_3d_cntl != s ) {
-         mmesa->setup.scale_3d_cntl = s;
-         mmesa->dirty |= MACH64_UPLOAD_SCALE_3D_CNTL;
-      }
-   
-      if ( mmesa->setup.dp_pix_width != d ) {
-         mmesa->setup.dp_pix_width = d;
-         mmesa->dirty |= MACH64_UPLOAD_DP_PIX_WIDTH;
-      }  
-   }
-   else if (texUnit->_ReallyEnabled) {
+   if ( !tObj || (tObj->Target != GL_TEXTURE_1D &&
+		  tObj->Target != GL_TEXTURE_2D) ) {
       /* 3D or cube map texture enabled - fallback */
-      FALLBACK( mmesa, MACH64_FALLBACK_TEXTURE, GL_TRUE );
+      if ( tObj )
+	 FALLBACK( mmesa, MACH64_FALLBACK_TEXTURE, GL_TRUE );
+      return;
    }
-   else {
-      /* texture unit disabled */
+
+   t = mach64_tex_obj( tObj );
+
+   /* Fallback if there's a texture border */
+   if ( tObj->Image[0][tObj->Attrib.BaseLevel]->Border > 0 ) {
+      FALLBACK( mmesa, MACH64_FALLBACK_TEXTURE, GL_TRUE );
+      return;
+   }
+
+   mach64SetTexSampler( t, _mesa_get_samplerobj( ctx, source ) );
+
+   /* Upload teximages */
+   FLUSH_BATCH( mmesa );
+   if ( !mach64SetTexImages( mmesa, tObj ) ) {
+      FALLBACK( mmesa, MACH64_FALLBACK_TEXTURE, GL_TRUE );
+      return;
+   }
+
+   /* Bind to the given texture unit */
+   mmesa->CurrentTexObj[unit] = t;
+   mmesa->setup.tex_cntl |= MACH64_TEX_CACHE_FLUSH;
+
+   /* register setup */
+   if ( unit == 0 ) {
+      s &= ~(MACH64_TEXTURE_DISABLE |
+	     MACH64_TEX_CACHE_SPLIT |
+	     MACH64_TEX_BLEND_FCN_MASK |
+	     MACH64_TEX_MAP_AEN);
+
+      if ( mmesa->multitex ) {
+	 s |= MACH64_TEX_BLEND_FCN_TRILINEAR | MACH64_TEX_CACHE_SPLIT;
+      } else if ( t->BilinearMin ) {
+	 s |= MACH64_TEX_BLEND_FCN_LINEAR;
+      } else {
+	 s |= MACH64_TEX_BLEND_FCN_NEAREST;
+      }
+      if ( t->BilinearMag ) {
+	 s |=  MACH64_BILINEAR_TEX_EN;
+      } else {
+	 s &= ~MACH64_BILINEAR_TEX_EN;
+      }
+
+      if ( t->hasAlpha ) {
+	 s |= MACH64_TEX_MAP_AEN;
+      }
+
+      mmesa->setup.tex_cntl &= ~(MACH64_TEXTURE_CLAMP_S |
+				 MACH64_TEXTURE_CLAMP_T |
+				 MACH64_SECONDARY_STW);
+
+      if ( t->ClampS ) {
+	 mmesa->setup.tex_cntl |= MACH64_TEXTURE_CLAMP_S;
+      }
+      if ( t->ClampT ) {
+	 mmesa->setup.tex_cntl |= MACH64_TEXTURE_CLAMP_T;
+      }
+   } else {
+
+      /* Enable texture mapping mode */
+      s &= ~MACH64_TEXTURE_DISABLE;
+
+      mmesa->setup.tex_cntl &= ~(MACH64_COMP_ALPHA |
+				 MACH64_SEC_TEX_CLAMP_S |
+				 MACH64_SEC_TEX_CLAMP_T);
+      mmesa->setup.tex_cntl |= (MACH64_TEXTURE_COMPOSITE |
+				MACH64_SECONDARY_STW);
+
+      if ( t->BilinearMin ) {
+	 mmesa->setup.tex_cntl |= MACH64_COMP_BLEND_BILINEAR;
+      } else {
+	 mmesa->setup.tex_cntl &= ~MACH64_COMP_BLEND_BILINEAR;
+      }
+      if ( t->BilinearMag ) {
+	 mmesa->setup.tex_cntl |=  MACH64_COMP_FILTER_BILINEAR;
+      } else {
+	 mmesa->setup.tex_cntl &= ~MACH64_COMP_FILTER_BILINEAR;
+      }
+
+      if ( t->hasAlpha ) {
+	 mmesa->setup.tex_cntl |= MACH64_COMP_ALPHA;
+      }
+      if ( t->ClampS ) {
+	 mmesa->setup.tex_cntl |= MACH64_SEC_TEX_CLAMP_S;
+      }
+      if ( t->ClampT ) {
+	 mmesa->setup.tex_cntl |= MACH64_SEC_TEX_CLAMP_T;
+      }
+   }
+
+   if ( mmesa->setup.scale_3d_cntl != s ) {
+      mmesa->setup.scale_3d_cntl = s;
+      mmesa->dirty |= MACH64_UPLOAD_CONTEXT;
    }
 }
 
@@ -430,19 +397,17 @@ static void mach64UpdateTextureUnit( struct gl_context *ctx, int unit )
 void mach64UpdateTextureState( struct gl_context *ctx )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
+   const GLbitfield enabled = ctx->Texture._EnabledCoordUnits;
 
    if ( MACH64_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s( %p ) en=0x%x 0x%x\n",
-	       __FUNCTION__, ctx, ctx->Texture.Unit[0]._ReallyEnabled,
-	       ctx->Texture.Unit[1]._ReallyEnabled);
+      fprintf( stderr, "%s( %p ) en=0x%x\n",
+	       __func__, (void *) ctx, enabled );
    }
 
    /* Clear any texturing fallbacks */
    FALLBACK( mmesa, MACH64_FALLBACK_TEXTURE, GL_FALSE );
 
    /* Unbind any currently bound textures */
-   if ( mmesa->CurrentTexObj[0] ) mmesa->CurrentTexObj[0]->base.bound = 0;
-   if ( mmesa->CurrentTexObj[1] ) mmesa->CurrentTexObj[1]->base.bound = 0;
    mmesa->CurrentTexObj[0] = NULL;
    mmesa->CurrentTexObj[1] = NULL;
 
@@ -451,72 +416,34 @@ void mach64UpdateTextureState( struct gl_context *ctx )
    mmesa->setup.scale_3d_cntl  &= ~MACH64_TEX_MAP_AEN;
    mmesa->setup.tex_cntl       &= ~MACH64_TEXTURE_COMPOSITE;
 
-   mmesa->setup.tex_size_pitch = 0x00000000;
-
    mmesa->tmu_source[0] = 0;
    mmesa->tmu_source[1] = 1;
    mmesa->multitex = 0;
 
-   if (ctx->Texture._EnabledUnits & 0x2) {
+   if (enabled & 0x2) {
        /* unit 1 enabled */
-       if (ctx->Texture._EnabledUnits & 0x1) {
+       if (enabled & 0x1) {
 	  /* units 0 and 1 enabled */
 	  mmesa->multitex = 1;
 	  mach64UpdateTextureUnit( ctx, 0 );
-	  mach64UpdateTextureEnv( ctx, 0 );
+	  if ( mmesa->CurrentTexObj[0] )
+	     mach64UpdateTextureEnv( ctx, 0 );
 	  mach64UpdateTextureUnit( ctx, 1 );
-	  mach64UpdateTextureEnv( ctx, 1 );
+	  if ( mmesa->CurrentTexObj[1] )
+	     mach64UpdateTextureEnv( ctx, 1 );
        } else {
 	  mmesa->tmu_source[0] = 1;
 	  mmesa->tmu_source[1] = 0;
 	  mach64UpdateTextureUnit( ctx, 0 );
-	  mach64UpdateTextureEnv( ctx, 0 );
+	  if ( mmesa->CurrentTexObj[0] )
+	     mach64UpdateTextureEnv( ctx, 0 );
        }
-   } else if (ctx->Texture._EnabledUnits & 0x1) {
-      /* only unit 0 enabled */ 
+   } else if (enabled & 0x1) {
+      /* only unit 0 enabled */
       mach64UpdateTextureUnit( ctx, 0 );
-      mach64UpdateTextureEnv( ctx, 0 );
+      if ( mmesa->CurrentTexObj[0] )
+	 mach64UpdateTextureEnv( ctx, 0 );
    }
 
-   mmesa->dirty |= (MACH64_UPLOAD_SCALE_3D_CNTL |
-		    MACH64_UPLOAD_TEXTURE);
+   mmesa->dirty |= MACH64_UPLOAD_CONTEXT | MACH64_UPLOAD_TEXTURE;
 }
-
-
-/* Due to the way we must program texture state into the Rage Pro,
- * we must leave these calculations to the absolute last minute.
- */
-void mach64EmitTexStateLocked( mach64ContextPtr mmesa,
-			       mach64TexObjPtr t0,
-			       mach64TexObjPtr t1 )
-{
-   drm_mach64_sarea_t *sarea = mmesa->sarea;
-   drm_mach64_context_regs_t *regs = &(mmesa->setup);
-
-   /* for multitex, both textures must be local or AGP */
-   if ( t0 && t1 )
-      assert(t0->heap == t1->heap);
-
-   if ( t0 ) {
-      if (t0->heap == MACH64_CARD_HEAP) {
-#if ENABLE_PERF_BOXES
-	 mmesa->c_texsrc_card++;
-#endif
-	 mmesa->setup.tex_cntl &= ~MACH64_TEX_SRC_AGP;
-      } else {
-#if ENABLE_PERF_BOXES
-	 mmesa->c_texsrc_agp++;
-#endif
-	 mmesa->setup.tex_cntl |= MACH64_TEX_SRC_AGP;
-      }
-      mmesa->setup.tex_offset = t0->bufAddr;
-   }
-
-   if ( t1 ) {
-      mmesa->setup.secondary_tex_off = t1->bufAddr;
-   }
-
-   memcpy( &sarea->context_state.tex_size_pitch, &regs->tex_size_pitch,
-	   MACH64_NR_TEXTURE_REGS * sizeof(GLuint) );
-}
-

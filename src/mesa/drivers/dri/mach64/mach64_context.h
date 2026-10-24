@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,31 +33,26 @@
 #ifndef __MACH64_CONTEXT_H__
 #define __MACH64_CONTEXT_H__
 
+#include <stdint.h>
 #include "dri_util.h"
-#include "drm.h"
-#include "mach64_drm.h"
+#include "drm-uapi/mach64_drm.h"
 
 #include "main/mtypes.h"
+#include "main/macros.h"
+#include "main/colormac.h"
+#include "util/u_endian.h"
+#include "util/xmlconfig.h"
+#include "swrast/s_context.h"
 
 #include "mach64_reg.h"
-
-#include "texmem.h"
+#include "mach64_bo.h"
+#include "mach64_cmdbuf.h"
 
 struct mach64_context;
 typedef struct mach64_context mach64ContextRec;
 typedef struct mach64_context *mach64ContextPtr;
 
-#include "mach64_lock.h"
 #include "mach64_screen.h"
-
-/* Experimental driver options */
-#define MACH64_CLIENT_STATE_EMITS       0
-
-/* Performace monitoring */
-#define ENABLE_PERF_BOXES               1
-
-/* Native vertex format */
-#define MACH64_NATIVE_VTXFMT		1
 
 /* Flags for what context state needs to be updated:
  */
@@ -85,9 +81,14 @@ typedef struct mach64_context *mach64ContextPtr;
 #define MACH64_FALLBACK_BLEND_FUNC	0x0100
 #define MACH64_FALLBACK_DISABLE		0x0200
 
-#define CARD32 GLuint		/* KW: For building in mesa tree */
+/* State to be (re-)emitted with the next vertex packet:
+ */
+#define MACH64_UPLOAD_CONTEXT		0x0001
+#define MACH64_UPLOAD_TEXTURE		0x0002
+#define MACH64_UPLOAD_CLIPRECTS		0x0004
+#define MACH64_UPLOAD_ALL		0x0007
 
-#if MACH64_NATIVE_VTXFMT
+#define CARD32 GLuint		/* KW: For building in mesa tree */
 
 /* The vertex structures.
  */
@@ -102,16 +103,6 @@ union mach64_vertex_t {
 };
 
 typedef union mach64_vertex_t mach64Vertex, *mach64VertexPtr;
-
-#else
-
-/* Use the templated vertex format:
- */
-#define TAG(x) mach64##x
-#include "tnl_dd/t_dd_vertex.h"
-#undef TAG
-
-#endif /* MACH64_NATIVE_VTXFMT */
 
 /* Subpixel offsets for window coordinates:
  * These are enough to fix most glean tests except polygonOffset.
@@ -134,17 +125,28 @@ typedef void (*mach64_line_func)( mach64ContextPtr,
 typedef void (*mach64_point_func)( mach64ContextPtr,
 				     mach64Vertex * );
 
+/* 3D state, see drm_mach64_pkt_context and drm_mach64_pkt_texture */
+typedef struct {
+   GLuint z_cntl;
+   GLuint alpha_tst_cntl;
+   GLuint scale_3d_cntl;
+   GLuint setup_cntl;
+   GLuint dp_mix;
+   GLuint dp_write_mask;
+   GLuint dp_fog_clr;
+   GLuint tex_cntl;
+} mach64_context_regs_t;
+
+/* Only the base level is used, stored with a pitch of its width in one
+ * buffer object per texture.
+ */
 struct mach64_texture_object {
-   driTextureObject   base;
+   struct gl_texture_object base;
 
-   GLuint bufAddr;
+   struct mach64_bo *bo;
+   GLuint totalSize;
+   GLboolean dirty;		/* system memory image changed */
 
-   GLint heap; /* same as base.heap->heapId */
-
-   /* For communicating values from mach64AllocTexObj(), mach64SetTexImages()
-    * to mach64UpdateTextureUnit(). Alternately, we can use the tObj values or
-    * set the context registers directly.
-    */
    GLint widthLog2;
    GLint heightLog2;
    GLint maxLog2;
@@ -160,14 +162,48 @@ struct mach64_texture_object {
 
 typedef struct mach64_texture_object mach64TexObj, *mach64TexObjPtr;
 
+static inline mach64TexObjPtr
+mach64_tex_obj( struct gl_texture_object *tObj )
+{
+   return (mach64TexObjPtr) tObj;
+}
+
+struct mach64_renderbuffer {
+   struct swrast_renderbuffer base;
+
+   struct mach64_bo *bo;
+   unsigned int cpp;
+   unsigned int pitch;		/* bytes */
+   __DRIdrawable *dPriv;
+
+   /* Byte order conversion staging of a mapping, see mach64_swap.h */
+   GLubyte *map_buffer;
+   GLbitfield map_mode;
+   GLuint map_row, map_rows;
+};
+
+struct mach64_framebuffer {
+   struct gl_framebuffer base;
+   struct mach64_renderbuffer *color_rb[2];
+   struct mach64_renderbuffer *depth_rb;
+};
+
+static inline struct mach64_renderbuffer *
+mach64_renderbuffer( struct gl_renderbuffer *rb )
+{
+   return (struct mach64_renderbuffer *) rb;
+}
+
 struct mach64_context {
-   struct gl_context *glCtx;
+   struct gl_context glCtx;
+   __DRIcontext *driContext;	/* DRI context */
+   mach64ScreenPtr mach64Screen;	/* Screen private DRI data */
 
    /* Driver and hardware state management
     */
    GLuint new_state;
    GLuint dirty;			/* Hardware state to be updated */
-   drm_mach64_context_regs_t setup;
+   mach64_context_regs_t setup;
 
    GLuint NewGLState;
    GLuint Fallback;
@@ -180,11 +216,9 @@ struct mach64_context {
    GLuint vertex_stride_shift;
    GLuint vertex_format;
    GLuint num_verts;
-   GLubyte *verts;		
+   GLubyte *verts;
 
-   CARD32 Color;			/* Current draw color */
-   CARD32 ClearColor;			/* Color used to clear color buffer */
-   CARD32 ClearDepth;			/* Value used to clear depth buffer */
+   GLuint cpp;				/* bytes per pixel of the visual */
 
    /* Map GL texture units onto hardware
     */
@@ -196,10 +230,6 @@ struct mach64_context {
     */
    mach64TexObjPtr CurrentTexObj[2];
 
-   GLint firstTexHeap, lastTexHeap;
-   driTexHeap *texture_heaps[MACH64_NR_TEX_HEAPS];
-   driTextureObject swapped;
-
    /* Fallback rasterization functions
     */
    mach64_point_func draw_point;
@@ -209,98 +239,64 @@ struct mach64_context {
    /* Culling */
    GLfloat backface_sign;
 
-   /* DMA buffers
+   /* Vertex data of the next vertex packet, a little-endian register
+    * write stream
     */
-   void *vert_buf;
-   size_t vert_total;
-   unsigned vert_used;
+   GLuint *vert_buf;
+   unsigned vert_total;		/* bytes */
+   unsigned vert_used;		/* bytes */
 
    GLuint hw_primitive;
    GLenum render_primitive;
 
-   /* Visual, drawable, cliprect and scissor information
+   /* Current render target and scissor
     */
-   GLint drawOffset, drawPitch;
-   GLint drawX, drawY;                  /* origin of drawable in draw buffer */
-   GLint readOffset, readPitch;
+   struct mach64_renderbuffer *draw_rb;
+   struct mach64_renderbuffer *depth_rb;
+   struct drm_mach64_pkt_clip clip;
+   GLboolean front_buffer_dirty;
 
-   GLuint numClipRects;			/* Cliprects for the draw buffer */
-   drm_clip_rect_t *pClipRects;
+   struct mach64_cmdbuf cmdbuf;
 
-   GLint scissor;
-   drm_clip_rect_t ScissorRect;	/* Current software scissor */
-
-   /* Mirrors of some DRI state
+   /* Referenced by every submission to wait for all rendering, and
+    * alternating per-frame buffers to throttle the command queue
     */
-   __DRIcontext	*driContext;	/* DRI context */
-   __DRIscreen	*driScreen;	/* DRI screen */
-   __DRIdrawable	*driDrawable;	/* DRI drawable bound to this ctx */
-
-   unsigned int lastStamp;		/* mirror driDrawable->lastStamp */
-
-   drm_context_t hHWContext;
-   drm_hw_lock_t *driHwLock;
-   int driFd;
-
-   mach64ScreenPtr mach64Screen;	/* Screen private DRI data */
-   drm_mach64_sarea_t *sarea;		/* Private SAREA data */
-
-   GLuint hardwareWentIdle;
-
-#if ENABLE_PERF_BOXES
-   /* Performance counters
-    */
-   GLuint boxes;			/* Draw performance boxes */
-   GLuint c_clears;
-   GLuint c_drawWaits;
-   GLuint c_textureSwaps;
-   GLuint c_textureBytes;
-   GLuint c_agpTextureBytes;
-   GLuint c_texsrc_agp;
-   GLuint c_texsrc_card;
-   GLuint c_vertexBuffers;
-#endif
-
-   /* VBI
-    */
-   GLuint do_irqs;
+   struct mach64_bo *sync_bo;
+   struct mach64_bo *throttle_bo[2];
+   unsigned frame;
 
    /* Configuration cache
     */
    driOptionCache optionCache;
 };
 
-#define MACH64_CONTEXT(ctx)		((mach64ContextPtr)(ctx->DriverCtx))
+#define MACH64_CONTEXT(ctx)		((mach64ContextPtr)(ctx))
 
+struct __DriverContextConfig;
 
-extern GLboolean mach64CreateContext( gl_api api,
-				      const struct gl_config *glVisual,
-				      __DRIcontext *driContextPriv,
-                                      void *sharedContextPrivate );
+GLboolean mach64CreateContext( gl_api api,
+			       const struct gl_config *glVisual,
+			       __DRIcontext *driContextPriv,
+			       const struct __DriverContextConfig *ctx_config,
+			       unsigned *error,
+			       void *sharedContextPrivate );
+void mach64DestroyContext( __DRIcontext *driContextPriv );
+GLboolean mach64MakeCurrent( __DRIcontext *driContextPriv,
+			     __DRIdrawable *driDrawPriv,
+			     __DRIdrawable *driReadPriv );
+GLboolean mach64UnbindContext( __DRIcontext *driContextPriv );
 
-extern void mach64DestroyContext( __DRIcontext * );
-
-extern GLboolean mach64MakeCurrent( __DRIcontext *driContextPriv,
-                                    __DRIdrawable *driDrawPriv,
-                                    __DRIdrawable *driReadPriv );
-
-extern GLboolean mach64UnbindContext( __DRIcontext *driContextPriv );
 
 /* ================================================================
  * Byte ordering
  */
-#if MESA_LITTLE_ENDIAN == 1
+#if UTIL_ARCH_LITTLE_ENDIAN
 #define LE32_IN( x )		( *(GLuint *)(x) )
 #define LE32_IN_FLOAT( x )	( *(GLfloat *)(x) )
 #define LE32_OUT( x, y )	do { *(GLuint *)(x) = (y); } while (0)
 #define LE32_OUT_FLOAT( x, y )	do { *(GLfloat *)(x) = (y); } while (0)
 #else
-#if defined(__OpenBSD__) || defined(__NetBSD__)
-#include <machine/endian.h>
-#define bswap_32 bswap32
-#else
 #include <byteswap.h>
-#endif
 
 #define LE32_IN( x )		bswap_32( *(GLuint *)(x) )
 #define LE32_IN_FLOAT( x )						\
@@ -316,33 +312,6 @@ do {									\
    *(GLuint *)(x) = bswap_32( __tmp );					\
 } while (0)
 #endif
-
-/* ================================================================
- * DMA buffers
- */
-
-#define DMALOCALS       CARD32 *buf=NULL; int requested=0; int outcount=0
-
-/* called while locked for interleaved client-side state emits */
-#define DMAGETPTR( dwords )					\
-do {								\
-   requested = (dwords);					\
-   buf = (CARD32 *)mach64AllocDmaLocked( mmesa, ((dwords)*4) );	\
-   outcount = 0;						\
-} while(0)
-
-#define DMAOUTREG( reg, val )				\
-do {							\
-   LE32_OUT( &buf[outcount++], ADRINDEX( reg ) );	\
-   LE32_OUT( &buf[outcount++], ( val ) );		\
-} while(0)
-
-#define DMAADVANCE()						\
-do {								\
-   if (outcount < requested) {					\
-      mmesa->vert_used -= (requested - outcount) * 4;	\
-   }								\
-} while(0)
 
 /* ================================================================
  * Debugging:

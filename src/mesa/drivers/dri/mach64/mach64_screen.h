@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,55 +27,34 @@
  * Authors:
  *	Gareth Hughes <gareth@valinux.com>
  *	Leif Delgass <ldelgass@retinalburn.net>
- *	Jos� Fonseca <j_r_fonseca@yahoo.co.uk>
+ *	José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
 
 #ifndef __MACH64_SCREEN_H__
 #define __MACH64_SCREEN_H__
 
-#include "xmlconfig.h"
+#include <stdint.h>
+#include "util/xmlconfig.h"
+#include "mach64_bo.h"
 
-typedef struct {
-   drm_handle_t handle;			/* Handle to the DRM region */
-   drmSize size;			/* Size of the DRM region */
-   drmAddress *map;			/* Mapping of the DRM region */
-} mach64RegionRec, *mach64RegionPtr;
-
-typedef struct {
-   int chipset;
-   int width;
-   int height;
-   int mem;
-   int cpp;
-
-   unsigned int	frontOffset;
-   unsigned int frontPitch;
-   unsigned int	backOffset;
-   unsigned int backPitch;
-
-   unsigned int	depthOffset;
-   unsigned int depthPitch;
-
-   int IsPCI;
-   int AGPMode;
-   unsigned int irq;			/* IRQ number (0 means none) */
-
-   /* Shared Texture data */
-   int firstTexHeap, numTexHeaps;
-   int texOffset[MACH64_NR_TEX_HEAPS];
-   int texSize[MACH64_NR_TEX_HEAPS];
-   int logTexGranularity[MACH64_NR_TEX_HEAPS];
-
-   mach64RegionRec mmio;
-   mach64RegionRec agpTextures;
-
-   drmBufMapPtr buffers;
+typedef struct mach64_screen {
+   int chipset;			/* PCI device ID */
+   uint64_t vram_size;
+   uint64_t agp_size;		/* AGP memory usable for textures */
+   unsigned int vertex_max;	/* max bytes of one vertex packet */
+   unsigned int aperture_swap;	/* byte swap unit of CPU VRAM accesses */
 
    __DRIscreen *driScreen;
+   struct mach64_bo_manager bom;
 
    driOptionCache optionCache;
-
-   const __DRIextension *extensions[4];
 } mach64ScreenRec, *mach64ScreenPtr;
+
+const char *mach64GetRendererString( const mach64ScreenRec *screen );
+void mach64_update_renderbuffers( __DRIcontext *context,
+                                  __DRIdrawable *drawable );
+void mach64PrepareRender( mach64ContextPtr mmesa );
+
+const __DRIextension **__driDriverGetExtensions_mach64(void);
 
 #endif /* __MACH64_SCREEN_H__ */

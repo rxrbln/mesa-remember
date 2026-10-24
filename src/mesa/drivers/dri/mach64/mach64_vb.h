@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,7 +27,7 @@
  * Authors:
  *	Gareth Hughes <gareth@valinux.com>
  *	Leif Delgass <ldelgass@retinalburn.net>
- *	Jos� Fonseca <j_r_fonseca@yahoo.co.uk>
+ *	José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
 
 #ifndef __MACH64_VB_H__
@@ -39,11 +40,11 @@
 /* premultiply texture coordinates by homogenous coordinate */
 #define MACH64_PREMULT_TEXCOORDS
 
-#define _MACH64_NEW_VERTEX_STATE (_DD_NEW_SEPARATE_SPECULAR |          \
-                               _DD_NEW_TRI_LIGHT_TWOSIDE |             \
-                               _DD_NEW_TRI_UNFILLED |                  \
-                               _NEW_TEXTURE |                          \
-                               _NEW_FOG)
+#define _MACH64_NEW_VERTEX_STATE (_NEW_LIGHT |                       \
+                                  _NEW_POLYGON |                     \
+                                  _NEW_PROGRAM |                     \
+                                  _NEW_TEXTURE |                     \
+                                  _NEW_FOG)
 
 
 extern void mach64CheckTexSizes( struct gl_context *ctx );

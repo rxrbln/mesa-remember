@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 Ren√© Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,8 +27,10 @@
  * Authors:
  *	Gareth Hughes <gareth@valinux.com>
  *	Leif Delgass <ldelgass@retinalburn.net>
- *	JosÈ Fonseca <j_r_fonseca@yahoo.co.uk>
+ *	Jos√© Fonseca <j_r_fonseca@yahoo.co.uk>
  */
+
+#include <string.h>
 
 #include "mach64_context.h"
 #include "mach64_ioctl.h"
@@ -37,18 +40,31 @@
 
 #include "utils.h"
 
-/* Return the current color buffer size.
- */
-static void mach64DDGetBufferSize( struct gl_framebuffer *buffer,
-				   GLuint *width, GLuint *height )
+/* Chip family of the GT-Pro PCI IDs, see the kernel driver */
+static const char *mach64ChipName( int chipset )
 {
-   GET_CURRENT_CONTEXT(ctx);
-   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
+   switch ( chipset ) {
+   case 0x4742: case 0x4744: case 0x4749: case 0x4750: case 0x4751:
+      return "Mach64 [Rage Pro]";
+   case 0x4c42: case 0x4c44: case 0x4c49: case 0x4c50: case 0x4c51:
+      return "Mach64 [Rage LT Pro]";
+   case 0x474c: case 0x474d: case 0x474e: case 0x474f: case 0x4752:
+   case 0x4753:
+      return "Mach64 [Rage XL]";
+   case 0x4c4d: case 0x4c4e: case 0x4c52: case 0x4c53:
+      return "Mach64 [Rage Mobility]";
+   default:
+      return "Mach64";
+   }
+}
 
-   LOCK_HARDWARE( mmesa );
-   *width  = mmesa->driDrawable->w;
-   *height = mmesa->driDrawable->h;
-   UNLOCK_HARDWARE( mmesa );
+const char *mach64GetRendererString( const mach64ScreenRec *screen )
+{
+   static char buffer[128];
+
+   driGetRendererString( buffer, mach64ChipName( screen->chipset ), 0 );
+   strcat( buffer, " DRI2" );
+   return buffer;
 }
 
 /* Return various strings for glGetString().
@@ -56,74 +72,22 @@ static void mach64DDGetBufferSize( struct gl_framebuffer *buffer,
 static const GLubyte *mach64DDGetString( struct gl_context *ctx, GLenum name )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   static char buffer[128];
-   unsigned   offset;
-   const char * card_name = "Mach64 [Rage Pro]";
-   GLuint agp_mode = mmesa->mach64Screen->IsPCI ? 0 :
-      mmesa->mach64Screen->AGPMode;
 
    switch ( name ) {
    case GL_VENDOR:
-      return (GLubyte*)"Gareth Hughes, Leif Delgass, JosÈ Fonseca";
+      return (GLubyte*)"Gareth Hughes, Leif Delgass, Jos√© Fonseca";
 
    case GL_RENDERER:
- 
-      offset = driGetRendererString( buffer, card_name, agp_mode );
-      return (GLubyte *)buffer;
+      return (GLubyte *) mach64GetRendererString( mmesa->mach64Screen );
 
    default:
       return NULL;
    }
 }
 
-/* Send all commands to the hardware.  If vertex buffers or indirect
- * buffers are in use, then we need to make sure they are sent to the
- * hardware.  All commands that are normally sent to the ring are
- * already considered `flushed'.
- */
-static void mach64DDFlush( struct gl_context *ctx )
-{
-   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-
-   LOCK_HARDWARE( mmesa );
-   FLUSH_DMA_LOCKED( mmesa );
-   UNLOCK_HARDWARE( mmesa );
-
-#if ENABLE_PERF_BOXES
-   if ( mmesa->boxes ) {
-      LOCK_HARDWARE( mmesa );
-      mach64PerformanceBoxesLocked( mmesa );
-      UNLOCK_HARDWARE( mmesa );
-   }
-
-   /* Log the performance counters if necessary */
-   mach64PerformanceCounters( mmesa );
-#endif
-}
-
-/* Make sure all commands have been sent to the hardware and have
- * completed processing.
- */
-static void mach64DDFinish( struct gl_context *ctx )
-{
-   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-
-#if ENABLE_PERF_BOXES
-   /* Bump the performance counter */
-   mmesa->c_drawWaits++;
-#endif
-
-   mach64DDFlush( ctx );
-   mach64WaitForIdle( mmesa );
-}
-
 /* Initialize the driver's misc functions.
  */
 void mach64InitDriverFuncs( struct dd_function_table *functions )
 {
-   functions->GetBufferSize	= mach64DDGetBufferSize;
    functions->GetString	= mach64DDGetString;
-   functions->Finish		= mach64DDFinish;
-   functions->Flush		= mach64DDFlush;
-
 }

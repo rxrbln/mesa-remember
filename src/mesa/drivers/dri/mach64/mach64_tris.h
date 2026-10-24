@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -25,7 +26,7 @@
 /*
  * Authors:
  *	Gareth Hughes <gareth@valinux.com>
- *	Jos� Fonseca <j_r_fonseca@yahoo.co.uk>
+ *	José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
 
 #ifndef __MACH64_TRIS_H__
@@ -37,7 +38,7 @@ extern void mach64InitTriFuncs( struct gl_context *ctx );
 
 
 extern void mach64Fallback( struct gl_context *ctx, GLuint bit, GLboolean mode );
-#define FALLBACK( mmesa, bit, mode ) mach64Fallback( mmesa->glCtx, bit, mode )
+#define FALLBACK( mmesa, bit, mode ) mach64Fallback( &(mmesa)->glCtx, bit, mode )
 
 
 #endif /* __MACH64_TRIS_H__ */

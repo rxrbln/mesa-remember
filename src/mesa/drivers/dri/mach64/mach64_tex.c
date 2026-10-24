@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,19 +27,22 @@
  * Authors:
  *	Gareth Hughes <gareth@valinux.com>
  *	Leif Delgass <ldelgass@retinalburn.net>
- *	Jos� Fonseca <j_r_fonseca@yahoo.co.uk>
+ *	José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
 
 #include "mach64_context.h"
 #include "mach64_ioctl.h"
 #include "mach64_tex.h"
 
-#include "main/simple_list.h"
 #include "main/enums.h"
+#include "main/mipmap.h"
+#include "main/samplerobj.h"
 #include "main/texstore.h"
 #include "main/teximage.h"
 #include "main/texobj.h"
-#include "main/imports.h"
+#include "main/texformat.h"
+#include "swrast/swrast.h"
+#include "util/u_memory.h"
 
 
 static void mach64SetTexWrap( mach64TexObjPtr t,
@@ -93,52 +97,26 @@ static void mach64SetTexFilter( mach64TexObjPtr t,
    }
 }
 
-static void mach64SetTexBorderColor( mach64TexObjPtr t, const GLfloat c[4] )
+/**
+ * Update the wrap and filter state from the sampler in effect for the
+ * texture unit.
+ */
+void mach64SetTexSampler( mach64TexObjPtr t,
+			  const struct gl_sampler_object *samp )
 {
-#if 0
-   GLuint border = mach64PackColor( 4, c[0], c[1], c[2], c[3] );
-#endif
-}
-
-
-static mach64TexObjPtr
-mach64AllocTexObj( struct gl_texture_object *texObj )
-{
-   mach64TexObjPtr t;
-
-   if ( MACH64_DEBUG & DEBUG_VERBOSE_API )
-      fprintf( stderr, "%s( %p )\n", __FUNCTION__, texObj );
-
-   t = (mach64TexObjPtr) CALLOC_STRUCT( mach64_texture_object );
-   texObj->DriverData = t;
-   if ( !t )
-      return NULL;
-
-   /* Initialize non-image-dependent parts of the state:
-    */
-   t->base.tObj = texObj;
-   t->base.dirty_images[0] = (1 << 0);
-
-   t->bufAddr = 0;
-
-   make_empty_list( (driTextureObject *) t );
-
-   mach64SetTexWrap( t, texObj->Sampler.WrapS, texObj->Sampler.WrapT );
-   mach64SetTexFilter( t, texObj->Sampler.MinFilter, texObj->Sampler.MagFilter );
-   mach64SetTexBorderColor( t, texObj->Sampler.BorderColor.f );
-
-   return t;
+   mach64SetTexWrap( t, samp->Attrib.WrapS, samp->Attrib.WrapT );
+   mach64SetTexFilter( t, samp->Attrib.MinFilter, samp->Attrib.MagFilter );
 }
 
 
 /* Called by the _mesa_store_teximage[123]d() functions. */
-static gl_format
-mach64ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
-			   GLenum format, GLenum type )
+static mesa_format
+mach64ChooseTextureFormat( struct gl_context *ctx, GLenum target,
+			   GLint internalFormat, GLenum format, GLenum type )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
+   const GLboolean do32bpt = mmesa->cpp == 4;
    (void) format;
-   (void) type;
 
    switch ( internalFormat ) {
    case GL_ALPHA:
@@ -160,26 +138,17 @@ mach64ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_RGBA:
    case GL_RGBA2:
    case GL_COMPRESSED_RGBA:
-      if (mmesa->mach64Screen->cpp == 4)
-         return MESA_FORMAT_ARGB8888;
-      else
-         return MESA_FORMAT_ARGB4444;
+      return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_RGB5_A1:
-      if (mmesa->mach64Screen->cpp == 4)
-         return MESA_FORMAT_ARGB8888;
-      else
-         return MESA_FORMAT_ARGB1555;
+      return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G5R5A1_UNORM;
 
    case GL_RGBA8:
    case GL_RGB10_A2:
    case GL_RGBA12:
    case GL_RGBA16:
    case GL_RGBA4:
-      if (mmesa->mach64Screen->cpp == 4)
-         return MESA_FORMAT_ARGB8888;
-      else
-         return MESA_FORMAT_ARGB4444;
+      return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case 3:
    case GL_RGB:
@@ -191,10 +160,7 @@ mach64ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_RGB12:
    case GL_RGB16:
    case GL_COMPRESSED_RGB:
-      if (mmesa->mach64Screen->cpp == 4)
-         return MESA_FORMAT_ARGB8888;
-      else
-         return MESA_FORMAT_RGB565;
+      return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G6R5_UNORM;
 
    case 1:
    case GL_LUMINANCE:
@@ -203,10 +169,8 @@ mach64ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_LUMINANCE12:
    case GL_LUMINANCE16:
    case GL_COMPRESSED_LUMINANCE:
-      if (mmesa->mach64Screen->cpp == 4)
-         return MESA_FORMAT_ARGB8888; /* inefficient but accurate */
-      else
-         return MESA_FORMAT_ARGB1555;
+      /* inefficient but accurate */
+      return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G5R5A1_UNORM;
 
    case GL_INTENSITY4:
    case GL_INTENSITY:
@@ -214,19 +178,8 @@ mach64ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_INTENSITY12:
    case GL_INTENSITY16:
    case GL_COMPRESSED_INTENSITY:
-      if (mmesa->mach64Screen->cpp == 4)
-         return MESA_FORMAT_ARGB8888; /* inefficient but accurate */
-      else
-         return MESA_FORMAT_ARGB4444;
-
-   case GL_COLOR_INDEX:
-   case GL_COLOR_INDEX1_EXT:
-   case GL_COLOR_INDEX2_EXT:
-   case GL_COLOR_INDEX4_EXT:
-   case GL_COLOR_INDEX8_EXT:
-   case GL_COLOR_INDEX12_EXT:
-   case GL_COLOR_INDEX16_EXT:
-      return MESA_FORMAT_CI8;
+      /* inefficient but accurate */
+      return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_YCBCR_MESA:
       if (type == GL_UNSIGNED_SHORT_8_8_APPLE ||
@@ -236,136 +189,11 @@ mach64ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
          return MESA_FORMAT_YCBCR_REV;
 
    default:
-      _mesa_problem( ctx, "unexpected format in %s", __FUNCTION__ );
-      return MESA_FORMAT_NONE;
+      return _mesa_choose_tex_format( ctx, target, internalFormat,
+				      format, type );
    }
 }
 
-static void mach64TexImage1D( struct gl_context *ctx, GLenum target, GLint level,
-			    GLint internalFormat,
-			    GLint width, GLint border,
-			    GLenum format, GLenum type, const GLvoid *pixels,
-			    const struct gl_pixelstore_attrib *packing,
-			    struct gl_texture_object *texObj,
-			    struct gl_texture_image *texImage )
-{
-   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   driTextureObject * t = (driTextureObject *) texObj->DriverData;
-
-   if ( t ) {
-      driSwapOutTextureObject( t );
-   }
-   else {
-      t = (driTextureObject *) mach64AllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexImage1D");
-         return;
-      }
-   }
-
-   /* Note, this will call mach64ChooseTextureFormat */
-   _mesa_store_teximage1d( ctx, target, level, internalFormat,
-			   width, border, format, type,
-			   pixels, packing, texObj, texImage );
-
-   mmesa->new_state |= MACH64_NEW_TEXTURE;
-}
-
-static void mach64TexSubImage1D( struct gl_context *ctx,
-				 GLenum target,
-				 GLint level,
-				 GLint xoffset,
-				 GLsizei width,
-				 GLenum format, GLenum type,
-				 const GLvoid *pixels,
-				 const struct gl_pixelstore_attrib *packing,
-				 struct gl_texture_object *texObj,
-				 struct gl_texture_image *texImage )
-{
-   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   driTextureObject * t = (driTextureObject *) texObj->DriverData;
-
-   assert( t ); /* this _should_ be true */
-   if ( t ) {
-      driSwapOutTextureObject( t );
-   }
-   else {
-      t = (driTextureObject *) mach64AllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexSubImage1D");
-         return;
-      }
-   }
-
-   _mesa_store_texsubimage1d(ctx, target, level, xoffset, width,
-			     format, type, pixels, packing, texObj,
-			     texImage);
-
-   mmesa->new_state |= MACH64_NEW_TEXTURE;
-}
-
-static void mach64TexImage2D( struct gl_context *ctx, GLenum target, GLint level,
-			      GLint internalFormat,
-			      GLint width, GLint height, GLint border,
-			      GLenum format, GLenum type, const GLvoid *pixels,
-			      const struct gl_pixelstore_attrib *packing,
-			      struct gl_texture_object *texObj,
-			      struct gl_texture_image *texImage )
-{
-   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   driTextureObject * t = (driTextureObject *) texObj->DriverData;
-
-   if ( t ) {
-      driSwapOutTextureObject( t );
-   }
-   else {
-      t = (driTextureObject *) mach64AllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexImage2D");
-         return;
-      }
-   }
-
-   /* Note, this will call mach64ChooseTextureFormat */
-   _mesa_store_teximage2d( ctx, target, level, internalFormat,
-			   width, height, border, format, type, pixels,
-			   &ctx->Unpack, texObj, texImage );
-
-   mmesa->new_state |= MACH64_NEW_TEXTURE;
-}
-
-static void mach64TexSubImage2D( struct gl_context *ctx,
-				 GLenum target,
-				 GLint level,
-				 GLint xoffset, GLint yoffset,
-				 GLsizei width, GLsizei height,
-				 GLenum format, GLenum type,
-				 const GLvoid *pixels,
-				 const struct gl_pixelstore_attrib *packing,
-				 struct gl_texture_object *texObj,
-				 struct gl_texture_image *texImage )
-{
-   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   driTextureObject * t = (driTextureObject *) texObj->DriverData;
-
-   assert( t ); /* this _should_ be true */
-   if ( t ) {
-      driSwapOutTextureObject( t );
-   }
-   else {
-      t = (driTextureObject *) mach64AllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexSubImage2D");
-         return;
-      }
-   }
-
-   _mesa_store_texsubimage2d(ctx, target, level, xoffset, yoffset, width,
-			     height, format, type, pixels, packing, texObj,
-			     texImage);
-
-   mmesa->new_state |= MACH64_NEW_TEXTURE;
-}
 
 /* ================================================================
  * Device Driver API texture functions
@@ -375,14 +203,10 @@ static void mach64DDTexEnv( struct gl_context *ctx, GLenum target,
 			    GLenum pname, const GLfloat *param )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-#if 0
-   struct gl_texture_unit *texUnit;
-   GLubyte c[4];
-#endif
 
    if ( MACH64_DEBUG & DEBUG_VERBOSE_API ) {
       fprintf( stderr, "%s( %s )\n",
-	       __FUNCTION__, _mesa_lookup_enum_by_nr( pname ) );
+	       __func__, _mesa_enum_to_string( pname ) );
    }
 
    switch ( pname ) {
@@ -391,173 +215,76 @@ static void mach64DDTexEnv( struct gl_context *ctx, GLenum target,
       mmesa->new_state |= MACH64_NEW_TEXTURE | MACH64_NEW_ALPHA;
       break;
 
-#if 0
-   case GL_TEXTURE_ENV_COLOR:
-      texUnit = &ctx->Texture.Unit[ctx->Texture.CurrentUnit];
-      CLAMPED_FLOAT_TO_UBYTE( c[0], texUnit->EnvColor[0] );
-      CLAMPED_FLOAT_TO_UBYTE( c[1], texUnit->EnvColor[1] );
-      CLAMPED_FLOAT_TO_UBYTE( c[2], texUnit->EnvColor[2] );
-      CLAMPED_FLOAT_TO_UBYTE( c[3], texUnit->EnvColor[3] );
-      mmesa->env_color = mach64PackColor( 32, c[0], c[1], c[2], c[3] );
-      if ( mmesa->setup.constant_color_c != mmesa->env_color ) {
-	 FLUSH_BATCH( mmesa );
-	 mmesa->setup.constant_color_c = mmesa->env_color;
-
-	 mmesa->new_state |= MACH64_NEW_TEXTURE;
-
-	 /* More complex multitexture/multipass fallbacks for GL_BLEND
-	  * can be done later, but this allows a single pass GL_BLEND
-	  * in some cases (ie. Performer town demo).
-	  */
-	 mmesa->blend_flags &= ~MACH64_BLEND_ENV_COLOR;
-	 if ( mmesa->env_color != 0x00000000 &&
-	      mmesa->env_color != 0xff000000 &&
-	      mmesa->env_color != 0x00ffffff &&
-	      mmesa->env_color != 0xffffffff )) {	
-	    mmesa->blend_flags |= MACH64_BLEND_ENV_COLOR;
-	 }
-      }
-      break;
-#endif
-
    default:
       return;
    }
-}
-
-static void mach64DDTexParameter( struct gl_context *ctx, GLenum target,
-				  struct gl_texture_object *tObj,
-				  GLenum pname, const GLfloat *params )
-{
-   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   mach64TexObjPtr t = (mach64TexObjPtr)tObj->DriverData;
-
-   if ( MACH64_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s( %s )\n",
-	       __FUNCTION__, _mesa_lookup_enum_by_nr( pname ) );
-   }
-
-   if ( ( target != GL_TEXTURE_2D ) &&
-	( target != GL_TEXTURE_1D ) ) {
-      return;
-   }
-
-   if (!t) {
-      t = mach64AllocTexObj(tObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexParameter");
-         return;
-      }
-   }
-
-   switch ( pname ) {
-   case GL_TEXTURE_MIN_FILTER:
-   case GL_TEXTURE_MAG_FILTER:
-      if ( t->base.bound ) FLUSH_BATCH( mmesa );
-      mach64SetTexFilter( t, tObj->Sampler.MinFilter, tObj->Sampler.MagFilter );
-      break;
-
-   case GL_TEXTURE_WRAP_S:
-   case GL_TEXTURE_WRAP_T:
-      if ( t->base.bound ) FLUSH_BATCH( mmesa );
-      mach64SetTexWrap( t, tObj->Sampler.WrapS, tObj->Sampler.WrapT );
-      break;
-
-   case GL_TEXTURE_BORDER_COLOR:
-      if ( t->base.bound ) FLUSH_BATCH( mmesa );
-      mach64SetTexBorderColor( t, tObj->Sampler.BorderColor.f );
-      break;
-
-   case GL_TEXTURE_BASE_LEVEL:
-      /* From Radeon/Rage128:
-       * This isn't the most efficient solution but there doesn't appear to
-       * be a nice alternative.  Since there's no LOD clamping,
-       * we just have to rely on loading the right subset of mipmap levels
-       * to simulate a clamped LOD.  
-       *
-       * For mach64 we're only concerned with the base level
-       * since that's the only texture we upload.
-       */
-      if ( t->base.bound ) FLUSH_BATCH( mmesa );
-      driSwapOutTextureObject( (driTextureObject *) t );
-      break;
-
-   default:
-      return;
-   }
-
-   mmesa->new_state |= MACH64_NEW_TEXTURE;
-}
-
-static void mach64DDBindTexture( struct gl_context *ctx, GLenum target,
-				 struct gl_texture_object *tObj )
-{
-   mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   GLint unit = ctx->Texture.CurrentUnit;
-
-   if ( MACH64_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s( %p ) unit=%d\n",
-	       __FUNCTION__, tObj, unit );
-   }
-
-   FLUSH_BATCH( mmesa );
-
-   if ( mmesa->CurrentTexObj[unit] ) {
-      mmesa->CurrentTexObj[unit]->base.bound &= ~(1 << unit);
-      mmesa->CurrentTexObj[unit] = NULL;
-   }
-
-   mmesa->new_state |= MACH64_NEW_TEXTURE;
 }
 
 static void mach64DDDeleteTexture( struct gl_context *ctx,
 				   struct gl_texture_object *tObj )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   driTextureObject * t = (driTextureObject *) tObj->DriverData;
 
-   if ( t ) {
-      if ( t->bound && mmesa ) {
-	 FLUSH_BATCH( mmesa );
+   FLUSH_BATCH( mmesa );
+   mach64DestroyTexObj( mmesa, mach64_tex_obj( tObj ) );
+   mmesa->new_state |= MACH64_NEW_TEXTURE;
 
-	 mmesa->new_state |= MACH64_NEW_TEXTURE;
-      }
-
-      driDestroyTextureObject( t );
-
-      /* Free mipmap images and the texture object itself */
-      _mesa_delete_texture_object(ctx, tObj);
-   }
+   /* Free mipmap images and the texture object itself */
+   _mesa_delete_texture_object(ctx, tObj);
 }
 
 /**
  * Allocate a new texture object.
  * Called via ctx->Driver.NewTextureObject.
- * Note: we could use containment here to 'derive' the driver-specific
- * texture object from the core mesa gl_texture_object.  Not done at this time.
  */
 static struct gl_texture_object *
 mach64NewTextureObject( struct gl_context *ctx, GLuint name, GLenum target )
 {
-   struct gl_texture_object *obj;
-   obj = _mesa_new_texture_object(ctx, name, target);
-   mach64AllocTexObj( obj );
-   return obj;
+   mach64TexObjPtr t = CALLOC_STRUCT( mach64_texture_object );
+
+   if ( t == NULL )
+      return NULL;
+
+   _mesa_initialize_texture_object( ctx, &t->base, name, target );
+   t->dirty = GL_TRUE;
+   mach64SetTexSampler( t, &t->base.Sampler );
+
+   return &t->base;
+}
+
+/* Every write to a texture image goes through here, the video memory
+ * copy is refreshed before the texture is used next.
+ */
+static void
+mach64MapTextureImage( struct gl_context *ctx, struct gl_texture_image *texImage,
+		       GLuint slice, GLuint x, GLuint y, GLuint w, GLuint h,
+		       GLbitfield mode, GLubyte **map, GLint *stride )
+{
+   if (mode & GL_MAP_WRITE_BIT) {
+      mach64_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+      MACH64_CONTEXT(ctx)->new_state |= MACH64_NEW_TEXTURE;
+   }
+
+   _swrast_map_teximage( ctx, texImage, slice, x, y, w, h, mode, map, stride );
+}
+
+static GLboolean
+mach64AllocTextureImageBuffer( struct gl_context *ctx,
+			       struct gl_texture_image *texImage )
+{
+   mach64_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+   MACH64_CONTEXT(ctx)->new_state |= MACH64_NEW_TEXTURE;
+
+   return _swrast_alloc_texture_image_buffer( ctx, texImage );
 }
 
 void mach64InitTextureFuncs( struct dd_function_table *functions )
 {
    functions->TexEnv			= mach64DDTexEnv;
    functions->ChooseTextureFormat	= mach64ChooseTextureFormat;
-   functions->TexImage1D		= mach64TexImage1D;
-   functions->TexSubImage1D		= mach64TexSubImage1D;
-   functions->TexImage2D		= mach64TexImage2D;
-   functions->TexSubImage2D		= mach64TexSubImage2D;
-   functions->TexParameter		= mach64DDTexParameter;
-   functions->BindTexture		= mach64DDBindTexture;
    functions->NewTextureObject		= mach64NewTextureObject;
    functions->DeleteTexture		= mach64DDDeleteTexture;
-   functions->IsTextureResident		= driIsTextureResident;
-
-   driInitTextureFormats();
+   functions->MapTextureImage		= mach64MapTextureImage;
+   functions->AllocTextureImageBuffer	= mach64AllocTextureImageBuffer;
+   functions->GenerateMipmap		= _mesa_generate_mipmap;
 }

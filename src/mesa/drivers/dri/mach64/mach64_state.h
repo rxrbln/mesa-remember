@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*- */
 /*
  * Copyright 2000 Gareth Hughes
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -36,12 +37,12 @@
 extern void mach64DDInitState( mach64ContextPtr mmesa );
 extern void mach64DDInitStateFuncs( struct gl_context *ctx );
 
-extern void mach64SetCliprects( struct gl_context *ctx, GLenum mode );
 extern void mach64CalcViewport( struct gl_context *ctx );
+extern void mach64UpdateDrawBuffer( struct gl_context *ctx );
 
-extern void mach64DDUpdateState( struct gl_context *ctx );
 extern void mach64DDUpdateHWState( struct gl_context *ctx );
+extern void mach64DDValidateState( struct gl_context *ctx );
 
-extern void mach64EmitHwStateLocked( mach64ContextPtr mmesa );
+extern GLboolean mach64EmitHwState( mach64ContextPtr mmesa, unsigned ndw );
 
 #endif

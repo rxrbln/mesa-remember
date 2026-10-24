@@ -4,6 +4,7 @@
  * Version:  3.5
  *
  * Copyright (C) 1999-2001  Brian Paul   All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -26,7 +27,7 @@
  *    Keith Whitwell <keithw@valinux.com>
  *
  * Adapted to Mach64 by:
- *    Jos� Fonseca <j_r_fonseca@yahoo.co.uk>
+ *    José Fonseca <j_r_fonseca@yahoo.co.uk>
  */
 
 #include "math/m_translate.h"
@@ -44,7 +45,7 @@ void TAG(translate_vertex)(struct gl_context *ctx,
    UNVIEWPORT_VARS;
    CARD32 *p = (CARD32 *)src + 10 - mmesa->vertex_size;
 
-   dst->attrib[FRAG_ATTRIB_WPOS][3] = 1.0;
+   dst->attrib[VARYING_SLOT_POS][3] = 1.0;
    
    switch ( format ) {
       case TEX1_VERTEX_FORMAT:
@@ -52,40 +53,43 @@ void TAG(translate_vertex)(struct gl_context *ctx,
 	 {
 	    float rhw = 1.0 / LE32_IN_FLOAT( p + 2 );
 	    
-	    dst->attrib[FRAG_ATTRIB_TEX1][0] = rhw*LE32_IN_FLOAT( p++ );
-	    dst->attrib[FRAG_ATTRIB_TEX1][1] = rhw*LE32_IN_FLOAT( p++ );
+	    dst->attrib[VARYING_SLOT_TEX1][0] = rhw*LE32_IN_FLOAT( p++ );
+	    dst->attrib[VARYING_SLOT_TEX1][1] = rhw*LE32_IN_FLOAT( p++ );
 	 }
 #else
-	 dst->attrib[FRAG_ATTRIB_TEX1][0] = LE32_IN_FLOAT( p++ );
-	 dst->attrib[FRAG_ATTRIB_TEX1][1] = LE32_IN_FLOAT( p++ );
+	 dst->attrib[VARYING_SLOT_TEX1][0] = LE32_IN_FLOAT( p++ );
+	 dst->attrib[VARYING_SLOT_TEX1][1] = LE32_IN_FLOAT( p++ );
 #endif
-	 dst->attrib[FRAG_ATTRIB_TEX1][3] = 1.0;
+	 dst->attrib[VARYING_SLOT_TEX1][3] = 1.0;
 	 p++;
 
+         FALLTHROUGH;
       case TEX0_VERTEX_FORMAT:
 #ifdef MACH64_PREMULT_TEXCOORDS
 	 {
 	    float rhw = 1.0 / LE32_IN_FLOAT( p + 2 );
 	    
-	    dst->attrib[FRAG_ATTRIB_TEX0][0] = rhw*LE32_IN_FLOAT( p++ );
-	    dst->attrib[FRAG_ATTRIB_TEX0][1] = rhw*LE32_IN_FLOAT( p++ );
+	    dst->attrib[VARYING_SLOT_TEX0][0] = rhw*LE32_IN_FLOAT( p++ );
+	    dst->attrib[VARYING_SLOT_TEX0][1] = rhw*LE32_IN_FLOAT( p++ );
 	 }
 #else
-	 dst->attrib[FRAG_ATTRIB_TEX0][0] = LE32_IN_FLOAT( p++ );
-	 dst->attrib[FRAG_ATTRIB_TEX0][1] = LE32_IN_FLOAT( p++ );
+	 dst->attrib[VARYING_SLOT_TEX0][0] = LE32_IN_FLOAT( p++ );
+	 dst->attrib[VARYING_SLOT_TEX0][1] = LE32_IN_FLOAT( p++ );
 #endif
-	 dst->attrib[FRAG_ATTRIB_TEX0][3] = 1.0;
-	 dst->attrib[FRAG_ATTRIB_WPOS][3] = LE32_IN_FLOAT( p++ );
+	 dst->attrib[VARYING_SLOT_TEX0][3] = 1.0;
+	 dst->attrib[VARYING_SLOT_POS][3] = LE32_IN_FLOAT( p++ );
 	
+         FALLTHROUGH;
       case NOTEX_VERTEX_FORMAT:
-	 dst->attrib[FRAG_ATTRIB_COL1][2] = UBYTE_TO_FLOAT(((GLubyte *)p)[0]);
-	 dst->attrib[FRAG_ATTRIB_COL1][1] = UBYTE_TO_FLOAT(((GLubyte *)p)[1]);
-	 dst->attrib[FRAG_ATTRIB_COL1][0] = UBYTE_TO_FLOAT(((GLubyte *)p)[2]);
-	 dst->attrib[FRAG_ATTRIB_FOGC][0] = ((GLubyte *)p)[3]; /*XXX int->float?*/
+	 dst->attrib[VARYING_SLOT_COL1][2] = UBYTE_TO_FLOAT(((GLubyte *)p)[0]);
+	 dst->attrib[VARYING_SLOT_COL1][1] = UBYTE_TO_FLOAT(((GLubyte *)p)[1]);
+	 dst->attrib[VARYING_SLOT_COL1][0] = UBYTE_TO_FLOAT(((GLubyte *)p)[2]);
+	 dst->attrib[VARYING_SLOT_FOGC][0] = UBYTE_TO_FLOAT(((GLubyte *)p)[3]);
 	 p++;
 
+         FALLTHROUGH;
       case TINY_VERTEX_FORMAT:
-	 dst->attrib[FRAG_ATTRIB_WPOS][2] = UNVIEWPORT_Z( LE32_IN( p++ ) );
+	 dst->attrib[VARYING_SLOT_POS][2] = UNVIEWPORT_Z( LE32_IN( p++ ) );
 
 	 dst->color[2] = ((GLubyte *)p)[0];
 	 dst->color[1] = ((GLubyte *)p)[1];
@@ -96,8 +100,8 @@ void TAG(translate_vertex)(struct gl_context *ctx,
 	 {
 	    GLuint xy = LE32_IN( p );
 	    
-	    dst->attrib[FRAG_ATTRIB_WPOS][0] = UNVIEWPORT_X( (GLfloat)(GLshort)( xy >> 16 ) );
-	    dst->attrib[FRAG_ATTRIB_WPOS][1] = UNVIEWPORT_Y( (GLfloat)(GLshort)( xy & 0xffff ) );
+	    dst->attrib[VARYING_SLOT_POS][0] = UNVIEWPORT_X( (GLfloat)(GLshort)( xy >> 16 ) );
+	    dst->attrib[VARYING_SLOT_POS][1] = UNVIEWPORT_Y( (GLfloat)(GLshort)( xy & 0xffff ) );
 	 }
    }
 
@@ -131,6 +135,7 @@ void TAG(print_vertex)( struct gl_context *ctx, const VERTEX *v )
 	    fprintf( stderr, "u1 %f v1 %f w1 %f\n", u, v, w );
 	 }
 
+         FALLTHROUGH;
       case TEX0_VERTEX_FORMAT:
 	 {
 	    GLfloat u, v, w;
@@ -147,6 +152,7 @@ void TAG(print_vertex)( struct gl_context *ctx, const VERTEX *v )
 	    fprintf( stderr, "u0 %f v0 %f w0 %f\n", u, v, w );
 	 }
 	
+         FALLTHROUGH;
       case NOTEX_VERTEX_FORMAT:
 	 {
 	    GLubyte r, g, b, a;
@@ -159,6 +165,7 @@ void TAG(print_vertex)( struct gl_context *ctx, const VERTEX *v )
 	    fprintf(stderr, "spec: r %d g %d b %d a %d\n", r, g, b, a);
 	 }
 
+         FALLTHROUGH;
       case TINY_VERTEX_FORMAT:
 	 {
 	    GLuint xy;
