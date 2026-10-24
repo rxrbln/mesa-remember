@@ -1,340 +1,418 @@
 /*
  * Author: Max Lingua <sunmax@libero.it>
+ *
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ * Primitive setup of the DRI2 port: the triangle register values are
+ * computed as by the experimental driver, the render functions are built
+ * from the tnl_dd templates.
  */
 
+#include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
-
-#include <sys/ioctl.h>
-
-#include "s3v_context.h"
-#include "s3v_vb.h"
-#include "s3v_tris.h"
 
 #include "main/glheader.h"
 #include "main/mtypes.h"
 #include "main/macros.h"
 #include "main/colormac.h"
+#include "main/state.h"
 
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
 #include "tnl/t_context.h"
 #include "tnl/t_pipeline.h"
+#include "tnl/t_vertex.h"
 
+#include "s3v_context.h"
+#include "s3v_ioctl.h"
+#include "s3v_tris.h"
+#include "s3v_vb.h"
+
+static void s3vRenderPrimitive( struct gl_context *ctx, GLenum prim );
 
 /***********************************************************************
- *                   Build hardware rasterization functions            *
+ *                    Triangle register setup                          *
  ***********************************************************************/
 
-#define DO_TRI			1
-#define HAVE_RGBA		1
-#define HAVE_SPEC		0
-#define HAVE_BACK_COLORS	0
-#define HAVE_HW_FLATSHADE	1
-#define VERTEX			s3vVertex
-#define TAB			rast_tab
-
-#define VERT_SET_RGBA( v, c ) \
-do { \
-	UNCLAMPED_FLOAT_TO_RGBA_CHAN( v->ub4[4], c); \
-/*	*(v->ub4[4]) = c; \ */ \
-} while (0)
-#define VERT_COPY_RGBA( v0, v1 ) v0->ui[4] = v1->ui[4]
-/*
-#define VERT_COPY_RGBA1( v0, v1 ) v0->ui[4] = v1->ui[4]
-*/
-#define VERT_SAVE_RGBA( idx )    color[idx] = v[idx]->ui[4]
-#define VERT_RESTORE_RGBA( idx ) v[idx]->ui[4] = color[idx]
-
-#define S3V_OFFSET_BIT  	0x01
-#define S3V_TWOSIDE_BIT 	0x02
-#define S3V_UNFILLED_BIT        0x04
-#define S3V_FALLBACK_BIT        0x08
-#define S3V_MAX_TRIFUNC 	0x10
-
-
-static struct {
-	tnl_points_func		points;
-	tnl_line_func		line;
-	tnl_triangle_func	triangle;
-	tnl_quad_func		quad;
-} rast_tab[S3V_MAX_TRIFUNC];
-
-#define S3V_RAST_CULL_BIT	0x01
-#define S3V_RAST_FLAT_BIT	0x02
-#define S3V_RAST_TEX_BIT	0x04
-
-static s3v_point_func s3v_point_tab[0x8];
-static s3v_line_func s3v_line_tab[0x8];
-static s3v_tri_func s3v_tri_tab[0x8];
-static s3v_quad_func s3v_quad_tab[0x8];
-
-#define IND (0)
-#define TAG(x) x
-#include "s3v_tritmp.h"
-
-#define IND (S3V_RAST_CULL_BIT)
-#define TAG(x) x##_cull
-#include "s3v_tritmp.h"
-
-#define IND (S3V_RAST_FLAT_BIT)
-#define TAG(x) x##_flat
-#include "s3v_tritmp.h"
-
-#define IND (S3V_RAST_CULL_BIT|S3V_RAST_FLAT_BIT)
-#define TAG(x) x##_cull_flat
-#include "s3v_tritmp.h"
-
-#define IND (S3V_RAST_TEX_BIT)
-#define TAG(x) x##_tex
-#include "s3v_tritmp.h"
-
-#define IND (S3V_RAST_CULL_BIT|S3V_RAST_TEX_BIT)
-#define TAG(x) x##_cull_tex
-#include "s3v_tritmp.h"
-
-#define IND (S3V_RAST_FLAT_BIT|S3V_RAST_TEX_BIT)
-#define TAG(x) x##_flat_tex
-#include "s3v_tritmp.h"
-
-#define IND (S3V_RAST_CULL_BIT|S3V_RAST_FLAT_BIT|S3V_RAST_TEX_BIT)
-#define TAG(x) x##_cull_flat_tex
-#include "s3v_tritmp.h"
-
-static void init_rast_tab( void )
+/* Saturating conversion, extreme 1/w values exceed the fixed point range */
+static inline int32_t
+s3v_fixed( double f )
 {
-	DEBUG(("*** init_rast_tab ***\n"));
-
-	s3v_init();
-	s3v_init_cull();
-	s3v_init_flat();
-	s3v_init_cull_flat();
-	s3v_init_tex();
-	s3v_init_cull_tex();
-	s3v_init_flat_tex();
-	s3v_init_cull_flat_tex();
+   if (f >= 2147483647.0)
+      return INT32_MAX;
+   if (f <= -2147483648.0)
+      return INT32_MIN;
+   return (int32_t) f;
 }
 
-/***********************************************************************
- *                    Rasterization fallback helpers                   *
- ***********************************************************************/
+/* Colors are 8.7 fixed point, two components per register */
+static inline GLuint
+s3v_pack_delta( int hi, int lo )
+{
+   return ((hi << 16) & 0xffff0000) | (lo & 0xffff);
+}
 
-
-/* This code is hit only when a mix of accelerated and unaccelerated
- * primitives are being drawn, and only for the unaccelerated
- * primitives.  
+/**
+ * Compute the register block of one triangle, see S3VIRGE_PKT_TRI.  The
+ * engine walks from the lowest vertex on screen upwards; x is 12.20,
+ * z 16.15 and the colors 8.7 fixed point.
  */
-
-#if 0
-static void 
-s3v_fallback_quad( s3vContextPtr vmesa, 
-		    const s3vVertex *v0, 
-		    const s3vVertex *v1, 
-		    const s3vVertex *v2, 
-		    const s3vVertex *v3 )
+static void
+s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
+		   s3vVertex *v2 )
 {
-   GLcontext *ctx = vmesa->glCtx;
-   SWvertex v[4];
-   s3v_translate_vertex( ctx, v0, &v[0] );
-   s3v_translate_vertex( ctx, v1, &v[1] );
-   s3v_translate_vertex( ctx, v2, &v[2] );
-   s3v_translate_vertex( ctx, v3, &v[3] );
-   DEBUG(("s3v_fallback_quad\n"));
-/*   _swrast_Quad( ctx, &v[0], &v[1], &v[2], &v[3] ); */
+   const GLboolean tex = vmesa->tri_prim != S3VIRGE_TRI_GOURAUD;
+   const GLfloat h = vmesa->draw_rb->base.Base.Height;
+   const s3vVertex *vv[3] = { v0, v1, v2 }, *v[3];
+   int64_t x[3], y[3], z[3], dx01, dy01, dx02, dy02, dx12, dy12;
+   int64_t delt01 = 0, delt02, delt12 = 0, tmp;
+   GLfloat fy[3], ydiff;
+   GLuint lr, *b;
+   int i, c[3][4];
+   int ctmp[4], cx[4] = { 0, 0, 0, 0 };
+
+   /* Sort by window y, ascending, flipped to rows below */
+   for (i = 0; i < 3; i++)
+      fy[i] = vv[i]->v.y;
+   if (fy[1] > fy[0]) {
+      if (fy[2] > fy[0]) {
+	 v[0] = vv[0];
+	 v[1] = fy[1] > fy[2] ? vv[2] : vv[1];
+	 v[2] = fy[1] > fy[2] ? vv[1] : vv[2];
+      } else {
+	 v[0] = vv[2];
+	 v[1] = vv[0];
+	 v[2] = vv[1];
+      }
+   } else {
+      if (fy[2] > fy[0]) {
+	 v[0] = vv[1];
+	 v[1] = vv[0];
+	 v[2] = vv[2];
+      } else {
+	 v[0] = fy[2] > fy[1] ? vv[1] : vv[2];
+	 v[1] = fy[2] > fy[1] ? vv[2] : vv[1];
+	 v[2] = vv[0];
+      }
+   }
+
+   for (i = 0; i < 3; i++) {
+      x[i] = s3v_fixed( v[i]->v.x * 1024.0 * 1024.0 );
+      fy[i] = h - v[i]->v.y;
+      y[i] = (int) fy[i];
+      z[i] = s3v_fixed( v[i]->v.z * 65535.0 * 32768.0 );
+   }
+
+   dy02 = y[0] - y[2];
+   if (dy02 == 0)
+      return;
+
+   ydiff = fy[0] - (GLfloat) y[0];
+   dx12 = x[2] - x[1];
+   dy12 = y[1] - y[2];
+   dx01 = x[1] - x[0];
+   dy01 = y[0] - y[1];
+   dx02 = x[2] - x[0];
+
+   if (dy01)
+      delt01 = dx01 / dy01;
+   if (dy12)
+      delt12 = dx12 / dy12;
+   delt02 = dx02 / dy02;
+
+   /* Width at the middle vertex, the sign selects the scan direction */
+   tmp = x[1] - (dy01 * delt02 + x[0]);
+   if (tmp > 0) {
+      lr = 0x80000000;
+   } else {
+      tmp = -tmp;
+      lr = 0;
+   }
+   tmp >>= 20;
+
+   b = s3vAllocVerts( vmesa, vmesa->tri_prim,
+		      tex ? S3VIRGE_TRI_TEX_DWORDS : S3VIRGE_TRI_GOURAUD_DWORDS );
+
+   if (tex) {
+      const GLboolean has_st = vmesa->vertex_size > 5;
+      const int size = 1 << vmesa->tex_level;
+      GLfloat ru[3], rv[3], rw[3];
+      int u[3], tv[3], baseu, basev;
+      int64_t deltuy, deltvy, deltwy, deltux = 0, deltvx = 0, deltwx = 0;
+
+      for (i = 0; i < 3; i++) {
+	 u[i] = has_st ? s3v_fixed( v[i]->v.s * vmesa->tex_scale_s * 256.0 ) : 0;
+	 tv[i] = has_st ? s3v_fixed( v[i]->v.t * vmesa->tex_scale_t * 256.0 ) : 0;
+	 rw[i] = 512.0f * v[i]->v.w;
+      }
+
+      baseu = MIN3( u[0], u[1], u[2] );
+      basev = MIN3( tv[0], tv[1], tv[2] );
+
+      for (i = 0; i < 3; i++) {
+	 ru[i] = (u[i] - baseu) * rw[i];
+	 rv[i] = (tv[i] - basev) * rw[i];
+      }
+
+      /* Texel offset of the triangle inside the wrap period */
+      while (baseu < 0)
+	 baseu += size << 8;
+      while (basev < 0)
+	 basev += size << 8;
+
+      if (!(baseu & 0xff))
+	 baseu >>= 8;
+      else
+	 baseu = (baseu >> 8) + 1;
+
+      if ((basev & 0x80) || !(basev & 0xff))
+	 basev >>= 8;
+      else
+	 basev = (basev >> 8) - 1;
+
+      deltuy = s3v_fixed( (ru[2] - ru[0]) / dy02 );
+      deltvy = s3v_fixed( (rv[2] - rv[0]) / dy02 );
+      for (i = 0; i < 3; i++)
+	 rw[i] *= 1024.0f * 512.0f;
+      deltwy = s3v_fixed( (rw[2] - rw[0]) / dy02 );
+      if (tmp) {
+	 deltux = s3v_fixed( (ru[1] - (dy01 * deltuy + ru[0])) / tmp );
+	 deltvx = s3v_fixed( (rv[1] - (dy01 * deltvy + rv[0])) / tmp );
+	 deltwx = s3v_fixed( (rw[1] - (dy01 * deltwy + rw[0])) / tmp );
+      }
+
+      /* BASEU high bits as set by the experimental driver */
+      *b++ = (basev << (16 - vmesa->tex_level)) & 0xffff;
+      *b++ = 0xa0000000 | ((baseu << (16 - vmesa->tex_level)) & 0xffff);
+      *b++ = deltwx;
+      *b++ = deltwy;
+      *b++ = s3v_fixed( deltwy * ydiff + rw[0] );
+      *b++ = 0;			/* no mip level selection */
+      *b++ = deltvx;
+      *b++ = deltux;
+      *b++ = 0;
+      *b++ = deltvy;
+      *b++ = deltuy;
+      *b++ = 0;
+      *b++ = s3v_fixed( deltvy * ydiff + rv[0] );
+      *b++ = s3v_fixed( deltuy * ydiff + ru[0] );
+   }
+
+   /* Colors in A R G B order of the register pairs */
+   for (i = 0; i < 3; i++) {
+      c[i][0] = v[i]->v.color[3];
+      c[i][1] = v[i]->v.color[0];
+      c[i][2] = v[i]->v.color[1];
+      c[i][3] = v[i]->v.color[2];
+   }
+   for (i = 0; i < 4; i++) {
+      ctmp[i] = ((c[2][i] - c[0][i]) << 7) / dy02;
+      if (tmp)
+	 cx[i] = ((c[1][i] << 7) - (dy01 * ctmp[i] + (c[0][i] << 7))) / tmp;
+   }
+
+   *b++ = s3v_pack_delta( cx[2], cx[3] );		/* GBX */
+   *b++ = s3v_pack_delta( cx[0], cx[1] );		/* ARX */
+   *b++ = s3v_pack_delta( ctmp[2], ctmp[3] );		/* GBY */
+   *b++ = s3v_pack_delta( ctmp[0], ctmp[1] );		/* ARY */
+   *b++ = (((int) (ydiff * ctmp[2] + (c[0][2] << 7)) << 16) & 0x7fff0000) |
+	  ((int) (ydiff * ctmp[3] + (c[0][3] << 7)) & 0x7fff);
+   *b++ = (((int) (ydiff * ctmp[0] + (c[0][0] << 7)) << 16) & 0x7fff0000) |
+	  ((int) (ydiff * ctmp[1] + (c[0][1] << 7)) & 0x7fff);
+
+   {
+      const int64_t deltzy = (z[2] - z[0]) / dy02;
+      const int64_t deltzx = tmp ? (z[1] - (dy01 * deltzy + z[0])) / tmp : 0;
+
+      *b++ = deltzx;
+      *b++ = deltzy;
+      *b++ = s3v_fixed( deltzy * ydiff + z[0] );
+   }
+   *b++ = delt12;
+   *b++ = s3v_fixed( x[1] + (fy[1] - (GLfloat) y[1]) * delt12 );
+   *b++ = delt01;
+   *b++ = s3v_fixed( x[0] + ydiff * delt01 );
+   *b++ = delt02;
+   *b++ = s3v_fixed( x[0] + ydiff * delt02 );
+   *b++ = y[0];
+   *b = ((dy01 & 0x7ff) << 16) | (dy12 & 0x7ff) | lr;
 }
 
-static void 
-s3v_fallback_tri( s3vContextPtr vmesa, 
-		    const s3vVertex *v0, 
-		    const s3vVertex *v1, 
-		    const s3vVertex *v2 )
+static inline void
+s3v_draw_quad( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
+	       s3vVertex *v2, s3vVertex *v3 )
 {
-   GLcontext *ctx = vmesa->glCtx;
-   SWvertex v[3];
-   s3v_translate_vertex( ctx, v0, &v[0] );
-   s3v_translate_vertex( ctx, v1, &v[1] );
-   s3v_translate_vertex( ctx, v2, &v[2] );
-   DEBUG(("s3v_fallback_tri\n"));
-/*   _swrast_Triangle( ctx, &v[0], &v[1], &v[2] ); */
+   s3v_draw_triangle( vmesa, v0, v1, v3 );
+   s3v_draw_triangle( vmesa, v1, v2, v3 );
+}
+
+static inline void
+s3v_offset_vertex( s3vVertex *dst, const s3vVertex *src, GLfloat dx,
+		   GLfloat dy )
+{
+   *dst = *src;
+   dst->v.x += dx;
+   dst->v.y += dy;
+}
+
+/* Points and lines are drawn as quads, the engine line mode is not used */
+static void
+s3v_draw_point( s3vContextPtr vmesa, s3vVertex *tmp )
+{
+   const GLfloat sz = 0.5 * CLAMP(vmesa->glCtx.Point.Size,
+				  vmesa->glCtx.Const.MinPointSize,
+				  vmesa->glCtx.Const.MaxPointSize);
+   s3vVertex q[4];
+
+   s3v_offset_vertex( &q[0], tmp, -sz, -sz );
+   s3v_offset_vertex( &q[1], tmp, sz, -sz );
+   s3v_offset_vertex( &q[2], tmp, sz, sz );
+   s3v_offset_vertex( &q[3], tmp, -sz, sz );
+   s3v_draw_quad( vmesa, &q[0], &q[1], &q[2], &q[3] );
 }
 
 static void
-s3v_fallback_line( s3vContextPtr vmesa,
-		     const s3vVertex *v0,
-		     const s3vVertex *v1 )
+s3v_draw_line( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1 )
 {
-   GLcontext *ctx = vmesa->glCtx;
-   SWvertex v[2];
-   s3v_translate_vertex( ctx, v0, &v[0] );
-   s3v_translate_vertex( ctx, v1, &v[1] );
-   DEBUG(("s3v_fallback_line\n"));
-   _swrast_Line( ctx, &v[0], &v[1] );
+   const GLfloat width = CLAMP(vmesa->glCtx.Line.Width,
+			       vmesa->glCtx.Const.MinLineWidth,
+			       vmesa->glCtx.Const.MaxLineWidth);
+   GLfloat dx = v0->v.x - v1->v.x, dy = v0->v.y - v1->v.y;
+   GLfloat ix = width * 0.5f, iy = 0;
+   s3vVertex q[4];
+
+   if (dx * dx > dy * dy) {
+      iy = ix;
+      ix = 0;
+   }
+
+   s3v_offset_vertex( &q[0], v0, -ix, -iy );
+   s3v_offset_vertex( &q[1], v1, -ix, -iy );
+   s3v_offset_vertex( &q[2], v1, ix, iy );
+   s3v_offset_vertex( &q[3], v0, ix, iy );
+   s3v_draw_quad( vmesa, &q[0], &q[1], &q[2], &q[3] );
 }
-
-/*
-static void 
-s3v_fallback_point( s3vContextPtr vmesa, 
-		      const s3vVertex *v0 )
-{
-   GLcontext *ctx = vmesa->glCtx;
-   SWvertex v[1];
-   s3v_translate_vertex( ctx, v0, &v[0] );
-   _swrast_Point( ctx, &v[0] );
-}
-*/
-#endif
-
-/***********************************************************************
- *                    Choose rasterization functions                   *
- ***********************************************************************/
-
-#define _S3V_NEW_RASTER_STATE 	(_NEW_FOG | \
-				 _NEW_TEXTURE | \
-				 _DD_NEW_TRI_SMOOTH | \
-				 _DD_NEW_LINE_SMOOTH | \
-				 _DD_NEW_POINT_SMOOTH | \
-				 _DD_NEW_TRI_STIPPLE | \
-				 _DD_NEW_LINE_STIPPLE)
-
-#define LINE_FALLBACK (0)
-#define TRI_FALLBACK (0)
-
-static void s3v_nodraw_triangle(GLcontext *ctx, s3vVertex *v0,
-                                s3vVertex *v1, s3vVertex *v2)
-{
-	(void) (ctx && v0 && v1 && v2);
-}
-
-static void s3v_nodraw_quad(GLcontext *ctx,
-                            s3vVertex *v0, s3vVertex *v1,
-                            s3vVertex *v2, s3vVertex *v3)
-{
-	(void) (ctx && v0 && v1 && v2 && v3);
-}
-
-void s3vChooseRasterState(GLcontext *ctx);
-
-void s3vChooseRasterState(GLcontext *ctx)
-{
-	s3vContextPtr vmesa = S3V_CONTEXT(ctx);
-	GLuint flags = ctx->_TriangleCaps;
-	GLuint ind = 0;
-
-	DEBUG(("*** s3vChooseRasterState ***\n"));
-
-	if (ctx->Polygon.CullFlag) {
-		if (ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK) {
-			vmesa->draw_tri = (s3v_tri_func)s3v_nodraw_triangle;
-			vmesa->draw_quad = (s3v_quad_func)s3v_nodraw_quad;
-			return;
-		}
-		ind |= S3V_RAST_CULL_BIT;
-		/* s3v_update_cullsign(ctx); */
-	} /* else vmesa->backface_sign = 0; */
-
-	if ( flags & DD_FLATSHADE )
-		ind |= S3V_RAST_FLAT_BIT;
-
-	if ( ctx->Texture.Unit[0]._ReallyEnabled ) {
-		ind |= S3V_RAST_TEX_BIT;
-	}
-
-	DEBUG(("ind = %i\n", ind));
-
-	vmesa->draw_line = s3v_line_tab[ind];
-	vmesa->draw_tri = s3v_tri_tab[ind];
-	vmesa->draw_quad = s3v_quad_tab[ind];
-	vmesa->draw_point = s3v_point_tab[ind];
-
-#if 0
-	/* Hook in fallbacks for specific primitives.  CURRENTLY DISABLED
-	 */
-	
-	if (flags & LINE_FALLBACK) 
-		vmesa->draw_line = s3v_fallback_line;
-	 
-	if (flags & TRI_FALLBACK) {
-		DEBUG(("TRI_FALLBACK\n"));
-		vmesa->draw_tri = s3v_fallback_tri;
-		vmesa->draw_quad = s3v_fallback_quad;
-	}
-#endif
-}
-
-
-
 
 /***********************************************************************
  *          Macros for t_dd_tritmp.h to draw basic primitives          *
  ***********************************************************************/
 
-#define TRI( v0, v1, v2 ) \
-do { \
-	/*
-	if (DO_FALLBACK) \
-		vmesa->draw_tri( vmesa, v0, v1, v2 ); \
-	else */ \
-   	DEBUG(("TRI: max was here\n")); /* \
-	s3v_draw_tex_triangle( vmesa, v0, v1, v2 ); */ \
-	vmesa->draw_tri( vmesa, v0, v1, v2 ); \
+#define TRI( a, b, c )				\
+do {						\
+   if (DO_FALLBACK)				\
+      vmesa->draw_tri( vmesa, a, b, c );	\
+   else						\
+      s3v_draw_triangle( vmesa, a, b, c );	\
 } while (0)
 
-#define QUAD( v0, v1, v2, v3 ) \
-do { \
-	DEBUG(("QUAD: max was here\n")); \
-	vmesa->draw_quad( vmesa, v0, v1, v2, v3 ); \
+#define QUAD( a, b, c, d )			\
+do {						\
+   if (DO_FALLBACK) {				\
+      vmesa->draw_tri( vmesa, a, b, d );	\
+      vmesa->draw_tri( vmesa, b, c, d );	\
+   } else {					\
+      s3v_draw_quad( vmesa, a, b, c, d );	\
+   }						\
 } while (0)
 
-#define LINE( v0, v1 ) \
-do { \
-	DEBUG(("LINE: max was here\n")); \
-	vmesa->draw_line( vmesa, v0, v1 ); \
+#define LINE( v0, v1 )				\
+do {						\
+   if (DO_FALLBACK)				\
+      vmesa->draw_line( vmesa, v0, v1 );	\
+   else						\
+      s3v_draw_line( vmesa, v0, v1 );		\
 } while (0)
 
-#define POINT( v0 ) \
-do { \
-	vmesa->draw_point( vmesa, v0 ); \
+#define POINT( v0 )				\
+do {						\
+   if (DO_FALLBACK)				\
+      vmesa->draw_point( vmesa, v0 );		\
+   else						\
+      s3v_draw_point( vmesa, v0 );		\
 } while (0)
 
+
+/***********************************************************************
+ *              Fallback to swrast for basic primitives                *
+ ***********************************************************************/
+
+static void
+s3v_fallback_tri( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
+		  s3vVertex *v2 )
+{
+   struct gl_context *ctx = &vmesa->glCtx;
+   SWvertex v[3];
+
+   FLUSH_BATCH( vmesa );
+   _swsetup_Translate( ctx, v0, &v[0] );
+   _swsetup_Translate( ctx, v1, &v[1] );
+   _swsetup_Translate( ctx, v2, &v[2] );
+   _swrast_render_start( ctx );
+   _swrast_Triangle( ctx, &v[0], &v[1], &v[2] );
+   _swrast_render_finish( ctx );
+}
+
+static void
+s3v_fallback_line( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1 )
+{
+   struct gl_context *ctx = &vmesa->glCtx;
+   SWvertex v[2];
+
+   FLUSH_BATCH( vmesa );
+   _swsetup_Translate( ctx, v0, &v[0] );
+   _swsetup_Translate( ctx, v1, &v[1] );
+   _swrast_render_start( ctx );
+   _swrast_Line( ctx, &v[0], &v[1] );
+   _swrast_render_finish( ctx );
+}
+
+static void
+s3v_fallback_point( s3vContextPtr vmesa, s3vVertex *v0 )
+{
+   struct gl_context *ctx = &vmesa->glCtx;
+   SWvertex v[1];
+
+   FLUSH_BATCH( vmesa );
+   _swsetup_Translate( ctx, v0, &v[0] );
+   _swrast_render_start( ctx );
+   _swrast_Point( ctx, &v[0] );
+   _swrast_render_finish( ctx );
+}
 
 /***********************************************************************
  *              Build render functions from dd templates               *
  ***********************************************************************/
 
-/*
-#define S3V_OFFSET_BIT 	0x01
-#define S3V_TWOSIDE_BIT	0x02
-#define S3V_UNFILLED_BIT	0x04
-#define S3V_FALLBACK_BIT	0x08
-#define S3V_MAX_TRIFUNC	0x10
-
+#define S3V_UNFILLED_BIT	0x1
+#define S3V_OFFSET_BIT		0x2
+#define S3V_TWOSIDE_BIT		0x4
+#define S3V_FLAT_BIT		0x8
+#define S3V_FALLBACK_BIT	0x10
+#define S3V_MAX_TRIFUNC		0x20
 
 static struct {
-   points_func		points;
-   line_func		line;
-   triangle_func	triangle;
-   quad_func		quad;
+   tnl_points_func	points;
+   tnl_line_func	line;
+   tnl_triangle_func	triangle;
+   tnl_quad_func	quad;
 } rast_tab[S3V_MAX_TRIFUNC];
-*/
 
-#define DO_FALLBACK  (IND & S3V_FALLBACK_BIT)
-#define DO_OFFSET    (IND & S3V_OFFSET_BIT)
-#define DO_UNFILLED  (IND & S3V_UNFILLED_BIT)
-#define DO_TWOSIDE   (IND & S3V_TWOSIDE_BIT)
-#define DO_FLAT      0
+#define DO_FALLBACK (IND & S3V_FALLBACK_BIT)
+#define DO_OFFSET   (IND & S3V_OFFSET_BIT)
+#define DO_UNFILLED (IND & S3V_UNFILLED_BIT)
+#define DO_TWOSIDE  (IND & S3V_TWOSIDE_BIT)
+#define DO_FLAT     (IND & S3V_FLAT_BIT)
 #define DO_TRI       1
 #define DO_QUAD      1
 #define DO_LINE      1
 #define DO_POINTS    1
 #define DO_FULL_QUAD 1
 
-#define HAVE_RGBA         1
-#define HAVE_SPEC         0
 #define HAVE_BACK_COLORS  0
-#define HAVE_HW_FLATSHADE 1
-#define VERTEX            s3vVertex
-#define TAB               rast_tab
+#define HAVE_SPEC         0
+#define HAVE_HW_FLATSHADE 0
+#define VERTEX s3vVertex
+#define TAB rast_tab
 
 #define DEPTH_SCALE 1.0
 #define UNFILLED_TRI unfilled_tri
@@ -343,57 +421,35 @@ static struct {
 #define VERT_Y(_v) _v->v.y
 #define VERT_Z(_v) _v->v.z
 #define AREA_IS_CCW( a ) (a > 0)
-#define GET_VERTEX(e) (vmesa->verts + (e<<vmesa->vertex_stride_shift))
+#define GET_VERTEX(e) ((s3vVertex *) (vmesa->verts + \
+				      (e * vmesa->vertex_size * sizeof(int))))
 
-#if 0
-#define VERT_SET_RGBA( v, c ) \
-do { \
-/*    UNCLAMPED_FLOAT_TO_RGBA_CHAN( v->ub4[4], c) */ \
+#define VERT_SET_RGBA( vtx, c )					\
+do {								\
+   UNCLAMPED_FLOAT_TO_UBYTE((vtx)->v.color[0], (c)[0]);		\
+   UNCLAMPED_FLOAT_TO_UBYTE((vtx)->v.color[1], (c)[1]);		\
+   UNCLAMPED_FLOAT_TO_UBYTE((vtx)->v.color[2], (c)[2]);		\
+   UNCLAMPED_FLOAT_TO_UBYTE((vtx)->v.color[3], (c)[3]);		\
 } while (0)
 
 #define VERT_COPY_RGBA( v0, v1 ) v0->ui[4] = v1->ui[4]
-/*
-#define VERT_COPY_RGBA1( v0, v1 ) v0->ui[4] = v1->ui[4]
-*/
 #define VERT_SAVE_RGBA( idx )    color[idx] = v[idx]->ui[4]
-#define VERT_RESTORE_RGBA( idx ) v[idx]->ui[4] = color[idx]   
-#endif
+#define VERT_RESTORE_RGBA( idx ) v[idx]->ui[4] = color[idx]
 
-#define LOCAL_VARS(n) \
-	s3vContextPtr vmesa = S3V_CONTEXT(ctx); \
-	GLuint color[n]; \
-	(void) color;
-
+#define LOCAL_VARS(n)					\
+   s3vContextPtr vmesa = S3V_CONTEXT(ctx);		\
+   GLuint color[n] = { 0 };				\
+   (void) color;
 
 /***********************************************************************
- *                Helpers for rendering unfilled primitives            *
+ *            Functions to draw basic unfilled primitives              *
  ***********************************************************************/
 
-static const GLuint hw_prim[GL_POLYGON+1] = {
-	PrimType_Points,
-	PrimType_Lines,
-	PrimType_Lines,
-	PrimType_Lines,
-	PrimType_Triangles,
-	PrimType_Triangles,
-	PrimType_Triangles,
-	PrimType_Triangles,
-	PrimType_Triangles,
-	PrimType_Triangles
-};
-
-static void s3vResetLineStipple( GLcontext *ctx );
-static void s3vRasterPrimitive( GLcontext *ctx, GLuint hwprim );
-static void s3vRenderPrimitive( GLcontext *ctx, GLenum prim );
-/*
-extern static void s3v_lines_emit(GLcontext *ctx, GLuint start, GLuint end);
-extern static void s3v_tris_emit(GLcontext *ctx, GLuint start, GLuint end);
-*/
-#define RASTERIZE(x) if (vmesa->hw_primitive != hw_prim[x]) \
-                        s3vRasterPrimitive( ctx, hw_prim[x] )
+#define RASTERIZE(x) if (vmesa->raster_primitive != x) \
+                        s3vRasterPrimitive( ctx, x )
 #define RENDER_PRIMITIVE vmesa->render_primitive
-#define TAG(x) x
 #define IND S3V_FALLBACK_BIT
+#define TAG(x) x
 #include "tnl_dd/t_dd_unfilled.h"
 #undef IND
 
@@ -433,142 +489,276 @@ extern static void s3v_tris_emit(GLcontext *ctx, GLuint start, GLuint end);
 #define TAG(x) x##_twoside_offset_unfilled
 #include "tnl_dd/t_dd_tritmp.h"
 
+#define IND (S3V_FALLBACK_BIT)
+#define TAG(x) x##_fallback
+#include "tnl_dd/t_dd_tritmp.h"
 
-static void init_render_tab( void )
+#define IND (S3V_OFFSET_BIT|S3V_FALLBACK_BIT)
+#define TAG(x) x##_offset_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_TWOSIDE_BIT|S3V_FALLBACK_BIT)
+#define TAG(x) x##_twoside_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_TWOSIDE_BIT|S3V_OFFSET_BIT|S3V_FALLBACK_BIT)
+#define TAG(x) x##_twoside_offset_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_UNFILLED_BIT|S3V_FALLBACK_BIT)
+#define TAG(x) x##_unfilled_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_OFFSET_BIT|S3V_UNFILLED_BIT|S3V_FALLBACK_BIT)
+#define TAG(x) x##_offset_unfilled_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_TWOSIDE_BIT|S3V_UNFILLED_BIT|S3V_FALLBACK_BIT)
+#define TAG(x) x##_twoside_unfilled_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_TWOSIDE_BIT|S3V_OFFSET_BIT|S3V_UNFILLED_BIT| \
+	     S3V_FALLBACK_BIT)
+#define TAG(x) x##_twoside_offset_unfilled_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+
+/* Flat shaded versions
+ */
+#define IND (S3V_FLAT_BIT)
+#define TAG(x) x##_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_OFFSET_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_offset_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_TWOSIDE_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_twoside_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_TWOSIDE_BIT|S3V_OFFSET_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_twoside_offset_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_UNFILLED_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_unfilled_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_OFFSET_BIT|S3V_UNFILLED_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_offset_unfilled_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_TWOSIDE_BIT|S3V_UNFILLED_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_twoside_unfilled_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_TWOSIDE_BIT|S3V_OFFSET_BIT|S3V_UNFILLED_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_twoside_offset_unfilled_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_FALLBACK_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_OFFSET_BIT|S3V_FALLBACK_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_offset_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_TWOSIDE_BIT|S3V_FALLBACK_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_twoside_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_TWOSIDE_BIT|S3V_OFFSET_BIT|S3V_FALLBACK_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_twoside_offset_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_UNFILLED_BIT|S3V_FALLBACK_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_unfilled_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_OFFSET_BIT|S3V_UNFILLED_BIT|S3V_FALLBACK_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_offset_unfilled_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_TWOSIDE_BIT|S3V_UNFILLED_BIT|S3V_FALLBACK_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_twoside_unfilled_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (S3V_TWOSIDE_BIT|S3V_OFFSET_BIT|S3V_UNFILLED_BIT| \
+	     S3V_FALLBACK_BIT|S3V_FLAT_BIT)
+#define TAG(x) x##_twoside_offset_unfilled_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+
+static void init_rast_tab( void )
 {
-	DEBUG(("*** init_render_tab ***\n"));
+   init();
+   init_offset();
+   init_twoside();
+   init_twoside_offset();
+   init_unfilled();
+   init_offset_unfilled();
+   init_twoside_unfilled();
+   init_twoside_offset_unfilled();
+   init_fallback();
+   init_offset_fallback();
+   init_twoside_fallback();
+   init_twoside_offset_fallback();
+   init_unfilled_fallback();
+   init_offset_unfilled_fallback();
+   init_twoside_unfilled_fallback();
+   init_twoside_offset_unfilled_fallback();
 
-	init();
-	init_offset();
-	init_twoside();
-	init_twoside_offset();
-	init_unfilled();
-	init_offset_unfilled();
-	init_twoside_unfilled();
-	init_twoside_offset_unfilled();
+   init_flat();
+   init_offset_flat();
+   init_twoside_flat();
+   init_twoside_offset_flat();
+   init_unfilled_flat();
+   init_offset_unfilled_flat();
+   init_twoside_unfilled_flat();
+   init_twoside_offset_unfilled_flat();
+   init_fallback_flat();
+   init_offset_fallback_flat();
+   init_twoside_fallback_flat();
+   init_twoside_offset_fallback_flat();
+   init_unfilled_fallback_flat();
+   init_offset_unfilled_fallback_flat();
+   init_twoside_unfilled_fallback_flat();
+   init_twoside_offset_unfilled_fallback_flat();
 }
 
-
 /**********************************************************************/
-/*               Render unclipped begin/end objects                   */
+/*                 Render whole begin/end objects                     */
 /**********************************************************************/
 
-#define VERT(x) (s3vVertex *)(s3vverts + (x << shift))
-
-#define RENDER_POINTS( start, count ) \
-	DEBUG(("RENDER_POINTS...(ok)\n")); \
-	for ( ; start < count ; start++) \
-		vmesa->draw_line( vmesa, VERT(start), VERT(start) )
-	/*      vmesa->draw_point( vmesa, VERT(start) ) */
-
+#define VERT(x) (s3vVertex *)(vertptr + ((x)*vertex_size*sizeof(int)))
+#define RENDER_POINTS( start, count )		\
+   for ( ; start < count ; start++)		\
+      s3v_draw_point( vmesa, VERT(ELT(start)) );
 #define RENDER_LINE( v0, v1 ) \
-	/* DEBUG(("RENDER_LINE...(ok)\n")); \ */ \
-	vmesa->draw_line( vmesa, VERT(v0), VERT(v1) ); \
-	DEBUG(("RENDER_LINE...(ok)\n"))
-
+   s3v_draw_line( vmesa, VERT(v0), VERT(v1) )
 #define RENDER_TRI( v0, v1, v2 )  \
-	DEBUG(("RENDER_TRI...(ok)\n")); \
-	vmesa->draw_tri( vmesa, VERT(v0), VERT(v1), VERT(v2) )
-
+   s3v_draw_triangle( vmesa, VERT(v0), VERT(v1), VERT(v2) )
 #define RENDER_QUAD( v0, v1, v2, v3 ) \
-	DEBUG(("RENDER_QUAD...(ok)\n")); \
-	/* s3v_draw_quad( vmesa, VERT(v0), VERT(v1), VERT(v2),VERT(v3) ) */\
-	/* s3v_draw_triangle( vmesa, VERT(v0), VERT(v1), VERT(v2) ); \
-	s3v_draw_triangle( vmesa, VERT(v0), VERT(v2), VERT(v3) ) */ \
-	vmesa->draw_quad( vmesa, VERT(v0), VERT(v1), VERT(v2), VERT(v3) ) 
-	
-#define INIT(x) s3vRenderPrimitive( ctx, x );
+   s3v_draw_quad( vmesa, VERT(v0), VERT(v1), VERT(v2), VERT(v3) )
+#define INIT(x) s3vRenderPrimitive( ctx, x )
 #undef LOCAL_VARS
 #define LOCAL_VARS						\
-   s3vContextPtr vmesa = S3V_CONTEXT(ctx);		\
-   const GLuint shift = vmesa->vertex_stride_shift;		\
-   const char *s3vverts = (char *)vmesa->verts;		\
-   const GLboolean stipple = ctx->Line.StippleFlag;		\
-   (void) stipple;
-#define RESET_STIPPLE	if ( stipple ) s3vResetLineStipple( ctx );
+    s3vContextPtr vmesa = S3V_CONTEXT(ctx);			\
+    GLubyte *vertptr = (GLubyte *)vmesa->verts;			\
+    const GLuint vertex_size = vmesa->vertex_size;		\
+    const GLuint * const elt = TNL_CONTEXT(ctx)->vb.Elts;	\
+    (void) elt;
+#define RESET_STIPPLE
 #define RESET_OCCLUSION
 #define PRESERVE_VB_DEFS
-#define ELT(x) (x)
+#define ELT(x) x
 #define TAG(x) s3v_##x##_verts
-#include "tnl_dd/t_dd_rendertmp.h"
+#include "tnl/t_vb_rendertmp.h"
+#undef ELT
+#undef TAG
+#define TAG(x) s3v_##x##_elts
+#define ELT(x) elt[x]
+#include "tnl/t_vb_rendertmp.h"
 
 
 /**********************************************************************/
 /*                   Render clipped primitives                        */
 /**********************************************************************/
 
-static void s3vRenderClippedPoly( GLcontext *ctx, const GLuint *elts, 
-				   GLuint n )
+static void s3vRenderClippedPoly( struct gl_context *ctx, const GLuint *elts,
+				  GLuint n )
 {
-	s3vContextPtr vmesa = S3V_CONTEXT(ctx);
-	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
-	TNLcontext *tnl = TNL_CONTEXT(ctx);
-	GLuint prim = vmesa->render_primitive;
-
-	DEBUG(("I AM in: s3vRenderClippedPoly\n"));
-
-	/* Render the new vertices as an unclipped polygon. 
-	 */
-	if (1)
-	{
-	GLuint *tmp = VB->Elts;
-	VB->Elts = (GLuint *)elts;
-	tnl->Driver.Render.PrimTabElts[GL_POLYGON]
-		( ctx, 0, n, PRIM_BEGIN|PRIM_END );
-
-	VB->Elts = tmp;
-	}
-
-	/* Restore the render primitive
-	 */
-#if 1
-	if (prim != GL_POLYGON) {
-		DEBUG(("and prim != GL_POLYGON\n"));
-		tnl->Driver.Render.PrimitiveNotify( ctx, prim );
-	}
-	
-#endif
-}
-
-static void s3vRenderClippedLine( GLcontext *ctx, GLuint ii, GLuint jj )
-{
+   s3vContextPtr vmesa = S3V_CONTEXT(ctx);
    TNLcontext *tnl = TNL_CONTEXT(ctx);
-   /*tnl->Driver.LineFunc = s3v_line_tab[2];*/ /* _swsetup_Line; */
+   GLuint prim = vmesa->render_primitive;
 
-   DEBUG(("I AM in: s3vRenderClippedLine\n"));
-   tnl->Driver.Render.Line( ctx, ii, jj );
+   /* Render the new vertices as an unclipped polygon. */
+   _tnl_RenderClippedPolygon( ctx, elts, n );
+
+   /* Restore the render primitive */
+   if (prim != GL_POLYGON)
+      tnl->Driver.Render.PrimitiveNotify( ctx, prim );
 }
 
+static void s3vFastRenderClippedPoly( struct gl_context *ctx,
+				      const GLuint *elts, GLuint n )
+{
+   s3vContextPtr vmesa = S3V_CONTEXT( ctx );
+   GLubyte *vertptr = (GLubyte *)vmesa->verts;
+   const GLuint vertex_size = vmesa->vertex_size;
+   s3vVertex *start = VERT(elts[0]);
+   GLuint i;
+
+   for (i = 2 ; i < n ; i++)
+      s3v_draw_triangle( vmesa, VERT(elts[i-1]), VERT(elts[i]), start );
+}
 
 /**********************************************************************/
 /*                    Choose render functions                         */
 /**********************************************************************/
 
+#define DD_FLATSHADE         (1 << 0)
+#define DD_TRI_LIGHT_TWOSIDE (1 << 1)
+#define DD_TRI_UNFILLED      (1 << 2)
+#define DD_TRI_SMOOTH        (1 << 3)
+#define DD_TRI_STIPPLE       (1 << 4)
+#define DD_TRI_OFFSET        (1 << 5)
+#define DD_LINE_SMOOTH       (1 << 6)
+#define DD_LINE_STIPPLE      (1 << 7)
+#define DD_POINT_SMOOTH      (1 << 8)
 
+#define POINT_FALLBACK (DD_POINT_SMOOTH)
+#define LINE_FALLBACK (DD_LINE_SMOOTH | DD_LINE_STIPPLE)
+#define TRI_FALLBACK (DD_TRI_SMOOTH | DD_TRI_STIPPLE)
+#define ANY_FALLBACK_FLAGS (POINT_FALLBACK|LINE_FALLBACK|TRI_FALLBACK)
+#define ANY_RASTER_FLAGS (DD_FLATSHADE|DD_TRI_LIGHT_TWOSIDE|DD_TRI_OFFSET| \
+                          DD_TRI_UNFILLED)
 
-#define _S3V_NEW_RENDERSTATE (_DD_NEW_TRI_UNFILLED |		\
-			       _DD_NEW_TRI_LIGHT_TWOSIDE |	\
-			       _DD_NEW_TRI_OFFSET)
-
-#define ANY_RASTER_FLAGS (DD_TRI_LIGHT_TWOSIDE|DD_TRI_OFFSET|DD_TRI_UNFILLED)
-
-static void s3vChooseRenderState(GLcontext *ctx)
+void s3vChooseRenderState( struct gl_context *ctx )
 {
-   s3vContextPtr vmesa = S3V_CONTEXT(ctx);
    TNLcontext *tnl = TNL_CONTEXT(ctx);
-   GLuint flags = ctx->_TriangleCaps;
+   s3vContextPtr vmesa = S3V_CONTEXT(ctx);
+   /* The engine does not cull, the unfilled templates do */
+   GLuint flags =
+      ((ctx->Light.ShadeModel == GL_FLAT) ? DD_FLATSHADE : 0) |
+      ((ctx->Light.Enabled &&
+        ctx->Light.Model.TwoSide) ? DD_TRI_LIGHT_TWOSIDE : 0) |
+      ((ctx->Polygon.FrontMode != GL_FILL ||
+        ctx->Polygon.BackMode != GL_FILL ||
+	ctx->Polygon.CullFlag) ? DD_TRI_UNFILLED : 0) |
+      (ctx->Polygon.SmoothFlag ? DD_TRI_SMOOTH : 0) |
+      (ctx->Polygon.StippleFlag ? DD_TRI_STIPPLE : 0) |
+      ((ctx->Polygon.OffsetPoint ||
+        ctx->Polygon.OffsetLine ||
+        ctx->Polygon.OffsetFill) ? DD_TRI_OFFSET : 0) |
+      (ctx->Line.SmoothFlag ? DD_LINE_SMOOTH : 0) |
+      (ctx->Line.StippleFlag ? DD_LINE_STIPPLE : 0) |
+      (ctx->Point.SmoothFlag ? DD_POINT_SMOOTH : 0);
    GLuint index = 0;
 
-   DEBUG(("s3vChooseRenderState\n"));
+   if (flags & (ANY_FALLBACK_FLAGS|ANY_RASTER_FLAGS)) {
+      if (flags & DD_TRI_LIGHT_TWOSIDE)    index |= S3V_TWOSIDE_BIT;
+      if (flags & DD_TRI_OFFSET)	   index |= S3V_OFFSET_BIT;
+      if (flags & DD_TRI_UNFILLED)	   index |= S3V_UNFILLED_BIT;
+      if (flags & DD_FLATSHADE)	   index |= S3V_FLAT_BIT;
 
-   if (flags & ANY_RASTER_FLAGS) {
-      if (flags & DD_TRI_LIGHT_TWOSIDE)       index |= S3V_TWOSIDE_BIT;
-      if (flags & DD_TRI_OFFSET)	      index |= S3V_OFFSET_BIT;
-      if (flags & DD_TRI_UNFILLED)	      index |= S3V_UNFILLED_BIT;
+      vmesa->draw_point = s3v_draw_point;
+      vmesa->draw_line = s3v_draw_line;
+      vmesa->draw_tri = s3v_draw_triangle;
+
+      /* Hook in fallbacks for specific primitives. */
+      if (flags & ANY_FALLBACK_FLAGS) {
+	 if (flags & POINT_FALLBACK)
+	    vmesa->draw_point = s3v_fallback_point;
+	 if (flags & LINE_FALLBACK)
+	    vmesa->draw_line = s3v_fallback_line;
+	 if (flags & TRI_FALLBACK)
+	    vmesa->draw_tri = s3v_fallback_tri;
+	 index |= S3V_FALLBACK_BIT;
+      }
    }
-
-   DEBUG(("vmesa->RenderIndex = %i\n", vmesa->RenderIndex));
-   DEBUG(("index = %i\n", index));
 
    if (vmesa->RenderIndex != index) {
       vmesa->RenderIndex = index;
@@ -578,273 +768,158 @@ static void s3vChooseRenderState(GLcontext *ctx)
       tnl->Driver.Render.Triangle = rast_tab[index].triangle;
       tnl->Driver.Render.Quad = rast_tab[index].quad;
 
-      if (vmesa->RenderIndex == 0)
-         tnl->Driver.Render.PrimTabVerts = s3v_render_tab_verts;
-      else
-         tnl->Driver.Render.PrimTabVerts = _tnl_render_tab_verts;
-      tnl->Driver.Render.PrimTabElts = _tnl_render_tab_elts;
-      tnl->Driver.Render.ClippedLine = s3vRenderClippedLine;
-      tnl->Driver.Render.ClippedPolygon = s3vRenderClippedPoly;
+      if (index == 0) {
+	 tnl->Driver.Render.PrimTabVerts = s3v_render_tab_verts;
+	 tnl->Driver.Render.PrimTabElts = s3v_render_tab_elts;
+	 tnl->Driver.Render.ClippedLine = line; /* from tritmp.h */
+	 tnl->Driver.Render.ClippedPolygon = s3vFastRenderClippedPoly;
+      } else {
+	 tnl->Driver.Render.PrimTabVerts = _tnl_render_tab_verts;
+	 tnl->Driver.Render.PrimTabElts = _tnl_render_tab_elts;
+	 tnl->Driver.Render.ClippedLine = _tnl_RenderClippedLine;
+	 tnl->Driver.Render.ClippedPolygon = s3vRenderClippedPoly;
+      }
    }
 }
 
-
 /**********************************************************************/
-/*                 High level hooks for t_vb_render.c                 */
-/**********************************************************************/
-
-
-
-/* Determine the rasterized primitive when not drawing unfilled 
- * polygons.
- *
- * Used only for the default render stage which always decomposes
- * primitives to trianges/lines/points.  For the accelerated stage,
- * which renders strips as strips, the equivalent calculations are
- * performed in s3v_render.c.
- */
-
-static void s3vRasterPrimitive( GLcontext *ctx, GLuint hwprim )
-{
-	s3vContextPtr vmesa = S3V_CONTEXT(ctx);
-/*	__DRIdrawablePrivate *dPriv = vmesa->driDrawable; */
-	GLuint cmd = vmesa->CMD;
-	
-	unsigned int _hw_prim = hwprim;
-
-	DEBUG(("s3vRasterPrimitive: hwprim = 0x%x ", _hw_prim));
-
-/*	printf("* vmesa->CMD = 0x%x\n", vmesa->CMD); */
-
-	if (vmesa->hw_primitive != _hw_prim)
-	{
-		DEBUG(("(new one) ***\n"));
-		cmd &= ~DO_MASK;
-		cmd &= ~ALPHA_BLEND_MASK;
-		vmesa->hw_primitive = _hw_prim;
-
-		if (_hw_prim == PrimType_Triangles) {
-		/* TRI */
-	                DEBUG(("->switching to tri\n"));
-			cmd |= (vmesa->_tri[vmesa->_3d_mode] | vmesa->_alpha[vmesa->_3d_mode]);
-	        } else if (_hw_prim == PrimType_Lines
-			|| _hw_prim == PrimType_Points) {
-		/* LINE */
-        	        DEBUG(("->switching to line\n"));
-			cmd |= (DO_3D_LINE | vmesa->_alpha[0]);
-		} else  {
-		/* ugh? */
-			DEBUG(("->switching to your sis'ass\n"));
-		}
-        
-		DEBUG(("\n"));
-
-		vmesa->restore_primitive = _hw_prim;
-		/* 0xacc16827: good value -> lightened newave!!! */
-		vmesa->CMD = cmd;
-		CMDCHANGE();
-	}
-}
-
-static void s3vRenderPrimitive( GLcontext *ctx, GLenum prim )
-{
-	s3vContextPtr vmesa = S3V_CONTEXT(ctx);
-	__DRIdrawablePrivate *dPriv = vmesa->driDrawable;
-	GLuint cmd = vmesa->CMD;
-
-	unsigned int _hw_prim = hw_prim[prim];
-
-	vmesa->render_primitive = prim;
-	vmesa->hw_primitive = _hw_prim;
-   
-	DEBUG(("s3vRenderPrimitive #%i ", prim));
-	DEBUG(("_hw_prim = 0x%x\n", _hw_prim));
-
-/*	printf(" vmesa->CMD = 0x%x\n", vmesa->CMD); */
-
-	if (_hw_prim != vmesa->restore_primitive) {
-		DEBUG(("_hw_prim != vmesa->restore_primitive (was 0x%x)\n",
-			vmesa->restore_primitive));
-#if 1
-		cmd &= ~DO_MASK;
-		cmd &= ~ALPHA_BLEND_MASK;
-/*		
-		printf(" cmd = 0x%x\n", cmd);
-		printf(" vmesa->_3d_mode=%i; vmesa->_tri[vmesa->_3d_mode]=0x%x\n",
-			vmesa->_3d_mode, vmesa->_tri[vmesa->_3d_mode]);
-		printf("vmesa->alpha[0] = 0x%x; vmesa->alpha[1] = 0x%x\n",
-			vmesa->_alpha[0], vmesa->_alpha[1]);
-*/		
-	   	if (_hw_prim == PrimType_Triangles) { /* TRI */
-			DEBUG(("->switching to tri\n"));
-   			cmd |= (vmesa->_tri[vmesa->_3d_mode] | vmesa->_alpha[vmesa->_3d_mode]);
-			DEBUG(("vmesa->TexStride = %i\n", vmesa->TexStride));
-			DEBUG(("vmesa->TexOffset = %i\n", vmesa->TexOffset));
-			DMAOUT_CHECK(3DTRI_Z_BASE, 12);
-		} else { /* LINE */
-			DEBUG(("->switching to line\n"));
-			cmd |= (DO_3D_LINE | vmesa->_alpha[0]);
-			DMAOUT_CHECK(3DLINE_Z_BASE, 12);
-		}
-
-		DMAOUT(vmesa->s3vScreen->depthOffset & 0x003FFFF8);
-		DMAOUT(vmesa->DestBase);
-		/* DMAOUT(vmesa->ScissorLR); */
-		/* DMAOUT(vmesa->ScissorTB); */
-
-		/* NOTE: we need to restore all these values since we
-		 * are coming back from a vmesa->restore_primitive */
-		DMAOUT( (0 << 16) | (dPriv->w-1) );
-		DMAOUT( (0 << 16) | (dPriv->h-1) );
-		DMAOUT( (vmesa->SrcStride << 16) | vmesa->TexStride );
-		DMAOUT(vmesa->SrcStride);
-		DMAOUT(vmesa->TexOffset);
-		DMAOUT(vmesa->TextureBorderColor);
-		DMAOUT(0); /* FOG */
-		DMAOUT(0);
-		DMAOUT(0);
-	        DMAOUT(cmd);
-		/* 0xacc16827: good value -> lightened newave!!! */
-        DMAFINISH();
-
-	vmesa->CMD = cmd;
-#endif
-	}
-
-	DEBUG(("\n"));
-
-	vmesa->restore_primitive = _hw_prim;
-}
-
-static void s3vRunPipeline( GLcontext *ctx )
-{
-	s3vContextPtr vmesa = S3V_CONTEXT(ctx);
-
-	DEBUG(("*** s3vRunPipeline ***\n"));
-
-	if ( vmesa->new_state )
-		s3vDDUpdateHWState( ctx );
-
-	if (vmesa->new_gl_state) {
-
-		if (vmesa->new_gl_state & _NEW_TEXTURE) {
-			s3vUpdateTextureState( ctx );
-		}
-
-		if (!vmesa->Fallback) {
-			if (vmesa->new_gl_state & _S3V_NEW_VERTEX)
-				s3vChooseVertexState( ctx );
-      
-			if (vmesa->new_gl_state & _S3V_NEW_RASTER_STATE)
-				s3vChooseRasterState( ctx );
-      
-			if (vmesa->new_gl_state & _S3V_NEW_RENDERSTATE)
-				s3vChooseRenderState( ctx );
-		}
-
-	vmesa->new_gl_state = 0;
-	
-	}
-
-	_tnl_run_pipeline( ctx );
-}
-
-static void s3vRenderStart( GLcontext *ctx )
-{
-	/* Check for projective texturing.  Make sure all texcoord
-	 * pointers point to something.  (fix in mesa?)  
-	 */
-
-	DEBUG(("s3vRenderStart\n"));
-	/* s3vCheckTexSizes( ctx ); */
-}
-
-static void s3vRenderFinish( GLcontext *ctx )
-{
-   if (0)
-      _swrast_flush( ctx );	/* never needed */
-}
-
-static void s3vResetLineStipple( GLcontext *ctx )
-{
-/*   s3vContextPtr vmesa = S3V_CONTEXT(ctx); */
-
-   /* Reset the hardware stipple counter.
-    */
-/*
-   CHECK_DMA_BUFFER(vmesa, 1);
-   WRITE(vmesa->buf, UpdateLineStippleCounters, 0);
-*/
-}
-
-
-/**********************************************************************/
-/*           Transition to/from hardware rasterization.               */
+/*                Runtime render state and callbacks                  */
 /**********************************************************************/
 
+static const GLenum reduced_prim[GL_POLYGON+1] = {
+   GL_POINTS,
+   GL_LINES,
+   GL_LINES,
+   GL_LINES,
+   GL_TRIANGLES,
+   GL_TRIANGLES,
+   GL_TRIANGLES,
+   GL_TRIANGLES,
+   GL_TRIANGLES,
+   GL_TRIANGLES
+};
 
-void s3vFallback( s3vContextPtr vmesa, GLuint bit, GLboolean mode )
+/* All primitives become triangles, nothing to switch in the hardware */
+void s3vRasterPrimitive( struct gl_context *ctx, GLenum prim )
 {
-   GLcontext *ctx = vmesa->glCtx;
+   S3V_CONTEXT( ctx )->raster_primitive = prim;
+}
+
+static void s3vRenderPrimitive( struct gl_context *ctx, GLenum prim )
+{
+   s3vContextPtr vmesa = S3V_CONTEXT(ctx);
+   GLuint rprim = reduced_prim[prim];
+
+   vmesa->render_primitive = prim;
+
+   if (rprim == GL_TRIANGLES && (ctx->Polygon.FrontMode != GL_FILL ||
+				 ctx->Polygon.BackMode != GL_FILL))
+      return;
+
+   if (vmesa->raster_primitive != rprim)
+      s3vRasterPrimitive( ctx, rprim );
+}
+
+static void s3vRenderStart( struct gl_context *ctx )
+{
    TNLcontext *tnl = TNL_CONTEXT(ctx);
-   GLuint oldfallback = vmesa->Fallback;
 
-   DEBUG(("*** s3vFallback: "));
+   if (!s3vSetVertexFormat( ctx )) {
+      s3vFallback( ctx, S3V_FALLBACK_TEXTURE, GL_TRUE );
+      tnl->Driver.Render.Start( ctx );
+   }
+}
+
+static void s3vRenderFinish( struct gl_context *ctx )
+{
+   if (S3V_CONTEXT(ctx)->RenderIndex & S3V_FALLBACK_BIT)
+      _swrast_flush( ctx );
+}
+
+/**********************************************************************/
+/*               Manage total rasterization fallbacks                 */
+/**********************************************************************/
+
+static const char * const fallbackStrings[] = {
+   "Texture mode",
+   "Draw buffer",
+   "Blend function",
+   "glRenderMode(selection or feedback)",
+   "Alpha test",
+   "Logic op",
+   "Color mask",
+   "Fog",
+   "Stencil",
+   "rasterization fallback option"
+};
+
+static const char *getFallbackString( GLuint bit )
+{
+   int i = 0;
+
+   while (bit > 1) {
+      i++;
+      bit >>= 1;
+   }
+   return fallbackStrings[i];
+}
+
+void s3vFallback( struct gl_context *ctx, GLuint bit, GLboolean mode )
+{
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+   s3vContextPtr vmesa = S3V_CONTEXT(ctx);
+   GLuint oldfallback = vmesa->Fallback;
 
    if (mode) {
       vmesa->Fallback |= bit;
       if (oldfallback == 0) {
-		 DEBUG(("oldfallback == 0 ***\n"));
-		 _swsetup_Wakeup( ctx );
-		 _tnl_need_projected_coords( ctx, GL_TRUE );
-		 vmesa->RenderIndex = ~0;
+	 FLUSH_BATCH( vmesa );
+	 _swsetup_Wakeup( ctx );
+	 vmesa->RenderIndex = ~0;
+	 if (S3V_DEBUG & DEBUG_VERBOSE_FALLBACK)
+	    fprintf(stderr, "s3virge begin rasterization fallback: 0x%x %s\n",
+		    bit, getFallbackString(bit));
       }
-   }
-   else {
-      DEBUG(("***\n"));
+   } else {
       vmesa->Fallback &= ~bit;
       if (oldfallback == bit) {
-	 	_swrast_flush( ctx );
-	 	tnl->Driver.Render.Start = s3vRenderStart;
-	 	tnl->Driver.Render.PrimitiveNotify = s3vRenderPrimitive;
-	 	tnl->Driver.Render.Finish = s3vRenderFinish;
-	 	tnl->Driver.Render.BuildVertices = s3vBuildVertices;
-   		tnl->Driver.Render.ResetLineStipple = s3vResetLineStipple;
-	 	vmesa->new_gl_state |= (_S3V_NEW_RENDERSTATE|
-					_S3V_NEW_RASTER_STATE|
-					_S3V_NEW_VERTEX);
+	 _swrast_flush( ctx );
+	 tnl->Driver.Render.Start = s3vRenderStart;
+	 tnl->Driver.Render.PrimitiveNotify = s3vRenderPrimitive;
+	 tnl->Driver.Render.Finish = s3vRenderFinish;
+	 tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
+	 tnl->Driver.Render.CopyPV = _tnl_copy_pv;
+	 tnl->Driver.Render.Interp = _tnl_interp;
+	 _tnl_invalidate_vertex_state( ctx, ~0 );
+	 _tnl_invalidate_vertices( ctx, ~0 );
+	 vmesa->vertex_size = 0;
+	 vmesa->NewGLState |= _NEW_POLYGON | _NEW_LIGHT | _NEW_LINE |
+			      _NEW_POINT;
+	 if (S3V_DEBUG & DEBUG_VERBOSE_FALLBACK)
+	    fprintf(stderr, "s3virge end rasterization fallback: 0x%x %s\n",
+		    bit, getFallbackString(bit));
       }
    }
 }
 
-
-/**********************************************************************/
-/*                            Initialization.                         */
-/**********************************************************************/
-
-
-void s3vInitTriFuncs( GLcontext *ctx )
+void s3vInitTriFuncs( struct gl_context *ctx )
 {
-   s3vContextPtr vmesa = S3V_CONTEXT(ctx);
    TNLcontext *tnl = TNL_CONTEXT(ctx);
+   s3vContextPtr vmesa = S3V_CONTEXT(ctx);
    static int firsttime = 1;
 
    if (firsttime) {
       init_rast_tab();
-      init_render_tab();
       firsttime = 0;
    }
-   
+
    vmesa->RenderIndex = ~0;
 
-   tnl->Driver.RunPipeline = s3vRunPipeline;
-   tnl->Driver.Render.Start = s3vRenderStart;
-   tnl->Driver.Render.Finish = s3vRenderFinish; 
-   tnl->Driver.Render.PrimitiveNotify = s3vRenderPrimitive;
-   tnl->Driver.Render.ResetLineStipple = s3vResetLineStipple;
-/*
-   tnl->Driver.RenderInterp = _swsetup_RenderInterp;
-   tnl->Driver.RenderCopyPV = _swsetup_RenderCopyPV;
-*/
-   tnl->Driver.Render.BuildVertices = s3vBuildVertices;
+   tnl->Driver.Render.Start              = s3vRenderStart;
+   tnl->Driver.Render.Finish             = s3vRenderFinish;
+   tnl->Driver.Render.PrimitiveNotify    = s3vRenderPrimitive;
+   tnl->Driver.Render.ResetLineStipple   = _swrast_ResetLineStipple;
+   tnl->Driver.Render.BuildVertices      = _tnl_build_vertices;
+   tnl->Driver.Render.CopyPV             = _tnl_copy_pv;
+   tnl->Driver.Render.Interp             = _tnl_interp;
 }

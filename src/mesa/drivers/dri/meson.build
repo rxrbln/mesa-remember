@@ -64,6 +64,11 @@ if with_dri_mach64
   _dri_drivers += libmach64
   _dri_link += 'mach64_dri.so'
 endif
+if with_dri_s3virge
+  subdir('s3v')
+  _dri_drivers += libs3v
+  _dri_link += 's3virge_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

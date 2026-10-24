@@ -1,219 +1,212 @@
 /*
  * Author: Max Lingua <sunmax@libero.it>
+ *
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ * Renderbuffer mapping of the DRI2 port, replacing the DRI1 span functions.
  */
+
+#include <stdlib.h>
+
+#include "main/mtypes.h"
+#include "main/formats.h"
+#include "main/renderbuffer.h"
+#include "main/fbobject.h"
+#include "main/framebuffer.h"
+#include "swrast/swrast.h"
+#include "swrast/s_context.h"
+#include "swrast/s_renderbuffer.h"
+#include "util/u_memory.h"
 
 #include "s3v_context.h"
-#include "s3v_lock.h"
+#include "s3v_ioctl.h"
+#include "s3v_span.h"
+#include "s3v_swap.h"
 
-#include "swrast/swrast.h"
-
-#define _SPANLOCK 1
-#define DBG 0
-
-#define LOCAL_VARS \
-	s3vContextPtr vmesa = S3V_CONTEXT(ctx);				\
-	__DRIscreenPrivate *sPriv = vmesa->driScreen;			\
-	__DRIdrawablePrivate *dPriv = vmesa->driDrawable;		\
-	driRenderbuffer *drb = (driRenderbuffer *) rb;			\
-	GLuint cpp = drb->cpp;						\
-	GLuint pitch = ( (drb->backBuffer) ?				\
-			((dPriv->w+31)&~31) * cpp			\
-			: sPriv->fbWidth * cpp);			\
-	GLuint height = dPriv->h;					\
-	char *buf = (char *)(sPriv->pFB + drb->offset			\
-	   + (drb->backBuffer ?	0 : dPriv->x * cpp + dPriv->y * pitch));\
-	GLuint p; \
-	(void) p
-
-/* FIXME! Depth/Stencil read/writes don't work ! */
-#define LOCAL_DEPTH_VARS					\
-	__DRIdrawablePrivate *dPriv = vmesa->driDrawable;	\
-	__DRIscreenPrivate *sPriv = vmesa->driScreen;		\
-	driRenderbuffer *drb = (driRenderbuffer *) rb;		\
-	GLuint pitch = drb->pitch;				\
-	GLuint height = dPriv->h;				\
-	char *buf = (char *)(sPriv->pFB + drb->offset);		\
-	(void) pitch
-
-#define LOCAL_STENCIL_VARS	LOCAL_DEPTH_VARS
-
-#define Y_FLIP( _y )	(height - _y - 1)
-
-#if _SPANLOCK	/* OK, we lock */
-
-#define HW_LOCK() \
-	s3vContextPtr vmesa = S3V_CONTEXT(ctx);	\
-	(void) vmesa; \
-	DMAFLUSH(); \
-	S3V_SIMPLE_FLUSH_LOCK(vmesa);
-#define HW_UNLOCK() S3V_SIMPLE_UNLOCK(vmesa);
-
-#else			/* plz, don't lock */
-
-#define HW_LOCK() \
-	s3vContextPtr vmesa = S3V_CONTEXT(ctx); \
-    (void) vmesa; \
-	DMAFLUSH(); 
-#define HW_UNLOCK()
-
-#endif
+#define S3V_RB_CLASS 0x73337672	/* "s3vr" */
 
 
-/* ================================================================
- * Color buffer
- */
-
-/* 16 bit, RGB565 color spanline and pixel functions
- */
-#define INIT_MONO_PIXEL(p, color) \
-  p = S3VIRGEPACKCOLOR555( color[0], color[1], color[2], color[3] )
-
-#define WRITE_RGBA( _x, _y, r, g, b, a ) \
-do { \
-   *(GLushort *)(buf + _x*2 + _y*pitch) = ((((int)r & 0xf8) << 7) | \
-					   (((int)g & 0xf8) << 2) | \
-					   (((int)b & 0xf8) >> 3)); \
-   DEBUG(("buf=0x%x drawOffset=0x%x dPriv->x=%i drb->cpp=%i dPriv->y=%i pitch=%i\n", \
-   	sPriv->pFB, vmesa->drawOffset, dPriv->x, drb->cpp, dPriv->y, pitch)); \
-   DEBUG(("dPriv->w = %i\n", dPriv->w)); \
-} while(0)
-
-#define WRITE_PIXEL( _x, _y, p ) \
-   *(GLushort *)(buf + _x*2 + _y*pitch) = p
-
-#define READ_RGBA( rgba, _x, _y ) \
-   do { \
-      GLushort p = *(GLushort *)(buf + _x*2 + _y*pitch); \
-      rgba[0] = (p >> 7) & 0xf8; \
-      rgba[1] = (p >> 2) & 0xf8; \
-      rgba[2] = (p << 3) & 0xf8; \
-      rgba[3] = 0xff; /*
-      if ( rgba[0] & 0x08 ) rgba[0] |= 0x07; \ 
-      if ( rgba[1] & 0x04 ) rgba[1] |= 0x03; \
-      if ( rgba[2] & 0x08 ) rgba[2] |= 0x07; */ \
-   } while (0)
-
-#define TAG(x) s3v##x##_RGB555
-#include "spantmp.h"
-
-
-/* 32 bit, ARGB8888 color spanline and pixel functions
- */
-
-#undef INIT_MONO_PIXEL
-#define INIT_MONO_PIXEL(p, color) \
-  p = PACK_COLOR_8888( color[3], color[0], color[1], color[2] )
-
-#define WRITE_RGBA( _x, _y, r, g, b, a ) \
-   *(GLuint *)(buf + _x*4 + _y*pitch) = ((b <<  0) | \
-					 (g <<  8) | \
-					 (r << 16) | \
-					 (a << 24) )
-
-#define WRITE_PIXEL( _x, _y, p ) \
-   *(GLuint *)(buf + _x*4 + _y*pitch) = p
-
-#define READ_RGBA( rgba, _x, _y ) \
-do { \
-   GLuint p = *(GLuint *)(buf + _x*4 + _y*pitch); \
-   rgba[0] = (p >> 16) & 0xff; \
-   rgba[1] = (p >>  8) & 0xff; \
-   rgba[2] = (p >>  0) & 0xff; \
-   rgba[3] = (p >> 24) & 0xff; \
-} while (0)
-
-#define TAG(x) s3v##x##_ARGB8888
-#include "spantmp.h"
-
-
-/* 16 bit depthbuffer functions.
- */
-#define VALUE_TYPE GLushort
-
-#define WRITE_DEPTH( _x, _y, d ) \
-   *(GLushort *)(buf + _x*2 + _y*dPriv->w*2) = d
-
-#define READ_DEPTH( d, _x, _y ) \
-   d = *(GLushort *)(buf + _x*2 + _y*dPriv->w*2);
-
-#define TAG(x) s3v##x##_z16
-#include "depthtmp.h"
-
-
-
-
-/* 32 bit depthbuffer functions.
- */
-#if 0
-#define VALUE_TYPE GLuint
-
-#define WRITE_DEPTH( _x, _y, d )	\
-   *(GLuint *)(buf + _x*4 + _y*pitch) = d;
-
-#define READ_DEPTH( d, _x, _y )		\
-   d = *(GLuint *)(buf + _x*4 + _y*pitch);	
-
-#define TAG(x) s3v##x##_32
-#include "depthtmp.h"
-#endif
-
-
-/* 24/8 bit interleaved depth/stencil functions
- */
-#if 0
-#define VALUE_TYPE GLuint
-
-#define WRITE_DEPTH( _x, _y, d ) { \
-   GLuint tmp = *(GLuint *)(buf + _x*4 + _y*pitch);	\
-   tmp &= 0xff; \
-   tmp |= (d) & 0xffffff00; \
-   *(GLuint *)(buf + _x*4 + _y*pitch) = tmp; \
-}
-
-#define READ_DEPTH( d, _x, _y ) \
-   d = *(GLuint *)(buf + _x*4 + _y*pitch) & ~0xff	
-
-
-#define TAG(x) s3v##x##_24_8
-#include "depthtmp.h"
-
-#define WRITE_STENCIL( _x, _y, d ) { \
-   GLuint tmp = *(GLuint *)(buf + _x*4 + _y*pitch);	\
-   tmp &= 0xffffff00; \
-   tmp |= d & 0xff; \
-   *(GLuint *)(buf + _x*4 + _y*pitch) = tmp; \
-}
-
-#define READ_STENCIL( d, _x, _y ) \
-   d = *(GLuint *)(buf + _x*4 + _y*pitch) & 0xff	
-
-#define TAG(x) s3v##x##_24_8
-#include "stenciltmp.h"
-
-#endif
-
-
-/**
- * Plug in the Get/Put routines for the given driRenderbuffer.
- */
-void
-s3vSetSpanFunctions(driRenderbuffer *drb, const GLvisual *vis)
+static void
+s3vDeleteRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
 {
-   if (drb->Base.InternalFormat == GL_RGBA) {
-      if (vis->redBits == 5 && vis->greenBits == 6 && vis->blueBits == 5) {
-         s3vInitPointers_RGB555(&drb->Base);
+   free( s3v_renderbuffer(rb)->map_buffer );
+   s3v_bo_reference( &s3v_renderbuffer(rb)->bo, NULL );
+   _mesa_delete_renderbuffer( ctx, rb );
+}
+
+/* Window renderbuffers are sized by the window system, see
+ * s3v_update_renderbuffers.
+ */
+static GLboolean
+s3vAllocWindowStorage( struct gl_context *ctx, struct gl_renderbuffer *rb,
+		       GLenum internalFormat, GLuint width, GLuint height )
+{
+   rb->Width = width;
+   rb->Height = height;
+   rb->InternalFormat = internalFormat;
+   return GL_TRUE;
+}
+
+struct s3v_renderbuffer *
+s3v_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv )
+{
+   struct s3v_renderbuffer *mrb = CALLOC_STRUCT( s3v_renderbuffer );
+   struct gl_renderbuffer *rb;
+
+   if (!mrb)
+      return NULL;
+
+   rb = &mrb->base.Base;
+   _mesa_init_renderbuffer( rb, 0 );
+   rb->ClassID = S3V_RB_CLASS;
+   rb->Format = format;
+   rb->_BaseFormat = _mesa_get_format_base_format( format );
+   rb->InternalFormat = _mesa_get_format_base_format( format );
+   rb->Delete = s3vDeleteRenderbuffer;
+   rb->AllocStorage = s3vAllocWindowStorage;
+
+   mrb->cpp = _mesa_get_format_bytes( format );
+   mrb->dPriv = driDrawPriv;
+   return mrb;
+}
+
+static void
+s3vMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
+		    GLuint x, GLuint y, GLuint w, GLuint h,
+		    GLbitfield mode, GLubyte **out_map, GLint *out_stride,
+		    bool flip_y )
+{
+   s3vContextPtr vmesa = S3V_CONTEXT(ctx);
+   struct s3v_renderbuffer *mrb = s3v_renderbuffer(rb);
+   GLubyte *map;
+   GLint stride;
+
+   if (rb->ClassID != S3V_RB_CLASS) {
+      _swrast_map_soft_renderbuffer( ctx, rb, x, y, w, h, mode,
+				     out_map, out_stride, flip_y );
+      return;
+   }
+
+   /* driver does not support GL_FRAMEBUFFER_FLIP_Y_MESA */
+   assert((rb->Name == 0) == flip_y);
+
+   if (!mrb->bo) {
+      *out_map = NULL;
+      *out_stride = 0;
+      return;
+   }
+
+   s3vWaitRenderbuffer( vmesa, mrb, mode );
+
+   map = s3v_bo_map( mrb->bo );
+   if (!map) {
+      *out_map = NULL;
+      *out_stride = 0;
+      return;
+   }
+
+   stride = mrb->pitch;
+
+   /* Map a converted copy of the rows if the byte order differs */
+   if (s3v_swap_needed( mrb->cpp, vmesa->s3vScreen->aperture_swap )) {
+      const GLuint row = (rb->Name == 0) ? rb->Height - y - h : y;
+
+      mrb->map_buffer = malloc( (size_t) h * stride );
+      if (!mrb->map_buffer) {
+	 *out_map = NULL;
+	 *out_stride = 0;
+	 return;
       }
-      else {
-         s3vInitPointers_ARGB8888(&drb->Base);
+      s3v_copy_swapped( mrb->map_buffer, map + (size_t) row * stride,
+			(size_t) h * stride, mrb->cpp,
+			vmesa->s3vScreen->aperture_swap );
+      mrb->map_mode = mode;
+      mrb->map_row = row;
+      mrb->map_rows = h;
+
+      map = mrb->map_buffer;
+      if (rb->Name == 0) {
+	 map += stride * (h - 1);
+	 stride = -stride;
       }
+      *out_map = map + x * mrb->cpp;
+      *out_stride = stride;
+      return;
    }
-   else if (drb->Base.InternalFormat == GL_DEPTH_COMPONENT16) {
-      s3vInitDepthPointers_z16(&drb->Base);
+
+   /* Window system buffers are stored top to bottom */
+   if (rb->Name == 0) {
+      map += stride * (rb->Height - 1);
+      stride = -stride;
    }
-   else if (drb->Base.InternalFormat == GL_DEPTH_COMPONENT24) {
-      /* not done yet */
+
+   map += x * mrb->cpp;
+   map += (GLint) y * stride;
+
+   *out_map = map;
+   *out_stride = stride;
+}
+
+static void
+s3vUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
+{
+   s3vContextPtr vmesa = S3V_CONTEXT(ctx);
+   struct s3v_renderbuffer *mrb = s3v_renderbuffer(rb);
+
+   if (rb->ClassID != S3V_RB_CLASS) {
+      _swrast_unmap_soft_renderbuffer( ctx, rb );
+      return;
    }
-   else if (drb->Base.InternalFormat == GL_STENCIL_INDEX8_EXT) {
-      /* not done yet */
+
+   if (!mrb->map_buffer)
+      return;
+
+   if (mrb->map_mode & GL_MAP_WRITE_BIT) {
+      GLubyte *map = s3v_bo_map( mrb->bo );
+
+      if (map)
+	 s3v_copy_swapped( map + (size_t) mrb->map_row * mrb->pitch,
+			   mrb->map_buffer, (size_t) mrb->map_rows * mrb->pitch,
+			   mrb->cpp, vmesa->s3vScreen->aperture_swap );
    }
+
+   free( mrb->map_buffer );
+   mrb->map_buffer = NULL;
+}
+
+
+static void
+s3vSpanRenderStart( struct gl_context *ctx )
+{
+   s3vContextPtr vmesa = S3V_CONTEXT(ctx);
+
+   s3vFlushCmdBuf( vmesa );
+   _swrast_span_render_start( ctx );
+}
+
+static void
+s3vSpanRenderFinish( struct gl_context *ctx )
+{
+   s3vContextPtr vmesa = S3V_CONTEXT(ctx);
+
+   _swrast_flush( ctx );
+   _swrast_span_render_finish( ctx );
+
+   if (_mesa_is_winsys_fbo(ctx->DrawBuffer) &&
+       _mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+      vmesa->front_buffer_dirty = GL_TRUE;
+}
+
+
+void s3vInitRenderbufferFuncs( struct dd_function_table *functions )
+{
+   functions->MapRenderbuffer = s3vMapRenderbuffer;
+   functions->UnmapRenderbuffer = s3vUnmapRenderbuffer;
+}
+
+void s3vInitSpanFuncs( struct gl_context *ctx )
+{
+   struct swrast_device_driver *swdd = _swrast_GetDeviceDriverReference(ctx);
+
+   swdd->SpanRenderStart = s3vSpanRenderStart;
+   swdd->SpanRenderFinish = s3vSpanRenderFinish;
 }
