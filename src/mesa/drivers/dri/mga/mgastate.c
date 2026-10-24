@@ -216,12 +216,11 @@ static void mgaDDDepthFunc(struct gl_context *ctx, GLenum func)
    mgaContextPtr mmesa = MGA_CONTEXT( ctx );
    int zmode;
 
+   /* GL_NEVER can't be done in h/w, use a s/w fallback */
+   FALLBACK (ctx, MGA_FALLBACK_DEPTH, func == GL_NEVER && ctx->Depth.Test);
+
    switch (func) {
    case GL_NEVER:
-      /* can't do this in h/w, we'll use a s/w fallback */
-      FALLBACK (ctx, MGA_FALLBACK_DEPTH, ctx->Depth.Test);
-
-      /* FALLTHROUGH */
    case GL_ALWAYS:
       zmode = DC_zmode_nozcmp; break;
    case GL_LESS:
