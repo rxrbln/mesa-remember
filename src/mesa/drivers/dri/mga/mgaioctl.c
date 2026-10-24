@@ -377,7 +377,9 @@ mgaFlush( struct gl_context *ctx, unsigned gallium_flush_flags )
 
    mgaFlushCmdBuf( mmesa );
 
-   if (mmesa->front_buffer_dirty && _mesa_is_winsys_fbo(ctx->DrawBuffer)) {
+   /* Teardown binds the context without a drawable */
+   if (mmesa->front_buffer_dirty && ctx->DrawBuffer &&
+       _mesa_is_winsys_fbo(ctx->DrawBuffer)) {
       __DRIscreen *const screen = mmesa->mgaScreen->sPriv;
 
       if (screen->dri2.loader && screen->dri2.loader->base.version >= 2 &&
