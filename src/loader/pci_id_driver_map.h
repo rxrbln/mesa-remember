@@ -1,3 +1,4 @@
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 #ifndef _PCI_ID_DRIVER_MAP_H_
 #define _PCI_ID_DRIVER_MAP_H_
 
@@ -70,6 +71,7 @@ static const int vmwgfx_chip_ids[] = {
 
 bool is_nouveau_vieux(int fd);
 bool is_kernel_i915(int fd);
+bool is_kernel_mga(int fd);
 
 static const struct {
    int vendor_id;
@@ -92,6 +94,7 @@ static const struct {
    { 0x10de, "nouveau", NULL, -1, },
    { 0x1af4, "virtio_gpu", virtio_gpu_chip_ids, ARRAY_SIZE(virtio_gpu_chip_ids) },
    { 0x15ad, "vmwgfx", vmwgfx_chip_ids, ARRAY_SIZE(vmwgfx_chip_ids) },
+   { 0x102b, "mga", NULL, -1, is_kernel_mga },
 };
 
 #endif /* _PCI_ID_DRIVER_MAP_H_ */

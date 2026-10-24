@@ -2,6 +2,7 @@
  * Copyright (C) 2013 Rob Clark <robclark@freedesktop.org>
  * Copyright (C) 2014-2016 Emil Velikov <emil.l.velikov@gmail.com>
  * Copyright (C) 2016 Intel Corporation
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -129,6 +130,17 @@ is_kernel_i915(int fd)
 
    free(kernel_driver);
    return is_i915;
+}
+
+/* Matrox cards may also be driven by mgag200, which has no 3D engine */
+bool
+is_kernel_mga(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_mga = kernel_driver && strcmp(kernel_driver, "mga") == 0;
+
+   free(kernel_driver);
+   return is_mga;
 }
 
 #if defined(HAVE_LIBDRM)
