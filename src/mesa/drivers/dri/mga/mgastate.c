@@ -123,6 +123,7 @@ static void updateBlendLogicOp(struct gl_context *ctx)
 
    MGA_STATECHANGE( mmesa, MGA_UPLOAD_CONTEXT );
 
+   mmesa->hw.logicop = logicOp;
    mmesa->hw.blend_func_enable =
       (ctx->Color.BlendEnabled && !logicOp) ? ~0 : 0;
 
@@ -836,6 +837,7 @@ static void mgaDDEnable(struct gl_context *ctx, GLenum cap, GLboolean state)
       break;
    case GL_DEPTH_TEST:
       MGA_STATECHANGE( mmesa, MGA_UPLOAD_CONTEXT );
+      mmesa->hw.depth_test = state;
       FALLBACK (ctx, MGA_FALLBACK_DEPTH,
 		ctx->Depth.Func == GL_NEVER && ctx->Depth.Test);
       break;
@@ -936,7 +938,6 @@ static void mgaEmitTexture( mgaContextPtr mmesa, int unit )
  */
 GLboolean mgaEmitHwState( mgaContextPtr mmesa, unsigned ndw )
 {
-   struct gl_context * ctx = &mmesa->glCtx;
    struct mga_renderbuffer *rb = mmesa->draw_rb;
    struct mga_renderbuffer *drb = mmesa->depth_rb;
    struct mga_bo *bos[4];
@@ -974,7 +975,7 @@ GLboolean mgaEmitHwState( mgaContextPtr mmesa, unsigned ndw )
 
       mmesa->setup.wflag = _CULL_DISABLE;
       if (mmesa->raster_primitive == GL_TRIANGLES) {
-	 if (ctx->Texture._EnabledCoordUnits == 0x3) {
+	 if (mmesa->hw.dualtex) {
 	    mmesa->setup.wflag = mmesa->hw.cull_dualtex;
 	 }
 	 else {
@@ -991,11 +992,11 @@ GLboolean mgaEmitHwState( mgaContextPtr mmesa, unsigned ndw )
        * Z-write mode.  Otherwise, use whatever is set in hw.zmode.
        */
       mmesa->setup.dwgctl &= (DC_zmode_MASK & DC_atype_MASK);
-      mmesa->setup.dwgctl |= (ctx->Depth.Test && drb)
+      mmesa->setup.dwgctl |= (mmesa->hw.depth_test && drb)
 	  ? mmesa->hw.zmode : (DC_zmode_nozcmp | DC_atype_i);
 
       mmesa->setup.dwgctl &= DC_bop_MASK;
-      mmesa->setup.dwgctl |= ctx->Color.ColorLogicOpEnabled
+      mmesa->setup.dwgctl |= mmesa->hw.logicop
 	  ? mmesa->hw.rop : mgarop_NoBLK[ GL_COPY & 0x0f ];
 
       mmesa->setup.alphactrl &= AC_src_MASK & AC_dst_MASK & AC_atmode_MASK
@@ -1109,6 +1110,10 @@ static void mgaDDValidateState( struct gl_context *ctx )
 
    if (mmesa->NewGLState & _NEW_TEXTURE) {
       mgaUpdateTextureState(ctx);
+      if (mmesa->hw.dualtex != (ctx->Texture._EnabledCoordUnits == 0x3)) {
+	 mmesa->hw.dualtex = !mmesa->hw.dualtex;
+	 mmesa->dirty |= MGA_UPLOAD_CONTEXT;
+      }
    }
 
    if (!mmesa->Fallback) {
@@ -1180,6 +1185,9 @@ void mgaInitState( mgaContextPtr mmesa )
    mmesa->hw.cull = _CULL_DISABLE;
    mmesa->hw.cull_dualtex = _CULL_DISABLE;
    mmesa->hw.specen = 0;
+   mmesa->hw.depth_test = ctx->Depth.Test;
+   mmesa->hw.logicop = ctx->Color.ColorLogicOpEnabled;
+   mmesa->hw.dualtex = GL_FALSE;
    mmesa->hw.alpha_sel = AC_alphasel_diffused;
 
    mmesa->setup.dwgctl = (DC_opcod_trap |

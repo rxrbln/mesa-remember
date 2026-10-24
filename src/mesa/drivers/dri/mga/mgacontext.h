@@ -180,6 +180,10 @@ struct mga_hw_state {
    GLuint   blend_func;
    GLuint   blend_func_enable;
    GLuint   alpha_sel;
+   /* GL state used when emitting, latched after flushing older vertices */
+   GLboolean depth_test;
+   GLboolean logicop;
+   GLboolean dualtex;
 };
 
 struct mga_renderbuffer {
