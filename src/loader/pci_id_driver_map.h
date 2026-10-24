@@ -87,6 +87,7 @@ bool is_kernel_mach64(int fd);
 bool is_kernel_r128(int fd);
 bool is_kernel_s3virge(int fd);
 bool is_kernel_i810(int fd);
+bool is_kernel_sis(int fd);
 
 static const struct {
    int vendor_id;
@@ -115,6 +116,7 @@ static const struct {
    { 0x102b, "mga", NULL, -1, is_kernel_mga },
    { 0x3d3d, "glint", glint_chip_ids, ARRAY_SIZE(glint_chip_ids) },
    { 0x5333, "s3virge", NULL, -1, is_kernel_s3virge },
+   { 0x1039, "sis", NULL, -1, is_kernel_sis },
 };
 
 #endif /* _PCI_ID_DRIVER_MAP_H_ */

@@ -185,6 +185,15 @@ is_kernel_i810(int fd)
 
    free(kernel_driver);
    return is_i810;
+/* SiS 315 and later or XGI devices are not driven by sis */
+bool
+is_kernel_sis(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_sis = kernel_driver && strcmp(kernel_driver, "sis") == 0;
+
+   free(kernel_driver);
+   return is_sis;
 }
 
 #if defined(HAVE_LIBDRM)
