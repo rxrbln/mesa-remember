@@ -796,15 +796,28 @@ void mgaUpdateDrawBuffer( struct gl_context *ctx )
 }
 
 
+/* Window front buffers are only requested from the loader while used */
 static void mgaDDDrawBuffer(struct gl_context *ctx )
 {
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   __DRIcontext *driContext = mmesa->driContext;
+
+   if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+       driContext->driDrawablePriv)
+      mga_update_renderbuffers( driContext, driContext->driDrawablePriv );
+
    mgaUpdateDrawBuffer( ctx );
 }
 
 
 static void mgaDDReadBuffer(struct gl_context *ctx, GLenum mode )
 {
-   /* nothing, reads are done by mapping the renderbuffer */
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   __DRIcontext *driContext = mmesa->driContext;
+
+   if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+       driContext->driReadablePriv)
+      mga_update_renderbuffers( driContext, driContext->driReadablePriv );
 }
 
 
