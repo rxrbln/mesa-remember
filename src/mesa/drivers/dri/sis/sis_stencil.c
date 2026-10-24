@@ -2,6 +2,7 @@
 
 Copyright 2000 Silicon Integrated Systems Corp, Inc., HsinChu, Taiwan.
 Copyright 2003 Eric Anholt
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -33,173 +34,54 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #include "sis_context.h"
 #include "sis_state.h"
-#include "sis_stencil.h"
 
-static void
-sisDDStencilFuncSeparate( struct gl_context * ctx, GLenum face,
-                          GLenum func, GLint ref, GLuint mask )
+#include "main/stencil.h"
+
+static GLuint
+sis_stencil_func( GLenum func )
 {
-  sisContextPtr smesa = SIS_CONTEXT(ctx);
-  __GLSiSHardware *prev = &smesa->prev;
-  __GLSiSHardware *current = &smesa->current;
-
-   /* set reference */ 
-   current->hwStSetting = (STENCIL_FORMAT_8 | 
-			   ((ctx->Stencil.Ref[0] & 0xff) << 8) |
-			   (ctx->Stencil.ValueMask[0] & 0xff));
-
-  switch (func)
-    {
-    case GL_NEVER:
-      current->hwStSetting |= SiS_STENCIL_NEVER;
-      break;
-    case GL_LESS:
-      current->hwStSetting |= SiS_STENCIL_LESS;
-      break;
-    case GL_EQUAL:
-      current->hwStSetting |= SiS_STENCIL_EQUAL;
-      break;
-    case GL_LEQUAL:
-      current->hwStSetting |= SiS_STENCIL_LEQUAL;
-      break;
-    case GL_GREATER:
-      current->hwStSetting |= SiS_STENCIL_GREATER;
-      break;
-    case GL_NOTEQUAL:
-      current->hwStSetting |= SiS_STENCIL_NOTEQUAL;
-      break;
-    case GL_GEQUAL:
-      current->hwStSetting |= SiS_STENCIL_GEQUAL;
-      break;
-    case GL_ALWAYS:
-      current->hwStSetting |= SiS_STENCIL_ALWAYS;
-      break;
-    }
-
-   if (current->hwStSetting != prev->hwStSetting)
-   {
-      prev->hwStSetting = current->hwStSetting;
-
-      smesa->GlobalFlag |= GFLAG_STENCILSETTING;
+   switch (func) {
+   case GL_NEVER:    return SiS_STENCIL_NEVER;
+   case GL_LESS:     return SiS_STENCIL_LESS;
+   case GL_EQUAL:    return SiS_STENCIL_EQUAL;
+   case GL_LEQUAL:   return SiS_STENCIL_LEQUAL;
+   case GL_GREATER:  return SiS_STENCIL_GREATER;
+   case GL_NOTEQUAL: return SiS_STENCIL_NOTEQUAL;
+   case GL_GEQUAL:   return SiS_STENCIL_GEQUAL;
+   default:          return SiS_STENCIL_ALWAYS;
    }
 }
 
-static void
-sisDDStencilMaskSeparate( struct gl_context * ctx, GLenum face, GLuint mask )
+/* The operation codes share one encoding at shifts 20, 16 and 12 */
+static GLuint
+sis_stencil_op( GLenum op )
 {
-  if (!ctx->Visual.stencilBits)
-    return;
-
-  /* set Z buffer Write Enable */
-  sisDDDepthMask (ctx, ctx->Depth.Mask);
-}
-
-static void
-sisDDStencilOpSeparate( struct gl_context * ctx, GLenum face, GLenum fail,
-                        GLenum zfail, GLenum zpass )
-{
-  sisContextPtr smesa = SIS_CONTEXT(ctx);
-  __GLSiSHardware *prev = &smesa->prev;
-  __GLSiSHardware *current = &smesa->current;
-
-   current->hwStSetting2 &= ~(MASK_StencilZPassOp | MASK_StencilZFailOp |
-      MASK_StencilFailOp);
-
-  switch (fail)
-    {
-    case GL_KEEP:
-      current->hwStSetting2 |= SiS_SFAIL_KEEP;
-      break;
-    case GL_ZERO:
-      current->hwStSetting2 |= SiS_SFAIL_ZERO;
-      break;
-    case GL_REPLACE:
-      current->hwStSetting2 |= SiS_SFAIL_REPLACE;
-      break;
-    case GL_INVERT:
-      current->hwStSetting2 |= SiS_SFAIL_INVERT;
-      break;
-    case GL_INCR:
-      current->hwStSetting2 |= SiS_SFAIL_INCR;
-      break;
-    case GL_DECR:
-      current->hwStSetting2 |= SiS_SFAIL_DECR;
-      break;
-    case GL_INCR_WRAP:
-      current->hwStSetting2 |= SiS_SFAIL_INCR_WRAP;
-      break;
-    case GL_DECR_WRAP:
-      current->hwStSetting2 |= SiS_SFAIL_DECR_WRAP;
-      break;
-    }
-
-  switch (zfail)
-    {
-    case GL_KEEP:
-      current->hwStSetting2 |= SiS_SPASS_ZFAIL_KEEP;
-      break;
-    case GL_ZERO:
-      current->hwStSetting2 |= SiS_SPASS_ZFAIL_ZERO;
-      break;
-    case GL_REPLACE:
-      current->hwStSetting2 |= SiS_SPASS_ZFAIL_REPLACE;
-      break;
-    case GL_INVERT:
-      current->hwStSetting2 |= SiS_SPASS_ZFAIL_INVERT;
-      break;
-    case GL_INCR:
-      current->hwStSetting2 |= SiS_SPASS_ZFAIL_INCR;
-      break;
-    case GL_DECR:
-      current->hwStSetting2 |= SiS_SPASS_ZFAIL_DECR;
-      break;
-    case GL_INCR_WRAP:
-      current->hwStSetting2 |= SiS_SPASS_ZFAIL_INCR_WRAP;
-      break;
-    case GL_DECR_WRAP:
-      current->hwStSetting2 |= SiS_SPASS_ZFAIL_DECR_WRAP;
-      break;
-    }
-
-  switch (zpass)
-    {
-    case GL_KEEP:
-      current->hwStSetting2 |= SiS_SPASS_ZPASS_KEEP;
-      break;
-    case GL_ZERO:
-      current->hwStSetting2 |= SiS_SPASS_ZPASS_ZERO;
-      break;
-    case GL_REPLACE:
-      current->hwStSetting2 |= SiS_SPASS_ZPASS_REPLACE;
-      break;
-    case GL_INVERT:
-      current->hwStSetting2 |= SiS_SPASS_ZPASS_INVERT;
-      break;
-    case GL_INCR:
-      current->hwStSetting2 |= SiS_SPASS_ZPASS_INCR;
-      break;
-    case GL_DECR:
-      current->hwStSetting2 |= SiS_SPASS_ZPASS_DECR;
-      break;
-    case GL_INCR_WRAP:
-      current->hwStSetting2 |= SiS_SPASS_ZPASS_INCR_WRAP;
-      break;
-    case GL_DECR_WRAP:
-      current->hwStSetting2 |= SiS_SPASS_ZPASS_DECR_WRAP;
-      break;
-    }
-
-   if (current->hwStSetting2 != prev->hwStSetting2)
-   {
-      prev->hwStSetting2 = current->hwStSetting2;
-      smesa->GlobalFlag |= GFLAG_STENCILSETTING;
+   switch (op) {
+   case GL_ZERO:      return SiS_SFAIL_ZERO >> 20;
+   case GL_REPLACE:   return SiS_SFAIL_REPLACE >> 20;
+   case GL_INVERT:    return SiS_SFAIL_INVERT >> 20;
+   case GL_INCR:      return SiS_SFAIL_INCR >> 20;
+   case GL_DECR:      return SiS_SFAIL_DECR >> 20;
+   case GL_INCR_WRAP: return SiS_SFAIL_INCR_WRAP >> 20;
+   case GL_DECR_WRAP: return SiS_SFAIL_DECR_WRAP >> 20;
+   default:           return SiS_SFAIL_KEEP >> 20;
    }
 }
 
+/* Front face stencil state, the hardware has no two sided stencil */
 void
-sisDDInitStencilFuncs( struct gl_context *ctx )
+sisUpdateStencil( struct gl_context *ctx )
 {
-  ctx->Driver.StencilFuncSeparate = sisDDStencilFuncSeparate;
-  ctx->Driver.StencilMaskSeparate = sisDDStencilMaskSeparate;
-  ctx->Driver.StencilOpSeparate   = sisDDStencilOpSeparate;
+   sisContextPtr smesa = SIS_CONTEXT(ctx);
+   __GLSiSHardware *hw = &smesa->hw;
+
+   hw->hwStSetting = STENCIL_FORMAT_8 |
+		     ((_mesa_get_stencil_ref(ctx, 0) & 0xff) << 8) |
+		     (ctx->Stencil.ValueMask[0] & 0xff) |
+		     sis_stencil_func( ctx->Stencil.Function[0] );
+
+   hw->hwStSetting2 = (sis_stencil_op( ctx->Stencil.FailFunc[0] ) << 20) |
+		      (sis_stencil_op( ctx->Stencil.ZFailFunc[0] ) << 16) |
+		      (sis_stencil_op( ctx->Stencil.ZPassFunc[0] ) << 12) |
+		      ((ctx->Stencil.WriteMask[0] & 0xff) << 24);
 }

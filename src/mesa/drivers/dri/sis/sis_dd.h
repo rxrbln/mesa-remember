@@ -1,6 +1,7 @@
 /**************************************************************************
 
 Copyright 2003 Eric Anholt
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -30,8 +31,6 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #ifndef __SIS_DD_H__
 #define __SIS_DD_H__
-
-extern void sisUpdateBufferSize( sisContextPtr smesa );
 
 extern void sisInitDriverFuncs( struct dd_function_table *functions );
 

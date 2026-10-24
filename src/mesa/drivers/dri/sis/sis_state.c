@@ -2,6 +2,7 @@
 
 Copyright 2000 Silicon Integrated Systems Corp, Inc., HsinChu, Taiwan.
 Copyright 2003 Eric Anholt
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,834 +32,695 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
  *    Eric Anholt <anholt@FreeBSD.org>
  */
 
+
 #include "sis_context.h"
+#include "sis_ioctl.h"
 #include "sis_state.h"
+#include "sis_tex.h"
 #include "sis_tris.h"
-#include "sis_lock.h"
 
 #include "main/context.h"
+#include "main/framebuffer.h"
+#include "main/fbobject.h"
 #include "main/macros.h"
 #include "main/state.h"
+#include "main/stencil.h"
+#include "main/viewport.h"
 #include "swrast/swrast.h"
 #include "vbo/vbo.h"
 #include "tnl/tnl.h"
+#include "tnl/t_pipeline.h"
 #include "swrast_setup/swrast_setup.h"
 
-
 /* =============================================================
- * Alpha blending
+ * Alpha test, blending, logic op
  */
 
-static void
-sisDDAlphaFunc( struct gl_context * ctx, GLenum func, GLfloat ref )
+static GLuint
+sis_alpha_func( GLenum func )
 {
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-   GLubyte refbyte;
-
-   __GLSiSHardware *prev = &smesa->prev;
-   __GLSiSHardware *current = &smesa->current;
-
-   CLAMPED_FLOAT_TO_UBYTE(refbyte, ref);
-   current->hwAlpha = refbyte << 16;
-
-   /* Alpha Test function */
-   switch (func)
-   {
-   case GL_NEVER:
-      current->hwAlpha |= SiS_ALPHA_NEVER;
-      break;
-   case GL_LESS:
-      current->hwAlpha |= SiS_ALPHA_LESS;
-      break;
-   case GL_EQUAL:
-      current->hwAlpha |= SiS_ALPHA_EQUAL;
-      break;
-   case GL_LEQUAL:
-      current->hwAlpha |= SiS_ALPHA_LEQUAL;
-      break;
-   case GL_GREATER:
-      current->hwAlpha |= SiS_ALPHA_GREATER;
-      break;
-   case GL_NOTEQUAL:
-      current->hwAlpha |= SiS_ALPHA_NOTEQUAL;
-      break;
-   case GL_GEQUAL:
-      current->hwAlpha |= SiS_ALPHA_GEQUAL;
-      break;
-   case GL_ALWAYS:
-      current->hwAlpha |= SiS_ALPHA_ALWAYS;
-      break;
-   }
-
-   prev->hwAlpha = current->hwAlpha;
-   smesa->GlobalFlag |= GFLAG_ALPHASETTING;
-}
-
-static void
-sisDDBlendFuncSeparate( struct gl_context *ctx, 
-			GLenum sfactorRGB, GLenum dfactorRGB,
-			GLenum sfactorA,   GLenum dfactorA )
-{
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-
-   __GLSiSHardware *prev = &smesa->prev;
-   __GLSiSHardware *current = &smesa->current;
-
-   current->hwDstSrcBlend = 0;
-
-   switch (dfactorRGB)
-   {
-   case GL_ZERO:
-      current->hwDstSrcBlend |= SiS_D_ZERO;
-      break;
-   case GL_ONE:
-      current->hwDstSrcBlend |= SiS_D_ONE;
-      break;
-   case GL_SRC_COLOR:
-      current->hwDstSrcBlend |= SiS_D_SRC_COLOR;
-      break;
-   case GL_ONE_MINUS_SRC_COLOR:
-      current->hwDstSrcBlend |= SiS_D_ONE_MINUS_SRC_COLOR;
-      break;
-   case GL_SRC_ALPHA:
-      current->hwDstSrcBlend |= SiS_D_SRC_ALPHA;
-      break;
-   case GL_ONE_MINUS_SRC_ALPHA:
-      current->hwDstSrcBlend |= SiS_D_ONE_MINUS_SRC_ALPHA;
-      break;
-   case GL_DST_COLOR:
-      current->hwDstSrcBlend |= SiS_D_DST_COLOR;
-      break;
-   case GL_ONE_MINUS_DST_COLOR:
-      current->hwDstSrcBlend |= SiS_D_ONE_MINUS_DST_COLOR;
-      break;
-   case GL_DST_ALPHA:
-      current->hwDstSrcBlend |= SiS_D_DST_ALPHA;
-      break;
-   case GL_ONE_MINUS_DST_ALPHA:
-      current->hwDstSrcBlend |= SiS_D_ONE_MINUS_DST_ALPHA;
-      break;
-   default:
-      fprintf(stderr, "Unknown dst blend function 0x%x\n", dfactorRGB);
-      break;
-   }
-
-   switch (sfactorRGB)
-   {
-   case GL_ZERO:
-      current->hwDstSrcBlend |= SiS_S_ZERO;
-      break;
-   case GL_ONE:
-      current->hwDstSrcBlend |= SiS_S_ONE;
-      break;
-   case GL_SRC_COLOR:
-      current->hwDstSrcBlend |= SiS_S_SRC_COLOR;
-      break;
-   case GL_ONE_MINUS_SRC_COLOR:
-      current->hwDstSrcBlend |= SiS_S_ONE_MINUS_SRC_COLOR;
-      break;
-   case GL_SRC_ALPHA:
-      current->hwDstSrcBlend |= SiS_S_SRC_ALPHA;
-      break;
-   case GL_ONE_MINUS_SRC_ALPHA:
-      current->hwDstSrcBlend |= SiS_S_ONE_MINUS_SRC_ALPHA;
-      break;
-   case GL_DST_COLOR:
-      current->hwDstSrcBlend |= SiS_S_DST_COLOR;
-      break;
-   case GL_ONE_MINUS_DST_COLOR:
-      current->hwDstSrcBlend |= SiS_S_ONE_MINUS_DST_COLOR;
-      break;
-   case GL_DST_ALPHA:
-      current->hwDstSrcBlend |= SiS_S_DST_ALPHA;
-      break;
-   case GL_ONE_MINUS_DST_ALPHA:
-      current->hwDstSrcBlend |= SiS_S_ONE_MINUS_DST_ALPHA;
-      break;
-   case GL_SRC_ALPHA_SATURATE:
-      current->hwDstSrcBlend |= SiS_S_SRC_ALPHA_SATURATE;
-      break;
-   default:
-      fprintf(stderr, "Unknown src blend function 0x%x\n", sfactorRGB);
-      break;
-   }
-
-   if (current->hwDstSrcBlend != prev->hwDstSrcBlend) {
-      prev->hwDstSrcBlend = current->hwDstSrcBlend;
-      smesa->GlobalFlag |= GFLAG_DSTBLEND;
+   switch (func) {
+   case GL_NEVER:    return SiS_ALPHA_NEVER;
+   case GL_LESS:     return SiS_ALPHA_LESS;
+   case GL_EQUAL:    return SiS_ALPHA_EQUAL;
+   case GL_LEQUAL:   return SiS_ALPHA_LEQUAL;
+   case GL_GREATER:  return SiS_ALPHA_GREATER;
+   case GL_NOTEQUAL: return SiS_ALPHA_NOTEQUAL;
+   case GL_GEQUAL:   return SiS_ALPHA_GEQUAL;
+   default:          return SiS_ALPHA_ALWAYS;
    }
 }
 
-/* =============================================================
- * Depth testing
- */
-
-static void
-sisDDDepthFunc( struct gl_context * ctx, GLenum func )
+/* Returns ~0 for factors without hardware support */
+static GLuint
+sis_blend_dst( GLenum factor )
 {
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-   __GLSiSHardware *prev = &smesa->prev;
-   __GLSiSHardware *current = &smesa->current;
-
-   current->hwZ &= ~MASK_ZTestMode;
-   switch (func)
-   {
-   case GL_LESS:
-      current->hwZ |= SiS_Z_COMP_S_LT_B;
-      break;
-   case GL_GEQUAL:
-      current->hwZ |= SiS_Z_COMP_S_GE_B;
-      break;
-   case GL_LEQUAL:
-      current->hwZ |= SiS_Z_COMP_S_LE_B;
-      break;
-   case GL_GREATER:
-      current->hwZ |= SiS_Z_COMP_S_GT_B;
-      break;
-   case GL_NOTEQUAL:
-      current->hwZ |= SiS_Z_COMP_S_NE_B;
-      break;
-   case GL_EQUAL:
-      current->hwZ |= SiS_Z_COMP_S_EQ_B;
-      break;
-   case GL_ALWAYS:
-      current->hwZ |= SiS_Z_COMP_ALWAYS;
-      break;
-   case GL_NEVER:
-      current->hwZ |= SiS_Z_COMP_NEVER;
-      break;
-   }
-
-   if (current->hwZ != prev->hwZ) {
-      prev->hwZ = current->hwZ;
-      smesa->GlobalFlag |= GFLAG_ZSETTING;
+   switch (factor) {
+   case GL_ZERO:                return SiS_D_ZERO;
+   case GL_ONE:                 return SiS_D_ONE;
+   case GL_SRC_COLOR:           return SiS_D_SRC_COLOR;
+   case GL_ONE_MINUS_SRC_COLOR: return SiS_D_ONE_MINUS_SRC_COLOR;
+   case GL_SRC_ALPHA:           return SiS_D_SRC_ALPHA;
+   case GL_ONE_MINUS_SRC_ALPHA: return SiS_D_ONE_MINUS_SRC_ALPHA;
+   case GL_DST_COLOR:           return SiS_D_DST_COLOR;
+   case GL_ONE_MINUS_DST_COLOR: return SiS_D_ONE_MINUS_DST_COLOR;
+   case GL_DST_ALPHA:           return SiS_D_DST_ALPHA;
+   case GL_ONE_MINUS_DST_ALPHA: return SiS_D_ONE_MINUS_DST_ALPHA;
+   default:                     return ~0u;
    }
 }
 
+static GLuint
+sis_blend_src( GLenum factor )
+{
+   switch (factor) {
+   case GL_ZERO:                return SiS_S_ZERO;
+   case GL_ONE:                 return SiS_S_ONE;
+   case GL_SRC_COLOR:           return SiS_S_SRC_COLOR;
+   case GL_ONE_MINUS_SRC_COLOR: return SiS_S_ONE_MINUS_SRC_COLOR;
+   case GL_SRC_ALPHA:           return SiS_S_SRC_ALPHA;
+   case GL_ONE_MINUS_SRC_ALPHA: return SiS_S_ONE_MINUS_SRC_ALPHA;
+   case GL_DST_COLOR:           return SiS_S_DST_COLOR;
+   case GL_ONE_MINUS_DST_COLOR: return SiS_S_ONE_MINUS_DST_COLOR;
+   case GL_DST_ALPHA:           return SiS_S_DST_ALPHA;
+   case GL_ONE_MINUS_DST_ALPHA: return SiS_S_ONE_MINUS_DST_ALPHA;
+   case GL_SRC_ALPHA_SATURATE:  return SiS_S_SRC_ALPHA_SATURATE;
+   default:                     return ~0u;
+   }
+}
+
+static const GLuint sis_rop[16] = {
+   [COLOR_LOGICOP_CLEAR]         = LOP_CLEAR,
+   [COLOR_LOGICOP_AND]           = LOP_AND,
+   [COLOR_LOGICOP_AND_REVERSE]   = LOP_AND_REVERSE,
+   [COLOR_LOGICOP_COPY]          = LOP_COPY,
+   [COLOR_LOGICOP_AND_INVERTED]  = LOP_AND_INVERTED,
+   [COLOR_LOGICOP_NOOP]          = LOP_NOOP,
+   [COLOR_LOGICOP_XOR]           = LOP_XOR,
+   [COLOR_LOGICOP_OR]            = LOP_OR,
+   [COLOR_LOGICOP_NOR]           = LOP_NOR,
+   [COLOR_LOGICOP_EQUIV]         = LOP_EQUIV,
+   [COLOR_LOGICOP_INVERT]        = LOP_INVERT,
+   [COLOR_LOGICOP_OR_REVERSE]    = LOP_OR_REVERSE,
+   [COLOR_LOGICOP_COPY_INVERTED] = LOP_COPY_INVERTED,
+   [COLOR_LOGICOP_OR_INVERTED]   = LOP_OR_INVERTED,
+   [COLOR_LOGICOP_NAND]          = LOP_NAND,
+   [COLOR_LOGICOP_SET]           = LOP_SET,
+};
+
+static GLuint
+sis_depth_func( GLenum func )
+{
+   switch (func) {
+   case GL_LESS:     return SiS_Z_COMP_S_LT_B;
+   case GL_GEQUAL:   return SiS_Z_COMP_S_GE_B;
+   case GL_LEQUAL:   return SiS_Z_COMP_S_LE_B;
+   case GL_GREATER:  return SiS_Z_COMP_S_GT_B;
+   case GL_NOTEQUAL: return SiS_Z_COMP_S_NE_B;
+   case GL_EQUAL:    return SiS_Z_COMP_S_EQ_B;
+   case GL_NEVER:    return SiS_Z_COMP_NEVER;
+   default:          return SiS_Z_COMP_ALWAYS;
+   }
+}
+
+/* Z and stencil share the write enable and the ZStWriteMask register */
 void
-sisDDDepthMask( struct gl_context * ctx, GLboolean flag )
+sisUpdateDepthMask( struct gl_context *ctx )
 {
    sisContextPtr smesa = SIS_CONTEXT(ctx);
-   __GLSiSHardware *prev = &smesa->prev;
-   __GLSiSHardware *current = &smesa->current;
+   __GLSiSHardware *hw = &smesa->hw;
+   GLboolean flag = ctx->Depth.Test && ctx->Depth.Mask && smesa->depth_rb;
+   GLuint swmask = 0;
 
-   if (!ctx->Depth.Test)
-      flag = GL_FALSE;
+   hw->hwCapEnable &= ~MASK_ZWriteEnable;
+   hw->hwCapEnable2 &= ~MASK_ZMaskWriteEnable;
 
-   if (ctx->Visual.stencilBits) {
-      if (flag || (ctx->Stencil.WriteMask[0] != 0)) {
-         current->hwCapEnable |= MASK_ZWriteEnable;
-         if (flag && ((ctx->Stencil.WriteMask[0] & 0xff) == 0xff)) {
-	      current->hwCapEnable2 &= ~MASK_ZMaskWriteEnable;
-         } else {
-            current->hwCapEnable2 |= MASK_ZMaskWriteEnable;
-            current->hwZMask = (ctx->Stencil.WriteMask[0] << 24) |
-               ((flag) ? 0x00ffffff : 0);
+   if (smesa->zFormat == SIS_DEPTH_S8Z24 && _mesa_stencil_is_enabled(ctx))
+      swmask = ctx->Stencil.WriteMask[0] & 0xff;
 
-            if (current->hwZMask ^ prev->hwZMask) {
-               prev->hwZMask = current->hwZMask;
-               smesa->GlobalFlag |= GFLAG_ZSETTING;
-            }
-         }
-      } else {
-         current->hwCapEnable &= ~MASK_ZWriteEnable;
-      }
-   } else {
-      if (flag) {
-         current->hwCapEnable |= MASK_ZWriteEnable;
-         current->hwCapEnable2 &= ~MASK_ZMaskWriteEnable;
-      } else {
-         current->hwCapEnable &= ~MASK_ZWriteEnable;
+   /* Depth writes keep the interleaved stencil unless it is written */
+   if (flag || swmask) {
+      hw->hwCapEnable |= MASK_ZWriteEnable;
+      if (smesa->zFormat == SIS_DEPTH_S8Z24 && (!flag || swmask != 0xff)) {
+	 hw->hwCapEnable2 |= MASK_ZMaskWriteEnable;
+	 hw->hwZMask = (swmask << 24) | (flag ? 0x00ffffff : 0);
       }
    }
 }
 
 /* =============================================================
- * Clipping
+ * Clipping and viewport
  */
 
+/* Clip rectangle in buffer coordinates: the drawable intersected with
+ * the scissor rectangle.
+ */
 void
 sisUpdateClipping( struct gl_context *ctx )
 {
    sisContextPtr smesa = SIS_CONTEXT(ctx);
+   const struct gl_framebuffer *fb = ctx->DrawBuffer;
+   int x1 = fb->_Xmin;
+   int x2 = fb->_Xmax;
+   int y1 = fb->_Ymin;
+   int y2 = fb->_Ymax;
 
-   __GLSiSHardware *prev = &smesa->prev;
-   __GLSiSHardware *current = &smesa->current;
-
-   GLint x1, y1, x2, y2;
-
-   if (smesa->is6326) {
-      /* XXX: 6326 has its own clipping for now. Should be fixed */
-      sis6326UpdateClipping(ctx);
-      return;
+   if (_mesa_is_winsys_fbo(fb)) {
+      y1 = fb->Height - fb->_Ymax;
+      y2 = fb->Height - fb->_Ymin;
    }
 
-   x1 = 0;
-   y1 = 0;
-   x2 = smesa->width - 1;
-   y2 = smesa->height - 1;
+   smesa->clip.x1 = MAX2(x1, 0);
+   smesa->clip.y1 = MAX2(y1, 0);
+   smesa->clip.x2 = MAX2(x2, 0);
+   smesa->clip.y2 = MAX2(y2, 0);
 
-   if (ctx->Scissor.Enabled) {
-      if (ctx->Scissor.X > x1)
-         x1 = ctx->Scissor.X;
-      if (ctx->Scissor.Y > y1)
-         y1 = ctx->Scissor.Y;
-      if (ctx->Scissor.X + ctx->Scissor.Width - 1 < x2)
-         x2 = ctx->Scissor.X + ctx->Scissor.Width - 1;
-      if (ctx->Scissor.Y + ctx->Scissor.Height - 1 < y2)
-         y2 = ctx->Scissor.Y + ctx->Scissor.Height - 1;
-   }
-
-   y1 = Y_FLIP(y1);
-   y2 = Y_FLIP(y2);
-
-   current->clipTopBottom = (y2 << 13) | y1;
-   current->clipLeftRight = (x1 << 13) | x2;
-
-   if ((current->clipTopBottom ^ prev->clipTopBottom) ||
-       (current->clipLeftRight ^ prev->clipLeftRight))
-   {
-      prev->clipTopBottom = current->clipTopBottom;
-      prev->clipLeftRight = current->clipLeftRight;
-      smesa->GlobalFlag |= GFLAG_CLIPPING;
-   }
+   smesa->dirty |= SIS_UPLOAD_CLIP;
 }
 
-static void
-sisDDScissor( struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h )
+void
+sisCalcViewport( struct gl_context *ctx )
 {
-   if (ctx->Scissor.Enabled)
-      sisUpdateClipping( ctx );
+   sisContextPtr smesa = SIS_CONTEXT(ctx);
+   float scale[3], translate[3];
+
+   _mesa_get_viewport_xform(ctx, 0, scale, translate);
+
+   if (_mesa_is_winsys_fbo(ctx->DrawBuffer)) {
+      scale[1] = -scale[1];
+      translate[1] = ctx->DrawBuffer->Height - translate[1];
+   }
+
+   translate[0] += SUBPIXEL_X;
+   translate[1] += SUBPIXEL_Y;
+
+   /* The engine takes depth in [0, 1] like the DRI1 driver passed it */
+   _math_matrix_viewport(&smesa->ViewportMatrix, scale, translate, 1.0);
 }
 
 /* =============================================================
- * Culling
+ * Render target
  */
 
-static void
-sisUpdateCull( struct gl_context *ctx )
+static GLboolean
+sis_rt_ok( const struct sis_renderbuffer *rb )
 {
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-   GLint cullflag, frontface;
-
-   cullflag = ctx->Polygon.CullFaceMode;
-   frontface = ctx->Polygon.FrontFace;
-
-   smesa->AGPParseSet &= ~(MASK_PsCullDirection_CCW);
-   smesa->dwPrimitiveSet &= ~(MASK_CullDirection);
-
-   if((cullflag == GL_FRONT && frontface == GL_CCW) ||
-      (cullflag == GL_BACK && frontface == GL_CW))
-   {
-      smesa->AGPParseSet |= MASK_PsCullDirection_CCW;
-      smesa->dwPrimitiveSet |= OP_3D_CullDirection_CCW;
-   }
+   return rb->bo && (rb->cpp == 2 || rb->cpp == 4) && rb->pitch % 4 == 0 &&
+	  rb->pitch <= MASK_DstBufferPitch * 4 &&
+	  rb->base.Base.Width * rb->cpp <= rb->pitch &&
+	  rb->base.Base.Width <= 4096 && rb->base.Base.Height <= 4096;
 }
 
-
-static void
-sisDDCullFace( struct gl_context *ctx, GLenum mode )
-{
-   sisUpdateCull( ctx );
-}
-
-static void
-sisDDFrontFace( struct gl_context *ctx, GLenum mode )
-{
-   sisUpdateCull( ctx );
-}
-
-/* =============================================================
- * Masks
+/* Select the render target, falling back to software for buffers the
+ * hardware can not render to.
  */
-
-static void sisDDColorMask( struct gl_context *ctx,
-			    GLboolean r, GLboolean g,
-			    GLboolean b, GLboolean a )
+void
+sisUpdateDrawBuffer( struct gl_context *ctx )
 {
    sisContextPtr smesa = SIS_CONTEXT(ctx);
-   __GLSiSHardware *prev = &smesa->prev;
-   __GLSiSHardware *current = &smesa->current;
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct sis_renderbuffer *rb = NULL;
+   struct sis_renderbuffer *drb = NULL;
+   GLboolean fallback = GL_FALSE;
 
-   if (r && g && b && ((ctx->Visual.alphaBits == 0) || a)) {
-      current->hwCapEnable2 &= ~(MASK_AlphaMaskWriteEnable |
-				 MASK_ColorMaskWriteEnable);
+   FLUSH_BATCH( smesa );
+
+   if (!_mesa_is_winsys_fbo(fb) || fb->_NumColorDrawBuffers != 1) {
+      /* GL_NONE or GL_FRONT_AND_BACK or user framebuffer objects */
+      fallback = GL_TRUE;
    } else {
-      current->hwCapEnable2 |= (MASK_AlphaMaskWriteEnable |
-                             MASK_ColorMaskWriteEnable);
-
-      current->hwDstMask = (r) ? smesa->redMask : 0 |
-			   (g) ? smesa->greenMask : 0 |
-			   (b) ? smesa->blueMask : 0 |
-			   (a) ? smesa->alphaMask : 0;
+      switch ( fb->_ColorDrawBufferIndexes[0] ) {
+      case BUFFER_FRONT_LEFT:
+      case BUFFER_BACK_LEFT:
+	 rb = sis_renderbuffer(fb->_ColorDrawBuffers[0]);
+	 break;
+      default:
+	 fallback = GL_TRUE;
+	 break;
+      }
    }
-   
-   if (current->hwDstMask != prev->hwDstMask) {
-      prev->hwDstMask = current->hwDstMask;
-      smesa->GlobalFlag |= GFLAG_DESTSETTING;
+
+   if (rb && !sis_rt_ok(rb))
+      fallback = GL_TRUE;
+
+   if (rb && !fallback && fb->Visual.depthBits) {
+      drb = ((struct sis_framebuffer *) fb)->depth_rb;
+      if (!drb || !drb->bo || drb->pitch % 4 ||
+	  drb->pitch > MASK_ZBufferPitch * 4 ||
+	  rb->base.Base.Width * drb->cpp > drb->pitch ||
+	  (uint64_t) drb->pitch * rb->base.Base.Height > drb->bo->size)
+	 fallback = GL_TRUE;
    }
-}
 
-/* =============================================================
- * Rendering attributes
- */
-
-static void sisUpdateSpecular(struct gl_context *ctx)
-{
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-   __GLSiSHardware *current = &smesa->current;
-
-   if (_mesa_need_secondary_color(ctx))
-      current->hwCapEnable |= MASK_SpecularEnable;
-   else
-      current->hwCapEnable &= ~MASK_SpecularEnable;
-}
-
-static void sisDDLightModelfv(struct gl_context *ctx, GLenum pname,
-			      const GLfloat *param)
-{
-   if (pname == GL_LIGHT_MODEL_COLOR_CONTROL) {
-      sisUpdateSpecular(ctx);
+   if (fallback) {
+      rb = NULL;
+      drb = NULL;
    }
-}
 
-static void sisDDShadeModel( struct gl_context *ctx, GLenum mode )
-{
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
+   if (rb != smesa->draw_rb || drb != smesa->depth_rb)
+      smesa->dirty |= SIS_UPLOAD_CONTEXT | SIS_UPLOAD_CLIP;
 
-   /* Signal to sisRasterPrimitive to recalculate dwPrimitiveSet */
-   smesa->hw_primitive = -1;
-}
+   smesa->draw_rb = rb;
+   smesa->depth_rb = drb;
 
-/* =============================================================
- * Window position
- */
+   /* Depth writes and tests depend on the depth buffer */
+   smesa->NewGLState |= _NEW_DEPTH;
 
-/* =============================================================
- * Viewport
- */
-
-static void sisCalcViewport( struct gl_context *ctx )
-{
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-   const GLfloat *v = ctx->Viewport._WindowMap.m;
-   GLfloat *m = smesa->hw_viewport;
-
-   /* See also sis_translate_vertex.
-    */
-   m[MAT_SX] =   v[MAT_SX];
-   m[MAT_TX] =   v[MAT_TX] + SUBPIXEL_X;
-   m[MAT_SY] = - v[MAT_SY];
-   m[MAT_TY] = - v[MAT_TY] + smesa->driDrawable->h + SUBPIXEL_Y;
-   m[MAT_SZ] =   v[MAT_SZ] * smesa->depth_scale;
-   m[MAT_TZ] =   v[MAT_TZ] * smesa->depth_scale;
-}
-
-static void sisDDViewport( struct gl_context *ctx,
-			   GLint x, GLint y,
-			   GLsizei width, GLsizei height )
-{
+   sisUpdateClipping( ctx );
    sisCalcViewport( ctx );
+
+   FALLBACK( smesa, SIS_FALLBACK_DRAW_BUFFER, fallback );
 }
 
-static void sisDDDepthRange( struct gl_context *ctx,
-			     GLclampd nearval, GLclampd farval )
+/* Window front buffers are only requested from the loader while used */
+static void
+sisDDDrawBuffer( struct gl_context *ctx )
 {
-   sisCalcViewport( ctx );
-}
+   sisContextPtr smesa = SIS_CONTEXT(ctx);
+   __DRIcontext *driContext = smesa->driContext;
 
-/* =============================================================
- * Miscellaneous
- */
+   if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+       driContext->driDrawablePriv)
+      sis_update_renderbuffers( driContext, driContext->driDrawablePriv );
+
+   sisUpdateDrawBuffer( ctx );
+}
 
 static void
-sisDDLogicOpCode( struct gl_context *ctx, GLenum opcode )
+sisDDReadBuffer( struct gl_context *ctx, GLenum mode )
 {
    sisContextPtr smesa = SIS_CONTEXT(ctx);
+   __DRIcontext *driContext = smesa->driContext;
 
-   __GLSiSHardware *prev = &smesa->prev;
-   __GLSiSHardware *current = &smesa->current;
-
-   current->hwDstSet &= ~MASK_ROP2;
-   switch (opcode)
-   {
-   case GL_CLEAR:
-      current->hwDstSet |= LOP_CLEAR;
-      break;
-   case GL_SET:
-      current->hwDstSet |= LOP_SET;
-      break;
-   case GL_COPY:
-      current->hwDstSet |= LOP_COPY;
-      break;
-   case GL_COPY_INVERTED:
-      current->hwDstSet |= LOP_COPY_INVERTED;
-      break;
-   case GL_NOOP:
-      current->hwDstSet |= LOP_NOOP;
-      break;
-   case GL_INVERT:
-      current->hwDstSet |= LOP_INVERT;
-      break;
-   case GL_AND:
-      current->hwDstSet |= LOP_AND;
-      break;
-   case GL_NAND:
-      current->hwDstSet |= LOP_NAND;
-      break;
-   case GL_OR:
-      current->hwDstSet |= LOP_OR;
-      break;
-   case GL_NOR:
-      current->hwDstSet |= LOP_NOR;
-      break;
-   case GL_XOR:
-      current->hwDstSet |= LOP_XOR;
-      break;
-   case GL_EQUIV:
-      current->hwDstSet |= LOP_EQUIV;
-      break;
-   case GL_AND_REVERSE:
-      current->hwDstSet |= LOP_AND_REVERSE;
-      break;
-   case GL_AND_INVERTED:
-      current->hwDstSet |= LOP_AND_INVERTED;
-      break;
-   case GL_OR_REVERSE:
-      current->hwDstSet |= LOP_OR_REVERSE;
-      break;
-   case GL_OR_INVERTED:
-      current->hwDstSet |= LOP_OR_INVERTED;
-      break;
-   }
-
-   if (current->hwDstSet ^ prev->hwDstSet) {
-      prev->hwDstSet = current->hwDstSet;
-      smesa->GlobalFlag |= GFLAG_DESTSETTING;
-   }
+   if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+       driContext->driReadablePriv)
+      sis_update_renderbuffers( driContext, driContext->driReadablePriv );
 }
 
-void sisDDDrawBuffer( struct gl_context *ctx, GLenum mode )
+/* Fallback to swrast for select and feedback.
+ */
+static void
+sisDDRenderMode( struct gl_context *ctx, GLenum mode )
+{
+   FALLBACK( SIS_CONTEXT(ctx), SIS_FALLBACK_RENDERMODE, (mode != GL_RENDER) );
+}
+
+/* =============================================================
+ * Hardware state
+ */
+
+/* Recomputes the 3D engine registers from the GL state */
+static void
+sisUpdateHWState( struct gl_context *ctx, GLuint new_state )
 {
    sisContextPtr smesa = SIS_CONTEXT(ctx);
-   __GLSiSHardware *prev = &smesa->prev;
-   __GLSiSHardware *current = &smesa->current;
+   __GLSiSHardware *hw = &smesa->hw;
+   const struct gl_framebuffer *fb = ctx->DrawBuffer;
+   const GLuint cmask = GET_COLORMASK(ctx->Color.ColorMask, 0);
+   GLboolean blend_fallback = GL_FALSE;
+   GLubyte refbyte;
 
-   if (ctx->DrawBuffer->_NumColorDrawBuffers != 1) {
-      FALLBACK( smesa, SIS_FALLBACK_DRAW_BUFFER, GL_TRUE );
-      return;
+   hw->hwCapEnable &= MASK_TextureEnable | MASK_TextureNumUsed;
+   hw->hwCapEnable |= MASK_FogPerspectiveEnable | MASK_TextureCacheEnable |
+		      MASK_TexturePerspectiveEnable;
+   hw->hwCapEnable2 = MASK_TextureMipmapBiasEnable;
+
+   if (ctx->Color.DitherFlag)
+      hw->hwCapEnable |= MASK_DitherEnable;
+
+   /* Alpha test */
+   CLAMPED_FLOAT_TO_UBYTE(refbyte, ctx->Color.AlphaRef);
+   hw->hwAlpha = (refbyte << 16) | sis_alpha_func(ctx->Color.AlphaFunc);
+   if (ctx->Color.AlphaEnabled)
+      hw->hwCapEnable |= MASK_AlphaTestEnable;
+
+   /* Blending, separate alpha factors and other equations are not known */
+   if (ctx->Color.BlendEnabled & 1) {
+      const GLuint src = sis_blend_src(ctx->Color.Blend[0].SrcRGB);
+      const GLuint dst = sis_blend_dst(ctx->Color.Blend[0].DstRGB);
+
+      if (src == ~0u || dst == ~0u ||
+	  ctx->Color.Blend[0].SrcRGB != ctx->Color.Blend[0].SrcA ||
+	  ctx->Color.Blend[0].DstRGB != ctx->Color.Blend[0].DstA ||
+	  ctx->Color.Blend[0].EquationRGB != GL_FUNC_ADD ||
+	  ctx->Color.Blend[0].EquationA != GL_FUNC_ADD)
+	 blend_fallback = GL_TRUE;
+      else
+	 hw->hwDstSrcBlend = src | dst;
+      if (!ctx->Color.ColorLogicOpEnabled)
+	 hw->hwCapEnable |= MASK_BlendEnable;
+   } else {
+      hw->hwDstSrcBlend = SiS_S_ONE | SiS_D_ZERO;
+   }
+   FALLBACK( smesa, SIS_FALLBACK_BLEND, blend_fallback );
+
+   /* Logic op */
+   hw->hwDstSet = ctx->Color.ColorLogicOpEnabled ?
+		  sis_rop[ctx->Color._LogicOp & 0xf] : LOP_COPY;
+
+   /* Color mask */
+   if ((cmask & 0x7) != 0x7 || (fb->Visual.alphaBits && !(cmask & 0x8))) {
+      hw->hwCapEnable2 |= MASK_AlphaMaskWriteEnable | MASK_ColorMaskWriteEnable;
+      hw->hwDstMask = ((cmask & 0x1) ? smesa->redMask : 0) |
+		      ((cmask & 0x2) ? smesa->greenMask : 0) |
+		      ((cmask & 0x4) ? smesa->blueMask : 0) |
+		      ((cmask & 0x8) ? smesa->alphaMask : 0);
+   } else {
+      hw->hwDstMask = 0xffffffff;
    }
 
-   current->hwDstSet &= ~MASK_DstBufferPitch;
-   switch ( ctx->DrawBuffer->_ColorDrawBufferIndexes[0] ) {
-   case BUFFER_FRONT_LEFT:
-      FALLBACK( smesa, SIS_FALLBACK_DRAW_BUFFER, GL_FALSE );
-      current->hwOffsetDest = smesa->front.offset >> 1;
-      current->hwDstSet |= smesa->front.pitch >> 2;
+   /* Culling, both faces culled draw nothing */
+   smesa->cull_ccw = (ctx->Polygon.CullFaceMode == GL_FRONT &&
+		      ctx->Polygon.FrontFace == GL_CCW) ||
+		     (ctx->Polygon.CullFaceMode == GL_BACK &&
+		      ctx->Polygon.FrontFace == GL_CW);
+   if (ctx->Polygon.CullFlag)
+      hw->hwCapEnable |= MASK_CullEnable;
+   FALLBACK( smesa, SIS_FALLBACK_CULL, ctx->Polygon.CullFlag &&
+	     ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK );
+
+   /* Depth */
+   hw->hwZ = sis_depth_func(ctx->Depth.Func);
+   switch (smesa->zFormat) {
+   case SIS_DEPTH_Z32:
+      hw->hwZ |= SiS_ZFORMAT_Z32;
       break;
-   case BUFFER_BACK_LEFT:
-      FALLBACK( smesa, SIS_FALLBACK_DRAW_BUFFER, GL_FALSE );
-      current->hwOffsetDest = smesa->back.offset >> 1;
-      current->hwDstSet |= smesa->back.pitch >> 2;
+   case SIS_DEPTH_S8Z24:
+      hw->hwZ |= SiS_ZFORMAT_S8Z24;
       break;
    default:
-      FALLBACK( smesa, SIS_FALLBACK_DRAW_BUFFER, GL_TRUE );
-      return;
+      hw->hwZ |= SiS_ZFORMAT_Z16;
+      break;
    }
+   hw->hwZMask = 0xffffffff;
+   if (ctx->Depth.Test && smesa->depth_rb)
+      hw->hwCapEnable |= MASK_ZTestEnable;
 
-   if (current->hwDstSet != prev->hwDstSet) {
-      prev->hwDstSet = current->hwDstSet;
-      smesa->GlobalFlag |= GFLAG_DESTSETTING;
-   }
-
-   if (current->hwOffsetDest != prev->hwOffsetDest) {
-      prev->hwOffsetDest = current->hwOffsetDest;
-      smesa->GlobalFlag |= GFLAG_DESTSETTING;
-   }
-}
-
-/* =============================================================
- * Polygon stipple
- */
-
-/* =============================================================
- * Render mode
- */
-
-/* =============================================================
- * State enable/disable
- */
-
-static void
-sisDDEnable( struct gl_context * ctx, GLenum cap, GLboolean state )
-{
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-
-   __GLSiSHardware *current = &smesa->current;
-
-   switch (cap)
-   {
-   case GL_ALPHA_TEST:
-      if (state)
-         current->hwCapEnable |= MASK_AlphaTestEnable;
-      else
-         current->hwCapEnable &= ~MASK_AlphaTestEnable;
-      break;
-   case GL_BLEND:
-      /* TODO: */
-      if (state)
-      /* if (state & !ctx->Color.ColorLogicOpEnabled) */
-         current->hwCapEnable |= MASK_BlendEnable;
-      else
-         current->hwCapEnable &= ~MASK_BlendEnable;
-      break;
-   case GL_CULL_FACE:
-      if (state)
-         current->hwCapEnable |= MASK_CullEnable;
-      else
-         current->hwCapEnable &= ~MASK_CullEnable;
-      break;
-   case GL_DEPTH_TEST:
-      if (state && smesa->depth.offset != 0)
-         current->hwCapEnable |= MASK_ZTestEnable;
-      else
-         current->hwCapEnable &= ~MASK_ZTestEnable;
-      sisDDDepthMask( ctx, ctx->Depth.Mask );
-      break;
-   case GL_DITHER:
-      if (state)
-         current->hwCapEnable |= MASK_DitherEnable;
-      else
-         current->hwCapEnable &= ~MASK_DitherEnable;
-      break;
-   case GL_FOG:
-      if (state)
-         current->hwCapEnable |= MASK_FogEnable;
-      else
-         current->hwCapEnable &= ~MASK_FogEnable;
-      break;
-   case GL_COLOR_LOGIC_OP:
-      if (state)
-         sisDDLogicOpCode( ctx, ctx->Color.LogicOp );
-      else
-         sisDDLogicOpCode( ctx, GL_COPY );
-      break;
-   case GL_SCISSOR_TEST:
-      sisUpdateClipping( ctx );
-      break;
-   case GL_STENCIL_TEST:
-      if (state) {
-         if (smesa->zFormat != SiS_ZFORMAT_S8Z24)
-            FALLBACK(smesa, SIS_FALLBACK_STENCIL, 1);
-         else
-            current->hwCapEnable |= (MASK_StencilTestEnable |
-				     MASK_StencilWriteEnable);
+   /* Stencil, interleaved with 24 bit depth only */
+   if (_mesa_stencil_is_enabled(ctx)) {
+      if (smesa->zFormat != SIS_DEPTH_S8Z24 || !smesa->depth_rb) {
+	 FALLBACK( smesa, SIS_FALLBACK_STENCIL, GL_TRUE );
       } else {
-         FALLBACK(smesa, SIS_FALLBACK_STENCIL, 0);
-         current->hwCapEnable &= ~(MASK_StencilTestEnable |
-				   MASK_StencilWriteEnable);
+	 FALLBACK( smesa, SIS_FALLBACK_STENCIL, GL_FALSE );
+	 hw->hwCapEnable |= MASK_StencilBufferEnable |
+			    MASK_StencilTestEnable | MASK_StencilWriteEnable;
       }
-      break;
-   case GL_LIGHTING:
-   case GL_COLOR_SUM_EXT:
-      sisUpdateSpecular(ctx);
-      break;
+   } else {
+      FALLBACK( smesa, SIS_FALLBACK_STENCIL, GL_FALSE );
    }
+   sisUpdateStencil( ctx );
+   sisUpdateDepthMask( ctx );
+
+   /* Fog and specular color */
+   if (ctx->Fog.Enabled)
+      hw->hwCapEnable |= MASK_FogEnable;
+   sisUpdateFog( ctx );
+   if (_mesa_need_secondary_color(ctx))
+      hw->hwCapEnable |= MASK_SpecularEnable;
+
+   smesa->flat_shade = ctx->Light.ShadeModel == GL_FLAT;
+
+   (void) new_state;
+   smesa->dirty |= SIS_UPLOAD_CONTEXT;
 }
 
+/* Fills a context packet with the render target and the current state */
+void
+sisSetupContextPacket( sisContextPtr smesa, struct drm_sis_pkt_context *c )
+{
+   struct sis_renderbuffer *rb = smesa->draw_rb;
+   struct sis_renderbuffer *drb = smesa->depth_rb;
+   const __GLSiSHardware *hw = &smesa->hw;
+
+   c->color_bo = sis_cmdbuf_add_bo( &smesa->cmdbuf, rb->bo,
+				    SIS_SUBMIT_BO_WRITE, false );
+   c->color_offset = 0;
+   c->color_pitch = rb->pitch;
+   c->color_format = rb->cpp == 2 ? SIS_COLOR_RGB565 : SIS_COLOR_ARGB8888;
+   if (drb) {
+      c->depth_bo = sis_cmdbuf_add_bo( &smesa->cmdbuf, drb->bo,
+				       SIS_SUBMIT_BO_READ |
+				       SIS_SUBMIT_BO_WRITE, false );
+      c->depth_offset = 0;
+      c->depth_pitch = drb->pitch;
+      c->depth_format = smesa->zFormat;
+   } else {
+      c->depth_bo = SIS_NO_BO;
+      c->depth_offset = 0;
+      c->depth_pitch = 0;
+      c->depth_format = SIS_DEPTH_NONE;
+   }
+   c->width = rb->base.Base.Width;
+   c->height = rb->base.Base.Height;
+   c->tenable = hw->hwCapEnable;
+   c->tenable2 = hw->hwCapEnable2;
+   c->zset = hw->hwZ;
+   c->zbias = hw->hwZBias;
+   c->zmask = hw->hwZMask;
+   c->alphaset = hw->hwAlpha;
+   c->dstset = hw->hwDstSet;
+   c->dstmask = hw->hwDstMask;
+   c->fogset = hw->hwFog;
+   c->fogfar = hw->hwFogFar;
+   c->foginv = hw->hwFogInverse;
+   c->fogdensity = hw->hwFogDensity;
+   c->stencilset = hw->hwStSetting;
+   c->stencilset2 = hw->hwStSetting2;
+   c->blend = hw->hwDstSrcBlend;
+   c->texblend_factor = hw->hwTexEnvColor;
+   c->texblend_color0 = hw->hwTexBlendColor0;
+   c->texblend_color1 = hw->hwTexBlendColor1;
+   c->texblend_alpha0 = hw->hwTexBlendAlpha0;
+   c->texblend_alpha1 = hw->hwTexBlendAlpha1;
+}
+
+static GLboolean
+sisEmitTexture( sisContextPtr smesa, int unit )
+{
+   const struct sis_tex_unit *tu = &smesa->tex[unit];
+   const sisTexObjPtr t = tu->obj;
+   struct drm_sis_pkt_texture *pkt;
+   GLint i, n = t->lastLevel - t->firstLevel + 1;
+
+   pkt = (struct drm_sis_pkt_texture *)
+      sis_cmdbuf_packet( &smesa->cmdbuf, SIS_PKT_TEXTURE, sizeof(*pkt) / 4 );
+   if (!pkt)
+      return GL_FALSE;
+
+   memset( pkt, 0, sizeof(*pkt) );
+   pkt->unit = unit;
+   pkt->bo = sis_cmdbuf_add_bo( &smesa->cmdbuf, t->bo, SIS_SUBMIT_BO_READ,
+				true );
+   pkt->set = tu->set;
+   pkt->mip = tu->mip;
+   pkt->border = tu->border;
+   for (i = 0; i < n; i++) {
+      pkt->offset[i] = t->offsets[i];
+      pkt->pitch[i] = t->pitches[i];
+   }
+   return GL_TRUE;
+}
+
+/**
+ * Queue the state for the next vertex packet of ndw dwords, the batch is
+ * submitted first if the buffers or the commands would not fit.
+ */
+GLboolean
+sisEmitHwState( sisContextPtr smesa, unsigned ndw )
+{
+   struct sis_renderbuffer *rb = smesa->draw_rb;
+   struct sis_renderbuffer *drb = smesa->depth_rb;
+   struct sis_bo *bos[4];
+   bool tex[4];
+   unsigned nr_bos = 0, extra, i;
+
+   tex[nr_bos] = false;
+   bos[nr_bos++] = rb->bo;
+   if (drb) {
+      tex[nr_bos] = false;
+      bos[nr_bos++] = drb->bo;
+   }
+   for (i = 0; i < SIS_MAX_TEXTURES; i++) {
+      if (smesa->tex[i].obj) {
+	 tex[nr_bos] = true;
+	 bos[nr_bos++] = smesa->tex[i].obj->bo;
+      }
+   }
+
+   extra = (1 + sizeof(struct drm_sis_pkt_context) / 4) +
+	   2 * (1 + sizeof(struct drm_sis_pkt_texture) / 4) +
+	   (1 + sizeof(struct drm_sis_pkt_clip) / 4);
+
+   if (!sisReserveBatch( smesa, bos, tex, nr_bos, extra + ndw )) {
+      fprintf(stderr, "sis: render target and textures exceed video memory\n");
+      return GL_FALSE;
+   }
+
+   if (smesa->dirty & SIS_UPLOAD_CONTEXT) {
+      struct drm_sis_pkt_context *c;
+
+      c = (struct drm_sis_pkt_context *)
+	 sis_cmdbuf_packet( &smesa->cmdbuf, SIS_PKT_CONTEXT, sizeof(*c) / 4 );
+      if (!c)
+	 return GL_FALSE;
+      sisSetupContextPacket( smesa, c );
+
+      /* The kernel drops the texture state with a new context */
+      smesa->dirty |= SIS_UPLOAD_CLIP | SIS_UPLOAD_TEX0 | SIS_UPLOAD_TEX1;
+   }
+
+   for (i = 0; i < SIS_MAX_TEXTURES; i++) {
+      if ((smesa->dirty & (SIS_UPLOAD_TEX0 << i)) && smesa->tex[i].obj &&
+	  !sisEmitTexture( smesa, i ))
+	 return GL_FALSE;
+   }
+
+   if (smesa->dirty & SIS_UPLOAD_CLIP) {
+      const GLuint x1 = MIN2(smesa->clip.x1, rb->base.Base.Width);
+      const GLuint y1 = MIN2(smesa->clip.y1, rb->base.Base.Height);
+      const GLuint x2 = MIN2(smesa->clip.x2, rb->base.Base.Width);
+      const GLuint y2 = MIN2(smesa->clip.y2, rb->base.Base.Height);
+      struct drm_sis_pkt_clip *clip;
+
+      /* An empty scissor draws nothing, the vertices are dropped */
+      if (x1 >= x2 || y1 >= y2) {
+	 smesa->dirty = SIS_UPLOAD_CLIP;
+	 return GL_FALSE;
+      }
+
+      clip = (struct drm_sis_pkt_clip *)
+	 sis_cmdbuf_packet( &smesa->cmdbuf, SIS_PKT_CLIP, sizeof(*clip) / 4 );
+      if (!clip)
+	 return GL_FALSE;
+      clip->x1 = x1;
+      clip->y1 = y1;
+      clip->x2 = x2;
+      clip->y2 = y2;
+   }
+
+   smesa->dirty = 0;
+
+   if (smesa->glCtx.DrawBuffer->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)
+      smesa->front_buffer_dirty = GL_TRUE;
+
+   return GL_TRUE;
+}
 
 /* =============================================================
- * State initialization, management
+ * State validation
  */
 
-/* Called before beginning of rendering. */
+#define _SIS_NEW_HWSTATE (_NEW_COLOR | _NEW_DEPTH | _NEW_STENCIL |	\
+			  _NEW_FOG | _NEW_LIGHT | _NEW_POLYGON |	\
+			  _NEW_BUFFERS | _NEW_TEXTURE)
+
 void
-sisUpdateHWState( struct gl_context *ctx )
+sisValidateState( struct gl_context *ctx )
 {
    sisContextPtr smesa = SIS_CONTEXT(ctx);
-   __GLSiSHardware *prev = &smesa->prev;
-   __GLSiSHardware *current = &smesa->current;
+   GLuint new_state = smesa->NewGLState;
 
-   /* enable setting 1 */
-   if (current->hwCapEnable ^ prev->hwCapEnable) {
-      prev->hwCapEnable = current->hwCapEnable;
-      smesa->GlobalFlag |= GFLAG_ENABLESETTING;
+   FLUSH_BATCH( smesa );
+
+   if (new_state & _NEW_BUFFERS)
+      sisUpdateDrawBuffer( ctx );
+
+   if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT)) {
+      sisUpdateClipping( ctx );
+      sisCalcViewport( ctx );
    }
 
-  /* enable setting 2 */
-   if (current->hwCapEnable2 ^ prev->hwCapEnable2) {
-      prev->hwCapEnable2 = current->hwCapEnable2;
-      smesa->GlobalFlag |= GFLAG_ENABLESETTING2;
-   }
+   if (new_state & _NEW_TEXTURE)
+      sisUpdateTextureState( ctx );
 
-   if (smesa->GlobalFlag & GFLAG_RENDER_STATES)
-      sis_update_render_state( smesa );
+   if (smesa->NewGLState & _SIS_NEW_HWSTATE)
+      sisUpdateHWState( ctx, smesa->NewGLState );
 
-   if (smesa->GlobalFlag & GFLAG_TEXTURE_STATES)
-      sis_update_texture_state( smesa );
+   if (!smesa->Fallback)
+      sisChooseRenderState( ctx );
+
+   smesa->NewGLState = 0;
 }
 
 static void
-sisDDInvalidateState( struct gl_context *ctx, GLuint new_state )
+sisDDInvalidateState( struct gl_context *ctx )
 {
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
+   GLuint new_state = ctx->NewState;
+
+   if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
+      _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
 
    _swrast_InvalidateState( ctx, new_state );
    _swsetup_InvalidateState( ctx, new_state );
-   _vbo_InvalidateState( ctx, new_state );
    _tnl_InvalidateState( ctx, new_state );
-   smesa->NewGLState |= new_state;
+   SIS_CONTEXT(ctx)->NewGLState |= new_state;
+}
+
+static void
+sisRunPipeline( struct gl_context *ctx )
+{
+   sisContextPtr smesa = SIS_CONTEXT(ctx);
+
+   sisPrepareRender( smesa );
+
+   if (smesa->NewGLState)
+      sisValidateState( ctx );
+
+   _tnl_run_pipeline( ctx );
 }
 
 /* Initialize the context's hardware state.
  */
-void sisDDInitState( sisContextPtr smesa )
+void
+sisDDInitState( sisContextPtr smesa )
 {
-   __GLSiSHardware *current = &smesa->current;
-   __GLSiSHardware *prev = &(smesa->prev);
-   struct gl_context *ctx = smesa->glCtx;
+   struct gl_context *ctx = &smesa->glCtx;
+   __GLSiSHardware *hw = &smesa->hw;
 
-   /* add Texture Perspective Enable */
-   prev->hwCapEnable = MASK_FogPerspectiveEnable | MASK_TextureCacheEnable |
-      MASK_TexturePerspectiveEnable | MASK_DitherEnable;
-
-   /*
-   prev->hwCapEnable2 = 0x00aa0080;
-   */
-   /* if multi-texture enabled, disable Z pre-test */
-   prev->hwCapEnable2 = MASK_TextureMipmapBiasEnable;
-
-   /* Z test mode is LESS */
-   prev->hwZ = SiS_Z_COMP_S_LT_B;
-
-   /* Depth mask */
-   prev->hwZMask = 0xffffffff;
-
-   /* Alpha test mode is ALWAYS, alpha ref value is 0 */
-   prev->hwAlpha = SiS_ALPHA_ALWAYS;
-
-   /* ROP2 is COPYPEN */
-   prev->hwDstSet = LOP_COPY;
-
-   /* color mask */
-   prev->hwDstMask = 0xffffffff;
-
-   /* LinePattern is 0, Repeat Factor is 0 */
-   prev->hwLinePattern = 0x00008000;
-
-   /* Src blend is BLEND_ONE, Dst blend is D3DBLEND_ZERO */
-   prev->hwDstSrcBlend = SiS_S_ONE | SiS_D_ZERO;
-
-   /* Stenciling disabled, function ALWAYS, ref value zero, mask all ones */
-   prev->hwStSetting = STENCIL_FORMAT_8 | SiS_STENCIL_ALWAYS | 0xff;
-   /* Op is KEEP for all three operations */
-   prev->hwStSetting2 = SiS_SFAIL_KEEP | SiS_SPASS_ZFAIL_KEEP | 
-      SiS_SPASS_ZPASS_KEEP;
-
-   /* Texture mapping mode is Tile */
-#if 0
-   prev->texture[0].hwTextureSet = 0x00030000;
-#endif
-   /* Magnified & minified texture filter is NEAREST */
-#if 0
-   prev->texture[0].hwTextureMip = 0;
-#endif
+   memset( hw, 0, sizeof(*hw) );
 
    /* Texture Blending setting -- use fragment color/alpha*/
-   prev->hwTexBlendColor0 = STAGE0_C_CF;
-   prev->hwTexBlendColor1 = STAGE1_C_CF;
-   prev->hwTexBlendAlpha0 = STAGE0_A_AF;
-   prev->hwTexBlendAlpha1 = STAGE1_A_AF;
-   
-   switch (smesa->bytesPerPixel)
-   {
-   case 2:
-      prev->hwDstSet |= DST_FORMAT_RGB_565;
-      break;
-   case 4:
-      prev->hwDstSet |= DST_FORMAT_ARGB_8888;
-      break;
-   }
+   hw->hwTexBlendColor0 = STAGE0_C_CF;
+   hw->hwTexBlendColor1 = STAGE1_C_CF;
+   hw->hwTexBlendAlpha0 = STAGE0_A_AF;
+   hw->hwTexBlendAlpha1 = STAGE1_A_AF;
 
-   switch (ctx->Visual.depthBits)
-   {
-   case 0:
-      prev->hwCapEnable &= ~MASK_ZWriteEnable;
-   case 16:
-      smesa->zFormat = SiS_ZFORMAT_Z16;
-      prev->hwCapEnable |= MASK_ZWriteEnable;
-      smesa->depth_scale = 1.0 / (GLfloat)0xffff;
-      break;
+   /* Polygon offset units in the [0, 1] depth of the vertices */
+   switch (ctx->Visual.depthBits) {
    case 32:
-      smesa->zFormat = SiS_ZFORMAT_Z32;
-      prev->hwCapEnable |= MASK_ZWriteEnable;
+      smesa->zFormat = SIS_DEPTH_Z32;
       smesa->depth_scale = 1.0 / (GLfloat)0xffffffff;
       break;
    case 24:
-      assert (ctx->Visual.stencilBits);
-      smesa->zFormat = SiS_ZFORMAT_S8Z24;
-      prev->hwCapEnable |= MASK_StencilBufferEnable;
-      prev->hwCapEnable |= MASK_ZWriteEnable;
+      smesa->zFormat = SIS_DEPTH_S8Z24;
       smesa->depth_scale = 1.0 / (GLfloat)0xffffff;
+      break;
+   case 16:
+      smesa->zFormat = SIS_DEPTH_Z16;
+      smesa->depth_scale = 1.0 / (GLfloat)0xffff;
+      break;
+   default:
+      smesa->zFormat = SIS_DEPTH_NONE;
+      smesa->depth_scale = 1.0 / (GLfloat)0xffff;
       break;
    }
 
-   prev->hwZ |= smesa->zFormat;
-
-   /* TODO: need to clear cache? */
-   smesa->clearTexCache = GL_TRUE;
-
-   smesa->clearColorPattern = 0;
-
-   smesa->AGPParseSet = MASK_PsTexture1FromB | MASK_PsBumpTextureFromC;
-   smesa->dwPrimitiveSet = OP_3D_Texture1FromB | OP_3D_TextureBumpFromC;
-
-   sisUpdateZStencilPattern( smesa, 1.0, 0 );
-   sisUpdateCull( ctx );
-
-   memcpy( current, prev, sizeof (__GLSiSHardware) );
-
-   /* Set initial fog settings. Start and end are the same case.  */
-   sisDDFogfv( ctx, GL_FOG_DENSITY, &ctx->Fog.Density );
-   sisDDFogfv( ctx, GL_FOG_END, &ctx->Fog.End );
-   sisDDFogfv( ctx, GL_FOG_COORDINATE_SOURCE_EXT, NULL );
-   sisDDFogfv( ctx, GL_FOG_MODE, NULL );
+   smesa->tmu_source[0] = 0;
+   smesa->tmu_source[1] = 1;
+   smesa->hw_primitive = SIS_PRIM_TRIANGLES;
+   smesa->dirty = SIS_UPLOAD_ALL;
+   smesa->NewGLState = ~0;
 }
 
 /* Initialize the driver's state functions.
  */
-void sisDDInitStateFuncs( struct gl_context *ctx )
+void
+sisDDInitStateFuncs( struct gl_context *ctx )
 {
    ctx->Driver.UpdateState	 = sisDDInvalidateState;
-
-   ctx->Driver.Clear		 = sisDDClear;
-   ctx->Driver.ClearColor	 = sisDDClearColor;
-   ctx->Driver.ClearDepth	 = sisDDClearDepth;
-   ctx->Driver.ClearStencil	 = sisDDClearStencil;
-
-   ctx->Driver.AlphaFunc	 = sisDDAlphaFunc;
-   ctx->Driver.BlendFuncSeparate = sisDDBlendFuncSeparate;
-   ctx->Driver.ColorMask	 = sisDDColorMask;
-   ctx->Driver.CullFace		 = sisDDCullFace;
-   ctx->Driver.DepthMask	 = sisDDDepthMask;
-   ctx->Driver.DepthFunc	 = sisDDDepthFunc;
-   ctx->Driver.DepthRange	 = sisDDDepthRange;
    ctx->Driver.DrawBuffer	 = sisDDDrawBuffer;
-   ctx->Driver.Enable		 = sisDDEnable;
-   ctx->Driver.FrontFace	 = sisDDFrontFace;
-   ctx->Driver.Fogfv		 = sisDDFogfv;
-   ctx->Driver.Hint		 = NULL;
-   ctx->Driver.Lightfv		 = NULL;
-   ctx->Driver.LogicOpcode	 = sisDDLogicOpCode;
-   ctx->Driver.PolygonMode	 = NULL;
-   ctx->Driver.PolygonStipple	 = NULL;
-   ctx->Driver.ReadBuffer	 = NULL;
-   ctx->Driver.RenderMode	 = NULL;
-   ctx->Driver.Scissor		 = sisDDScissor;
-   ctx->Driver.ShadeModel	 = sisDDShadeModel;
-   ctx->Driver.LightModelfv	 = sisDDLightModelfv;
-   ctx->Driver.Viewport		 = sisDDViewport;
+   ctx->Driver.ReadBuffer	 = sisDDReadBuffer;
+   ctx->Driver.RenderMode	 = sisDDRenderMode;
 
-   /* XXX this should go away */
-   ctx->Driver.ResizeBuffers	 = sisReAllocateBuffers;
+   TNL_CONTEXT(ctx)->Driver.RunPipeline = sisRunPipeline;
 }

@@ -2,6 +2,7 @@
 
 Copyright 2000 Silicon Integrated Systems Corp, Inc., HsinChu, Taiwan.
 Copyright 2003 Eric Anholt
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -34,27 +35,21 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #ifndef _sis_ctx_h_
 #define _sis_ctx_h_
 
-#include "main/context.h"
+#include <stdint.h>
 #include "dri_util.h"
-#include "drm.h"
-#include "drm_sarea.h"
-#include "xmlconfig.h"
+#include "main/mtypes.h"
+#include "main/macros.h"
+#include "main/colormac.h"
+#include "math/m_matrix.h"
 #include "tnl/t_vertex.h"
+#include "swrast/s_context.h"
+#include "util/xmlconfig.h"
 
+#include "drm-uapi/sis_drm.h"
 #include "sis_screen.h"
 #include "sis_reg.h"
-#include "sis6326_reg.h"
-#include "sis_dri.h"
-
-/* for GLboolean */
-#include <GL/gl.h>
-
-#define PCI_CHIP_SIS300		0x0300
-#define PCI_CHIP_SIS630		0x6300
-#define PCI_CHIP_SIS540		0x5300
-
-#define NEW_TEXTURING		0x1
-#define NEW_TEXTURE_ENV		0x2
+#include "sis_bo.h"
+#include "sis_cmdbuf.h"
 
 /* Flags for software fallback cases:
  */
@@ -67,43 +62,17 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #define SIS_FALLBACK_STENCIL		0x0040
 #define SIS_FALLBACK_WRITEMASK		0x0080
 #define SIS_FALLBACK_DISABLE		0x0100
+#define SIS_FALLBACK_RENDERMODE		0x0200
+#define SIS_FALLBACK_BLEND		0x0400
+#define SIS_FALLBACK_CULL		0x0800
+#define SIS_FALLBACK_FOG		0x1000
 
-/* Flags for hardware state that needs to be updated */
-#define GFLAG_ENABLESETTING		0x00000001
-#define GFLAG_ENABLESETTING2		0x00000002
-#define GFLAG_ZSETTING			0x00000004
-#define GFLAG_ALPHASETTING		0x00000008
-#define GFLAG_DESTSETTING		0x00000010
-#define GFLAG_LINESETTING		0x00000020
-#define GFLAG_STENCILSETTING		0x00000040
-#define GFLAG_FOGSETTING		0x00000080
-#define GFLAG_DSTBLEND			0x00000100
-#define GFLAG_CLIPPING			0x00000200
-#define CFLAG_TEXTURERESET		0x00000400
-#define GFLAG_TEXTUREMIPMAP		0x00000800
-#define GFLAG_TEXBORDERCOLOR		0x00001000
-#define GFLAG_TEXTUREADDRESS		0x00002000
-#define GFLAG_TEXTUREENV		0x00004000
-#define CFLAG_TEXTURERESET_1		0x00008000
-#define GFLAG_TEXTUREMIPMAP_1		0x00010000
-#define GFLAG_TEXBORDERCOLOR_1		0x00020000
-#define GFLAG_TEXTUREADDRESS_1		0x00040000
-#define GFLAG_TEXTUREENV_1		0x00080000
-#define GFLAG_ALL			0x000fffff
-
-#define GFLAG_TEXTURE_STATES (CFLAG_TEXTURERESET | GFLAG_TEXTUREMIPMAP | \
-			      GFLAG_TEXBORDERCOLOR | GFLAG_TEXTUREADDRESS | \
-			      CFLAG_TEXTURERESET_1 | GFLAG_TEXTUREMIPMAP_1 | \
-			      GFLAG_TEXBORDERCOLOR_1 | \
-			      GFLAG_TEXTUREADDRESS_1 | \
-			      GFLAG_TEXTUREENV | GFLAG_TEXTUREENV_1)
-
-
-#define GFLAG_RENDER_STATES  (GFLAG_ENABLESETTING | GFLAG_ENABLESETTING2 | \
-			      GFLAG_ZSETTING | GFLAG_ALPHASETTING | \
-			      GFLAG_DESTSETTING | GFLAG_FOGSETTING | \
-			      GFLAG_STENCILSETTING | GFLAG_DSTBLEND | \
-			      GFLAG_CLIPPING)
+/* State to be (re-)emitted with the next vertex packet */
+#define SIS_UPLOAD_CONTEXT		0x1
+#define SIS_UPLOAD_TEX0			0x2
+#define SIS_UPLOAD_TEX1			0x4
+#define SIS_UPLOAD_CLIP			0x8
+#define SIS_UPLOAD_ALL			0xf
 
 /* Use the templated vertex format:
  */
@@ -116,272 +85,167 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #define SUBPIXEL_X  (-0.5F)
 #define SUBPIXEL_Y  (-0.5F)
 
-#define SIS_MAX_TEXTURE_SIZE 2048
-#define SIS_MAX_TEXTURES 2
-#define SIS_MAX_TEXTURE_LEVELS		11
-#define SIS_MAX_FRAME_LENGTH 3
+#define SIS_MAX_TEXTURE_SIZE		2048
+#define SIS_MAX_TEXTURES		2
+#define SIS_MAX_TEXTURE_LEVELS		12
 
-typedef struct {
-   GLubyte *Data;		/* Pointer to texture in offscreen */
-   GLuint memType;		/* VIDEO_TYPE or AGP_TYPE */
-   void *handle;		/* Handle for sisFree*() */
-   GLuint pitch;
-   GLuint size;
-} sisTexImage;
-
+/* Texture object, all levels packed into one buffer object */
 typedef struct sis_tex_obj {
-   sisTexImage image[SIS_MAX_TEXTURE_LEVELS];	/* Image data for each mipmap
-						 * level */
-   GLenum format;		/* One of GL_ALPHA, GL_INTENSITY, GL_LUMINANCE,
-				 * GL_LUMINANCE_ALPHA, GL_RGB, GL_RGBA
-				 * MESA_YCBCR */
-   GLint hwformat;              /* One of the TEXEL_ defines */
-   GLint numImages;             /* Number of images loaded into .image */
+   struct gl_texture_object base;
+
+   struct sis_bo *bo;
+   GLuint offsets[SIS_MAX_TEXTURE_LEVELS];
+   GLuint pitches[SIS_MAX_TEXTURE_LEVELS];
+   GLuint totalSize;
+   GLint firstLevel, lastLevel;
+   GLboolean dirty;		/* system images changed */
+   GLuint hwformat;		/* TEXEL_* */
+   GLenum format;		/* base format for the texture environment */
 } sisTexObj, *sisTexObjPtr;
 
-/*
- ** Device dependent context state
- */
-typedef struct __GLSiSTextureRec
+static inline sisTexObjPtr
+sis_tex_obj( struct gl_texture_object *tObj )
 {
-  GLint hwTextureSet;
-  GLint hwTextureMip;
-  GLint hwTextureClrHigh;
-  GLint hwTextureClrLow;
-  GLint hwTexWidthHeight;	/* 6326: Texture Blending Setting */
-  GLint hwTextureBorderColor;
+   return (sisTexObjPtr) tObj;
+}
 
-  GLint texOffset0;
-  GLint texOffset1;
-  GLint texOffset2;
-  GLint texOffset3;
-  GLint texOffset4;
-  GLint texOffset5;
-  GLint texOffset6;
-  GLint texOffset7;
-  GLint texOffset8;
-  GLint texOffset9;
-  GLint texOffset10;
-  GLint texOffset11;
+/* Texture unit registers, see drm_sis_pkt_texture */
+struct sis_tex_unit {
+   sisTexObjPtr obj;
+   GLuint set;
+   GLuint mip;
+   GLuint border;
+};
 
-  GLint texPitch01;
-  GLint texPitch23;
-  GLint texPitch45;
-  GLint texPitch67;
-  GLint texPitch89;
-  GLint texPitch10;
-} __GLSiSTexture;
-
+/* 3D engine registers, see drm_sis_pkt_context */
 typedef struct __GLSiSHardwareRec
 {
-  GLint hwCapEnable, hwCapEnable2;	/*  Enable Setting */
-
-  GLint hwOffsetZ, hwZ;		/* Z Setting */
-
-  GLint hwZBias, hwZMask;	/* Z Setting */
-
-  GLint hwAlpha;		/* Alpha Setting */
-
-  GLint hwDstSet, hwDstMask;	/* Destination Setting */
-
-  GLint hwOffsetDest;		/* Destination Setting */
-
-  GLint hwLinePattern;		/* Line Setting */
-
-  GLint hwFog;			/* Fog Setting */
-
-  GLint hwFogFar, hwFogInverse;	/* Fog Distance setting */
-
-  GLint hwFogDensity;		/* Fog factor & density */
-
-  GLint hwStSetting, hwStSetting2;	/* Stencil Setting */
-
-  GLint hwStOffset;		/* Stencil Setting */
-
-  GLint hwDstSrcBlend;		/* Blending mode Setting */
-
-  GLint clipTopBottom;		/* Clip for Top & Bottom */
-
-  GLint clipLeftRight;		/* Clip for Left & Right */
-
-  struct __GLSiSTextureRec texture[2];
-
-  GLint hwTexEnvColor;		/* Texture Blending Setting */
-
-  GLint hwTexBlendSet;		/* 6326 */
-  GLint hwTexBlendColor0;
-  GLint hwTexBlendColor1;
-  GLint hwTexBlendAlpha0;
-  GLint hwTexBlendAlpha1;
-
-}
-__GLSiSHardware;
+  GLuint hwCapEnable, hwCapEnable2;	/* Enable Setting */
+  GLuint hwZ;				/* Z Setting */
+  GLuint hwZBias, hwZMask;
+  GLuint hwAlpha;			/* Alpha Setting */
+  GLuint hwDstSet, hwDstMask;		/* Destination Setting */
+  GLuint hwFog;				/* Fog Setting */
+  GLuint hwFogFar, hwFogInverse;	/* Fog Distance setting */
+  GLuint hwFogDensity;			/* Fog factor & density */
+  GLuint hwStSetting, hwStSetting2;	/* Stencil Setting */
+  GLuint hwDstSrcBlend;			/* Blending mode Setting */
+  GLuint hwTexEnvColor;			/* Texture Blending Setting */
+  GLuint hwTexBlendColor0;
+  GLuint hwTexBlendColor1;
+  GLuint hwTexBlendAlpha0;
+  GLuint hwTexBlendAlpha1;
+} __GLSiSHardware;
 
 typedef struct sis_context sisContextRec;
 typedef struct sis_context *sisContextPtr;
 
-typedef void (*sis_quad_func)( sisContextPtr, 
-			       sisVertex *,
-			       sisVertex *,
-			       sisVertex *,
-			       sisVertex * );
-
-typedef void (*sis_tri_func)( sisContextPtr, 
-			      sisVertex *,
-			      sisVertex *,
+typedef void (*sis_quad_func)( sisContextPtr, sisVertex *, sisVertex *,
+			       sisVertex *, sisVertex * );
+typedef void (*sis_tri_func)( sisContextPtr, sisVertex *, sisVertex *,
 			      sisVertex * );
+typedef void (*sis_line_func)( sisContextPtr, sisVertex *, sisVertex * );
+typedef void (*sis_point_func)( sisContextPtr, sisVertex * );
 
-typedef void (*sis_line_func)( sisContextPtr, 
-			       sisVertex *,
-			       sisVertex * );
-
-typedef void (*sis_point_func)( sisContextPtr,
-				sisVertex * );
-
-/**
- * Derived from gl_renderbuffer.
- */
 struct sis_renderbuffer {
-   struct gl_renderbuffer Base;  /* must be first! */
-   drmSize size;
-   GLuint offset;
-   void *handle;
-   GLuint pitch;
-   GLuint bpp;
-   char *map;
+   struct swrast_renderbuffer base;
+
+   struct sis_bo *bo;
+   unsigned int cpp;
+   unsigned int pitch;		/* bytes */
+   __DRIdrawable *dPriv;
+
+   /* Byte order conversion staging of a mapping, see sis_swap.h */
+   GLubyte *map_buffer;
+   GLbitfield map_mode;
+   GLuint map_row, map_rows;
+};
+
+struct sis_framebuffer {
+   struct gl_framebuffer base;
+   struct sis_renderbuffer *color_rb[2];
+   struct sis_renderbuffer *depth_rb;
 };
 
 /* Device dependent context state */
 
 struct sis_context
 {
-  /* This must be first in this structure */
-  struct gl_context *glCtx;
+  struct gl_context glCtx;
+  __DRIcontext *driContext;
+  sisScreenPtr sisScreen;
 
   /* Vertex state */
-  GLuint vertex_size;
+  GLuint vertex_size;		/* dwords */
   struct tnl_attr_map vertex_attrs[VERT_ATTRIB_MAX];
   GLuint vertex_attr_count;
-  char *verts;			/* points to tnl->clipspace.vertex_buf */
+  GLubyte *verts;		/* points to tnl->clipspace.vertex_buf */
+  GLuint vtx_format;		/* SIS_VTX_W/SPEC/UV0/UV1 of the layout */
+  GLint coloroffset;		/* dword of the color in a vertex */
+  GLint specoffset;		/* dword of the specular color, 0 without */
+  GLmatrix ViewportMatrix;
 
-  /* Vertex buffer (in system memory or AGP) state. */
-  unsigned char *vb;		/* Beginning of vertex buffer */
-  unsigned char *vb_cur;	/* Current write location in vertex buffer */
-  unsigned char *vb_last;	/* Last written location in vertex buffer */
-  unsigned char *vb_end;	/* End of vertex buffer */
-  void *vb_agp_handle;
-  GLuint vb_agp_offset;
-  GLboolean using_agp;
-  GLint coloroffset;		/* Offset in vertex format of current color */
-  GLint specoffset;		/* Offset in vertex format of specular color */
+  /* Vertices of the next vertex packet, one primitive type */
+  GLuint *vb;
+  GLuint vb_used;		/* bytes */
+  GLuint vb_size;		/* bytes */
+  GLuint vb_prim;		/* SIS_PRIM_* */
+  GLuint vb_flags;		/* SIS_VTX_* */
 
   GLuint NewGLState;
   GLuint Fallback;
   GLuint RenderIndex;
-  GLfloat hw_viewport[16];
-  GLfloat depth_scale;
-
-  unsigned int virtualX, virtualY;
-  unsigned int bytesPerPixel;
-  unsigned char *IOBase;
-  unsigned char *FbBase;
-  unsigned int displayWidth;
+  GLuint dirty;			/* SIS_UPLOAD_* */
 
   /* HW RGBA layout */
   unsigned int redMask, greenMask, blueMask, alphaMask;
-  unsigned int colorFormat;
 
-  /* Z format */
+  /* Depth format of the visual, SIS_DEPTH_* */
   unsigned int zFormat;
+  GLfloat depth_scale;
 
-  /* Clear patterns, 4 bytes */
-  unsigned int clearColorPattern;
-  unsigned int clearZStencilPattern;
-
-  /* Fallback rasterization functions 
-   */
+  /* Fallback rasterization functions */
   sis_point_func draw_point;
   sis_line_func draw_line;
   sis_tri_func draw_tri;
-  sis_quad_func draw_quad;
 
-  GLuint hw_primitive;
+  GLuint hw_primitive;		/* SIS_PRIM_* */
   GLenum raster_primitive;
   GLenum render_primitive;
+  GLboolean flat_shade;
+  GLboolean cull_ccw;
 
-  /* DRM fd */
-  int driFd;
-  
-  /* AGP Memory */
-  unsigned int AGPSize;
-  unsigned char *AGPBase;
-  unsigned int AGPAddr;
-  
-  /* register 0x89F4 */
-  GLint AGPParseSet;
+  __GLSiSHardware hw;
+  struct sis_tex_unit tex[SIS_MAX_TEXTURES];
+  GLuint tmu_source[SIS_MAX_TEXTURES];
 
-  /* register 0x89F8 */
-  GLint dwPrimitiveSet;
+  /* Current render target */
+  struct sis_renderbuffer *draw_rb;
+  struct sis_renderbuffer *depth_rb;
+  struct drm_sis_pkt_clip clip;
+  GLboolean front_buffer_dirty;
 
-  __GLSiSHardware prev, current;
+  struct sis_cmdbuf cmdbuf;
 
-  int Chipset;
-  GLboolean is6326;
-
-  GLint drawableID;
-
-  GLint GlobalFlag;
-  DECLARE_RENDERINPUTS(last_tcl_state_bitset);
-
-  /* Stereo */
-  GLboolean useStereo;
-  GLboolean stereoEnabled;
-  int stereo_drawIndex;
-  int stereo_drawSide;
-  GLboolean irqEnabled;
-
-  GLboolean clearTexCache;
-
-  GLuint TexStates[SIS_MAX_TEXTURES];
-  GLuint PrevTexFormat[SIS_MAX_TEXTURES];
-
-  int *CurrentQueueLenPtr;
-  unsigned int *FrameCountPtr;
-
-  /* Front/back/depth buffer info */
-  GLuint width, height;			/* size of buffers */
-  GLint bottom;				/* used for FLIP macro */
-  /* XXX These don't belong here.  They should be per-drawable state. */
-  struct sis_renderbuffer front;
-  struct sis_renderbuffer back;
-  struct sis_renderbuffer depth;
-  struct sis_renderbuffer stencil; /* mirrors depth */
-
-  /* Mirrors of some DRI state
+  /* Referenced by every submission to wait for all rendering, and
+   * alternating per-frame buffers to throttle the command queue
    */
-  __DRIcontext	*driContext;	/* DRI context */
-  __DRIscreen	*driScreen;	/* DRI screen */
-  __DRIdrawable	*driDrawable;	/* DRI drawable bound to this ctx */
+  struct sis_bo *sync_bo;
+  struct sis_bo *throttle_bo[2];
+  unsigned frame;
 
-  unsigned int lastStamp;	        /* mirror driDrawable->lastStamp */
-
-  drm_context_t hHWContext;
-  drm_hw_lock_t *driHwLock;
-
-  sisScreenPtr sisScreen;		/* Screen private DRI data */
-  SISSAREAPrivPtr sarea;		/* Private SAREA data */
-
-   /* Configuration cache */
-   driOptionCache optionCache;
-    GLint texture_depth;
+  /* Configuration cache */
+  driOptionCache optionCache;
+  GLint texture_depth;
 };
 
-#define SIS_CONTEXT(ctx)		((sisContextPtr)(ctx->DriverCtx))
+#define SIS_CONTEXT(ctx)		((sisContextPtr)(ctx))
 
-/* Macros */
-#define GET_IOBase(x) ((x)->IOBase)
-
-#define Y_FLIP(Y)  (smesa->bottom - (Y))
+static inline struct sis_renderbuffer *
+sis_renderbuffer(struct gl_renderbuffer *rb)
+{
+   return (struct sis_renderbuffer *) rb;
+}
 
 #define SISPACKCOLOR565( r, g, b )					\
    ((((r) & 0xf8) << 8) | (((g) & 0xfc) << 3) | (((b) & 0xf8) >> 3))
@@ -389,79 +253,19 @@ struct sis_context
 #define SISPACKCOLOR8888( r, g, b, a )					\
    (((a) << 24) | ((r) << 16) | ((g) << 8) | (b))
 
-#define SIS_VERBOSE 0
-
-
-#define MMIO(reg, value) \
-{\
-   *(volatile GLint *)(smesa->IOBase + (reg)) = value;			\
-}
-
-#define MMIO_READ(reg) *(volatile GLint *)(smesa->IOBase + (reg))
-#define MMIO_READf(reg) *(volatile GLfloat *)(smesa->IOBase + (reg))
-
-#if defined(__i386__) || defined(__x86_64__)
-#define MMIO_WMB()	__asm __volatile("" : : : "memory")
-#elif defined(__ia64__)
-#define MMIO_WMB()	__asm __volatile("mf" : : : "memory")
-#else
-#error platform needs WMB
-#endif
-
-#define mEndPrimitive()  \
-{       \
-   *(volatile GLubyte *)(smesa->IOBase + REG_3D_EndPrimitiveList) = 0xff; \
-   *(volatile GLuint *)(smesa->IOBase + 0x8b60) = 0xffffffff;		\
-}
-
-#define sis_fatal_error(...)						\
-do {									\
-	fprintf(stderr, "[%s:%d]:", __FILE__, __LINE__);		\
-	fprintf(stderr, __VA_ARGS__);					\
-	exit(-1);							\
-} while (0)
-
-/* Lock required */
-#define mWait3DCmdQueue(wLen)						\
-/* Update the mirrored queue pointer if it doesn't indicate enough space */ \
-if (*(smesa->CurrentQueueLenPtr) < (wLen)) {				\
-   *(smesa->CurrentQueueLenPtr) =					\
-      (*(GLint *)(GET_IOBase(smesa) + REG_CommandQueue) & MASK_QueueLen) - 20; \
-   /* Spin and wait if the queue is actually too full */		\
-   if (*(smesa->CurrentQueueLenPtr) < (wLen))				\
-      WaitingFor3dIdle(smesa, wLen);					\
-   *(smesa->CurrentQueueLenPtr) -= wLen;				\
-}
-
-enum _sis_verbose {
-	VERBOSE_SIS_BUFFER  = 0x1,
-	VERBOSE_SIS_MEMORY  = 0x2
-};
-
 extern GLboolean sisCreateContext( gl_api api,
 				   const struct gl_config *glVisual,
 				   __DRIcontext *driContextPriv,
-                                   void *sharedContextPrivate );
+				   const struct __DriverContextConfig *ctx_config,
+				   unsigned *error,
+				   void *sharedContextPrivate );
 extern void sisDestroyContext( __DRIcontext * );
-
-void sisReAllocateBuffers(struct gl_context *ctx, struct gl_framebuffer *drawbuffer,
-                          GLuint width, GLuint height);
 
 extern GLboolean sisMakeCurrent( __DRIcontext *driContextPriv,
                                   __DRIdrawable *driDrawPriv,
                                   __DRIdrawable *driReadPriv );
 
 extern GLboolean sisUnbindContext( __DRIcontext *driContextPriv );
-
-void WaitEngIdle (sisContextPtr smesa);
-void Wait2DEngIdle (sisContextPtr smesa);
-void WaitingFor3dIdle(sisContextPtr smesa, int wLen);
-
-/* update to hw */
-extern void sis_update_texture_state( sisContextPtr smesa );
-extern void sis_update_render_state( sisContextPtr smesa );
-extern void sis6326_update_texture_state( sisContextPtr smesa );
-extern void sis6326_update_render_state( sisContextPtr smesa );
 
 /* ================================================================
  * Debugging:
@@ -475,5 +279,7 @@ extern int SIS_DEBUG;
 #endif
 
 #define DEBUG_FALLBACKS		0x01
+#define DEBUG_IOCTL		0x02
+#define DEBUG_DRI		0x04
 
 #endif /* _sis_ctx_h_ */

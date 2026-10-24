@@ -1,8 +1,8 @@
-/* $XFree86*/ /* -*- c-basic-offset: 3 -*- */
 /**************************************************************************
 
 Copyright 2000 Silicon Integrated Systems Corp, Inc., HsinChu, Taiwan.
 Copyright 2003 Eric Anholt
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -36,60 +36,34 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "main/mtypes.h"
 #include "main/colormac.h"
 #include "main/macros.h"
+#include "main/state.h"
+#include "util/u_endian.h"
 
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
+#include "tnl/tnl.h"
 #include "tnl/t_context.h"
 #include "tnl/t_pipeline.h"
+#include "tnl/t_vertex.h"
 
 #include "sis_context.h"
+#include "sis_ioctl.h"
 #include "sis_tris.h"
 #include "sis_state.h"
-#include "sis_lock.h"
 #include "sis_span.h"
 #include "sis_tex.h"
 
-/* 6326 and 300-series shared */
 static const GLuint hw_prim[GL_POLYGON+1] = {
-   OP_3D_POINT_DRAW,		/* GL_POINTS */
-   OP_3D_LINE_DRAW,		/* GL_LINES */
-   OP_3D_LINE_DRAW,		/* GL_LINE_LOOP */
-   OP_3D_LINE_DRAW,		/* GL_LINE_STRIP */
-   OP_3D_TRIANGLE_DRAW,		/* GL_TRIANGLES */
-   OP_3D_TRIANGLE_DRAW,		/* GL_TRIANGLE_STRIP */
-   OP_3D_TRIANGLE_DRAW,		/* GL_TRIANGLE_FAN */
-   OP_3D_TRIANGLE_DRAW,		/* GL_QUADS */
-   OP_3D_TRIANGLE_DRAW,		/* GL_QUAD_STRIP */
-   OP_3D_TRIANGLE_DRAW		/* GL_POLYGON */
-};
-
-static const GLuint hw_prim_mmio_fire[OP_3D_TRIANGLE_DRAW+1] = {
-   OP_3D_FIRE_TSARGBa,
-   OP_3D_FIRE_TSARGBb,
-   OP_3D_FIRE_TSARGBc
-};
-static const GLuint hw_prim_6326_mmio_fire[OP_3D_TRIANGLE_DRAW+1] = {
-   OP_6326_3D_FIRE_TSARGBa,
-   OP_6326_3D_FIRE_TSARGBb,
-   OP_6326_3D_FIRE_TSARGBc
-};
-
-static const GLuint hw_prim_mmio_shade[OP_3D_TRIANGLE_DRAW+1] = {
-   SHADE_FLAT_VertexA,
-   SHADE_FLAT_VertexB,
-   SHADE_FLAT_VertexC
-};
-
-static const GLuint hw_prim_agp_type[OP_3D_TRIANGLE_DRAW+1] = {
-   MASK_PsPointList,
-   MASK_PsLineList,
-   MASK_PsTriangleList
-};
-
-static const GLuint hw_prim_agp_shade[OP_3D_TRIANGLE_DRAW+1] = {
-   MASK_PsShadingFlatA,
-   MASK_PsShadingFlatB,
-   MASK_PsShadingFlatC
+   SIS_PRIM_POINTS,		/* GL_POINTS */
+   SIS_PRIM_LINES,		/* GL_LINES */
+   SIS_PRIM_LINES,		/* GL_LINE_LOOP */
+   SIS_PRIM_LINES,		/* GL_LINE_STRIP */
+   SIS_PRIM_TRIANGLES,		/* GL_TRIANGLES */
+   SIS_PRIM_TRIANGLES,		/* GL_TRIANGLE_STRIP */
+   SIS_PRIM_TRIANGLES,		/* GL_TRIANGLE_FAN */
+   SIS_PRIM_TRIANGLES,		/* GL_QUADS */
+   SIS_PRIM_TRIANGLES,		/* GL_QUAD_STRIP */
+   SIS_PRIM_TRIANGLES		/* GL_POLYGON */
 };
 
 static void sisRasterPrimitive( struct gl_context *ctx, GLuint hwprim );
@@ -108,9 +82,9 @@ static void sisRenderPrimitive( struct gl_context *ctx, GLenum prim );
 #undef LOCAL_VARS
 #define LOCAL_VARS						\
    sisContextPtr smesa = SIS_CONTEXT(ctx);			\
-   const char *vertptr = smesa->verts;
+   const char *vertptr = (const char *)smesa->verts;
 #define VERT(x) (sisVertex *)(vertptr + (x * vertsize * sizeof(int)))
-#define VERTEX sisVertex 
+#define VERTEX sisVertex
 #undef TAG
 #define TAG(x) sis_##x
 #include "tnl_dd/t_dd_triemit.h"
@@ -118,202 +92,11 @@ static void sisRenderPrimitive( struct gl_context *ctx, GLenum prim );
 #undef LOCAL_VARS
 
 /***********************************************************************
- *             Dispatch vertices to hardware through MMIO              *
- ***********************************************************************/
-
-/* The ARGB write of the last vertex of the primitive fires the 3d engine, so
- * save it until the end.
- */
-#define SIS_MMIO_WRITE_VERTEX(_v, i, lastvert)			\
-do {								\
-   GLuint __color, __i = 0;					\
-   MMIO(REG_3D_TSXa+(i)*0x30, _v->ui[__i++]);			\
-   MMIO(REG_3D_TSYa+(i)*0x30, _v->ui[__i++]);			\
-   MMIO(REG_3D_TSZa+(i)*0x30, _v->ui[__i++]);			\
-   if (SIS_STATES & VERT_W)					\
-      MMIO(REG_3D_TSWGa+(i)*0x30, _v->ui[__i++]);		\
-   __color = _v->ui[__i++];					\
-   if (SIS_STATES & VERT_SPEC)					\
-      MMIO(REG_3D_TSFSa+(i)*0x30, _v->ui[__i++]);		\
-   if (SIS_STATES & VERT_UV0) {					\
-      MMIO(REG_3D_TSUAa+(i)*0x30, _v->ui[__i++]);		\
-      MMIO(REG_3D_TSVAa+(i)*0x30, _v->ui[__i++]);		\
-   }								\
-   if (SIS_STATES & VERT_UV1) {					\
-      MMIO(REG_3D_TSUBa+(i)*0x30, _v->ui[__i++]);		\
-      MMIO(REG_3D_TSVBa+(i)*0x30, _v->ui[__i++]);		\
-   }								\
-   if (lastvert || (SIS_STATES & VERT_SMOOTH))			\
-      MMIO(REG_3D_TSARGBa+(i)*0x30, __color);			\
-} while (0)
-
-#define SIS6326_MMIO_WRITE_VERTEX(_v, i, lastvert)		\
-do {								\
-   GLuint __color, __i = 0;					\
-   MMIO(REG_6326_3D_TSXa+(i)*0x20, _v->ui[__i++]);		\
-   MMIO(REG_6326_3D_TSYa+(i)*0x20, _v->ui[__i++]);		\
-   MMIO(REG_6326_3D_TSZa+(i)*0x20, _v->ui[__i++]);		\
-   if (SIS_STATES & VERT_W)					\
-      MMIO(REG_6326_3D_TSWa+(i)*0x20, _v->ui[__i++]);		\
-   __color = _v->ui[__i++];					\
-   if (SIS_STATES & VERT_SPEC)					\
-      MMIO(REG_6326_3D_TSFSa+(i)*0x20, _v->ui[__i++]);		\
-   if (SIS_STATES & VERT_UV0) {					\
-      MMIO(REG_6326_3D_TSUa+(i)*0x20, _v->ui[__i++]);		\
-      MMIO(REG_6326_3D_TSVa+(i)*0x20, _v->ui[__i++]);		\
-   }								\
-   if (lastvert || (SIS_STATES & VERT_SMOOTH))			\
-      MMIO(REG_6326_3D_TSARGBa+(i)*0x30, __color);		\
-} while (0)
-
-#define MMIO_VERT_REG_COUNT 10
-
-#define VERT_SMOOTH	0x01
-#define VERT_W		0x02
-#define VERT_SPEC	0x04
-#define VERT_UV0	0x08
-#define VERT_UV1	0x10
-#define VERT_6326	0x20	/* Right after UV1, but won't have a UV1 set */
-
-typedef void (*mmio_draw_func)(sisContextPtr smesa, char *verts);
-static mmio_draw_func sis_tri_func_mmio[48];
-static mmio_draw_func sis_line_func_mmio[48];
-static mmio_draw_func sis_point_func_mmio[48];
-
-#define SIS_STATES (0)
-#define TAG(x) x##_none
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH)
-#define TAG(x) x##_g
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_W)
-#define TAG(x) x##_w
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_W)
-#define TAG(x) x##_gw
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SPEC)
-#define TAG(x) x##_s
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_SPEC)
-#define TAG(x) x##_gs
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_W | VERT_SPEC)
-#define TAG(x) x##_ws
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_W | VERT_SPEC)
-#define TAG(x) x##_gws
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_UV0)
-#define TAG(x) x##_t0
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_UV0)
-#define TAG(x) x##_gt0
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_W | VERT_UV0)
-#define TAG(x) x##_wt0
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_W | VERT_UV0)
-#define TAG(x) x##_gwt0
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SPEC | VERT_UV0)
-#define TAG(x) x##_st0
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_SPEC | VERT_UV0)
-#define TAG(x) x##_gst0
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_W | VERT_SPEC | VERT_UV0)
-#define TAG(x) x##_wst0
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_W | VERT_SPEC | VERT_UV0)
-#define TAG(x) x##_gwst0
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_UV1)
-#define TAG(x) x##_t1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_UV1)
-#define TAG(x) x##_gt1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_W | VERT_UV1)
-#define TAG(x) x##_wt1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_W | VERT_UV1)
-#define TAG(x) x##_gwt1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SPEC | VERT_UV1)
-#define TAG(x) x##_st1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_SPEC | VERT_UV1)
-#define TAG(x) x##_gst1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_W | VERT_SPEC | VERT_UV1)
-#define TAG(x) x##_wst1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_W | VERT_SPEC | VERT_UV1)
-#define TAG(x) x##_gwst1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_UV0 | VERT_UV1)
-#define TAG(x) x##_t0t1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_UV0 | VERT_UV1)
-#define TAG(x) x##_gt0t1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_W | VERT_UV0 | VERT_UV1)
-#define TAG(x) x##_wt0t1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_W | VERT_UV0 | VERT_UV1)
-#define TAG(x) x##_gwt0t1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SPEC | VERT_UV0 | VERT_UV1)
-#define TAG(x) x##_st0t1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_SPEC | VERT_UV0 | VERT_UV1)
-#define TAG(x) x##_gst0t1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_W | VERT_SPEC | VERT_UV0 | VERT_UV1)
-#define TAG(x) x##_wst0t1
-#include "sis_tritmp.h"
-
-#define SIS_STATES (VERT_SMOOTH | VERT_W | VERT_SPEC | VERT_UV0 | VERT_UV1)
-#define TAG(x) x##_gwst0t1
-#include "sis_tritmp.h"
-
-/***********************************************************************
  *          Macros for t_dd_tritmp.h to draw basic primitives          *
  ***********************************************************************/
 
 #define TRI( a, b, c )				\
-do { 						\
+do {						\
    if (DO_FALLBACK)				\
       smesa->draw_tri( smesa, a, b, c );	\
    else						\
@@ -321,7 +104,7 @@ do { 						\
 } while (0)
 
 #define QUAD( a, b, c, d )			\
-do { 						\
+do {						\
    if (DO_FALLBACK) {				\
       smesa->draw_tri( smesa, a, b, d );	\
       smesa->draw_tri( smesa, b, c, d );	\
@@ -330,7 +113,7 @@ do { 						\
 } while (0)
 
 #define LINE( v0, v1 )				\
-do { 						\
+do {						\
    if (DO_FALLBACK)				\
       smesa->draw_line( smesa, v0, v1 );	\
    else						\
@@ -338,7 +121,7 @@ do { 						\
 } while (0)
 
 #define POINT( v0 )				\
-do { 						\
+do {						\
    if (DO_FALLBACK)				\
       smesa->draw_point( smesa, v0 );		\
    else						\
@@ -556,15 +339,16 @@ sis_fallback_tri( sisContextPtr smesa,
 		  sisVertex *v1,
 		  sisVertex *v2 )
 {
-   struct gl_context *ctx = smesa->glCtx;
+   struct gl_context *ctx = &smesa->glCtx;
    SWvertex v[3];
+
+   FLUSH_BATCH( smesa );
    _swsetup_Translate( ctx, v0, &v[0] );
    _swsetup_Translate( ctx, v1, &v[1] );
    _swsetup_Translate( ctx, v2, &v[2] );
-   sisSpanRenderStart( ctx );
+   _swrast_render_start( ctx );
    _swrast_Triangle( ctx, &v[0], &v[1], &v[2] );
-   sisSpanRenderFinish( ctx );
-   _swrast_flush( ctx );
+   _swrast_render_finish( ctx );
 }
 
 
@@ -573,14 +357,15 @@ sis_fallback_line( sisContextPtr smesa,
 		   sisVertex *v0,
 		   sisVertex *v1 )
 {
-   struct gl_context *ctx = smesa->glCtx;
+   struct gl_context *ctx = &smesa->glCtx;
    SWvertex v[2];
+
+   FLUSH_BATCH( smesa );
    _swsetup_Translate( ctx, v0, &v[0] );
    _swsetup_Translate( ctx, v1, &v[1] );
-   sisSpanRenderStart( ctx );
+   _swrast_render_start( ctx );
    _swrast_Line( ctx, &v[0], &v[1] );
-   sisSpanRenderFinish( ctx );
-   _swrast_flush( ctx );
+   _swrast_render_finish( ctx );
 }
 
 
@@ -588,13 +373,14 @@ static void
 sis_fallback_point( sisContextPtr smesa,
 		    sisVertex *v0 )
 {
-   struct gl_context *ctx = smesa->glCtx;
+   struct gl_context *ctx = &smesa->glCtx;
    SWvertex v[1];
+
+   FLUSH_BATCH( smesa );
    _swsetup_Translate( ctx, v0, &v[0] );
-   sisSpanRenderStart( ctx );
+   _swrast_render_start( ctx );
    _swrast_Point( ctx, &v[0] );
-   sisSpanRenderFinish( ctx );
-   _swrast_flush( ctx );
+   _swrast_render_finish( ctx );
 }
 
 
@@ -636,18 +422,45 @@ sis_fallback_point( sisContextPtr smesa,
 /*                    Choose render functions                         */
 /**********************************************************************/
 
-#define POINT_FALLBACK (DD_POINT_SMOOTH)
-#define LINE_FALLBACK (DD_LINE_STIPPLE|DD_LINE_SMOOTH)
-#define TRI_FALLBACK (DD_TRI_STIPPLE|DD_TRI_SMOOTH)
-#define ANY_FALLBACK_FLAGS (POINT_FALLBACK|LINE_FALLBACK|TRI_FALLBACK)
-#define ANY_RASTER_FLAGS (DD_TRI_LIGHT_TWOSIDE|DD_TRI_OFFSET|DD_TRI_UNFILLED)
-#define _SIS_NEW_RENDER_STATE (ANY_RASTER_FLAGS | ANY_FALLBACK_FLAGS)
+#define DD_TRI_LIGHT_TWOSIDE (1 << 1)
+#define DD_TRI_UNFILLED      (1 << 2)
+#define DD_TRI_SMOOTH        (1 << 3)
+#define DD_TRI_STIPPLE       (1 << 4)
+#define DD_TRI_OFFSET        (1 << 5)
+#define DD_LINE_SMOOTH       (1 << 6)
+#define DD_LINE_STIPPLE      (1 << 7)
+#define DD_POINT_SMOOTH      (1 << 8)
+#define DD_LINE_WIDE         (1 << 9)
+#define DD_POINT_WIDE        (1 << 10)
 
-static void sisChooseRenderState(struct gl_context *ctx)
+/* Lines and points are drawn one pixel wide by the hardware */
+#define POINT_FALLBACK (DD_POINT_SMOOTH | DD_POINT_WIDE)
+#define LINE_FALLBACK (DD_LINE_STIPPLE | DD_LINE_SMOOTH | DD_LINE_WIDE)
+#define TRI_FALLBACK (DD_TRI_STIPPLE | DD_TRI_SMOOTH)
+#define ANY_FALLBACK_FLAGS (POINT_FALLBACK | LINE_FALLBACK | TRI_FALLBACK)
+#define ANY_RASTER_FLAGS (DD_TRI_LIGHT_TWOSIDE | DD_TRI_OFFSET | DD_TRI_UNFILLED)
+
+void
+sisChooseRenderState( struct gl_context *ctx )
 {
    TNLcontext *tnl = TNL_CONTEXT(ctx);
    sisContextPtr smesa = SIS_CONTEXT( ctx );
-   GLuint flags = ctx->_TriangleCaps;
+   GLuint flags =
+      ((ctx->Light.Enabled &&
+        ctx->Light.Model.TwoSide) ? DD_TRI_LIGHT_TWOSIDE : 0) |
+      ((ctx->Polygon.FrontMode != GL_FILL ||
+        ctx->Polygon.BackMode != GL_FILL) ? DD_TRI_UNFILLED : 0) |
+      (ctx->Polygon.SmoothFlag ? DD_TRI_SMOOTH : 0) |
+      (ctx->Polygon.StippleFlag ? DD_TRI_STIPPLE : 0) |
+      ((ctx->Polygon.OffsetPoint ||
+        ctx->Polygon.OffsetLine ||
+        ctx->Polygon.OffsetFill) ? DD_TRI_OFFSET : 0) |
+      (ctx->Line.SmoothFlag ? DD_LINE_SMOOTH : 0) |
+      (ctx->Line.StippleFlag ? DD_LINE_STIPPLE : 0) |
+      (ctx->Line.Width != 1.0F ? DD_LINE_WIDE : 0) |
+      (ctx->Point.SmoothFlag ? DD_POINT_SMOOTH : 0) |
+      ((ctx->Point.Size != 1.0F || ctx->Point._Attenuated ||
+        ctx->Point.PointSprite) ? DD_POINT_WIDE : 0);
    GLuint index = 0;
 
    if (smesa->Fallback)
@@ -699,75 +512,6 @@ static void sisChooseRenderState(struct gl_context *ctx)
 }
 
 /**********************************************************************/
-/*                Multipass rendering for front buffering             */
-/**********************************************************************/
-static GLboolean multipass_cliprect( struct gl_context *ctx, GLuint pass )
-{
-   sisContextPtr smesa = SIS_CONTEXT( ctx );
-
-   if (pass >= smesa->driDrawable->numClipRects) {
-      return GL_FALSE;
-   } else {
-      GLint x1, y1, x2, y2;
-
-      x1 = smesa->driDrawable->pClipRects[pass].x1 - smesa->driDrawable->x;
-      y1 = smesa->driDrawable->pClipRects[pass].y1 - smesa->driDrawable->y;
-      x2 = smesa->driDrawable->pClipRects[pass].x2 - smesa->driDrawable->x;
-      y2 = smesa->driDrawable->pClipRects[pass].y2 - smesa->driDrawable->y;
-
-      if (ctx->Scissor.Enabled) {
-         GLint scisy1 = Y_FLIP(ctx->Scissor.Y + ctx->Scissor.Height - 1);
-         GLint scisy2 = Y_FLIP(ctx->Scissor.Y);
-
-         if (ctx->Scissor.X > x1)
-            x1 = ctx->Scissor.X;
-         if (scisy1 > y1)
-            y1 = scisy1;
-         if (ctx->Scissor.X + ctx->Scissor.Width - 1 < x2)
-            x2 = ctx->Scissor.X + ctx->Scissor.Width - 1;
-         if (scisy2 < y2)
-            y2 = scisy2;
-      }
-
-      MMIO(REG_3D_ClipTopBottom, y1 << 13 | y2);
-      MMIO(REG_3D_ClipLeftRight, x1 << 13 | x2);
-      /* Mark that we clobbered these registers */
-      smesa->GlobalFlag |= GFLAG_CLIPPING;
-      return GL_TRUE;
-   }
-}
-
-
-
-/**********************************************************************/
-/*                 Validate state at pipeline start                   */
-/**********************************************************************/
-
-static void sisRunPipeline( struct gl_context *ctx )
-{
-   sisContextPtr smesa = SIS_CONTEXT( ctx );
-
-   if (smesa->NewGLState) {
-      SIS_FIREVERTICES(smesa);
-      if (smesa->NewGLState & _NEW_TEXTURE) {
-	 sisUpdateTextureState(ctx);
-      }
-
-      if (smesa->NewGLState & _SIS_NEW_RENDER_STATE)
-	 sisChooseRenderState( ctx );
-
-      smesa->NewGLState = 0;
-   }
-
-   _tnl_run_pipeline( ctx );
-
-   /* XXX: If we put flushing in sis_state.c and friends, we can avoid this.
-    * Is it worth it?
-    */
-   SIS_FIREVERTICES(smesa);
-}
-
-/**********************************************************************/
 /*                 High level hooks for t_vb_render.c                 */
 /**********************************************************************/
 
@@ -779,34 +523,10 @@ static void sisRunPipeline( struct gl_context *ctx )
 static void sisRasterPrimitive( struct gl_context *ctx, GLuint hwprim )
 {
    sisContextPtr smesa = SIS_CONTEXT(ctx);
+
    if (smesa->hw_primitive != hwprim) {
-      SIS_FIREVERTICES(smesa);
+      FLUSH_BATCH( smesa );
       smesa->hw_primitive = hwprim;
-
-      smesa->AGPParseSet &= ~(MASK_PsDataType | MASK_PsShadingMode);
-      smesa->AGPParseSet |= hw_prim_agp_type[hwprim];
-
-      if (smesa->is6326) {
-	 smesa->dwPrimitiveSet &= ~(MASK_6326_DrawPrimitiveCommand |
-	    MASK_6326_SetFirePosition | MASK_6326_ShadingMode);
-	 smesa->dwPrimitiveSet |= hwprim | hw_prim_6326_mmio_fire[hwprim];
-      } else {
-	 smesa->dwPrimitiveSet &= ~(MASK_DrawPrimitiveCommand |
-	    MASK_SetFirePosition | MASK_ShadingMode);
-	 smesa->dwPrimitiveSet |= hwprim | hw_prim_mmio_fire[hwprim];
-      }
-
-      if (ctx->Light.ShadeModel == GL_FLAT) {
-	 smesa->AGPParseSet |= hw_prim_agp_shade[hwprim];
-	 smesa->dwPrimitiveSet |= hw_prim_mmio_shade[hwprim];
-      } else {
-	 smesa->AGPParseSet |= MASK_PsShadingSmooth;
-	 if (smesa->is6326) {
-	    smesa->dwPrimitiveSet |= OP_6326_3D_SHADE_FLAT_GOURAUD;
-	 } else {
-	    smesa->dwPrimitiveSet |= SHADE_GOURAUD;
-	 }
-      }
    }
 }
 
@@ -816,7 +536,8 @@ static void sisRenderPrimitive( struct gl_context *ctx, GLenum prim )
 
    smesa->render_primitive = prim;
 
-   if (prim >= GL_TRIANGLES && (ctx->_TriangleCaps & DD_TRI_UNFILLED))
+   if (prim >= GL_TRIANGLES && (ctx->Polygon.FrontMode != GL_FILL ||
+				ctx->Polygon.BackMode != GL_FILL))
       return;
    sisRasterPrimitive( ctx, hw_prim[prim] );
 }
@@ -835,182 +556,111 @@ do {									\
    smesa->vertex_attrs[smesa->vertex_attr_count].offset = (N);		\
    smesa->vertex_attr_count++;						\
 } while (0)
-				
-static void sisRenderStart( struct gl_context *ctx )
+
+/**
+ * Install the hardware vertex layout: x y z [rhw] color [specular/fog]
+ * [u0 v0] [u1 v1] in hardware unit order.  Returns GL_FALSE for vertices
+ * the hardware can not take.
+ */
+static GLboolean
+sisSetVertexFormat( struct gl_context *ctx )
 {
-   TNLcontext *tnl = TNL_CONTEXT(ctx);
    sisContextPtr smesa = SIS_CONTEXT(ctx);
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
    struct vertex_buffer *VB = &tnl->vb;
-   DECLARE_RENDERINPUTS(index_bitset);
-   GLuint AGPParseSet = smesa->AGPParseSet;
-   GLboolean tex_fallback = GL_FALSE;
+   GLbitfield64 index_bitset = tnl->render_inputs_bitset;
+   GLuint format = 0, i;
 
-   RENDERINPUTS_COPY( index_bitset, tnl->render_inputs_bitset );
-
-   if (ctx->DrawBuffer->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT && 
-      smesa->driDrawable->numClipRects != 0)
-   {
-      multipass_cliprect(ctx, 0);
-      if (smesa->driDrawable->numClipRects > 1)
-         tnl->Driver.Render.Multipass = multipass_cliprect;
-      else
-         tnl->Driver.Render.Multipass = NULL;
-   } else {
-      tnl->Driver.Render.Multipass = NULL;
-   }
-
-   /* Important:
-    */
    VB->AttribPtr[VERT_ATTRIB_POS] = VB->NdcPtr;
    smesa->vertex_attr_count = 0;
 
-   /* EMIT_ATTR's must be in order as they tell t_vertex.c how to build up a
-    * hardware vertex.
-    */
-
-   AGPParseSet &= ~(MASK_VertexDWSize | MASK_VertexDataFormat);
-   AGPParseSet |= SiS_PS_HAS_XYZ | SiS_PS_HAS_DIFFUSE;
-   if (RENDERINPUTS_TEST_RANGE( index_bitset, _TNL_FIRST_TEX, _TNL_LAST_TEX )) {
-      EMIT_ATTR(_TNL_ATTRIB_POS, EMIT_4F_VIEWPORT);
-      AGPParseSet |= SiS_PS_HAS_W;
+   /* Perspective correct texturing needs rhw */
+   if (smesa->tex[0].obj) {
+      EMIT_ATTR( _TNL_ATTRIB_POS, EMIT_4F_VIEWPORT );
+      format |= SIS_VTX_W;
       smesa->coloroffset = 4;
    } else {
-      EMIT_ATTR(_TNL_ATTRIB_POS, EMIT_3F_VIEWPORT);
+      EMIT_ATTR( _TNL_ATTRIB_POS, EMIT_3F_VIEWPORT );
       smesa->coloroffset = 3;
    }
 
-   EMIT_ATTR(_TNL_ATTRIB_COLOR0, EMIT_4UB_4F_BGRA);
+   /* Vertex dwords are host endian, the color is BGRA in a little-endian
+    * dword with the fog factor in the specular alpha.
+    */
+#if UTIL_ARCH_LITTLE_ENDIAN
+   EMIT_ATTR( _TNL_ATTRIB_COLOR0, EMIT_4UB_4F_BGRA );
+#else
+   EMIT_ATTR( _TNL_ATTRIB_COLOR0, EMIT_4UB_4F_ARGB );
+#endif
 
    smesa->specoffset = 0;
-   if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_COLOR1 ) ||
-       RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_FOG )) {
-      AGPParseSet |= SiS_PS_HAS_SPECULAR;
+   if (index_bitset & (BITFIELD64_BIT(_TNL_ATTRIB_COLOR1) |
+		       BITFIELD64_BIT(_TNL_ATTRIB_FOG))) {
+      format |= SIS_VTX_SPEC;
+      smesa->specoffset = smesa->coloroffset + 1;
+#if UTIL_ARCH_LITTLE_ENDIAN
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1))
+	 EMIT_ATTR( _TNL_ATTRIB_COLOR1, EMIT_3UB_3F_BGR );
+      else
+	 EMIT_PAD( 3 );
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))
+	 EMIT_ATTR( _TNL_ATTRIB_FOG, EMIT_1UB_1F );
+      else
+	 EMIT_PAD( 1 );
+#else
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))
+	 EMIT_ATTR( _TNL_ATTRIB_FOG, EMIT_1UB_1F );
+      else
+	 EMIT_PAD( 1 );
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1))
+	 EMIT_ATTR( _TNL_ATTRIB_COLOR1, EMIT_3UB_3F_RGB );
+      else
+	 EMIT_PAD( 3 );
+#endif
+   }
 
-      if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_COLOR1 )) {
-	 EMIT_ATTR(_TNL_ATTRIB_COLOR1, EMIT_3UB_3F_BGR);
-	 smesa->specoffset = smesa->coloroffset + 1;
+   /* Projective texture coordinates are not supported by the hardware */
+   for (i = 0; i < SIS_MAX_TEXTURES; i++) {
+      const GLuint attr = _TNL_ATTRIB_TEX(smesa->tmu_source[i]);
+
+      if (!smesa->tex[i].obj)
+	 break;
+      if (index_bitset & BITFIELD64_BIT(attr)) {
+	 if (VB->AttribPtr[attr]->size > 3)
+	    return GL_FALSE;
+	 EMIT_ATTR( attr, EMIT_2F );
       } else {
-	 EMIT_PAD(3);
+	 EMIT_PAD( 2 * sizeof(GLfloat) );
       }
-
-      if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_FOG )) {
-	 EMIT_ATTR(_TNL_ATTRIB_FOG, EMIT_1UB_1F);
-      } else {
-	 EMIT_PAD(1);
-      }
+      format |= i ? SIS_VTX_UV1 : SIS_VTX_UV0;
    }
 
-   /* projective textures are not supported by the hardware */
-   if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_TEX0 )) {
-      if (VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 2)
-	 tex_fallback = GL_TRUE;
-      EMIT_ATTR(_TNL_ATTRIB_TEX0, EMIT_2F);
-      AGPParseSet |= SiS_PS_HAS_UV0;
-   }
-   /* Will only hit tex1 on SiS300 */
-   if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_TEX1 )) {
-      if (VB->AttribPtr[_TNL_ATTRIB_TEX1]->size > 2)
-	 tex_fallback = GL_TRUE;
-      EMIT_ATTR(_TNL_ATTRIB_TEX1, EMIT_2F);
-      AGPParseSet |= SiS_PS_HAS_UV1;
-   }
-   FALLBACK(smesa, SIS_FALLBACK_TEXTURE, tex_fallback);
+   if (format != smesa->vtx_format)
+      FLUSH_BATCH( smesa );
+   smesa->vtx_format = format;
 
-   if (!RENDERINPUTS_EQUAL( smesa->last_tcl_state_bitset, index_bitset )) {
-      smesa->AGPParseSet = AGPParseSet;
+   smesa->vertex_size = _tnl_install_attrs( ctx,
+					    smesa->vertex_attrs,
+					    smesa->vertex_attr_count,
+					    smesa->ViewportMatrix.m, 0 ) / 4;
+   smesa->verts = (GLubyte *) tnl->clipspace.vertex_buf;
+   return GL_TRUE;
+}
 
-      smesa->vertex_size =  _tnl_install_attrs( ctx, smesa->vertex_attrs, 
-	 smesa->vertex_attr_count, smesa->hw_viewport, 0 );
+static void sisRenderStart( struct gl_context *ctx )
+{
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
 
-      smesa->vertex_size >>= 2;
-      smesa->AGPParseSet |= smesa->vertex_size << 28;
+   if (!sisSetVertexFormat( ctx )) {
+      sisFallback( ctx, SIS_FALLBACK_TEXTURE, GL_TRUE );
+      tnl->Driver.Render.Start( ctx );
    }
 }
 
 static void sisRenderFinish( struct gl_context *ctx )
 {
-}
-
-/**********************************************************************/
-/*                    AGP/PCI vertex submission                       */
-/**********************************************************************/
-
-void
-sisFlushPrimsLocked(sisContextPtr smesa)
-{
-   if (smesa->vb_cur == smesa->vb_last)
-      return;
-
-   if (smesa->is6326)
-      sis6326UpdateHWState(smesa->glCtx);
-   else
-      sisUpdateHWState(smesa->glCtx);
-
-   if (smesa->using_agp) {
-      mWait3DCmdQueue(8);
-      mEndPrimitive();
-      MMIO(REG_3D_AGPCmBase, (smesa->vb_last - smesa->vb) +
-         smesa->vb_agp_offset);
-      MMIO(REG_3D_AGPTtDwNum, ((smesa->vb_cur - smesa->vb_last) / 4) |
-	 0x50000000);
-      MMIO(REG_3D_ParsingSet, smesa->AGPParseSet);
-      MMIO(REG_3D_AGPCmFire, (GLint)(-1));
-      mEndPrimitive();
-   } else {
-      int mmio_index = 0, incr = 0;
-      void (*sis_emit_func)(sisContextPtr smesa, char *verts) = NULL;
-
-      if (smesa->AGPParseSet & MASK_PsShadingSmooth)
-	 mmio_index |= VERT_SMOOTH;
-      if (smesa->AGPParseSet & SiS_PS_HAS_SPECULAR)
-	 mmio_index |= VERT_SPEC;
-      if (smesa->AGPParseSet & SiS_PS_HAS_W)
-	 mmio_index |= VERT_W;
-      if (smesa->AGPParseSet & SiS_PS_HAS_UV0)
-	 mmio_index |= VERT_UV0;
-      if (smesa->AGPParseSet & SiS_PS_HAS_UV1)
-	 mmio_index |= VERT_UV1;
-      if (smesa->is6326)
-	 mmio_index |= VERT_6326;
-
-      switch (smesa->AGPParseSet & MASK_PsDataType) {
-      case MASK_PsPointList:
-         incr = smesa->vertex_size * 4;
-	 sis_emit_func = sis_point_func_mmio[mmio_index];
-	 break;
-      case MASK_PsLineList:
-         incr = smesa->vertex_size * 4 * 2;
-	 sis_emit_func = sis_line_func_mmio[mmio_index];
-	 break;
-      case MASK_PsTriangleList:
-         incr = smesa->vertex_size * 4 * 3;
-	 sis_emit_func = sis_tri_func_mmio[mmio_index];
-	 break;
-      }
-
-      if (!smesa->is6326) {
-	 mWait3DCmdQueue(1);
-	 MMIO(REG_3D_PrimitiveSet, smesa->dwPrimitiveSet);
-      }
-      while (smesa->vb_last < smesa->vb_cur) {
-	 assert(sis_emit_func);
-	 sis_emit_func(smesa, (char *)smesa->vb_last);
-	 smesa->vb_last += incr;
-      }
-      mWait3DCmdQueue(1);
-      mEndPrimitive();
-
-      /* With PCI, we can just start writing to the start of the VB again. */
-      smesa->vb_cur = smesa->vb;
-   }
-   smesa->vb_last = smesa->vb_cur;
-}
-
-void sisFlushPrims(sisContextPtr smesa)
-{
-   LOCK_HARDWARE();
-   sisFlushPrimsLocked(smesa);
-   UNLOCK_HARDWARE();
+   if (SIS_CONTEXT(ctx)->RenderIndex & SIS_FALLBACK_BIT)
+      _swrast_flush( ctx );
 }
 
 /**********************************************************************/
@@ -1027,6 +677,10 @@ static const char * const fallbackStrings[] = {
    "glEnable(GL_STENCIL) without hw stencil buffer",
    "write mask",
    "no_rast",
+   "glRenderMode(selection or feedback)",
+   "blend function or equation",
+   "glCullFace(GL_FRONT_AND_BACK)",
+   "fog coordinate",
 };
 
 static const char *getFallbackString(GLuint bit)
@@ -1048,7 +702,7 @@ void sisFallback( struct gl_context *ctx, GLuint bit, GLboolean mode )
    if (mode) {
       smesa->Fallback |= bit;
       if (oldfallback == 0) {
-	 SIS_FIREVERTICES(smesa);
+	 FLUSH_BATCH( smesa );
 	 _swsetup_Wakeup( ctx );
 	 smesa->RenderIndex = ~0;
          if (SIS_DEBUG & DEBUG_FALLBACKS) {
@@ -1071,12 +725,8 @@ void sisFallback( struct gl_context *ctx, GLuint bit, GLboolean mode )
 
 	 _tnl_invalidate_vertex_state( ctx, ~0 );
 	 _tnl_invalidate_vertices( ctx, ~0 );
-	 _tnl_install_attrs( ctx, 
-			     smesa->vertex_attrs, 
-			     smesa->vertex_attr_count,
-			     smesa->hw_viewport, 0 ); 
-
-	 smesa->NewGLState |= _SIS_NEW_RENDER_STATE;
+	 smesa->vertex_size = 0;
+	 smesa->NewGLState |= _NEW_POLYGON | _NEW_LINE | _NEW_POINT;
          if (SIS_DEBUG & DEBUG_FALLBACKS) {
             fprintf(stderr, "SiS end rasterization fallback: 0x%x %s\n",
                     bit, getFallbackString(bit));
@@ -1090,6 +740,8 @@ void sisFallback( struct gl_context *ctx, GLuint bit, GLboolean mode )
 /*                            Initialization.                         */
 /**********************************************************************/
 
+#define SIS_MAX_VERTEX_SIZE	(10 * sizeof(GLfloat))
+
 void sisInitTriFuncs( struct gl_context *ctx )
 {
    sisContextPtr smesa = SIS_CONTEXT(ctx);
@@ -1099,45 +751,10 @@ void sisInitTriFuncs( struct gl_context *ctx )
    if (firsttime) {
       init_rast_tab();
       firsttime = 0;
-
-      sis_vert_init_none();
-      sis_vert_init_g();
-      sis_vert_init_w();
-      sis_vert_init_gw();
-      sis_vert_init_s();
-      sis_vert_init_gs();
-      sis_vert_init_ws();
-      sis_vert_init_gws();
-      sis_vert_init_t0();
-      sis_vert_init_gt0();
-      sis_vert_init_wt0();
-      sis_vert_init_gwt0();
-      sis_vert_init_st0();
-      sis_vert_init_gst0();
-      sis_vert_init_wst0();
-      sis_vert_init_gwst0();
-      sis_vert_init_t1();
-      sis_vert_init_gt1();
-      sis_vert_init_wt1();
-      sis_vert_init_gwt1();
-      sis_vert_init_st1();
-      sis_vert_init_gst1();
-      sis_vert_init_wst1();
-      sis_vert_init_gwst1();
-      sis_vert_init_t0t1();
-      sis_vert_init_gt0t1();
-      sis_vert_init_wt0t1();
-      sis_vert_init_gwt0t1();
-      sis_vert_init_st0t1();
-      sis_vert_init_gst0t1();
-      sis_vert_init_wst0t1();
-      sis_vert_init_gwst0t1();
    }
 
    smesa->RenderIndex = ~0;
-   smesa->NewGLState |= _SIS_NEW_RENDER_STATE;
 
-   tnl->Driver.RunPipeline = sisRunPipeline;
    tnl->Driver.Render.Start = sisRenderStart;
    tnl->Driver.Render.Finish = sisRenderFinish;
    tnl->Driver.Render.PrimitiveNotify = sisRenderPrimitive;
@@ -1147,8 +764,8 @@ void sisInitTriFuncs( struct gl_context *ctx )
    tnl->Driver.Render.CopyPV = _tnl_copy_pv;
    tnl->Driver.Render.Interp = _tnl_interp;
 
-   _tnl_init_vertices( ctx, ctx->Const.MaxArrayLockSize + 12, 
-		       (6 + 2*ctx->Const.MaxTextureUnits) * sizeof(GLfloat) );
+   _tnl_init_vertices( ctx, ctx->Const.MaxArrayLockSize + 12,
+		       SIS_MAX_VERTEX_SIZE );
 
-   smesa->verts = (char *)tnl->clipspace.vertex_buf;
+   smesa->verts = (GLubyte *)tnl->clipspace.vertex_buf;
 }

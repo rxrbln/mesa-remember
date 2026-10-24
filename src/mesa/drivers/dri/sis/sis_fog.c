@@ -2,6 +2,7 @@
 
 Copyright 2000 Silicon Integrated Systems Corp, Inc., HsinChu, Taiwan.
 Copyright 2003 Eric Anholt
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -33,100 +34,48 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #include "sis_context.h"
 #include "sis_state.h"
+#include "sis_tris.h"
 
 #include "main/macros.h"
 
 static GLint convertFtToFogFt( GLfloat dwInValue );
 static GLint doFPtoFixedNoRound( GLfloat dwInValue, int nFraction );
 
+/* Fog from the depth value, the fog coordinate uses the software path */
 void
-sisDDFogfv( struct gl_context *ctx, GLenum pname, const GLfloat *params )
+sisUpdateFog( struct gl_context *ctx )
 {
    sisContextPtr smesa = SIS_CONTEXT(ctx);
-   __GLSiSHardware *prev = &smesa->prev;
-   __GLSiSHardware *current = &smesa->current;
+   __GLSiSHardware *hw = &smesa->hw;
+   GLfloat range = ctx->Fog.End - ctx->Fog.Start;
 
-   float fArg;
-   GLint fogColor;
+   hw->hwFog = MASK_FogZLookup |
+	       (FLOAT_TO_UBYTE( ctx->Fog.Color[0] ) << 16) |
+	       (FLOAT_TO_UBYTE( ctx->Fog.Color[1] ) << 8) |
+	       FLOAT_TO_UBYTE( ctx->Fog.Color[2] );
 
-   switch (pname)
-   {
-   case GL_FOG_COORDINATE_SOURCE_EXT:
-      current->hwFog &= ~MASK_FogMode;
-      switch (ctx->Fog.FogCoordinateSource)
-      {
-      case GL_FOG_COORDINATE_EXT:
-         current->hwFog &= ~MASK_FogZLookup;
-         break;
-      case GL_FRAGMENT_DEPTH_EXT:
-         current->hwFog |= MASK_FogZLookup;
-         break;
-      }
-      if (current->hwFog != prev->hwFog) {
-         prev->hwFog = current->hwFog;
-         smesa->GlobalFlag |= GFLAG_FOGSETTING;
-      }
+   switch (ctx->Fog.Mode) {
+   case GL_EXP:
+      hw->hwFog |= FOGMODE_EXP;
       break;
-   case GL_FOG_MODE:
-      current->hwFog &= ~MASK_FogMode;
-      switch (ctx->Fog.Mode)
-      {
-      case GL_LINEAR:
-         current->hwFog |= FOGMODE_LINEAR;
-         break;
-      case GL_EXP:
-         current->hwFog |= FOGMODE_EXP;
-         break;
-      case GL_EXP2:
-         current->hwFog |= FOGMODE_EXP2;
-         break;
-      }
-      if (current->hwFog != prev->hwFog) {
-         prev->hwFog = current->hwFog;
-         smesa->GlobalFlag |= GFLAG_FOGSETTING;
-      }
+   case GL_EXP2:
+      hw->hwFog |= FOGMODE_EXP2;
       break;
-   case GL_FOG_DENSITY:
-      current->hwFogDensity = convertFtToFogFt( ctx->Fog.Density );
-      if (current->hwFogDensity != prev->hwFogDensity) {
-         prev->hwFogDensity = current->hwFogDensity;
-         smesa->GlobalFlag |= GFLAG_FOGSETTING;
-      }
-      break;
-   case GL_FOG_START:
-   case GL_FOG_END:
-      fArg = 1.0 / (ctx->Fog.End - ctx->Fog.Start);
-      current->hwFogInverse = doFPtoFixedNoRound( fArg, 10 );
-      if (pname == GL_FOG_END)
-      {
-         if (smesa->Chipset == PCI_CHIP_SIS300)
-            current->hwFogFar = doFPtoFixedNoRound( ctx->Fog.End, 10 );
-         else
-            current->hwFogFar = doFPtoFixedNoRound( ctx->Fog.End, 6 );
-      }
-      if (current->hwFogFar != prev->hwFogFar ||
-          current->hwFogInverse != prev->hwFogInverse)
-      {
-         prev->hwFogFar = current->hwFogFar;
-         prev->hwFogInverse = current->hwFogInverse;
-         smesa->GlobalFlag |= GFLAG_FOGSETTING;
-      }
-      break;
-   case GL_FOG_INDEX:
-      /* TODO */
-      break;
-   case GL_FOG_COLOR:
-      fogColor  = FLOAT_TO_UBYTE( ctx->Fog.Color[0] ) << 16;
-      fogColor |= FLOAT_TO_UBYTE( ctx->Fog.Color[1] ) << 8;
-      fogColor |= FLOAT_TO_UBYTE( ctx->Fog.Color[2] );
-      current->hwFog &= 0xff000000;
-      current->hwFog |= fogColor;
-      if (current->hwFog != prev->hwFog) {
-          prev->hwFog = current->hwFog;
-         smesa->GlobalFlag |= GFLAG_FOGSETTING;
-      }
+   default:
+      hw->hwFog |= FOGMODE_LINEAR;
       break;
    }
+
+   hw->hwFogDensity = convertFtToFogFt( ctx->Fog.Density );
+   hw->hwFogInverse = range != 0.0f ?
+		      doFPtoFixedNoRound( 1.0f / range, 10 ) : 0;
+   if (smesa->sisScreen->chipset == SIS_CHIP_300)
+      hw->hwFogFar = doFPtoFixedNoRound( ctx->Fog.End, 10 );
+   else
+      hw->hwFogFar = doFPtoFixedNoRound( ctx->Fog.End, 6 );
+
+   FALLBACK( smesa, SIS_FALLBACK_FOG, ctx->Fog.Enabled &&
+	     ctx->Fog.FogCoordinateSource == GL_FOG_COORDINATE_EXT );
 }
 
 static GLint

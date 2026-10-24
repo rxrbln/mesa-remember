@@ -1,6 +1,7 @@
 /**************************************************************************
 
 Copyright 2003 Eric Anholt
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -28,167 +29,254 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  *   Eric Anholt <anholt@FreeBSD.org>
  */
 
-#include "dri_util.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xf86drm.h>
 
 #include "main/context.h"
-#include "utils.h"
-#include "main/imports.h"
 #include "main/framebuffer.h"
 #include "main/renderbuffer.h"
+#include "main/fbobject.h"
+#include "swrast/s_renderbuffer.h"
+#include "util/u_memory.h"
 
 #include "sis_context.h"
-#include "sis_dri.h"
-#include "sis_lock.h"
+#include "sis_dd.h"
+#include "sis_ioctl.h"
+#include "sis_span.h"
+#include "sis_state.h"
 
-#include "xmlpool.h"
+#include "utils.h"
 
 #include "GL/internal/dri_interface.h"
 
-#define SIS_AGP_DISABLE(def) \
-DRI_CONF_OPT_BEGIN(agp_disable,bool,def)				\
-	DRI_CONF_DESC(en,"Disable AGP vertex dispatch")			\
-DRI_CONF_OPT_END
+static const driOptionDescription sis_driconf[] = {
+   DRI_CONF_SECTION_QUALITY
+      DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
+   DRI_CONF_SECTION_END
+   DRI_CONF_SECTION_DEBUG
+      DRI_CONF_NO_RAST(false)
+   DRI_CONF_SECTION_END
+};
 
-PUBLIC const char __driConfigOptions[] =
-DRI_CONF_BEGIN
-	DRI_CONF_SECTION_QUALITY
-		DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
-	DRI_CONF_SECTION_END
-	DRI_CONF_SECTION_DEBUG
-		SIS_AGP_DISABLE(true)
-		DRI_CONF_NO_RAST(false)
-	DRI_CONF_SECTION_END
-DRI_CONF_END;
-static const GLuint __driNConfigOptions = 3;
+static char *
+sis_driconf_get_xml(const char *driver_name)
+{
+   return driGetOptionsXml(sis_driconf, ARRAY_SIZE(sis_driconf));
+}
 
-extern const struct dri_extension card_extensions[];
+static const __DRIconfigOptionsExtension sis_config_options = {
+   .base = { __DRI_CONFIG_OPTIONS, 2 },
+   .xml = NULL,
+   .getXml = sis_driconf_get_xml,
+};
+
+static int
+sisGetParam( int fd, uint32_t param, uint64_t *value )
+{
+   struct drm_sis_getparam gp;
+   int ret;
+
+   memset( &gp, 0, sizeof(gp) );
+   gp.param = param;
+   ret = drmCommandWriteRead( fd, DRM_SIS_GETPARAM, &gp, sizeof(gp) );
+   if (ret == 0)
+      *value = gp.value;
+   return ret;
+}
 
 static const __DRIconfig **
-sisFillInModes(__DRIscreen *psp, int bpp)
+sisFillInModes( void )
 {
-   __DRIconfig **configs;
-   unsigned depth_buffer_factor;
-   unsigned back_buffer_factor;
-   GLenum fb_format;
-   GLenum fb_type;
-   static const GLenum back_buffer_modes[] = {
-      GLX_NONE, GLX_SWAP_UNDEFINED_OML
+   static const mesa_format formats[3] = {
+      MESA_FORMAT_B5G6R5_UNORM,
+      MESA_FORMAT_B8G8R8X8_UNORM,
+      MESA_FORMAT_B8G8R8A8_UNORM
    };
-   uint8_t depth_bits_array[4];
-   uint8_t stencil_bits_array[4];
-   uint8_t msaa_samples_array[1];
+   /* GLX_SWAP_COPY_OML is not supported, the window system may flip. */
+   static const GLenum back_buffer_modes[] = {
+      __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
+   };
+   /* Depth formats of the DRI1 driver, stencil only interleaved */
+   static const uint8_t depth_bits[] = { 0, 16, 24, 32 };
+   static const uint8_t stencil_bits[] = { 0, 0, 8, 0 };
+   uint8_t msaa_samples_array[1] = { 0 };
+   __DRIconfig **configs = NULL;
+   unsigned i;
 
-   depth_bits_array[0] = 0;
-   stencil_bits_array[0] = 0;
-   depth_bits_array[1] = 16;
-   stencil_bits_array[1] = 0;
-   depth_bits_array[2] = 24;
-   stencil_bits_array[2] = 8;
-   depth_bits_array[3] = 32;
-   stencil_bits_array[3] = 0;
+   for (i = 0; i < ARRAY_SIZE(formats); i++) {
+      __DRIconfig **new_configs;
 
-   msaa_samples_array[0] = 0;
-
-   depth_buffer_factor = 4;
-   back_buffer_factor = 2;
-
-   if (bpp == 16) {
-      fb_format = GL_RGB;
-      fb_type = GL_UNSIGNED_SHORT_5_6_5;
-   } else {
-      fb_format = GL_BGRA;
-      fb_type = GL_UNSIGNED_INT_8_8_8_8_REV;
+      new_configs = driCreateConfigs(formats[i], depth_bits, stencil_bits,
+				     ARRAY_SIZE(depth_bits),
+				     back_buffer_modes,
+				     ARRAY_SIZE(back_buffer_modes),
+				     msaa_samples_array,
+				     ARRAY_SIZE(msaa_samples_array),
+				     GL_TRUE, GL_FALSE);
+      configs = driConcatConfigs(configs, new_configs);
    }
 
-   configs = driCreateConfigs(fb_format, fb_type, depth_bits_array,
-			      stencil_bits_array, depth_buffer_factor,
-			      back_buffer_modes, back_buffer_factor,
-                              msaa_samples_array, 1, GL_TRUE);
-   if (configs == NULL) {
+   if (configs == NULL)
       fprintf(stderr, "[%s:%u] Error creating FBConfig!\n", __func__, __LINE__);
-      return NULL;
-   }
 
    return (const __DRIconfig **) configs;
 }
 
-
-/* Create the device specific screen private data struct.
- */
-static sisScreenPtr
-sisCreateScreen( __DRIscreen *sPriv )
+static void
+sisDRI2Flush( __DRIdrawable *drawable )
 {
-   sisScreenPtr sisScreen;
-   SISDRIPtr sisDRIPriv = (SISDRIPtr)sPriv->pDevPriv;
+   sisContextPtr smesa;
 
-   if (sPriv->devPrivSize != sizeof(SISDRIRec)) {
-      fprintf(stderr,"\nERROR!  sizeof(SISDRIRec) does not match passed size from device driver\n");
-      return GL_FALSE;
-   }
+   if (!drawable->driContextPriv || !drawable->driContextPriv->driverPrivate)
+      return;
 
-   /* Allocate the private area */
-   sisScreen = (sisScreenPtr)CALLOC( sizeof(*sisScreen) );
-   if ( sisScreen == NULL )
-      return NULL;
-
-   sisScreen->screenX = sisDRIPriv->width;
-   sisScreen->screenY = sisDRIPriv->height;
-   sisScreen->cpp = sisDRIPriv->bytesPerPixel;
-   sisScreen->deviceID = sisDRIPriv->deviceID;
-   sisScreen->AGPCmdBufOffset = sisDRIPriv->AGPCmdBufOffset;
-   sisScreen->AGPCmdBufSize = sisDRIPriv->AGPCmdBufSize;
-   sisScreen->sarea_priv_offset = sizeof(drm_sarea_t);
-
-   sisScreen->mmio.handle = sisDRIPriv->regs.handle;
-   sisScreen->mmio.size   = sisDRIPriv->regs.size;
-   if ( drmMap( sPriv->fd, sisScreen->mmio.handle, sisScreen->mmio.size,
-	       &sisScreen->mmio.map ) )
-   {
-      FREE( sisScreen );
-      return NULL;
-   }
-
-   if (sisDRIPriv->agp.size) {
-      sisScreen->agp.handle = sisDRIPriv->agp.handle;
-      sisScreen->agpBaseOffset = drmAgpBase(sPriv->fd);
-      sisScreen->agp.size   = sisDRIPriv->agp.size;
-      if ( drmMap( sPriv->fd, sisScreen->agp.handle, sisScreen->agp.size,
-                   &sisScreen->agp.map ) )
-      {
-         sisScreen->agp.size = 0;
-      }
-   }
-
-   sisScreen->driScreen = sPriv;
-
-   /* parse information in __driConfigOptions */
-   driParseOptionInfo(&sisScreen->optionCache,
-		      __driConfigOptions, __driNConfigOptions);
-
-   return sisScreen;
+   smesa = (sisContextPtr) drawable->driContextPriv->driverPrivate;
+   sisFlushFrame( smesa );
+   smesa->glCtx.Driver.Flush( &smesa->glCtx, 0 );
 }
+
+static const struct __DRI2flushExtensionRec sisFlushExtension = {
+   .base = { __DRI2_FLUSH, 3 },
+
+   .flush               = sisDRI2Flush,
+   .invalidate          = dri2InvalidateDrawable,
+};
+
+static int
+sisQueryRendererInteger( __DRIscreen *psp, int param, unsigned int *value )
+{
+   sisScreenPtr screen = (sisScreenPtr) psp->driverPrivate;
+
+   switch (param) {
+   case __DRI2_RENDERER_VENDOR_ID:
+      value[0] = 0x1039;
+      return 0;
+   case __DRI2_RENDERER_DEVICE_ID:
+      value[0] = 0xffffffff;
+      return 0;
+   case __DRI2_RENDERER_ACCELERATED:
+      value[0] = 1;
+      return 0;
+   case __DRI2_RENDERER_VIDEO_MEMORY:
+      value[0] = screen->vram_size >> 20;
+      return 0;
+   case __DRI2_RENDERER_UNIFIED_MEMORY_ARCHITECTURE:
+      value[0] = screen->chipset != SIS_CHIP_300;
+      return 0;
+   default:
+      return driQueryRendererIntegerCommon( psp, param, value );
+   }
+}
+
+static int
+sisQueryRendererString( __DRIscreen *psp, int param, const char **value )
+{
+   sisScreenPtr screen = (sisScreenPtr) psp->driverPrivate;
+
+   switch (param) {
+   case __DRI2_RENDERER_VENDOR_ID:
+      value[0] = "Eric Anholt";
+      return 0;
+   case __DRI2_RENDERER_DEVICE_ID:
+      value[0] = sisGetRendererString( screen );
+      return 0;
+   default:
+      return -1;
+   }
+}
+
+static const __DRI2rendererQueryExtension sisRendererQueryExtension = {
+   .base = { __DRI2_RENDERER_QUERY, 1 },
+
+   .queryInteger        = sisQueryRendererInteger,
+   .queryString         = sisQueryRendererString
+};
+
+static const __DRIextension *sisScreenExtensions[] = {
+   &dri2ConfigQueryExtension.base,
+   &sisFlushExtension.base,
+   &sisRendererQueryExtension.base,
+   &dri2NoErrorExtension.base,
+   NULL
+};
 
 /* Destroy the device specific screen private data struct.
  */
 static void
 sisDestroyScreen( __DRIscreen *sPriv )
 {
-   sisScreenPtr sisScreen = (sisScreenPtr)sPriv->private;
+   sisScreenPtr sisScreen = (sisScreenPtr) sPriv->driverPrivate;
 
-   if ( sisScreen == NULL )
+   if (sisScreen == NULL)
       return;
 
-   if (sisScreen->agp.size != 0)
-      drmUnmap( sisScreen->agp.map, sisScreen->agp.size );
-   drmUnmap( sisScreen->mmio.map, sisScreen->mmio.size );
+   sis_bo_manager_fini( &sisScreen->bom );
+   driDestroyOptionInfo( &sisScreen->optionCache );
 
-   FREE( sisScreen );
-   sPriv->private = NULL;
+   free( sisScreen );
+   sPriv->driverPrivate = NULL;
 }
 
+/**
+ * This is the driver specific part of the createNewScreen entry point.
+ *
+ * \return the struct gl_config supported by this driver
+ */
+static const __DRIconfig **
+sisInitScreen( __DRIscreen *sPriv )
+{
+   sisScreenPtr sisScreen;
+   uint64_t value;
 
-/* Create and initialize the Mesa and driver specific pixmap buffer
- * data.
+   sisScreen = calloc( 1, sizeof(*sisScreen) );
+   if (sisScreen == NULL)
+      return NULL;
+
+   sisScreen->driScreen = sPriv;
+   sPriv->driverPrivate = sisScreen;
+
+   if (sisGetParam( sPriv->fd, SIS_PARAM_CHIPSET, &value )) {
+      fprintf( stderr, "sis: kernel driver without DRI2 support\n" );
+      goto fail;
+   }
+   sisScreen->chipset = value;
+
+   if (sisScreen->chipset != SIS_CHIP_300 &&
+       sisScreen->chipset != SIS_CHIP_540 &&
+       sisScreen->chipset != SIS_CHIP_630) {
+      fprintf( stderr, "sis: unrecognized chipset %d\n", sisScreen->chipset );
+      goto fail;
+   }
+
+   if (sisGetParam( sPriv->fd, SIS_PARAM_VRAM_SIZE, &sisScreen->vram_size ) ||
+       sisGetParam( sPriv->fd, SIS_PARAM_VERTEX_MAX, &value ))
+      goto fail;
+   sisScreen->vertex_max = value & ~3;
+
+   if (sisGetParam( sPriv->fd, SIS_PARAM_AGP_SIZE, &value ) == 0)
+      sisScreen->agp_size = value;
+
+   if (!sis_bo_manager_init( &sisScreen->bom, sPriv->fd ))
+      goto fail;
+
+   driParseOptionInfo( &sisScreen->optionCache, sis_driconf,
+		       ARRAY_SIZE(sis_driconf) );
+
+   sPriv->extensions = sisScreenExtensions;
+   sPriv->max_gl_compat_version = 13;
+
+   return sisFillInModes();
+
+fail:
+   free( sisScreen );
+   sPriv->driverPrivate = NULL;
+   return NULL;
+}
+
+/**
+ * Create the Mesa framebuffer and renderbuffers for a given window/drawable.
  */
 static GLboolean
 sisCreateBuffer( __DRIscreen *driScrnPriv,
@@ -196,138 +284,249 @@ sisCreateBuffer( __DRIscreen *driScrnPriv,
                  const struct gl_config *mesaVis,
                  GLboolean isPixmap )
 {
-   /*sisScreenPtr screen = (sisScreenPtr) driScrnPriv->private;*/
-   struct gl_framebuffer *fb;
+   struct sis_framebuffer *sfb;
+   mesa_format rgbFormat;
 
    if (isPixmap)
       return GL_FALSE; /* not implemented */
 
-   fb = _mesa_create_framebuffer(mesaVis);
+   sfb = CALLOC_STRUCT( sis_framebuffer );
+   if (!sfb)
+      return GL_FALSE;
 
-   _mesa_add_soft_renderbuffers(fb,
-				GL_FALSE, /* color */
-				GL_FALSE, /* depth */
-				mesaVis->stencilBits > 0,
-				mesaVis->accumRedBits > 0,
-				GL_FALSE, /* alpha */
-				GL_FALSE /* aux */);
-   driDrawPriv->driverPrivate = (void *) fb;
+   _mesa_initialize_window_framebuffer( &sfb->base, mesaVis );
 
-   return (driDrawPriv->driverPrivate != NULL);
+   if (mesaVis->redBits == 5)
+      rgbFormat = MESA_FORMAT_B5G6R5_UNORM;
+   else if (mesaVis->alphaBits == 0)
+      rgbFormat = MESA_FORMAT_B8G8R8X8_UNORM;
+   else
+      rgbFormat = MESA_FORMAT_B8G8R8A8_UNORM;
+
+   sfb->color_rb[0] = sis_create_renderbuffer( rgbFormat, driDrawPriv );
+   _mesa_attach_and_own_rb( &sfb->base, BUFFER_FRONT_LEFT,
+			    &sfb->color_rb[0]->base.Base );
+
+   if (mesaVis->doubleBufferMode) {
+      sfb->color_rb[1] = sis_create_renderbuffer( rgbFormat, driDrawPriv );
+      _mesa_attach_and_own_rb( &sfb->base, BUFFER_BACK_LEFT,
+			       &sfb->color_rb[1]->base.Base );
+   }
+
+   /* Depth/stencil buffers are allocated by the driver */
+   if (mesaVis->depthBits == 24 && mesaVis->stencilBits == 8) {
+      sfb->depth_rb = sis_create_renderbuffer( MESA_FORMAT_S8_UINT_Z24_UNORM,
+					       driDrawPriv );
+      _mesa_attach_and_own_rb( &sfb->base, BUFFER_DEPTH,
+			       &sfb->depth_rb->base.Base );
+      _mesa_attach_and_reference_rb( &sfb->base, BUFFER_STENCIL,
+				     &sfb->depth_rb->base.Base );
+   } else if (mesaVis->depthBits == 32) {
+      sfb->depth_rb = sis_create_renderbuffer( MESA_FORMAT_Z_UNORM32,
+					       driDrawPriv );
+      _mesa_attach_and_own_rb( &sfb->base, BUFFER_DEPTH,
+			       &sfb->depth_rb->base.Base );
+   } else if (mesaVis->depthBits == 16) {
+      sfb->depth_rb = sis_create_renderbuffer( MESA_FORMAT_Z_UNORM16,
+					       driDrawPriv );
+      _mesa_attach_and_own_rb( &sfb->base, BUFFER_DEPTH,
+			       &sfb->depth_rb->base.Base );
+   }
+
+   _swrast_add_soft_renderbuffers( &sfb->base,
+				   GL_FALSE, /* color */
+				   GL_FALSE, /* depth */
+				   GL_FALSE, /* stencil */
+				   mesaVis->accumRedBits > 0,
+				   GL_FALSE /* alpha */ );
+
+   driDrawPriv->driverPrivate = sfb;
+   return GL_TRUE;
 }
 
-
 static void
-sisDestroyBuffer(__DRIdrawable *driDrawPriv)
+sisDestroyBuffer( __DRIdrawable *driDrawPriv )
 {
    _mesa_reference_framebuffer((struct gl_framebuffer **)(&(driDrawPriv->driverPrivate)), NULL);
 }
 
-static void sisCopyBuffer( __DRIdrawable *dPriv )
+static unsigned
+sis_bits_per_pixel( const struct sis_renderbuffer *rb )
 {
-   sisContextPtr smesa = (sisContextPtr)dPriv->driContextPriv->driverPrivate;
-   int i;
-
-   while ((*smesa->FrameCountPtr) - MMIO_READ(0x8a2c) > SIS_MAX_FRAME_LENGTH)
-      ;
-
-   LOCK_HARDWARE();
-
-   for (i = 0; i < dPriv->numClipRects; i++) {
-      drm_clip_rect_t *box = &dPriv->pClipRects[i];
-
-      mWait3DCmdQueue(10);
-      MMIO(REG_SRC_ADDR, smesa->back.offset);
-      MMIO(REG_SRC_PITCH, smesa->back.pitch | ((smesa->bytesPerPixel == 4) ? 
-			   BLIT_DEPTH_32 : BLIT_DEPTH_16));
-      MMIO(REG_SRC_X_Y, ((box->x1 - dPriv->x) << 16) | (box->y1 - dPriv->y));
-      MMIO(REG_DST_X_Y, ((box->x1 - dPriv->x) << 16) | (box->y1 - dPriv->y));
-      MMIO(REG_DST_ADDR, smesa->front.offset);
-      MMIO(REG_DST_PITCH_HEIGHT, (smesa->virtualY << 16) | smesa->front.pitch);
-      MMIO(REG_WIDTH_HEIGHT, ((box->y2 - box->y1) << 16) | (box->x2 - box->x1));
-      MMIO(REG_BLIT_CMD, CMD_DIR_X_INC | CMD_DIR_Y_INC | CMD_ROP_SRC);
-      MMIO(REG_CommandQueue, -1);
-   }
-
-   *(GLint *)(smesa->IOBase+0x8a2c) = *smesa->FrameCountPtr;
-   (*smesa->FrameCountPtr)++;  
-
-   UNLOCK_HARDWARE ();
+   return _mesa_get_format_bytes( rb->base.Base.Format ) * 8;
 }
-
-
-/* Copy the back color buffer to the front color buffer */
-static void
-sisSwapBuffers(__DRIdrawable *dPriv)
-{
-   if (dPriv->driContextPriv && dPriv->driContextPriv->driverPrivate) {
-         sisContextPtr smesa = (sisContextPtr) dPriv->driContextPriv->driverPrivate;
-         struct gl_context *ctx = smesa->glCtx;
-
-      if (ctx->Visual.doubleBufferMode) {
-         _mesa_notifySwapBuffers( ctx );  /* flush pending rendering comands */
-         sisCopyBuffer( dPriv );
-      }
-   } else {
-      /* XXX this shouldn't be an error but we can't handle it for now */
-      _mesa_problem(NULL, "%s: drawable has no context!", __FUNCTION__);
-   }
-}
-
 
 /**
- * This is the driver specific part of the createNewScreen entry point.
- * 
- * \todo maybe fold this into intelInitDriver
- *
- * \return the struct gl_config supported by this driver
+ * Fetch the color buffers from the window system and allocate a depth
+ * buffer of the drawable size.
  */
-static const __DRIconfig **
-sisInitScreen(__DRIscreen *psp)
+void
+sis_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
 {
-   static const __DRIversion ddx_expected = {0, 8, 0};
-   static const __DRIversion dri_expected = {4, 0, 0};
-   static const __DRIversion drm_expected = {1, 0, 0};
-   static const char *driver_name = "SiS";
-   SISDRIPtr dri_priv = (SISDRIPtr)psp->pDevPriv;
+   __DRIscreen *screen = context->driScreenPriv;
+   sisContextPtr smesa = (sisContextPtr) context->driverPrivate;
+   sisScreenPtr sisScreen = smesa->sisScreen;
+   struct sis_framebuffer *sfb = drawable->driverPrivate;
+   struct sis_renderbuffer *drb = sfb->depth_rb;
+   unsigned int attachments[2 * 2];
+   __DRIbuffer *buffers;
+   int i = 0, count;
 
-   if (!driCheckDriDdxDrmVersions2(driver_name,
-				   &psp->dri_version, &dri_expected,
-				   &psp->ddx_version, &ddx_expected,
-				   &psp->drm_version, &drm_expected))
-      return NULL;
+   /* Set this up front, so that in case our buffers get invalidated
+    * while we're getting new buffers, we don't clobber the stamp and
+    * thus ignore the invalidate.
+    */
+   drawable->lastStamp = drawable->dri2.stamp;
 
-   psp->private = sisCreateScreen(psp);
+   if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
+       !screen->dri2.loader->getBuffersWithFormat)
+      return;
 
-   if (!psp->private) {
-      sisDestroyScreen(psp);
-      return NULL;
+   /* The server fills a fake front from the real front, pending front
+    * rendering has to reach the real front first
+    */
+   if (smesa->front_buffer_dirty)
+      smesa->glCtx.Driver.Flush( &smesa->glCtx, 0 );
+
+   FLUSH_BATCH( smesa );
+
+   if (sfb->color_rb[0] &&
+       (_mesa_is_front_buffer_drawing(&sfb->base) ||
+	_mesa_is_front_buffer_reading(&sfb->base) || !sfb->color_rb[1])) {
+      attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
+      attachments[i++] = sis_bits_per_pixel(sfb->color_rb[0]);
    }
 
-   return sisFillInModes(psp, dri_priv->bytesPerPixel * 8);
+   if (sfb->color_rb[1]) {
+      attachments[i++] = __DRI_BUFFER_BACK_LEFT;
+      attachments[i++] = sis_bits_per_pixel(sfb->color_rb[1]);
+   }
+
+   buffers = screen->dri2.loader->getBuffersWithFormat(drawable,
+						       &drawable->w,
+						       &drawable->h,
+						       attachments, i / 2,
+						       &count,
+						       drawable->loaderPrivate);
+   if (buffers == NULL)
+      return;
+
+   for (i = 0; i < count; i++) {
+      struct sis_renderbuffer *rb;
+      struct sis_bo *bo;
+
+      switch (buffers[i].attachment) {
+      case __DRI_BUFFER_FRONT_LEFT:
+      case __DRI_BUFFER_FAKE_FRONT_LEFT:
+	 rb = sfb->color_rb[0];
+	 break;
+      case __DRI_BUFFER_BACK_LEFT:
+	 rb = sfb->color_rb[1];
+	 break;
+      default:
+	 fprintf(stderr, "sis: unhandled buffer attachment %d\n",
+		 buffers[i].attachment);
+	 continue;
+      }
+
+      if (rb == NULL)
+	 continue;
+
+      rb->pitch = buffers[i].pitch;
+      rb->cpp = buffers[i].cpp;
+
+      if (rb->bo && rb->bo->name == buffers[i].name)
+	 continue;
+
+      if (SIS_DEBUG & DEBUG_DRI)
+	 fprintf(stderr, "attaching buffer %d, at %d, cpp %d, pitch %d\n",
+		 buffers[i].name, buffers[i].attachment,
+		 buffers[i].cpp, buffers[i].pitch);
+
+      bo = sis_bo_open_name( &sisScreen->bom, buffers[i].name );
+      sis_bo_reference( &rb->bo, bo );
+      sis_bo_unref( bo );
+   }
+
+   /* The depth buffer has its own pitch on the SiS 300 */
+   if (drb && drawable->w > 0 && drawable->h > 0) {
+      const unsigned pitch = ALIGN(drawable->w * drb->cpp, 64);
+      const uint64_t size = (uint64_t) pitch * drawable->h;
+
+      if (!drb->bo || drb->pitch != pitch || drb->bo->size < size) {
+	 struct sis_bo *bo = sis_bo_create( &sisScreen->bom,
+					    ALIGN(size, 4096),
+					    SIS_GEM_DOMAIN_VRAM );
+	 sis_bo_reference( &drb->bo, bo );
+	 sis_bo_unref( bo );
+	 drb->pitch = pitch;
+      }
+   }
+
+   smesa->dirty |= SIS_UPLOAD_CONTEXT | SIS_UPLOAD_CLIP;
+   driUpdateFramebufferSize( &smesa->glCtx, drawable );
 }
 
-const struct __DriverAPIRec driDriverAPI = {
+/*
+ * Check if drawable has been invalidated by dri2InvalidateDrawable().
+ * Update renderbuffers if so. This prevents a client from accessing
+ * a backbuffer that has a swap pending but not yet completed.
+ */
+void
+sisPrepareRender( sisContextPtr smesa )
+{
+   __DRIcontext *driContext = smesa->driContext;
+   __DRIdrawable *drawable;
+   __DRIscreen *screen = driContext->driScreenPriv;
+
+   if (!screen->dri2.loader)
+      return;
+
+   drawable = driContext->driDrawablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.draw_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+	 sis_update_renderbuffers( driContext, drawable );
+
+      sisUpdateDrawBuffer( &smesa->glCtx );
+      driContext->dri2.draw_stamp = drawable->dri2.stamp;
+   }
+
+   drawable = driContext->driReadablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.read_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+	 sis_update_renderbuffers( driContext, drawable );
+      driContext->dri2.read_stamp = drawable->dri2.stamp;
+   }
+}
+
+static const struct __DriverAPIRec sis_driver_api = {
    .InitScreen      = sisInitScreen,
    .DestroyScreen   = sisDestroyScreen,
    .CreateContext   = sisCreateContext,
    .DestroyContext  = sisDestroyContext,
    .CreateBuffer    = sisCreateBuffer,
    .DestroyBuffer   = sisDestroyBuffer,
-   .SwapBuffers     = sisSwapBuffers,
    .MakeCurrent     = sisMakeCurrent,
    .UnbindContext   = sisUnbindContext,
-   .GetSwapInfo     = NULL,
-   .GetDrawableMSC  = NULL,
-   .WaitForMSC      = NULL,
-   .WaitForSBC      = NULL,
-   .SwapBuffersMSC  = NULL
+};
 
+static const struct __DRIDriverVtableExtensionRec sis_vtable = {
+   .base = { __DRI_DRIVER_VTABLE, 1 },
+   .vtable = &sis_driver_api,
 };
 
 /* This is the table of extensions that the loader will dlsym() for. */
-PUBLIC const __DRIextension *__driDriverExtensions[] = {
-    &driCoreExtension.base,
-    &driLegacyExtension.base,
-    NULL
+static const __DRIextension *sis_driver_extensions[] = {
+   &driCoreExtension.base,
+   &driDRI2Extension.base,
+   &sis_config_options.base,
+   &sis_vtable.base,
+   NULL
 };
+
+PUBLIC const __DRIextension **__driDriverGetExtensions_sis(void)
+{
+   globalDriverAPI = &sis_driver_api;
+
+   return sis_driver_extensions;
+}

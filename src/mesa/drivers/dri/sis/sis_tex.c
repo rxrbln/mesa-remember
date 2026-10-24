@@ -1,6 +1,7 @@
 /**************************************************************************
 
 Copyright 2003 Eric Anholt
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -28,207 +29,126 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  *    Eric Anholt <anholt@FreeBSD.org>
  */
 
-#include "swrast/swrast.h"
-#include "main/imports.h"
-#include "main/texstore.h"
+#include <stdlib.h>
+#include <string.h>
+
+#include "main/glheader.h"
+#include "main/formats.h"
+#include "main/macros.h"
+#include "main/mipmap.h"
+#include "main/texformat.h"
+#include "main/teximage.h"
 #include "main/texobj.h"
+#include "swrast/swrast.h"
+#include "util/u_memory.h"
 
 #include "sis_context.h"
-#include "sis_alloc.h"
+#include "sis_ioctl.h"
+#include "sis_swap.h"
 #include "sis_tex.h"
-#include "xmlpool.h"
 
-#define ALIGN(value, align) (GLubyte *)((long)(value + align - 1) & ~(align - 1))
-
-#define TEXTURE_HW_ALIGNMENT 4
-#define TEXTURE_HW_PLUS (4 + 4)
-
-static sisTexObjPtr
-sisAllocTexObj( struct gl_texture_object *texObj )
+/**
+ * Release the buffer object of a texture and drop it from the units.
+ */
+void
+sisDestroyTexObj( sisContextPtr smesa, sisTexObjPtr t )
 {
-   sisTexObjPtr t;
+   unsigned i;
 
-   t = (sisTexObjPtr) CALLOC_STRUCT( sis_tex_obj );
-   texObj->DriverData = t;
-   return t;
-}
-
-static void
-sisAllocTexImage( sisContextPtr smesa, sisTexObjPtr t, int level,
-		  const struct gl_texture_image *image )
-{
-   char *addr;
-   int size, texel_size;
-
-   if (t->format == 0) {
-      t->format = image->_BaseFormat;
-      switch (image->TexFormat)
-      {
-      case MESA_FORMAT_ARGB8888:
-         t->hwformat = TEXEL_ARGB_8888_32;
-         break;
-      case MESA_FORMAT_ARGB4444:
-         t->hwformat = TEXEL_ARGB_4444_16;
-         break;
-      case MESA_FORMAT_ARGB1555:
-         t->hwformat = TEXEL_ARGB_1555_16;
-         break;
-      case MESA_FORMAT_RGB565:
-         t->hwformat = TEXEL_RGB_565_16;
-         break;
-      case MESA_FORMAT_RGB332:
-         t->hwformat = TEXEL_RGB_332_8;
-         break;
-      case MESA_FORMAT_I8:
-         t->hwformat = TEXEL_I8;
-         break;
-      case MESA_FORMAT_A8:
-         t->hwformat = TEXEL_A8;
-         break;
-      case MESA_FORMAT_L8:
-         t->hwformat = TEXEL_L8;
-         break;
-      case MESA_FORMAT_AL88:
-         t->hwformat = TEXEL_AL88;
-         break;
-      case MESA_FORMAT_YCBCR:
-         t->hwformat = TEXEL_YUV422;
-         break;
-      case MESA_FORMAT_YCBCR_REV:
-         t->hwformat = TEXEL_VUY422;
-         break;
-      default:
-         sis_fatal_error("Bad texture format 0x%x.\n", image->TexFormat);
-      }
-   }
-   assert(t->format == image->_BaseFormat);
-
-   texel_size = _mesa_get_format_bytes(image->TexFormat);
-   size = image->Width * image->Height * texel_size + TEXTURE_HW_PLUS;
-
-   addr = sisAllocFB( smesa, size, &t->image[level].handle );
-   if (addr == NULL) {
-      addr = sisAllocAGP( smesa, size, &t->image[level].handle );
-      if (addr == NULL)
-         sis_fatal_error("Failure to allocate texture memory.\n");
-      t->image[level].memType = AGP_TYPE;
-   }
-   else
-      t->image[level].memType = VIDEO_TYPE;
-   
-   t->image[level].Data = ALIGN(addr, TEXTURE_HW_ALIGNMENT);
-   t->image[level].pitch = image->Width * texel_size;
-   t->image[level].size = image->Width * image->Height * texel_size;
-   t->numImages++;
-}
-
-static void
-sisFreeTexImage( sisContextPtr smesa, sisTexObjPtr t, int level )
-{
-   assert(level >= 0);
-   assert(level < SIS_MAX_TEXTURE_LEVELS);
-   if (t->image[level].Data == NULL)
-      return;
-
-   switch (t->image[level].memType)
-   {
-   case VIDEO_TYPE:
-      sisFreeFB( smesa, t->image[level].handle );
-      break;
-   case AGP_TYPE:
-      sisFreeAGP( smesa, t->image[level].handle );
-      break;
-   }
-   t->image[level].Data = NULL;
-   t->image[level].handle = NULL;
-   /* If there are no textures loaded any more, reset the hw format so the 
-    * object can be reused for new formats
-    */
-   t->numImages--;
-   if (t->numImages == 0) {
-      t->format = 0;
-      t->hwformat = 0;
-   }
-}
-
-static void 
-sisTexEnv( struct gl_context *ctx, GLenum target, GLenum pname, const GLfloat *param )
-{
-  sisContextPtr smesa = SIS_CONTEXT(ctx);
-
-  smesa->TexStates[ctx->Texture.CurrentUnit] |= NEW_TEXTURE_ENV;
-}
-
-static void
-sisTexParameter( struct gl_context *ctx, GLenum target,
-                 struct gl_texture_object *texObj, GLenum pname,
-                 const GLfloat *params )
-{
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-
-   smesa->TexStates[ctx->Texture.CurrentUnit] |= NEW_TEXTURING;
-}
-
-static void
-sisBindTexture( struct gl_context *ctx, GLenum target,
-                struct gl_texture_object *texObj )
-{
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-   sisTexObjPtr t;
-
-   if ( target == GL_TEXTURE_2D || target == GL_TEXTURE_1D ) {
-      if ( texObj->DriverData == NULL ) {
-         sisAllocTexObj( texObj );
+   if (smesa != NULL) {
+      for (i = 0; i < SIS_MAX_TEXTURES; i++) {
+	 if (t == smesa->tex[i].obj)
+	    smesa->tex[i].obj = NULL;
       }
    }
 
-   t = texObj->DriverData;
-   if (!t)
-      return;
-
-   if (smesa->PrevTexFormat[ctx->Texture.CurrentUnit] != t->format) {
-      smesa->TexStates[ctx->Texture.CurrentUnit] |= NEW_TEXTURE_ENV;
-      smesa->PrevTexFormat[ctx->Texture.CurrentUnit] = t->format;
-   }
-   smesa->TexStates[ctx->Texture.CurrentUnit] |= NEW_TEXTURING;
+   /* Pending submissions hold their own reference */
+   sis_bo_reference( &t->bo, NULL );
 }
 
+/**
+ * Copy one mipmap level from the system memory image into the buffer
+ * object, rows at the pitch of the hardware layout.
+ */
 static void
-sisDeleteTexture( struct gl_context * ctx, struct gl_texture_object *texObj )
+sisUploadLevel( sisContextPtr smesa, sisTexObjPtr t, GLubyte *map,
+		GLint hwlevel )
 {
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-   sisTexObjPtr t;
+   struct gl_context *ctx = &smesa->glCtx;
+   const int level = hwlevel + t->firstLevel;
+   struct gl_texture_image *texImage = t->base.Image[0][level];
+   GLubyte *src, *dst;
+   GLint srcStride, row, rowBytes;
+   unsigned elem;
+
+   if (texImage == NULL)
+      return;
+
+   rowBytes = _mesa_format_row_stride( texImage->TexFormat, texImage->Width );
+   elem = sis_format_elem_size( texImage->TexFormat );
+
+   ctx->Driver.MapTextureImage( ctx, texImage, 0, 0, 0,
+				texImage->Width, texImage->Height,
+				GL_MAP_READ_BIT, &src, &srcStride );
+   if (!src)
+      return;
+
+   dst = map + t->offsets[hwlevel];
+   for (row = 0; row < (GLint) texImage->Height; row++) {
+      sis_copy_swapped( dst, src, rowBytes, elem );
+      dst += t->pitches[hwlevel];
+      src += srcStride;
+   }
+
+   ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
+}
+
+/**
+ * Make sure the texture images are current in their buffer object.
+ *
+ * A buffer object still in use by the GPU is replaced instead of waiting
+ * for it to become idle.  All levels are uploaded at once.
+ */
+int
+sisUploadTexImages( sisContextPtr smesa, sisTexObjPtr t )
+{
+   const int numLevels = t->lastLevel - t->firstLevel + 1;
+   GLubyte *map;
    int i;
 
-   smesa->clearTexCache = GL_TRUE;
+   if (t == NULL || t->totalSize == 0)
+      return -1;
 
-   t = texObj->DriverData;
-   if (t == NULL) {
-      /* 
-       * this shows the texture is default object and never be a 
-       * argument of sisTexImage*
-       */
-      return;
-   }
-   for (i = 0; i < SIS_MAX_TEXTURE_LEVELS; i++) {
-      sisFreeTexImage( smesa, t, i );
+   if (t->bo && !t->dirty && t->bo->size >= t->totalSize)
+      return 0;
+
+   if (!t->bo || t->bo->size < t->totalSize ||
+       sis_cmdbuf_references( &smesa->cmdbuf, t->bo ) ||
+       sis_bo_busy( t->bo )) {
+      struct sis_bo *bo = sis_bo_create( &smesa->sisScreen->bom,
+					 ALIGN( t->totalSize, 4096 ),
+					 SIS_GEM_DOMAIN_VRAM );
+      if (!bo)
+	 return -1;
+
+      sis_bo_reference( &t->bo, NULL );
+      t->bo = bo;
    }
 
-   FREE(t);
-   texObj->DriverData = NULL;
-   /* Free mipmap images and the texture object itself */
-   _mesa_delete_texture_object(ctx, texObj);
+   map = sis_bo_map( t->bo );
+   if (!map)
+      return -1;
+
+   for (i = 0; i < numLevels; i++)
+      sisUploadLevel( smesa, t, map, i );
+
+   t->dirty = GL_FALSE;
+   return 0;
 }
 
-static GLboolean sisIsTextureResident( struct gl_context * ctx,
-			 		 struct gl_texture_object *texObj )
-{
-  return (texObj->DriverData != NULL);
-}
-
-static gl_format
-sisChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
-			  GLenum format, GLenum type )
+static mesa_format
+sisChooseTextureFormat( struct gl_context *ctx, GLenum target,
+			GLint internalFormat, GLenum format, GLenum type )
 {
    sisContextPtr smesa = SIS_CONTEXT(ctx);
 
@@ -244,15 +164,15 @@ sisChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
       switch ( type ) {
       case GL_UNSIGNED_INT_10_10_10_2:
       case GL_UNSIGNED_INT_2_10_10_10_REV:
-	 return do32bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB1555;
+	 return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G5R5A1_UNORM;
       case GL_UNSIGNED_SHORT_4_4_4_4:
       case GL_UNSIGNED_SHORT_4_4_4_4_REV:
-	 return MESA_FORMAT_ARGB4444;
+	 return MESA_FORMAT_B4G4R4A4_UNORM;
       case GL_UNSIGNED_SHORT_5_5_5_1:
       case GL_UNSIGNED_SHORT_1_5_5_5_REV:
-	 return MESA_FORMAT_ARGB1555;
+	 return MESA_FORMAT_B5G5R5A1_UNORM;
       default:
-         return do32bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB4444;
+         return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
       }
 
    case 3:
@@ -261,74 +181,74 @@ sisChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
       switch ( type ) {
       case GL_UNSIGNED_SHORT_4_4_4_4:
       case GL_UNSIGNED_SHORT_4_4_4_4_REV:
-	 return MESA_FORMAT_ARGB4444;
+	 return MESA_FORMAT_B4G4R4A4_UNORM;
       case GL_UNSIGNED_SHORT_5_5_5_1:
       case GL_UNSIGNED_SHORT_1_5_5_5_REV:
-	 return MESA_FORMAT_ARGB1555;
+	 return MESA_FORMAT_B5G5R5A1_UNORM;
       case GL_UNSIGNED_SHORT_5_6_5:
       case GL_UNSIGNED_SHORT_5_6_5_REV:
-	 return MESA_FORMAT_RGB565;
+	 return MESA_FORMAT_B5G6R5_UNORM;
       default:
-         return do32bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_RGB565;
+         return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G6R5_UNORM;
       }
 
    case GL_RGBA8:
    case GL_RGBA12:
    case GL_RGBA16:
       return !force16bpt ?
-	  MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB4444;
+	  MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_RGB10_A2:
       return !force16bpt ?
-	  MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB1555;
+	  MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G5R5A1_UNORM;
 
    case GL_RGBA4:
    case GL_RGBA2:
-      return MESA_FORMAT_ARGB4444;
+      return MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_RGB5_A1:
-      return MESA_FORMAT_ARGB1555;
+      return MESA_FORMAT_B5G5R5A1_UNORM;
 
    case GL_RGB8:
    case GL_RGB10:
    case GL_RGB12:
    case GL_RGB16:
-      return !force16bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_RGB565;
+      return !force16bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G6R5_UNORM;
 
    case GL_RGB5:
    case GL_RGB4:
-      return MESA_FORMAT_RGB565;
+      return MESA_FORMAT_B5G6R5_UNORM;
 
    case GL_R3_G3_B2:
-      return MESA_FORMAT_RGB332;
+      return MESA_FORMAT_B2G3R3_UNORM;
 
    case GL_ALPHA:
-   case GL_ALPHA4:		/* FIXME: This could use its own texstore */
+   case GL_ALPHA4:
    case GL_ALPHA8:
    case GL_ALPHA12:
    case GL_ALPHA16:
    case GL_COMPRESSED_ALPHA:
-      return MESA_FORMAT_A8;
+      return MESA_FORMAT_A_UNORM8;
 
    case 1:
    case GL_LUMINANCE:
-   case GL_LUMINANCE4:		/* FIXME: This could use its own texstore */
+   case GL_LUMINANCE4:
    case GL_LUMINANCE8:
    case GL_LUMINANCE12:
    case GL_LUMINANCE16:
    case GL_COMPRESSED_LUMINANCE:
-      return MESA_FORMAT_L8;
+      return MESA_FORMAT_L_UNORM8;
 
    case 2:
    case GL_LUMINANCE_ALPHA:
-   case GL_LUMINANCE4_ALPHA4:	/* FIXME: This could use its own texstore */
-   case GL_LUMINANCE6_ALPHA2:	/* FIXME: This could use its own texstore */
+   case GL_LUMINANCE4_ALPHA4:
+   case GL_LUMINANCE6_ALPHA2:
    case GL_LUMINANCE8_ALPHA8:
-   case GL_LUMINANCE12_ALPHA4:	/* FIXME: This could use its own texstore */
+   case GL_LUMINANCE12_ALPHA4:
    case GL_LUMINANCE12_ALPHA12:
    case GL_LUMINANCE16_ALPHA16:
    case GL_COMPRESSED_LUMINANCE_ALPHA:
-      return MESA_FORMAT_AL88;
+      return MESA_FORMAT_LA_UNORM8;
 
    case GL_INTENSITY:
    case GL_INTENSITY4:
@@ -336,7 +256,7 @@ sisChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_INTENSITY12:
    case GL_INTENSITY16:
    case GL_COMPRESSED_INTENSITY:
-      return MESA_FORMAT_I8;
+      return MESA_FORMAT_I_UNORM8;
 
    case GL_YCBCR_MESA:
       if (type == GL_UNSIGNED_SHORT_8_8_APPLE ||
@@ -346,223 +266,69 @@ sisChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
          return MESA_FORMAT_YCBCR_REV;
 
    default:
-      _mesa_problem(ctx, "unexpected format in sisDDChooseTextureFormat: %d",
-         internalFormat);
-      return MESA_FORMAT_NONE;
+      return _mesa_choose_tex_format( ctx, target, internalFormat,
+                                      format, type );
    }
 }
 
-static void sisTexImage1D( struct gl_context *ctx, GLenum target, GLint level,
-			     GLint internalFormat,
-			     GLint width, GLint border,
-			     GLenum format, GLenum type, const GLvoid *pixels,
-			     const struct gl_pixelstore_attrib *packing,
-			     struct gl_texture_object *texObj,
-			     struct gl_texture_image *texImage )
-{
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-   sisTexObjPtr t;
-
-   if ( texObj->DriverData == NULL )
-      sisAllocTexObj( texObj );
-   t = texObj->DriverData;
-
-   /* Note, this will call sisChooseTextureFormat */
-   _mesa_store_teximage1d( ctx, target, level, internalFormat,
-			   width, border, format, type,
-			   pixels, packing, texObj, texImage );
-
-   /* Allocate offscreen space for the texture */
-   sisFreeTexImage(smesa, t, level);
-   sisAllocTexImage(smesa, t, level, texImage);
-
-   /* Upload the texture */
-   WaitEngIdle(smesa);
-   memcpy(t->image[level].Data, texImage->Data, t->image[level].size);
-   
-   if (smesa->PrevTexFormat[ctx->Texture.CurrentUnit] != t->format)
-   {
-      smesa->TexStates[ctx->Texture.CurrentUnit] |= NEW_TEXTURE_ENV;
-      smesa->PrevTexFormat[ctx->Texture.CurrentUnit] = t->format;
-   }
-   smesa->TexStates[ctx->Texture.CurrentUnit] |= NEW_TEXTURING;
-}
-
-
-static void sisTexSubImage1D( struct gl_context *ctx,
-				GLenum target,
-				GLint level,
-				GLint xoffset,
-				GLsizei width,
-				GLenum format, GLenum type,
-				const GLvoid *pixels,
-				const struct gl_pixelstore_attrib *packing,
-				struct gl_texture_object *texObj,
-				struct gl_texture_image *texImage )
-{
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-   sisTexObjPtr t;
-   GLuint copySize;
-   GLint texelBytes;
-   const char *src;
-   GLubyte *dst;
-
-   if ( texObj->DriverData == NULL )
-      sisAllocTexObj( texObj );
-   t = texObj->DriverData;
-
-   _mesa_store_texsubimage1d(ctx, target, level, xoffset, width,
-			     format, type, pixels, packing, texObj,
-			     texImage);
-
-   /* Allocate offscreen space for the texture */
-   sisFreeTexImage(smesa, t, level);
-   sisAllocTexImage(smesa, t, level, texImage);
-
-   /* Upload the texture */
-   WaitEngIdle(smesa);
-   texelBytes = _mesa_get_format_bytes(texImage->TexFormat);
-
-   copySize = width * texelBytes;
-   src = (char *)texImage->Data + xoffset * texelBytes;
-   dst = t->image[level].Data + xoffset * texelBytes;
-
-   memcpy( dst, src, copySize );
-
-   smesa->clearTexCache = GL_TRUE;
-
-   if (smesa->PrevTexFormat[ctx->Texture.CurrentUnit] != t->format)
-   {
-      smesa->TexStates[ctx->Texture.CurrentUnit] |= NEW_TEXTURE_ENV;
-      smesa->PrevTexFormat[ctx->Texture.CurrentUnit] = t->format;
-   }
-   smesa->TexStates[ctx->Texture.CurrentUnit] |= NEW_TEXTURING;
-}
-
-static void sisTexImage2D( struct gl_context *ctx, GLenum target, GLint level,
-			     GLint internalFormat,
-			     GLint width, GLint height, GLint border,
-			     GLenum format, GLenum type, const GLvoid *pixels,
-			     const struct gl_pixelstore_attrib *packing,
-			     struct gl_texture_object *texObj,
-			     struct gl_texture_image *texImage )
-{
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-   sisTexObjPtr t;
-
-   if ( texObj->DriverData == NULL )
-      sisAllocTexObj( texObj );
-   t = texObj->DriverData;
-
-   /* Note, this will call sisChooseTextureFormat */
-   _mesa_store_teximage2d(ctx, target, level, internalFormat,
-                          width, height, border, format, type, pixels,
-                          &ctx->Unpack, texObj, texImage);
-
-   /* Allocate offscreen space for the texture */
-   sisFreeTexImage(smesa, t, level);
-   sisAllocTexImage(smesa, t, level, texImage);
-
-   /* Upload the texture */
-   WaitEngIdle(smesa);
-   memcpy(t->image[level].Data, texImage->Data, t->image[level].size);
-   
-   if (smesa->PrevTexFormat[ctx->Texture.CurrentUnit] != t->format)
-   {
-      smesa->TexStates[ctx->Texture.CurrentUnit] |= NEW_TEXTURE_ENV;
-      smesa->PrevTexFormat[ctx->Texture.CurrentUnit] = t->format;
-   }
-   smesa->TexStates[ctx->Texture.CurrentUnit] |= NEW_TEXTURING;
-}
-
-static void sisTexSubImage2D( struct gl_context *ctx,
-				GLenum target,
-				GLint level,
-				GLint xoffset, GLint yoffset,
-				GLsizei width, GLsizei height,
-				GLenum format, GLenum type,
-				const GLvoid *pixels,
-				const struct gl_pixelstore_attrib *packing,
-				struct gl_texture_object *texObj,
-				struct gl_texture_image *texImage )
-{
-   sisContextPtr smesa = SIS_CONTEXT(ctx);
-   sisTexObjPtr t;
-   GLuint copySize;
-   GLint texelBytes;
-   const char *src;
-   GLubyte *dst;
-   int j;
-   GLuint soffset;
-
-   if ( texObj->DriverData == NULL )
-      sisAllocTexObj( texObj );
-   t = texObj->DriverData;
-
-   _mesa_store_texsubimage2d(ctx, target, level, xoffset, yoffset, width,
-			     height, format, type, pixels, packing, texObj,
-			     texImage);
-
-   /* Allocate offscreen space for the texture */
-   sisFreeTexImage(smesa, t, level);
-   sisAllocTexImage(smesa, t, level, texImage);
-
-   /* Upload the texture */
-   WaitEngIdle(smesa);
-   texelBytes = _mesa_get_format_bytes(texImage->TexFormat);
-
-   copySize = width * texelBytes;
-   src = (char *)texImage->Data + (xoffset + yoffset * texImage->Width) *
-      texelBytes;
-   dst = t->image[level].Data + (xoffset + yoffset * texImage->Width) *
-      texelBytes;
-   soffset = texImage->Width * texelBytes;
-
-   for (j = yoffset; j < yoffset + height; j++) {
-      memcpy( dst, src, copySize );
-      src += soffset;
-      dst += soffset;
-   }
-
-   smesa->clearTexCache = GL_TRUE;
-
-   if (smesa->PrevTexFormat[ctx->Texture.CurrentUnit] != t->format)
-   {
-      smesa->TexStates[ctx->Texture.CurrentUnit] |= NEW_TEXTURE_ENV;
-      smesa->PrevTexFormat[ctx->Texture.CurrentUnit] = t->format;
-   }
-   smesa->TexStates[ctx->Texture.CurrentUnit] |= NEW_TEXTURING;
-}
-
-
-/**
- * Allocate a new texture object.
- * Called via ctx->Driver.NewTextureObject.
- * Note: this function will be called during context creation to
- * allocate the default texture objects.
- * Note: we could use containment here to 'derive' the driver-specific
- * texture object from the core mesa gl_texture_object.  Not done at this time.
- */
 static struct gl_texture_object *
 sisNewTextureObject( struct gl_context *ctx, GLuint name, GLenum target )
 {
-   struct gl_texture_object *obj;
-   obj = _mesa_new_texture_object(ctx, name, target);
-   return obj;
+   sisTexObjPtr t = CALLOC_STRUCT( sis_tex_obj );
+
+   if (t == NULL)
+      return NULL;
+
+   _mesa_initialize_texture_object( ctx, &t->base, name, target );
+   t->dirty = GL_TRUE;
+   return &t->base;
 }
 
-
-void sisInitTextureFuncs( struct dd_function_table *functions )
+static void
+sisDeleteTexture( struct gl_context *ctx, struct gl_texture_object *texObj )
 {
-   functions->TexEnv			= sisTexEnv;
+   sisContextPtr smesa = SIS_CONTEXT(ctx);
+
+   FLUSH_BATCH( smesa );
+   sisDestroyTexObj( smesa, sis_tex_obj( texObj ) );
+
+   /* Free mipmap images and the texture object itself */
+   _mesa_delete_texture_object( ctx, texObj );
+}
+
+/* Every write to a texture image goes through here, the video memory
+ * copy is refreshed before the texture is used next.
+ */
+static void
+sisMapTextureImage( struct gl_context *ctx, struct gl_texture_image *texImage,
+                    GLuint slice, GLuint x, GLuint y, GLuint w, GLuint h,
+                    GLbitfield mode, GLubyte **map, GLint *stride )
+{
+   if (mode & GL_MAP_WRITE_BIT) {
+      sis_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+      SIS_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
+   }
+
+   _swrast_map_teximage( ctx, texImage, slice, x, y, w, h, mode, map, stride );
+}
+
+static GLboolean
+sisAllocTextureImageBuffer( struct gl_context *ctx,
+                            struct gl_texture_image *texImage )
+{
+   sis_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+   SIS_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
+
+   return _swrast_alloc_texture_image_buffer( ctx, texImage );
+}
+
+void
+sisInitTextureFuncs( struct dd_function_table *functions )
+{
    functions->ChooseTextureFormat	= sisChooseTextureFormat;
-   functions->TexImage1D		= sisTexImage1D;
-   functions->TexSubImage1D		= sisTexSubImage1D;
-   functions->TexImage2D		= sisTexImage2D;
-   functions->TexSubImage2D		= sisTexSubImage2D;
-   functions->TexParameter		= sisTexParameter;
-   functions->BindTexture		= sisBindTexture;
    functions->NewTextureObject		= sisNewTextureObject;
    functions->DeleteTexture		= sisDeleteTexture;
-   functions->IsTextureResident	= sisIsTextureResident;
+   functions->MapTextureImage		= sisMapTextureImage;
+   functions->AllocTextureImageBuffer	= sisAllocTextureImageBuffer;
+   functions->GenerateMipmap		= _mesa_generate_mipmap;
 }

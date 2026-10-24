@@ -1,6 +1,7 @@
 /**************************************************************************
 
 Copyright 2003 Eric Anholt
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -30,16 +31,16 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #ifndef __SIS_SPAN_H__
 #define __SIS_SPAN_H__
- 
-#include "drirenderbuffer.h"
 
+#include "sis_context.h"
 
 extern void sisSpanRenderStart( struct gl_context *ctx );
 extern void sisSpanRenderFinish( struct gl_context *ctx );
 
 extern void sisDDInitSpanFuncs( struct gl_context *ctx );
+extern void sisInitRenderbufferFuncs( struct dd_function_table *functions );
 
-extern void
-sisSetSpanFunctions(struct sis_renderbuffer *srb, const struct gl_config *vis);
+extern struct sis_renderbuffer *
+sis_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv );
 
 #endif

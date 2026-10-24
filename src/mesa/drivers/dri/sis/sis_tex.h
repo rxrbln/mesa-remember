@@ -1,6 +1,7 @@
 /**************************************************************************
 
 Copyright 2003 Eric Anholt
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,7 +32,11 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #ifndef __SIS_TEX_H__
 #define __SIS_TEX_H__
 
+#include "sis_context.h"
+
 extern void sisInitTextureFuncs( struct dd_function_table *table );
 extern void sisUpdateTextureState( struct gl_context *ctx );
+extern void sisDestroyTexObj( sisContextPtr smesa, sisTexObjPtr t );
+extern int sisUploadTexImages( sisContextPtr smesa, sisTexObjPtr t );
 
 #endif /* __SIS_TEX_H__ */

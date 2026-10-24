@@ -2,6 +2,7 @@
 
 Copyright 2000 Silicon Integrated Systems Corp, Inc., HsinChu, Taiwan.
 Copyright 2003 Eric Anholt
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,167 +32,205 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
  *   Eric Anholt <anholt@FreeBSD.org>
  */
 
-#include "sis_context.h"
-#include "sis_span.h"
-#include "sis_lock.h"
-#include "sis_tris.h"
+#include <stdlib.h>
 
+#include "main/mtypes.h"
+#include "main/formats.h"
+#include "main/renderbuffer.h"
+#include "main/fbobject.h"
+#include "main/framebuffer.h"
 #include "swrast/swrast.h"
+#include "swrast/s_context.h"
+#include "swrast/s_renderbuffer.h"
+#include "util/u_memory.h"
 
-#define DBG 0
+#include "sis_context.h"
+#include "sis_ioctl.h"
+#include "sis_span.h"
+#include "sis_swap.h"
 
-#define LOCAL_VARS							\
-   sisContextPtr smesa = SIS_CONTEXT(ctx);				\
-   __DRIdrawable *dPriv = smesa->driDrawable;			\
-   struct sis_renderbuffer *srb = (struct sis_renderbuffer *) rb;	\
-   GLuint pitch = srb->pitch;						\
-   char *buf = srb->map;						\
-   GLuint p;								\
-   (void) buf; (void) p;
-   
+#define SIS_RB_CLASS 0x73697372	/* "sisr" */
 
-#define LOCAL_DEPTH_VARS						\
-   sisContextPtr smesa = SIS_CONTEXT(ctx);				\
-   __DRIdrawable *dPriv = smesa->driDrawable;			\
-   struct sis_renderbuffer *srb = (struct sis_renderbuffer *) rb;	\
-   char *buf = srb->map;
-
-#define LOCAL_STENCIL_VARS LOCAL_DEPTH_VARS 
-
-#define HW_LOCK() do {} while(0);
-
-#define HW_UNLOCK() do {} while(0);
-
-/* RGB565 */
-#define SPANTMP_PIXEL_FMT GL_RGB
-#define SPANTMP_PIXEL_TYPE GL_UNSIGNED_SHORT_5_6_5
-
-#define TAG(x)    sis##x##_RGB565
-#define TAG2(x,y) sis##x##_RGB565##y
-#include "spantmp2.h"
-
-
-/* ARGB8888 */
-/* FIXME the old code always read back alpha as 0xff, i.e. fully opaque.
-   Was there a reason to do so ? If so that'll won't work with that template... */
-#define SPANTMP_PIXEL_FMT GL_BGRA
-#define SPANTMP_PIXEL_TYPE GL_UNSIGNED_INT_8_8_8_8_REV
-
-#define TAG(x)    sis##x##_ARGB8888
-#define TAG2(x,y) sis##x##_ARGB8888##y
-#include "spantmp2.h"
-
-
-/* 16 bit depthbuffer functions.
- */
-#define VALUE_TYPE GLushort
-
-#define WRITE_DEPTH( _x, _y, d )	\
-   *(GLushort *)(buf + (_x)*2 + (_y)*srb->pitch) = d;
-
-#define READ_DEPTH( d, _x, _y )		\
-   d = *(GLushort *)(buf + (_x)*2 + (_y)*srb->pitch);
-
-#define TAG(x) sis##x##_z16
-#include "depthtmp.h"
-
-
-/* 32 bit depthbuffer functions.
- */
-#define VALUE_TYPE GLuint
-
-#define WRITE_DEPTH( _x, _y, d )	\
-   *(GLuint *)(buf + (_x)*4 + (_y)*srb->pitch) = d;
-
-#define READ_DEPTH( d, _x, _y )		\
-   d = *(GLuint *)(buf + (_x)*4 + (_y)*srb->pitch);
-
-#define TAG(x) sis##x##_z32
-#include "depthtmp.h"
-
-
-/* 8/24 bit interleaved depth/stencil functions
- */
-#define VALUE_TYPE GLuint
-
-#define WRITE_DEPTH( _x, _y, d ) {				\
-   GLuint tmp = *(GLuint *)(buf + (_x)*4 + (_y)*srb->pitch);	\
-   tmp &= 0xff000000;						\
-   tmp |= (d & 0x00ffffff);					\
-   *(GLuint *)(buf + (_x)*4 + (_y)*srb->pitch) = tmp;		\
+static void
+sisDeleteRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
+{
+   free( sis_renderbuffer(rb)->map_buffer );
+   sis_bo_reference( &sis_renderbuffer(rb)->bo, NULL );
+   _mesa_delete_renderbuffer( ctx, rb );
 }
 
-#define READ_DEPTH( d, _x, _y )	{				\
-   d = *(GLuint *)(buf + (_x)*4 + (_y)*srb->pitch) & 0x00ffffff; \
+/* Window renderbuffers are sized by the window system, see
+ * sis_update_renderbuffers.
+ */
+static GLboolean
+sisAllocWindowStorage( struct gl_context *ctx, struct gl_renderbuffer *rb,
+		       GLenum internalFormat, GLuint width, GLuint height )
+{
+   rb->Width = width;
+   rb->Height = height;
+   rb->InternalFormat = internalFormat;
+   return GL_TRUE;
 }
 
-#define TAG(x) sis##x##_z24_s8
-#include "depthtmp.h"
+struct sis_renderbuffer *
+sis_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv )
+{
+   struct sis_renderbuffer *srb = CALLOC_STRUCT( sis_renderbuffer );
+   struct gl_renderbuffer *rb;
 
-#define WRITE_STENCIL( _x, _y, d ) {				\
-   GLuint tmp = *(GLuint *)(buf + (_x)*4 + (_y)*smesa->depth.pitch); \
-   tmp &= 0x00ffffff;						\
-   tmp |= (d << 24);						\
-   *(GLuint *)(buf + (_x)*4 + (_y)*srb->pitch) = tmp;	\
+   if (!srb)
+      return NULL;
+
+   rb = &srb->base.Base;
+   _mesa_init_renderbuffer( rb, 0 );
+   rb->ClassID = SIS_RB_CLASS;
+   rb->Format = format;
+   rb->_BaseFormat = _mesa_get_format_base_format( format );
+   rb->InternalFormat = _mesa_get_format_base_format( format );
+   rb->Delete = sisDeleteRenderbuffer;
+   rb->AllocStorage = sisAllocWindowStorage;
+
+   srb->cpp = _mesa_get_format_bytes( format );
+   srb->dPriv = driDrawPriv;
+   return srb;
 }
 
-#define READ_STENCIL( d, _x, _y )			\
-   d = (*(GLuint *)(buf + (_x)*4 + (_y)*srb->pitch) & 0xff000000) >> 24;
+static void
+sisMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
+		    GLuint x, GLuint y, GLuint w, GLuint h,
+		    GLbitfield mode, GLubyte **out_map, GLint *out_stride,
+		    bool flip_y )
+{
+   sisContextPtr smesa = SIS_CONTEXT(ctx);
+   struct sis_renderbuffer *srb = sis_renderbuffer(rb);
+   GLubyte *map;
+   GLint stride;
 
-#define TAG(x) sis##x##_z24_s8
-#include "stenciltmp.h"
+   if (rb->ClassID != SIS_RB_CLASS) {
+      _swrast_map_soft_renderbuffer( ctx, rb, x, y, w, h, mode,
+				     out_map, out_stride, flip_y );
+      return;
+   }
 
+   /* driver does not support GL_FRAMEBUFFER_FLIP_Y_MESA */
+   assert((rb->Name == 0) == flip_y);
 
+   if (!srb->bo) {
+      *out_map = NULL;
+      *out_stride = 0;
+      return;
+   }
 
-void sisSpanRenderStart( struct gl_context *ctx )
+   sisWaitRenderbuffer( smesa, srb, mode );
+
+   map = sis_bo_map( srb->bo );
+   if (!map) {
+      *out_map = NULL;
+      *out_stride = 0;
+      return;
+   }
+
+   stride = srb->pitch;
+
+   /* Map a converted copy of the rows if the byte order differs */
+   if (sis_swap_needed( srb->cpp )) {
+      const GLuint row = (rb->Name == 0) ? rb->Height - y - h : y;
+
+      srb->map_buffer = malloc( (size_t) h * stride );
+      if (!srb->map_buffer) {
+	 *out_map = NULL;
+	 *out_stride = 0;
+	 return;
+      }
+      sis_copy_swapped( srb->map_buffer, map + (size_t) row * stride,
+			(size_t) h * stride, srb->cpp );
+      srb->map_mode = mode;
+      srb->map_row = row;
+      srb->map_rows = h;
+
+      map = srb->map_buffer;
+      if (rb->Name == 0) {
+	 map += stride * (h - 1);
+	 stride = -stride;
+      }
+      *out_map = map + x * srb->cpp;
+      *out_stride = stride;
+      return;
+   }
+
+   /* Window system buffers are stored top to bottom */
+   if (rb->Name == 0) {
+      map += stride * (rb->Height - 1);
+      stride = -stride;
+   }
+
+   map += x * srb->cpp;
+   map += (GLint) y * stride;
+
+   *out_map = map;
+   *out_stride = stride;
+}
+
+static void
+sisUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
+{
+   struct sis_renderbuffer *srb = sis_renderbuffer(rb);
+
+   if (rb->ClassID != SIS_RB_CLASS) {
+      _swrast_unmap_soft_renderbuffer( ctx, rb );
+      return;
+   }
+
+   if (!srb->map_buffer)
+      return;
+
+   if (srb->map_mode & GL_MAP_WRITE_BIT) {
+      GLubyte *map = sis_bo_map( srb->bo );
+
+      if (map)
+	 sis_copy_swapped( map + (size_t) srb->map_row * srb->pitch,
+			   srb->map_buffer, (size_t) srb->map_rows * srb->pitch,
+			   srb->cpp );
+   }
+
+   free( srb->map_buffer );
+   srb->map_buffer = NULL;
+}
+
+void
+sisSpanRenderStart( struct gl_context *ctx )
 {
    sisContextPtr smesa = SIS_CONTEXT(ctx);
 
-   SIS_FIREVERTICES(smesa);
-   LOCK_HARDWARE();
-   WaitEngIdle( smesa );
+   sisFlushCmdBuf( smesa );
+   _swrast_span_render_start( ctx );
 }
 
-void sisSpanRenderFinish( struct gl_context *ctx )
+void
+sisSpanRenderFinish( struct gl_context *ctx )
 {
    sisContextPtr smesa = SIS_CONTEXT(ctx);
 
    _swrast_flush( ctx );
-   UNLOCK_HARDWARE();
+   _swrast_span_render_finish( ctx );
+
+   if (_mesa_is_winsys_fbo(ctx->DrawBuffer) &&
+       _mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+      smesa->front_buffer_dirty = GL_TRUE;
+}
+
+void
+sisInitRenderbufferFuncs( struct dd_function_table *functions )
+{
+   functions->MapRenderbuffer = sisMapRenderbuffer;
+   functions->UnmapRenderbuffer = sisUnmapRenderbuffer;
 }
 
 void
 sisDDInitSpanFuncs( struct gl_context *ctx )
 {
    struct swrast_device_driver *swdd = _swrast_GetDeviceDriverReference(ctx);
-   swdd->SpanRenderStart   = sisSpanRenderStart;
-   swdd->SpanRenderFinish  = sisSpanRenderFinish; 
-}
 
-
-
-/**
- * Plug in the Get/Put routines for the given driRenderbuffer.
- */
-void
-sisSetSpanFunctions(struct sis_renderbuffer *srb, const struct gl_config *vis)
-{
-   if (srb->Base.Format == MESA_FORMAT_RGB565) {
-      sisInitPointers_RGB565( &srb->Base );
-   }
-   else if (srb->Base.Format == MESA_FORMAT_ARGB8888) {
-      sisInitPointers_ARGB8888( &srb->Base );
-   }
-   else if (srb->Base.Format == MESA_FORMAT_Z16) {
-      sisInitDepthPointers_z16(&srb->Base);
-   }
-   else if (srb->Base.Format == MESA_FORMAT_S8_Z24) {
-      sisInitDepthPointers_z24_s8(&srb->Base);
-   }
-   else if (srb->Base.Format == MESA_FORMAT_Z32) {
-      sisInitDepthPointers_z32(&srb->Base);
-   }
-   else if (srb->Base.Format == MESA_FORMAT_S8) {
-      sisInitStencilPointers_z24_s8(&srb->Base);
-   }
+   swdd->SpanRenderStart = sisSpanRenderStart;
+   swdd->SpanRenderFinish = sisSpanRenderFinish;
 }

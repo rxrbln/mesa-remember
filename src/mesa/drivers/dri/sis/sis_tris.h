@@ -1,6 +1,7 @@
 /**************************************************************************
 
 Copyright 2003 Eric Anholt
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,40 +32,13 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #ifndef __SIS_TRIS_H__
 #define __SIS_TRIS_H__
 
-#include "sis_lock.h"
 #include "main/mtypes.h"
+#include "sis_context.h"
 
 extern void sisInitTriFuncs( struct gl_context *ctx );
-extern void sisFlushPrims( sisContextPtr smesa );
-extern void sisFlushPrimsLocked( sisContextPtr smesa );
+extern void sisChooseRenderState( struct gl_context *ctx );
 extern void sisFallback( struct gl_context *ctx, GLuint bit, GLboolean mode );
 
-#define FALLBACK( smesa, bit, mode ) sisFallback( smesa->glCtx, bit, mode )
-
-#define SIS_FIREVERTICES(smesa)				\
-do {							\
-   if (smesa->vb_cur != smesa->vb_last)			\
-      sisFlushPrims(smesa);				\
-} while (0)
-
-static INLINE GLuint *sisAllocDmaLow(sisContextPtr smesa, int bytes)
-{
-   GLuint *start;
-
-   if (smesa->vb_cur + bytes >= smesa->vb_end) {
-      LOCK_HARDWARE();
-      sisFlushPrimsLocked(smesa);
-      if (smesa->using_agp) {
-	 WaitEngIdle(smesa);
-	 smesa->vb_cur = smesa->vb;
-	 smesa->vb_last = smesa->vb_cur;
-      }
-      UNLOCK_HARDWARE();
-   }
-
-   start = (GLuint *)smesa->vb_cur;
-   smesa->vb_cur += bytes;
-   return start;
-}
+#define FALLBACK( smesa, bit, mode ) sisFallback( &(smesa)->glCtx, bit, mode )
 
 #endif /* __SIS_TRIS_H__ */
