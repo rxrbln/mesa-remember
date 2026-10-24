@@ -348,6 +348,10 @@ static void mgaDDCullFaceFrontFace(struct gl_context *ctx, GLenum unused)
       mmesa->hw.cull = _CULL_DISABLE;
       mmesa->hw.cull_dualtex = _CULL_DISABLE;
    }
+
+   /* The hardware culls one orientation only */
+   FALLBACK( ctx, MGA_FALLBACK_CULL, ctx->Polygon.CullFlag &&
+	     ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK );
 }
 
 

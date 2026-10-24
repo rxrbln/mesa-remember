@@ -870,7 +870,8 @@ static const char * const fallbackStrings[] = {
    "No hardware stencil",
    "glDepthFunc( GL_NEVER )",
    "Mixing GL_CLAMP_TO_EDGE and GL_CLAMP",
-   "rasterization fallback option"
+   "rasterization fallback option",
+   "glCullFace(GL_FRONT_AND_BACK)"
 };
 
 static const char *getFallbackString(GLuint bit)
