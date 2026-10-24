@@ -1,5 +1,6 @@
 /*
  * (C) Copyright IBM Corporation 2002, 2004
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -214,6 +215,9 @@ driCreateConfigs(mesa_format format,
       /* MESA_FORMAT_RGBA_FLOAT16 */
       {{ 0, 0, 0, 0},
        { 0, 16, 32, 48 }},
+      /* MESA_FORMAT_B5G5R5X1_UNORM */
+      {{ 0x00007C00, 0x000003E0, 0x0000001F, 0x00000000 },
+       { 10, 5, 0, -1 }},
    };
 
    const uint32_t * masks;
@@ -234,6 +238,10 @@ driCreateConfigs(mesa_format format,
    case MESA_FORMAT_B5G6R5_UNORM:
       masks = format_table[0].masks;
       shifts = format_table[0].shifts;
+      break;
+   case MESA_FORMAT_B5G5R5X1_UNORM:
+      masks = format_table[11].masks;
+      shifts = format_table[11].shifts;
       break;
    case MESA_FORMAT_B8G8R8X8_UNORM:
    case MESA_FORMAT_B8G8R8X8_SRGB:
