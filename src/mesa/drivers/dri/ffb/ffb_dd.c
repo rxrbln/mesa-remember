@@ -106,6 +106,25 @@ void ffbPrimBegin(ffbContextPtr fmesa, unsigned nwrites)
 		ffbSyncHardware(fmesa);
 }
 
+/* Window moves are not signalled by DRI2, pick them up per frame */
+static void ffbCheckPosition(ffbContextPtr fmesa)
+{
+	struct ffb_renderbuffer *rb = fmesa->color_rb[0];
+	struct gl_context *ctx = &fmesa->glCtx;
+
+	if (!rb || !rb->bo || ffb_bo_query(rb->bo))
+		return;
+
+	if (rb->bo->x != fmesa->draw_x || rb->bo->y != fmesa->draw_y) {
+		fmesa->draw_x = rb->bo->x;
+		fmesa->draw_y = rb->bo->y;
+		ffbCalcViewport(ctx);
+		if (ctx->Polygon.StippleFlag)
+			ffbXformAreaPattern(fmesa,
+					    (const GLubyte *) ctx->PolygonStipple);
+	}
+}
+
 static void ffbDDFlush(struct gl_context *ctx, unsigned gallium_flush_flags)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
@@ -113,6 +132,7 @@ static void ffbDDFlush(struct gl_context *ctx, unsigned gallium_flush_flags)
 
 	ffbSyncSoftware(fmesa);
 	ffbFlushCmdBuf(fmesa);
+	ffbCheckPosition(fmesa);
 
 	/* Teardown binds the context without a drawable */
 	if (fmesa->front_buffer_dirty && ctx->DrawBuffer &&
