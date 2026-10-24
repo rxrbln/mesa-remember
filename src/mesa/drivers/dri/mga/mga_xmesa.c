@@ -644,14 +644,14 @@ mgaCreateBuffer( __DRIscreen *driScrnPriv,
 
    /* Depth/stencil are allocated by the driver with the color pitch */
    if (mesaVis->depthBits == 24 && mesaVis->stencilBits == 8) {
-      mfb->depth_rb = mga_create_renderbuffer( MESA_FORMAT_Z24_UNORM_S8_UINT,
+      mfb->depth_rb = mga_create_renderbuffer( MESA_FORMAT_S8_UINT_Z24_UNORM,
 					       driDrawPriv );
       _mesa_attach_and_own_rb( &mfb->base, BUFFER_DEPTH,
 			       &mfb->depth_rb->base.Base );
       _mesa_attach_and_reference_rb( &mfb->base, BUFFER_STENCIL,
 				     &mfb->depth_rb->base.Base );
    } else if (mesaVis->depthBits == 24) {
-      mfb->depth_rb = mga_create_renderbuffer( MESA_FORMAT_Z24_UNORM_X8_UINT,
+      mfb->depth_rb = mga_create_renderbuffer( MESA_FORMAT_X8_UINT_Z24_UNORM,
 					       driDrawPriv );
       _mesa_attach_and_own_rb( &mfb->base, BUFFER_DEPTH,
 			       &mfb->depth_rb->base.Base );
