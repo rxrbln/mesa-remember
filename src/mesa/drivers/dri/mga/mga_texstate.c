@@ -72,7 +72,7 @@ mgaSetTexImages( mgaContextPtr mmesa,
 		 const struct gl_sampler_object *samp )
 {
     mgaTextureObjectPtr t = mga_tex_obj( tObj );
-    struct gl_texture_image *baseImage = tObj->Image[0][ tObj->Attrib.BaseLevel ];
+    struct gl_texture_image *baseImage;
     GLint totalSize;
     GLint width, height;
     GLint i;
@@ -81,16 +81,28 @@ mgaSetTexImages( mgaContextPtr mmesa,
     GLuint txformat;
     GLint ofs;
 
-    txformat = mgaTexFormat( baseImage->TexFormat );
-    if ( txformat == ~0u )
-       return GL_FALSE;
-
+   /* No LOD clamp registers: the LOD range selects the levels, exact for
+    * integer limits like the radeon driver does
+    */
    firstLevel = tObj->Attrib.BaseLevel;
-   if ( mgaIsMipmapFilter( samp->Attrib.MinFilter ) )
-      lastLevel = MIN2( firstLevel + baseImage->MaxNumLevels - 1,
-			tObj->Attrib.MaxLevel );
-   else
-      lastLevel = firstLevel;
+   lastLevel = firstLevel;
+   if ( mgaIsMipmapFilter( samp->Attrib.MinFilter ) &&
+	tObj->Target != GL_TEXTURE_RECTANGLE_NV ) {
+      firstLevel += MAX2( (GLint) samp->Attrib.MinLod, 0 );
+      firstLevel = MIN2( firstLevel, tObj->Attrib.MaxLevel );
+      if ( !tObj->Image[0][ firstLevel ] )
+	 firstLevel = tObj->Attrib.BaseLevel;
+      lastLevel = tObj->Attrib.BaseLevel + (GLint) (samp->Attrib.MaxLod + 0.5f);
+      lastLevel = MIN2( lastLevel, tObj->Attrib.MaxLevel );
+      lastLevel = MIN2( lastLevel, firstLevel +
+			tObj->Image[0][ firstLevel ]->MaxNumLevels - 1 );
+      lastLevel = MAX2( lastLevel, firstLevel );
+   }
+
+   baseImage = tObj->Image[0][ firstLevel ];
+   txformat = mgaTexFormat( baseImage->TexFormat );
+   if ( txformat == ~0u )
+      return GL_FALSE;
 
    if (tObj->Target == GL_TEXTURE_RECTANGLE_NV) {
       log2Width = 0;
