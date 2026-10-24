@@ -1,5 +1,6 @@
 /*
  * Copyright 2001 by Alan Hourihane.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission to use, copy, modify, distribute, and sell this software and its
  * documentation for any purpose is hereby granted without fee, provided that
@@ -20,17 +21,42 @@
  * PERFORMANCE OF THIS SOFTWARE.
  *
  * Authors:  Alan Hourihane, <alanh@tungstengraphics.com>
- *           Keith Whitwell, <keith@tungstengraphics.com>
  *
- * 3DLabs Gamma driver.
  */
 
-#ifndef _GAMMA_TRIS_H
-#define _GAMMA_TRIS_H
+#include <stdio.h>
+#include <string.h>
 
-extern void gammaDDTrifuncInit(void);
-extern void gammaDDChooseTriRenderState(GLcontext *);
+#include "main/mtypes.h"
 
+#include "gamma_context.h"
+#include "utils.h"
 
+const char *gammaGetRendererString( const gammaScreenRec *screen )
+{
+   static char buffer[128];
 
-#endif /* !(_GAMMA_TRIS_H) */
+   driGetRendererString( buffer, screen->rasterizers == 2 ? "GLINT Gamma 2xMX"
+							  : "GLINT Gamma MX", 0 );
+   strcat( buffer, " DRI2" );
+   return buffer;
+}
+
+static const GLubyte *gammaGetString( struct gl_context *ctx, GLenum name )
+{
+   gammaContextPtr gmesa = GAMMA_CONTEXT(ctx);
+
+   switch (name) {
+   case GL_VENDOR:
+      return (GLubyte *) "VA Linux Systems, Inc.";
+   case GL_RENDERER:
+      return (GLubyte *) gammaGetRendererString( gmesa->gammaScreen );
+   default:
+      return NULL;
+   }
+}
+
+void gammaInitDriverFuncs( struct dd_function_table *functions )
+{
+   functions->GetString = gammaGetString;
+}

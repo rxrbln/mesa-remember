@@ -54,6 +54,11 @@ if with_dri_mga
   _dri_drivers += libmga
   _dri_link += 'mga_dri.so'
 endif
+if with_dri_glint
+  subdir('glint')
+  _dri_drivers += libglint
+  _dri_link += 'glint_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(
