@@ -1,7 +1,8 @@
-/* 
+/*
  *
  * GLX Hardware Device Driver for Sun Creator/Creator3D
  * Copyright (C) 2000, 2001 David S. Miller
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -16,232 +17,303 @@
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
  * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
- * DAVID MILLER, OR ANY OTHER CONTRIBUTORS BE LIABLE FOR ANY CLAIM, 
- * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR 
- * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE 
+ * DAVID MILLER, OR ANY OTHER CONTRIBUTORS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+ * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
  * OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  *
  *
  *    David S. Miller <davem@redhat.com>
  */
 
-#include "ffb_xmesa.h"
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xf86drm.h>
+
+#include "drm-uapi/ffb_drm.h"
+#include "main/api_exec.h"
 #include "main/context.h"
+#include "main/extensions.h"
 #include "main/framebuffer.h"
+#include "main/fbobject.h"
 #include "main/renderbuffer.h"
-#include "main/simple_list.h"
-#include "main/imports.h"
-#include "utils.h"
+#include "main/state.h"
+#include "main/version.h"
+#include "main/vtxfmt.h"
+#include "util/u_memory.h"
 
 #include "swrast/swrast.h"
+#include "swrast/s_renderbuffer.h"
 #include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
-#include "tnl/t_pipeline.h"
 #include "vbo/vbo.h"
 #include "drivers/common/driverfuncs.h"
+#include "drivers/common/meta.h"
 
+#include "utils.h"
+#include "GL/internal/dri_interface.h"
+
+#include "ffb_xmesa.h"
 #include "ffb_context.h"
 #include "ffb_dd.h"
 #include "ffb_span.h"
-#include "ffb_depth.h"
-#include "ffb_stencil.h"
-#include "ffb_clear.h"
 #include "ffb_vb.h"
 #include "ffb_tris.h"
 #include "ffb_lines.h"
 #include "ffb_points.h"
 #include "ffb_state.h"
-#include "ffb_lock.h"
-#include "ffb_vtxfmt.h"
-#include "ffb_bitmap.h"
 
-#include "drm_sarea.h"
+struct ffb_framebuffer {
+	struct gl_framebuffer base;
+	struct ffb_renderbuffer *color_rb[2];	/* front, back */
+	struct ffb_renderbuffer *depth_rb;
+};
 
-#include "drirenderbuffer.h"
-
-static GLboolean
-ffbInitDriver(__DRIscreen *sPriv)
+static int
+ffbGetParam(int fd, uint32_t param, uint64_t *value)
 {
-	ffbScreenPrivate *ffbScreen;
-	FFBDRIPtr gDRIPriv = (FFBDRIPtr) sPriv->pDevPriv;
-	drmAddress map;
+	struct drm_ffb_getparam gp;
 
-	if (getenv("LIBGL_FORCE_XSERVER"))
-		return GL_FALSE;
-
-
-   	if (sPriv->devPrivSize != sizeof(FFBDRIRec)) {
-      		fprintf(stderr,"\nERROR!  sizeof(FFBDRIRec) does not match passed size from device driver\n");
-      		return GL_FALSE;
-   	}
-
-	/* Allocate the private area. */
-	ffbScreen = (ffbScreenPrivate *) MALLOC(sizeof(ffbScreenPrivate));
-	if (!ffbScreen)
-		return GL_FALSE;
-
-	/* Map FBC registers. */
-	if (drmMap(sPriv->fd,
-		   gDRIPriv->hFbcRegs,
-		   gDRIPriv->sFbcRegs,
-		   &map)) {
-	        FREE(ffbScreen);
-		return GL_FALSE;
-	}
-	ffbScreen->regs = (ffb_fbcPtr) map;
-
-	/* Map ramdac registers. */
-	if (drmMap(sPriv->fd,
-		   gDRIPriv->hDacRegs,
-		   gDRIPriv->sDacRegs,
-		   &map)) {
-		drmUnmap((drmAddress)ffbScreen->regs, gDRIPriv->sFbcRegs);
-		FREE(ffbScreen);
-		return GL_FALSE;
-	}
-	ffbScreen->dac = (ffb_dacPtr) map;
-
-	/* Map "Smart" framebuffer views. */
-	if (drmMap(sPriv->fd,
-		   gDRIPriv->hSfb8r,
-		   gDRIPriv->sSfb8r,
-		   &map)) {
-		drmUnmap((drmAddress)ffbScreen->regs, gDRIPriv->sFbcRegs);
-		drmUnmap((drmAddress)ffbScreen->dac, gDRIPriv->sDacRegs);
-		FREE(ffbScreen);
-		return GL_FALSE;
-	}
-	ffbScreen->sfb8r = (volatile char *) map;
-
-	if (drmMap(sPriv->fd,
-		   gDRIPriv->hSfb32,
-		   gDRIPriv->sSfb32,
-		   &map)) {
-		drmUnmap((drmAddress)ffbScreen->regs, gDRIPriv->sFbcRegs);
-		drmUnmap((drmAddress)ffbScreen->dac, gDRIPriv->sDacRegs);
-		drmUnmap((drmAddress)ffbScreen->sfb8r, gDRIPriv->sSfb8r);
-		FREE(ffbScreen);
-		return GL_FALSE;
-	}
-	ffbScreen->sfb32 = (volatile char *) map;
-
-	if (drmMap(sPriv->fd,
-		   gDRIPriv->hSfb64,
-		   gDRIPriv->sSfb64,
-		   &map)) {
-		drmUnmap((drmAddress)ffbScreen->regs, gDRIPriv->sFbcRegs);
-		drmUnmap((drmAddress)ffbScreen->dac, gDRIPriv->sDacRegs);
-		drmUnmap((drmAddress)ffbScreen->sfb8r, gDRIPriv->sSfb8r);
-		drmUnmap((drmAddress)ffbScreen->sfb32, gDRIPriv->sSfb32);
-		FREE(ffbScreen);
-		return GL_FALSE;
-	}
-	ffbScreen->sfb64 = (volatile char *) map;
-
-	ffbScreen->fifo_cache = 0;
-	ffbScreen->rp_active = 0;
-
-	ffbScreen->sPriv = sPriv;
-	sPriv->private = (void *) ffbScreen;
-
-	ffbDDLinefuncInit();
-	ffbDDPointfuncInit();
-
-	return GL_TRUE;
+	memset(&gp, 0, sizeof(gp));
+	gp.param = param;
+	if (drmIoctl(fd, DRM_IOCTL_FFB_GETPARAM, &gp))
+		return -errno;
+	*value = gp.value;
+	return 0;
 }
 
+static const __DRIconfig **
+ffbFillInModes(const ffbScreenPrivate *ffbScreen)
+{
+	/* Swaps flip the WID buffer select, the old back buffer is
+	 * undefined afterwards.
+	 */
+	static const GLenum back_buffer_modes[] = {
+		__DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
+	};
+	/* Z is 28 bits in plane C, used as 32 bit by Mesa.  Stencil
+	 * and boards without Z buffer are handled in software.
+	 */
+	static const uint8_t depth_hw[] = { 0, 32, 32 };
+	static const uint8_t depth_sw[] = { 0, 24, 24 };
+	static const uint8_t stencil[] = { 0, 0, 8 };
+	uint8_t msaa_samples_array[1] = { 0 };
+	__DRIconfig **configs;
+	const bool z = ffbScreen->caps & FFB_CAP_Z_BUFFER;
+	const bool db = ffbScreen->caps & FFB_CAP_DOUBLE_BUFFER;
+
+	configs = driCreateConfigs(MESA_FORMAT_R8G8B8X8_UNORM,
+				   z ? depth_hw : depth_sw, stencil,
+				   ARRAY_SIZE(stencil),
+				   back_buffer_modes,
+				   db ? ARRAY_SIZE(back_buffer_modes) : 1,
+				   msaa_samples_array,
+				   ARRAY_SIZE(msaa_samples_array),
+				   GL_TRUE, GL_FALSE);
+	if (configs == NULL)
+		fprintf(stderr, "[%s:%u] Error creating FBConfig!\n",
+			__func__, __LINE__);
+
+	return (const __DRIconfig **) configs;
+}
+
+static void
+ffbDRI2Flush(__DRIdrawable *drawable)
+{
+	ffbContextPtr fmesa;
+
+	if (!drawable->driContextPriv || !drawable->driContextPriv->driverPrivate)
+		return;
+
+	fmesa = (ffbContextPtr) drawable->driContextPriv->driverPrivate;
+	fmesa->glCtx.Driver.Flush(&fmesa->glCtx, 0);
+}
+
+static const struct __DRI2flushExtensionRec ffbFlushExtension = {
+	.base = { __DRI2_FLUSH, 3 },
+
+	.flush               = ffbDRI2Flush,
+	.invalidate          = dri2InvalidateDrawable,
+};
+
+static int
+ffbQueryRendererInteger(__DRIscreen *psp, int param, unsigned int *value)
+{
+	switch (param) {
+	case __DRI2_RENDERER_VENDOR_ID:
+	case __DRI2_RENDERER_DEVICE_ID:
+		/* UPA board without PCI IDs */
+		value[0] = 0xffffffff;
+		return 0;
+	case __DRI2_RENDERER_ACCELERATED:
+		value[0] = 1;
+		return 0;
+	case __DRI2_RENDERER_VIDEO_MEMORY:
+		value[0] = 0;
+		return 0;
+	case __DRI2_RENDERER_UNIFIED_MEMORY_ARCHITECTURE:
+		value[0] = 0;
+		return 0;
+	default:
+		return driQueryRendererIntegerCommon(psp, param, value);
+	}
+}
+
+static int
+ffbQueryRendererString(__DRIscreen *psp, int param, const char **value)
+{
+	ffbScreenPrivate *ffbScreen = psp->driverPrivate;
+
+	switch (param) {
+	case __DRI2_RENDERER_VENDOR_ID:
+		value[0] = "David S. Miller";
+		return 0;
+	case __DRI2_RENDERER_DEVICE_ID:
+		value[0] = ffbGetRendererString(ffbScreen);
+		return 0;
+	default:
+		return -1;
+	}
+}
+
+static const __DRI2rendererQueryExtension ffbRendererQueryExtension = {
+	.base = { __DRI2_RENDERER_QUERY, 1 },
+
+	.queryInteger        = ffbQueryRendererInteger,
+	.queryString         = ffbQueryRendererString
+};
+
+static const __DRIextension *ffbScreenExtensions[] = {
+	&dri2ConfigQueryExtension.base,
+	&ffbFlushExtension.base,
+	&ffbRendererQueryExtension.base,
+	&dri2NoErrorExtension.base,
+	NULL
+};
 
 static void
 ffbDestroyScreen(__DRIscreen *sPriv)
 {
-	ffbScreenPrivate *ffbScreen = sPriv->private;
-	FFBDRIPtr gDRIPriv = (FFBDRIPtr) sPriv->pDevPriv;
+	ffbScreenPrivate *ffbScreen = sPriv->driverPrivate;
 
-	drmUnmap((drmAddress)ffbScreen->regs, gDRIPriv->sFbcRegs);
-	drmUnmap((drmAddress)ffbScreen->dac, gDRIPriv->sDacRegs);
-	drmUnmap((drmAddress)ffbScreen->sfb8r, gDRIPriv->sSfb8r);
-	drmUnmap((drmAddress)ffbScreen->sfb32, gDRIPriv->sSfb32);
-	drmUnmap((drmAddress)ffbScreen->sfb64, gDRIPriv->sSfb64);
+	if (!ffbScreen)
+		return;
 
-	FREE(ffbScreen);
+	ffb_bo_manager_fini(&ffbScreen->bom);
+	free(ffbScreen);
+	sPriv->driverPrivate = NULL;
 }
 
-static const struct tnl_pipeline_stage *ffb_pipeline[] = {
-   &_tnl_vertex_transform_stage, 
-   &_tnl_normal_transform_stage, 
-   &_tnl_lighting_stage,
-				/* REMOVE: fog coord stage */
-   &_tnl_texgen_stage, 
-   &_tnl_texture_transform_stage, 
-				/* REMOVE: point attenuation stage */
-   &_tnl_render_stage,		
-   0,
-};
+static const __DRIconfig **
+ffbInitScreen(__DRIscreen *sPriv)
+{
+	ffbScreenPrivate *ffbScreen;
+	uint64_t board = 0, caps = 0, width = 0, height = 0;
+
+	if (ffbGetParam(sPriv->fd, FFB_PARAM_BOARD, &board) ||
+	    ffbGetParam(sPriv->fd, FFB_PARAM_CAPS, &caps) ||
+	    ffbGetParam(sPriv->fd, FFB_PARAM_WIDTH, &width) ||
+	    ffbGetParam(sPriv->fd, FFB_PARAM_HEIGHT, &height)) {
+		fprintf(stderr, "ffb: kernel driver without DRI2 support\n");
+		return NULL;
+	}
+
+	ffbScreen = calloc(1, sizeof(*ffbScreen));
+	if (!ffbScreen)
+		return NULL;
+
+	ffbScreen->sPriv = sPriv;
+	ffbScreen->board = board;
+	ffbScreen->caps = caps;
+	ffbScreen->width = width;
+	ffbScreen->height = height;
+	sPriv->driverPrivate = ffbScreen;
+
+	if (!ffb_bo_manager_init(&ffbScreen->bom, sPriv->fd)) {
+		free(ffbScreen);
+		sPriv->driverPrivate = NULL;
+		return NULL;
+	}
+
+	ffbDDLinefuncInit();
+	ffbDDPointfuncInit();
+
+	sPriv->extensions = ffbScreenExtensions;
+	sPriv->max_gl_compat_version = 13;
+
+	return ffbFillInModes(ffbScreen);
+}
 
 /* Create and initialize the Mesa and driver specific context data */
 static GLboolean
-ffbCreateContext(const __GLcontextModes *mesaVis,
-                 __DRIcontext *driContextPriv,
-                 void *sharedContextPrivate)
+ffbCreateContext(gl_api api,
+		 const struct gl_config *mesaVis,
+		 __DRIcontext *driContextPriv,
+		 const struct __DriverContextConfig *ctx_config,
+		 unsigned *error,
+		 void *sharedContextPrivate)
 {
-	ffbContextPtr fmesa;
-	GLcontext *ctx, *shareCtx;
-	__DRIscreen *sPriv;
-	ffbScreenPrivate *ffbScreen;
-	char *debug;
+	__DRIscreen *sPriv = driContextPriv->driScreenPriv;
+	ffbScreenPrivate *ffbScreen = sPriv->driverPrivate;
 	struct dd_function_table functions;
+	struct gl_context *ctx, *shareCtx;
+	struct drm_ffb_ctx kctx;
+	ffbContextPtr fmesa;
+	char *debug;
 
-        /* Allocate ffb context */
-	fmesa = (ffbContextPtr) CALLOC(sizeof(ffbContextRec));
-	if (!fmesa)
+	if (ctx_config->flags & ~(__DRI_CTX_FLAG_DEBUG | __DRI_CTX_FLAG_NO_ERROR)) {
+		*error = __DRI_CTX_ERROR_UNKNOWN_FLAG;
 		return GL_FALSE;
+	}
 
-	_mesa_init_driver_functions(&functions);
+	if (ctx_config->attribute_mask) {
+		*error = __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE;
+		return GL_FALSE;
+	}
 
-        /* Allocate Mesa context */
-        if (sharedContextPrivate)
-           shareCtx = ((ffbContextPtr) sharedContextPrivate)->glCtx;
-        else 
-           shareCtx = NULL;
-        fmesa->glCtx = _mesa_create_context(mesaVis, shareCtx,
-                                            &functions, fmesa);
-        if (!fmesa->glCtx) {
-           FREE(fmesa);
-           return GL_FALSE;
-        }
-        driContextPriv->driverPrivate = fmesa;
-        ctx = fmesa->glCtx;
+	/* The kernel keeps the register state of each context */
+	memset(&kctx, 0, sizeof(kctx));
+	if (drmIoctl(sPriv->fd, DRM_IOCTL_FFB_CTX_CREATE, &kctx)) {
+		*error = __DRI_CTX_ERROR_NO_MEMORY;
+		return GL_FALSE;
+	}
 
-	sPriv = driContextPriv->driScreenPriv;
-	ffbScreen = (ffbScreenPrivate *) sPriv->private;
-
-	/* Dri stuff. */
-	fmesa->hHWContext = driContextPriv->hHWContext;
-	fmesa->driFd = sPriv->fd;
-	fmesa->driHwLock = &sPriv->pSAREA->lock;
+	fmesa = align_calloc(sizeof(*fmesa), 16);
+	if (!fmesa) {
+		drmIoctl(sPriv->fd, DRM_IOCTL_FFB_CTX_DESTROY, &kctx);
+		*error = __DRI_CTX_ERROR_NO_MEMORY;
+		return GL_FALSE;
+	}
 
 	fmesa->ffbScreen = ffbScreen;
-	fmesa->driScreen = sPriv;
-	fmesa->ffb_sarea = FFB_DRISHARE(sPriv->pSAREA);
+	fmesa->driContext = driContextPriv;
+	fmesa->kctx = kctx.ctx_id;
+	ffb_cmdbuf_init(&fmesa->cmdbuf);
 
-	/* Register and framebuffer pointers. */
-	fmesa->regs = ffbScreen->regs;
-	fmesa->sfb32 = ffbScreen->sfb32;
+	_mesa_init_driver_functions(&functions);
+	_tnl_init_driver_draw_function(&functions);
+	ffbDDInitDriverFuncs(&functions);
+	ffbInitRenderbufferFuncs(&functions);
 
-	ffbDDInitContextHwState(ctx);
+	if (sharedContextPrivate)
+		shareCtx = &((ffbContextPtr) sharedContextPrivate)->glCtx;
+	else
+		shareCtx = NULL;
 
-	/* Default clear and depth colors. */
-	{
-		GLubyte r = (GLint) (ctx->Color.ClearColor[0] * 255.0F);
-		GLubyte g = (GLint) (ctx->Color.ClearColor[1] * 255.0F);
-		GLubyte b = (GLint) (ctx->Color.ClearColor[2] * 255.0F);
-
-		fmesa->clear_pixel = ((r << 0) |
-				      (g << 8) |
-				      (b << 16));
+	if (!_mesa_initialize_context(&fmesa->glCtx, api, mesaVis, shareCtx,
+				      &functions)) {
+		drmIoctl(sPriv->fd, DRM_IOCTL_FFB_CTX_DESTROY, &kctx);
+		align_free(fmesa);
+		*error = __DRI_CTX_ERROR_NO_MEMORY;
+		return GL_FALSE;
 	}
-	fmesa->clear_depth = Z_FROM_MESA(ctx->Depth.Clear * 4294967295.0f);
-	fmesa->clear_stencil = ctx->Stencil.Clear & 0xf;
+
+	ctx = &fmesa->glCtx;
+	driContextPriv->driverPrivate = fmesa;
+	driContextSetFlags(ctx, ctx_config->flags);
+
+	_mesa_meta_init(ctx);
 
 	/* No wide points. */
 	ctx->Const.MinPointSize = 1.0;
@@ -259,6 +331,7 @@ ffbCreateContext(const __GLcontextModes *mesaVis,
 	ctx->Const.LineWidthGranularity = 1.0;
 
 	ctx->Const.MaxDrawBuffers = 1;
+	ctx->Const.MaxColorAttachments = 1;
 
 	/* Instead of having GCC emit these constants a zillion times
 	 * everywhere in the driver, put them here.
@@ -276,454 +349,392 @@ ffbCreateContext(const __GLcontextModes *mesaVis,
 		fmesa->debugFallbacks = GL_TRUE;
 
 	/* Initialize the software rasterizer and helper modules. */
-	_swrast_CreateContext( ctx );
-	_vbo_CreateContext( ctx );
-	_tnl_CreateContext( ctx );
-	_swsetup_CreateContext( ctx );
+	_swrast_CreateContext(ctx);
+	_vbo_CreateContext(ctx, false);
+	_tnl_CreateContext(ctx);
+	_swsetup_CreateContext(ctx);
 
-	/* All of this need only be done once for a new context. */
-	/* XXX these should be moved right after the
-	 *  _mesa_init_driver_functions() call above.
-	 */
-	ffbDDExtensionsInit(ctx);
-	ffbDDInitDriverFuncs(ctx);
+	/* The vertex setup uses the projected coordinates */
+	_tnl_need_projected_coords(ctx, GL_TRUE);
+
 	ffbDDInitStateFuncs(ctx);
+	ffbDDInitSpanFuncs(ctx);
 	ffbDDInitRenderFuncs(ctx);
-	/*ffbDDInitTexFuncs(ctx); not needed */
-	ffbDDInitBitmapFuncs(ctx);
 	ffbInitVB(ctx);
+	ffbDDInitContextHwState(ctx);
 
-#if 0
-	ffbInitTnlModule(ctx);
-#endif
+	if (!fmesa->verts) {
+		*error = __DRI_CTX_ERROR_NO_MEMORY;
+		goto fail;
+	}
 
-	_tnl_destroy_pipeline(ctx);
-	_tnl_install_pipeline(ctx, ffb_pipeline);
+	if (getenv("LIBGL_SOFTWARE_RENDERING"))
+		FALLBACK(ctx, FFB_BADATTR_SWONLY, GL_TRUE);
 
+	_mesa_override_extensions(ctx);
+	_mesa_compute_version(ctx);
+	if (ctx->Version < ctx_config->major_version * 10 +
+			   ctx_config->minor_version) {
+		*error = __DRI_CTX_ERROR_BAD_VERSION;
+		goto fail;
+	}
+
+	/* Exec table initialization requires the version to be computed */
+	_mesa_initialize_dispatch_tables(ctx);
+	_mesa_initialize_vbo_vtxfmt(ctx);
+
+	*error = __DRI_CTX_ERROR_SUCCESS;
 	return GL_TRUE;
+
+fail:
+	driContextPriv->driverPrivate = NULL;
+	ffbFreeVB(ctx);
+	_swsetup_DestroyContext(ctx);
+	_tnl_DestroyContext(ctx);
+	_vbo_DestroyContext(ctx);
+	_swrast_DestroyContext(ctx);
+	_mesa_meta_free(ctx);
+	_mesa_free_context_data(ctx, true);
+	ffb_cmdbuf_fini(&fmesa->cmdbuf);
+	drmIoctl(sPriv->fd, DRM_IOCTL_FFB_CTX_DESTROY, &kctx);
+	align_free(fmesa);
+	return GL_FALSE;
 }
 
 static void
 ffbDestroyContext(__DRIcontext *driContextPriv)
 {
 	ffbContextPtr fmesa = (ffbContextPtr) driContextPriv->driverPrivate;
+	__DRIscreen *sPriv = driContextPriv->driScreenPriv;
+	GET_CURRENT_CONTEXT(cur);
+	struct drm_ffb_ctx kctx;
+	struct gl_context *ctx;
 
-	if (fmesa) {
-		ffbFreeVB(fmesa->glCtx);
+	if (!fmesa)
+		return;
 
-		_swsetup_DestroyContext( fmesa->glCtx );
-		_tnl_DestroyContext( fmesa->glCtx );
-		_vbo_DestroyContext( fmesa->glCtx );
-		_swrast_DestroyContext( fmesa->glCtx );
+	ctx = &fmesa->glCtx;
 
-                /* free the Mesa context */
-                fmesa->glCtx->DriverCtx = NULL;
-                _mesa_destroy_context(fmesa->glCtx);
-
-		FREE(fmesa);
+	if (cur == ctx) {
+		ffbSyncSoftware(fmesa);
+		ffbFlushCmdBuf(fmesa);
 	}
+
+	_mesa_meta_free(ctx);
+
+	if (cur == ctx)
+		_mesa_make_current(NULL, NULL, NULL);
+
+	ffbFreeVB(ctx);
+
+	_swsetup_DestroyContext(ctx);
+	_tnl_DestroyContext(ctx);
+	_vbo_DestroyContext(ctx);
+	_swrast_DestroyContext(ctx);
+
+	/* free the Mesa context data */
+	_mesa_free_context_data(ctx, true);
+
+	ffb_cmdbuf_fini(&fmesa->cmdbuf);
+
+	memset(&kctx, 0, sizeof(kctx));
+	kctx.ctx_id = fmesa->kctx;
+	drmIoctl(sPriv->fd, DRM_IOCTL_FFB_CTX_DESTROY, &kctx);
+
+	align_free(fmesa);
+	driContextPriv->driverPrivate = NULL;
 }
 
 /* Create and initialize the Mesa and driver specific pixmap buffer data */
 static GLboolean
 ffbCreateBuffer(__DRIscreen *driScrnPriv,
-                __DRIdrawable *driDrawPriv,
-                const __GLcontextModes *mesaVis,
-                GLboolean isPixmap )
+		__DRIdrawable *driDrawPriv,
+		const struct gl_config *mesaVis,
+		GLboolean isPixmap)
 {
-   /* Mesa checks for pitch > 0, but ffb doesn't use pitches */
-   int bogusPitch = 1;
-   int bpp = 4; /* we've always got a 32bpp framebuffer */
-   int offset = 0; /* always at 0 for offset */
+	ffbScreenPrivate *ffbScreen = driScrnPriv->driverPrivate;
+	const GLboolean hwDepth = mesaVis->depthBits > 0 &&
+				  (ffbScreen->caps & FFB_CAP_Z_BUFFER);
+	struct ffb_framebuffer *ffb;
 
-   if (isPixmap) {
-      return GL_FALSE; /* not implemented */
-   } else {
-      GLboolean swStencil = (mesaVis->stencilBits > 0 && 
-			     mesaVis->depthBits != 24);
-      struct gl_framebuffer *fb = _mesa_create_framebuffer(mesaVis);
+	/* Rendering is limited to window IDs, pixmaps have none */
+	if (isPixmap)
+		return GL_FALSE;
 
-      {
-         driRenderbuffer *frontRb
-            = driNewRenderbuffer(MESA_FORMAT_ARGB8888, NULL, bpp, offset, bogusPitch,
-                                 driDrawPriv);
-         ffbSetSpanFunctions(frontRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_FRONT_LEFT, &frontRb->Base);
-      }
+	ffb = CALLOC_STRUCT(ffb_framebuffer);
+	if (!ffb)
+		return GL_FALSE;
 
-      if (mesaVis->doubleBufferMode) {
-         driRenderbuffer *backRb
-            = driNewRenderbuffer(MESA_FORMAT_ARGB8888, NULL, bpp, offset, bogusPitch,
-                                 driDrawPriv);
-         ffbSetSpanFunctions(backRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_BACK_LEFT, &backRb->Base);
-      }
+	_mesa_initialize_window_framebuffer(&ffb->base, mesaVis);
 
-      if (mesaVis->depthBits == 16) {
-         driRenderbuffer *depthRb
-            = driNewRenderbuffer(MESA_FORMAT_Z16, NULL, bpp, offset,
-                                 bogusPitch, driDrawPriv);
-         ffbSetDepthFunctions(depthRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-      }
+	ffb->color_rb[0] = ffb_create_renderbuffer(MESA_FORMAT_R8G8B8X8_UNORM,
+						   driDrawPriv);
+	_mesa_attach_and_own_rb(&ffb->base, BUFFER_FRONT_LEFT,
+				&ffb->color_rb[0]->base.Base);
 
-      if (mesaVis->stencilBits > 0 && !swStencil) {
-         driRenderbuffer *stencilRb
-            = driNewRenderbuffer(MESA_FORMAT_S8, NULL, bpp, offset,
-                                 bogusPitch, driDrawPriv);
-         ffbSetStencilFunctions(stencilRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_STENCIL, &stencilRb->Base);
-      }
+	if (mesaVis->doubleBufferMode) {
+		ffb->color_rb[1] =
+			ffb_create_renderbuffer(MESA_FORMAT_R8G8B8X8_UNORM,
+						driDrawPriv);
+		_mesa_attach_and_own_rb(&ffb->base, BUFFER_BACK_LEFT,
+					&ffb->color_rb[1]->base.Base);
+	}
 
-      _mesa_add_soft_renderbuffers(fb,
-                                   GL_FALSE, /* color */
-                                   GL_FALSE, /* depth */
-                                   swStencil,
-                                   mesaVis->accumRedBits > 0,
-                                   GL_FALSE, /* alpha */
-                                   GL_FALSE /* aux */);
-      driDrawPriv->driverPrivate = (void *) fb;
+	if (hwDepth) {
+		ffb->depth_rb = ffb_create_renderbuffer(MESA_FORMAT_Z_UNORM32,
+							driDrawPriv);
+		_mesa_attach_and_own_rb(&ffb->base, BUFFER_DEPTH,
+					&ffb->depth_rb->base.Base);
+	}
 
-      return (driDrawPriv->driverPrivate != NULL);
-   }
+	_swrast_add_soft_renderbuffers(&ffb->base,
+				       GL_FALSE, /* color */
+				       mesaVis->depthBits > 0 && !hwDepth,
+				       mesaVis->stencilBits > 0,
+				       mesaVis->accumRedBits > 0,
+				       GL_FALSE /* alpha */);
+
+	driDrawPriv->driverPrivate = ffb;
+	return GL_TRUE;
 }
-
 
 static void
 ffbDestroyBuffer(__DRIdrawable *driDrawPriv)
 {
-   _mesa_reference_framebuffer((GLframebuffer **)(&(driDrawPriv->driverPrivate)), NULL);
+	_mesa_reference_framebuffer((struct gl_framebuffer **)
+				    (&(driDrawPriv->driverPrivate)), NULL);
 }
-
-
-#define USE_FAST_SWAP
 
 static void
-ffbSwapBuffers( __DRIdrawable *dPriv )
+ffb_attach_view(ffbScreenPrivate *ffbScreen, struct ffb_renderbuffer *rb,
+		uint32_t name)
 {
-	ffbContextPtr fmesa = (ffbContextPtr) dPriv->driContextPriv->driverPrivate;
-	unsigned int fbc, wid, wid_reg_val, dac_db_bit;
-	unsigned int shadow_dac_addr, active_dac_addr;
-	ffb_fbcPtr ffb;
-	ffb_dacPtr dac;
+	struct ffb_bo *bo;
 
-	if (fmesa == NULL ||
-	    fmesa->glCtx->Visual.doubleBufferMode == 0)
+	if (!rb->bo || rb->bo->name != name) {
+		bo = ffb_bo_open_name(&ffbScreen->bom, name);
+		ffb_bo_reference(&rb->bo, bo);
+		ffb_bo_unref(bo);
+	}
+	if (rb->bo && ffb_bo_query(rb->bo))
+		ffb_bo_reference(&rb->bo, NULL);
+}
+
+/**
+ * Fetch the views of the drawable from the window system and their current
+ * screen position.  Moves of the window are signalled by invalidation.
+ */
+void
+ffb_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
+{
+	__DRIscreen *screen = context->driScreenPriv;
+	ffbContextPtr fmesa = (ffbContextPtr) context->driverPrivate;
+	ffbScreenPrivate *ffbScreen = fmesa->ffbScreen;
+	struct ffb_framebuffer *ffb = drawable->driverPrivate;
+	unsigned int attachments[3 * 2];
+	struct ffb_renderbuffer *pos = NULL;
+	__DRIbuffer *buffers;
+	int i = 0, count;
+
+	/* Set this up front, so that in case our buffers get invalidated
+	 * while we're getting new buffers, we don't clobber the stamp and
+	 * thus ignore the invalidate.
+	 */
+	drawable->lastStamp = drawable->dri2.stamp;
+
+	if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
+	    !screen->dri2.loader->getBuffersWithFormat)
 		return;
 
-	/* Flush pending rendering commands */
-	_mesa_notifySwapBuffers(fmesa->glCtx);
-
-	ffb = fmesa->regs;
-	dac = fmesa->ffbScreen->dac;
-
-	fbc = fmesa->fbc;
-	wid = fmesa->wid;
-
-	/* Swap the buffer we render into and read pixels from. */
-	fmesa->back_buffer ^= 1;
-
-	/* If we are writing into both buffers, don't mess with
-	 * the WB setting.
-	 */
-	if ((fbc & FFB_FBC_WB_AB) != FFB_FBC_WB_AB) {
-		if ((fbc & FFB_FBC_WB_A) != 0)
-			fbc = (fbc & ~FFB_FBC_WB_A) | FFB_FBC_WB_B;
-		else
-			fbc = (fbc & ~FFB_FBC_WB_B) | FFB_FBC_WB_A;
+	/* Rendering so far goes to the old views */
+	if (&fmesa->glCtx == _mesa_get_current_context()) {
+		ffbSyncSoftware(fmesa);
+		ffbFlushCmdBuf(fmesa);
 	}
 
-	/* But either way, we must flip the read buffer setting. */
-	if ((fbc & FFB_FBC_RB_A) != 0)
-		fbc = (fbc & ~FFB_FBC_RB_A) | FFB_FBC_RB_B;
-	else
-		fbc = (fbc & ~FFB_FBC_RB_B) | FFB_FBC_RB_A;
-
-	LOCK_HARDWARE(fmesa);
-
-	if (fmesa->fbc != fbc) {
-		FFBFifo(fmesa, 1);
-		ffb->fbc = fmesa->fbc = fbc;
-		fmesa->ffbScreen->rp_active = 1;
+	if (_mesa_is_front_buffer_drawing(&ffb->base) ||
+	    _mesa_is_front_buffer_reading(&ffb->base) || !ffb->color_rb[1]) {
+		attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
+		attachments[i++] = 32;
+	}
+	if (ffb->color_rb[1]) {
+		attachments[i++] = __DRI_BUFFER_BACK_LEFT;
+		attachments[i++] = 32;
+	}
+	if (ffb->depth_rb) {
+		attachments[i++] = __DRI_BUFFER_DEPTH;
+		attachments[i++] = 32;
 	}
 
-	/* And swap the buffer displayed in the WID. */
-	if (fmesa->ffb_sarea->flags & FFB_DRI_PAC1) {
-		shadow_dac_addr = FFBDAC_PAC1_SPWLUT(wid);
-		active_dac_addr = FFBDAC_PAC1_APWLUT(wid);
-		dac_db_bit = FFBDAC_PAC1_WLUT_DB;
-	} else {
-		shadow_dac_addr = FFBDAC_PAC2_SPWLUT(wid);
-		active_dac_addr = FFBDAC_PAC2_APWLUT(wid);
-		dac_db_bit = FFBDAC_PAC2_WLUT_DB;
-	}
+	buffers = screen->dri2.loader->getBuffersWithFormat(drawable,
+							    &drawable->w,
+							    &drawable->h,
+							    attachments, i / 2,
+							    &count,
+							    drawable->loaderPrivate);
+	if (buffers == NULL)
+		return;
 
-	FFBWait(fmesa, ffb);
+	for (i = 0; i < count; i++) {
+		struct ffb_renderbuffer *rb;
 
-	wid_reg_val = DACCFG_READ(dac, active_dac_addr);
-	if (fmesa->back_buffer == 0)
-		wid_reg_val |=  dac_db_bit;
-	else
-		wid_reg_val &= ~dac_db_bit;
-#ifdef USE_FAST_SWAP
-	DACCFG_WRITE(dac, active_dac_addr, wid_reg_val);
-#else
-	DACCFG_WRITE(dac, shadow_dac_addr, wid_reg_val);
-
-	/* Schedule the window transfer. */
-	DACCFG_WRITE(dac, FFBDAC_CFG_WTCTRL, 
-		     (FFBDAC_CFG_WTCTRL_TCMD | FFBDAC_CFG_WTCTRL_TE));
-
-	{
-		int limit = 1000000;
-		while (limit--) {
-			unsigned int wtctrl = DACCFG_READ(dac, FFBDAC_CFG_WTCTRL);
-
-			if ((wtctrl & FFBDAC_CFG_WTCTRL_DS) == 0)
-				break;
+		switch (buffers[i].attachment) {
+		case __DRI_BUFFER_FRONT_LEFT:
+		case __DRI_BUFFER_FAKE_FRONT_LEFT:
+			rb = ffb->color_rb[0];
+			break;
+		case __DRI_BUFFER_BACK_LEFT:
+			rb = ffb->color_rb[1];
+			break;
+		case __DRI_BUFFER_DEPTH:
+			rb = ffb->depth_rb;
+			break;
+		default:
+			fprintf(stderr, "ffb: unhandled buffer attachment %d\n",
+				buffers[i].attachment);
+			continue;
 		}
-	}
-#endif
 
-	UNLOCK_HARDWARE(fmesa);
+		if (rb == NULL)
+			continue;
+
+		ffb_attach_view(ffbScreen, rb, buffers[i].name);
+		if (rb->bo && !pos)
+			pos = rb;
+	}
+
+	if (pos) {
+		fmesa->draw_x = pos->bo->x;
+		fmesa->draw_y = pos->bo->y;
+	}
+
+	fmesa->bind_dirty = GL_TRUE;
+	driUpdateFramebufferSize(&fmesa->glCtx, drawable);
+	ffbCalcViewport(&fmesa->glCtx);
+	if (fmesa->glCtx.Polygon.StippleFlag)
+		ffbXformAreaPattern(fmesa,
+				    (const GLubyte *) fmesa->glCtx.PolygonStipple);
 }
 
-static void ffb_init_wid(ffbContextPtr fmesa, unsigned int wid)
+/*
+ * Check if drawable has been invalidated by dri2InvalidateDrawable().
+ * Update renderbuffers if so. This prevents a client from accessing
+ * a backbuffer that has a swap pending but not yet completed.
+ */
+void
+ffbPrepareRender(ffbContextPtr fmesa)
 {
-	ffb_dacPtr dac = fmesa->ffbScreen->dac;
-	unsigned int wid_reg_val, dac_db_bit, active_dac_addr;
-	unsigned int shadow_dac_addr;
+	__DRIcontext *driContext = fmesa->driContext;
+	__DRIdrawable *drawable;
+	__DRIscreen *screen = driContext->driScreenPriv;
 
-	if (fmesa->ffb_sarea->flags & FFB_DRI_PAC1) {
-		shadow_dac_addr = FFBDAC_PAC1_SPWLUT(wid);
-		active_dac_addr = FFBDAC_PAC1_APWLUT(wid);
-		dac_db_bit = FFBDAC_PAC1_WLUT_DB;
-	} else {
-		shadow_dac_addr = FFBDAC_PAC2_SPWLUT(wid);
-		active_dac_addr = FFBDAC_PAC2_APWLUT(wid);
-		dac_db_bit = FFBDAC_PAC2_WLUT_DB;
+	if (!screen->dri2.loader)
+		return;
+
+	drawable = driContext->driDrawablePriv;
+	if (drawable && drawable->dri2.stamp != driContext->dri2.draw_stamp) {
+		if (drawable->lastStamp != drawable->dri2.stamp)
+			ffb_update_renderbuffers(driContext, drawable);
+
+		ffbUpdateDrawBuffer(&fmesa->glCtx);
+		driContext->dri2.draw_stamp = drawable->dri2.stamp;
 	}
 
-	wid_reg_val = DACCFG_READ(dac, active_dac_addr);
-	wid_reg_val &= ~dac_db_bit;
-#ifdef USE_FAST_SWAP
-	DACCFG_WRITE(dac, active_dac_addr, wid_reg_val);
-#else
-	DACCFG_WRITE(dac, shadow_dac_addr, wid_reg_val);
-
-	/* Schedule the window transfer. */
-	DACCFG_WRITE(dac, FFBDAC_CFG_WTCTRL, 
-		     (FFBDAC_CFG_WTCTRL_TCMD | FFBDAC_CFG_WTCTRL_TE));
-
-	{
-		int limit = 1000000;
-		while (limit--) {
-			unsigned int wtctrl = DACCFG_READ(dac, FFBDAC_CFG_WTCTRL);
-
-			if ((wtctrl & FFBDAC_CFG_WTCTRL_DS) == 0)
-				break;
-		}
+	drawable = driContext->driReadablePriv;
+	if (drawable && drawable->dri2.stamp != driContext->dri2.read_stamp) {
+		if (drawable->lastStamp != drawable->dri2.stamp)
+			ffb_update_renderbuffers(driContext, drawable);
+		driContext->dri2.read_stamp = drawable->dri2.stamp;
 	}
-#endif
 }
 
-/* Force the context `c' to be the current context and associate with it
-   buffer `b' */
-static GLboolean
-ffbMakeCurrent(__DRIcontext *driContextPriv,
-               __DRIdrawable *driDrawPriv,
-               __DRIdrawable *driReadPriv)
-{
-	if (driContextPriv) {
-		ffbContextPtr fmesa = (ffbContextPtr) driContextPriv->driverPrivate;
-		int first_time;
-
-		fmesa->driDrawable = driDrawPriv;
-
-		_mesa_make_current(fmesa->glCtx, 
-			    (GLframebuffer *) driDrawPriv->driverPrivate, 
-			    (GLframebuffer *) driReadPriv->driverPrivate);
-
-		first_time = 0;
-		if (fmesa->wid == ~0) {
-			first_time = 1;
-			if (getenv("LIBGL_SOFTWARE_RENDERING"))
-				FALLBACK( fmesa->glCtx, FFB_BADATTR_SWONLY, GL_TRUE );
-		}
-
-		LOCK_HARDWARE(fmesa);
-		if (first_time) {
-			fmesa->wid = fmesa->ffb_sarea->wid_table[driDrawPriv->index];
-			ffb_init_wid(fmesa, fmesa->wid);
-		}
-
-		fmesa->state_dirty |= FFB_STATE_ALL;
-		fmesa->state_fifo_ents = fmesa->state_all_fifo_ents;
-		ffbSyncHardware(fmesa);
-		UNLOCK_HARDWARE(fmesa);
-
-		if (first_time) {
-			/* Also, at the first switch to a new context,
-			 * we need to clear all the hw buffers.
-			 */
-			ffbDDClear(fmesa->glCtx,
-				   (BUFFER_BIT_FRONT_LEFT | BUFFER_BIT_BACK_LEFT |
-				    BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL));
-		}
-	} else {
-		_mesa_make_current(NULL, NULL, NULL);
-	}
-
-	return GL_TRUE;
-}
-
-/* Force the context `c' to be unbound from its buffer */
 static GLboolean
 ffbUnbindContext(__DRIcontext *driContextPriv)
 {
+	_mesa_make_current(NULL, NULL, NULL);
 	return GL_TRUE;
 }
 
-void ffbXMesaUpdateState(ffbContextPtr fmesa)
+static GLboolean
+ffbMakeCurrent(__DRIcontext *driContextPriv,
+	       __DRIdrawable *driDrawPriv,
+	       __DRIdrawable *driReadPriv)
 {
-	__DRIdrawable *dPriv = fmesa->driDrawable;
-	__DRIscreen *sPriv = fmesa->driScreen;
-	int stamp = dPriv->lastStamp;
+	GET_CURRENT_CONTEXT(curCtx);
+	struct gl_framebuffer *drfb, *readfb;
+	ffbContextPtr fmesa;
 
-	DRI_VALIDATE_DRAWABLE_INFO(sPriv, dPriv);
+	fmesa = driContextPriv ? (ffbContextPtr) driContextPriv->driverPrivate
+			       : NULL;
 
-	if (dPriv->lastStamp != stamp) {
-		GLcontext *ctx = fmesa->glCtx;
+	/* Pending commands to the previous context are flushed before it is
+	 * released.
+	 */
+	if (curCtx && (ffbContextPtr) curCtx != fmesa)
+		_mesa_flush(curCtx);
 
-		ffbCalcViewport(ctx);
-		driUpdateFramebufferSize(ctx, dPriv);
-		if (ctx->Polygon.StippleFlag) {
-			ffbXformAreaPattern(fmesa,
-					    (const GLubyte *)ctx->PolygonStipple);
-		}
+	if (!fmesa) {
+		_mesa_make_current(NULL, NULL, NULL);
+		return GL_TRUE;
 	}
+
+	if (curCtx == &fmesa->glCtx) {
+		ffbSyncSoftware(fmesa);
+		ffbFlushCmdBuf(fmesa);
+	}
+
+	if (driDrawPriv == NULL && driReadPriv == NULL) {
+		drfb = _mesa_get_incomplete_framebuffer();
+		readfb = drfb;
+	} else {
+		drfb = driDrawPriv->driverPrivate;
+		readfb = driReadPriv->driverPrivate;
+	}
+
+	_mesa_make_current(&fmesa->glCtx, drfb, readfb);
+
+	if (driDrawPriv) {
+		ffb_update_renderbuffers(driContextPriv, driDrawPriv);
+		driContextPriv->dri2.draw_stamp = driDrawPriv->dri2.stamp;
+	}
+	if (driReadPriv && driDrawPriv != driReadPriv) {
+		ffb_update_renderbuffers(driContextPriv, driReadPriv);
+		driContextPriv->dri2.read_stamp = driReadPriv->dri2.stamp;
+	}
+
+	_mesa_update_state(&fmesa->glCtx);
+	ffbUpdateDrawBuffer(&fmesa->glCtx);
+
+	return GL_TRUE;
 }
 
-static const __DRIconfig **
-ffbFillInModes( __DRIscreen *psp,
-		unsigned pixel_bits, unsigned depth_bits,
-		unsigned stencil_bits, GLboolean have_back_buffer )
-{
-   __DRIconfig **configs;
-   __GLcontextModes *m;
-   unsigned depth_buffer_factor;
-   unsigned back_buffer_factor;
-   GLenum fb_format;
-   GLenum fb_type;
-   int i;
+static const struct __DriverAPIRec ffb_driver_api = {
+	.InitScreen      = ffbInitScreen,
+	.DestroyScreen   = ffbDestroyScreen,
+	.CreateContext   = ffbCreateContext,
+	.DestroyContext  = ffbDestroyContext,
+	.CreateBuffer    = ffbCreateBuffer,
+	.DestroyBuffer   = ffbDestroyBuffer,
+	.MakeCurrent     = ffbMakeCurrent,
+	.UnbindContext   = ffbUnbindContext,
+};
 
-   /* GLX_SWAP_COPY_OML is only supported because the FFB driver doesn't
-    * support pageflipping at all.
-    */
-   static const GLenum back_buffer_modes[] = {
-      GLX_NONE, GLX_SWAP_UNDEFINED_OML, GLX_SWAP_COPY_OML
-   };
-
-   uint8_t depth_bits_array[3];
-   uint8_t stencil_bits_array[3];
-   uint8_t msaa_samples_array[1];
-
-   depth_bits_array[0] = 0;
-   depth_bits_array[1] = depth_bits;
-   depth_bits_array[2] = depth_bits;
-
-   /* Just like with the accumulation buffer, always provide some modes
-    * with a stencil buffer.  It will be a sw fallback, but some apps won't
-    * care about that.
-    */
-   stencil_bits_array[0] = 0;
-   stencil_bits_array[1] = 0;
-   stencil_bits_array[2] = (stencil_bits == 0) ? 8 : stencil_bits;
-
-   msaa_samples_array[0] = 0;
-
-   depth_buffer_factor = ((depth_bits != 0) || (stencil_bits != 0)) ? 3 : 1;
-   back_buffer_factor  = (have_back_buffer) ? 3 : 1;
-
-    if ( pixel_bits == 16 ) {
-        fb_format = GL_RGB;
-        fb_type = GL_UNSIGNED_SHORT_5_6_5;
-    }
-    else {
-        fb_format = GL_BGRA;
-        fb_type = GL_UNSIGNED_INT_8_8_8_8_REV;
-    }
-
-   configs = driCreateConfigs(fb_format, fb_type,
-			      depth_bits_array, stencil_bits_array,
-			      depth_buffer_factor, back_buffer_modes,
-			      back_buffer_factor,
-			      msaa_samples_array, 1, GL_TRUE);
-   if (configs == NULL) {
-      fprintf(stderr, "[%s:%u] Error creating FBConfig!\n", __func__,
-              __LINE__);
-      return NULL;
-   }
-
-   /* Mark the visual as slow if there are "fake" stencil bits.
-    */
-   for (i = 0; configs[i]; i++) {
-      m = &configs[i]->modes;
-      if ((m->stencilBits != 0) && (m->stencilBits != stencil_bits)) {
-         m->visualRating = GLX_SLOW_CONFIG;
-      }
-   }
-
-   return (const __DRIconfig **) configs;
-}
-
-
-/**
- * This is the driver specific part of the createNewScreen entry point.
- * 
- * \todo maybe fold this into intelInitDriver
- *
- * \return the __GLcontextModes supported by this driver
- */
-static const __DRIconfig **
-ffbInitScreen(__DRIscreen *psp)
-{
-   static const __DRIversion ddx_expected = { 0, 1, 1 };
-   static const __DRIversion dri_expected = { 4, 0, 0 };
-   static const __DRIversion drm_expected = { 0, 0, 1 };
-
-   if ( ! driCheckDriDdxDrmVersions2( "ffb",
-				      &psp->dri_version, & dri_expected,
-				      &psp->ddx_version, & ddx_expected,
-				      &psp->drm_version, & drm_expected ) )
-      return NULL;
-
-   if (!ffbInitDriver(psp))
-       return NULL;
-
-   return ffbFillInModes( psp, 32, 16, 0, GL_TRUE );
-}
-
-const struct __DriverAPIRec driDriverAPI = {
-   .InitScreen      = ffbInitScreen,
-   .DestroyScreen   = ffbDestroyScreen,
-   .CreateContext   = ffbCreateContext,
-   .DestroyContext  = ffbDestroyContext,
-   .CreateBuffer    = ffbCreateBuffer,
-   .DestroyBuffer   = ffbDestroyBuffer,
-   .SwapBuffers     = ffbSwapBuffers,
-   .MakeCurrent     = ffbMakeCurrent,
-   .UnbindContext   = ffbUnbindContext,
-   .GetSwapInfo     = NULL,
-   .GetDrawableMSC  = NULL,
-   .WaitForMSC      = NULL,
-   .WaitForSBC      = NULL,
-   .SwapBuffersMSC  = NULL
+static const struct __DRIDriverVtableExtensionRec ffb_vtable = {
+	.base = { __DRI_DRIVER_VTABLE, 1 },
+	.vtable = &ffb_driver_api,
 };
 
 /* This is the table of extensions that the loader will dlsym() for. */
-PUBLIC const __DRIextension *__driDriverExtensions[] = {
-    &driCoreExtension.base,
-    &driLegacyExtension.base,
-    NULL
+static const __DRIextension *ffb_driver_extensions[] = {
+	&driCoreExtension.base,
+	&driDRI2Extension.base,
+	&ffb_vtable.base,
+	NULL
 };
+
+PUBLIC const __DRIextension **__driDriverGetExtensions_ffb(void)
+{
+	globalDriverAPI = &ffb_driver_api;
+
+	return ffb_driver_extensions;
+}

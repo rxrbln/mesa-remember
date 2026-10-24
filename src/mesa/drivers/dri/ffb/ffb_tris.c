@@ -2,6 +2,7 @@
  *
  * GLX Hardware Device Driver for Sun Creator/Creator3D
  * Copyright (C) 2000, 2001 David S. Miller
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -28,6 +29,7 @@
 #include "main/glheader.h"
 #include "main/mtypes.h"
 #include "main/macros.h"
+#include "main/state.h"
 #include "swrast/swrast.h"
 #include "swrast/s_context.h"
 #include "swrast_setup/swrast_setup.h"
@@ -37,10 +39,11 @@
 #include "ffb_context.h"
 #include "ffb_tris.h"
 #include "ffb_lines.h"
-#include "ffb_lock.h"
 #include "ffb_points.h"
 #include "ffb_state.h"
 #include "ffb_vb.h"
+#include "ffb_span.h"
+#include "ffb_xmesa.h"
 
 #undef TRI_DEBUG
 #undef FFB_RENDER_TRACE
@@ -126,38 +129,50 @@ static void init_tri_tab(void)
 }
 
 /* Build a SWvertex from a hardware vertex. */
-static void ffb_translate_vertex(GLcontext *ctx, const ffb_vertex *src,
+static void ffb_translate_vertex(struct gl_context *ctx, const ffb_vertex *src,
 				 SWvertex *dst)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
-	GLfloat *m = ctx->Viewport._WindowMap.m;
-	const GLfloat sx = m[0];
-	const GLfloat sy = m[5];
-	const GLfloat sz = m[10];
-	const GLfloat tx = m[12];
-	const GLfloat ty = m[13];
-	const GLfloat tz = m[14];
+	const GLfloat *m = TNL_CONTEXT(ctx)->_WindowMap.m;
 
-	dst->attrib[FRAG_ATTRIB_WPOS][0] = sx * src->x + tx;
-	dst->attrib[FRAG_ATTRIB_WPOS][1] = sy * src->y + ty;
-	dst->attrib[FRAG_ATTRIB_WPOS][2] = sz * src->z + tz;
-	dst->attrib[FRAG_ATTRIB_WPOS][3] = 1.0;
-      
+	memset(dst, 0, sizeof(*dst));
+	dst->attrib[VARYING_SLOT_POS][0] = m[0]  * src->x + m[12];
+	dst->attrib[VARYING_SLOT_POS][1] = m[5]  * src->y + m[13];
+	dst->attrib[VARYING_SLOT_POS][2] = m[10] * src->z + m[14];
+	dst->attrib[VARYING_SLOT_POS][3] = 1.0;
+
+	dst->attrib[VARYING_SLOT_COL0][0] = src->color[0].red;
+	dst->attrib[VARYING_SLOT_COL0][1] = src->color[0].green;
+	dst->attrib[VARYING_SLOT_COL0][2] = src->color[0].blue;
+	dst->attrib[VARYING_SLOT_COL0][3] = src->color[0].alpha;
 	dst->color[0] = FFB_UBYTE_FROM_COLOR(src->color[0].red);
 	dst->color[1] = FFB_UBYTE_FROM_COLOR(src->color[0].green);
 	dst->color[2] = FFB_UBYTE_FROM_COLOR(src->color[0].blue);
 	dst->color[3] = FFB_UBYTE_FROM_COLOR(src->color[0].alpha);
+	dst->pointSize = ctx->Point.Size;
+}
+
+/* Map the buffers for software primitives until the render pass ends */
+static void ffb_sw_begin(struct gl_context *ctx)
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+
+	if (!fmesa->sw_active) {
+		_swrast_render_start(ctx);
+		fmesa->sw_active = GL_TRUE;
+	}
 }
 
 /***********************************************************************
  *          Build fallback triangle/quad rasterize functions           *
  ***********************************************************************/
 
-static void ffb_fallback_triangle(GLcontext *ctx, ffb_vertex *v0,
+static void ffb_fallback_triangle(struct gl_context *ctx, ffb_vertex *v0,
 				  ffb_vertex *v1, ffb_vertex *v2)
 {
 	SWvertex v[3];
 
+	ffb_sw_begin(ctx);
 	ffb_translate_vertex(ctx, v0, &v[0]);
 	ffb_translate_vertex(ctx, v1, &v[1]);
 	ffb_translate_vertex(ctx, v2, &v[2]);
@@ -165,12 +180,13 @@ static void ffb_fallback_triangle(GLcontext *ctx, ffb_vertex *v0,
 	_swrast_Triangle(ctx, &v[0], &v[1], &v[2]);
 }
 
-static void ffb_fallback_quad(GLcontext *ctx,
+static void ffb_fallback_quad(struct gl_context *ctx,
 			      ffb_vertex *v0, ffb_vertex *v1, 
 			      ffb_vertex *v2, ffb_vertex *v3)
 {
 	SWvertex v[4];
 
+	ffb_sw_begin(ctx);
 	ffb_translate_vertex(ctx, v0, &v[0]);
 	ffb_translate_vertex(ctx, v1, &v[1]);
 	ffb_translate_vertex(ctx, v2, &v[2]);
@@ -179,20 +195,22 @@ static void ffb_fallback_quad(GLcontext *ctx,
 	_swrast_Quad(ctx, &v[0], &v[1], &v[2], &v[3]);
 }
 
-void ffb_fallback_line(GLcontext *ctx, ffb_vertex *v0, ffb_vertex *v1)
+void ffb_fallback_line(struct gl_context *ctx, ffb_vertex *v0, ffb_vertex *v1)
 {
 	SWvertex v[2];
 
+	ffb_sw_begin(ctx);
 	ffb_translate_vertex(ctx, v0, &v[0]);
 	ffb_translate_vertex(ctx, v1, &v[1]);
 
 	_swrast_Line(ctx, &v[0], &v[1]);
 }
 
-void ffb_fallback_point(GLcontext *ctx, ffb_vertex *v0)
+void ffb_fallback_point(struct gl_context *ctx, ffb_vertex *v0)
 {
 	SWvertex v[1];
 
+	ffb_sw_begin(ctx);
 	ffb_translate_vertex(ctx, v0, &v[0]);
 
 	_swrast_Point(ctx, &v[0]);
@@ -202,20 +220,20 @@ void ffb_fallback_point(GLcontext *ctx, ffb_vertex *v0)
  *             Rasterization functions for culled tris/quads           *
  ***********************************************************************/
 
-static void ffb_nodraw_triangle(GLcontext *ctx, ffb_vertex *v0,
+static void ffb_nodraw_triangle(struct gl_context *ctx, ffb_vertex *v0,
 				ffb_vertex *v1, ffb_vertex *v2)
 {
 	(void) (ctx && v0 && v1 && v2);
 }
 
-static void ffb_nodraw_quad(GLcontext *ctx,
+static void ffb_nodraw_quad(struct gl_context *ctx,
 			    ffb_vertex *v0, ffb_vertex *v1, 
 			    ffb_vertex *v2, ffb_vertex *v3)
 {
 	(void) (ctx && v0 && v1 && v2 && v3);
 }
 
-static void ffb_update_cullsign(GLcontext *ctx)
+static void ffb_update_cullsign(struct gl_context *ctx)
 {
 	GLfloat backface_sign = 1;
 
@@ -241,10 +259,10 @@ static void ffb_update_cullsign(GLcontext *ctx)
  *               Choose triangle/quad rasterize functions              *
  ***********************************************************************/
 
-void ffbChooseTriangleState(GLcontext *ctx)
+void ffbChooseTriangleState(struct gl_context *ctx)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
-	GLuint flags = ctx->_TriangleCaps;
+	GLuint flags = ffb_tri_caps(ctx);
 	GLuint ind = 0;
 
 	if (flags & DD_TRI_SMOOTH) {
@@ -273,7 +291,7 @@ void ffbChooseTriangleState(GLcontext *ctx)
 	 * do without it and thus feed vertex data to the chip
 	 * more efficiently.
 	 */
-	if (ctx->Color.BlendEnabled || ctx->Color.AlphaEnabled)
+	if ((ctx->Color.BlendEnabled & 1) || ctx->Color.AlphaEnabled)
 		ind |= FFB_TRI_ALPHA_BIT;
 
 	fmesa->draw_tri = ffb_tri_tab[ind];
@@ -293,8 +311,8 @@ static const GLenum reduced_prim[GL_POLYGON+1] = {
    GL_TRIANGLES
 };
 
-static void ffbRenderPrimitive(GLcontext *ctx, GLenum prim);
-static void ffbRasterPrimitive(GLcontext *ctx, GLenum rprim);
+static void ffbRenderPrimitive(struct gl_context *ctx, GLenum prim);
+static void ffbRasterPrimitive(struct gl_context *ctx, GLenum rprim);
 
 /***********************************************************************
  *              Build render functions from dd templates               *
@@ -351,9 +369,8 @@ static struct {
 
 #define LOCAL_VARS(n)				\
    ffbContextPtr fmesa = FFB_CONTEXT(ctx);	\
-   __DRIdrawable *dPriv = fmesa->driDrawable; \
    ffb_color color[n] = { { 0 } };		\
-   (void) color; (void) dPriv;
+   (void) color;
 
 /***********************************************************************
  *                Helpers for rendering unfilled primitives            *
@@ -417,7 +434,7 @@ static void init_rast_tab( void )
 /*                   Render clipped primitives                        */
 /**********************************************************************/
 
-static void ffbRenderClippedPolygon(GLcontext *ctx, const GLuint *elts, GLuint n)
+static void ffbRenderClippedPolygon(struct gl_context *ctx, const GLuint *elts, GLuint n)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	TNLcontext *tnl = TNL_CONTEXT(ctx);
@@ -437,7 +454,7 @@ static void ffbRenderClippedPolygon(GLcontext *ctx, const GLuint *elts, GLuint n
 		tnl->Driver.Render.PrimitiveNotify(ctx, prim);
 }
 
-static void ffbRenderClippedLine(GLcontext *ctx, GLuint ii, GLuint jj)
+static void ffbRenderClippedLine(struct gl_context *ctx, GLuint ii, GLuint jj)
 {
 	TNLcontext *tnl = TNL_CONTEXT(ctx);
 	tnl->Driver.Render.Line(ctx, ii, jj);
@@ -447,7 +464,7 @@ static void ffbRenderClippedLine(GLcontext *ctx, GLuint ii, GLuint jj)
 /*               Render unclipped begin/end objects                   */
 /**********************************************************************/
 
-static void ffb_vb_noop(GLcontext *ctx, GLuint start, GLuint count, GLuint flags)
+static void ffb_vb_noop(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
 {
 	(void)(ctx && start && count && flags);
 }
@@ -586,9 +603,9 @@ static void ffbPrintRenderFlags(GLuint index, GLuint render_index)
 }
 #endif
 
-void ffbChooseRenderState(GLcontext *ctx)
+void ffbChooseRenderState(struct gl_context *ctx)
 {
-	GLuint flags = ctx->_TriangleCaps;
+	GLuint flags = ffb_tri_caps(ctx);
  	TNLcontext *tnl = TNL_CONTEXT(ctx);
 	GLuint index = 0;
 
@@ -613,7 +630,7 @@ void ffbChooseRenderState(GLcontext *ctx)
 		if (flags & DD_FLATSHADE)
 			render_index |= FFB_FLAT_BIT;
 
-		if (ctx->Color.BlendEnabled || ctx->Color.AlphaEnabled)
+		if ((ctx->Color.BlendEnabled & 1) || ctx->Color.AlphaEnabled)
 			render_index |= FFB_ALPHA_BIT;
 
 		if (ctx->Polygon.CullFlag)
@@ -636,9 +653,11 @@ void ffbChooseRenderState(GLcontext *ctx)
 	tnl->Driver.Render.ClippedLine    = ffbRenderClippedLine;
 }
 
-static void ffbRunPipeline(GLcontext *ctx)
+static void ffbRunPipeline(struct gl_context *ctx)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+
+	ffbPrepareRender(fmesa);
 
 	if (fmesa->bad_fragment_attrs == 0 &&
 	    fmesa->new_gl_state) {
@@ -659,59 +678,34 @@ static void ffbRunPipeline(GLcontext *ctx)
 	_tnl_run_pipeline(ctx);
 }
 
-static void ffbRenderStart(GLcontext *ctx)
+static void ffbRenderStart(struct gl_context *ctx)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 
-	LOCK_HARDWARE(fmesa);
-	fmesa->hw_locked = 1;
-
-	if (fmesa->state_dirty != 0)
-		ffbSyncHardware(fmesa);
+	if (fmesa->state_dirty || fmesa->bind_dirty)
+		ffbPrimBegin(fmesa, 0);
 }
 
-static void ffbRenderFinish(GLcontext *ctx)
+/* Software primitives of this pass are finished, keep their copies */
+static void ffbRenderFinish(struct gl_context *ctx)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 
-	UNLOCK_HARDWARE(fmesa);
-	fmesa->hw_locked = 0;
+	if (fmesa->sw_active) {
+		fmesa->sw_active = GL_FALSE;
+		_swrast_render_finish(ctx);
+	}
 }
 
-/* Even when doing full software rendering we need to
- * wrap render{start,finish} so that the hardware is kept
- * in sync (because multipass rendering changes the write
- * buffer etc.)
- */
-static void ffbSWRenderStart(GLcontext *ctx)
+static void ffbRasterPrimitive(struct gl_context *ctx, GLenum rprim)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
-
-	LOCK_HARDWARE(fmesa);
-	fmesa->hw_locked = 1;
-
-	if (fmesa->state_dirty != 0)
-		ffbSyncHardware(fmesa);
-}
-
-static void ffbSWRenderFinish(GLcontext *ctx)
-{
-	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
-
-	UNLOCK_HARDWARE(fmesa);
-	fmesa->hw_locked = 0;
-}
-
-static void ffbRasterPrimitive(GLcontext *ctx, GLenum rprim)
-{
-	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
-	GLuint drawop, fbc, ppc;
-	int do_sw = 0;
+	const GLuint flags = ffb_tri_caps(ctx);
+	GLuint drawop, ppc;
 
 	fmesa->raster_primitive = rprim;
 
 	drawop = fmesa->drawop;
-	fbc = fmesa->fbc;
 	ppc = fmesa->ppc & ~(FFB_PPC_ZS_MASK | FFB_PPC_CS_MASK);
 
 #ifdef STATE_TRACE
@@ -720,13 +714,9 @@ static void ffbRasterPrimitive(GLcontext *ctx, GLenum rprim)
 #endif
 	switch(rprim) {
 	case GL_POINTS:
-#ifdef STATE_TRACE
-		fprintf(stderr, "GL_POINTS ");
-#endif
-		if (fmesa->draw_point == ffb_fallback_point) {
-			do_sw = 1;
-			break;
-		}
+		/* Software points do not use the hardware */
+		if (fmesa->draw_point == ffb_fallback_point)
+			return;
 
 		if (ctx->Point.SmoothFlag) {
 			ppc |= (FFB_PPC_ZS_VAR | FFB_PPC_CS_CONST);
@@ -738,15 +728,10 @@ static void ffbRasterPrimitive(GLcontext *ctx, GLenum rprim)
 		break;
 
 	case GL_LINES:
-#ifdef STATE_TRACE
-		fprintf(stderr, "GL_LINES ");
-#endif
-		if (fmesa->draw_line == ffb_fallback_line) {
-			do_sw = 1;
-			break;
-		}
+		if (fmesa->draw_line == ffb_fallback_line)
+			return;
 
-		if (ctx->_TriangleCaps & DD_FLATSHADE) {
+		if (flags & DD_FLATSHADE) {
 			ppc |= FFB_PPC_ZS_VAR | FFB_PPC_CS_CONST;
 		} else {
 			ppc |= FFB_PPC_ZS_VAR | FFB_PPC_CS_VAR;
@@ -758,13 +743,8 @@ static void ffbRasterPrimitive(GLcontext *ctx, GLenum rprim)
 		break;
 
 	case GL_TRIANGLES:
-#ifdef STATE_TRACE
-		fprintf(stderr, "GL_POLYGON ");
-#endif
-		if (fmesa->draw_tri == ffb_fallback_triangle) {
-			do_sw = 1;
-			break;
-		}
+		if (fmesa->draw_tri == ffb_fallback_triangle)
+			return;
 
 		ppc &= ~FFB_PPC_APE_MASK;
 		if (ctx->Polygon.StippleFlag)
@@ -772,7 +752,7 @@ static void ffbRasterPrimitive(GLcontext *ctx, GLenum rprim)
 		else
 			ppc |= FFB_PPC_APE_DISABLE;
 
-		if (ctx->_TriangleCaps & DD_FLATSHADE) {
+		if (flags & DD_FLATSHADE) {
 			ppc |= FFB_PPC_ZS_VAR | FFB_PPC_CS_CONST;
 		} else {
 			ppc |= FFB_PPC_ZS_VAR | FFB_PPC_CS_VAR;
@@ -781,65 +761,39 @@ static void ffbRasterPrimitive(GLcontext *ctx, GLenum rprim)
 		break;
 
 	default:
-#ifdef STATE_TRACE
-		fprintf(stderr, "unknown %d!\n", rprim);
-#endif
 		return;
 	};
 
-#ifdef STATE_TRACE
-	fprintf(stderr, "do_sw(%d) ", do_sw);
-#endif
-	if (do_sw != 0) {
-		fbc &= ~(FFB_FBC_WB_C);
-		fbc &= ~(FFB_FBC_ZE_MASK | FFB_FBC_RGBE_MASK);
-		fbc |=   FFB_FBC_ZE_OFF  | FFB_FBC_RGBE_MASK;
-		ppc &= ~(FFB_PPC_XS_MASK | FFB_PPC_ABE_MASK |
-			 FFB_PPC_DCE_MASK | FFB_PPC_APE_MASK);
-		ppc |=  (FFB_PPC_ZS_VAR | FFB_PPC_CS_VAR | FFB_PPC_XS_WID |
-			 FFB_PPC_ABE_DISABLE | FFB_PPC_DCE_DISABLE |
-			 FFB_PPC_APE_DISABLE);
+	ppc &= ~(FFB_PPC_ABE_MASK | FFB_PPC_XS_MASK);
+	if (ctx->Color.BlendEnabled & 1) {
+		if ((rprim == GL_POINTS && !ctx->Point.SmoothFlag) ||
+		    (rprim != GL_POINTS && (flags & DD_FLATSHADE)))
+			ppc |= FFB_PPC_ABE_ENABLE | FFB_PPC_XS_CONST;
+		else
+			ppc |= FFB_PPC_ABE_ENABLE | FFB_PPC_XS_VAR;
 	} else {
-		fbc |= FFB_FBC_WB_C;
-		fbc &= ~(FFB_FBC_RGBE_MASK);
-		fbc |=   FFB_FBC_RGBE_MASK;
-		ppc &= ~(FFB_PPC_ABE_MASK | FFB_PPC_XS_MASK);
-		if (ctx->Color.BlendEnabled) {
-			if ((rprim == GL_POINTS && !ctx->Point.SmoothFlag) ||
-			    (rprim != GL_POINTS && ctx->_TriangleCaps & DD_FLATSHADE))
-				ppc |= FFB_PPC_ABE_ENABLE | FFB_PPC_XS_CONST;
-			else
-				ppc |= FFB_PPC_ABE_ENABLE | FFB_PPC_XS_VAR;
-		} else {
-			ppc |= FFB_PPC_ABE_DISABLE | FFB_PPC_XS_WID;
-		}
+		ppc |= FFB_PPC_ABE_DISABLE | FFB_PPC_XS_WID;
 	}
-#ifdef STATE_TRACE
-	fprintf(stderr, "fbc(%08x) ppc(%08x)\n", fbc, ppc);
-#endif
 
-	FFBFifo(fmesa, 4);
-	if (fmesa->drawop != drawop)
-		fmesa->regs->drawop = fmesa->drawop = drawop;
-	if (fmesa->fbc != fbc)
-		fmesa->regs->fbc = fmesa->fbc = fbc;
-	if (fmesa->ppc != ppc)
-		fmesa->regs->ppc = fmesa->ppc = ppc;
-	if (do_sw != 0) {
-		fmesa->regs->cmp =
-			(fmesa->cmp & ~(0xff<<16)) | (0x80 << 16);
-	} else
-		fmesa->regs->cmp = fmesa->cmp;
+	if (fmesa->drawop != drawop) {
+		fmesa->drawop = drawop;
+		FFB_MAKE_DIRTY(fmesa, FFB_STATE_DRAWOP);
+	}
+	if (fmesa->ppc != ppc) {
+		fmesa->ppc = ppc;
+		FFB_MAKE_DIRTY(fmesa, FFB_STATE_PPC);
+	}
+	ffbPrimBegin(fmesa, 0);
 }
 
-static void ffbRenderPrimitive(GLcontext *ctx, GLenum prim)
+static void ffbRenderPrimitive(struct gl_context *ctx, GLenum prim)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	GLuint rprim = reduced_prim[prim];
 
 	fmesa->render_primitive = prim;
 
-	if (rprim == GL_TRIANGLES && (ctx->_TriangleCaps & DD_TRI_UNFILLED))
+	if (rprim == GL_TRIANGLES && (ffb_tri_caps(ctx) & DD_TRI_UNFILLED))
 		return;
 
 	if (fmesa->raster_primitive != rprim) {
@@ -854,17 +808,19 @@ static void ffbRenderPrimitive(GLcontext *ctx, GLenum prim)
 /*           Transition to/from hardware rasterization.               */
 /**********************************************************************/
 
-static char *fallbackStrings[] = {
+static const char *fallbackStrings[] = {
 	"Fog enabled",
 	"Blend function",
 	"Blend ROP",
 	"Blend equation",
 	"Stencil",
 	"Texture",
-	"LIBGL_SOFTWARE_RENDERING"
+	"LIBGL_SOFTWARE_RENDERING",
+	"Draw buffer",
+	"Secondary color"
 };
 
-static char *getFallbackString(GLuint bit)
+static const char *getFallbackString(GLuint bit)
 {
 	int i = 0;
 
@@ -875,7 +831,7 @@ static char *getFallbackString(GLuint bit)
 	return fallbackStrings[i];
 }
 
-void ffbFallback( GLcontext *ctx, GLuint bit, GLboolean mode )
+void ffbFallback( struct gl_context *ctx, GLuint bit, GLboolean mode )
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
  	TNLcontext *tnl = TNL_CONTEXT(ctx);
@@ -884,8 +840,7 @@ void ffbFallback( GLcontext *ctx, GLuint bit, GLboolean mode )
 	if (mode) {
 		fmesa->bad_fragment_attrs |= bit;
 		if (oldfallback == 0) {
-/*  			FFB_FIREVERTICES(fmesa); */
-  		        _swsetup_Wakeup( ctx );
+			_swsetup_Wakeup( ctx );
 			if (fmesa->debugFallbacks)
 				fprintf(stderr, "FFB begin software fallback: 0x%x %s\n",
 					bit, getFallbackString(bit));
@@ -898,7 +853,12 @@ void ffbFallback( GLcontext *ctx, GLuint bit, GLboolean mode )
 			tnl->Driver.Render.Start = ffbRenderStart;
 			tnl->Driver.Render.PrimitiveNotify = ffbRenderPrimitive;
 			tnl->Driver.Render.Finish = ffbRenderFinish;
+			tnl->Driver.Render.ResetLineStipple = _swrast_ResetLineStipple;
+			tnl->Driver.Render.Multipass = NULL;
 			fmesa->new_gl_state = ~0;
+			fmesa->setupnewinputs = ~0;
+			fmesa->raster_primitive = GL_POLYGON + 1;
+			_tnl_need_projected_coords(ctx, GL_TRUE);
 
 			/* Just re-choose everything:
 			 */
@@ -919,10 +879,9 @@ void ffbFallback( GLcontext *ctx, GLuint bit, GLboolean mode )
 /*                            Initialization.                         */
 /**********************************************************************/
 
-void ffbDDInitRenderFuncs( GLcontext *ctx )
+void ffbDDInitRenderFuncs( struct gl_context *ctx )
 {
  	TNLcontext *tnl = TNL_CONTEXT(ctx);
-	SWcontext *swrast = SWRAST_CONTEXT(ctx);
 	static int firsttime = 1;
 
 	if (firsttime) {
@@ -939,7 +898,4 @@ void ffbDDInitRenderFuncs( GLcontext *ctx )
 	tnl->Driver.Render.ResetLineStipple = _swrast_ResetLineStipple;
 	tnl->Driver.Render.PrimTabVerts = _tnl_render_tab_verts;
 	tnl->Driver.Render.PrimTabElts = _tnl_render_tab_elts;
-
-	swrast->Driver.SpanRenderStart = ffbSWRenderStart;
-	swrast->Driver.SpanRenderFinish = ffbSWRenderFinish;
 }

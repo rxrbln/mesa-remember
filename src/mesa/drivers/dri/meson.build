@@ -54,6 +54,11 @@ if with_dri_mga
   _dri_drivers += libmga
   _dri_link += 'mga_dri.so'
 endif
+if with_dri_ffb
+  subdir('ffb')
+  _dri_drivers += libffb
+  _dri_link += 'ffb_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

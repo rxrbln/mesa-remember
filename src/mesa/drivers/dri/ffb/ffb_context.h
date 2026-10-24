@@ -1,13 +1,34 @@
+/*
+ * Copyright (C) 2000, 2001 David S. Miller
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included
+ * in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+ * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ * DAVID MILLER, OR ANY OTHER CONTRIBUTORS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+ * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+ * OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
 
 #ifndef _FFB_CONTEXT_H
 #define _FFB_CONTEXT_H
 
 #include "dri_util.h"
-#include "drm.h"
-
 #include "main/mtypes.h"
 
 #include "ffb_xmesa.h"
+#include "ffb_cmdbuf.h"
 
 typedef struct {
 	GLfloat	alpha;
@@ -47,72 +68,36 @@ typedef struct {
 #define FFB_GET_X(VTX)			\
 	FFB_XY_FROM_FLOAT(VP_SX * (VTX)->x + VP_TX)
 
-typedef void (*ffb_point_func)(GLcontext *, ffb_vertex *);
-typedef void (*ffb_line_func)(GLcontext *, ffb_vertex *, ffb_vertex *);
-typedef void (*ffb_tri_func)(GLcontext *, ffb_vertex *, ffb_vertex *,
+typedef void (*ffb_point_func)(struct gl_context *, ffb_vertex *);
+typedef void (*ffb_line_func)(struct gl_context *, ffb_vertex *, ffb_vertex *);
+typedef void (*ffb_tri_func)(struct gl_context *, ffb_vertex *, ffb_vertex *,
 			     ffb_vertex *);
-typedef void (*ffb_quad_func)(GLcontext *, ffb_vertex *, ffb_vertex *,
+typedef void (*ffb_quad_func)(struct gl_context *, ffb_vertex *, ffb_vertex *,
 			      ffb_vertex *, ffb_vertex *);
 
-/* Immediate mode fast-path support. */
-typedef struct {
-	GLfloat		obj[4];
-	GLfloat 	normal[4];
-	GLfloat 	clip[4];
-	GLuint 		mask;
-	GLfloat		color[4];
-	GLfloat		win[4];
-	GLfloat		eye[4];
-} ffbTnlVertex, *ffbTnlVertexPtr;
-
-typedef void (*ffb_interp_func)(GLfloat t,
-				ffbTnlVertex *O,
-				const ffbTnlVertex *I,
-				const ffbTnlVertex *J);
-
-struct ffb_current_state {
-	GLfloat color[4];
-	GLfloat normal[4];
-	GLfloat specular[4];
-};
-
-struct ffb_light_state {
-	GLfloat base_color[3];
-	GLfloat base_alpha;
-};
-
-struct ffb_vertex_state {
-	struct ffb_current_state	current;
-	struct ffb_light_state		light;
-};
-
-struct ffb_imm_vertex {
-	ffbTnlVertex	vertices[8];
-	ffbTnlVertex	*v0;
-	ffbTnlVertex	*v1;
-	ffbTnlVertex	*v2;
-	ffbTnlVertex	*v3;
-
-	void (*save_vertex)(GLcontext *ctx, ffbTnlVertex *v);
-	void (*flush_vertex)(GLcontext *ctx, ffbTnlVertex *v);
-
-	ffb_interp_func interp;
-
-	GLuint prim, format;
-
-	GLvertexformat vtxfmt;
-};
+struct ffb_renderbuffer;
 
 typedef struct ffb_context_t {
-	GLcontext		*glCtx;
-	GLframebuffer		*glBuffer;
+	struct gl_context	glCtx;
+	__DRIcontext		*driContext;
+	ffbScreenPrivate	*ffbScreen;
 
-	ffb_fbcPtr		regs;
-	volatile char		*sfb32;
+	/* Kernel context, it keeps our register state between submits */
+	uint32_t		kctx;
+	struct ffb_cmdbuf	cmdbuf;
+	GLboolean		bind_dirty;
 
-	int			hw_locked;
+	/* Bound render targets: color views 0 and 1, depth view */
+	struct ffb_renderbuffer	*color_rb[2];
+	struct ffb_renderbuffer	*depth_rb;
+	GLboolean		front_buffer_dirty;
 
-	int			back_buffer;	/* 0 = bufferA, 1 = bufferB */
+	/* Software rendering state, see ffb_span.c */
+	GLboolean		sw_active;
+	GLboolean		have_shadows;
+
+	/* Screen position of the drawable, from its views */
+	GLint			draw_x, draw_y;
 
 	/* Viewport matrix. */
 	GLfloat			hw_viewport[16];
@@ -141,10 +126,6 @@ typedef struct ffb_context_t {
 	GLfloat ffb_ubyte_color_scale;
 	GLfloat ffb_zero;
 
-	/* Immediate mode state. */
-	struct ffb_vertex_state	vtx_state;
-	struct ffb_imm_vertex	imm;
-
 	/* Debugging knobs. */
 	GLboolean debugFallbacks;
 
@@ -160,42 +141,34 @@ typedef struct ffb_context_t {
 #define FFB_BADATTR_BLENDFUNC	0x00000002	/* Any non-const func based upon dst alpha */
 #define FFB_BADATTR_BLENDROP	0x00000004	/* Blend enabled and LogicOP != GL_COPY */
 #define FFB_BADATTR_BLENDEQN	0x00000008	/* Blend equation other than ADD */
-#define FFB_BADATTR_STENCIL	0x00000010	/* Stencil enabled when < FFB2+ */
+#define FFB_BADATTR_STENCIL	0x00000010	/* Stencil enabled, done in software */
 #define FFB_BADATTR_TEXTURE	0x00000020	/* Texture enabled */
 #define FFB_BADATTR_SWONLY	0x00000040	/* Environment var set */
+#define FFB_BADATTR_DRAWBUFFER	0x00000080	/* No hardware render target */
+#define FFB_BADATTR_SPECULAR	0x00000100	/* Separate specular or color sum */
 
 	unsigned int		state_dirty;
-	unsigned int		state_fifo_ents;
 #define FFB_STATE_FBC		0x00000001
 #define FFB_STATE_PPC		0x00000002
 #define FFB_STATE_DRAWOP	0x00000004
 #define FFB_STATE_ROP		0x00000008
 #define FFB_STATE_LPAT		0x00000010
 #define FFB_STATE_PMASK		0x00000020
-#define FFB_STATE_XPMASK	0x00000040
 #define FFB_STATE_YPMASK	0x00000080
 #define FFB_STATE_ZPMASK	0x00000100
 #define FFB_STATE_XCLIP		0x00000200
 #define FFB_STATE_CMP		0x00000400
-#define FFB_STATE_MATCHAB	0x00000800
 #define FFB_STATE_MAGNAB	0x00001000
 #define FFB_STATE_MATCHC	0x00002000
 #define FFB_STATE_MAGNC		0x00004000
 #define FFB_STATE_DCUE		0x00008000
 #define FFB_STATE_BLEND		0x00010000
 #define FFB_STATE_CLIP		0x00020000
-#define FFB_STATE_STENCIL	0x00040000
 #define FFB_STATE_APAT		0x00080000
-#define FFB_STATE_WID		0x00100000
-#define FFB_STATE_ALL		0x001fffff
+#define FFB_STATE_ALL		0x000fffff
 
-	unsigned int		state_all_fifo_ents;
-
-#define FFB_MAKE_DIRTY(FMESA, STATE_MASK, FIFO_ENTS)	\
-do {	if ((STATE_MASK) & ~((FMESA)->state_dirty)) {	\
-		(FMESA)->state_dirty |= (STATE_MASK);	\
-		(FMESA)->state_fifo_ents += FIFO_ENTS;	\
-	}						\
+#define FFB_MAKE_DIRTY(FMESA, STATE_MASK)		\
+do {	(FMESA)->state_dirty |= (STATE_MASK);		\
 } while (0)
 
 	/* General hw reg state. */
@@ -206,15 +179,12 @@ do {	if ((STATE_MASK) & ~((FMESA)->state_dirty)) {	\
 
 	unsigned int		lpat;
 #define FFB_LPAT_BAD		0xffffffff
- 
-	unsigned int		wid;
+
 	unsigned int		pmask;
-	unsigned int		xpmask;
 	unsigned int		ypmask;
 	unsigned int		zpmask;
 	unsigned int		xclip;
 	unsigned int		cmp;
-	unsigned int		matchab;
 	unsigned int		magnab;
 	unsigned int		matchc;
 	unsigned int		magnc;
@@ -250,36 +220,19 @@ do {	if ((STATE_MASK) & ~((FMESA)->state_dirty)) {	\
 		unsigned int	max;
 	} aux_clips[4];
 
-	/* Stencil control hw reg state.  >=FFB2+ only. */
-	unsigned int		stencil;
-	unsigned int		stencilctl;
-	unsigned int		consty;		/* Stencil Ref */
-
 	/* Area pattern (used for polygon stipples). */
 	unsigned int		pattern[32];
-
-	/* Fog state. */
-	float			Znear, Zfar;
-
-	drm_context_t		hHWContext;
-	drm_hw_lock_t		*driHwLock;
-	int			driFd;
-
-	unsigned int		clear_pixel;
-	unsigned int		clear_depth;
-	unsigned int		clear_stencil;
 
 	unsigned int		setupindex;
 	unsigned int		setupnewinputs;
 	unsigned int		new_gl_state;
-
-	__DRIdrawable	*driDrawable;
-	__DRIscreen	*driScreen;
-	ffbScreenPrivate	*ffbScreen;
-	ffb_dri_state_t		*ffb_sarea;
 } ffbContextRec, *ffbContextPtr;
 
-#define FFB_CONTEXT(ctx)	((ffbContextPtr)((ctx)->DriverCtx))
+#define FFB_CONTEXT(ctx)	((ffbContextPtr)(ctx))
+
+/* Queue a register write, written to the FBC by the kernel */
+#define FFB_WRITE(fmesa, REG, val) \
+	ffb_cmdbuf_reg(&(fmesa)->cmdbuf, FFB_REG_##REG, (val))
 
 /* We want the depth values written during software rendering
  * to match what the hardware is going to put there when we
@@ -301,5 +254,8 @@ do {	if ((STATE_MASK) & ~((FMESA)->state_dirty)) {	\
  */
 #define Z_TO_MESA(VAL)		((GLuint)(((VAL) & 0x0fffffff) << (32 - 28)))
 #define Z_FROM_MESA(VAL)	(((GLuint)((GLdouble)(VAL))) >> (32 - 28))
+
+extern void ffbFlushCmdBuf(ffbContextPtr fmesa);
+extern void ffbPrimBegin(ffbContextPtr fmesa, unsigned nwrites);
 
 #endif /* !(_FFB_CONTEXT_H) */

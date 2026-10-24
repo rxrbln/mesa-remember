@@ -2,6 +2,7 @@
  *
  * GLX Hardware Device Driver for Sun Creator/Creator3D
  * Copyright (C) 2000, 2001 David S. Miller
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -26,12 +27,12 @@
  */
 
 #include "main/mtypes.h"
-#include "main/mm.h"
 #include "ffb_dd.h"
 #include "ffb_span.h"
 #include "ffb_context.h"
 #include "ffb_vb.h"
 #include "ffb_lines.h"
+#include "ffb_tris.h"
 
 #undef FFB_LINE_TRACE
 
@@ -69,7 +70,7 @@ void ffbDDLinefuncInit(void)
 	init_alpha_flat();
 }
 
-static void ffb_dd_line( GLcontext *ctx, GLuint e0, GLuint e1 )
+static void ffb_dd_line( struct gl_context *ctx, GLuint e0, GLuint e1 )
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	ffb_vertex *v0 = &fmesa->verts[e0];
@@ -77,11 +78,11 @@ static void ffb_dd_line( GLcontext *ctx, GLuint e0, GLuint e1 )
 	fmesa->draw_line( ctx, v0, v1 );
 }
 
-void ffbChooseLineState(GLcontext *ctx)
+void ffbChooseLineState(struct gl_context *ctx)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
  	TNLcontext *tnl = TNL_CONTEXT(ctx);
-	GLuint flags = ctx->_TriangleCaps;
+	GLuint flags = ffb_tri_caps(ctx);
 	GLuint ind = 0;
 
 	tnl->Driver.Render.Line = ffb_dd_line;
@@ -100,7 +101,7 @@ void ffbChooseLineState(GLcontext *ctx)
 	 * do without it and thus feed vertex data to the chip
 	 * more efficiently.
 	 */
-	if (ctx->Color.BlendEnabled || ctx->Color.AlphaEnabled)
+	if ((ctx->Color.BlendEnabled & 1) || ctx->Color.AlphaEnabled)
 		ind |= FFB_LINE_ALPHA_BIT;
 
 	fmesa->draw_line = ffb_line_tab[ind];

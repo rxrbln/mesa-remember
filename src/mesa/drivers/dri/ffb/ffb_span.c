@@ -1,7 +1,8 @@
-/* 
+/*
  *
  * GLX Hardware Device Driver for Sun Creator/Creator3D
  * Copyright (C) 2000 David S. Miller
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -16,112 +17,349 @@
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
  * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
- * DAVID MILLER, OR ANY OTHER CONTRIBUTORS BE LIABLE FOR ANY CLAIM, 
- * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR 
- * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE 
+ * DAVID MILLER, OR ANY OTHER CONTRIBUTORS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+ * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
  * OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  *
  *
  *    David S. Miller <davem@redhat.com>
  */
 
+#include <stdlib.h>
+#include <string.h>
+
 #include "main/mtypes.h"
-#include "ffb_dd.h"
-#include "ffb_span.h"
+#include "main/formats.h"
+#include "main/renderbuffer.h"
+#include "main/framebuffer.h"
+#include "main/fbobject.h"
+#include "swrast/swrast.h"
+#include "swrast/s_renderbuffer.h"
+#include "util/u_memory.h"
+
+#include "drm-uapi/ffb_drm.h"
 #include "ffb_context.h"
-#include "ffb_lock.h"
+#include "ffb_span.h"
 
-#define DBG 0
+#define FFB_RB_CLASS 0x66666272	/* "ffbr" */
 
-#define HW_LOCK()						\
-	ffbContextPtr fmesa = FFB_CONTEXT(ctx);			\
-	if (!fmesa->hw_locked)					\
-		LOCK_HARDWARE(fmesa);
-
-#define HW_UNLOCK()			\
-	if (!fmesa->hw_locked)		\
-		UNLOCK_HARDWARE(fmesa); \
-
-#define LOCAL_VARS						\
-	__DRIdrawable *dPriv = fmesa->driDrawable;	\
-	GLuint height = dPriv->h;				\
-        GLuint p;						\
-	char *buf; 						\
-        (void) p
-
-#define INIT_MONO_PIXEL(p, color)		\
-        p = ((color[0] <<  0) |			\
-	     (color[1] << 8) |			\
-	     (color[2] << 16))
-
-/* We use WID clipping, so this test always passes. */
-#define CLIPPIXEL(__x, __y)	(1)
-
-/* And also, due to WID clipping, we need not do anything
- * special here.
- */
-#define CLIPSPAN(__x,__y,__n,__x1,__n1,__i)		\
-	__n1 = __n;					\
-	__x1 = __x;					\
-
-#define HW_CLIPLOOP()							\
-do {	unsigned int fbc, ppc, cmp;					\
-	FFBWait(fmesa, fmesa->regs);					\
-	fbc = fmesa->regs->fbc; ppc = fmesa->regs->ppc; cmp = fmesa->regs->cmp; \
-	fmesa->regs->fbc = ((fbc &					\
-			     ~(FFB_FBC_WB_C | FFB_FBC_ZE_MASK | FFB_FBC_RGBE_MASK)) \
-			    | (FFB_FBC_ZE_OFF | FFB_FBC_RGBE_MASK));	\
-	fmesa->regs->ppc = ((ppc &					\
-			     ~(FFB_PPC_XS_MASK | FFB_PPC_ABE_MASK | FFB_PPC_DCE_MASK | \
-			       FFB_PPC_APE_MASK | FFB_PPC_CS_MASK))	\
-			    | (FFB_PPC_XS_WID | FFB_PPC_ABE_DISABLE |	\
-			       FFB_PPC_DCE_DISABLE | FFB_PPC_APE_DISABLE | \
-			       FFB_PPC_CS_VAR));			\
-	fmesa->regs->cmp = ((cmp & ~(0xff << 16)) | (0x80 << 16));	\
-	fmesa->ffbScreen->rp_active = 1;				\
-	FFBWait(fmesa, fmesa->regs);					\
-	buf = (char *)(fmesa->sfb32 + (dPriv->x << 2) + (dPriv->y << 13));\
-	if (dPriv->numClipRects) {
-
-#define HW_ENDCLIPLOOP()	\
-	}			\
-	fmesa->regs->fbc = fbc;	\
-	fmesa->regs->ppc = ppc;	\
-	fmesa->regs->cmp = cmp;	\
-	fmesa->ffbScreen->rp_active = 1; \
-} while(0)
-
-#define Y_FLIP(__y)		(height - __y - 1)
-
-#define READ_RGBA(rgba,__x,__y)					\
-do {	GLuint p = *(GLuint *)(buf + ((__x)<<2) + ((__y)<<13));	\
-	rgba[0] = (p >>  0) & 0xff;				\
-	rgba[1] = (p >>  8) & 0xff;				\
-	rgba[2] = (p >> 16) & 0xff;				\
-	rgba[3] = 0xff;						\
-} while(0)
-
-#define WRITE_RGBA(__x, __y, __r, __g, __b, __a)		\
-	*(GLuint *)(buf + ((__x)<<2) + ((__y)<<13)) =		\
-		((((__r) & 0xff) <<  0) |			\
-		 (((__g) & 0xff) <<  8) |			\
-		 (((__b) & 0xff) << 16))
-
-#define WRITE_PIXEL(__x, __y, __p) \
-	*(GLuint *)(buf + ((__x)<<2) + ((__y)<<13)) = (__p)
-
-#define TAG(x) ffb##x##_888
-
-#include "spantmp.h"
-
-/**
- * Plug in the Get/Put routines for the given driRenderbuffer.
- */
-void
-ffbSetSpanFunctions(driRenderbuffer *drb, const GLvisual *vis)
+bool
+ffb_is_ffb_renderbuffer(const struct gl_renderbuffer *rb)
 {
-	assert(vis->redBits == 8);
-        assert(vis->greenBits == 8);
-        assert(vis->blueBits == 8);
-        ffbInitPointers_888(&drb->Base);
+   return rb->ClassID == FFB_RB_CLASS;
+}
+
+/* The X byte of color buffers holds the window ID planes */
+static uint32_t
+ffb_cmp_mask(const struct ffb_renderbuffer *frb)
+{
+   return frb->base.Base.Format == MESA_FORMAT_Z_UNORM32 ? ~0u : 0x00ffffffu;
+}
+
+/* Plane C words carry Z in bits 0-27, Mesa uses 32 bit Z */
+static void
+ffb_from_hw(const struct ffb_renderbuffer *frb, uint32_t *p, size_t n)
+{
+   size_t i;
+
+   if (frb->base.Base.Format == MESA_FORMAT_Z_UNORM32)
+      for (i = 0; i < n; i++)
+         p[i] = (p[i] & 0x0fffffff) << 4;
+}
+
+static void
+ffb_free_shadow(struct ffb_renderbuffer *frb)
+{
+   free(frb->shadow);
+   free(frb->orig);
+   frb->shadow = NULL;
+   frb->orig = NULL;
+   frb->shadow_w = frb->shadow_h = 0;
+   frb->shadow_dirty = false;
+}
+
+/* Write the bounding box of the software changes back to the plane */
+static void
+ffb_writeback(struct ffb_renderbuffer *frb)
+{
+   const unsigned w = frb->shadow_w, h = frb->shadow_h;
+   const uint32_t mask = ffb_cmp_mask(frb);
+   const bool depth = frb->base.Base.Format == MESA_FORMAT_Z_UNORM32;
+   unsigned x0 = w, x1 = 0, y0 = h, y1 = 0, x, y;
+
+   if (!frb->shadow || !frb->shadow_dirty || !frb->bo)
+      return;
+   frb->shadow_dirty = false;
+
+   for (y = 0; y < h; y++) {
+      const uint32_t *s = frb->shadow + (size_t) y * w;
+      const uint32_t *o = frb->orig + (size_t) y * w;
+
+      for (x = 0; x < w; x++) {
+         if ((s[x] ^ o[x]) & mask) {
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            y1 = y;
+         }
+      }
+   }
+   if (y0 > y1)
+      return;
+
+   if (depth) {
+      const unsigned bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+      uint32_t *raw = malloc((size_t) bw * bh * sizeof(uint32_t));
+
+      if (!raw)
+         return;
+      for (y = 0; y < bh; y++)
+         for (x = 0; x < bw; x++)
+            raw[(size_t) y * bw + x] =
+               frb->shadow[(size_t) (y0 + y) * w + x0 + x] >> 4;
+      ffb_bo_pixels(frb->bo, FFB_PIXELS_WRITE, x0, y0, bw, bh, raw, bw * 4);
+      free(raw);
+   } else {
+      ffb_bo_pixels(frb->bo, FFB_PIXELS_WRITE, x0, y0, x1 - x0 + 1,
+                    y1 - y0 + 1, frb->shadow + (size_t) y0 * w + x0, w * 4);
+   }
+
+   for (y = y0; y <= y1; y++)
+      memcpy(frb->orig + (size_t) y * w, frb->shadow + (size_t) y * w,
+             w * sizeof(uint32_t));
+}
+
+static void
+ffbDeleteRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
+{
+   struct ffb_renderbuffer *frb = ffb_renderbuffer(rb);
+
+   ffb_free_shadow(frb);
+   free(frb->tmp);
+   ffb_bo_reference(&frb->bo, NULL);
+   _mesa_delete_renderbuffer(ctx, rb);
+}
+
+/* Window renderbuffers are sized by the window system */
+static GLboolean
+ffbAllocWindowStorage(struct gl_context *ctx, struct gl_renderbuffer *rb,
+                      GLenum internalFormat, GLuint width, GLuint height)
+{
+   rb->Width = width;
+   rb->Height = height;
+   rb->InternalFormat = internalFormat;
+   return GL_TRUE;
+}
+
+struct ffb_renderbuffer *
+ffb_create_renderbuffer(mesa_format format, __DRIdrawable *dPriv)
+{
+   struct ffb_renderbuffer *frb = CALLOC_STRUCT(ffb_renderbuffer);
+   struct gl_renderbuffer *rb;
+
+   if (!frb)
+      return NULL;
+
+   rb = &frb->base.Base;
+   _mesa_init_renderbuffer(rb, 0);
+   rb->ClassID = FFB_RB_CLASS;
+   rb->Format = format;
+   rb->_BaseFormat = _mesa_get_format_base_format(format);
+   rb->InternalFormat = _mesa_get_format_base_format(format);
+   rb->Delete = ffbDeleteRenderbuffer;
+   rb->AllocStorage = ffbAllocWindowStorage;
+
+   frb->dPriv = dPriv;
+   return frb;
+}
+
+static bool
+ffb_read(struct ffb_renderbuffer *frb, unsigned x, unsigned y, unsigned w,
+         unsigned h, uint32_t *dst, unsigned stride)
+{
+   unsigned row;
+
+   if (ffb_bo_pixels(frb->bo, FFB_PIXELS_READ, x, y, w, h, dst, stride * 4))
+      return false;
+   for (row = 0; row < h; row++)
+      ffb_from_hw(frb, dst + (size_t) row * stride, w);
+   return true;
+}
+
+static void
+ffbMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
+                   GLuint x, GLuint y, GLuint w, GLuint h,
+                   GLbitfield mode, GLubyte **out_map, GLint *out_stride,
+                   bool flip_y)
+{
+   ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+   struct ffb_renderbuffer *frb = ffb_renderbuffer(rb);
+   const unsigned W = rb->Width, H = rb->Height;
+   GLubyte *map;
+
+   if (rb->ClassID != FFB_RB_CLASS) {
+      _swrast_map_soft_renderbuffer(ctx, rb, x, y, w, h, mode,
+                                    out_map, out_stride, flip_y);
+      return;
+   }
+
+   /* driver does not support GL_FRAMEBUFFER_FLIP_Y_MESA */
+   assert((rb->Name == 0) == flip_y);
+
+   *out_map = NULL;
+   *out_stride = 0;
+   if (!W || !H || !w || !h)
+      return;
+
+   /* Without a view from the window system the buffer is software only */
+   if (!frb->bo) {
+      if (frb->shadow && (frb->shadow_w != W || frb->shadow_h != H))
+         ffb_free_shadow(frb);
+      if (!frb->shadow) {
+         frb->shadow = calloc((size_t) W * H, sizeof(uint32_t));
+         if (!frb->shadow)
+            return;
+         frb->shadow_w = W;
+         frb->shadow_h = H;
+      }
+      *out_map = (GLubyte *) (frb->shadow + (size_t) (H - 1 - y) * W + x);
+      *out_stride = -(GLint) (W * sizeof(uint32_t));
+      return;
+   }
+
+   /* Hardware rendering has to reach the plane first */
+   ffbFlushCmdBuf(fmesa);
+
+   /* Software only contents before the view arrived are dropped */
+   if (frb->shadow && !frb->orig)
+      ffb_free_shadow(frb);
+   if (frb->shadow && (frb->shadow_w != W || frb->shadow_h != H)) {
+      ffb_writeback(frb);
+      ffb_free_shadow(frb);
+   }
+
+   /* Small reads do not need a copy of the whole buffer */
+   if (!frb->shadow && !(mode & GL_MAP_WRITE_BIT) &&
+       (uint64_t) w * h * 2 < (uint64_t) W * H) {
+      free(frb->tmp);
+      frb->tmp = malloc((size_t) w * h * sizeof(uint32_t));
+      if (!frb->tmp || !ffb_read(frb, x, H - y - h, w, h, frb->tmp, w))
+         return;
+      *out_map = (GLubyte *) (frb->tmp + (size_t) (h - 1) * w);
+      *out_stride = -(GLint) (w * sizeof(uint32_t));
+      return;
+   }
+
+   if (!frb->shadow) {
+      frb->shadow = malloc((size_t) W * H * sizeof(uint32_t));
+      frb->orig = malloc((size_t) W * H * sizeof(uint32_t));
+      if (!frb->shadow || !frb->orig ||
+          !ffb_read(frb, 0, 0, W, H, frb->orig, W)) {
+         ffb_free_shadow(frb);
+         return;
+      }
+      memcpy(frb->shadow, frb->orig, (size_t) W * H * sizeof(uint32_t));
+      frb->shadow_w = W;
+      frb->shadow_h = H;
+      fmesa->have_shadows = GL_TRUE;
+   }
+
+   if (mode & GL_MAP_WRITE_BIT)
+      frb->shadow_dirty = true;
+
+   /* Window system buffers are stored top to bottom */
+   map = (GLubyte *) (frb->shadow + (size_t) (H - 1 - y) * W + x);
+   *out_map = map;
+   *out_stride = -(GLint) (W * sizeof(uint32_t));
+}
+
+static void
+ffbUnmapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
+{
+   struct ffb_renderbuffer *frb = ffb_renderbuffer(rb);
+
+   if (rb->ClassID != FFB_RB_CLASS) {
+      _swrast_unmap_soft_renderbuffer(ctx, rb);
+      return;
+   }
+
+   /* The shadow stays until the hardware renders again */
+   free(frb->tmp);
+   frb->tmp = NULL;
+}
+
+void
+ffbFlushShadows(ffbContextPtr fmesa, struct gl_framebuffer *fb)
+{
+   static const gl_buffer_index idx[] = {
+      BUFFER_FRONT_LEFT, BUFFER_BACK_LEFT, BUFFER_DEPTH
+   };
+   unsigned i;
+
+   if (!fb || !_mesa_is_winsys_fbo(fb))
+      return;
+
+   for (i = 0; i < ARRAY_SIZE(idx); i++) {
+      struct gl_renderbuffer *rb = fb->Attachment[idx[i]].Renderbuffer;
+
+      if (rb && rb->ClassID == FFB_RB_CLASS && ffb_renderbuffer(rb)->bo) {
+         ffb_writeback(ffb_renderbuffer(rb));
+         ffb_free_shadow(ffb_renderbuffer(rb));
+      }
+   }
+}
+
+/* Finish software rendering before the hardware touches the buffers */
+void
+ffbSyncSoftware(ffbContextPtr fmesa)
+{
+   struct gl_context *ctx = &fmesa->glCtx;
+
+   if (fmesa->sw_active) {
+      fmesa->sw_active = GL_FALSE;
+      _swrast_render_finish(ctx);
+   }
+   if (fmesa->have_shadows) {
+      fmesa->have_shadows = GL_FALSE;
+      ffbFlushShadows(fmesa, ctx->DrawBuffer);
+      if (ctx->ReadBuffer != ctx->DrawBuffer)
+         ffbFlushShadows(fmesa, ctx->ReadBuffer);
+   }
+}
+
+static void
+ffbSpanRenderStart(struct gl_context *ctx)
+{
+   ffbFlushCmdBuf(FFB_CONTEXT(ctx));
+   _swrast_span_render_start(ctx);
+}
+
+static void
+ffbSpanRenderFinish(struct gl_context *ctx)
+{
+   ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+
+   _swrast_flush(ctx);
+   _swrast_span_render_finish(ctx);
+
+   if (_mesa_is_winsys_fbo(ctx->DrawBuffer) &&
+       _mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+      fmesa->front_buffer_dirty = GL_TRUE;
+}
+
+void
+ffbInitRenderbufferFuncs(struct dd_function_table *functions)
+{
+   functions->MapRenderbuffer = ffbMapRenderbuffer;
+   functions->UnmapRenderbuffer = ffbUnmapRenderbuffer;
+}
+
+void
+ffbDDInitSpanFuncs(struct gl_context *ctx)
+{
+   struct swrast_device_driver *swdd = _swrast_GetDeviceDriverReference(ctx);
+
+   swdd->SpanRenderStart = ffbSpanRenderStart;
+   swdd->SpanRenderFinish = ffbSpanRenderFinish;
 }

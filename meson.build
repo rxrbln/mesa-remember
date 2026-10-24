@@ -208,6 +208,7 @@ with_dri_r100 = dri_drivers.contains('r100')
 with_dri_r200 = dri_drivers.contains('r200')
 with_dri_nouveau = dri_drivers.contains('nouveau')
 with_dri_mga = dri_drivers.contains('mga')
+with_dri_ffb = dri_drivers.contains('ffb')
 
 with_dri = dri_drivers.length() != 0
 

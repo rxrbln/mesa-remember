@@ -2,6 +2,7 @@
  *
  * GLX Hardware Device Driver for Sun Creator/Creator3D
  * Copyright (C) 2000, 2001 David S. Miller
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -28,12 +29,13 @@
 #include "ffb_xmesa.h"
 #include "ffb_context.h"
 #include "ffb_vb.h"
-#include "main/imports.h"
+#include "ffb_tris.h"
+#include "util/u_memory.h"
 #include "tnl/t_context.h"
 
 #undef VB_DEBUG
 
-static void ffb_copy_pv_oneside(GLcontext *ctx, GLuint edst, GLuint esrc)
+static void ffb_copy_pv_oneside(struct gl_context *ctx, GLuint edst, GLuint esrc)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	ffb_vertex *dst = &fmesa->verts[edst];
@@ -48,7 +50,7 @@ static void ffb_copy_pv_oneside(GLcontext *ctx, GLuint edst, GLuint esrc)
 	dst->color[0].blue  = src->color[0].blue;
 }
 
-static void ffb_copy_pv_twoside(GLcontext *ctx, GLuint edst, GLuint esrc)
+static void ffb_copy_pv_twoside(struct gl_context *ctx, GLuint edst, GLuint esrc)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	ffb_vertex *dst = &fmesa->verts[edst];
@@ -72,7 +74,7 @@ static void ffb_copy_pv_twoside(GLcontext *ctx, GLuint edst, GLuint esrc)
 #define FFB_VB_TWOSIDE_BIT	0x04
 #define FFB_VB_MAX		0x08
 
-typedef void (*ffb_emit_func)(GLcontext *, GLuint, GLuint);
+typedef void (*ffb_emit_func)(struct gl_context *, GLuint, GLuint);
 
 static struct {
  	ffb_emit_func	emit;
@@ -131,7 +133,7 @@ static void ffbPrintSetupFlags(char *msg, GLuint flags)
 }
 #endif
 
-static void ffbDDBuildVertices(GLcontext *ctx, GLuint start, GLuint count, 
+static void ffbDDBuildVertices(struct gl_context *ctx, GLuint start, GLuint count, 
 			       GLuint newinputs)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
@@ -157,13 +159,13 @@ static void ffbDDBuildVertices(GLcontext *ctx, GLuint start, GLuint count,
 	}
 }
 
-void ffbChooseVertexState( GLcontext *ctx )
+void ffbChooseVertexState( struct gl_context *ctx )
 {
  	TNLcontext *tnl = TNL_CONTEXT(ctx);
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	int ind = FFB_VB_XYZ_BIT | FFB_VB_RGBA_BIT;
 
-	if (ctx->_TriangleCaps & DD_TRI_LIGHT_TWOSIDE)
+	if (ffb_tri_caps(ctx) & DD_TRI_LIGHT_TWOSIDE)
 		ind |= FFB_VB_TWOSIDE_BIT;
 
 #ifdef VB_DEBUG
@@ -180,12 +182,12 @@ void ffbChooseVertexState( GLcontext *ctx )
 		tnl->Driver.Render.CopyPV = ffb_copy_pv_oneside;
 }
 
-void ffbInitVB( GLcontext *ctx )
+void ffbInitVB( struct gl_context *ctx )
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	GLuint size = TNL_CONTEXT(ctx)->vb.Size;
 
-	fmesa->verts = (ffb_vertex *)_mesa_align_malloc(size * sizeof(ffb_vertex), 32);
+	fmesa->verts = (ffb_vertex *)align_malloc(size * sizeof(ffb_vertex), 32);
 
 	{
 		static int firsttime = 1;
@@ -197,11 +199,11 @@ void ffbInitVB( GLcontext *ctx )
 }
 
 
-void ffbFreeVB( GLcontext *ctx )
+void ffbFreeVB( struct gl_context *ctx )
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	if (fmesa->verts) {
-		_mesa_align_free(fmesa->verts);
+		align_free(fmesa->verts);
 		fmesa->verts = 0;
 	}
 }
