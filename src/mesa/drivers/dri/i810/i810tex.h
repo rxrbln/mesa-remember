@@ -1,6 +1,7 @@
 /*
  * GLX Hardware Device Driver for Intel i810
  * Copyright (C) 1999 Keith Whitwell
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -26,52 +27,14 @@
 #ifndef I810TEX_INC
 #define I810TEX_INC
 
-#include "main/mtypes.h"
-#include "main/mm.h"
-
-#include "i810_3d_reg.h"
-#include "texmem.h"
-
-#define I810_TEX_MAXLEVELS 11
-
-/* For shared texture space managment, these texture objects may also
- * be used as proxies for regions of texture memory containing other
- * client's textures.  Such proxy textures (not to be confused with GL
- * proxy textures) are subject to the same LRU aging we use for our
- * own private textures, and thus we have a mechanism where we can
- * fairly decide between kicking out our own textures and those of
- * other clients.
- *
- * Non-local texture objects have a valid MemBlock to describe the
- * region managed by the other client, and can be identified by
- * 't->globj == 0' 
- */
-struct i810_texture_object_t {
-   driTextureObject base;
-     
-   int Pitch;
-   int Height;
-   int texelBytes;
-   char *BufAddr;
-   
-   GLuint max_level;
-
-   struct { 
-      const struct gl_texture_image *image;
-      int offset;		/* into BufAddr */
-      int height;
-      int internalFormat;
-   } image[I810_TEX_MAXLEVELS];
-
-   GLuint Setup[I810_TEX_SETUP_SIZE];
-   GLuint dirty;
-
-};		
+#include "i810context.h"
 
 void i810UpdateTextureState( struct gl_context *ctx );
 void i810InitTextureFuncs( struct dd_function_table *functions );
 
 void i810DestroyTexObj( i810ContextPtr imesa, i810TextureObjectPtr t );
-int i810UploadTexImagesLocked( i810ContextPtr imesa, i810TextureObjectPtr t );
+int i810UploadTexImages( i810ContextPtr imesa, i810TextureObjectPtr t );
+void i810SetTexSampler( i810ContextPtr imesa, i810TextureObjectPtr t,
+			const struct gl_sampler_object *samp, GLfloat bias );
 
 #endif

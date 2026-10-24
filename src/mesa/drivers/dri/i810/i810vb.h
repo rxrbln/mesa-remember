@@ -1,6 +1,7 @@
 /*
  * GLX Hardware Device Driver for Intel i810
  * Copyright (C) 1999 Keith Whitwell
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -30,29 +31,11 @@
 #include "swrast/swrast.h"
 
 #define _I810_NEW_VERTEX (_NEW_TEXTURE |			\
-			  _DD_NEW_SEPARATE_SPECULAR |		\
-			  _DD_NEW_TRI_UNFILLED |		\
-			  _DD_NEW_TRI_LIGHT_TWOSIDE |		\
+			  _NEW_LIGHT |				\
 			  _NEW_FOG)
 
-
 extern void i810ChooseVertexState( struct gl_context *ctx );
-extern void i810CheckTexSizes( struct gl_context *ctx );
-extern void i810BuildVertices( struct gl_context *ctx,
-			       GLuint start,
-			       GLuint count,
-			       GLuint newinputs );
-
-
-extern void *i810_emit_contiguous_verts( struct gl_context *ctx,
-					 GLuint start,
-					 GLuint count,
-					 void *dest );
-
-extern void i810_translate_vertex( struct gl_context *ctx,
-				   const i810Vertex *src,
-				   SWvertex *dst );
-
+extern GLboolean i810SetVertexFormat( struct gl_context *ctx );
 extern void i810InitVB( struct gl_context *ctx );
 extern void i810FreeVB( struct gl_context *ctx );
 

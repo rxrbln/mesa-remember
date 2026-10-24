@@ -1,519 +1,416 @@
+/*
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ */
 
-#include <unistd.h> /* for usleep() */
+#include <errno.h>
+#include <string.h>
 
 #include "main/glheader.h"
 #include "main/mtypes.h"
 #include "main/macros.h"
-#include "main/dd.h"
+#include "main/framebuffer.h"
+#include "main/image.h"
+#include "main/state.h"
+#include "main/stencil.h"
+#include "main/fbobject.h"
 #include "swrast/swrast.h"
-#include "main/mm.h"
 
-#include "i810screen.h"
-#include "i810_dri.h"
-
-#include "main/context.h"
+#include "i810context.h"
 #include "i810ioctl.h"
 #include "i810state.h"
 
-static drmBufPtr i810_get_buffer_ioctl( i810ContextPtr imesa )
+/* Share of the aperture referenced by one submission */
+#define I810_BATCH_TT_PERCENT	70
+
+static void
+i810Submit( i810ContextPtr imesa )
 {
-   drmI810DMA dma;
-   drmBufPtr buf;
-   int retcode, i = 0;
-   
-   while (1) {
-      retcode = drmCommandWriteRead(imesa->driFd, DRM_I810_GETBUF,
-                                    &dma, sizeof(drmI810DMA));
+   if (imesa->cmdbuf.used == 0)
+      return;
 
-      if (dma.granted == 1 && retcode == 0) 
-	 break;
-      
-      if (++i > 1000) {
-	 drmCommandNone(imesa->driFd, DRM_I810_FLUSH);
-	 i = 0;
-      }
-   }
+   /* Every submission references the sync buffer, see i810Finish */
+   if (imesa->sync_bo)
+      i810_cmdbuf_add_bo(&imesa->cmdbuf, imesa->sync_bo, I810_SUBMIT_BO_READ);
 
-   buf = &(imesa->i810Screen->bufs->list[dma.request_idx]);
-   buf->idx = dma.request_idx;
-   buf->used = 0;
-   buf->total = dma.request_size;
-   buf->address = (drmAddress)dma.virtual;
+   if (I810_DEBUG & DEBUG_IOCTL)
+      fprintf(stderr, "%s: %u dwords, %u bos\n", __func__,
+	      imesa->cmdbuf.used, imesa->cmdbuf.nr_bos);
 
-   return buf;
+   i810_cmdbuf_submit(&imesa->cmdbuf, imesa->i810Screen->driScrnPriv->fd);
+
+   /* The kernel does not preserve hardware state across submissions. */
+   imesa->dirty |= I810_UPLOAD_ALL;
 }
 
+/**
+ * Make room for ndw dwords referencing the given buffers in the current
+ * batch, submitting it first if it would exceed the limits.  Returns
+ * GL_FALSE if the buffers can never be bound together.
+ */
+GLboolean
+i810ReserveBatch( i810ContextPtr imesa, struct i810_bo *const *bos,
+		  unsigned nr_bos, unsigned ndw )
+{
+   const uint64_t limit = imesa->i810Screen->tt_size *
+			  I810_BATCH_TT_PERCENT / 100;
+   struct i810_cmdbuf *cb = &imesa->cmdbuf;
 
+   if (cb->bo_size + i810_cmdbuf_extra_size(cb, bos, nr_bos) > limit ||
+       cb->used + ndw > I810_CMDBUF_FLUSH_DWORDS)
+      i810Submit(imesa);
 
-#define DEPTH_SCALE ((1<<16)-1)
+   return i810_cmdbuf_extra_size(cb, bos, nr_bos) <= limit;
+}
 
-static void i810Clear( struct gl_context *ctx, GLbitfield mask )
+/**
+ * Turn the pending vertices into a vertex packet, preceded by any
+ * state changes.
+ */
+void
+i810FlushVertices( i810ContextPtr imesa )
+{
+   uint32_t *pkt;
+   GLuint ndw = imesa->vert_used / 4;
+
+   if (!ndw)
+      return;
+
+   imesa->vert_used = 0;
+
+   if (!imesa->draw_rb || !imesa->draw_rb->bo)
+      return;
+
+   if (!i810EmitHwState(imesa, ndw + 2))
+      return;
+
+   pkt = i810_cmdbuf_packet(&imesa->cmdbuf, I810_PKT_VERTEX, ndw + 1);
+   if (pkt) {
+      pkt[0] = imesa->vert_prim;
+      memcpy(pkt + 1, imesa->vert_buf, ndw * 4);
+   }
+
+   if (I810_DEBUG & DEBUG_SYNC)
+      i810FlushCmdBuf(imesa);
+}
+
+/**
+ * Flush everything queued so far to the kernel.
+ */
+void
+i810FlushCmdBuf( i810ContextPtr imesa )
+{
+   FLUSH_BATCH(imesa);
+   i810Submit(imesa);
+}
+
+/**
+ * Submit at the end of a frame and wait for the previous frame, so the
+ * application can not queue up an unbounded number of frames.
+ */
+void
+i810FlushFrame( i810ContextPtr imesa )
+{
+   struct i810_bo **bo = &imesa->throttle_bo[imesa->frame & 1];
+   struct i810_bo *prev = imesa->throttle_bo[(imesa->frame + 1) & 1];
+
+   FLUSH_BATCH(imesa);
+
+   if (imesa->cmdbuf.used) {
+      if (!*bo)
+	 *bo = i810_bo_create(&imesa->i810Screen->bom, 4096);
+      if (*bo)
+	 i810_cmdbuf_add_bo(&imesa->cmdbuf, *bo, I810_SUBMIT_BO_READ);
+      i810Submit(imesa);
+      imesa->frame++;
+   }
+
+   if (prev && !(I810_DEBUG & DEBUG_NOWAIT))
+      i810_bo_wait(prev, 0);
+}
+
+/**
+ * Prepare a renderbuffer for CPU access.
+ */
+void
+i810WaitRenderbuffer( i810ContextPtr imesa, struct i810_renderbuffer *rb,
+		      GLbitfield mode )
+{
+   if (!rb->bo)
+      return;
+
+   if (i810_cmdbuf_references(&imesa->cmdbuf, rb->bo) ||
+       (imesa->vert_used && (rb == imesa->draw_rb || rb == imesa->depth_rb)))
+      i810FlushCmdBuf(imesa);
+
+   i810_bo_wait(rb->bo, (mode & GL_MAP_WRITE_BIT) ? 0 : I810_GEM_WAIT_READ);
+}
+
+/* Surfaces the blitter can address, see the kernel limits */
+static GLboolean
+i810BlitSurfaceOk( const struct i810_renderbuffer *rb )
+{
+   return rb->bo && (rb->cpp == 1 || rb->cpp == 2 || rb->cpp == 4) &&
+	  rb->pitch && rb->pitch <= 8192 &&
+	  rb->base.Base.Width * rb->cpp <= rb->pitch;
+}
+
+/**
+ * Copy between two renderbuffers of the same format by the blitter.
+ * Coordinates are buffer relative.
+ */
+GLboolean
+i810Blit( i810ContextPtr imesa,
+	  struct i810_renderbuffer *src, GLint srcx, GLint srcy,
+	  struct i810_renderbuffer *dst, GLint dstx, GLint dsty,
+	  GLsizei width, GLsizei height )
+{
+   struct drm_i810_pkt_blit *blit;
+   struct i810_bo *bos[2] = { src->bo, dst->bo };
+
+   if (!i810BlitSurfaceOk(src) || !i810BlitSurfaceOk(dst) ||
+       src->cpp != dst->cpp)
+      return GL_FALSE;
+
+   FLUSH_BATCH(imesa);
+
+   if (!i810ReserveBatch(imesa, bos, 2, 1 + sizeof(*blit) / 4))
+      return GL_FALSE;
+
+   blit = (struct drm_i810_pkt_blit *)
+      i810_cmdbuf_packet(&imesa->cmdbuf, I810_PKT_BLIT, sizeof(*blit) / 4);
+   if (!blit)
+      return GL_FALSE;
+
+   blit->src_bo = i810_cmdbuf_add_bo(&imesa->cmdbuf, src->bo,
+				     I810_SUBMIT_BO_READ);
+   blit->src_offset = 0;
+   blit->src_pitch = src->pitch;
+   blit->dst_bo = i810_cmdbuf_add_bo(&imesa->cmdbuf, dst->bo,
+				     I810_SUBMIT_BO_WRITE);
+   blit->dst_offset = 0;
+   blit->dst_pitch = dst->pitch;
+   blit->cpp = dst->cpp;
+   blit->src_x = srcx;
+   blit->src_y = srcy;
+   blit->dst_x = dstx;
+   blit->dst_y = dsty;
+   blit->width = width;
+   blit->height = height;
+   return GL_TRUE;
+}
+
+static GLboolean
+i810ClearBuffer( i810ContextPtr imesa, struct i810_renderbuffer *rb,
+		 GLint x, GLint y, GLint w, GLint h, GLuint value )
+{
+   struct drm_i810_pkt_clear *clear;
+
+   if (!rb->bo || rb->cpp != 2 || !rb->pitch ||
+       rb->base.Base.Width * 2 > rb->pitch)
+      return GL_FALSE;
+
+   if (!i810ReserveBatch(imesa, &rb->bo, 1, 1 + sizeof(*clear) / 4))
+      return GL_FALSE;
+
+   clear = (struct drm_i810_pkt_clear *)
+      i810_cmdbuf_packet(&imesa->cmdbuf, I810_PKT_CLEAR, sizeof(*clear) / 4);
+   if (!clear)
+      return GL_FALSE;
+
+   clear->bo = i810_cmdbuf_add_bo(&imesa->cmdbuf, rb->bo,
+				  I810_SUBMIT_BO_WRITE);
+   clear->offset = 0;
+   clear->pitch = rb->pitch;
+   clear->x = x;
+   clear->y = y;
+   clear->width = w;
+   clear->height = h;
+   clear->value = value;
+   return GL_TRUE;
+}
+
+/* ================================================================
+ * Buffer clear
+ */
+
+static void
+i810Clear( struct gl_context *ctx, GLbitfield mask )
 {
    i810ContextPtr imesa = I810_CONTEXT( ctx );
-   __DRIdrawable *dPriv = imesa->driDrawable;
-   const GLuint colorMask = *((GLuint *) &ctx->Color.ColorMask[0]);
-   drmI810Clear clear;
-   unsigned int i;
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   GLint cx, cy, cw, ch;
+   GLuint i;
 
-   clear.flags = 0;
-   clear.clear_color = imesa->ClearColor;
-   clear.clear_depth = (GLuint) (ctx->Depth.Clear * DEPTH_SCALE);
+   i810PrepareRender( imesa );
+   FLUSH_BATCH( imesa );
 
-   I810_FIREVERTICES( imesa );
-	
-   if ((mask & BUFFER_BIT_FRONT_LEFT) && colorMask == ~0U) {
-      clear.flags |= I810_FRONT;
-      mask &= ~BUFFER_BIT_FRONT_LEFT;
+   if (!_mesa_is_winsys_fbo(fb) || (imesa->Fallback & I810_FALLBACK_DISABLE)) {
+      _swrast_Clear( ctx, mask );
+      return;
    }
 
-   if ((mask & BUFFER_BIT_BACK_LEFT) && colorMask == ~0U) {
-      clear.flags |= I810_BACK;
-      mask &= ~BUFFER_BIT_BACK_LEFT;
-   }
+   cx = fb->_Xmin;
+   cy = fb->_Ymin;
+   cw = fb->_Xmax - cx;
+   ch = fb->_Ymax - cy;
+   if (cw <= 0 || ch <= 0)
+      return;
 
-   if (mask & BUFFER_BIT_DEPTH) {
-      if (ctx->Depth.Mask) 
-	 clear.flags |= I810_DEPTH;
-      mask &= ~BUFFER_BIT_DEPTH;
-   }
+   /* Flip top to bottom */
+   cy = fb->Height - cy - ch;
 
-   if (clear.flags) {
-      GLint cx, cy, cw, ch;
+   /* The blitter writes all bits, only full color masks are done here */
+   for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
+      gl_buffer_index idx = fb->_ColorDrawBufferIndexes[i];
+      struct gl_renderbuffer *rb = fb->_ColorDrawBuffers[i];
+      const GLfloat *c = ctx->Color.ClearColor.f;
+      GLubyte ub[3];
 
-      LOCK_HARDWARE( imesa );
+      if (idx == BUFFER_NONE || !rb || !(mask & BITFIELD_BIT(idx)))
+	 continue;
 
-      /* compute region after locking: */
-      cx = ctx->DrawBuffer->_Xmin;
-      cy = ctx->DrawBuffer->_Ymin;
-      cw = ctx->DrawBuffer->_Xmax - cx;
-      ch = ctx->DrawBuffer->_Ymax - cy;
+      if ((GET_COLORMASK(ctx->Color.ColorMask, i) & 0x7) != 0x7)
+	 continue;
 
-      /* flip top to bottom */
-      cy = dPriv->h-cy-ch;
-      cx += imesa->drawX;
-      cy += imesa->drawY;
+      UNCLAMPED_FLOAT_TO_UBYTE(ub[0], c[0]);
+      UNCLAMPED_FLOAT_TO_UBYTE(ub[1], c[1]);
+      UNCLAMPED_FLOAT_TO_UBYTE(ub[2], c[2]);
 
-      for (i = 0 ; i < imesa->numClipRects ; ) 
-      { 	 
-	 unsigned int nr = MIN2(i + I810_NR_SAREA_CLIPRECTS, imesa->numClipRects);
-	 drm_clip_rect_t *box = imesa->pClipRects;	 
-	 drm_clip_rect_t *b = (drm_clip_rect_t *)imesa->sarea->boxes;
-	 int n = 0;
-
-	 if (cw != dPriv->w || ch != dPriv->h) {
-            /* clear sub region */
-	    for ( ; i < nr ; i++) {
-	       GLint x = box[i].x1;
-	       GLint y = box[i].y1;
-	       GLint w = box[i].x2 - x;
-	       GLint h = box[i].y2 - y;
-
-	       if (x < cx) w -= cx - x, x = cx; 
-	       if (y < cy) h -= cy - y, y = cy;
-	       if (x + w > cx + cw) w = cx + cw - x;
-	       if (y + h > cy + ch) h = cy + ch - y;
-	       if (w <= 0) continue;
-	       if (h <= 0) continue;
-
-	       b->x1 = x;
-	       b->y1 = y;
-	       b->x2 = x + w;
-	       b->y2 = y + h;
-	       b++;
-	       n++;
-	    }
-	 } else {
-            /* clear whole buffer */
-	    for ( ; i < nr ; i++) {
-	       *b++ = box[i];
-	       n++;
-	    }
-	 }
-
-	 imesa->sarea->nbox = n;
-         drmCommandWrite(imesa->driFd, DRM_I810_CLEAR,
-                         &clear, sizeof(drmI810Clear));
+      if (i810ClearBuffer(imesa, i810_renderbuffer(rb), cx, cy, cw, ch,
+			  PACK_COLOR_565(ub[0], ub[1], ub[2]))) {
+	 mask &= ~BITFIELD_BIT(idx);
+	 if (idx == BUFFER_FRONT_LEFT)
+	    imesa->front_buffer_dirty = GL_TRUE;
       }
-
-      UNLOCK_HARDWARE( imesa );
-      imesa->upload_cliprects = GL_TRUE;
    }
 
-   if (mask) 
+   if ((mask & BUFFER_BIT_DEPTH) && imesa->depth_rb) {
+      if (!ctx->Depth.Mask ||
+	  i810ClearBuffer(imesa, imesa->depth_rb, cx, cy, cw, ch,
+			  (GLuint) (ctx->Depth.Clear * 0xffff)))
+	 mask &= ~BUFFER_BIT_DEPTH;
+   }
+
+   if (mask)
       _swrast_Clear( ctx, mask );
 }
 
-
-
-
-/*
- * Copy the back buffer to the front buffer. 
- */
-void i810CopyBuffer( const __DRIdrawable *dPriv ) 
+static void
+i810Finish( struct gl_context *ctx )
 {
-   i810ContextPtr imesa;
-   drm_clip_rect_t *pbox;
-   int nbox, i, tmp;
+   i810ContextPtr imesa = I810_CONTEXT(ctx);
 
-   assert(dPriv);
-   assert(dPriv->driContextPriv);
-   assert(dPriv->driContextPriv->driverPrivate);
+   ctx->Driver.Flush(ctx, 0);
 
-   imesa = (i810ContextPtr) dPriv->driContextPriv->driverPrivate;
-
-   I810_FIREVERTICES( imesa );
-   LOCK_HARDWARE( imesa );
-   
-   pbox = (drm_clip_rect_t *)dPriv->pClipRects;
-   nbox = dPriv->numClipRects;
-
-   for (i = 0 ; i < nbox ; )
-   {
-      int nr = MIN2(i + I810_NR_SAREA_CLIPRECTS, dPriv->numClipRects);
-      drm_clip_rect_t *b = (drm_clip_rect_t *)imesa->sarea->boxes;
-
-      imesa->sarea->nbox = nr - i;
-
-      for ( ; i < nr ; i++) 
-	 *b++ = pbox[i];
-
-      drmCommandNone(imesa->driFd, DRM_I810_SWAP);
-   }
-
-   tmp = GET_ENQUEUE_AGE(imesa);
-   UNLOCK_HARDWARE( imesa );
-
-   /* multiarb will suck the life out of the server without this throttle:
-    */
-   if (GET_DISPATCH_AGE(imesa) < imesa->lastSwap) {
-      i810WaitAge(imesa, imesa->lastSwap);
-   }
-
-   imesa->lastSwap = tmp;
-   imesa->upload_cliprects = GL_TRUE;
+   if (imesa->sync_bo)
+      i810_bo_wait(imesa->sync_bo, 0);
 }
 
-
-/*
- * XXX implement when full-screen extension is done.
- */
-void i810PageFlip( const __DRIdrawable *dPriv ) 
+static void
+i810Flush( struct gl_context *ctx, unsigned gallium_flush_flags )
 {
-  i810ContextPtr imesa;
-  int tmp, ret;
+   i810ContextPtr imesa = I810_CONTEXT(ctx);
+   __DRIcontext *driContext = imesa->driContext;
 
-  assert(dPriv);
-  assert(dPriv->driContextPriv);
-  assert(dPriv->driContextPriv->driverPrivate);
-    
-  imesa = (i810ContextPtr) dPriv->driContextPriv->driverPrivate;
+   i810FlushCmdBuf( imesa );
 
-  I810_FIREVERTICES( imesa );
-  LOCK_HARDWARE( imesa );
-  
-  if (dPriv->pClipRects) {
-     memcpy(&(imesa->sarea->boxes[0]), &(dPriv->pClipRects[0]),
-            sizeof(drm_clip_rect_t));
-     imesa->sarea->nbox = 1;
-  }
-  ret = drmCommandNone(imesa->driFd, DRM_I810_FLIP);
-  if (ret) {
-    fprintf(stderr, "%s: %d\n", __FUNCTION__, ret);
-    UNLOCK_HARDWARE( imesa );
-    exit(1);
-  }
+   /* Teardown binds the context without a drawable */
+   if (imesa->front_buffer_dirty && ctx->DrawBuffer &&
+       _mesa_is_winsys_fbo(ctx->DrawBuffer)) {
+      __DRIscreen *const screen = imesa->i810Screen->driScrnPriv;
 
-  tmp = GET_ENQUEUE_AGE(imesa);
-  UNLOCK_HARDWARE( imesa );
-  
-   /* multiarb will suck the life out of the server without this throttle:
-    */
-  if (GET_DISPATCH_AGE(imesa) < imesa->lastSwap) {
-    i810WaitAge(imesa, imesa->lastSwap);
-   }
-
-  /*  i810SetDrawBuffer( imesa->glCtx, imesa->glCtx->Color.DriverDrawBuffer );*/
-  i810DrawBuffer( imesa->glCtx, imesa->glCtx->Color.DrawBuffer[0] );
-  imesa->upload_cliprects = GL_TRUE;
-  imesa->lastSwap = tmp;
-  return;
-}
-
-
-/* This waits for *everybody* to finish rendering -- overkill.
- */
-void i810DmaFinish( i810ContextPtr imesa  ) 
-{
-   I810_FIREVERTICES( imesa );
-
-   LOCK_HARDWARE( imesa );
-   i810RegetLockQuiescent( imesa );
-   UNLOCK_HARDWARE( imesa );
-}
-
-
-void i810RegetLockQuiescent( i810ContextPtr imesa  ) 
-{
-   drmUnlock(imesa->driFd, imesa->hHWContext);
-   i810GetLock( imesa, DRM_LOCK_QUIESCENT ); 
-}
-
-void i810WaitAgeLocked( i810ContextPtr imesa, int age  ) 
-{
-   int i = 0, j;
-
-   while (++i < 5000) {
-      drmCommandNone(imesa->driFd, DRM_I810_GETAGE);
-      if (GET_DISPATCH_AGE(imesa) >= age)
-	 return;
-      for (j = 0 ; j < 1000 ; j++)
-	 ;
-   }
-
-   drmCommandNone(imesa->driFd, DRM_I810_FLUSH);
-}
-
-
-void i810WaitAge( i810ContextPtr imesa, int age  ) 
-{
-   int i = 0, j;
-
-   while (++i < 5000) {
-      drmCommandNone(imesa->driFd, DRM_I810_GETAGE);
-      if (GET_DISPATCH_AGE(imesa) >= age)
-	 return;
-      for (j = 0 ; j < 1000 ; j++)
-	 ;
-   }
-
-   i = 0;
-   while (++i < 1000) {
-      drmCommandNone(imesa->driFd, DRM_I810_GETAGE);
-      if (GET_DISPATCH_AGE(imesa) >= age)
-	 return;
-      usleep(1000);
-   }
-
-   LOCK_HARDWARE(imesa);
-   drmCommandNone(imesa->driFd, DRM_I810_FLUSH);
-   UNLOCK_HARDWARE(imesa);
-}
-
-
-
-
-static int intersect_rect( drm_clip_rect_t *out,
-                           drm_clip_rect_t *a,
-                           drm_clip_rect_t *b )
-{
-   *out = *a;
-   if (b->x1 > out->x1) out->x1 = b->x1;
-   if (b->x2 < out->x2) out->x2 = b->x2;
-   if (out->x1 >= out->x2) return 0;
-
-   if (b->y1 > out->y1) out->y1 = b->y1;
-   if (b->y2 < out->y2) out->y2 = b->y2;
-   if (out->y1 >= out->y2) return 0;
-   return 1;
-}
-
-
-static void emit_state( i810ContextPtr imesa )
-{
-   GLuint dirty = imesa->dirty;   
-   I810SAREAPtr sarea = imesa->sarea;
-
-   if (dirty & I810_UPLOAD_BUFFERS) {
-      memcpy( sarea->BufferState, imesa->BufferSetup, 
-	      sizeof(imesa->BufferSetup) );
-   }	 
-
-   if (dirty & I810_UPLOAD_CTX) {
-      memcpy( sarea->ContextState, imesa->Setup, 
-	      sizeof(imesa->Setup) );
-   }
-
-   if (dirty & I810_UPLOAD_TEX0) {
-      memcpy(sarea->TexState[0], 
-	     imesa->CurrentTexObj[0]->Setup,
-	     sizeof(imesa->CurrentTexObj[0]->Setup));
-   }
-
-   if (dirty & I810_UPLOAD_TEX1) {
-      GLuint *setup = sarea->TexState[1];
-
-      memcpy( setup,
-	      imesa->CurrentTexObj[1]->Setup,
-	      sizeof(imesa->CurrentTexObj[1]->Setup));
-
-      /* Need this for the case where both units are bound to the same
-       * texobj.  
-       */
-      setup[I810_TEXREG_MI1] ^= (MI1_MAP_0 ^ MI1_MAP_1);
-      setup[I810_TEXREG_MLC] ^= (MLC_MAP_0 ^ MLC_MAP_1);
-      setup[I810_TEXREG_MLL] ^= (MLL_MAP_0 ^ MLL_MAP_1);
-      setup[I810_TEXREG_MCS] ^= (MCS_COORD_0 ^ MCS_COORD_1);
-      setup[I810_TEXREG_MF]  ^= (MF_MAP_0 ^ MF_MAP_1);
-   }
-    
-   sarea->dirty = dirty;
-   imesa->dirty = 0;
-}
-
-
-static void age_imesa( i810ContextPtr imesa, int age )
-{
-   if (imesa->CurrentTexObj[0]) imesa->CurrentTexObj[0]->base.timestamp = age;
-   if (imesa->CurrentTexObj[1]) imesa->CurrentTexObj[1]->base.timestamp = age;
-}
-
-
-void i810FlushPrimsLocked( i810ContextPtr imesa )
-{
-   drm_clip_rect_t *pbox = imesa->pClipRects;
-   int nbox = imesa->numClipRects;
-   drmBufPtr buffer = imesa->vertex_buffer;
-   I810SAREAPtr sarea = imesa->sarea;
-   drmI810Vertex vertex;
-   int i;
-	  
-   if (I810_DEBUG & DEBUG_STATE)
-      i810PrintDirty( __FUNCTION__, imesa->dirty );
-   
-   if (imesa->dirty)
-      emit_state( imesa );
-
-   vertex.idx = buffer->idx;
-   vertex.used = imesa->vertex_low;
-   vertex.discard = 0;
-   sarea->vertex_prim = imesa->hw_primitive;
-
-   if (!nbox) {
-      vertex.used = 0;
-   }
-   else if (nbox > I810_NR_SAREA_CLIPRECTS) {      
-      imesa->upload_cliprects = GL_TRUE;
-   }
-
-   if (!nbox || !imesa->upload_cliprects) 
-   {
-      if (nbox == 1) 
-	 sarea->nbox = 0;
-      else
-	 sarea->nbox = nbox;
-
-      vertex.discard = 1;	
-      drmCommandWrite(imesa->driFd, DRM_I810_VERTEX,
-                      &vertex, sizeof(drmI810Vertex));
-      age_imesa(imesa, sarea->last_enqueue);
-   }  
-   else 
-   {
-      for (i = 0 ; i < nbox ; )
-      {
-	 int nr = MIN2(i + I810_NR_SAREA_CLIPRECTS, nbox);
-	 drm_clip_rect_t *b = (drm_clip_rect_t *)sarea->boxes;
-
-	 if (imesa->scissor) {
-	    sarea->nbox = 0;
-	 
-	    for ( ; i < nr ; i++) {
-	       b->x1 = pbox[i].x1 - imesa->drawX;
-	       b->y1 = pbox[i].y1 - imesa->drawY;
-	       b->x2 = pbox[i].x2 - imesa->drawX;
-	       b->y2 = pbox[i].y2 - imesa->drawY;
-
-	       if (intersect_rect(b, b, &imesa->scissor_rect)) {
-		  sarea->nbox++;
-		  b++;
-	       }
-	    }
-
-	    /* Culled?
-	     */
-	    if (!sarea->nbox) {
-	       if (nr < nbox) continue;
-	       vertex.used = 0;
-	    }
-	 } else {
-	    sarea->nbox = nr - i;
-	    for ( ; i < nr ; i++, b++) {
-	       b->x1 = pbox[i].x1 - imesa->drawX;
-	       b->y1 = pbox[i].y1 - imesa->drawY;
-	       b->x2 = pbox[i].x2 - imesa->drawX;
-	       b->y2 = pbox[i].y2 - imesa->drawY;
-	    }
-	 }
-	 
-	 /* Finished with the buffer?
+      if (screen->dri2.loader && screen->dri2.loader->base.version >= 2 &&
+	  screen->dri2.loader->flushFrontBuffer &&
+	  driContext->driDrawablePriv &&
+	  driContext->driDrawablePriv->loaderPrivate) {
+	 /* The loader flushes this context again while copying, rendering
+	  * to the front buffer sets the flag again
 	  */
-	 if (nr == nbox) 
-	    vertex.discard = 1;
-
-	 drmCommandWrite(imesa->driFd, DRM_I810_VERTEX,
-                         &vertex, sizeof(drmI810Vertex));
-	 age_imesa(imesa, imesa->sarea->last_enqueue);
+	 imesa->front_buffer_dirty = GL_FALSE;
+	 (*screen->dri2.loader->flushFrontBuffer)(driContext->driDrawablePriv,
+		       driContext->driDrawablePriv->loaderPrivate);
       }
    }
-
-   /* Reset imesa vars:
-    */
-   imesa->vertex_buffer = 0;
-   imesa->vertex_addr = 0;
-   imesa->vertex_low = 0;
-   imesa->vertex_high = 0;
-   imesa->vertex_last_prim = 0;
-   imesa->dirty = 0;
-   imesa->upload_cliprects = GL_FALSE;
 }
 
-void i810FlushPrimsGetBuffer( i810ContextPtr imesa )
+/**
+ * CopyPixels with the blitter, without zoom, pixel transfer or per
+ * fragment operations.
+ */
+static GLboolean
+i810TryCopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
+		   GLsizei width, GLsizei height,
+		   GLint dstx, GLint dsty, GLenum type )
 {
-   LOCK_HARDWARE(imesa);
+   i810ContextPtr imesa = I810_CONTEXT(ctx);
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct gl_framebuffer *read_fb = ctx->ReadBuffer;
+   struct i810_renderbuffer *src, *dst;
+   GLint orig_dstx, orig_dsty, orig_srcx, orig_srcy;
 
-   if (imesa->vertex_buffer) 
-      i810FlushPrimsLocked( imesa );      
+   if (type != GL_COLOR ||
+       !_mesa_is_winsys_fbo(fb) || !_mesa_is_winsys_fbo(read_fb) ||
+       fb->_NumColorDrawBuffers != 1 || !fb->_ColorDrawBuffers[0] ||
+       !read_fb->_ColorReadBuffer ||
+       ctx->_ImageTransferState ||
+       ctx->Depth.Test || _mesa_stencil_is_enabled(ctx) ||
+       ctx->Fog.Enabled || ctx->Texture._MaxEnabledTexImageUnit != -1 ||
+       ctx->Color.AlphaEnabled || ctx->Color.BlendEnabled ||
+       ctx->Color.ColorLogicOpEnabled ||
+       (GET_COLORMASK(ctx->Color.ColorMask, 0) & 0x7) != 0x7 ||
+       ctx->Pixel.ZoomX != 1.0F || ctx->Pixel.ZoomY != 1.0F)
+      return GL_FALSE;
 
-   imesa->vertex_buffer = i810_get_buffer_ioctl( imesa );
-   imesa->vertex_high = imesa->vertex_buffer->total;
-   imesa->vertex_addr = (char *)imesa->vertex_buffer->address;
-   imesa->vertex_low = 4;	/* leave room for instruction header */
-   imesa->vertex_last_prim = imesa->vertex_low;
-   UNLOCK_HARDWARE(imesa);
+   dst = i810_renderbuffer(fb->_ColorDrawBuffers[0]);
+   src = i810_renderbuffer(read_fb->_ColorReadBuffer);
+   if (!src->bo || !dst->bo)
+      return GL_FALSE;
+
+   i810PrepareRender( imesa );
+   _mesa_update_state( ctx );
+
+   /* Clip to destination buffer. */
+   orig_dstx = dstx;
+   orig_dsty = dsty;
+   if (!_mesa_clip_to_region(fb->_Xmin, fb->_Ymin, fb->_Xmax, fb->_Ymax,
+			     &dstx, &dsty, &width, &height))
+      return GL_TRUE;
+   srcx += dstx - orig_dstx;
+   srcy += dsty - orig_dsty;
+
+   /* Clip to source buffer. */
+   orig_srcx = srcx;
+   orig_srcy = srcy;
+   if (!_mesa_clip_to_region(0, 0, read_fb->Width, read_fb->Height,
+			     &srcx, &srcy, &width, &height))
+      return GL_TRUE;
+   dstx += srcx - orig_srcx;
+   dsty += srcy - orig_srcy;
+
+   /* Window system buffers are stored top to bottom */
+   if (!i810Blit( imesa, src, srcx, read_fb->Height - srcy - height,
+		  dst, dstx, fb->Height - dsty - height, width, height ))
+      return GL_FALSE;
+
+   if (_mesa_is_front_buffer_drawing(fb))
+      imesa->front_buffer_dirty = GL_TRUE;
+
+   return GL_TRUE;
 }
 
-
-void i810FlushPrims( i810ContextPtr imesa ) 
+static void
+i810CopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
+		GLsizei width, GLsizei height,
+		GLint dstx, GLint dsty, GLenum type )
 {
-   if (imesa->vertex_buffer) {
-      LOCK_HARDWARE( imesa );
-      i810FlushPrimsLocked( imesa );
-      UNLOCK_HARDWARE( imesa );
-   }
-}
-
-
-
-int i810_check_copy(int fd)
-{
-   return(drmCommandNone(fd, DRM_I810_DOCOPY));
-}
-
-static void i810Flush( struct gl_context *ctx )
-{
-   i810ContextPtr imesa = I810_CONTEXT( ctx );
-   I810_FIREVERTICES( imesa );
-}
-
-static void i810Finish( struct gl_context *ctx  ) 
-{
-   i810ContextPtr imesa = I810_CONTEXT( ctx );
-   i810DmaFinish( imesa );
+   if (!i810TryCopyPixels( ctx, srcx, srcy, width, height, dstx, dsty, type ))
+      _swrast_CopyPixels( ctx, srcx, srcy, width, height, dstx, dsty, type );
 }
 
 void i810InitIoctlFuncs( struct dd_function_table *functions )
 {
-   functions->Flush = i810Flush;
    functions->Clear = i810Clear;
+   functions->Flush = i810Flush;
    functions->Finish = i810Finish;
+   functions->CopyPixels = i810CopyPixels;
 }

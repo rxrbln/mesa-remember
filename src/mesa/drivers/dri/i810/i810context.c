@@ -1,6 +1,7 @@
 /**************************************************************************
 
 Copyright 1998-1999 Precision Insight, Inc., Cedar Park, Texas.
+Copyright (C) 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,25 +32,31 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  *
  */
 
+#include <stdlib.h>
+#include <string.h>
 
 #include "main/glheader.h"
+#include "main/api_exec.h"
 #include "main/context.h"
-#include "main/simple_list.h"
-#include "main/imports.h"
+#include "main/extensions.h"
+#include "main/fbobject.h"
+#include "main/framebuffer.h"
 #include "main/points.h"
+#include "main/state.h"
+#include "main/version.h"
+#include "main/vtxfmt.h"
+#include "util/u_memory.h"
+#include "util/debug.h"
 
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
 #include "vbo/vbo.h"
 
-#include "tnl/t_pipeline.h"
-
 #include "drivers/common/driverfuncs.h"
+#include "drivers/common/meta.h"
 
-#include "i810screen.h"
-#include "i810_dri.h"
-
+#include "i810context.h"
 #include "i810state.h"
 #include "i810tex.h"
 #include "i810span.h"
@@ -57,201 +64,107 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "i810vb.h"
 #include "i810ioctl.h"
 
-#include "drirenderbuffer.h"
 #include "utils.h"
 
 #ifndef I810_DEBUG
 int I810_DEBUG = (0);
 #endif
 
-PUBLIC const char __driConfigOptions[] = { 0 };
-const GLuint __driNConfigOptions = 0;
-
-static const GLubyte *i810GetString( struct gl_context *ctx, GLenum name )
+static const struct debug_control debug_control[] =
 {
-   static char buffer[128];
-
-   switch (name) {
-   case GL_VENDOR:
-      return (GLubyte *)"Keith Whitwell";
-   case GL_RENDERER: {
-      i810ContextPtr imesa = I810_CONTEXT(ctx);
-      const char * chipset;
-      
-      switch (imesa->i810Screen->deviceID) {
-      case PCI_CHIP_I810:       chipset = "i810"; break;
-      case PCI_CHIP_I810_DC100: chipset = "i810 DC-100"; break;
-      case PCI_CHIP_I810_E:     chipset = "i810E"; break;
-      case PCI_CHIP_I815:       chipset = "i815"; break;
-      default:                  chipset = "Unknown i810-class Chipset"; break;
-      }
-
-      (void) driGetRendererString( buffer, chipset, 0 );
-      return (GLubyte *) buffer;
-   }
-   default:
-      return 0;
-   }
-}
-
-static void i810BufferSize(struct gl_framebuffer *buffer, GLuint *width, GLuint *height)
-{
-   GET_CURRENT_CONTEXT(ctx);
-   i810ContextPtr imesa = I810_CONTEXT(ctx);
-
-   /* Need to lock to make sure the driDrawable is uptodate.  This
-    * information is used to resize Mesa's software buffers, so it has
-    * to be correct.
-    */
-   LOCK_HARDWARE(imesa);
-   *width = imesa->driDrawable->w;
-   *height = imesa->driDrawable->h;
-   UNLOCK_HARDWARE(imesa);
-}
-
-/* Extension strings exported by the i810 driver.
- */
-static const struct dri_extension card_extensions[] =
-{
-    { "GL_ARB_multitexture",               NULL },
-    { "GL_ARB_texture_env_add",            NULL },
-    { "GL_ARB_texture_env_combine",        NULL },
-    { "GL_ARB_texture_env_crossbar",       NULL },
-    { "GL_ARB_texture_mirrored_repeat",    NULL },
-    { "GL_EXT_stencil_wrap",               NULL },
-    { "GL_EXT_texture_edge_clamp",         NULL },
-    { "GL_EXT_texture_env_combine",        NULL },
-    { "GL_EXT_texture_lod_bias",           NULL },
-    { "GL_EXT_texture_rectangle",          NULL },
-    { "GL_MESA_ycbcr_texture",             NULL },
-    { "GL_NV_blend_square",                NULL },
-    { NULL,                                NULL }
-};
-
-extern const struct tnl_pipeline_stage _i810_render_stage;
-
-static const struct tnl_pipeline_stage *i810_pipeline[] = {
-   &_tnl_vertex_transform_stage,
-   &_tnl_normal_transform_stage,
-   &_tnl_lighting_stage,
-   &_tnl_fog_coordinate_stage,
-   &_tnl_texgen_stage,
-   &_tnl_texture_transform_stage,
-				/* REMOVE: point attenuation stage */
-#if 1
-   &_i810_render_stage,		/* ADD: unclipped rastersetup-to-dma */
-#endif
-   &_tnl_render_stage,
-   0,
-};
-
-static const struct dri_debug_control debug_control[] =
-{
-    { "fall",  DEBUG_FALLBACKS },
-    { "tex",   DEBUG_TEXTURE },
-    { "ioctl", DEBUG_IOCTL },
-    { "prim",  DEBUG_PRIMS },
-    { "vert",  DEBUG_VERTS },
-    { "state", DEBUG_STATE },
-    { "verb",  DEBUG_VERBOSE },
-    { "dri",   DEBUG_DRI },
-    { "dma",   DEBUG_DMA },
-    { "san",   DEBUG_SANITY },
-    { "sync",  DEBUG_SYNC },
-    { "sleep", DEBUG_SLEEP },
+    { "fall",   DEBUG_FALLBACKS },
+    { "tex",    DEBUG_TEXTURE },
+    { "ioctl",  DEBUG_IOCTL },
+    { "prim",   DEBUG_PRIMS },
+    { "vert",   DEBUG_VERTS },
+    { "state",  DEBUG_STATE },
+    { "verb",   DEBUG_VERBOSE },
+    { "dri",    DEBUG_DRI },
+    { "sync",   DEBUG_SYNC },
+    { "nowait", DEBUG_NOWAIT },
     { NULL,    0 }
 };
 
 GLboolean
 i810CreateContext( gl_api api,
 		   const struct gl_config *mesaVis,
-                   __DRIcontext *driContextPriv,
-                   void *sharedContextPrivate )
+		   __DRIcontext *driContextPriv,
+		   const struct __DriverContextConfig *ctx_config,
+		   unsigned *error,
+		   void *sharedContextPrivate )
 {
    struct gl_context *ctx, *shareCtx;
    i810ContextPtr imesa;
    __DRIscreen *sPriv = driContextPriv->driScreenPriv;
-   i810ScreenPrivate *i810Screen = (i810ScreenPrivate *)sPriv->private;
-   I810SAREAPtr saPriv = (I810SAREAPtr)
-      (((GLubyte *)sPriv->pSAREA) + i810Screen->sarea_priv_offset);
+   i810ScreenPrivate *i810Screen = (i810ScreenPrivate *) sPriv->driverPrivate;
    struct dd_function_table functions;
 
-   /* Allocate i810 context */
-   imesa = (i810ContextPtr) CALLOC_STRUCT(i810_context_t);
-   if (!imesa) {
+#if DO_DEBUG
+   I810_DEBUG = parse_debug_string( getenv( "I810_DEBUG" ), debug_control );
+#endif
+
+   if (ctx_config->flags & ~(__DRI_CTX_FLAG_DEBUG | __DRI_CTX_FLAG_NO_ERROR)) {
+      *error = __DRI_CTX_ERROR_UNKNOWN_FLAG;
       return GL_FALSE;
    }
 
-   driContextPriv->driverPrivate = imesa;
+   if (ctx_config->attribute_mask) {
+      *error = __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE;
+      return GL_FALSE;
+   }
+
+   imesa = align_calloc( sizeof(*imesa), 16 );
+   if (!imesa) {
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
+      return GL_FALSE;
+   }
 
    imesa->i810Screen = i810Screen;
-   imesa->driScreen = sPriv;
-   imesa->sarea = saPriv;
-   imesa->glBuffer = NULL;
+   imesa->driContext = driContextPriv;
+
+   driParseConfigFiles( &imesa->optionCache, &i810Screen->optionCache,
+			sPriv->myNum, "i810", NULL, NULL, NULL, 0, NULL, 0 );
 
    /* Init default driver functions then plug in our I810-specific functions
     * (the texture functions are especially important)
     */
    _mesa_init_driver_functions( &functions );
+   _tnl_init_driver_draw_function( &functions );
    i810InitIoctlFuncs( &functions );
    i810InitTextureFuncs( &functions );
+   i810InitRenderbufferFuncs( &functions );
 
-
-   /* Allocate the Mesa context */
    if (sharedContextPrivate)
-      shareCtx = ((i810ContextPtr) sharedContextPrivate)->glCtx;
+      shareCtx = &((i810ContextPtr) sharedContextPrivate)->glCtx;
    else
       shareCtx = NULL;
-   imesa->glCtx = _mesa_create_context(API_OPENGL, mesaVis, shareCtx,
-                                       &functions, (void*) imesa);
-   if (!imesa->glCtx) {
-      FREE(imesa);
+
+   if (!_mesa_initialize_context( &imesa->glCtx, api, mesaVis, shareCtx,
+				  &functions )) {
+      driDestroyOptionCache( &imesa->optionCache );
+      align_free( imesa );
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
       return GL_FALSE;
    }
 
-   (void) memset( imesa->texture_heaps, 0, sizeof( imesa->texture_heaps ) );
-   make_empty_list( & imesa->swapped );
-   
-   imesa->nr_heaps = 1;
-   imesa->texture_heaps[0] = driCreateTextureHeap( 0, imesa,
-	    i810Screen->textureSize,
-	    12,
-	    I810_NR_TEX_REGIONS,
-	    imesa->sarea->texList,
-	    (unsigned *) & imesa->sarea->texAge, /* XXX we shouldn't cast! */
-	    & imesa->swapped,
-	    sizeof( struct i810_texture_object_t ),
-	    (destroy_texture_object_t *) i810DestroyTexObj );
+   ctx = &imesa->glCtx;
+   driContextPriv->driverPrivate = imesa;
+   driContextSetFlags( ctx, ctx_config->flags );
 
+   _mesa_meta_init( ctx );
 
-
-   /* Set the maximum texture size small enough that we can guarentee
-    * that both texture units can bind a maximal texture and have them
-    * in memory at once.
+   /* Up to 1024x1024 texels with 11 mipmap levels, rectangles have 9 bit
+    * exact dimensions.
     */
-
-
-
-   ctx = imesa->glCtx;
    ctx->Const.MaxTextureUnits = 2;
-   ctx->Const.MaxTextureImageUnits = 2;
+   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 2;
    ctx->Const.MaxTextureCoordUnits = 2;
-
-
-   /* FIXME: driCalcualteMaxTextureLevels assumes that mipmaps are tightly
-    * FIXME: packed, but they're not in Intel graphics hardware.
-    */
-   driCalculateMaxTextureLevels( imesa->texture_heaps,
-				 imesa->nr_heaps,
-				 & ctx->Const,
-				 4,
-				 11, /* max 2D texture size is 2048x2048 */
-				 0,  /* 3D textures unsupported */
-				 0,  /* cube textures unsupported. */
-				 0,  /* texture rectangles unsupported. */
-				 12,
-				 GL_FALSE,
-				 0 );
+   ctx->Const.MaxCombinedTextureImageUnits = 2;
+   ctx->Const.MaxTextureSize = 1 << (I810_TEX_MAXLEVELS - 1);
+   ctx->Const.MaxTextureRectSize = 512;
+   ctx->Const.Max3DTextureLevels = 1;
+   ctx->Const.MaxCubeTextureLevels = 1;
+   ctx->Const.StripTextureBorder = GL_TRUE;
 
    ctx->Const.MinLineWidth = 1.0;
    ctx->Const.MinLineWidthAA = 1.0;
@@ -265,30 +178,17 @@ i810CreateContext( gl_api api,
    ctx->Const.MaxPointSizeAA = 3.0;
    ctx->Const.PointSizeGranularity = 1.0;
 
-   /* reinitialize the context point state.
-    * It depend on constants in __struct gl_contextRec::Const
-    */
-   _mesa_init_point(ctx);
+   ctx->Const.MaxDrawBuffers = 1;
+   ctx->Const.MaxColorAttachments = 1;
+   ctx->Const.MaxRenderbufferSize = 2048;
 
-   ctx->Driver.GetBufferSize = i810BufferSize;
-   ctx->Driver.GetString = i810GetString;
+   /* reinitialize the context point state, it depends on Const */
+   _mesa_init_point( ctx );
 
-   /* Who owns who?
-    */
-   ctx->DriverCtx = (void *) imesa;
-   imesa->glCtx = ctx;
-
-   /* Initialize the software rasterizer and helper modules.
-    */
    _swrast_CreateContext( ctx );
-   _vbo_CreateContext( ctx );
+   _vbo_CreateContext( ctx, false );
    _tnl_CreateContext( ctx );
    _swsetup_CreateContext( ctx );
-
-   /* Install the customized pipeline:
-    */
-   _tnl_destroy_pipeline( ctx );
-   _tnl_install_pipeline( ctx, i810_pipeline );
 
    /* Configure swrast and T&L to match hardware characteristics:
     */
@@ -297,274 +197,322 @@ i810CreateContext( gl_api api,
    _tnl_allow_pixel_fog( ctx, GL_FALSE );
    _tnl_allow_vertex_fog( ctx, GL_TRUE );
 
-   /* Dri stuff
-    */
-   imesa->hHWContext = driContextPriv->hHWContext;
-   imesa->driFd = sPriv->fd;
-   imesa->driHwLock = &sPriv->pSAREA->lock;
+   ctx->Extensions.ARB_texture_env_combine = true;
+   ctx->Extensions.ARB_texture_env_crossbar = true;
+   ctx->Extensions.MESA_ycbcr_texture = true;
+   ctx->Extensions.NV_texture_rectangle = true;
 
    imesa->stipple_in_hw = 1;
    imesa->RenderIndex = ~0;
-   imesa->dirty = I810_UPLOAD_CTX|I810_UPLOAD_BUFFERS;
-   imesa->upload_cliprects = GL_TRUE;
-
-   imesa->CurrentTexObj[0] = 0;
-   imesa->CurrentTexObj[1] = 0;
+   imesa->dirty = I810_UPLOAD_ALL;
+   imesa->CurrentTexObj[0] = NULL;
+   imesa->CurrentTexObj[1] = NULL;
 
    _math_matrix_ctr( &imesa->ViewportMatrix );
 
-   driInitExtensions( ctx, card_extensions, GL_TRUE );
-   /* XXX these should really go right after _mesa_init_driver_functions() */
    i810InitStateFuncs( ctx );
    i810InitTriFuncs( ctx );
    i810InitSpanFuncs( ctx );
    i810InitVB( ctx );
    i810InitState( ctx );
 
-#if DO_DEBUG
-   I810_DEBUG  = driParseDebugString( getenv( "I810_DEBUG" ),
-				      debug_control );
-   I810_DEBUG |= driParseDebugString( getenv( "INTEL_DEBUG" ),
-				      debug_control );
-#endif
+   i810_cmdbuf_init( &imesa->cmdbuf );
+   imesa->vert_total = i810Screen->vertex_max;
+   imesa->vert_used = 0;
+   imesa->vert_buf = malloc( imesa->vert_total );
+   imesa->sync_bo = i810_bo_create( &i810Screen->bom, 4096 );
+   if (!imesa->vert_buf || !imesa->sync_bo) {
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
+      goto fail;
+   }
 
+   if (driQueryOptionb( &imesa->optionCache, "no_rast" )) {
+      fprintf( stderr, "disabling 3D acceleration\n" );
+      FALLBACK( imesa, I810_FALLBACK_DISABLE, 1 );
+   }
+
+   _mesa_override_extensions( ctx );
+   _mesa_compute_version( ctx );
+   if (ctx->Version < ctx_config->major_version * 10 +
+		      ctx_config->minor_version) {
+      *error = __DRI_CTX_ERROR_BAD_VERSION;
+      goto fail;
+   }
+
+   /* Exec table initialization requires the version to be computed */
+   _mesa_initialize_dispatch_tables( ctx );
+   _mesa_initialize_vbo_vtxfmt( ctx );
+
+   *error = __DRI_CTX_ERROR_SUCCESS;
    return GL_TRUE;
+
+fail:
+   driContextPriv->driverPrivate = NULL;
+   _swsetup_DestroyContext( ctx );
+   _tnl_DestroyContext( ctx );
+   _vbo_DestroyContext( ctx );
+   _swrast_DestroyContext( ctx );
+   i810FreeVB( ctx );
+   _mesa_meta_free( ctx );
+   _mesa_free_context_data( ctx, true );
+   i810_bo_unref( imesa->sync_bo );
+   i810_cmdbuf_fini( &imesa->cmdbuf );
+   free( imesa->vert_buf );
+   driDestroyOptionCache( &imesa->optionCache );
+   align_free( imesa );
+   return GL_FALSE;
 }
 
 void
-i810DestroyContext(__DRIcontext *driContextPriv)
+i810DestroyContext( __DRIcontext *driContextPriv )
 {
    i810ContextPtr imesa = (i810ContextPtr) driContextPriv->driverPrivate;
-
-   assert(imesa); /* should never be null */
-   if (imesa) {
-      GLboolean   release_texture_heaps;
-
-
-      release_texture_heaps = (imesa->glCtx->Shared->RefCount == 1);
-      _swsetup_DestroyContext( imesa->glCtx );
-      _tnl_DestroyContext( imesa->glCtx );
-      _vbo_DestroyContext( imesa->glCtx );
-      _swrast_DestroyContext( imesa->glCtx );
-
-      i810FreeVB( imesa->glCtx );
-
-      /* free the Mesa context */
-      imesa->glCtx->DriverCtx = NULL;
-      _mesa_destroy_context(imesa->glCtx);
-      if ( release_texture_heaps ) {
- 	 /* This share group is about to go away, free our private
-          * texture object data.
-          */
-	 unsigned int i;
-
-         for ( i = 0 ; i < imesa->nr_heaps ; i++ ) {
-	    driDestroyTextureHeap( imesa->texture_heaps[ i ] );
-	    imesa->texture_heaps[ i ] = NULL;
-         }
-
-	 assert( is_empty_list( & imesa->swapped ) );
-      }
-
-      FREE(imesa);
-   }
-}
-
-
-void i810XMesaSetFrontClipRects( i810ContextPtr imesa )
-{
-   __DRIdrawable *dPriv = imesa->driDrawable;
-
-   imesa->numClipRects = dPriv->numClipRects;
-   imesa->pClipRects = dPriv->pClipRects;
-   imesa->drawX = dPriv->x;
-   imesa->drawY = dPriv->y;
-
-   i810EmitDrawingRectangle( imesa );
-   imesa->upload_cliprects = GL_TRUE;
-}
-
-
-void i810XMesaSetBackClipRects( i810ContextPtr imesa )
-{
-   __DRIdrawable *dPriv = imesa->driDrawable;
-
-   if (imesa->sarea->pf_enabled == 0 && dPriv->numBackClipRects == 0)
-   {
-      imesa->numClipRects = dPriv->numClipRects;
-      imesa->pClipRects = dPriv->pClipRects;
-      imesa->drawX = dPriv->x;
-      imesa->drawY = dPriv->y;
-   } else {
-      imesa->numClipRects = dPriv->numBackClipRects;
-      imesa->pClipRects = dPriv->pBackClipRects;
-      imesa->drawX = dPriv->backX;
-      imesa->drawY = dPriv->backY;
-   }
-
-   i810EmitDrawingRectangle( imesa );
-   imesa->upload_cliprects = GL_TRUE;
-}
-
-
-static void i810XMesaWindowMoved( i810ContextPtr imesa )
-{
-   /* Determine current color drawing buffer */
-   switch (imesa->glCtx->DrawBuffer->_ColorDrawBufferIndexes[0]) {
-   case BUFFER_FRONT_LEFT:
-      i810XMesaSetFrontClipRects( imesa );
-      break;
-   case BUFFER_BACK_LEFT:
-      i810XMesaSetBackClipRects( imesa );
-      break;
-   default:
-      /* glDrawBuffer(GL_NONE or GL_FRONT_AND_BACK): software fallback */
-      i810XMesaSetFrontClipRects( imesa );
-   }
-}
-
-
-GLboolean
-i810UnbindContext(__DRIcontext *driContextPriv)
-{
-   i810ContextPtr imesa = (i810ContextPtr) driContextPriv->driverPrivate;
-   if (imesa) {
-      imesa->dirty = I810_UPLOAD_CTX|I810_UPLOAD_BUFFERS;
-      if (imesa->CurrentTexObj[0]) imesa->dirty |= I810_UPLOAD_TEX0;
-      if (imesa->CurrentTexObj[1]) imesa->dirty |= I810_UPLOAD_TEX1;
-   }
-
-   return GL_TRUE;
-}
-
-
-GLboolean
-i810MakeCurrent(__DRIcontext *driContextPriv,
-                __DRIdrawable *driDrawPriv,
-                __DRIdrawable *driReadPriv)
-{
-   if (driContextPriv) {
-      i810ContextPtr imesa = (i810ContextPtr) driContextPriv->driverPrivate;
-
-      /* Shouldn't the readbuffer be stored also?
-       */
-      imesa->driDrawable = driDrawPriv;
-
-      _mesa_make_current(imesa->glCtx,
-                         (struct gl_framebuffer *) driDrawPriv->driverPrivate,
-                         (struct gl_framebuffer *) driReadPriv->driverPrivate);
-
-      /* Are these necessary?
-       */
-      i810XMesaWindowMoved( imesa );
-   }
-   else {
-      _mesa_make_current(NULL, NULL, NULL);
-   }
-
-   return GL_TRUE;
-}
-
-static void
-i810UpdatePageFlipping( i810ContextPtr imesa )
-{
-   struct gl_context *ctx = imesa->glCtx;
-   int front = 0;
-
-   /* Determine current color drawing buffer */
-   switch (ctx->DrawBuffer->_ColorDrawBufferIndexes[0]) {
-   case BUFFER_FRONT_LEFT:
-      front = 1;
-      break;
-   case BUFFER_BACK_LEFT:
-      front = 0;
-      break;
-   default:
-      return;
-   }
-
-   if ( imesa->sarea->pf_current_page == 1 ) 
-     front ^= 1;
-
-   driFlipRenderbuffers(ctx->WinSysDrawBuffer, front);
-   
-   if (front) {
-      imesa->BufferSetup[I810_DESTREG_DI1] = imesa->i810Screen->fbOffset | imesa->i810Screen->backPitchBits;
-   } else {
-      imesa->BufferSetup[I810_DESTREG_DI1] = imesa->i810Screen->backOffset | imesa->i810Screen->backPitchBits;
-   }
-
-   imesa->dirty |= I810_UPLOAD_BUFFERS;
-}
-
-void i810GetLock( i810ContextPtr imesa, GLuint flags )
-{
-   __DRIdrawable *dPriv = imesa->driDrawable;
-   __DRIscreen *sPriv = imesa->driScreen;
-   I810SAREAPtr sarea = imesa->sarea;
-   int me = imesa->hHWContext;
+   GET_CURRENT_CONTEXT(cur);
+   struct gl_context *ctx;
    unsigned i;
 
-   drmGetLock(imesa->driFd, imesa->hHWContext, flags);
+   assert(imesa); /* should never be null */
+   if (!imesa)
+      return;
 
-   /* If the window moved, may need to set a new cliprect now.
-    *
-    * NOTE: This releases and regains the hw lock, so all state
-    * checking must be done *after* this call:
-    */
-   DRI_VALIDATE_DRAWABLE_INFO(sPriv, dPriv);
+   ctx = &imesa->glCtx;
 
+   i810FlushCmdBuf( imesa );
 
-   /* If we lost context, need to dump all registers to hardware.
-    * Note that we don't care about 2d contexts, even if they perform
-    * accelerated commands, so the DRI locking in the X server is even
-    * more broken than usual.
-    */
-   if (sarea->ctxOwner != me) {
-      driUpdateFramebufferSize(imesa->glCtx, dPriv);
-      imesa->upload_cliprects = GL_TRUE;
-      imesa->dirty = I810_UPLOAD_CTX|I810_UPLOAD_BUFFERS;
-      if (imesa->CurrentTexObj[0]) imesa->dirty |= I810_UPLOAD_TEX0;
-      if (imesa->CurrentTexObj[1]) imesa->dirty |= I810_UPLOAD_TEX1;
-      sarea->ctxOwner = me;
-   }
+   _mesa_meta_free( ctx );
 
-   /* Shared texture managment - if another client has played with
-    * texture space, figure out which if any of our textures have been
-    * ejected, and update our global LRU.
-    */ 
-   for ( i = 0 ; i < imesa->nr_heaps ; i++ ) {
-      DRI_AGE_TEXTURES( imesa->texture_heaps[ i ] );
-   }
+   if (cur == ctx)
+      _mesa_make_current( NULL, NULL, NULL );
 
-   if (imesa->lastStamp != dPriv->lastStamp) {
-      i810UpdatePageFlipping( imesa );
-      i810XMesaWindowMoved( imesa );
-      imesa->lastStamp = dPriv->lastStamp;
-   }
+   _swsetup_DestroyContext( ctx );
+   _tnl_DestroyContext( ctx );
+   _vbo_DestroyContext( ctx );
+   _swrast_DestroyContext( ctx );
+
+   i810FreeVB( ctx );
+
+   _mesa_free_context_data( ctx, true );
+
+   i810_cmdbuf_fini( &imesa->cmdbuf );
+   i810_bo_unref( imesa->sync_bo );
+   for (i = 0; i < 2; i++)
+      i810_bo_unref( imesa->throttle_bo[i] );
+   free( imesa->vert_buf );
+
+   driDestroyOptionCache( &imesa->optionCache );
+
+   align_free( imesa );
+   driContextPriv->driverPrivate = NULL;
 }
 
 
+/**
+ * Fetch the color buffers from the window system and allocate a depth
+ * buffer with the pitch of the color buffers.
+ */
 void
-i810SwapBuffers( __DRIdrawable *dPriv )
+i810_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
 {
-   if (dPriv->driContextPriv && dPriv->driContextPriv->driverPrivate) {
-      i810ContextPtr imesa;
-      struct gl_context *ctx;
-      imesa = (i810ContextPtr) dPriv->driContextPriv->driverPrivate;
-      ctx = imesa->glCtx;
-      if (ctx->Visual.doubleBufferMode) {
-         _mesa_notifySwapBuffers( ctx );  /* flush pending rendering comands */
-         if ( imesa->sarea->pf_active ) {
-            i810PageFlip( dPriv );
-         } else {
-            i810CopyBuffer( dPriv );
-         }
+   __DRIscreen *screen = context->driScreenPriv;
+   i810ContextPtr imesa = (i810ContextPtr) context->driverPrivate;
+   i810ScreenPrivate *i810Screen = imesa->i810Screen;
+   struct i810_framebuffer *ifb = drawable->driverPrivate;
+   struct i810_renderbuffer *crb, *drb = ifb->depth_rb;
+   unsigned int attachments[2 * 2];
+   __DRIbuffer *buffers;
+   GLboolean fake_front = GL_FALSE;
+   int i = 0, count;
+
+   /* Set this up front, so that in case our buffers get invalidated
+    * while we're getting new buffers, we don't clobber the stamp and
+    * thus ignore the invalidate.
+    */
+   drawable->lastStamp = drawable->dri2.stamp;
+
+   if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
+       !screen->dri2.loader->getBuffersWithFormat)
+      return;
+
+   /* The server fills a fake front from the real front, pending front
+    * rendering has to reach the real front first
+    */
+   if (imesa->front_buffer_dirty)
+      imesa->glCtx.Driver.Flush( &imesa->glCtx, 0 );
+
+   FLUSH_BATCH( imesa );
+
+   if (ifb->color_rb[0] &&
+       (_mesa_is_front_buffer_drawing(&ifb->base) ||
+	_mesa_is_front_buffer_reading(&ifb->base) || !ifb->color_rb[1])) {
+      attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
+      attachments[i++] = ifb->color_rb[0]->cpp * 8;
+   }
+
+   if (ifb->color_rb[1]) {
+      attachments[i++] = __DRI_BUFFER_BACK_LEFT;
+      attachments[i++] = ifb->color_rb[1]->cpp * 8;
+   }
+
+   buffers = screen->dri2.loader->getBuffersWithFormat(drawable,
+						       &drawable->w,
+						       &drawable->h,
+						       attachments, i / 2,
+						       &count,
+						       drawable->loaderPrivate);
+   if (buffers == NULL)
+      return;
+
+   /* Front buffer rendering goes to the fake front of windows */
+   for (i = 0; i < count; i++)
+      if (buffers[i].attachment == __DRI_BUFFER_FAKE_FRONT_LEFT)
+	 fake_front = GL_TRUE;
+
+   for (i = 0; i < count; i++) {
+      struct i810_renderbuffer *rb;
+      struct i810_bo *bo;
+
+      switch (buffers[i].attachment) {
+      case __DRI_BUFFER_FRONT_LEFT:
+	 rb = fake_front ? NULL : ifb->color_rb[0];
+	 break;
+      case __DRI_BUFFER_FAKE_FRONT_LEFT:
+	 rb = ifb->color_rb[0];
+	 break;
+      case __DRI_BUFFER_BACK_LEFT:
+	 rb = ifb->color_rb[1];
+	 break;
+      default:
+	 fprintf(stderr, "i810: unhandled buffer attachment %d\n",
+		 buffers[i].attachment);
+	 continue;
+      }
+
+      if (rb == NULL)
+	 continue;
+
+      rb->pitch = buffers[i].pitch;
+      rb->cpp = buffers[i].cpp;
+
+      if (rb->bo && rb->bo->name == buffers[i].name)
+	 continue;
+
+      if (I810_DEBUG & DEBUG_DRI)
+	 fprintf(stderr, "attaching buffer %d, at %d, cpp %d, pitch %d\n",
+		 buffers[i].name, buffers[i].attachment,
+		 buffers[i].cpp, buffers[i].pitch);
+
+      bo = i810_bo_open_name( &i810Screen->bom, buffers[i].name );
+      i810_bo_reference( &rb->bo, bo );
+      i810_bo_unref( bo );
+   }
+
+   /* Color and depth buffer share the pitch */
+   crb = ifb->color_rb[1] ? ifb->color_rb[1] : ifb->color_rb[0];
+   if (drb && crb && crb->bo && crb->cpp && drawable->h > 0) {
+      const unsigned pitch = crb->pitch / crb->cpp * drb->cpp;
+      const uint64_t size = (uint64_t) pitch * drawable->h;
+
+      if (!drb->bo || drb->pitch != pitch || drb->bo->size < size) {
+	 struct i810_bo *bo = i810_bo_create( &i810Screen->bom,
+					      ALIGN(size, 4096) );
+	 i810_bo_reference( &drb->bo, bo );
+	 i810_bo_unref( bo );
+	 drb->pitch = pitch;
       }
    }
-   else {
-      /* XXX this shouldn't be an error but we can't handle it for now */
-      _mesa_problem(NULL, "i810SwapBuffers: drawable has no context!\n");
+
+   imesa->dirty |= I810_UPLOAD_ALL;
+   driUpdateFramebufferSize( &imesa->glCtx, drawable );
+}
+
+/*
+ * Check if drawable has been invalidated by dri2InvalidateDrawable().
+ * Update renderbuffers if so. This prevents a client from accessing
+ * a backbuffer that has a swap pending but not yet completed.
+ */
+void
+i810PrepareRender( i810ContextPtr imesa )
+{
+   __DRIcontext *driContext = imesa->driContext;
+   __DRIdrawable *drawable;
+   __DRIscreen *screen = driContext->driScreenPriv;
+
+   if (!screen->dri2.loader)
+      return;
+
+   drawable = driContext->driDrawablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.draw_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+	 i810_update_renderbuffers( driContext, drawable );
+
+      i810UpdateDrawBuffer( &imesa->glCtx );
+      driContext->dri2.draw_stamp = drawable->dri2.stamp;
+   }
+
+   drawable = driContext->driReadablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.read_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+	 i810_update_renderbuffers( driContext, drawable );
+      driContext->dri2.read_stamp = drawable->dri2.stamp;
    }
 }
 
+
+GLboolean
+i810UnbindContext( __DRIcontext *driContextPriv )
+{
+   /* Unset current context and dispatch table */
+   _mesa_make_current( NULL, NULL, NULL );
+
+   return GL_TRUE;
+}
+
+
+GLboolean
+i810MakeCurrent( __DRIcontext *driContextPriv,
+		 __DRIdrawable *driDrawPriv,
+		 __DRIdrawable *driReadPriv )
+{
+   GET_CURRENT_CONTEXT(curCtx);
+   struct gl_framebuffer *drfb, *readfb;
+   i810ContextPtr imesa;
+
+   imesa = driContextPriv ? (i810ContextPtr) driContextPriv->driverPrivate
+			  : NULL;
+
+   /* Pending commands to the previous context are flushed before it is
+    * released.
+    */
+   if (curCtx && (i810ContextPtr) curCtx != imesa)
+      _mesa_flush( curCtx );
+
+   if (!imesa) {
+      _mesa_make_current( NULL, NULL, NULL );
+      return GL_TRUE;
+   }
+
+   if (driDrawPriv == NULL && driReadPriv == NULL) {
+      drfb = _mesa_get_incomplete_framebuffer();
+      readfb = drfb;
+   } else {
+      drfb = driDrawPriv->driverPrivate;
+      readfb = driReadPriv->driverPrivate;
+   }
+
+   if (driDrawPriv) {
+      i810_update_renderbuffers( driContextPriv, driDrawPriv );
+      driContextPriv->dri2.draw_stamp = driDrawPriv->dri2.stamp;
+   }
+   if (driReadPriv && driDrawPriv != driReadPriv) {
+      i810_update_renderbuffers( driContextPriv, driReadPriv );
+      driContextPriv->dri2.read_stamp = driReadPriv->dri2.stamp;
+   }
+
+   imesa->dirty = I810_UPLOAD_ALL;
+
+   _mesa_make_current( &imesa->glCtx, drfb, readfb );
+   _mesa_update_state( &imesa->glCtx );
+   i810UpdateDrawBuffer( &imesa->glCtx );
+
+   return GL_TRUE;
+}

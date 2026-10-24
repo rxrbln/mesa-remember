@@ -1,8 +1,9 @@
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+
 
 #ifndef I810_3D_REG_H
 #define I810_3D_REG_H
 
-#include "i810_reg.h"
 
 /* Registers not used in the X server
  */

@@ -1,6 +1,7 @@
 /**************************************************************************
 
 Copyright 1998-1999 Precision Insight, Inc., Cedar Park, Texas.
+Copyright (C) 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -34,67 +35,23 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #ifndef _I810_INIT_H_
 #define _I810_INIT_H_
 
-#include <sys/time.h>
+#include <stdint.h>
 #include "dri_util.h"
+#include "util/xmlconfig.h"
+#include "i810_bo.h"
 
 typedef struct {
-   drm_handle_t handle;
-   drmSize size;
-   char *map;
-} i810Region, *i810RegionPtr;
-
-typedef struct {
-   i810Region front;
-   i810Region back;
-   i810Region depth;
-   i810Region tex;
-
-   int deviceID;
-   int width;
-   int height;
-   int mem;
-
-   int cpp;			/* for front and back buffers */
-   int bitsPerPixel;
-
-   int fbFormat;
-   int fbOffset;
-   int fbStride;
-
-   int backOffset;
-   int depthOffset;
-
-   int backPitch;
-   int backPitchBits;
-
-   int textureOffset;
-   int textureSize;
-   int logTextureGranularity;
+   int deviceID;			/* PCI device ID */
+   uint64_t tt_size;		/* aperture space for buffer objects */
+   unsigned int vertex_max;	/* max vertex bytes of one vertex packet */
 
    __DRIscreen *driScrnPriv;
-   drmBufMapPtr  bufs;
-   unsigned int sarea_priv_offset;
+   struct i810_bo_manager bom;
+
+   driOptionCache optionCache;
 } i810ScreenPrivate;
 
-
-extern GLboolean
-i810CreateContext( gl_api api,
-		   const struct gl_config *mesaVis,
-                   __DRIcontext *driContextPriv,
-                   void *sharedContextPrivate );
-
-extern void
-i810DestroyContext(__DRIcontext *driContextPriv);
-
-extern GLboolean
-i810UnbindContext(__DRIcontext *driContextPriv);
-
-extern GLboolean
-i810MakeCurrent(__DRIcontext *driContextPriv,
-                __DRIdrawable *driDrawPriv,
-                __DRIdrawable *driReadPriv);
-
-extern void
-i810SwapBuffers(__DRIdrawable *driDrawPriv);
+const char *i810GetRendererString( const i810ScreenPrivate *screen );
+const __DRIextension **__driDriverGetExtensions_i810(void);
 
 #endif

@@ -2,6 +2,7 @@
  * GLX Hardware Device Driver for Intel i810
  * Copyright (C) 1999 Keith Whitwell
  * Texmem interface changes (C) 2003 Dave Airlie
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -23,162 +24,113 @@
  *
  */
 
+#include <stdlib.h>
+#include <string.h>
+
 #include "main/glheader.h"
 #include "main/macros.h"
 #include "main/mtypes.h"
-#include "main/simple_list.h"
-#include "main/enums.h"
-#include "main/colormac.h"
-#include "main/mm.h"
+#include "main/formats.h"
 
-#include "i810screen.h"
-#include "i810_dri.h"
 #include "i810context.h"
 #include "i810tex.h"
 #include "i810ioctl.h"
+#include "i810_swap.h"
 
 
-void i810DestroyTexObj(i810ContextPtr imesa, i810TextureObjectPtr t)
+void i810DestroyTexObj( i810ContextPtr imesa, i810TextureObjectPtr t )
 {
-   /* See if it was the driver's current object.
-    */
-   if ( imesa != NULL ) { 
-     if (imesa->CurrentTexObj[0] == t) {
-       imesa->CurrentTexObj[0] = 0;
-       imesa->dirty &= ~I810_UPLOAD_TEX0;
-     }
-     
-     if (imesa->CurrentTexObj[1] == t) {
-       imesa->CurrentTexObj[1] = 0;
-       imesa->dirty &= ~I810_UPLOAD_TEX1;
-     }
+   unsigned i;
+
+   if (imesa != NULL) {
+      for (i = 0; i < 2; i++) {
+	 if (imesa->CurrentTexObj[i] == t)
+	    imesa->CurrentTexObj[i] = NULL;
+      }
    }
+
+   /* Pending submissions hold their own reference */
+   i810_bo_reference( &t->bo, NULL );
 }
 
 
-
-#if defined(i386) || defined(__i386__)
-/* From linux kernel i386 header files, copes with odd sizes better
- * than COPY_DWORDS would:
+/* Copy one mipmap level from the system memory image, all levels share
+ * the pitch of the base level.
  */
-static INLINE void * __memcpy(void * to, const void * from, size_t n)
+static void i810UploadTexLevel( i810ContextPtr imesa, i810TextureObjectPtr t,
+				GLubyte *map, GLint hwlevel )
 {
-int d0, d1, d2;
-__asm__ __volatile__(
-	"rep ; movsl\n\t"
-	"testb $2,%b4\n\t"
-	"je 1f\n\t"
-	"movsw\n"
-	"1:\ttestb $1,%b4\n\t"
-	"je 2f\n\t"
-	"movsb\n"
-	"2:"
-	: "=&c" (d0), "=&D" (d1), "=&S" (d2)
-	:"0" (n/4), "q" (n),"1" ((long) to),"2" ((long) from)
-	: "memory");
-return (to);
-}
-#else
-/* Allow compilation on other architectures */
-#define __memcpy memcpy
-#endif
+   struct gl_context *ctx = &imesa->glCtx;
+   struct gl_texture_image *texImage =
+      t->base.Image[0][t->firstLevel + hwlevel];
+   GLubyte *src, *dst;
+   GLint srcStride, row, rowBytes;
+   unsigned elem;
 
-/* Upload an image from mesa's internal copy.
- */
-static void i810UploadTexLevel( i810ContextPtr imesa,
-				i810TextureObjectPtr t, int hwlevel )
-{
-   const struct gl_texture_image *image = t->image[hwlevel].image;
-   int j;
-   GLuint texelBytes;
-
-   if (!image || !image->Data)
+   if (texImage == NULL)
       return;
 
-   texelBytes = _mesa_get_format_bytes(image->TexFormat);
+   rowBytes = _mesa_format_row_stride( texImage->TexFormat, texImage->Width );
+   elem = i810_format_elem_size( texImage->TexFormat );
 
-   if (image->Width * texelBytes == t->Pitch) {
-	 GLubyte *dst = (GLubyte *)(t->BufAddr + t->image[hwlevel].offset);
-	 GLubyte *src = (GLubyte *)image->Data;
-	 
-	 memcpy( dst, src, t->Pitch * image->Height );
+   ctx->Driver.MapTextureImage( ctx, texImage, 0, 0, 0,
+				texImage->Width, texImage->Height,
+				GL_MAP_READ_BIT, &src, &srcStride );
+   if (!src)
+      return;
+
+   dst = map + t->offsets[hwlevel];
+   for (row = 0; row < (GLint) texImage->Height; row++) {
+      i810_copy_swapped( dst, src, rowBytes, elem );
+      dst += t->Pitch;
+      src += srcStride;
    }
-   else {
-      switch (texelBytes) {
-      case 1:
-         {
-            GLubyte *dst = (GLubyte *)(t->BufAddr + t->image[hwlevel].offset);
-            GLubyte *src = (GLubyte *)image->Data;
 
-            for (j = 0 ; j < image->Height ; j++, dst += t->Pitch) {
-               __memcpy(dst, src, image->Width );
-               src += image->Width;
-            }
-         }
-         break;
-      case 2:
-         {
-            GLushort *dst = (GLushort *)(t->BufAddr + t->image[hwlevel].offset);
-            GLushort *src = (GLushort *)image->Data;
-
-            for (j = 0 ; j < image->Height ; j++, dst += (t->Pitch/2)) {
-               __memcpy(dst, src, image->Width * 2 );
-               src += image->Width;
-            }
-         }
-         break;
-      default:
-         fprintf(stderr, "%s: Not supported texel size %d\n",
-                 __FUNCTION__, texelBytes);
-      }
-   }
+   ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
 }
 
-/* This is called with the lock held.  May have to eject our own and/or
- * other client's texture objects to make room for the upload.
+
+/**
+ * Make sure the texture images are current in their buffer object.
+ *
+ * A buffer object still in use by the GPU is replaced instead of waiting
+ * for it to become idle.  All levels are uploaded at once.
  */
-int i810UploadTexImagesLocked( i810ContextPtr imesa, i810TextureObjectPtr t )
+int i810UploadTexImages( i810ContextPtr imesa, i810TextureObjectPtr t )
 {
+   const int numLevels = t->lastLevel - t->firstLevel + 1;
+   GLubyte *map;
    int i;
-   int ofs;
-   int numLevels;
 
-   /* Do we need to eject LRU texture objects?
-    */
-   if (!t->base.memBlock) {
-      int heap;
-       
-      heap = driAllocateTexture( imesa->texture_heaps, imesa->nr_heaps,
-				 (driTextureObject *) t);
-      
-      if ( heap == -1 ) {
-	return -1;
-      }
-      
-      assert(t->base.memBlock);
-      ofs = t->base.memBlock->ofs;
-      t->BufAddr = imesa->i810Screen->tex.map + ofs;
-      t->Setup[I810_TEXREG_MI3] = imesa->i810Screen->textureOffset + ofs;
-      
-      if (t == imesa->CurrentTexObj[0])
-	I810_STATECHANGE(imesa, I810_UPLOAD_TEX0);
-      
-      if (t == imesa->CurrentTexObj[1])
-	 I810_STATECHANGE(imesa, I810_UPLOAD_TEX1);
-      
-       /*      i810UpdateTexLRU( imesa, t );*/
-     }
-   driUpdateTextureLRU( (driTextureObject *) t );
-   
-   if (imesa->texture_heaps[0]->timestamp >= GET_DISPATCH_AGE(imesa))
-      i810WaitAgeLocked( imesa, imesa->texture_heaps[0]->timestamp );
+   if (t->totalSize == 0)
+      return -1;
 
-   numLevels = t->base.lastLevel - t->base.firstLevel + 1;
-   for (i = 0 ; i < numLevels ; i++)
-      if (t->base.dirty_images[0] & (1<<i))
-	 i810UploadTexLevel( imesa, t, i );
+   if (t->bo && !t->dirty && t->bo->size >= t->totalSize)
+      return 0;
 
-   t->base.dirty_images[0] = 0;
+   if (!t->bo || t->bo->size < t->totalSize ||
+       i810_cmdbuf_references( &imesa->cmdbuf, t->bo ) ||
+       i810_bo_busy( t->bo )) {
+      struct i810_bo *bo = i810_bo_create( &imesa->i810Screen->bom,
+					   ALIGN( t->totalSize, 4096 ) );
+      if (!bo)
+	 return -1;
 
+      i810_bo_reference( &t->bo, NULL );
+      t->bo = bo;
+   }
+
+   map = i810_bo_map( t->bo );
+   if (!map)
+      return -1;
+
+   if (I810_DEBUG & DEBUG_TEXTURE)
+      fprintf( stderr, "%s: %d levels, %u bytes\n", __func__,
+	       numLevels, t->totalSize );
+
+   for (i = 0; i < numLevels; i++)
+      i810UploadTexLevel( imesa, t, map, i );
+
+   t->dirty = GL_FALSE;
    return 0;
-}  
+}

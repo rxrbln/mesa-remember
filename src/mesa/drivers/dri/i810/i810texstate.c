@@ -1,6 +1,7 @@
 /*
  * GLX Hardware Device Driver for Intel i810
  * Copyright (C) 1999 Keith Whitwell
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -22,111 +23,18 @@
  *
  */
 
+#include <string.h>
+
 #include "main/glheader.h"
 #include "main/macros.h"
 #include "main/mtypes.h"
-#include "main/simple_list.h"
 #include "main/enums.h"
-#include "main/mm.h"
-
-#include "i810screen.h"
-#include "i810_dri.h"
+#include "main/samplerobj.h"
 
 #include "i810context.h"
 #include "i810tex.h"
 #include "i810state.h"
 #include "i810ioctl.h"
-
-
-
-
-static void i810SetTexImages( i810ContextPtr imesa, 
-			      struct gl_texture_object *tObj )
-{
-   GLuint height, width, pitch, i, textureFormat, log_pitch;
-   i810TextureObjectPtr t = (i810TextureObjectPtr) tObj->DriverData;
-   const struct gl_texture_image *baseImage = tObj->Image[0][tObj->BaseLevel];
-   GLint numLevels;
-   GLint log2Width, log2Height;
-
-/*     fprintf(stderr, "%s\n", __FUNCTION__); */
-
-   t->texelBytes = 2;
-   switch (baseImage->TexFormat) {
-   case MESA_FORMAT_ARGB1555:
-      textureFormat = MI1_FMT_16BPP | MI1_PF_16BPP_ARGB1555;
-      break;
-   case MESA_FORMAT_ARGB4444:
-      textureFormat = MI1_FMT_16BPP | MI1_PF_16BPP_ARGB4444;
-      break;
-   case MESA_FORMAT_RGB565:
-      textureFormat = MI1_FMT_16BPP | MI1_PF_16BPP_RGB565;
-      break;
-   case MESA_FORMAT_AL88:
-      textureFormat = MI1_FMT_16BPP | MI1_PF_16BPP_AY88;
-      break;
-   case MESA_FORMAT_YCBCR:
-      textureFormat = MI1_FMT_422 | MI1_PF_422_YCRCB_SWAP_Y
-	  | MI1_COLOR_CONV_ENABLE;
-      break;
-   case MESA_FORMAT_YCBCR_REV:
-      textureFormat = MI1_FMT_422 | MI1_PF_422_YCRCB
-	  | MI1_COLOR_CONV_ENABLE;
-      break;
-   case MESA_FORMAT_CI8:
-      textureFormat = MI1_FMT_8CI | MI1_PF_8CI_ARGB4444;
-      t->texelBytes = 1;
-      break;
-
-   default:
-      fprintf(stderr, "i810SetTexImages: bad image->Format\n" );
-      return;
-   }
-
-   driCalculateTextureFirstLastLevel( (driTextureObject *) t );
-
-   numLevels = t->base.lastLevel - t->base.firstLevel + 1;
-
-   log2Width = tObj->Image[0][t->base.firstLevel]->WidthLog2;
-   log2Height = tObj->Image[0][t->base.firstLevel]->HeightLog2;
-
-   /* Figure out the amount of memory required to hold all the mipmap
-    * levels.  Choose the smallest pitch to accomodate the largest
-    * mipmap:
-    */
-   width = tObj->Image[0][t->base.firstLevel]->Width * t->texelBytes;
-   for (pitch = 32, log_pitch=2 ; pitch < width ; pitch *= 2 )
-      log_pitch++;
-   
-   /* All images must be loaded at this pitch.  Count the number of
-    * lines required:
-    */
-   for ( height = i = 0 ; i < numLevels ; i++ ) {
-      t->image[i].image = tObj->Image[0][t->base.firstLevel + i];
-      t->image[i].offset = height * pitch;
-      t->image[i].internalFormat = baseImage->_BaseFormat;
-      height += t->image[i].image->Height;
-   }
-
-   t->Pitch = pitch;
-   t->base.totalSize = height*pitch;
-   t->max_level = i-1;
-   t->dirty = I810_UPLOAD_TEX0 | I810_UPLOAD_TEX1;   
-   t->Setup[I810_TEXREG_MI1] = (MI1_MAP_0 | textureFormat | log_pitch); 
-   t->Setup[I810_TEXREG_MLL] = (GFX_OP_MAP_LOD_LIMITS |
-				MLL_MAP_0  |
-				MLL_UPDATE_MAX_MIP | 
-				MLL_UPDATE_MIN_MIP |
-				((numLevels - 1) << MLL_MIN_MIP_SHIFT));
-
-   LOCK_HARDWARE( imesa );
-   i810UploadTexImagesLocked( imesa, t );
-   UNLOCK_HARDWARE( imesa );
-}
-
-/* ================================================================
- * Texture combine functions
- */
 
 
 static void set_color_stage( unsigned color, int stage,
@@ -195,7 +103,8 @@ i810UpdateTexEnvCombine( struct gl_context *ctx, GLuint unit,
 			 int * color_stage, int * alpha_stage )
 {
    i810ContextPtr imesa = I810_CONTEXT(ctx);
-   const struct gl_texture_unit *texUnit = &ctx->Texture.Unit[unit];
+   const struct gl_tex_env_combine_state *combine =
+      ctx->Texture.FixedFuncUnit[unit]._CurrentCombine;
    GLuint color_arg[3] = {
       MC_ARG_ONE,            MC_ARG_ONE,            MC_ARG_ONE
    };
@@ -204,13 +113,13 @@ i810UpdateTexEnvCombine( struct gl_context *ctx, GLuint unit,
    };
    GLuint i;
    GLuint color_combine, alpha_combine;
-   const GLuint numColorArgs = texUnit->_CurrentCombine->_NumArgsRGB;
-   const GLuint numAlphaArgs = texUnit->_CurrentCombine->_NumArgsA;
-   GLuint RGBshift = texUnit->_CurrentCombine->ScaleShiftRGB;
-   GLuint Ashift = texUnit->_CurrentCombine->ScaleShiftA;
+   const GLuint numColorArgs = combine->_NumArgsRGB;
+   const GLuint numAlphaArgs = combine->_NumArgsA;
+   GLuint RGBshift = combine->ScaleShiftRGB;
+   GLuint Ashift = combine->ScaleShiftA;
 
 
-   if ( !texUnit->_ReallyEnabled ) {
+   if ( !(ctx->Texture._EnabledCoordUnits & (1 << unit)) ) {
       return GL_TRUE;
    }
 
@@ -225,10 +134,9 @@ i810UpdateTexEnvCombine( struct gl_context *ctx, GLuint unit,
     */
 
    for ( i = 0 ; i < numColorArgs ; i++ ) {
-      unsigned op = texUnit->_CurrentCombine->OperandRGB[i] - GL_SRC_COLOR;
-      assert(op >= 0);
+      unsigned op = combine->OperandRGB[i] - GL_SRC_COLOR;
       assert(op <= 3);
-      switch ( texUnit->_CurrentCombine->SourceRGB[i] ) {
+      switch ( combine->SourceRGB[i] ) {
       case GL_TEXTURE0:
 	 color_arg[i] = MC_ARG_TEX0_COLOR;
 	 break;
@@ -255,7 +163,7 @@ i810UpdateTexEnvCombine( struct gl_context *ctx, GLuint unit,
 	  */
 	 op ^= 1;
 
-	 /*FALLTHROUGH*/
+	 FALLTHROUGH;
 
       case GL_ONE:
 	 color_arg[i] = MC_ARG_ONE;
@@ -269,10 +177,9 @@ i810UpdateTexEnvCombine( struct gl_context *ctx, GLuint unit,
 
 
    for ( i = 0 ; i < numAlphaArgs ; i++ ) {
-      unsigned op = texUnit->_CurrentCombine->OperandA[i] - GL_SRC_ALPHA;
-      assert(op >= 0);
+      unsigned op = combine->OperandA[i] - GL_SRC_ALPHA;
       assert(op <= 1);
-      switch ( texUnit->_CurrentCombine->SourceA[i] ) {
+      switch ( combine->SourceA[i] ) {
       case GL_TEXTURE0:
 	 alpha_arg[i] = MA_ARG_TEX0_ALPHA;
 	 break;
@@ -299,7 +206,7 @@ i810UpdateTexEnvCombine( struct gl_context *ctx, GLuint unit,
 	  */
 	 op ^= 1;
 
-	 /*FALLTHROUGH*/
+	 FALLTHROUGH;
 
       case GL_ONE:
 	 if (i != 2) {
@@ -319,7 +226,7 @@ i810UpdateTexEnvCombine( struct gl_context *ctx, GLuint unit,
    /* Step 2:
     * Build up the color and alpha combine functions.
     */
-   switch ( texUnit->_CurrentCombine->ModeRGB ) {
+   switch ( combine->ModeRGB ) {
    case GL_REPLACE:
       color_combine = MC_OP_ARG1;
       break;
@@ -413,7 +320,7 @@ i810UpdateTexEnvCombine( struct gl_context *ctx, GLuint unit,
    }
 
    
-   switch ( texUnit->_CurrentCombine->ModeA ) {
+   switch ( combine->ModeA ) {
    case GL_REPLACE:
       alpha_combine = MA_OP_ARG1;
       break;
@@ -533,134 +440,185 @@ i810UpdateTexEnvCombine( struct gl_context *ctx, GLuint unit,
    return GL_TRUE;
 }
 
-static GLboolean enable_tex_common( struct gl_context *ctx, GLuint unit )
+static GLboolean i810IsMipmapFilter( GLenum filter )
 {
-   i810ContextPtr imesa = I810_CONTEXT(ctx);
-   struct gl_texture_unit *texUnit = &ctx->Texture.Unit[unit];
-   struct gl_texture_object *tObj = texUnit->_Current;
-   i810TextureObjectPtr t = (i810TextureObjectPtr)tObj->DriverData;
+   return filter != GL_NEAREST && filter != GL_LINEAR;
+}
 
-   if (tObj->Image[0][tObj->BaseLevel]->Border > 0) {
-     return GL_FALSE;
+/**
+ * Compute the buffer layout of a texture and upload its images.  All
+ * levels are stored with the pitch of the first one, one after another.
+ */
+static GLboolean i810SetTexImages( i810ContextPtr imesa,
+				   struct gl_texture_object *tObj,
+				   const struct gl_sampler_object *samp )
+{
+   i810TextureObjectPtr t = i810_tex_obj( tObj );
+   const struct gl_texture_image *baseImage;
+   GLuint height, width, pitch, i, textureFormat, log_pitch, texelBytes;
+   GLint numLevels, firstLevel, lastLevel;
+
+   /* No LOD clamp besides the min mip: the LOD range selects the levels */
+   firstLevel = tObj->Attrib.BaseLevel;
+   lastLevel = firstLevel;
+   if (i810IsMipmapFilter( samp->Attrib.MinFilter ) &&
+       tObj->Target != GL_TEXTURE_RECTANGLE_NV) {
+      firstLevel += MAX2( (GLint) samp->Attrib.MinLod, 0 );
+      firstLevel = MIN2( firstLevel, tObj->Attrib.MaxLevel );
+      if (!tObj->Image[0][firstLevel])
+	 firstLevel = tObj->Attrib.BaseLevel;
+      lastLevel = tObj->Attrib.BaseLevel + (GLint) (samp->Attrib.MaxLod + 0.5f);
+      lastLevel = MIN2( lastLevel, tObj->Attrib.MaxLevel );
+      lastLevel = MIN2( lastLevel, firstLevel +
+			tObj->Image[0][firstLevel]->MaxNumLevels - 1 );
+      lastLevel = MAX2( lastLevel, firstLevel );
    }
 
-  /* Upload teximages (not pipelined)
-   */
-  if (t->base.dirty_images[0]) {
-    I810_FIREVERTICES(imesa);
-    i810SetTexImages( imesa, tObj );
-    if (!t->base.memBlock) {
+   baseImage = tObj->Image[0][firstLevel];
+   if (!baseImage || baseImage->Border > 0)
       return GL_FALSE;
-    }
-  }
-   
-  /* Update state if this is a different texture object to last
-   * time.
-   */
-  if (imesa->CurrentTexObj[unit] != t) {
-    I810_STATECHANGE(imesa, (I810_UPLOAD_TEX0<<unit));
-    imesa->CurrentTexObj[unit] = t;
-    t->base.bound |= (1U << unit);
-    
-    /* XXX: should be locked */
-    driUpdateTextureLRU( (driTextureObject *) t );
-  }
-  
-  imesa->TexEnvImageFmt[unit] = tObj->Image[0][tObj->BaseLevel]->_BaseFormat;
-  return GL_TRUE;
+
+   texelBytes = 2;
+   switch (baseImage->TexFormat) {
+   case MESA_FORMAT_B5G5R5A1_UNORM:
+      textureFormat = MI1_FMT_16BPP | MI1_PF_16BPP_ARGB1555;
+      break;
+   case MESA_FORMAT_B4G4R4A4_UNORM:
+      textureFormat = MI1_FMT_16BPP | MI1_PF_16BPP_ARGB4444;
+      break;
+   case MESA_FORMAT_B5G6R5_UNORM:
+      textureFormat = MI1_FMT_16BPP | MI1_PF_16BPP_RGB565;
+      break;
+   case MESA_FORMAT_LA_UNORM8:
+      textureFormat = MI1_FMT_16BPP | MI1_PF_16BPP_AY88;
+      break;
+   case MESA_FORMAT_YCBCR:
+      textureFormat = MI1_FMT_422 | MI1_PF_422_YCRCB_SWAP_Y
+	  | MI1_COLOR_CONV_ENABLE;
+      break;
+   case MESA_FORMAT_YCBCR_REV:
+      textureFormat = MI1_FMT_422 | MI1_PF_422_YCRCB
+	  | MI1_COLOR_CONV_ENABLE;
+      break;
+   default:
+      return GL_FALSE;
+   }
+
+   if (tObj->Target == GL_TEXTURE_RECTANGLE_NV) {
+      if (baseImage->Width > 512 || baseImage->Height > 512)
+	 return GL_FALSE;
+   } else if (baseImage->Width != (1u << baseImage->WidthLog2) ||
+	      baseImage->Height != (1u << baseImage->HeightLog2) ||
+	      baseImage->WidthLog2 >= I810_TEX_MAXLEVELS ||
+	      baseImage->HeightLog2 >= I810_TEX_MAXLEVELS) {
+      return GL_FALSE;
+   }
+
+   /* Choose the smallest pitch to accomodate the largest mipmap
+    */
+   width = baseImage->Width * texelBytes;
+   for (pitch = 32, log_pitch = 2 ; pitch < width ; pitch *= 2)
+      log_pitch++;
+
+   numLevels = MIN2( lastLevel - firstLevel + 1, I810_TEX_MAXLEVELS );
+   for (height = i = 0 ; i < (GLuint) numLevels ; i++) {
+      const struct gl_texture_image *image = tObj->Image[0][firstLevel + i];
+
+      if (!image || image->TexFormat != baseImage->TexFormat)
+	 break;
+      t->offsets[i] = height * pitch;
+      height += image->Height;
+   }
+   numLevels = i;
+
+   /* A changed layout needs a new upload */
+   if (t->firstLevel != firstLevel ||
+       t->lastLevel != firstLevel + numLevels - 1 ||
+       t->Pitch != pitch || t->totalSize != height * pitch)
+      t->dirty = GL_TRUE;
+   t->firstLevel = firstLevel;
+   t->lastLevel = firstLevel + numLevels - 1;
+   t->Pitch = pitch;
+   t->totalSize = height * pitch;
+
+   t->Setup[I810_TEXREG_MI1] = (MI1_MAP_0 | textureFormat | log_pitch);
+   t->Setup[I810_TEXREG_MLL] = (GFX_OP_MAP_LOD_LIMITS |
+				MLL_MAP_0  |
+				MLL_UPDATE_MAX_MIP |
+				MLL_UPDATE_MIN_MIP |
+				((numLevels - 1) << MLL_MIN_MIP_SHIFT));
+
+   if (tObj->Target == GL_TEXTURE_RECTANGLE_NV) {
+      t->Setup[I810_TEXREG_MCS] &= ~MCS_NORMALIZED_COORDS;
+      t->Setup[I810_TEXREG_MI2] = (MI2_DIMENSIONS_ARE_EXACT |
+				   ((baseImage->Height - 1) << MI2_HEIGHT_SHIFT) |
+				   (baseImage->Width - 1));
+   } else {
+      t->Setup[I810_TEXREG_MCS] |= MCS_NORMALIZED_COORDS;
+      t->Setup[I810_TEXREG_MI2] = (MI2_DIMENSIONS_ARE_LOG2 |
+				   (baseImage->HeightLog2 << MI2_HEIGHT_SHIFT) |
+				   baseImage->WidthLog2);
+   }
+
+   return i810UploadTexImages( imesa, t ) == 0;
 }
 
-static GLboolean enable_tex_rect( struct gl_context *ctx, GLuint unit )
+
+static GLboolean enable_tex( struct gl_context *ctx, GLuint unit )
 {
-  i810ContextPtr imesa = I810_CONTEXT(ctx);
-  struct gl_texture_unit *texUnit = &ctx->Texture.Unit[unit];
-  struct gl_texture_object *tObj = texUnit->_Current;
-  i810TextureObjectPtr t = (i810TextureObjectPtr)tObj->DriverData;
-  GLint Width, Height;
+   i810ContextPtr imesa = I810_CONTEXT(ctx);
+   struct gl_texture_object *tObj = ctx->Texture.Unit[unit]._Current;
+   const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, unit);
+   i810TextureObjectPtr t = i810_tex_obj( tObj );
 
-  Width = tObj->Image[0][t->base.firstLevel]->Width - 1;
-  Height = tObj->Image[0][t->base.firstLevel]->Height - 1;
+   FLUSH_BATCH( imesa );
 
-  I810_STATECHANGE(imesa, (I810_UPLOAD_TEX0<<unit));
-  t->Setup[I810_TEXREG_MCS] &= ~MCS_NORMALIZED_COORDS;
-  t->Setup[I810_TEXREG_MCS] |= MCS_UPDATE_NORMALIZED; 
-  t->Setup[I810_TEXREG_MI2] = (MI2_DIMENSIONS_ARE_EXACT |
-			       (Height << MI2_HEIGHT_SHIFT) | Width);
-  
-  return GL_TRUE;
-}
+   i810SetTexSampler( imesa, t, samp, ctx->Texture.Unit[unit].LodBias );
+   if (!i810SetTexImages( imesa, tObj, samp ))
+      return GL_FALSE;
 
-static GLboolean enable_tex_2d( struct gl_context *ctx, GLuint unit )
-{
-  i810ContextPtr imesa = I810_CONTEXT(ctx);
-  struct gl_texture_unit *texUnit = &ctx->Texture.Unit[unit];
-  struct gl_texture_object *tObj = texUnit->_Current;
-  i810TextureObjectPtr t = (i810TextureObjectPtr)tObj->DriverData;
-  GLint log2Width, log2Height;
-
-
-  log2Width = tObj->Image[0][t->base.firstLevel]->WidthLog2;
-  log2Height = tObj->Image[0][t->base.firstLevel]->HeightLog2;
-
-  I810_STATECHANGE(imesa, (I810_UPLOAD_TEX0<<unit));
-  t->Setup[I810_TEXREG_MCS] |= MCS_NORMALIZED_COORDS | MCS_UPDATE_NORMALIZED; 
-  t->Setup[I810_TEXREG_MI2] = (MI2_DIMENSIONS_ARE_LOG2 |
-			       (log2Height << MI2_HEIGHT_SHIFT) | log2Width);
-  
-  return GL_TRUE;
+   /* Both units may use one texture object with different samplers */
+   if (imesa->CurrentTexObj[unit] != t ||
+       memcmp( imesa->TexSetup[unit], t->Setup, sizeof(t->Setup) )) {
+      I810_STATECHANGE( imesa, I810_UPLOAD_TEX(unit) );
+      memcpy( imesa->TexSetup[unit], t->Setup, sizeof(t->Setup) );
+   }
+   imesa->CurrentTexObj[unit] = t;
+   imesa->dirty |= I810_UPLOAD_TEX(unit);
+   return GL_TRUE;
 }
 
 static void disable_tex( struct gl_context *ctx, GLuint unit )
 {
-  i810ContextPtr imesa = I810_CONTEXT(ctx);
+   i810ContextPtr imesa = I810_CONTEXT(ctx);
 
-  imesa->CurrentTexObj[unit] = 0;
-  imesa->TexEnvImageFmt[unit] = 0;	
-  imesa->dirty &= ~(I810_UPLOAD_TEX0<<unit); 
-  
+   imesa->CurrentTexObj[unit] = NULL;
+   imesa->dirty &= ~I810_UPLOAD_TEX(unit);
 }
 
 /**
  * Update hardware state for a texture unit.
- *
- * \todo
- * 1D textures should be supported!  Just use a 2D texture with the second
- * texture coordinate value fixed at 0.0.
  */
-static void i810UpdateTexUnit( struct gl_context *ctx, GLuint unit, 
-			      int * next_color_stage, int * next_alpha_stage )
+static void i810UpdateTexUnit( struct gl_context *ctx, GLuint unit,
+			       int * next_color_stage, int * next_alpha_stage )
 {
    i810ContextPtr imesa = I810_CONTEXT(ctx);
-   struct gl_texture_unit *texUnit = &ctx->Texture.Unit[unit];
-   GLboolean ret;
-   
-   switch(texUnit->_ReallyEnabled) {
-   case TEXTURE_2D_BIT:
-     ret = enable_tex_common( ctx, unit);
-     ret &= enable_tex_2d(ctx, unit);
-     if (ret == GL_FALSE) {
-       FALLBACK( imesa, I810_FALLBACK_TEXTURE, GL_TRUE );
-     }
-     break;
-   case TEXTURE_RECT_BIT:
-     ret = enable_tex_common( ctx, unit);
-     ret &= enable_tex_rect(ctx, unit);
-     if (ret == GL_FALSE) {
-       FALLBACK( imesa, I810_FALLBACK_TEXTURE, GL_TRUE );
-     }
-     break;
-   case 0:
-     disable_tex(ctx, unit);
-     break;
+   struct gl_texture_object *tObj = ctx->Texture.Unit[unit]._Current;
+
+   if (!(ctx->Texture._EnabledCoordUnits & (1 << unit)) || !tObj) {
+      disable_tex( ctx, unit );
+   } else if (tObj->Target == GL_TEXTURE_2D ||
+	      tObj->Target == GL_TEXTURE_RECTANGLE_NV) {
+      if (!enable_tex( ctx, unit ))
+	 FALLBACK( imesa, I810_FALLBACK_TEXTURE, GL_TRUE );
+   } else {
+      FALLBACK( imesa, I810_FALLBACK_TEXTURE, GL_TRUE );
    }
 
-
-   if (!i810UpdateTexEnvCombine( ctx, unit, 
+   if (!i810UpdateTexEnvCombine( ctx, unit,
 				 next_color_stage, next_alpha_stage )) {
-     FALLBACK( imesa, I810_FALLBACK_TEXTURE, GL_TRUE );
+      FALLBACK( imesa, I810_FALLBACK_TEXTURE, GL_TRUE );
    }
-
-   return;
 }
 
 
@@ -697,13 +655,23 @@ void i810UpdateTextureState( struct gl_context *ctx )
    i810ContextPtr imesa = I810_CONTEXT(ctx);
    int next_color_stage = 0;
    int next_alpha_stage = 0;
+   GLuint mt;
 
-
-   /*  fprintf(stderr, "%s\n", __FUNCTION__); */
    FALLBACK( imesa, I810_FALLBACK_TEXTURE, GL_FALSE );
 
    i810UpdateTexUnit( ctx, 0, & next_color_stage, & next_alpha_stage );
    i810UpdateTexUnit( ctx, 1, & next_color_stage, & next_alpha_stage );
+
+   /* Texel 0 samples map 0 with coordinate set 0, texel 1 map 1 with set 1 */
+   mt = imesa->Setup[I810_CTXREG_MT] & ~(MT_TEXEL0_ENABLE | MT_TEXEL1_ENABLE);
+   if (imesa->CurrentTexObj[0])
+      mt |= MT_TEXEL0_ENABLE;
+   if (imesa->CurrentTexObj[1])
+      mt |= MT_TEXEL1_ENABLE;
+   if (mt != imesa->Setup[I810_CTXREG_MT]) {
+      I810_STATECHANGE( imesa, I810_UPLOAD_CTX );
+      imesa->Setup[I810_CTXREG_MT] = mt;
+   }
 
    /* There needs to be at least one combine stage emitted that just moves
     * the incoming primary color to the current color register.  In addition,

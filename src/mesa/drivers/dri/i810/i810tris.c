@@ -1,6 +1,7 @@
 /**************************************************************************
 
 Copyright 2001 VA Linux Systems Inc., Fremont, California.
+Copyright (C) 2026 René Rebe <rene@exactco.de>
 
 All Rights Reserved.
 
@@ -35,15 +36,16 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "main/macros.h"
 #include "main/enums.h"
 #include "main/colormac.h"
+#include "main/state.h"
 
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
+#include "tnl/tnl.h"
 #include "tnl/t_context.h"
 #include "tnl/t_pipeline.h"
+#include "tnl/t_vertex.h"
 
-#include "i810screen.h"
-#include "i810_dri.h"
-
+#include "i810context.h"
 #include "i810tris.h"
 #include "i810state.h"
 #include "i810vb.h"
@@ -55,29 +57,17 @@ static void i810RenderPrimitive( struct gl_context *ctx, GLenum prim );
  *                    Emit primitives as inline vertices               *
  ***********************************************************************/
 
-#if defined(USE_X86_ASM)
-#define COPY_DWORDS( j, vb, vertsize, v )				\
-do {									\
-	int __tmp;							\
-	__asm__ __volatile__( "rep ; movsl"				\
-			      : "=%c" (j), "=D" (vb), "=S" (__tmp)	\
-			      : "0" (vertsize),				\
-			        "D" ((long)vb),				\
-			        "S" ((long)v) );			\
-} while (0)
-#else
 #define COPY_DWORDS( j, vb, vertsize, v )				\
 do {									\
    for ( j = 0 ; j < vertsize ; j++ )					\
       vb[j] = ((GLuint *)v)[j];						\
    vb += vertsize;							\
 } while (0)
-#endif
 
-static INLINE void i810_draw_triangle( i810ContextPtr imesa,
-					   i810VertexPtr v0,
-					   i810VertexPtr v1,
-					   i810VertexPtr v2 )
+static inline void i810_draw_triangle( i810ContextPtr imesa,
+				       i810VertexPtr v0,
+				       i810VertexPtr v1,
+				       i810VertexPtr v2 )
 {
    GLuint vertsize = imesa->vertex_size;
    GLuint *vb = i810AllocDmaLow( imesa, 3 * 4 * vertsize );
@@ -89,11 +79,11 @@ static INLINE void i810_draw_triangle( i810ContextPtr imesa,
 }
 
 
-static INLINE void i810_draw_quad( i810ContextPtr imesa,
-				       i810VertexPtr v0,
-				       i810VertexPtr v1,
-				       i810VertexPtr v2,
-				       i810VertexPtr v3 )
+static inline void i810_draw_quad( i810ContextPtr imesa,
+				   i810VertexPtr v0,
+				   i810VertexPtr v1,
+				   i810VertexPtr v2,
+				   i810VertexPtr v3 )
 {
    GLuint vertsize = imesa->vertex_size;
    GLuint *vb = i810AllocDmaLow( imesa, 6 * 4 * vertsize );
@@ -108,18 +98,18 @@ static INLINE void i810_draw_quad( i810ContextPtr imesa,
 }
 
 
-static INLINE void i810_draw_point( i810ContextPtr imesa,
-					i810VertexPtr tmp )
+/* Draw a point as a horizontal line, the line width gives the height.
+ */
+static inline void i810_draw_point( i810ContextPtr imesa,
+				    i810VertexPtr tmp )
 {
-   GLfloat sz = 0.5 * CLAMP(imesa->glCtx->Point.Size,
-                            imesa->glCtx->Const.MinPointSize,
-                            imesa->glCtx->Const.MaxPointSize);
+   GLfloat sz = 0.5 * CLAMP(imesa->glCtx.Point.Size,
+			    imesa->glCtx.Const.MinPointSize,
+			    imesa->glCtx.Const.MaxPointSize);
    int vertsize = imesa->vertex_size;
    GLuint *vb = i810AllocDmaLow( imesa, 2 * 4 * vertsize );
    int j;
 
-   /* Draw a point as a horizontal line.
-    */
    *(float *)&vb[0] = tmp->v.x - sz + 0.125;
    for (j = 1 ; j < vertsize ; j++)
       vb[j] = tmp->ui[j];
@@ -128,13 +118,12 @@ static INLINE void i810_draw_point( i810ContextPtr imesa,
    *(float *)&vb[0] = tmp->v.x + sz + 0.125;
    for (j = 1 ; j < vertsize ; j++)
       vb[j] = tmp->ui[j];
-   vb += vertsize;
 }
 
 
-static INLINE void i810_draw_line( i810ContextPtr imesa,
-				       i810VertexPtr v0,
-				       i810VertexPtr v1 )
+static inline void i810_draw_line( i810ContextPtr imesa,
+				   i810VertexPtr v0,
+				   i810VertexPtr v1 )
 {
    GLuint vertsize = imesa->vertex_size;
    GLuint *vb = i810AllocDmaLow( imesa, 2 * 4 * vertsize );
@@ -151,8 +140,7 @@ static INLINE void i810_draw_line( i810ContextPtr imesa,
  ***********************************************************************/
 
 #define TRI( a, b, c )				\
-do { 						\
-   if (0) fprintf(stderr, "hw TRI\n");		\
+do {						\
    if (DO_FALLBACK)				\
       imesa->draw_tri( imesa, a, b, c );	\
    else						\
@@ -160,8 +148,7 @@ do { 						\
 } while (0)
 
 #define QUAD( a, b, c, d )			\
-do { 						\
-   if (0) fprintf(stderr, "hw QUAD\n");		\
+do {						\
    if (DO_FALLBACK) {				\
       imesa->draw_tri( imesa, a, b, d );	\
       imesa->draw_tri( imesa, b, c, d );	\
@@ -170,8 +157,7 @@ do { 						\
 } while (0)
 
 #define LINE( v0, v1 )				\
-do { 						\
-   if (0) fprintf(stderr, "hw LINE\n");		\
+do {						\
    if (DO_FALLBACK)				\
       imesa->draw_line( imesa, v0, v1 );	\
    else						\
@@ -179,8 +165,7 @@ do { 						\
 } while (0)
 
 #define POINT( v0 )				\
-do { 						\
-   if (0) fprintf(stderr, "hw POINT\n");	\
+do {						\
    if (DO_FALLBACK)				\
       imesa->draw_point( imesa, v0 );		\
    else						\
@@ -224,7 +209,7 @@ static struct {
 #define VERTEX            i810Vertex
 #define TAB               rast_tab
 
-
+/* Depth is in [0, 1] for a 16 bit depth buffer */
 #define DEPTH_SCALE (1.0/0xffff)
 #define UNFILLED_TRI unfilled_tri
 #define UNFILLED_QUAD unfilled_quad
@@ -236,18 +221,18 @@ static struct {
 
 #define VERT_SET_RGBA( v, c )  					\
 do {								\
-   i810_color_t *color = (i810_color_t *)&((v)->ui[coloroffset]);	\
+   i810_color_t *color = (i810_color_t *)&((v)->ui[4]);		\
    UNCLAMPED_FLOAT_TO_UBYTE(color->red, (c)[0]);		\
    UNCLAMPED_FLOAT_TO_UBYTE(color->green, (c)[1]);		\
    UNCLAMPED_FLOAT_TO_UBYTE(color->blue, (c)[2]);		\
    UNCLAMPED_FLOAT_TO_UBYTE(color->alpha, (c)[3]);		\
 } while (0)
 
-#define VERT_COPY_RGBA( v0, v1 ) v0->ui[coloroffset] = v1->ui[coloroffset]
+#define VERT_COPY_RGBA( v0, v1 ) v0->ui[4] = v1->ui[4]
 
 #define VERT_SET_SPEC( v0, c )					\
 do {								\
-   if (havespec) {						\
+   if (specoffset) {						\
       UNCLAMPED_FLOAT_TO_UBYTE(v0->v.specular.red, (c)[0]);	\
       UNCLAMPED_FLOAT_TO_UBYTE(v0->v.specular.green, (c)[1]);	\
       UNCLAMPED_FLOAT_TO_UBYTE(v0->v.specular.blue, (c)[2]);	\
@@ -255,25 +240,24 @@ do {								\
 } while (0)
 #define VERT_COPY_SPEC( v0, v1 )			\
 do {							\
-   if (havespec) {					\
+   if (specoffset) {					\
       v0->v.specular.red   = v1->v.specular.red;	\
       v0->v.specular.green = v1->v.specular.green;	\
       v0->v.specular.blue  = v1->v.specular.blue; 	\
    }							\
 } while (0)
 
-#define VERT_SAVE_RGBA( idx )    color[idx] = v[idx]->ui[coloroffset]
-#define VERT_RESTORE_RGBA( idx ) v[idx]->ui[coloroffset] = color[idx]
-#define VERT_SAVE_SPEC( idx )    if (havespec) spec[idx] = v[idx]->ui[5]
-#define VERT_RESTORE_SPEC( idx ) if (havespec) v[idx]->ui[5] = spec[idx]
+#define VERT_SAVE_RGBA( idx )    color[idx] = v[idx]->ui[4]
+#define VERT_RESTORE_RGBA( idx ) v[idx]->ui[4] = color[idx]
+#define VERT_SAVE_SPEC( idx )    if (specoffset) spec[idx] = v[idx]->ui[5]
+#define VERT_RESTORE_SPEC( idx ) if (specoffset) v[idx]->ui[5] = spec[idx]
 
 #define LOCAL_VARS(n)							\
    i810ContextPtr imesa = I810_CONTEXT(ctx);				\
    GLuint color[n] = { 0 };						\
    GLuint spec[n] = { 0 };						\
-   GLuint coloroffset = (imesa->vertex_size == 4 ? 3 : 4);		\
-   GLboolean havespec = (imesa->vertex_size > 4);			\
-   (void) color; (void) spec; (void) coloroffset; (void) havespec;
+   GLuint specoffset = imesa->specoffset;				\
+   (void) color; (void) spec; (void) specoffset;
 
 
 /***********************************************************************
@@ -281,20 +265,21 @@ do {							\
  ***********************************************************************/
 
 static const GLuint hw_prim[GL_POLYGON+1] = {
-   PR_LINES,
-   PR_LINES,
-   PR_LINES,
-   PR_LINES,
-   PR_TRIANGLES,
-   PR_TRIANGLES,
-   PR_TRIANGLES,
-   PR_TRIANGLES,
-   PR_TRIANGLES,
-   PR_TRIANGLES
+   I810_PRIM_LINES,
+   I810_PRIM_LINES,
+   I810_PRIM_LINES,
+   I810_PRIM_LINES,
+   I810_PRIM_TRIANGLES,
+   I810_PRIM_TRIANGLES,
+   I810_PRIM_TRIANGLES,
+   I810_PRIM_TRIANGLES,
+   I810_PRIM_TRIANGLES,
+   I810_PRIM_TRIANGLES
 };
 
-#define RASTERIZE(x) if (imesa->hw_primitive != hw_prim[x]) \
-                        i810RasterPrimitive( ctx, x, hw_prim[x] )
+#define RASTERIZE(x) if (imesa->hw_primitive != hw_prim[x] ||	\
+			 imesa->reduced_primitive != x)		\
+			i810RasterPrimitive( ctx, x, hw_prim[x] )
 #define RENDER_PRIMITIVE imesa->render_primitive
 #define TAG(x) x
 #define IND I810_FALLBACK_BIT
@@ -365,8 +350,7 @@ static const GLuint hw_prim[GL_POLYGON+1] = {
 #define TAG(x) x##_twoside_unfilled_fallback
 #include "tnl_dd/t_dd_tritmp.h"
 
-#define IND (I810_TWOSIDE_BIT|I810_OFFSET_BIT|I810_UNFILLED_BIT| \
-	     I810_FALLBACK_BIT)
+#define IND (I810_TWOSIDE_BIT|I810_OFFSET_BIT|I810_UNFILLED_BIT|I810_FALLBACK_BIT)
 #define TAG(x) x##_twoside_offset_unfilled_fallback
 #include "tnl_dd/t_dd_tritmp.h"
 
@@ -407,12 +391,16 @@ i810_fallback_tri( i810ContextPtr imesa,
 		   i810Vertex *v1,
 		   i810Vertex *v2 )
 {
-   struct gl_context *ctx = imesa->glCtx;
+   struct gl_context *ctx = &imesa->glCtx;
    SWvertex v[3];
-   i810_translate_vertex( ctx, v0, &v[0] );
-   i810_translate_vertex( ctx, v1, &v[1] );
-   i810_translate_vertex( ctx, v2, &v[2] );
+
+   FLUSH_BATCH( imesa );
+   _swsetup_Translate( ctx, v0, &v[0] );
+   _swsetup_Translate( ctx, v1, &v[1] );
+   _swsetup_Translate( ctx, v2, &v[2] );
+   _swrast_render_start( ctx );
    _swrast_Triangle( ctx, &v[0], &v[1], &v[2] );
+   _swrast_render_finish( ctx );
 }
 
 
@@ -421,11 +409,15 @@ i810_fallback_line( i810ContextPtr imesa,
 		    i810Vertex *v0,
 		    i810Vertex *v1 )
 {
-   struct gl_context *ctx = imesa->glCtx;
+   struct gl_context *ctx = &imesa->glCtx;
    SWvertex v[2];
-   i810_translate_vertex( ctx, v0, &v[0] );
-   i810_translate_vertex( ctx, v1, &v[1] );
+
+   FLUSH_BATCH( imesa );
+   _swsetup_Translate( ctx, v0, &v[0] );
+   _swsetup_Translate( ctx, v1, &v[1] );
+   _swrast_render_start( ctx );
    _swrast_Line( ctx, &v[0], &v[1] );
+   _swrast_render_finish( ctx );
 }
 
 
@@ -433,10 +425,14 @@ static void
 i810_fallback_point( i810ContextPtr imesa,
 		     i810Vertex *v0 )
 {
-   struct gl_context *ctx = imesa->glCtx;
+   struct gl_context *ctx = &imesa->glCtx;
    SWvertex v[1];
-   i810_translate_vertex( ctx, v0, &v[0] );
+
+   FLUSH_BATCH( imesa );
+   _swsetup_Translate( ctx, v0, &v[0] );
+   _swrast_render_start( ctx );
    _swrast_Point( ctx, &v[0] );
+   _swrast_render_finish( ctx );
 }
 
 
@@ -457,7 +453,7 @@ i810_fallback_point( i810ContextPtr imesa,
 #define LOCAL_VARS						\
     i810ContextPtr imesa = I810_CONTEXT(ctx);			\
     GLubyte *vertptr = (GLubyte *)imesa->verts;			\
-    const GLuint vertsize = imesa->vertex_size;       	\
+    const GLuint vertsize = imesa->vertex_size;       		\
     const GLuint * const elt = TNL_CONTEXT(ctx)->vb.Elts;	\
     (void) elt;
 #define RESET_STIPPLE
@@ -483,18 +479,11 @@ static void i810RenderClippedPoly( struct gl_context *ctx, const GLuint *elts,
 {
    i810ContextPtr imesa = I810_CONTEXT(ctx);
    TNLcontext *tnl = TNL_CONTEXT(ctx);
-   struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
    GLuint prim = imesa->render_primitive;
 
    /* Render the new vertices as an unclipped polygon.
     */
-   {
-      GLuint *tmp = VB->Elts;
-      VB->Elts = (GLuint *)elts;
-      tnl->Driver.Render.PrimTabElts[GL_POLYGON]( ctx, 0, n, 
-						  PRIM_BEGIN|PRIM_END );
-      VB->Elts = tmp;
-   }
+   _tnl_RenderClippedPolygon( ctx, elts, n );
 
    /* Restore the render primitive
     */
@@ -513,12 +502,14 @@ static void i810FastRenderClippedPoly( struct gl_context *ctx, const GLuint *elt
 {
    i810ContextPtr imesa = I810_CONTEXT( ctx );
    GLuint vertsize = imesa->vertex_size;
-   GLuint *vb = i810AllocDmaLow( imesa, (n-2) * 3 * 4 * vertsize );
    GLubyte *vertptr = (GLubyte *)imesa->verts;
    const GLuint *start = (const GLuint *)V(elts[0]);
-   int i,j;
+   GLuint i, j;
 
+   /* Whole triangles per allocation, a polygon may exceed a vertex packet */
    for (i = 2 ; i < n ; i++) {
+      GLuint *vb = i810AllocDmaLow( imesa, 3 * 4 * vertsize );
+
       COPY_DWORDS( j, vb, vertsize, V(elts[i-1]) );
       COPY_DWORDS( j, vb, vertsize, V(elts[i]) );
       COPY_DWORDS( j, vb, vertsize, start );
@@ -529,35 +520,37 @@ static void i810FastRenderClippedPoly( struct gl_context *ctx, const GLuint *elt
 /*                    Choose render functions                         */
 /**********************************************************************/
 
-/***********************************************************************
- *                    Rasterization fallback helpers                   *
- ***********************************************************************/
-
-
-
-#define _I810_NEW_RENDERSTATE (_DD_NEW_LINE_STIPPLE |		\
-			       _DD_NEW_TRI_UNFILLED |		\
-			       _DD_NEW_TRI_LIGHT_TWOSIDE |	\
-			       _DD_NEW_TRI_OFFSET |		\
-			       _DD_NEW_TRI_STIPPLE |		\
-			       _NEW_POLYGONSTIPPLE)
+#define DD_TRI_LIGHT_TWOSIDE (1 << 1)
+#define DD_TRI_UNFILLED      (1 << 2)
+#define DD_TRI_STIPPLE       (1 << 4)
+#define DD_TRI_OFFSET        (1 << 5)
+#define DD_LINE_STIPPLE      (1 << 7)
 
 #define POINT_FALLBACK (0)
 #define LINE_FALLBACK (DD_LINE_STIPPLE)
 #define TRI_FALLBACK (0)
 #define ANY_FALLBACK_FLAGS (POINT_FALLBACK|LINE_FALLBACK|TRI_FALLBACK|\
-                            DD_TRI_STIPPLE)
+			    DD_TRI_STIPPLE)
 #define ANY_RASTER_FLAGS (DD_TRI_LIGHT_TWOSIDE|DD_TRI_OFFSET|DD_TRI_UNFILLED)
 
-static void i810ChooseRenderState(struct gl_context *ctx)
+void i810ChooseRenderState(struct gl_context *ctx)
 {
    TNLcontext *tnl = TNL_CONTEXT(ctx);
    i810ContextPtr imesa = I810_CONTEXT(ctx);
-   GLuint flags = ctx->_TriangleCaps;
+   GLuint flags =
+      ((ctx->Light.Enabled &&
+	ctx->Light.Model.TwoSide) ? DD_TRI_LIGHT_TWOSIDE : 0) |
+      ((ctx->Polygon.FrontMode != GL_FILL ||
+	ctx->Polygon.BackMode != GL_FILL) ? DD_TRI_UNFILLED : 0) |
+      (ctx->Polygon.StippleFlag ? DD_TRI_STIPPLE : 0) |
+      ((ctx->Polygon.OffsetPoint ||
+	ctx->Polygon.OffsetLine ||
+	ctx->Polygon.OffsetFill) ? DD_TRI_OFFSET : 0) |
+      (ctx->Line.StippleFlag ? DD_LINE_STIPPLE : 0);
    GLuint index = 0;
 
    if (I810_DEBUG & DEBUG_STATE)
-     fprintf(stderr,"\n%s\n",__FUNCTION__);
+      fprintf(stderr, "\n%s\n", __func__);
 
    if (flags & (ANY_FALLBACK_FLAGS|ANY_RASTER_FLAGS)) {
       if (flags & ANY_RASTER_FLAGS) {
@@ -634,11 +627,6 @@ static const GLenum reduced_prim[GL_POLYGON+1] = {
 
 /* Determine the rasterized primitive when not drawing unfilled
  * polygons.
- *
- * Used only for the default render stage which always decomposes
- * primitives to trianges/lines/points.  For the accelerated stage,
- * which renders strips as strips, the equivalent calculations are
- * performed in i810render.c.
  */
 static void i810RenderPrimitive( struct gl_context *ctx, GLenum prim )
 {
@@ -647,7 +635,8 @@ static void i810RenderPrimitive( struct gl_context *ctx, GLenum prim )
 
    imesa->render_primitive = prim;
 
-   if (rprim == GL_TRIANGLES && (ctx->_TriangleCaps & DD_TRI_UNFILLED))
+   if (rprim == GL_TRIANGLES && (ctx->Polygon.FrontMode != GL_FILL ||
+				 ctx->Polygon.BackMode != GL_FILL))
       return;
 
    if (imesa->reduced_primitive != rprim ||
@@ -656,34 +645,15 @@ static void i810RenderPrimitive( struct gl_context *ctx, GLenum prim )
    }
 }
 
-static void i810RunPipeline( struct gl_context *ctx )
-{
-   i810ContextPtr imesa = I810_CONTEXT(ctx);
-
-   if (imesa->new_state) {
-      if (imesa->new_state & _NEW_TEXTURE)
-	 i810UpdateTextureState( ctx );	/* may modify imesa->new_state */
-
-      if (!imesa->Fallback) {
-	 if (imesa->new_state & _I810_NEW_VERTEX)
-	    i810ChooseVertexState( ctx );
-
-	 if (imesa->new_state & _I810_NEW_RENDERSTATE)
-	    i810ChooseRenderState( ctx );
-      }
-
-      imesa->new_state = 0;
-   }
-
-   _tnl_run_pipeline( ctx );
-}
-
 static void i810RenderStart( struct gl_context *ctx )
 {
-   /* Check for projective textureing.  Make sure all texcoord
-    * pointers point to something.  (fix in mesa?)
-    */
-   i810CheckTexSizes( ctx );
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+
+   /* Projective texture coordinates need the software rasterizer */
+   if (!i810SetVertexFormat( ctx )) {
+      FALLBACK( I810_CONTEXT(ctx), I810_FALLBACK_TEXTURE, GL_TRUE );
+      tnl->Driver.Render.Start( ctx );
+   }
 }
 
 static void i810RenderFinish( struct gl_context *ctx )
@@ -710,42 +680,13 @@ void i810RasterPrimitive( struct gl_context *ctx,
    st1 &= ~ST1_ENABLE;
    aa &= ~AA_ENABLE;
 
-   if (I810_DEBUG & DEBUG_PRIMS) {
-      /* Prints reduced prim, and hw prim */
-      char *prim_name = "Unknown";
-      
-      switch(hwprim) {
-      case PR_LINES:
-	 prim_name = "Lines";
-	 break;
-      case PR_LINESTRIP:
-	 prim_name = "LineStrip";
-	 break;	 
-      case PR_TRIANGLES:
-	 prim_name = "Triangles";
-	 break;	 
-      case PR_TRISTRIP_0:
-	 prim_name = "TriStrip_0";
-	 break;	 
-      case PR_TRIFAN:
-	 prim_name = "TriFan";
-	 break;	 
-      case PR_POLYGON:
-	 prim_name = "Polygons";
-	 break;
-      default:
-	 break;
-      }
-
-      fprintf(stderr, "%s : rprim(%s), hwprim(%s)\n",
-	      __FUNCTION__,
-	      _mesa_lookup_enum_by_nr(rprim),
-	      prim_name);
-   }
+   if (I810_DEBUG & DEBUG_PRIMS)
+      fprintf(stderr, "%s : rprim(%s), hwprim(%u)\n", __func__,
+	      _mesa_enum_to_string(rprim), hwprim);
 
    switch (rprim) {
    case GL_TRIANGLES:
-      if (ctx->Polygon.StippleFlag)
+      if (ctx->Polygon.StippleFlag && imesa->stipple_in_hw)
 	 st1 |= ST1_ENABLE;
       if (ctx->Polygon.SmoothFlag)
 	 aa |= AA_ENABLE;
@@ -777,33 +718,35 @@ void i810RasterPrimitive( struct gl_context *ctx,
        lcs != imesa->Setup[I810_CTXREG_LCS])
    {
       I810_STATECHANGE(imesa, I810_UPLOAD_CTX);
-      imesa->hw_primitive = hwprim;
       imesa->Setup[I810_CTXREG_LCS] = lcs;
       imesa->Setup[I810_CTXREG_ST1] = st1;
       imesa->Setup[I810_CTXREG_AA] = aa;
    }
-   else if (hwprim != imesa->hw_primitive) {
-      I810_STATECHANGE(imesa, 0);
-      imesa->hw_primitive = hwprim;
-   }
+
+   /* A vertex packet holds one primitive type, see i810AllocDmaLow */
+   imesa->hw_primitive = hwprim;
 }
 
 /**********************************************************************/
 /*           Transition to/from hardware rasterization.               */
 /**********************************************************************/
-static char *fallbackStrings[] = {
+static const char * const fallbackStrings[] = {
    "Texture",
    "Draw buffer",
    "Read buffer",
    "Color mask",
+   "Unused",
+   "Specular",
+   "Logic op",
    "Render mode",
    "Stencil",
-   "Stipple",
+   "Blend equation",
+   "Blend function",
    "User disable"
 };
 
 
-static char *getFallbackString(GLuint bit)
+static const char *getFallbackString(GLuint bit)
 {
    int i = 0;
    while (bit > 1) {
@@ -815,18 +758,15 @@ static char *getFallbackString(GLuint bit)
 
 void i810Fallback( i810ContextPtr imesa, GLuint bit, GLboolean mode )
 {
-   struct gl_context *ctx = imesa->glCtx;
+   struct gl_context *ctx = &imesa->glCtx;
    TNLcontext *tnl = TNL_CONTEXT(ctx);
    GLuint oldfallback = imesa->Fallback;
-
-   if (0) fprintf(stderr, "%s old %x bit %x mode %d\n", __FUNCTION__,
-		  imesa->Fallback, bit, mode );
 
    if (mode) {
       imesa->Fallback |= bit;
       if (oldfallback == 0) {
-	 I810_FIREVERTICES(imesa);
-	 if (I810_DEBUG & DEBUG_FALLBACKS) 
+	 FLUSH_BATCH(imesa);
+	 if (I810_DEBUG & DEBUG_FALLBACKS)
 	    fprintf(stderr, "ENTER FALLBACK %s\n", getFallbackString( bit ));
 	 _swsetup_Wakeup( ctx );
 	 imesa->RenderIndex = ~0;
@@ -836,13 +776,18 @@ void i810Fallback( i810ContextPtr imesa, GLuint bit, GLboolean mode )
       imesa->Fallback &= ~bit;
       if (oldfallback == bit) {
 	 _swrast_flush( ctx );
-	 if (I810_DEBUG & DEBUG_FALLBACKS) 
+	 if (I810_DEBUG & DEBUG_FALLBACKS)
 	    fprintf(stderr, "LEAVE FALLBACK %s\n", getFallbackString( bit ));
 	 tnl->Driver.Render.Start = i810RenderStart;
 	 tnl->Driver.Render.PrimitiveNotify = i810RenderPrimitive;
 	 tnl->Driver.Render.Finish = i810RenderFinish;
-	 tnl->Driver.Render.BuildVertices = i810BuildVertices;
-	 imesa->new_state |= (_I810_NEW_RENDERSTATE|_I810_NEW_VERTEX);
+	 tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
+	 tnl->Driver.Render.CopyPV = _tnl_copy_pv;
+	 tnl->Driver.Render.Interp = _tnl_interp;
+	 _tnl_invalidate_vertex_state( ctx, ~0 );
+	 _tnl_invalidate_vertices( ctx, ~0 );
+	 imesa->vertex_size = 0;
+	 imesa->NewGLState |= (_I810_NEW_RENDERSTATE|_I810_NEW_VERTEX);
       }
    }
 }
@@ -863,10 +808,13 @@ void i810InitTriFuncs( struct gl_context *ctx )
       firsttime = 0;
    }
 
-   tnl->Driver.RunPipeline = i810RunPipeline;
+   I810_CONTEXT(ctx)->RenderIndex = ~0;
+
    tnl->Driver.Render.Start = i810RenderStart;
    tnl->Driver.Render.Finish = i810RenderFinish;
    tnl->Driver.Render.PrimitiveNotify = i810RenderPrimitive;
    tnl->Driver.Render.ResetLineStipple = _swrast_ResetLineStipple;
-   tnl->Driver.Render.BuildVertices = i810BuildVertices;
+   tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
+   tnl->Driver.Render.CopyPV = _tnl_copy_pv;
+   tnl->Driver.Render.Interp = _tnl_interp;
 }

@@ -1,6 +1,7 @@
 /*
  * GLX Hardware Device Driver for Intel i810
  * Copyright (C) 1999 Keith Whitwell
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -28,8 +29,15 @@
 
 #include "main/mtypes.h"
 
-extern void i810PrintRenderState( const char *msg, GLuint state );
 extern void i810InitTriFuncs( struct gl_context *ctx );
 extern void i810RasterPrimitive( struct gl_context *ctx, GLenum rprim, GLuint hwprim );
+extern void i810ChooseRenderState( struct gl_context *ctx );
+
+#define _I810_NEW_RENDERSTATE (_NEW_LINE |			\
+			       _NEW_POINT |			\
+			       _NEW_POLYGON |			\
+			       _NEW_LIGHT |			\
+			       _NEW_PROGRAM |			\
+			       _NEW_POLYGONSTIPPLE)
 
 #endif
