@@ -358,7 +358,8 @@ static struct {
 #define TAB rast_tab
 
 
-#define DEPTH_SCALE 1.0
+/* Interpolated 24 bit depth resolves 2 LSB near the near plane */
+#define DEPTH_SCALE (mmesa->depth_rb && mmesa->depth_rb->cpp == 4 ? 2.0 : 1.0)
 #define UNFILLED_TRI unfilled_tri
 #define UNFILLED_QUAD unfilled_quad
 #define VERT_X(_v) _v->v.x
