@@ -76,6 +76,7 @@ static const int glint_chip_ids[] = {
 bool is_nouveau_vieux(int fd);
 bool is_kernel_i915(int fd);
 bool is_kernel_mga(int fd);
+bool is_kernel_mach64(int fd);
 
 static const struct {
    int vendor_id;
@@ -89,6 +90,7 @@ static const struct {
    { 0x8086, "i965", i965_chip_ids, ARRAY_SIZE(i965_chip_ids) },
    { 0x8086, "crocus", crocus_chip_ids, ARRAY_SIZE(crocus_chip_ids) },
    { 0x8086, "iris", NULL, -1, is_kernel_i915 },
+   { 0x1002, "mach64", NULL, -1, is_kernel_mach64 },
    { 0x1002, "radeon", r100_chip_ids, ARRAY_SIZE(r100_chip_ids) },
    { 0x1002, "r200", r200_chip_ids, ARRAY_SIZE(r200_chip_ids) },
    { 0x1002, "r300", r300_chip_ids, ARRAY_SIZE(r300_chip_ids) },

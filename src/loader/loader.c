@@ -143,6 +143,17 @@ is_kernel_mga(int fd)
    return is_mga;
 }
 
+/* ATI Mach64 cards share the vendor ID with the Radeon drivers */
+bool
+is_kernel_mach64(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_mach64 = kernel_driver && strcmp(kernel_driver, "mach64") == 0;
+
+   free(kernel_driver);
+   return is_mach64;
+}
+
 #if defined(HAVE_LIBDRM)
 int
 loader_open_render_node(const char *name)
