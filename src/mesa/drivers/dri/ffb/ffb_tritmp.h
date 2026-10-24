@@ -1,11 +1,11 @@
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 
-static void TAG(ffb_triangle)( GLcontext *ctx, 	
+static void TAG(ffb_triangle)( struct gl_context *ctx, 	
 			       ffb_vertex *v0,
 			       ffb_vertex *v1,
 			       ffb_vertex *v2 )
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
-	ffb_fbcPtr ffb = fmesa->regs;
 #if (IND & FFB_TRI_FLAT_BIT)
 	GLuint const_fg;
 #endif
@@ -50,73 +50,60 @@ static void TAG(ffb_triangle)( GLcontext *ctx,
 #endif
 #endif
 
+	ffbPrimBegin(fmesa, 1 + 3 * 7);
 
 #if (IND & FFB_TRI_FLAT_BIT)
-	FFBFifo(fmesa, 1);
-	ffb->fg = const_fg;
-#endif
-
-#if (IND & FFB_TRI_FLAT_BIT)
-	FFBFifo(fmesa, 9);
-#else
-#if (IND & FFB_TRI_ALPHA_BIT)
-	FFBFifo(fmesa, 21);
-#else
-	FFBFifo(fmesa, 18);
-#endif
+	FFB_WRITE(fmesa, FG, const_fg);
 #endif
 
 	FFB_DUMP_VERTEX(v0);
 #if !(IND & FFB_TRI_FLAT_BIT)
 #if (IND & FFB_TRI_ALPHA_BIT)
-	ffb->alpha = FFB_GET_ALPHA(v0);
+	FFB_WRITE(fmesa, ALPHA, FFB_GET_ALPHA(v0));
 #endif
-	ffb->red   = FFB_GET_RED(v0);
-	ffb->green = FFB_GET_GREEN(v0);
-	ffb->blue  = FFB_GET_BLUE(v0);
+	FFB_WRITE(fmesa, RED, FFB_GET_RED(v0));
+	FFB_WRITE(fmesa, GREEN, FFB_GET_GREEN(v0));
+	FFB_WRITE(fmesa, BLUE, FFB_GET_BLUE(v0));
 #endif
-	ffb->z     = FFB_GET_Z(v0);
-	ffb->ryf   = FFB_GET_Y(v0);
-	ffb->rxf   = FFB_GET_X(v0);
+	FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+	FFB_WRITE(fmesa, RYF, FFB_GET_Y(v0));
+	FFB_WRITE(fmesa, RXF, FFB_GET_X(v0));
 
 	FFB_DUMP_VERTEX(v1);
 #if !(IND & FFB_TRI_FLAT_BIT)
 #if (IND & FFB_TRI_ALPHA_BIT)
-	ffb->alpha = FFB_GET_ALPHA(v1);
+	FFB_WRITE(fmesa, ALPHA, FFB_GET_ALPHA(v1));
 #endif
-	ffb->red   = FFB_GET_RED(v1);
-	ffb->green = FFB_GET_GREEN(v1);
-	ffb->blue  = FFB_GET_BLUE(v1);
+	FFB_WRITE(fmesa, RED, FFB_GET_RED(v1));
+	FFB_WRITE(fmesa, GREEN, FFB_GET_GREEN(v1));
+	FFB_WRITE(fmesa, BLUE, FFB_GET_BLUE(v1));
 #endif
-	ffb->z     = FFB_GET_Z(v1);
-	ffb->y     = FFB_GET_Y(v1);
-	ffb->x     = FFB_GET_X(v1);
+	FFB_WRITE(fmesa, Z, FFB_GET_Z(v1));
+	FFB_WRITE(fmesa, Y, FFB_GET_Y(v1));
+	FFB_WRITE(fmesa, X, FFB_GET_X(v1));
 
 	FFB_DUMP_VERTEX(v2);
 #if !(IND & FFB_TRI_FLAT_BIT)
 #if (IND & FFB_TRI_ALPHA_BIT)
-	ffb->alpha = FFB_GET_ALPHA(v2);
+	FFB_WRITE(fmesa, ALPHA, FFB_GET_ALPHA(v2));
 #endif
-	ffb->red   = FFB_GET_RED(v2);
-	ffb->green = FFB_GET_GREEN(v2);
-	ffb->blue  = FFB_GET_BLUE(v2);
+	FFB_WRITE(fmesa, RED, FFB_GET_RED(v2));
+	FFB_WRITE(fmesa, GREEN, FFB_GET_GREEN(v2));
+	FFB_WRITE(fmesa, BLUE, FFB_GET_BLUE(v2));
 #endif
-	ffb->z     = FFB_GET_Z(v2);
-	ffb->y     = FFB_GET_Y(v2);
-	ffb->x     = FFB_GET_X(v2);
+	FFB_WRITE(fmesa, Z, FFB_GET_Z(v2));
+	FFB_WRITE(fmesa, Y, FFB_GET_Y(v2));
+	FFB_WRITE(fmesa, X, FFB_GET_X(v2));
 
-	fmesa->ffbScreen->rp_active = 1;
 }
 
-
-static void TAG(ffb_quad)(GLcontext *ctx, 			      
+static void TAG(ffb_quad)(struct gl_context *ctx, 			      
 			  ffb_vertex *v0,
 			  ffb_vertex *v1,
 			  ffb_vertex *v2,
 			  ffb_vertex *v3 )
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
-	ffb_fbcPtr ffb = fmesa->regs;
 #if (IND & FFB_TRI_FLAT_BIT)
 	GLuint const_fg;
 #endif
@@ -161,71 +148,64 @@ static void TAG(ffb_quad)(GLcontext *ctx,
 #endif
 #endif
 
+	ffbPrimBegin(fmesa, 1 + 4 * 7);
 
 #if (IND & FFB_TRI_FLAT_BIT)
-	FFBFifo(fmesa, 13);
-	ffb->fg = const_fg;
-#else
-#if (IND & FFB_TRI_ALPHA_BIT)
-	FFBFifo(fmesa, 28);
-#else
-	FFBFifo(fmesa, 24);
-#endif
+	FFB_WRITE(fmesa, FG, const_fg);
 #endif
 
 	FFB_DUMP_VERTEX(v0);
 #if !(IND & FFB_TRI_FLAT_BIT)
 #if (IND & FFB_TRI_ALPHA_BIT)
-	ffb->alpha = FFB_GET_ALPHA(v0);
+	FFB_WRITE(fmesa, ALPHA, FFB_GET_ALPHA(v0));
 #endif
-	ffb->red   = FFB_GET_RED(v0);
-	ffb->green = FFB_GET_GREEN(v0);
-	ffb->blue  = FFB_GET_BLUE(v0);
+	FFB_WRITE(fmesa, RED, FFB_GET_RED(v0));
+	FFB_WRITE(fmesa, GREEN, FFB_GET_GREEN(v0));
+	FFB_WRITE(fmesa, BLUE, FFB_GET_BLUE(v0));
 #endif
-	ffb->z     = FFB_GET_Z(v0);
-	ffb->ryf   = FFB_GET_Y(v0);
-	ffb->rxf   = FFB_GET_X(v0);
+	FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+	FFB_WRITE(fmesa, RYF, FFB_GET_Y(v0));
+	FFB_WRITE(fmesa, RXF, FFB_GET_X(v0));
 
 	FFB_DUMP_VERTEX(v1);
 #if !(IND & FFB_TRI_FLAT_BIT)
 #if (IND & FFB_TRI_ALPHA_BIT)
-	ffb->alpha = FFB_GET_ALPHA(v1);
+	FFB_WRITE(fmesa, ALPHA, FFB_GET_ALPHA(v1));
 #endif
-	ffb->red   = FFB_GET_RED(v1);
-	ffb->green = FFB_GET_GREEN(v1);
-	ffb->blue  = FFB_GET_BLUE(v1);
+	FFB_WRITE(fmesa, RED, FFB_GET_RED(v1));
+	FFB_WRITE(fmesa, GREEN, FFB_GET_GREEN(v1));
+	FFB_WRITE(fmesa, BLUE, FFB_GET_BLUE(v1));
 #endif
-	ffb->z     = FFB_GET_Z(v1);
-	ffb->y     = FFB_GET_Y(v1);
-	ffb->x     = FFB_GET_X(v1);
+	FFB_WRITE(fmesa, Z, FFB_GET_Z(v1));
+	FFB_WRITE(fmesa, Y, FFB_GET_Y(v1));
+	FFB_WRITE(fmesa, X, FFB_GET_X(v1));
 
 	FFB_DUMP_VERTEX(v2);
 #if !(IND & FFB_TRI_FLAT_BIT)
 #if (IND & FFB_TRI_ALPHA_BIT)
-	ffb->alpha = FFB_GET_ALPHA(v2);
+	FFB_WRITE(fmesa, ALPHA, FFB_GET_ALPHA(v2));
 #endif
-	ffb->red   = FFB_GET_RED(v2);
-	ffb->green = FFB_GET_GREEN(v2);
-	ffb->blue  = FFB_GET_BLUE(v2);
+	FFB_WRITE(fmesa, RED, FFB_GET_RED(v2));
+	FFB_WRITE(fmesa, GREEN, FFB_GET_GREEN(v2));
+	FFB_WRITE(fmesa, BLUE, FFB_GET_BLUE(v2));
 #endif
-	ffb->z     = FFB_GET_Z(v2);
-	ffb->y     = FFB_GET_Y(v2);
-	ffb->x     = FFB_GET_X(v2);
+	FFB_WRITE(fmesa, Z, FFB_GET_Z(v2));
+	FFB_WRITE(fmesa, Y, FFB_GET_Y(v2));
+	FFB_WRITE(fmesa, X, FFB_GET_X(v2));
 
 	FFB_DUMP_VERTEX(v3);
 #if !(IND & FFB_TRI_FLAT_BIT)
 #if (IND & FFB_TRI_ALPHA_BIT)
-	ffb->alpha = FFB_GET_ALPHA(v3);
+	FFB_WRITE(fmesa, ALPHA, FFB_GET_ALPHA(v3));
 #endif
-	ffb->red   = FFB_GET_RED(v3);
-	ffb->green = FFB_GET_GREEN(v3);
-	ffb->blue  = FFB_GET_BLUE(v3);
+	FFB_WRITE(fmesa, RED, FFB_GET_RED(v3));
+	FFB_WRITE(fmesa, GREEN, FFB_GET_GREEN(v3));
+	FFB_WRITE(fmesa, BLUE, FFB_GET_BLUE(v3));
 #endif
-	ffb->z     = FFB_GET_Z(v3);
-	ffb->dmyf  = FFB_GET_Y(v3);
-	ffb->dmxf  = FFB_GET_X(v3);
+	FFB_WRITE(fmesa, Z, FFB_GET_Z(v3));
+	FFB_WRITE(fmesa, DMYF, FFB_GET_Y(v3));
+	FFB_WRITE(fmesa, DMXF, FFB_GET_X(v3));
 
-	fmesa->ffbScreen->rp_active = 1;
 }
 
 static void TAG(ffb_init)(void)

@@ -1,7 +1,8 @@
-/* 
+/*
  *
  * GLX Hardware Device Driver for Sun Creator/Creator3D
  * Copyright (C) 2000, 2001 David S. Miller
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -25,91 +26,126 @@
  *    David S. Miller <davem@redhat.com>
  */
 
+#include <stdio.h>
+#include <string.h>
+#include <xf86drm.h>
+
 #include "main/mtypes.h"
-#include "main/mm.h"
+#include "main/framebuffer.h"
+#include "main/fbobject.h"
 #include "ffb_dd.h"
 #include "ffb_span.h"
 #include "ffb_context.h"
 #include "ffb_clear.h"
-#include "ffb_lock.h"
+#include "ffb_bitmap.h"
+#include "ffb_state.h"
 
-#define FFB_DATE	"20021125"
+#define FFB_DATE	"20260424"
 
-PUBLIC const char __driConfigOptions[] = { 0 };
-const GLuint __driNConfigOptions = 0;
+const char *ffbGetRendererString(const ffbScreenPrivate *ffbScreen)
+{
+	static const char *const names[] = {
+		[FFB_BOARD_FFB1] = " FFB1",
+		[FFB_BOARD_FFB2] = " FFB2",
+		[FFB_BOARD_FFB2PLUS] = " FFB2PLUS",
+		[FFB_BOARD_AFB] = " AFB",
+	};
+	static char buffer[128];
+
+	snprintf(buffer, sizeof(buffer), "Mesa DRI FFB " FFB_DATE "%s",
+		 ffbScreen->board < ARRAY_SIZE(names) && names[ffbScreen->board] ?
+		 names[ffbScreen->board] : "");
+	return buffer;
+}
 
 /* Mesa's Driver Functions */
 
-static const GLubyte *ffbDDGetString(GLcontext *ctx, GLenum name)
+static const GLubyte *ffbDDGetString(struct gl_context *ctx, GLenum name)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
-	static char buffer[128];
 
 	switch (name) {
 	case GL_VENDOR:
 		return (GLubyte *) "David S. Miller";
 
 	case GL_RENDERER:
-		sprintf(buffer, "Mesa DRI FFB " FFB_DATE);
-
-		if (fmesa->ffb_sarea->flags & FFB_DRI_FFB2)
-			strncat(buffer, " FFB2", 5);
-		if (fmesa->ffb_sarea->flags & FFB_DRI_FFB2PLUS)
-			strncat(buffer, " FFB2PLUS", 9);
-		if (fmesa->ffb_sarea->flags & FFB_DRI_PAC1)
-			strncat(buffer, " PAC1", 5);
-		if (fmesa->ffb_sarea->flags & FFB_DRI_PAC2)
-			strncat(buffer, " PAC2", 5);
-
-#ifdef USE_SPARC_ASM
-		strncat(buffer, " Sparc", 6);
-#endif
-
-		return (GLubyte *) buffer;
+		return (GLubyte *) ffbGetRendererString(fmesa->ffbScreen);
 
 	default:
 		return NULL;
 	};
 }
 
-
-static void ffbBufferSize(GLframebuffer *buffer, GLuint *width, GLuint *height)
+/* Hand the queued register writes to the kernel */
+void ffbFlushCmdBuf(ffbContextPtr fmesa)
 {
-	GET_CURRENT_CONTEXT(ctx);
+	if (!fmesa->cmdbuf.used)
+		return;
+
+	ffb_cmdbuf_submit(&fmesa->cmdbuf, fmesa->ffbScreen->sPriv->fd,
+			  fmesa->kctx);
+
+	/* Views are bound per submission */
+	fmesa->bind_dirty = GL_TRUE;
+}
+
+/*
+ * Start a primitive of up to nwrites register writes.  Strips depend on
+ * the vertex registers, a submission is only split between primitives.
+ */
+void ffbPrimBegin(ffbContextPtr fmesa, unsigned nwrites)
+{
+	struct ffb_cmdbuf *cb = &fmesa->cmdbuf;
+
+	ffbSyncSoftware(fmesa);
+
+	if (cb->used && cb->used + 2 * nwrites > FFB_CMDBUF_FLUSH_DWORDS)
+		ffbFlushCmdBuf(fmesa);
+
+	if (fmesa->bind_dirty || fmesa->state_dirty)
+		ffbSyncHardware(fmesa);
+}
+
+static void ffbDDFlush(struct gl_context *ctx, unsigned gallium_flush_flags)
+{
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+	__DRIcontext *driContext = fmesa->driContext;
 
-	LOCK_HARDWARE(fmesa);
-	*width = fmesa->driDrawable->w;
-	*height = fmesa->driDrawable->h;
-	UNLOCK_HARDWARE(fmesa);
+	ffbSyncSoftware(fmesa);
+	ffbFlushCmdBuf(fmesa);
+
+	/* Teardown binds the context without a drawable */
+	if (fmesa->front_buffer_dirty && ctx->DrawBuffer &&
+	    _mesa_is_winsys_fbo(ctx->DrawBuffer)) {
+		__DRIscreen *const screen = fmesa->ffbScreen->sPriv;
+
+		if (screen->dri2.loader && screen->dri2.loader->base.version >= 2 &&
+		    screen->dri2.loader->flushFrontBuffer &&
+		    driContext->driDrawablePriv &&
+		    driContext->driDrawablePriv->loaderPrivate) {
+			fmesa->front_buffer_dirty = GL_FALSE;
+			(*screen->dri2.loader->flushFrontBuffer)(driContext->driDrawablePriv,
+					driContext->driDrawablePriv->loaderPrivate);
+		}
+	}
 }
 
-void ffbDDExtensionsInit(GLcontext *ctx)
-{
-	/* Nothing for now until we start to add
-	 * real acceleration. -DaveM
-	 */
-
-	/* XXX Need to turn off GL_EXT_blend_func_separate for one.
-	 * XXX Also BlendEquation should be turned off too, what
-	 * XXX EXT is that assosciated with?
-	 */
-}
-
-static void ffbDDFinish(GLcontext *ctx)
+static void ffbDDFinish(struct gl_context *ctx)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+	struct drm_ffb_wait wait;
 
-	LOCK_HARDWARE(fmesa);
-	FFBWait(fmesa, fmesa->regs);
-	UNLOCK_HARDWARE(fmesa);
+	ffbDDFlush(ctx, 0);
+
+	memset(&wait, 0, sizeof(wait));
+	drmIoctl(fmesa->ffbScreen->sPriv->fd, DRM_IOCTL_FFB_WAIT, &wait);
 }
 
-void ffbDDInitDriverFuncs(GLcontext *ctx)
+void ffbDDInitDriverFuncs(struct dd_function_table *functions)
 {
-	ctx->Driver.GetBufferSize	 = ffbBufferSize;
-	ctx->Driver.GetString		 = ffbDDGetString;
-	ctx->Driver.Clear		 = ffbDDClear;
-
-	ctx->Driver.Finish		 = ffbDDFinish;
+	functions->GetString	= ffbDDGetString;
+	functions->Clear	= ffbDDClear;
+	functions->Flush	= ffbDDFlush;
+	functions->Finish	= ffbDDFinish;
+	functions->Bitmap	= ffbDDBitmap;
 }

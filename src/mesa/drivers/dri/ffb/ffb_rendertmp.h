@@ -1,10 +1,10 @@
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 
 #define IMPL_LOCAL_VARS						\
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);			\
-	ffb_fbcPtr ffb = fmesa->regs;				\
 	const GLuint * const elt = TNL_CONTEXT(ctx)->vb.Elts;	\
 	FFB_DELAYED_VIEWPORT_VARS;				\
-	(void) fmesa; (void) ffb; (void) elt
+	(void) fmesa; (void) elt
 
 #if (IND & FFB_FLAT_BIT)
 #define FFB_DECLARE_CACHED_COLOR(NAME)		\
@@ -14,11 +14,11 @@
 #define FFB_CACHED_COLOR_SAME(NAME1, NAME2)	\
 	((NAME1) == (NAME2))
 #define FFB_CACHED_COLOR_SET(NAME)		\
-	ffb->fg = (NAME)
+	FFB_WRITE(fmesa, FG, (NAME))
 #define FFB_CACHED_COLOR_UPDATE(NAME1, NAME2)	\
-	ffb->fg = (NAME1) = (NAME2)
+	do { (NAME1) = (NAME2); FFB_WRITE(fmesa, FG, (NAME1)); } while (0)
 #define FFB_SET_PRIM_COLOR(COLOR_VERTEX)	\
-	ffb->fg = FFB_PACK_CONST_UBYTE_ARGB_COLOR((COLOR_VERTEX)->color[0])
+	FFB_WRITE(fmesa, FG, FFB_PACK_CONST_UBYTE_ARGB_COLOR((COLOR_VERTEX)->color[0]))
 #define FFB_PRIM_COLOR_COST			1
 #define FFB_SET_VERTEX_COLOR(VTX)		/**/
 #define FFB_VERTEX_COLOR_COST			0
@@ -32,152 +32,145 @@
 #define FFB_PRIM_COLOR_COST			0
 #if (IND & FFB_ALPHA_BIT)
 #define FFB_SET_VERTEX_COLOR(VTX)		\
-	ffb->alpha = FFB_GET_ALPHA(VTX);	\
-	ffb->red   = FFB_GET_RED(VTX);		\
-	ffb->green = FFB_GET_GREEN(VTX);	\
-	ffb->blue  = FFB_GET_BLUE(VTX)
+	do {	FFB_WRITE(fmesa, ALPHA, FFB_GET_ALPHA(VTX));	\
+		FFB_WRITE(fmesa, RED, FFB_GET_RED(VTX));	\
+		FFB_WRITE(fmesa, GREEN, FFB_GET_GREEN(VTX));	\
+		FFB_WRITE(fmesa, BLUE, FFB_GET_BLUE(VTX));	\
+	} while (0)
 #define FFB_VERTEX_COLOR_COST			4
 #else
 #define FFB_SET_VERTEX_COLOR(VTX)		\
-	ffb->red   = FFB_GET_RED(VTX);		\
-	ffb->green = FFB_GET_GREEN(VTX);	\
-	ffb->blue  = FFB_GET_BLUE(VTX)
+	do {	FFB_WRITE(fmesa, RED, FFB_GET_RED(VTX));	\
+		FFB_WRITE(fmesa, GREEN, FFB_GET_GREEN(VTX));	\
+		FFB_WRITE(fmesa, BLUE, FFB_GET_BLUE(VTX));	\
+	} while (0)
 #define FFB_VERTEX_COLOR_COST			3
 #endif
 #endif
 
-#define RESET_STIPPLE	ffb->lpat = fmesa->lpat;
+#define RESET_STIPPLE	FFB_WRITE(fmesa, LPAT, fmesa->lpat);
+
+/* Upper bound of the register writes for n vertices of one primitive */
+#define FFB_PRIM_WRITES(n)	\
+	(((n) + 2) * (1 + FFB_PRIM_COLOR_COST + 3 * (FFB_VERTEX_COLOR_COST + 3)))
 
 #if !(IND & (FFB_TRI_CULL_BIT))
-static void TAG(ffb_vb_points)(GLcontext *ctx, GLuint start, GLuint count, GLuint flags)
+static void TAG(ffb_vb_points)(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
 {
 	GLint i;
 	IMPL_LOCAL_VARS;
 
 #ifdef FFB_RENDER_TRACE
 	fprintf(stderr, "%s: start(%d) count(%d) flags(%x)\n",
-		__FUNCTION__, start, count, flags);
+		__func__, start, count, flags);
 #endif
 	ffbRenderPrimitive(ctx, GL_POINTS);
-	if (ctx->_TriangleCaps & DD_POINT_SMOOTH) {
+	ffbPrimBegin(fmesa, FFB_PRIM_WRITES(count - start));
+	if (ctx->Point.SmoothFlag) {
 		for (i = start; i < count; i++) {
 			ffb_vertex *v0 = &fmesa->verts[ELT(i)];
 
-			FFBFifo(fmesa, 4);
-			ffb->fg = FFB_PACK_CONST_UBYTE_ARGB_COLOR(v0->color[0]);
-			ffb->z = FFB_GET_Z(v0);
-			ffb->y = FFB_GET_Y(v0) + 0x8000 /* FIX ME */;
-			ffb->x = FFB_GET_X(v0) + 0x8000 /* FIX ME */;
+			FFB_WRITE(fmesa, FG, FFB_PACK_CONST_UBYTE_ARGB_COLOR(v0->color[0]));
+			FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+			FFB_WRITE(fmesa, Y, FFB_GET_Y(v0) + 0x8000 /* FIX ME */);
+			FFB_WRITE(fmesa, X, FFB_GET_X(v0) + 0x8000 /* FIX ME */);
 		}
 	} else {
 		for (i = start; i < count; i++) {
 			ffb_vertex *v0 = &fmesa->verts[ELT(i)];
-			FFBFifo(fmesa, 4);
-			ffb->fg = FFB_PACK_CONST_UBYTE_ARGB_COLOR(v0->color[0]);
-			ffb->constz = Z_FROM_MESA(FFB_Z_TO_FLOAT(FFB_GET_Z(v0)));
-			ffb->bh = FFB_GET_Y(v0) >> 16;
-			ffb->bw = FFB_GET_X(v0) >> 16;
+			FFB_WRITE(fmesa, FG, FFB_PACK_CONST_UBYTE_ARGB_COLOR(v0->color[0]));
+			FFB_WRITE(fmesa, CONSTZ, MIN2((GLuint) FFB_GET_Z(v0) >> 2, 0x0fffffff));
+			FFB_WRITE(fmesa, BH, FFB_GET_Y(v0) >> 16);
+			FFB_WRITE(fmesa, BW, FFB_GET_X(v0) >> 16);
 		}
 	}
 
-	fmesa->ffbScreen->rp_active = 1;
 }
 
-static void TAG(ffb_vb_lines)(GLcontext *ctx, GLuint start, GLuint count, GLuint flags)
+static void TAG(ffb_vb_lines)(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
 {
 	GLint i;
 	IMPL_LOCAL_VARS;
 
 #ifdef FFB_RENDER_TRACE
 	fprintf(stderr, "%s: start(%d) count(%d) flags(%x)\n",
-		__FUNCTION__, start, count, flags);
+		__func__, start, count, flags);
 #endif
 	ffbRenderPrimitive(ctx, GL_LINES);
+	ffbPrimBegin(fmesa, FFB_PRIM_WRITES(count - start));
 	for (i = start + 1; i < count; i += 2) {
-		ffb_vertex *v0 = &fmesa->verts[i - 1];
-		ffb_vertex *v1 = &fmesa->verts[i - 0];
-
-		FFBFifo(fmesa, (1 + FFB_PRIM_COLOR_COST +
-				(FFB_VERTEX_COLOR_COST * 2) + 6));
+		ffb_vertex *v0 = &fmesa->verts[ELT(i - 1)];
+		ffb_vertex *v1 = &fmesa->verts[ELT(i - 0)];
 
 		RESET_STIPPLE;
 
 		FFB_SET_PRIM_COLOR(v1);
 
 		FFB_SET_VERTEX_COLOR(v0);
-		ffb->z   = FFB_GET_Z(v0);
-		ffb->ryf = FFB_GET_Y(v0);
-		ffb->rxf = FFB_GET_X(v0);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+		FFB_WRITE(fmesa, RYF, FFB_GET_Y(v0));
+		FFB_WRITE(fmesa, RXF, FFB_GET_X(v0));
 
 		FFB_SET_VERTEX_COLOR(v1);
-		ffb->z   = FFB_GET_Z(v1);
-		ffb->y   = FFB_GET_Y(v1);
-		ffb->x   = FFB_GET_X(v1);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v1));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v1));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v1));
 	}
 }
 
-static void TAG(ffb_vb_line_loop)(GLcontext *ctx, GLuint start, GLuint count, GLuint flags)
+static void TAG(ffb_vb_line_loop)(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
 {
 	GLint i;
 	IMPL_LOCAL_VARS;
 
 #ifdef FFB_RENDER_TRACE
 	fprintf(stderr, "%s: start(%d) count(%d) flags(%x)\n",
-		__FUNCTION__, start, count, flags);
+		__func__, start, count, flags);
 #endif
 	ffbRenderPrimitive(ctx, GL_LINE_LOOP);
+	ffbPrimBegin(fmesa, FFB_PRIM_WRITES(count - start));
 	if ((flags & PRIM_BEGIN) != 0) {
 		ffb_vertex *v0 = &fmesa->verts[ELT(start + 0)];
 		ffb_vertex *v1 = &fmesa->verts[ELT(start + 1)];
 
-		FFBFifo(fmesa, (1 + FFB_PRIM_COLOR_COST +
-				((FFB_VERTEX_COLOR_COST * 2) + (3 * 2))));
-
 		RESET_STIPPLE;
 
 		FFB_SET_PRIM_COLOR(v1);
 
 		FFB_SET_VERTEX_COLOR(v0);
-		ffb->z   = FFB_GET_Z(v0);
-		ffb->ryf = FFB_GET_Y(v0);
-		ffb->rxf = FFB_GET_X(v0);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+		FFB_WRITE(fmesa, RYF, FFB_GET_Y(v0));
+		FFB_WRITE(fmesa, RXF, FFB_GET_X(v0));
 
 		FFB_SET_VERTEX_COLOR(v1);
-		ffb->z   = FFB_GET_Z(v1);
-		ffb->y   = FFB_GET_Y(v1);
-		ffb->x   = FFB_GET_X(v1);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v1));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v1));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v1));
 	}
 	for (i = start + 2; i < count; i++) {
 		ffb_vertex *v0 = &fmesa->verts[ELT(i)];
 
-		FFBFifo(fmesa, (FFB_PRIM_COLOR_COST +
-				(FFB_VERTEX_COLOR_COST + 3)));
-
 		FFB_SET_PRIM_COLOR(v0);
 
 		FFB_SET_VERTEX_COLOR(v0);
-		ffb->z   = FFB_GET_Z(v0);
-		ffb->y   = FFB_GET_Y(v0);
-		ffb->x   = FFB_GET_X(v0);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v0));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v0));
 	}
 	if ((flags & PRIM_END) != 0) {
 		ffb_vertex *v0 = &fmesa->verts[ELT(start)];
 
-		FFBFifo(fmesa, (FFB_PRIM_COLOR_COST +
-				(FFB_VERTEX_COLOR_COST + 3)));
-
 		FFB_SET_PRIM_COLOR(v0);
 
 		FFB_SET_VERTEX_COLOR(v0);
-		ffb->z   = FFB_GET_Z(v0);
-		ffb->y   = FFB_GET_Y(v0);
-		ffb->x   = FFB_GET_X(v0);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v0));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v0));
 	}
 
-	fmesa->ffbScreen->rp_active = 1;
 }
 
-static void TAG(ffb_vb_line_strip)(GLcontext *ctx, GLuint start, GLuint count, GLuint flags)
+static void TAG(ffb_vb_line_strip)(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
 {
 	GLint i;
 	FFB_DECLARE_CACHED_COLOR(cached_fg)
@@ -185,11 +178,10 @@ static void TAG(ffb_vb_line_strip)(GLcontext *ctx, GLuint start, GLuint count, G
 
 #ifdef FFB_RENDER_TRACE
 	fprintf(stderr, "%s: start(%d) count(%d) flags(%x)\n",
-		__FUNCTION__, start, count, flags);
+		__func__, start, count, flags);
 #endif
 	ffbRenderPrimitive(ctx, GL_LINE_STRIP);
-	FFBFifo(fmesa, (1 + FFB_PRIM_COLOR_COST +
-			((FFB_VERTEX_COLOR_COST * 2) + (3 * 2))));
+	ffbPrimBegin(fmesa, FFB_PRIM_WRITES(count - start));
 
 	RESET_STIPPLE;
 
@@ -201,14 +193,14 @@ static void TAG(ffb_vb_line_strip)(GLcontext *ctx, GLuint start, GLuint count, G
 		FFB_CACHED_COLOR_SET(cached_fg);
 
 		FFB_SET_VERTEX_COLOR(v0);
-		ffb->z = FFB_GET_Z(v0);
-		ffb->ryf = FFB_GET_Y(v0);
-		ffb->rxf = FFB_GET_X(v0);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+		FFB_WRITE(fmesa, RYF, FFB_GET_Y(v0));
+		FFB_WRITE(fmesa, RXF, FFB_GET_X(v0));
 
 		FFB_SET_VERTEX_COLOR(v1);
-		ffb->z = FFB_GET_Z(v1);
-		ffb->y = FFB_GET_Y(v1);
-		ffb->x = FFB_GET_X(v1);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v1));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v1));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v1));
 	}
 
 	for (i = start + 2; i < count; i++) {
@@ -217,20 +209,16 @@ static void TAG(ffb_vb_line_strip)(GLcontext *ctx, GLuint start, GLuint count, G
 
 		FFB_COMPUTE_CACHED_COLOR(new_fg, v1);
 		if (FFB_CACHED_COLOR_SAME(cached_fg, new_fg)) {
-			FFBFifo(fmesa, ((FFB_VERTEX_COLOR_COST * 1) + (3 * 1)));
 		} else {
-			FFBFifo(fmesa, (FFB_PRIM_COLOR_COST +
-					(FFB_VERTEX_COLOR_COST * 1) + (3 * 1)));
 			FFB_CACHED_COLOR_UPDATE(cached_fg, new_fg);
 		}
 
 		FFB_SET_VERTEX_COLOR(v1);
-		ffb->z   = FFB_GET_Z(v1);
-		ffb->y   = FFB_GET_Y(v1);
-		ffb->x   = FFB_GET_X(v1);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v1));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v1));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v1));
 	}
 
-	fmesa->ffbScreen->rp_active = 1;
 }
 #endif /* !(IND & (FFB_TRI_CULL_BIT)) */
 
@@ -271,16 +259,17 @@ static void TAG(ffb_vb_line_strip)(GLcontext *ctx, GLuint start, GLuint count, G
 #define FFB_CULL_QUAD(CULL_ACTION)	do { } while (0)
 #endif
 
-static void TAG(ffb_vb_triangles)(GLcontext *ctx, GLuint start, GLuint count, GLuint flags)
+static void TAG(ffb_vb_triangles)(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
 {
 	GLint i;
 	IMPL_LOCAL_VARS;
 
 #ifdef FFB_RENDER_TRACE
 	fprintf(stderr, "%s: start(%d) count(%d) flags(%x)\n",
-		__FUNCTION__, start, count, flags);
+		__func__, start, count, flags);
 #endif
 	ffbRenderPrimitive(ctx, GL_TRIANGLES);
+	ffbPrimBegin(fmesa, FFB_PRIM_WRITES(count - start));
 	for (i = start + 2; i < count; i += 3) {
 		ffb_vertex *v0 = &fmesa->verts[ELT(i - 2)];
 		ffb_vertex *v1 = &fmesa->verts[ELT(i - 1)];
@@ -290,30 +279,27 @@ static void TAG(ffb_vb_triangles)(GLcontext *ctx, GLuint start, GLuint count, GL
 		FFB_COMPUTE_AREA_TRI(v0, v1, v2);
 		FFB_CULL_TRI(continue;);
 
-		FFBFifo(fmesa, (FFB_PRIM_COLOR_COST +
-				(FFB_VERTEX_COLOR_COST * 3) + 9));
 		FFB_SET_PRIM_COLOR(v2);
 
 		FFB_SET_VERTEX_COLOR(v0);
-		ffb->z   = FFB_GET_Z(v0);
-		ffb->ryf = FFB_GET_Y(v0);
-		ffb->rxf = FFB_GET_X(v0);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+		FFB_WRITE(fmesa, RYF, FFB_GET_Y(v0));
+		FFB_WRITE(fmesa, RXF, FFB_GET_X(v0));
 
 		FFB_SET_VERTEX_COLOR(v1);
-		ffb->z   = FFB_GET_Z(v1);
-		ffb->y   = FFB_GET_Y(v1);
-		ffb->x   = FFB_GET_X(v1);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v1));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v1));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v1));
 
 		FFB_SET_VERTEX_COLOR(v2);
-		ffb->z   = FFB_GET_Z(v2);
-		ffb->y   = FFB_GET_Y(v2);
-		ffb->x   = FFB_GET_X(v2);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v2));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v2));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v2));
 	}
 
-	fmesa->ffbScreen->rp_active = 1;
 }
 
-static void TAG(ffb_vb_tri_strip)(GLcontext *ctx, GLuint start, GLuint count, GLuint flags)
+static void TAG(ffb_vb_tri_strip)(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
 {
 	GLint i;
 	GLint parity = 0;
@@ -321,9 +307,10 @@ static void TAG(ffb_vb_tri_strip)(GLcontext *ctx, GLuint start, GLuint count, GL
 
 #ifdef FFB_RENDER_TRACE
 	fprintf(stderr, "%s: start(%d) count(%d) flags(%x)\n",
-		__FUNCTION__, start, count, flags);
+		__func__, start, count, flags);
 #endif
 	ffbRenderPrimitive(ctx, GL_TRIANGLE_STRIP);
+	ffbPrimBegin(fmesa, FFB_PRIM_WRITES(count - start));
 
 	i = start + 2;
 	goto something_clipped;
@@ -338,24 +325,22 @@ static void TAG(ffb_vb_tri_strip)(GLcontext *ctx, GLuint start, GLuint count, GL
 		FFB_COMPUTE_AREA_TRI(v0, v1, v2);
 		FFB_CULL_TRI(continue;);
 
-		FFBFifo(fmesa, (FFB_PRIM_COLOR_COST +
-				(FFB_VERTEX_COLOR_COST * 3) + 9));
 		FFB_SET_PRIM_COLOR(v2);
 
 		FFB_SET_VERTEX_COLOR(v0);
-		ffb->z   = FFB_GET_Z(v0);
-		ffb->ryf = FFB_GET_Y(v0);
-		ffb->rxf = FFB_GET_X(v0);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+		FFB_WRITE(fmesa, RYF, FFB_GET_Y(v0));
+		FFB_WRITE(fmesa, RXF, FFB_GET_X(v0));
 
 		FFB_SET_VERTEX_COLOR(v1);
-		ffb->z   = FFB_GET_Z(v1);
-		ffb->y   = FFB_GET_Y(v1);
-		ffb->x   = FFB_GET_X(v1);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v1));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v1));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v1));
 
 		FFB_SET_VERTEX_COLOR(v2);
-		ffb->z   = FFB_GET_Z(v2);
-		ffb->y   = FFB_GET_Y(v2);
-		ffb->x   = FFB_GET_X(v2);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v2));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v2));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v2));
 
 		i++;
 		parity ^= 1;
@@ -372,29 +357,27 @@ static void TAG(ffb_vb_tri_strip)(GLcontext *ctx, GLuint start, GLuint count, GL
 		FFB_COMPUTE_AREA_TRI(v0, v1, v2);
 		FFB_CULL_TRI(i++; parity^=1; goto something_clipped;);
 
-		FFBFifo(fmesa, (FFB_PRIM_COLOR_COST +
-				(FFB_VERTEX_COLOR_COST * 1) + 3));
 		FFB_SET_PRIM_COLOR(v2);
 
 		FFB_SET_VERTEX_COLOR(v2);
-		ffb->z   = FFB_GET_Z(v2);
-		ffb->y   = FFB_GET_Y(v2);
-		ffb->x   = FFB_GET_X(v2);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v2));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v2));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v2));
 	}
 
-	fmesa->ffbScreen->rp_active = 1;
 }
 
-static void TAG(ffb_vb_tri_fan)(GLcontext *ctx, GLuint start, GLuint count, GLuint flags)
+static void TAG(ffb_vb_tri_fan)(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
 {
 	GLint i;
 	IMPL_LOCAL_VARS;
 
 #ifdef FFB_RENDER_TRACE
 	fprintf(stderr, "%s: start(%d) count(%d) flags(%x)\n",
-		__FUNCTION__, start, count, flags);
+		__func__, start, count, flags);
 #endif
 	ffbRenderPrimitive(ctx, GL_TRIANGLE_FAN);
+	ffbPrimBegin(fmesa, FFB_PRIM_WRITES(count - start));
 
 	i = start + 2;
 	goto something_clipped;
@@ -409,24 +392,22 @@ static void TAG(ffb_vb_tri_fan)(GLcontext *ctx, GLuint start, GLuint count, GLui
 		FFB_COMPUTE_AREA_TRI(v0, v1, v2);
 		FFB_CULL_TRI(continue;);
 
-		FFBFifo(fmesa, (FFB_PRIM_COLOR_COST +
-				(FFB_VERTEX_COLOR_COST * 3) + 9));
 		FFB_SET_PRIM_COLOR(v2);
 
 		FFB_SET_VERTEX_COLOR(v0);
-		ffb->z   = FFB_GET_Z(v0);
-		ffb->ryf = FFB_GET_Y(v0);
-		ffb->rxf = FFB_GET_X(v0);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+		FFB_WRITE(fmesa, RYF, FFB_GET_Y(v0));
+		FFB_WRITE(fmesa, RXF, FFB_GET_X(v0));
 
 		FFB_SET_VERTEX_COLOR(v1);
-		ffb->z   = FFB_GET_Z(v1);
-		ffb->y   = FFB_GET_Y(v1);
-		ffb->x   = FFB_GET_X(v1);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v1));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v1));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v1));
 
 		FFB_SET_VERTEX_COLOR(v2);
-		ffb->z   = FFB_GET_Z(v2);
-		ffb->y   = FFB_GET_Y(v2);
-		ffb->x   = FFB_GET_X(v2);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v2));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v2));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v2));
 
 		i++;
 		break;
@@ -442,29 +423,27 @@ static void TAG(ffb_vb_tri_fan)(GLcontext *ctx, GLuint start, GLuint count, GLui
 		FFB_COMPUTE_AREA_TRI(v0, v1, v2);
 		FFB_CULL_TRI(i++; goto something_clipped;);
 
-		FFBFifo(fmesa, (FFB_PRIM_COLOR_COST +
-				(FFB_VERTEX_COLOR_COST * 1) + 3));
 		FFB_SET_PRIM_COLOR(v2);
 
 		FFB_SET_VERTEX_COLOR(v2);
-		ffb->z    = FFB_GET_Z(v2);
-		ffb->dmyf = FFB_GET_Y(v2);
-		ffb->dmxf = FFB_GET_X(v2);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v2));
+		FFB_WRITE(fmesa, DMYF, FFB_GET_Y(v2));
+		FFB_WRITE(fmesa, DMXF, FFB_GET_X(v2));
 	}
 
-	fmesa->ffbScreen->rp_active = 1;
 }
 
-static void TAG(ffb_vb_poly)(GLcontext *ctx, GLuint start, GLuint count, GLuint flags)
+static void TAG(ffb_vb_poly)(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
 {
 	GLint i;
 	IMPL_LOCAL_VARS;
 
 #ifdef FFB_RENDER_TRACE
 	fprintf(stderr, "%s: start(%d) count(%d) flags(%x)\n",
-		__FUNCTION__, start, count, flags);
+		__func__, start, count, flags);
 #endif
 	ffbRenderPrimitive(ctx, GL_POLYGON);
+	ffbPrimBegin(fmesa, FFB_PRIM_WRITES(count - start));
 
 	/* XXX Optimize XXX */
 	for (i = start + 2; i < count; i++) {
@@ -476,39 +455,37 @@ static void TAG(ffb_vb_poly)(GLcontext *ctx, GLuint start, GLuint count, GLuint 
 		FFB_COMPUTE_AREA_TRI(v0, v1, v2);
 		FFB_CULL_TRI(continue;);
 
-		FFBFifo(fmesa, (FFB_PRIM_COLOR_COST +
-				(FFB_VERTEX_COLOR_COST * 3) + 9));
 		FFB_SET_PRIM_COLOR(v2);
 
 		FFB_SET_VERTEX_COLOR(v0);
-		ffb->z   = FFB_GET_Z(v0);
-		ffb->ryf = FFB_GET_Y(v0);
-		ffb->rxf = FFB_GET_X(v0);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+		FFB_WRITE(fmesa, RYF, FFB_GET_Y(v0));
+		FFB_WRITE(fmesa, RXF, FFB_GET_X(v0));
 
 		FFB_SET_VERTEX_COLOR(v1);
-		ffb->z   = FFB_GET_Z(v1);
-		ffb->y   = FFB_GET_Y(v1);
-		ffb->x   = FFB_GET_X(v1);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v1));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v1));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v1));
 
 		FFB_SET_VERTEX_COLOR(v2);
-		ffb->z   = FFB_GET_Z(v2);
-		ffb->y   = FFB_GET_Y(v2);
-		ffb->x   = FFB_GET_X(v2);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v2));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v2));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v2));
 	}
 
-	fmesa->ffbScreen->rp_active = 1;
 }
 
-static void TAG(ffb_vb_quads)(GLcontext *ctx, GLuint start, GLuint count, GLuint flags)
+static void TAG(ffb_vb_quads)(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
 {
 	GLint i;
 	IMPL_LOCAL_VARS;
 
 #ifdef FFB_RENDER_TRACE
 	fprintf(stderr, "%s: start(%d) count(%d) flags(%x)\n",
-		__FUNCTION__, start, count, flags);
+		__func__, start, count, flags);
 #endif
 	ffbRenderPrimitive(ctx, GL_QUADS);
+	ffbPrimBegin(fmesa, FFB_PRIM_WRITES(count - start));
 
 	for (i = start + 3; i < count; i += 4) {
 		ffb_vertex *v0 = &fmesa->verts[ELT(i - 3)];
@@ -520,44 +497,42 @@ static void TAG(ffb_vb_quads)(GLcontext *ctx, GLuint start, GLuint count, GLuint
 		FFB_COMPUTE_AREA_QUAD(v0, v1, v2, v3);
 		FFB_CULL_QUAD(continue;);
 
-		FFBFifo(fmesa, (FFB_PRIM_COLOR_COST +
-				(FFB_VERTEX_COLOR_COST * 4) + 12));
 		FFB_SET_PRIM_COLOR(v3);
 
 		FFB_SET_VERTEX_COLOR(v0);
-		ffb->z    = FFB_GET_Z(v0);
-		ffb->ryf  = FFB_GET_Y(v0);
-		ffb->rxf  = FFB_GET_X(v0);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+		FFB_WRITE(fmesa, RYF, FFB_GET_Y(v0));
+		FFB_WRITE(fmesa, RXF, FFB_GET_X(v0));
 
 		FFB_SET_VERTEX_COLOR(v1);
-		ffb->z    = FFB_GET_Z(v1);
-		ffb->y    = FFB_GET_Y(v1);
-		ffb->x    = FFB_GET_X(v1);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v1));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v1));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v1));
 
 		FFB_SET_VERTEX_COLOR(v2);
-		ffb->z    = FFB_GET_Z(v2);
-		ffb->y    = FFB_GET_Y(v2);
-		ffb->x    = FFB_GET_X(v2);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v2));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v2));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v2));
 
 		FFB_SET_VERTEX_COLOR(v3);
-		ffb->z    = FFB_GET_Z(v3);
-		ffb->dmyf = FFB_GET_Y(v3);
-		ffb->dmxf = FFB_GET_X(v3);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v3));
+		FFB_WRITE(fmesa, DMYF, FFB_GET_Y(v3));
+		FFB_WRITE(fmesa, DMXF, FFB_GET_X(v3));
 	}
 
-	fmesa->ffbScreen->rp_active = 1;
 }
 
-static void TAG(ffb_vb_quad_strip)(GLcontext *ctx, GLuint start, GLuint count, GLuint flags)
+static void TAG(ffb_vb_quad_strip)(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
 {
 	GLint i;
 	IMPL_LOCAL_VARS;
 
 #ifdef FFB_RENDER_TRACE
 	fprintf(stderr, "%s: start(%d) count(%d) flags(%x)\n",
-		__FUNCTION__, start, count, flags);
+		__func__, start, count, flags);
 #endif
 	ffbRenderPrimitive(ctx, GL_QUAD_STRIP);
+	ffbPrimBegin(fmesa, FFB_PRIM_WRITES(count - start));
 
 	/* XXX Optimize XXX */
 	for (i = start + 3; i < count; i += 2) {
@@ -570,39 +545,36 @@ static void TAG(ffb_vb_quad_strip)(GLcontext *ctx, GLuint start, GLuint count, G
 		FFB_COMPUTE_AREA_QUAD(v0, v1, v2, v3);
 		FFB_CULL_QUAD(continue;);
 
-		FFBFifo(fmesa, (FFB_PRIM_COLOR_COST +
-				(FFB_VERTEX_COLOR_COST * 4) + 12));
 		FFB_SET_PRIM_COLOR(v3);
 
 		FFB_DUMP_VERTEX(v0);
 		FFB_SET_VERTEX_COLOR(v0);
-		ffb->z    = FFB_GET_Z(v0);
-		ffb->ryf  = FFB_GET_Y(v0);
-		ffb->rxf  = FFB_GET_X(v0);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v0));
+		FFB_WRITE(fmesa, RYF, FFB_GET_Y(v0));
+		FFB_WRITE(fmesa, RXF, FFB_GET_X(v0));
 
 		FFB_DUMP_VERTEX(v1);
 		FFB_SET_VERTEX_COLOR(v1);
-		ffb->z    = FFB_GET_Z(v1);
-		ffb->y    = FFB_GET_Y(v1);
-		ffb->x    = FFB_GET_X(v1);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v1));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v1));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v1));
 
 		FFB_DUMP_VERTEX(v2);
 		FFB_SET_VERTEX_COLOR(v2);
-		ffb->z    = FFB_GET_Z(v2);
-		ffb->y    = FFB_GET_Y(v2);
-		ffb->x    = FFB_GET_X(v2);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v2));
+		FFB_WRITE(fmesa, Y, FFB_GET_Y(v2));
+		FFB_WRITE(fmesa, X, FFB_GET_X(v2));
 
 		FFB_DUMP_VERTEX(v3);
 		FFB_SET_VERTEX_COLOR(v3);
-		ffb->z    = FFB_GET_Z(v3);
-		ffb->dmyf = FFB_GET_Y(v3);
-		ffb->dmxf = FFB_GET_X(v3);
+		FFB_WRITE(fmesa, Z, FFB_GET_Z(v3));
+		FFB_WRITE(fmesa, DMYF, FFB_GET_Y(v3));
+		FFB_WRITE(fmesa, DMXF, FFB_GET_X(v3));
 	}
 
-	fmesa->ffbScreen->rp_active = 1;
 }
 
-static void (*TAG(render_tab)[GL_POLYGON + 2])(GLcontext *, GLuint, GLuint, GLuint) =
+static void (*TAG(render_tab)[GL_POLYGON + 2])(struct gl_context *, GLuint, GLuint, GLuint) =
 {
 #if !(IND & (FFB_TRI_CULL_BIT))
 	TAG(ffb_vb_points),
@@ -638,6 +610,7 @@ static void (*TAG(render_tab)[GL_POLYGON + 2])(GLcontext *, GLuint, GLuint, GLui
 #undef FFB_SET_VERTEX_COLOR
 #undef FFB_VERTEX_COLOR_COST
 #undef RESET_STIPPLE
+#undef FFB_PRIM_WRITES
 #undef FFB_AREA_DECLARE
 #undef FFB_COMPUTE_AREA_TRI
 #undef FFB_COMPUTE_AREA_QUAD

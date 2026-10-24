@@ -1,5 +1,6 @@
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 
-static void TAG(emit)(GLcontext *ctx, GLuint start, GLuint end)
+static void TAG(emit)(struct gl_context *ctx, GLuint start, GLuint end)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 #if defined(VB_DEBUG) || (IND & (FFB_VB_XYZ_BIT | FFB_VB_RGBA_BIT))
@@ -20,6 +21,8 @@ static void TAG(emit)(GLcontext *ctx, GLuint start, GLuint end)
 #endif
 	ffb_vertex *v = &fmesa->verts[start];
 	int i;
+
+	(void) v;
 
 #ifdef VB_DEBUG
 	fprintf(stderr, "FFB: ffb_emit ["
@@ -85,7 +88,7 @@ static void TAG(emit)(GLcontext *ctx, GLuint start, GLuint end)
 	}
 }
 
-static void TAG(interp)(GLcontext *ctx, GLfloat t,
+static void TAG(interp)(struct gl_context *ctx, GLfloat t,
 			GLuint edst, GLuint eout, GLuint ein,
 			GLboolean force_boundary)
 {
@@ -127,15 +130,15 @@ static void TAG(interp)(GLcontext *ctx, GLfloat t,
 #endif
 
 #if (IND & (FFB_VB_RGBA_BIT))
-	INTERP_F(t, dst->color[0].alpha, out->color[0].alpha, in->color[0].alpha);
-	INTERP_F(t, dst->color[0].red,   out->color[0].red,   in->color[0].red);
-	INTERP_F(t, dst->color[0].green, out->color[0].green, in->color[0].green);
-	INTERP_F(t, dst->color[0].blue,  out->color[0].blue,  in->color[0].blue);
+	dst->color[0].alpha = LINTERP(t, out->color[0].alpha, in->color[0].alpha);
+	dst->color[0].red = LINTERP(t, out->color[0].red, in->color[0].red);
+	dst->color[0].green = LINTERP(t, out->color[0].green, in->color[0].green);
+	dst->color[0].blue = LINTERP(t, out->color[0].blue, in->color[0].blue);
 #if (IND & (FFB_VB_TWOSIDE_BIT))
-	INTERP_F(t, dst->color[1].alpha, out->color[1].alpha, in->color[1].alpha);
-	INTERP_F(t, dst->color[1].red,   out->color[1].red,   in->color[1].red);
-	INTERP_F(t, dst->color[1].green, out->color[1].green, in->color[1].green);
-	INTERP_F(t, dst->color[1].blue,  out->color[1].blue,  in->color[1].blue);
+	dst->color[1].alpha = LINTERP(t, out->color[1].alpha, in->color[1].alpha);
+	dst->color[1].red = LINTERP(t, out->color[1].red, in->color[1].red);
+	dst->color[1].green = LINTERP(t, out->color[1].green, in->color[1].green);
+	dst->color[1].blue = LINTERP(t, out->color[1].blue, in->color[1].blue);
 #endif
 #endif
 }

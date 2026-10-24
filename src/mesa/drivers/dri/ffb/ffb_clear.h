@@ -1,6 +1,9 @@
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 #ifndef _FFB_CLEAR_H
 #define _FFB_CLEAR_H
 
-extern void ffbDDClear(GLcontext *ctx, GLbitfield mask);
+#include "main/mtypes.h"
+
+extern void ffbDDClear(struct gl_context *ctx, GLbitfield mask);
 
 #endif /* !(_FFB_CLEAR_H) */

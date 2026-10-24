@@ -2,6 +2,7 @@
  *
  * GLX Hardware Device Driver for Sun Creator/Creator3D
  * Copyright (C) 2000, 2001 David S. Miller
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -30,6 +31,7 @@
 #include "ffb_context.h"
 #include "ffb_vb.h"
 #include "ffb_points.h"
+#include "ffb_tris.h"
 
 
 #undef FFB_POINT_TRACE
@@ -52,7 +54,7 @@ void ffbDDPointfuncInit(void)
 	init_aa();
 }
 
-static void ffb_dd_points( GLcontext *ctx, GLuint first, GLuint last )
+static void ffb_dd_points( struct gl_context *ctx, GLuint first, GLuint last )
 {
 	struct vertex_buffer *VB = &TNL_CONTEXT( ctx )->vb;
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
@@ -75,11 +77,11 @@ static void ffb_dd_points( GLcontext *ctx, GLuint first, GLuint last )
 	}
 }
 
-void ffbChoosePointState(GLcontext *ctx)
+void ffbChoosePointState(struct gl_context *ctx)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
  	TNLcontext *tnl = TNL_CONTEXT(ctx);
-	GLuint flags = ctx->_TriangleCaps;
+	GLuint flags = ffb_tri_caps(ctx);
 	GLuint ind = 0;
 
 	tnl->Driver.Render.Points = ffb_dd_points;
