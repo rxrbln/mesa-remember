@@ -386,12 +386,12 @@ mgaFlush( struct gl_context *ctx, unsigned gallium_flush_flags )
           screen->dri2.loader->flushFrontBuffer &&
           driContext->driDrawablePriv &&
           driContext->driDrawablePriv->loaderPrivate) {
+         /* The loader flushes this context again while copying, rendering
+          * to the front buffer sets the flag again
+          */
+         mmesa->front_buffer_dirty = GL_FALSE;
          (*screen->dri2.loader->flushFrontBuffer)(driContext->driDrawablePriv,
                        driContext->driDrawablePriv->loaderPrivate);
-
-         /* Only clear while front buffer rendering is still in effect */
-         if (!_mesa_is_front_buffer_drawing(ctx->DrawBuffer))
-            mmesa->front_buffer_dirty = GL_FALSE;
       }
    }
 }

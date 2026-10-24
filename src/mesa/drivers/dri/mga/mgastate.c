@@ -1057,14 +1057,26 @@ GLboolean mgaEmitHwState( mgaContextPtr mmesa, unsigned ndw )
    }
 
    if (mmesa->dirty & MGA_UPLOAD_CLIPRECTS) {
-      struct drm_mga_pkt_clip *clip = (struct drm_mga_pkt_clip *)
+      const GLuint x1 = MIN2(mmesa->clip.x1, rb->base.Base.Width);
+      const GLuint y1 = MIN2(mmesa->clip.y1, rb->base.Base.Height);
+      const GLuint x2 = MIN2(mmesa->clip.x2, rb->base.Base.Width);
+      const GLuint y2 = MIN2(mmesa->clip.y2, rb->base.Base.Height);
+      struct drm_mga_pkt_clip *clip;
+
+      /* An empty scissor draws nothing, the vertices are dropped */
+      if (x1 >= x2 || y1 >= y2) {
+	 mmesa->dirty = MGA_UPLOAD_CLIPRECTS;
+	 return GL_FALSE;
+      }
+
+      clip = (struct drm_mga_pkt_clip *)
 	 mga_cmdbuf_packet( &mmesa->cmdbuf, MGA_PKT_CLIP, sizeof(*clip) / 4 );
       if (!clip)
 	 return GL_FALSE;
-      clip->x1 = MIN2(mmesa->clip.x1, rb->base.Base.Width);
-      clip->y1 = MIN2(mmesa->clip.y1, rb->base.Base.Height);
-      clip->x2 = MIN2(mmesa->clip.x2, rb->base.Base.Width);
-      clip->y2 = MIN2(mmesa->clip.y2, rb->base.Base.Height);
+      clip->x1 = x1;
+      clip->y1 = y1;
+      clip->x2 = x2;
+      clip->y2 = y2;
    }
 
    mmesa->dirty = 0;
