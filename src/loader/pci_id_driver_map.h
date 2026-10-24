@@ -69,6 +69,10 @@ static const int vmwgfx_chip_ids[] = {
 #undef CHIPSET
 };
 
+static const int glint_chip_ids[] = {
+   0x0008, /* GLINT Gamma */
+};
+
 bool is_nouveau_vieux(int fd);
 bool is_kernel_i915(int fd);
 bool is_kernel_mga(int fd);
@@ -95,6 +99,7 @@ static const struct {
    { 0x1af4, "virtio_gpu", virtio_gpu_chip_ids, ARRAY_SIZE(virtio_gpu_chip_ids) },
    { 0x15ad, "vmwgfx", vmwgfx_chip_ids, ARRAY_SIZE(vmwgfx_chip_ids) },
    { 0x102b, "mga", NULL, -1, is_kernel_mga },
+   { 0x3d3d, "glint", glint_chip_ids, ARRAY_SIZE(glint_chip_ids) },
 };
 
 #endif /* _PCI_ID_DRIVER_MAP_H_ */
