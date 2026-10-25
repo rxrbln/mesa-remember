@@ -552,6 +552,14 @@ GLboolean savageTexLevels( const struct gl_texture_object *tObj,
       return GL_FALSE;
 
    if (savageIsMipmapFilter(samp->Attrib.MinFilter)) {
+      const GLfloat minLod = samp->Attrib.MinLod, maxLod = samp->Attrib.MaxLod;
+
+      /* Fractional clamps inside the mipmap chain need software */
+      if ((minLod > 0.0f && minLod != floorf(minLod)) ||
+	  (maxLod < (GLfloat) (tObj->_MaxLevel - firstLevel) &&
+	   maxLod >= 0.0f && maxLod != floorf(maxLod)))
+	 return GL_FALSE;
+
       firstLevel += MAX2((GLint) samp->Attrib.MinLod, 0);
       firstLevel = MIN2(firstLevel, tObj->Attrib.MaxLevel);
       if (!tObj->Image[0][firstLevel])
