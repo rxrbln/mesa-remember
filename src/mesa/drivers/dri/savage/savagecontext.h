@@ -190,6 +190,7 @@ struct savage_renderbuffer {
    GLubyte *map_buffer;
    GLbitfield map_mode;
    GLuint map_count;			/* nested mappings */
+   GLboolean map_dirty;			/* copy newer than the buffer */
    GLuint map_x, map_y, map_w, map_h;	/* top-down buffer coordinates */
    GLuint map_pitch;
 };

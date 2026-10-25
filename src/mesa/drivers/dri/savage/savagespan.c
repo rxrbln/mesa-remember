@@ -201,6 +201,98 @@ savage_wait_bo( savageContextPtr imesa, struct savage_bo *bo, uint32_t flags )
    savage_bo_wait(bo, flags);
 }
 
+/* Copies of the back and depth buffers stay valid between mappings until
+ * the engine uses the buffer, the front buffer belongs to the window system.
+ */
+static GLboolean
+savage_cacheable( const struct savage_renderbuffer *srb )
+{
+   const struct savage_framebuffer *sfb =
+      srb->dPriv ? srb->dPriv->driverPrivate : NULL;
+
+   return srb->tiled && sfb &&
+	  (srb == sfb->color_rb[1] || srb == sfb->depth_rb);
+}
+
+/* Write the host copy back into the buffer */
+static void
+savage_write_back( savageContextPtr imesa, struct savage_renderbuffer *srb )
+{
+   struct savage_surface surf, lin;
+   GLubyte *bo_map;
+
+   if (srb->tiled) {
+      lin.bo = srb->map_bo;
+      lin.offset = 0;
+      lin.pitch = srb->map_pitch;
+      lin.cpp = srb->cpp;
+      lin.tiled = GL_FALSE;
+
+      savage_wait_bo( imesa, lin.bo, 0 );
+      bo_map = savage_bo_map( lin.bo );
+      if (bo_map) {
+	 savage_copy_rows( imesa, srb, bo_map, lin.pitch, GL_TRUE );
+	 savageRenderbufferSurface( srb, &surf );
+	 if (!savageBlitSurface( imesa, &lin, 0, 0, &surf,
+				 srb->map_x, srb->map_y,
+				 srb->map_w, srb->map_h ))
+	    fprintf(stderr, "savage: renderbuffer write back of %ux%u failed\n",
+		    srb->map_w, srb->map_h);
+      }
+   } else {
+      bo_map = savage_bo_map( srb->bo );
+      if (bo_map)
+	 savage_copy_rows( imesa, srb, bo_map + srb->offset +
+			   (size_t) srb->map_y * srb->pitch +
+			   srb->map_x * srb->cpp, srb->pitch, GL_TRUE );
+   }
+}
+
+/* Write deferred CPU changes back before the engine or the window system
+ * reads the buffer.
+ */
+void
+savageRenderbufferSync( savageContextPtr imesa, struct savage_renderbuffer *srb )
+{
+   if (srb && srb->map_dirty && !srb->map_count) {
+      srb->map_dirty = GL_FALSE;
+      savage_write_back( imesa, srb );
+   }
+}
+
+/* Drop the host copy before the engine writes the buffer */
+void
+savageRenderbufferRelease( savageContextPtr imesa,
+			   struct savage_renderbuffer *srb )
+{
+   if (!srb || !srb->map_buffer || srb->map_count)
+      return;
+   savageRenderbufferSync( imesa, srb );
+   free( srb->map_buffer );
+   srb->map_buffer = NULL;
+}
+
+/* Deferred changes of the window buffers before a flush */
+void
+savageSyncRenderbuffers( savageContextPtr imesa )
+{
+   struct gl_context *ctx = &imesa->glCtx;
+   struct gl_framebuffer *fbs[2] = { ctx->DrawBuffer, ctx->ReadBuffer };
+   unsigned i, j;
+
+   for (i = 0; i < 2; i++) {
+      struct savage_framebuffer *sfb;
+
+      if (!fbs[i] || !_mesa_is_winsys_fbo(fbs[i]) ||
+	  fbs[i] == _mesa_get_incomplete_framebuffer())
+	 continue;
+      sfb = (struct savage_framebuffer *) fbs[i];
+      for (j = 0; j < 2; j++)
+	 savageRenderbufferSync( imesa, sfb->color_rb[j] );
+      savageRenderbufferSync( imesa, sfb->depth_rb );
+   }
+}
+
 static void
 savageMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
                        GLuint x, GLuint y, GLuint w, GLuint h,
@@ -231,15 +323,22 @@ savageMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
    /* Window system buffers are stored top to bottom */
    ty = (rb->Name == 0) ? rb->Height - y - h : y;
 
-   /* swrast maps a buffer read and drawn at once a second time */
+   /* A cached copy outside the request is written back and dropped */
+   if (srb->map_buffer && !srb->map_count &&
+       (x < srb->map_x || ty < srb->map_y ||
+	x + w > srb->map_x + srb->map_w || ty + h > srb->map_y + srb->map_h))
+      savageRenderbufferRelease( imesa, srb );
+
+   /* swrast maps a buffer read and drawn at once a second time, the copy
+    * of the previous mapping is reused until the engine draws to the buffer
+    */
    if (srb->map_buffer) {
       if (x < srb->map_x || ty < srb->map_y ||
 	  x + w > srb->map_x + srb->map_w || ty + h > srb->map_y + srb->map_h) {
 	 fprintf(stderr, "savage: nested renderbuffer mapping outside the first\n");
 	 return;
       }
-      srb->map_count++;
-      srb->map_mode |= mode;
+      srb->map_mode = srb->map_count++ ? srb->map_mode | mode : mode;
       map = srb->map_buffer + (size_t) (ty - srb->map_y) * srb->map_pitch +
 	    (x - srb->map_x) * srb->cpp;
       stride = srb->map_pitch;
@@ -253,6 +352,7 @@ savageMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
    srb->map_pitch = ALIGN(w * srb->cpp, 32);
    srb->map_mode = mode;
    srb->map_count = 1;
+   srb->map_dirty = GL_FALSE;
 
    srb->map_buffer = malloc( (size_t) srb->map_pitch * h );
    if (!srb->map_buffer)
@@ -307,47 +407,22 @@ savageUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
 {
    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
    struct savage_renderbuffer *srb = savage_renderbuffer(rb);
-   struct savage_surface surf, lin;
-   GLubyte *bo_map;
 
    if (rb->ClassID != SAVAGE_RB_CLASS) {
       _swrast_unmap_soft_renderbuffer( ctx, rb );
       return;
    }
 
-   if (!srb->map_buffer || --srb->map_count)
+   if (!srb->map_buffer || !srb->map_count || --srb->map_count)
       return;
 
-   if (srb->map_mode & GL_MAP_WRITE_BIT) {
-      if (srb->tiled) {
-         lin.bo = srb->map_bo;
-         lin.offset = 0;
-         lin.pitch = srb->map_pitch;
-         lin.cpp = srb->cpp;
-         lin.tiled = GL_FALSE;
+   if (srb->map_mode & GL_MAP_WRITE_BIT)
+      srb->map_dirty = GL_TRUE;
 
-         savage_wait_bo( imesa, lin.bo, 0 );
-         bo_map = savage_bo_map( lin.bo );
-         if (bo_map) {
-            savage_copy_rows( imesa, srb, bo_map, lin.pitch, GL_TRUE );
-            savageRenderbufferSurface( srb, &surf );
-            if (!savageBlitSurface( imesa, &lin, 0, 0, &surf,
-                                    srb->map_x, srb->map_y,
-                                    srb->map_w, srb->map_h ))
-               fprintf(stderr, "savage: renderbuffer write back of %ux%u failed\n",
-                       srb->map_w, srb->map_h);
-         }
-      } else {
-         bo_map = savage_bo_map( srb->bo );
-         if (bo_map)
-            savage_copy_rows( imesa, srb, bo_map + srb->offset +
-                              (size_t) srb->map_y * srb->pitch +
-                              srb->map_x * srb->cpp, srb->pitch, GL_TRUE );
-      }
+   /* Cached copies are written back when the buffer is used next */
+   if (!savage_cacheable(srb)) {
+      savageRenderbufferRelease( imesa, srb );
    }
-
-   free( srb->map_buffer );
-   srb->map_buffer = NULL;
 }
 
 

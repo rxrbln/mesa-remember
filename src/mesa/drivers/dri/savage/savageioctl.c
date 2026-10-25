@@ -119,6 +119,12 @@ savageEmitHwState( savageContextPtr imesa, unsigned ndw )
    bool tex[4];
    unsigned nr_bos = 0, extra, u;
 
+   /* The engine draws to the buffers, CPU copies are written back first */
+   if (rb->map_buffer)
+      savageRenderbufferRelease( imesa, rb );
+   if (drb && drb->map_buffer)
+      savageRenderbufferRelease( imesa, drb );
+
    tex[nr_bos] = false;
    bos[nr_bos++] = rb->bo;
    if (drb) {
@@ -338,6 +344,7 @@ savageFlushFrame( savageContextPtr imesa )
    struct savage_bo **bo = &imesa->throttle_bo[imesa->frame & 1];
    struct savage_bo *prev = imesa->throttle_bo[(imesa->frame + 1) & 1];
 
+   savageSyncRenderbuffers(imesa);
    FLUSH_BATCH(imesa);
 
    if (imesa->cmdbuf.used) {
@@ -458,6 +465,8 @@ savageFillRenderbuffer( savageContextPtr imesa, struct savage_renderbuffer *rb,
    savageRenderbufferSurface(rb, &surf);
    if (!surf.tiled || !savageSurfaceOK(&surf, x, y, w, h))
       return GL_FALSE;
+
+   savageRenderbufferRelease( imesa, rb );
 
    if (!savageReserveBatch(imesa, &rb->bo, &tex, 1, 1 + sizeof(*fill) / 4))
       return GL_FALSE;
@@ -604,6 +613,7 @@ savageDDFlush( struct gl_context *ctx, unsigned gallium_flush_flags )
    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
    __DRIcontext *driContext = imesa->driContext;
 
+   savageSyncRenderbuffers( imesa );
    savageFlushCmdBuf( imesa );
 
    /* Teardown binds the context without a drawable */
@@ -662,6 +672,10 @@ savageTryCopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
                              &src);
    if (!src.bo || !dst.bo || !src.tiled || !dst.tiled)
       return GL_FALSE;
+
+   savageRenderbufferSync( imesa, savage_renderbuffer(read_fb->_ColorReadBuffer) );
+   savageRenderbufferRelease( imesa,
+                              savage_renderbuffer(fb->_ColorDrawBuffers[0]) );
 
    /* Clip to destination buffer. */
    orig_dstx = dstx;

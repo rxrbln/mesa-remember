@@ -33,6 +33,11 @@ struct savage_renderbuffer *
 savage_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv );
 void savageInitRenderbufferFuncs( struct dd_function_table *functions );
 void savageDDInitSpanFuncs( struct gl_context *ctx );
+void savageRenderbufferSync( savageContextPtr imesa,
+                             struct savage_renderbuffer *srb );
+void savageRenderbufferRelease( savageContextPtr imesa,
+                                struct savage_renderbuffer *srb );
+void savageSyncRenderbuffers( savageContextPtr imesa );
 
 
 /*

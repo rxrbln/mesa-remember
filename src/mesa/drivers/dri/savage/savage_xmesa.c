@@ -695,6 +695,12 @@ savage_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
 
    FLUSH_BATCH( imesa );
 
+   /* Buffers may be replaced or resized, CPU copies are written back */
+   for (i = 0; i < 2; i++)
+      savageRenderbufferRelease( imesa, sfb->color_rb[i] );
+   savageRenderbufferRelease( imesa, drb );
+   i = 0;
+
    if (sfb->color_rb[0] &&
        (_mesa_is_front_buffer_drawing(&sfb->base) ||
 	_mesa_is_front_buffer_reading(&sfb->base) || !sfb->color_rb[1])) {
