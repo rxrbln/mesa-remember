@@ -11,6 +11,7 @@
 #include "main/framebuffer.h"
 #include "main/fbobject.h"
 #include "main/stencil.h"
+#include "main/state.h"
 #include "main/viewport.h"
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
@@ -211,6 +212,8 @@ static void s3vUpdateHwState( struct gl_context *ctx )
 	     (GET_COLORMASK(ctx->Color.ColorMask, 0) & 0x7) != 0x7 );
    FALLBACK( ctx, S3V_FALLBACK_FOG, ctx->Fog.Enabled );
    FALLBACK( ctx, S3V_FALLBACK_STENCIL, _mesa_stencil_is_enabled( ctx ) );
+   /* No specular color add in the engine */
+   FALLBACK( ctx, S3V_FALLBACK_SPECULAR, _mesa_need_secondary_color( ctx ) );
 
    UNCLAMPED_FLOAT_TO_UBYTE( fog[0], ctx->Fog.Color[0] );
    UNCLAMPED_FLOAT_TO_UBYTE( fog[1], ctx->Fog.Color[1] );
