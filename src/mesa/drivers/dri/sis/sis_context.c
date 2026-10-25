@@ -198,10 +198,13 @@ sisCreateContext( gl_api api,
    _tnl_CreateContext( ctx );
    _swsetup_CreateContext( ctx );
 
-   _swrast_allow_pixel_fog( ctx, GL_TRUE );
-   _swrast_allow_vertex_fog( ctx, GL_FALSE );
-   _tnl_allow_pixel_fog( ctx, GL_TRUE );
-   _tnl_allow_vertex_fog( ctx, GL_FALSE );
+   /* The 6326 fogs with per vertex factors in the specular alpha, the
+    * software fallback has to take them alike
+    */
+   _swrast_allow_pixel_fog( ctx, !smesa->is6326 );
+   _swrast_allow_vertex_fog( ctx, smesa->is6326 );
+   _tnl_allow_pixel_fog( ctx, !smesa->is6326 );
+   _tnl_allow_vertex_fog( ctx, smesa->is6326 );
 
    ctx->Extensions.ARB_texture_border_clamp = true;
    ctx->Extensions.MESA_ycbcr_texture = true;

@@ -193,9 +193,14 @@ sisWaitRenderbuffer( sisContextPtr smesa, struct sis_renderbuffer *rb,
    sis_bo_wait(rb->bo, (mode & GL_MAP_WRITE_BIT) ? 0 : SIS_GEM_WAIT_READ);
 }
 
+/* The 6326 2D engine works in the 16 bpp display mode with 12 bit pitches */
 static GLboolean
-sis_2d_ok( const struct sis_renderbuffer *rb )
+sis_2d_ok( const sisContextPtr smesa, const struct sis_renderbuffer *rb )
 {
+   if (smesa->is6326)
+      return rb->bo && rb->cpp == 2 && rb->pitch % 4 == 0 &&
+	     rb->pitch <= 4095 && rb->base.Base.Width <= 2048 &&
+	     rb->base.Base.Height <= 4096;
    return rb->bo && (rb->cpp == 2 || rb->cpp == 4) && rb->pitch % 4 == 0 &&
 	  rb->pitch <= 0xfffc && rb->base.Base.Width <= 4096 &&
 	  rb->base.Base.Height <= 2048;
@@ -215,7 +220,7 @@ sisBlit( sisContextPtr smesa,
    struct sis_bo *bos[2] = { src->bo, dst->bo };
    static const bool tex[2] = { false, false };
 
-   if (!sis_2d_ok(src) || !sis_2d_ok(dst) || src->cpp != dst->cpp)
+   if (!sis_2d_ok(smesa, src) || !sis_2d_ok(smesa, dst) || src->cpp != dst->cpp)
       return GL_FALSE;
 
    FLUSH_BATCH(smesa);
@@ -255,7 +260,7 @@ sisFillBuffer( sisContextPtr smesa, struct sis_renderbuffer *rb,
    struct drm_sis_pkt_fill *fill;
    static const bool tex = false;
 
-   if (!sis_2d_ok(rb))
+   if (!sis_2d_ok(smesa, rb))
       return GL_FALSE;
 
    if (!sisReserveBatch(smesa, &rb->bo, &tex, 1, 1 + sizeof(*fill) / 4))
@@ -279,6 +284,52 @@ sisFillBuffer( sisContextPtr smesa, struct sis_renderbuffer *rb,
    fill->width = w;
    fill->height = h;
    fill->value = value;
+   fill->pad = 0;
+   return GL_TRUE;
+}
+
+/*
+ * 6326 colour clears: no colour write masks, the A8 planes are filled as
+ * 16 bit pixels, so only even aligned spans
+ */
+static GLboolean
+sis6326ClearColor( sisContextPtr smesa, struct sis_renderbuffer *rb,
+		   GLuint cmask, GLint x, GLint y, GLint w, GLint h,
+		   const GLubyte *ub )
+{
+   struct sis_renderbuffer *arb = rb->alpha_rb;
+   const GLboolean alpha = arb && (cmask & 0x8);
+   struct drm_sis_pkt_fill *fill;
+   static const bool tex = false;
+
+   if ((cmask & 0x7) != 0x7 && (cmask & 0x7) != 0)
+      return GL_FALSE;
+   if (alpha && (!arb->bo || ((x | w) & 1) || arb->pitch > 4095 ||
+		 h > 4096))
+      return GL_FALSE;
+
+   if ((cmask & 0x7) &&
+       !sisFillBuffer(smesa, rb, x, y, w, h, SISPACKCOLOR565(ub[0], ub[1], ub[2])))
+      return GL_FALSE;
+   if (!alpha)
+      return GL_TRUE;
+
+   if (!sisReserveBatch(smesa, &arb->bo, &tex, 1, 1 + sizeof(*fill) / 4))
+      return GL_FALSE;
+   fill = (struct drm_sis_pkt_fill *)
+      sis_cmdbuf_packet(&smesa->cmdbuf, SIS_PKT_FILL, sizeof(*fill) / 4);
+   if (!fill)
+      return GL_FALSE;
+   fill->bo = sis_cmdbuf_add_bo(&smesa->cmdbuf, arb->bo, SIS_SUBMIT_BO_WRITE,
+				false);
+   fill->offset = 0;
+   fill->pitch = arb->pitch;
+   fill->cpp = 2;
+   fill->x = x / 2;
+   fill->y = y;
+   fill->width = w / 2;
+   fill->height = h;
+   fill->value = ub[3] | (ub[3] << 8);
    fill->pad = 0;
    return GL_TRUE;
 }
@@ -443,6 +494,14 @@ sisClear( struct gl_context *ctx, GLbitfield mask )
 
 	 if (cmask == 0x8 && ctx->Visual.alphaBits == 0) {
 	    done = GL_TRUE;
+	 } else if (smesa->is6326) {
+	    const GLfloat *c = ctx->Color.ClearColor.f;
+	    GLubyte ub[4];
+	    int j;
+
+	    for (j = 0; j < 4; j++)
+	       UNCLAMPED_FLOAT_TO_UBYTE(ub[j], c[j]);
+	    done = sis6326ClearColor(smesa, rb, cmask, cx, cy, cw, ch, ub);
 	 } else if (color_masked) {
 	    done = sis3DClear(smesa, GL_TRUE, GL_FALSE, GL_FALSE,
 			      cx, cy, cw, ch);

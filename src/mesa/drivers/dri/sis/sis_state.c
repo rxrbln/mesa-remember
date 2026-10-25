@@ -538,8 +538,8 @@ sisEmitHwState( sisContextPtr smesa, unsigned ndw )
 {
    struct sis_renderbuffer *rb = smesa->draw_rb;
    struct sis_renderbuffer *drb = smesa->depth_rb;
-   struct sis_bo *bos[4];
-   bool tex[4];
+   struct sis_bo *bos[3 + SIS_MAX_TEXTURES];
+   bool tex[3 + SIS_MAX_TEXTURES];
    unsigned nr_bos = 0, extra, i;
 
    tex[nr_bos] = false;
@@ -547,6 +547,10 @@ sisEmitHwState( sisContextPtr smesa, unsigned ndw )
    if (drb) {
       tex[nr_bos] = false;
       bos[nr_bos++] = drb->bo;
+   }
+   if (rb->alpha_rb && rb->alpha_rb->bo) {
+      tex[nr_bos] = false;
+      bos[nr_bos++] = rb->alpha_rb->bo;
    }
    for (i = 0; i < SIS_MAX_TEXTURES; i++) {
       if (smesa->tex[i].obj) {

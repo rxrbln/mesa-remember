@@ -39,7 +39,9 @@
 #define S6326_ENABLE_TexturePerspective	(1 << 9)
 #define S6326_ENABLE_Texture		(1 << 10)
 #define S6326_ENABLE_PrimSetup		(1 << 11)
+#define S6326_ENABLE_AlphaBuffer	(1 << 16)
 #define S6326_ENABLE_AlphaTest		(1 << 17)
+#define S6326_ENABLE_AlphaWrite		(1 << 18)
 #define S6326_ENABLE_ZTest		(1 << 20)
 #define S6326_ENABLE_ZWrite		(1 << 21)
 

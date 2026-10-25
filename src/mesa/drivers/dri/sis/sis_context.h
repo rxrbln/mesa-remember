@@ -159,12 +159,16 @@ struct sis_renderbuffer {
    GLubyte *map_buffer;
    GLbitfield map_mode;
    GLuint map_row, map_rows;
+   GLuint map_x, map_w;
+
+   struct sis_renderbuffer *alpha_rb;	/* 6326: A8 planes of RGB565 */
 };
 
 struct sis_framebuffer {
    struct gl_framebuffer base;
    struct sis_renderbuffer *color_rb[2];
    struct sis_renderbuffer *depth_rb;
+   struct sis_renderbuffer *alpha_rb;
 };
 
 /* Device dependent context state */

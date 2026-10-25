@@ -87,7 +87,7 @@ sisGetParam( int fd, uint32_t param, uint64_t *value )
 }
 
 /* The 6326 renders RGB565 with 16 bit depth only, its X driver has no
- * 32 bpp mode
+ * 32 bpp mode; destination alpha lives in a separate A8 buffer
  */
 static const __DRIconfig **
 sisFillInModes( bool is6326 )
@@ -121,6 +121,22 @@ sisFillInModes( bool is6326 )
 				     ARRAY_SIZE(msaa_samples_array),
 				     GL_TRUE, GL_FALSE);
       configs = driConcatConfigs(configs, new_configs);
+   }
+
+   if (is6326) {
+      __DRIconfig **alpha_configs;
+
+      alpha_configs = driCreateConfigs(formats[0], depth_bits, stencil_bits,
+				       nr_depths, back_buffer_modes,
+				       ARRAY_SIZE(back_buffer_modes),
+				       msaa_samples_array,
+				       ARRAY_SIZE(msaa_samples_array),
+				       GL_TRUE, GL_FALSE);
+      for (i = 0; alpha_configs && alpha_configs[i]; i++) {
+	 alpha_configs[i]->modes.alphaBits = 8;
+	 alpha_configs[i]->modes.rgbBits += 8;
+      }
+      configs = driConcatConfigs(configs, alpha_configs);
    }
 
    if (configs == NULL)
@@ -285,6 +301,20 @@ fail:
    return NULL;
 }
 
+/* The alpha planes are no attachment, the framebuffer owns them */
+static void
+sisDeleteFramebuffer( struct gl_framebuffer *fb )
+{
+   struct sis_framebuffer *sfb = (struct sis_framebuffer *) fb;
+
+   if (sfb->alpha_rb) {
+      struct gl_renderbuffer *rb = &sfb->alpha_rb->base.Base;
+
+      _mesa_reference_renderbuffer( &rb, NULL );
+   }
+   _mesa_destroy_framebuffer( fb );
+}
+
 /**
  * Create the Mesa framebuffer and renderbuffers for a given window/drawable.
  */
@@ -306,7 +336,10 @@ sisCreateBuffer( __DRIscreen *driScrnPriv,
 
    _mesa_initialize_window_framebuffer( &sfb->base, mesaVis );
 
-   if (mesaVis->redBits == 5)
+   /* 565 with alpha planes is mapped as 8888, see sisMapRenderbuffer */
+   if (mesaVis->redBits == 5 && mesaVis->alphaBits)
+      rgbFormat = MESA_FORMAT_B8G8R8A8_UNORM;
+   else if (mesaVis->redBits == 5)
       rgbFormat = MESA_FORMAT_B5G6R5_UNORM;
    else if (mesaVis->alphaBits == 0)
       rgbFormat = MESA_FORMAT_B8G8R8X8_UNORM;
@@ -321,6 +354,15 @@ sisCreateBuffer( __DRIscreen *driScrnPriv,
       sfb->color_rb[1] = sis_create_renderbuffer( rgbFormat, driDrawPriv );
       _mesa_attach_and_own_rb( &sfb->base, BUFFER_BACK_LEFT,
 			       &sfb->color_rb[1]->base.Base );
+   }
+
+   if (mesaVis->redBits == 5 && mesaVis->alphaBits) {
+      sfb->alpha_rb = sis_create_renderbuffer( MESA_FORMAT_A_UNORM8,
+					       driDrawPriv );
+      sfb->base.Delete = sisDeleteFramebuffer;
+      sfb->color_rb[0]->alpha_rb = sfb->alpha_rb;
+      if (sfb->color_rb[1])
+	 sfb->color_rb[1]->alpha_rb = sfb->alpha_rb;
    }
 
    /* Depth/stencil buffers are allocated by the driver */
@@ -363,6 +405,8 @@ sisDestroyBuffer( __DRIdrawable *driDrawPriv )
 static unsigned
 sis_bits_per_pixel( const struct sis_renderbuffer *rb )
 {
+   if (rb->alpha_rb)
+      return 16;
    return _mesa_get_format_bytes( rb->base.Base.Format ) * 8;
 }
 
@@ -470,6 +514,25 @@ sis_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
 	 sis_bo_reference( &drb->bo, bo );
 	 sis_bo_unref( bo );
 	 drb->pitch = pitch;
+      }
+   }
+
+   /* Alpha planes: one byte per pixel, rows 64 byte aligned for the 2D
+    * engine which fills them as 16 bit pixels
+    */
+   if (sfb->alpha_rb && drawable->w > 0 && drawable->h > 0) {
+      struct sis_renderbuffer *arb = sfb->alpha_rb;
+      const unsigned pitch = ALIGN(drawable->w, 64);
+      const uint64_t size = (uint64_t) pitch * drawable->h;
+
+      if (!arb->bo || arb->pitch != pitch || arb->bo->size < size) {
+	 struct sis_bo *bo = sis_bo_create( &sisScreen->bom,
+					    ALIGN(size, 4096),
+					    SIS_GEM_DOMAIN_VRAM );
+	 sis_bo_reference( &arb->bo, bo );
+	 sis_bo_unref( bo );
+	 arb->pitch = pitch;
+	 arb->cpp = 1;
       }
    }
 

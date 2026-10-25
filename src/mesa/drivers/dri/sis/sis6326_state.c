@@ -100,7 +100,8 @@ sis6326_blend_src( GLenum factor )
 
 /*
  * The 6326 has no colour or stencil masks, no stencil, no culling and
- * draws fog from per vertex factors; texturing is not brought up yet.
+ * draws fog from per vertex factors computed by TNL; texturing is not
+ * brought up yet.
  */
 void
 sis6326UpdateHWState( struct gl_context *ctx )
@@ -143,7 +144,13 @@ sis6326UpdateHWState( struct gl_context *ctx )
    hw->hwDstSet = ctx->Color.ColorLogicOpEnabled ?
 		  sis_rop[ctx->Color._LogicOp & 0xf] : sis_rop[COLOR_LOGICOP_COPY];
 
+   /* The alpha planes have their own write enable, colours have none */
    FALLBACK( smesa, SIS_FALLBACK_WRITEMASK, (cmask & 0x7) != 0x7 );
+   if (smesa->draw_rb && smesa->draw_rb->alpha_rb) {
+      hw->hwCapEnable |= S6326_ENABLE_AlphaBuffer;
+      if (cmask & 0x8)
+	 hw->hwCapEnable |= S6326_ENABLE_AlphaWrite;
+   }
 
    /* Bit n culls triangles with (area > 0) == n; like t_dd_tritmp.h the
     * back faces are those with (area > 0) != front bit
@@ -164,7 +171,13 @@ sis6326UpdateHWState( struct gl_context *ctx )
    }
 
    FALLBACK( smesa, SIS_FALLBACK_STENCIL, _mesa_stencil_is_enabled(ctx) );
-   FALLBACK( smesa, SIS_FALLBACK_FOG, ctx->Fog.Enabled );
+   /* Vertex fog: the specular alpha weights the fragment against the colour */
+   hw->hwFog = S6326_FOG_VERTEX |
+	       (FLOAT_TO_UBYTE( ctx->Fog.Color[0] ) << 16) |
+	       (FLOAT_TO_UBYTE( ctx->Fog.Color[1] ) << 8) |
+	       FLOAT_TO_UBYTE( ctx->Fog.Color[2] );
+   if (ctx->Fog.Enabled)
+      hw->hwCapEnable |= S6326_ENABLE_Fog;
    FALLBACK( smesa, SIS_FALLBACK_TEXTURE, ctx->Texture._EnabledCoordUnits != 0 );
 
    if (_mesa_need_secondary_color(ctx))
@@ -197,6 +210,14 @@ sis6326SetupContextPacket( sisContextPtr smesa,
    } else {
       c->depth_bo = SIS_NO_BO;
       c->depth_format = SIS_DEPTH_NONE;
+   }
+   if (rb->alpha_rb && rb->alpha_rb->bo) {
+      c->alpha_bo = sis_cmdbuf_add_bo( &smesa->cmdbuf, rb->alpha_rb->bo,
+				       SIS_SUBMIT_BO_READ |
+				       SIS_SUBMIT_BO_WRITE, false );
+      c->alpha_pitch = rb->alpha_rb->pitch;
+   } else {
+      c->alpha_bo = SIS_NO_BO;
    }
    c->width = rb->base.Base.Width;
    c->height = rb->base.Base.Height;

@@ -95,6 +95,75 @@ sis_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv )
    return srb;
 }
 
+/*
+ * An RGB565 buffer with 6326 alpha planes is mapped as a B8G8R8A8 copy of
+ * the rows y ... y + h - 1 (top to bottom) and columns x ... x + w - 1.
+ */
+static GLubyte *
+sis_map_alpha( struct sis_renderbuffer *srb, GLuint x, GLuint y, GLuint w,
+	       GLuint h )
+{
+   struct sis_renderbuffer *arb = srb->alpha_rb;
+   GLubyte *cmap = sis_bo_map( srb->bo ), *amap = sis_bo_map( arb->bo );
+   GLubyte *buf, *row;
+   GLuint i, j;
+
+   if (!cmap || !amap)
+      return NULL;
+   buf = malloc( (size_t) w * h * 4 + w * 2 );
+   if (!buf)
+      return NULL;
+   row = buf + (size_t) w * h * 4;
+
+   for (j = 0; j < h; j++) {
+      const uint16_t *c = (const uint16_t *) row;
+      const GLubyte *a = amap + (size_t) (y + j) * arb->pitch + x;
+      uint32_t *d = (uint32_t *) (buf + (size_t) j * w * 4);
+
+      sis_copy_swapped( row, cmap + (size_t) (y + j) * srb->pitch + x * 2,
+			w * 2, 2 );
+      for (i = 0; i < w; i++) {
+	 const uint16_t p = c[i];
+	 const GLuint r = p >> 11, g = (p >> 5) & 0x3f, b = p & 0x1f;
+
+	 d[i] = (uint32_t) a[i] << 24 |
+		((r << 3) | (r >> 2)) << 16 | ((g << 2) | (g >> 4)) << 8 |
+		((b << 3) | (b >> 2));
+      }
+   }
+   return buf;
+}
+
+static void
+sis_unmap_alpha( struct sis_renderbuffer *srb )
+{
+   struct sis_renderbuffer *arb = srb->alpha_rb;
+   const GLuint x = srb->map_x, w = srb->map_w, y = srb->map_row;
+   GLubyte *cmap = sis_bo_map( srb->bo ), *amap = sis_bo_map( arb->bo );
+   uint16_t *c = (uint16_t *) (srb->map_buffer + (size_t) w * srb->map_rows * 4);
+   GLuint i, j;
+
+   if (!cmap || !amap)
+      return;
+
+   for (j = 0; j < srb->map_rows; j++) {
+      const uint32_t *s = (const uint32_t *)
+			  (srb->map_buffer + (size_t) j * w * 4);
+      GLubyte *a = amap + (size_t) (y + j) * arb->pitch + x;
+
+      for (i = 0; i < w; i++) {
+	 const uint32_t p = s[i];
+
+	 c[i] = (((p >> 16 & 0xff) * 31 + 127) / 255) << 11 |
+		(((p >> 8 & 0xff) * 63 + 127) / 255) << 5 |
+		((p & 0xff) * 31 + 127) / 255;
+	 a[i] = p >> 24;
+      }
+      sis_copy_swapped( cmap + (size_t) (y + j) * srb->pitch + x * 2, c,
+			w * 2, 2 );
+   }
+}
+
 static void
 sisMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
 		    GLuint x, GLuint y, GLuint w, GLuint h,
@@ -122,6 +191,35 @@ sisMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
    }
 
    sisWaitRenderbuffer( smesa, srb, mode );
+
+   if (srb->alpha_rb) {
+      const GLuint row = (rb->Name == 0) ? rb->Height - y - h : y;
+
+      if (srb->alpha_rb->bo)
+	 sisWaitRenderbuffer( smesa, srb->alpha_rb, mode );
+      srb->map_buffer = srb->alpha_rb->bo ?
+			sis_map_alpha( srb, x, row, w, h ) : NULL;
+      if (!srb->map_buffer) {
+	 *out_map = NULL;
+	 *out_stride = 0;
+	 return;
+      }
+      srb->map_mode = mode;
+      srb->map_row = row;
+      srb->map_rows = h;
+      srb->map_x = x;
+      srb->map_w = w;
+
+      stride = w * 4;
+      map = srb->map_buffer;
+      if (rb->Name == 0) {
+	 map += stride * (h - 1);
+	 stride = -stride;
+      }
+      *out_map = map;
+      *out_stride = stride;
+      return;
+   }
 
    map = sis_bo_map( srb->bo );
    if (!map) {
@@ -184,7 +282,10 @@ sisUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
    if (!srb->map_buffer)
       return;
 
-   if (srb->map_mode & GL_MAP_WRITE_BIT) {
+   if (srb->alpha_rb) {
+      if (srb->map_mode & GL_MAP_WRITE_BIT)
+	 sis_unmap_alpha( srb );
+   } else if (srb->map_mode & GL_MAP_WRITE_BIT) {
       GLubyte *map = sis_bo_map( srb->bo );
 
       if (map)
