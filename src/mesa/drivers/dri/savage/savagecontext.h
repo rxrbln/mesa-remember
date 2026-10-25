@@ -276,6 +276,9 @@ struct savage_context_t {
 
     GLboolean hw_stencil;
 
+    /* Write low watermarks in effect while the pending write flushes are off */
+    GLuint zWriteLow, destWriteLow;
+
     /* Configuration cache
      */
     driOptionCache optionCache;

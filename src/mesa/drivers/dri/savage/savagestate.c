@@ -25,6 +25,7 @@
 
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "main/mtypes.h"
 #include "main/enums.h"
@@ -1359,11 +1360,11 @@ static GLboolean savageUpdateRegister_s4(savageContextPtr imesa)
 	imesa->regs.s4.destTexWatermarks.ni.destWriteLow = 0;
 	imesa->regs.s4.destTexWatermarks.ni.destFlush = 1;
     } else
-	imesa->regs.s4.destTexWatermarks.ni.destWriteLow = S4_DWLO;
+	imesa->regs.s4.destTexWatermarks.ni.destWriteLow = imesa->destWriteLow;
     if (imesa->regs.s4.drawLocalCtrl.ni.flushPdZbufWrites)
 	imesa->regs.s4.zWatermarks.ni.wLow = 0;
     else
-	imesa->regs.s4.zWatermarks.ni.wLow = S4_ZWLO;
+	imesa->regs.s4.zWatermarks.ni.wLow = imesa->zWriteLow;
 
     if (imesa->dirty & SAVAGE_UPLOAD_REGS)
 	return savageEmitContiguousRegs (imesa, 0x1e, 0x39);
@@ -1376,11 +1377,11 @@ static GLboolean savageUpdateRegister_s3d(savageContextPtr imesa)
 	imesa->regs.s3d.destTexWatermarks.ni.destWriteLow = 0;
 	imesa->regs.s3d.destTexWatermarks.ni.destFlush = 1;
     } else
-	imesa->regs.s3d.destTexWatermarks.ni.destWriteLow = S3D_DWLO;
+	imesa->regs.s3d.destTexWatermarks.ni.destWriteLow = imesa->destWriteLow;
     if (imesa->regs.s3d.drawCtrl.ni.flushPdZbufWrites)
 	imesa->regs.s3d.zWatermarks.ni.wLow = 0;
     else
-	imesa->regs.s3d.zWatermarks.ni.wLow = S3D_ZWLO;
+	imesa->regs.s3d.zWatermarks.ni.wLow = imesa->zWriteLow;
 
     if (imesa->dirty & SAVAGE_UPLOAD_REGS)
 	return savageEmitContiguousRegs (imesa, 0x18, 0x1c) &&
@@ -1541,6 +1542,26 @@ void savageDDInitState( savageContextPtr imesa ) {
 	imesa->glCtx.Visual.rgbBits > 16 ? 1 : 0;
     imesa->regs.s4.zBufOffset.ni.zDepthSelect =
 	imesa->glCtx.Visual.depthBits == 24 ? 1 : 0;
+
+    /* Z and destination/texture watermarks (BCI 37h, 38h) for measurements,
+     * same position and layout on both families */
+    {
+	const char *wm = getenv("SAVAGE_WATERMARKS");
+	unsigned long z, dest;
+	char *end;
+
+	if (wm) {
+	    z = strtoul(wm, &end, 0);
+	    if (*end == ',' && (dest = strtoul(end + 1, &end, 0), !*end)) {
+		imesa->regs.s4.zWatermarks.ui = z;
+		imesa->regs.s4.destTexWatermarks.ui = dest;
+	    } else
+		fprintf(stderr, "savage: SAVAGE_WATERMARKS needs "
+			"<z watermarks>,<dest/tex watermarks>\n");
+	}
+	imesa->zWriteLow = imesa->regs.s4.zWatermarks.ni.wLow;
+	imesa->destWriteLow = imesa->regs.s4.destTexWatermarks.ni.destWriteLow;
+    }
 
     /* Destination write flushes only where blending reads the target */
     if (imesa->isS3D)
