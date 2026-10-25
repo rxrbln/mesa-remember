@@ -220,6 +220,7 @@ struct i128_context {
    /* Texture object bookkeeping
     */
    i128TexObjPtr CurrentTexObj;
+   GLfloat uv_bias[2];		/* half a texel of the base level, U and V */
 
    /* Fallback rasterization functions
     */

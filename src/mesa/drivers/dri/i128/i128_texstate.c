@@ -223,6 +223,11 @@ static void i128UpdateTextureUnit( struct gl_context *ctx )
 
    mmesa->CurrentTexObj = t;
    mmesa->tex_cntl |= t->filter | t->clamp | I128_TX_PM | I128_TX_UVS;
+   /* Texel centers are at integer texel coordinates, GL's half a texel
+    * further: shift the coordinates back (exact for the base level)
+    */
+   mmesa->uv_bias[0] = 0.5f / (1 << t->widthLog2);
+   mmesa->uv_bias[1] = 0.5f / (1 << t->heightLog2);
    mmesa->dirty |= I128_UPLOAD_TEXTURE;
 }
 

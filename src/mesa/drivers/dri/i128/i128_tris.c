@@ -108,7 +108,7 @@ static inline GLboolean i128VertexOk( const i128Vertex *v, GLuint fmt )
 
 /* Z leaves [0, 1] by polygon offset, the depth buffer clamps alike */
 static inline GLuint *i128EmitVertex( GLuint *vb, const i128Vertex *v,
-				      GLuint fmt )
+				      GLuint fmt, const GLfloat *uv_bias )
 {
    *vb++ = v->ui[I128_VTX_X];
    *vb++ = v->ui[I128_VTX_Y];
@@ -119,8 +119,8 @@ static inline GLuint *i128EmitVertex( GLuint *vb, const i128Vertex *v,
    if ( fmt & I128_TRI_S )
       *vb++ = v->ui[I128_VTX_S];
    if ( fmt & I128_TRI_UV ) {
-      *vb++ = v->ui[I128_VTX_U];
-      *vb++ = v->ui[I128_VTX_V];
+      *(GLfloat *) vb++ = v->f[I128_VTX_U] - uv_bias[0];
+      *(GLfloat *) vb++ = v->f[I128_VTX_V] - uv_bias[1];
    }
    return vb;
 }
@@ -152,9 +152,9 @@ static void i128_draw_triangle( i128ContextPtr mmesa,
    vb = i128AllocTriangles( mmesa, 3 * i128VertexDwords( fmt ) );
    if ( !vb )
       return;
-   vb = i128EmitVertex( vb, v0, fmt );
-   vb = i128EmitVertex( vb, v1, fmt );
-   i128EmitVertex( vb, v2, fmt );
+   vb = i128EmitVertex( vb, v0, fmt, mmesa->uv_bias );
+   vb = i128EmitVertex( vb, v1, fmt, mmesa->uv_bias );
+   i128EmitVertex( vb, v2, fmt, mmesa->uv_bias );
 }
 
 static void i128_draw_quad( i128ContextPtr mmesa,
