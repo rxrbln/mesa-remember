@@ -99,6 +99,12 @@ savageReserveBatch( savageContextPtr imesa, struct savage_bo *const *bos,
        cb->used + ndw > SAVAGE_CMDBUF_FLUSH_DWORDS)
       savageSubmit(imesa);
 
+   /* Room for the buffers and the sync and throttle buffers, the
+    * packets then always get valid bo indices
+    */
+   if (!savage_cmdbuf_reserve_bos(cb, cb->nr_bos + nr_bos + 2))
+      return GL_FALSE;
+
    savage_cmdbuf_extra_size(cb, bos, texture, nr_bos, &rt, &tex);
    return rt <= rt_limit && rt + tex <= limit;
 }

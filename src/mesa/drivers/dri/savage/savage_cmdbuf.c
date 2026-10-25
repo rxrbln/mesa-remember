@@ -89,6 +89,39 @@ savage_cmdbuf_packet(struct savage_cmdbuf *cb, unsigned type, unsigned ndw)
    return pkt + 1;
 }
 
+/* Grows the bo list to hold n buffers. */
+bool
+savage_cmdbuf_reserve_bos(struct savage_cmdbuf *cb, unsigned n)
+{
+   unsigned max = MAX2(cb->max_bos, 16);
+   struct drm_savage_submit_bo *list;
+   struct savage_bo **bos;
+   bool *tex;
+
+   if (n <= cb->max_bos)
+      return true;
+   while (max < n)
+      max *= 2;
+
+   /* The arrays may end up larger than max_bos, never smaller */
+   list = realloc(cb->bo_list, max * sizeof(*list));
+   if (!list)
+      return false;
+   cb->bo_list = list;
+
+   bos = realloc(cb->bos, max * sizeof(*bos));
+   if (!bos)
+      return false;
+   cb->bos = bos;
+
+   tex = realloc(cb->bo_tex, max * sizeof(*tex));
+   if (!tex)
+      return false;
+   cb->bo_tex = tex;
+   cb->max_bos = max;
+   return true;
+}
+
 /* Returns the bo list index of bo, adding it if necessary. */
 int
 savage_cmdbuf_add_bo(struct savage_cmdbuf *cb, struct savage_bo *bo, uint32_t flags,
@@ -108,28 +141,8 @@ savage_cmdbuf_add_bo(struct savage_cmdbuf *cb, struct savage_bo *bo, uint32_t fl
       }
    }
 
-   if (cb->nr_bos == cb->max_bos) {
-      unsigned max = MAX2(cb->max_bos * 2, 16);
-      struct drm_savage_submit_bo *list;
-      struct savage_bo **bos;
-      bool *tex;
-
-      list = realloc(cb->bo_list, max * sizeof(*list));
-      if (!list)
-         return -ENOMEM;
-      cb->bo_list = list;
-
-      bos = realloc(cb->bos, max * sizeof(*bos));
-      if (!bos)
-         return -ENOMEM;
-      cb->bos = bos;
-
-      tex = realloc(cb->bo_tex, max * sizeof(*tex));
-      if (!tex)
-         return -ENOMEM;
-      cb->bo_tex = tex;
-      cb->max_bos = max;
-   }
+   if (!savage_cmdbuf_reserve_bos(cb, cb->nr_bos + 1))
+      return -ENOMEM;
 
    savage_bo_ref(bo);
    cb->bos[i] = bo;

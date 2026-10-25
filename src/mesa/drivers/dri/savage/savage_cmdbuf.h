@@ -56,6 +56,7 @@ void savage_cmdbuf_init(struct savage_cmdbuf *cb);
 void savage_cmdbuf_fini(struct savage_cmdbuf *cb);
 uint32_t *savage_cmdbuf_packet(struct savage_cmdbuf *cb, unsigned type,
                             unsigned ndw);
+bool savage_cmdbuf_reserve_bos(struct savage_cmdbuf *cb, unsigned n);
 int savage_cmdbuf_add_bo(struct savage_cmdbuf *cb, struct savage_bo *bo,
                       uint32_t flags, bool texture);
 bool savage_cmdbuf_references(const struct savage_cmdbuf *cb,
