@@ -75,9 +75,8 @@ _swrast_span_default_attribs(struct gl_context *ctx, SWspan *span)
       if (ctx->DrawBuffer->Visual.depthBits <= 16)
          span->z = FloatToFixed(ctx->Current.RasterPos[2] * depthMax + 0.5F);
       else {
-         GLfloat tmpf = ctx->Current.RasterPos[2] * depthMax;
-         tmpf = MIN2(tmpf, depthMax);
-         span->z = (GLint)tmpf;
+         span->z = _swrast_float_to_depth(ctx->Current.RasterPos[2] *
+                                          depthMax);
       }
       span->zStep = 0;
       span->interpMask |= SPAN_Z;

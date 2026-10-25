@@ -2,6 +2,7 @@
  * Mesa 3-D graphics library
  *
  * Copyright (C) 1999-2007  Brian Paul   All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -251,7 +252,7 @@ NAME( struct gl_context *ctx, const SWvertex *vert0, const SWvertex *vert1 )
       }
       else {
          /* don't use fixed point */
-         span.z = (GLuint) vert0->attrib[VARYING_SLOT_POS][2];
+         span.z = _swrast_float_to_depth(vert0->attrib[VARYING_SLOT_POS][2]);
          span.zStep = (GLint) ((  vert1->attrib[VARYING_SLOT_POS][2]
                                 - vert0->attrib[VARYING_SLOT_POS][2]) / numPixels);
       }
