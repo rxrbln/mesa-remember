@@ -57,12 +57,12 @@
 #define TILE_INDEX_DXTn 3
 #define TILE_INDEX_32   4
 
-/* On Savage4 the texure LOD-bias needs an offset of ~ 0.3 to get
- * somewhere close to software rendering.  The bias is S4.4 fixed point
- * (register reference), 10 was 0.625 and selected the next smaller
- * level at integer LODs.
+/* The Savage4 LOD grows faster than log2 of the scale factor: at 1:1 it
+ * is about 0.2 low at level 1 and 0.5 high at level 4 (measured with
+ * tools/savage-gl-probe.c), within the GL scale factor approximation of at
+ * most one level.  A bias of -0.125 (S4.4) selects levels 1 to 4 exactly.
  */
-#define SAVAGE4_LOD_OFFSET 5
+#define SAVAGE4_LOD_OFFSET (-2)
 
 /* Tile info for S3TC formats counts in 4x4 blocks instead of texels.
  * In DXT1 each block is encoded in 64 bits. In DXT3 and 5 each block is
