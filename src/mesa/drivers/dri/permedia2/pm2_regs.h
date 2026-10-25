@@ -68,6 +68,9 @@
 #define PM2_TEXTUREADDRESSMODE		0x070
 #	define PM2_TAM_ENABLE			(1 << 0)
 #	define PM2_TAM_PERSPECTIVE		(1 << 1)
+/* Delta s, t per texel with perspective correction (measured: s/q in
+ * units of 2048 texels; linear with Normalize takes 1024) */
+#define PM2_DELTA_ST_UNIT		(1.0f / 2048.0f)
 #define PM2_TEXTUREDATAFORMAT		0x0b2
 #	define PM2_TDF_NOALPHA			(1 << 4)
 #	define PM2_TDF_RGB			(1 << 5)

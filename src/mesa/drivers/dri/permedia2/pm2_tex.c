@@ -528,17 +528,9 @@ pm2EmitTexture(pm2ContextPtr pm2)
    pm2->tex_level = pm2->tex_want_level;
    pm2->tex_bilinear = pm2->tex_want_bilinear;
 
-   /*
-    * needs hw test: texture coordinate unit.  Texel units of the bound
-    * level by default (the S/T registers hold 12 integer bits, PRM p.248),
-    * PERMEDIA2_TEXCOORD=normalized passes GL coordinates
-    */
-   if (pm2->texcoord_normalized) {
-      pm2->tex_scale_s = pm2->tex_scale_t = 1.0f;
-   } else {
-      pm2->tex_scale_s = (GLfloat) (1u << l->width_log2);
-      pm2->tex_scale_t = (GLfloat) (1u << l->height_log2);
-   }
+   /* texel units of the bound level, see PM2_DELTA_ST_UNIT */
+   pm2->tex_scale_s = (GLfloat) (1u << l->width_log2);
+   pm2->tex_scale_t = (GLfloat) (1u << l->height_log2);
    pm2->tex_off_s = pm2->tex_off_t = 0.0f;
    pm2->slot_gen++;
 }

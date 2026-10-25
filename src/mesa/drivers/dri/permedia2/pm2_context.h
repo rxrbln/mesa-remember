@@ -251,10 +251,9 @@ struct pm2_context {
    GLfloat tex_min_lod, tex_max_lod, tex_lod_bias;
    GLuint tex_wrap;		/* TextureReadMode wrap bits */
    GLboolean tex_repeat_s, tex_repeat_t;
-   GLfloat tex_scale_s, tex_scale_t;	/* texcoord to hardware units */
+   GLfloat tex_scale_s, tex_scale_t;	/* texcoord to texels */
    GLfloat tex_off_s, tex_off_t;	/* repeat offset in hardware units */
    GLfloat tex_level0_w, tex_level0_h;
-   GLboolean texcoord_normalized;	/* PERMEDIA2_TEXCOORD=normalized */
 
    /* alpha test */
    enum pm2_alpha_test alpha_test;

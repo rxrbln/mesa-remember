@@ -80,7 +80,6 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
    pm2ScreenPtr screen = (pm2ScreenPtr) sPriv->driverPrivate;
    struct dd_function_table functions;
    struct gl_context *ctx, *shareCtx;
-   const char *texcoord;
    pm2ContextPtr pm2;
 
    if (ctx_config->flags & ~(__DRI_CTX_FLAG_DEBUG | __DRI_CTX_FLAG_NO_ERROR)) {
@@ -178,8 +177,6 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
    PM2_DEBUG = parse_debug_string(getenv("PERMEDIA2_DEBUG"), debug_control);
 #endif
 
-   texcoord = getenv("PERMEDIA2_TEXCOORD");
-   pm2->texcoord_normalized = texcoord && !strcmp(texcoord, "normalized");
    pm2->blend_undocumented = driQueryOptionb(&pm2->optionCache,
                                              "blend_undocumented");
 
