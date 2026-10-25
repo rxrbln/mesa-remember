@@ -532,11 +532,6 @@ savageChooseTextureFormat( struct gl_context *ctx, GLenum target,
    }
 }
 
-static GLboolean savageIsMipmapFilter( GLenum filter )
-{
-   return filter != GL_NEAREST && filter != GL_LINEAR;
-}
-
 /* Wrap modes the hardware can not express */
 static GLboolean savageWrapOK( savageContextPtr imesa, GLenum wrap )
 {
@@ -578,22 +573,15 @@ GLboolean savageSetupTexture( savageContextPtr imesa,
        !savageWrapOK(imesa, samp->Attrib.WrapT))
       return GL_FALSE;
 
-   /* No LOD clamp registers on the Savage3D, the LOD range selects the
-    * stored levels
+   /* All levels from the base level are stored, the layout does not
+    * depend on the sampler, which may differ between units
     */
    firstLevel = tObj->Attrib.BaseLevel;
-   lastLevel = firstLevel;
-   if (savageIsMipmapFilter(samp->Attrib.MinFilter)) {
-      firstLevel += MAX2((GLint) samp->Attrib.MinLod, 0);
-      firstLevel = MIN2(firstLevel, tObj->Attrib.MaxLevel);
-      if (!tObj->Image[0][firstLevel])
-	 firstLevel = tObj->Attrib.BaseLevel;
-      lastLevel = tObj->Attrib.BaseLevel + (GLint) (samp->Attrib.MaxLod + 0.5f);
-      lastLevel = MIN2(lastLevel, tObj->Attrib.MaxLevel);
-      lastLevel = MIN2(lastLevel, firstLevel +
-		       tObj->Image[0][firstLevel]->MaxNumLevels - 1);
-      lastLevel = MAX2(lastLevel, firstLevel);
-   }
+   if (!tObj->Image[0][firstLevel])
+      return GL_FALSE;
+   lastLevel = MIN2(tObj->Attrib.MaxLevel,
+		    firstLevel + tObj->Image[0][firstLevel]->MaxNumLevels - 1);
+   lastLevel = MAX2(lastLevel, firstLevel);
 
    image = tObj->Image[0][firstLevel];
    if (!image || image->Border || !image->Width || !image->Height ||
