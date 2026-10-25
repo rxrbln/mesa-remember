@@ -263,6 +263,11 @@ r128InitScreen( __DRIscreen *sPriv )
       goto fail;
    r128Screen->vertex_max = value & ~3;
 
+   if ( r128GetParam( sPriv->fd, R128_PARAM_VRAM_AVAIL,
+		      &r128Screen->vram_avail ) ||
+	!r128Screen->vram_avail )
+      r128Screen->vram_avail = r128Screen->vram_size;
+
    if ( r128GetParam( sPriv->fd, R128_PARAM_GART_SIZE, &value ) == 0 )
       r128Screen->gart_size = value;
 
