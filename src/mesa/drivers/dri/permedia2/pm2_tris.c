@@ -553,8 +553,9 @@ static struct {
 #define VERTEX pm2Vertex
 #define TAB rast_tab
 
-/* vertex z is 0 .. 1, the offset unit is the minimum resolvable depth */
-#define DEPTH_SCALE 1.0f
+/* vertex z is 0 .. 1, the offset unit is the minimum resolvable depth: the
+ * 15 bit depth of a buffer with stencil resolves half the visual's 16 bits */
+#define DEPTH_SCALE (pm2->depth_rb && pm2->depth_rb->stencil ? 2.0f : 1.0f)
 #define UNFILLED_TRI unfilled_tri
 #define UNFILLED_QUAD unfilled_quad
 #define VERT_X(_v) (_v)->f[PM2_V_X]

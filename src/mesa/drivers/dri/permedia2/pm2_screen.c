@@ -109,7 +109,8 @@ pm2FillInModes(void)
    static const GLenum back_buffer_modes[] = {
       __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
    };
-   static const uint8_t depth_bits[] = { 0, 16, 15 };
+   /* 15 bit depth with the stencil bit, shown as 16 bit depth */
+   static const uint8_t depth_bits[] = { 0, 16, 16 };
    static const uint8_t stencil_bits[] = { 0, 0, 1 };
    uint8_t msaa_samples_array[1] = { 0 };
    __DRIconfig **configs = NULL;
@@ -314,15 +315,21 @@ pm2CreateBuffer(__DRIscreen *driScrnPriv, __DRIdrawable *driDrawPriv,
    if (mesaVis->depthBits) {
       const GLboolean stencil = mesaVis->stencilBits > 0;
 
-      pfb->depth_rb = pm2_create_renderbuffer(stencil ?
-                                              MESA_FORMAT_Z24_UNORM_S8_UINT :
-                                              MESA_FORMAT_Z_UNORM16,
+      pfb->depth_rb = pm2_create_renderbuffer(MESA_FORMAT_Z_UNORM16,
                                               driDrawPriv);
       _mesa_attach_and_own_rb(&pfb->base, BUFFER_DEPTH,
                               &pfb->depth_rb->base.Base);
-      if (stencil)
-         _mesa_attach_and_reference_rb(&pfb->base, BUFFER_STENCIL,
-                                       &pfb->depth_rb->base.Base);
+      /* separate software views of the depth bits and the stencil bit,
+       * the stencil one shares the buffer object of the depth buffer */
+      if (stencil) {
+         pfb->depth_rb->stencil = GL_TRUE;
+         pfb->stencil_rb = pm2_create_renderbuffer(MESA_FORMAT_S_UINT8,
+                                                   driDrawPriv);
+         pfb->stencil_rb->stencil_view = GL_TRUE;
+         pfb->stencil_rb->cpp = 2;
+         _mesa_attach_and_own_rb(&pfb->base, BUFFER_STENCIL,
+                                 &pfb->stencil_rb->base.Base);
+      }
    }
 
    _swrast_add_soft_renderbuffers(&pfb->base,

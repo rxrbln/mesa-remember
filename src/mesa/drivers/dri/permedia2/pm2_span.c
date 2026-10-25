@@ -29,7 +29,9 @@
  * All buffers live in the unified video memory and are mapped through the
  * linear aperture without byte swapping: pixels are little-endian.  A depth
  * buffer with the stencil bit (15 bit depth, stencil in bit 15) is shown to
- * the software rasterizer as a converted Z24_S8 copy.
+ * the software rasterizer as converted 16 bit depth and 8 bit stencil
+ * copies: core Mesa scales integer depth by the visual's depth bits, which
+ * must match the format of the depth renderbuffer.
  */
 
 #include <stdlib.h>
@@ -88,23 +90,28 @@ pm2_create_renderbuffer(mesa_format format, __DRIdrawable *driDrawPriv)
    rb->Delete = pm2DeleteRenderbuffer;
    rb->AllocStorage = pm2AllocWindowStorage;
 
-   /* the depth/stencil buffer holds 16 bit pixels in either case */
-   if (format == MESA_FORMAT_Z24_UNORM_S8_UINT) {
-      prb->cpp = 2;
-      prb->stencil = GL_TRUE;
-   } else {
-      prb->cpp = _mesa_get_format_bytes(format);
-   }
+   prb->cpp = _mesa_get_format_bytes(format);
    prb->dPriv = driDrawPriv;
    return prb;
 }
 
-/* Convert between the buffer rows and the swrast copy */
+/* Bytes per pixel of the swrast copy */
+static GLuint
+pm2_view_bpp(const struct pm2_renderbuffer *prb)
+{
+   return prb->stencil_view ? 1 : prb->cpp;
+}
+
+/*
+ * Convert between the buffer rows and the swrast copy.  A depth buffer
+ * with the stencil bit is seen as 16 bit depth (bits 14-0 widened) and as
+ * an 8 bit stencil buffer (bit 15); writes keep the other part.
+ */
 static void
 pm2_convert_rows(struct pm2_renderbuffer *prb, GLubyte *buf, GLubyte *map,
                  GLboolean to_buffer)
 {
-   const GLuint stride = prb->map_w * (prb->stencil ? 4 : prb->cpp);
+   const GLuint stride = prb->map_w * pm2_view_bpp(prb);
    GLuint x, y;
 
    for (y = 0; y < prb->map_h; y++) {
@@ -113,22 +120,26 @@ pm2_convert_rows(struct pm2_renderbuffer *prb, GLubyte *buf, GLubyte *map,
       GLubyte *b = buf + (size_t) y * stride;
 
       for (x = 0; x < prb->map_w; x++) {
-         if (prb->stencil) {
-            uint16_t p;
-            uint32_t ds;
+         if (prb->stencil || prb->stencil_view) {
+            uint16_t p, v;
 
-            if (to_buffer) {
-               memcpy(&ds, b + 4 * x, 4);
-               /* swrast keeps 8 stencil bits, the buffer has one */
-               p = ((ds & 0xffffff) >> 9) | (((ds >> 24) & 1) << 15);
-               p = util_le16_to_cpu(p);
-               memcpy(row + 2 * x, &p, 2);
+            memcpy(&p, row + 2 * x, 2);
+            p = util_le16_to_cpu(p);
+            if (prb->stencil_view) {
+               if (to_buffer)
+                  p = (p & 0x7fff) | ((b[x] & 1) << 15);
+               else
+                  b[x] = p >> 15;
+            } else if (to_buffer) {
+               memcpy(&v, b + 2 * x, 2);
+               p = (p & 0x8000) | (v >> 1);
             } else {
-               memcpy(&p, row + 2 * x, 2);
-               p = util_le16_to_cpu(p);
-               ds = ((uint32_t) (p & 0x7fff) << 9) | ((p & 0x7fff) >> 6) |
-                    ((uint32_t) (p >> 15) << 24);
-               memcpy(b + 4 * x, &ds, 4);
+               v = ((p & 0x7fff) << 1) | ((p & 0x7fff) >> 14);
+               memcpy(b + 2 * x, &v, 2);
+            }
+            if (to_buffer) {
+               p = util_cpu_to_le16(p);
+               memcpy(row + 2 * x, &p, 2);
             }
          } else if (prb->cpp == 2) {
             uint16_t v;
@@ -180,8 +191,8 @@ pm2MapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
       return;
 
    /* Window system buffers are stored top to bottom */
-   if (prb->stencil || UTIL_ARCH_BIG_ENDIAN) {
-      const GLuint bpp = prb->stencil ? 4 : prb->cpp;
+   if (prb->stencil || prb->stencil_view || UTIL_ARCH_BIG_ENDIAN) {
+      const GLuint bpp = pm2_view_bpp(prb);
 
       prb->map_x = x;
       prb->map_y = (rb->Name == 0) ? rb->Height - y - h : y;

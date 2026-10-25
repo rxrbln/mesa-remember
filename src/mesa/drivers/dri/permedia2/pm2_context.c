@@ -386,6 +386,11 @@ pm2_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
          drb->hw_pitch = crb->hw_pitch;
          drb->pitch = crb->hw_pitch * GLINT_PM2_LB_PIXEL_BYTES;
       }
+      if (pfb->stencil_rb) {
+         pm2_bo_reference(&pfb->stencil_rb->bo, drb->bo);
+         pfb->stencil_rb->hw_pitch = drb->hw_pitch;
+         pfb->stencil_rb->pitch = drb->pitch;
+      }
    }
 
    pm2->new_gl_state |= _NEW_BUFFERS;

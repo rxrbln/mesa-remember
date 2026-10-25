@@ -96,6 +96,7 @@ struct pm2_renderbuffer {
    GLuint cpp;
    GLuint hw_pitch;		/* pixels, 0 if not a partial product width */
    GLboolean stencil;		/* 15 bit depth with the stencil bit 15 */
+   GLboolean stencil_view;	/* the stencil bit of a depth_rb with stencil */
    __DRIdrawable *dPriv;
 
    /* converted copy while mapped */
@@ -108,6 +109,7 @@ struct pm2_framebuffer {
    struct gl_framebuffer base;
    struct pm2_renderbuffer *color_rb[2];	/* front, back */
    struct pm2_renderbuffer *depth_rb;
+   struct pm2_renderbuffer *stencil_rb;	/* view of depth_rb's bo */
 };
 
 static inline struct pm2_renderbuffer *
