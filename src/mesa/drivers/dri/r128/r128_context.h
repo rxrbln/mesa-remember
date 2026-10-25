@@ -129,7 +129,7 @@ typedef struct r128_context *r128ContextPtr;
 /* Subpixel offsets for window coordinates (triangles):
  */
 #define SUBPIXEL_X  (0.0F)
-#define SUBPIXEL_Y  (0.125F)
+#define SUBPIXEL_Y  (0.0F)
 
 
 typedef void (*r128_tri_func)( r128ContextPtr,
