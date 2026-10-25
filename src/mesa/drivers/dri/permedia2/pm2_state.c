@@ -645,10 +645,33 @@ pm2DDInvalidateState(struct gl_context *ctx)
    pm2->new_render_state |= new_state;
 }
 
+/* The front buffer is fetched from the window system on first use */
+static void
+pm2DDDrawBuffer(struct gl_context *ctx)
+{
+   __DRIcontext *driContext = PM2_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+       driContext->driDrawablePriv)
+      pm2_update_renderbuffers(driContext, driContext->driDrawablePriv);
+}
+
+static void
+pm2DDReadBuffer(struct gl_context *ctx, GLenum mode)
+{
+   __DRIcontext *driContext = PM2_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+       driContext->driReadablePriv)
+      pm2_update_renderbuffers(driContext, driContext->driReadablePriv);
+}
+
 void
 pm2DDInitStateFuncs(struct gl_context *ctx)
 {
    ctx->Driver.UpdateState = pm2DDInvalidateState;
+   ctx->Driver.DrawBuffer = pm2DDDrawBuffer;
+   ctx->Driver.ReadBuffer = pm2DDReadBuffer;
 }
 
 void
