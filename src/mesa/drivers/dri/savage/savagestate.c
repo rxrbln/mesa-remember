@@ -1399,10 +1399,6 @@ GLboolean savageEmitChangedState( savageContextPtr imesa )
     if (SAVAGE_DEBUG & DEBUG_VERBOSE_API)
 	fprintf(stderr, "%s: dirty 0x%x\n", __func__, imesa->dirty);
 
-    if (!(imesa->dirty & (SAVAGE_UPLOAD_REGS | SAVAGE_UPLOAD_STATE |
-			  SAVAGE_UPLOAD_TEX0 | SAVAGE_UPLOAD_TEX1)))
-	return GL_TRUE;
-
     if (imesa->isS3D)
 	ret = savageUpdateRegister_s3d(imesa);
     else
