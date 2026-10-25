@@ -2,6 +2,7 @@
  * Mesa 3-D graphics library
  *
  * Copyright (C) 1999-2007  Brian Paul   All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -221,9 +222,14 @@ _mesa_x86_64_transform_points4_identity:
 	prefetcht1 64(%rsi)
 	prefetcht1 64(%rdi)
 
-	add %ecx, %ecx
-
-	rep movsq
+	/* the source may be interleaved, the destination is packed */
+p4_identity_loop:
+	movups (%rsi), %xmm0
+	add %rax, %rsi
+	movups %xmm0, (%rdi)
+	add $16, %rdi
+	dec %ecx
+	jnz p4_identity_loop
 
 p4_identity_done:
 	.byte 0xf3
