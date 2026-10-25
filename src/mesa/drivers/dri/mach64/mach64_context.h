@@ -110,7 +110,7 @@ typedef union mach64_vertex_t mach64Vertex, *mach64VertexPtr;
  * There are also still some gaps that show in e.g. the tunnel Mesa demo
  * or the lament xscreensaver hack.
  */
-#define SUBPIXEL_X	(0.0125F)
+#define SUBPIXEL_X	(0.15F)
 #define SUBPIXEL_Y	(0.15F)
 
 
