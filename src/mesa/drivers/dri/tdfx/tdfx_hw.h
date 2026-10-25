@@ -110,12 +110,13 @@ struct tdfx_hw_state {
    struct tdfx_bo *null_tex;		/* sampled by idle texture units */
 };
 
+/* Registers of other chips are kept in the shadow but never written */
 static inline void
 tdfx_hw_set(struct tdfx_hw_state *hw, unsigned r, uint32_t value)
 {
    if (hw->reg[r] != value) {
       hw->reg[r] = value;
-      hw->dirty |= TDFX_R_BIT(r);
+      hw->dirty |= TDFX_R_BIT(r) & hw->present;
    }
 }
 

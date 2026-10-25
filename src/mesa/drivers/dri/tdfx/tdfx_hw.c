@@ -65,8 +65,8 @@
 
 /*
  * Address and chip field of the shadowed registers (spec 12.1.4).  Most
- * FBI registers are broadcast to all chips like Glide writes them;
- * fogMode, renderMode and the FBI combineMode only go to the FBI.
+ * FBI registers are broadcast to all chips, as the Glide3 sources write
+ * them; fogMode, renderMode and the FBI combineMode only go to the FBI.
  */
 static const struct {
    uint8_t addr, chip, flags;
@@ -182,6 +182,10 @@ tdfx_hw_set_bo(struct tdfx_hw_state *hw, unsigned r, struct tdfx_bo *bo,
       hw->bos_checked = false;
    }
    tdfx_hw_set(hw, r, offset);
+
+   /* buffers unbound while rendering falls back to software stay unwritten */
+   if (!bo)
+      hw->dirty &= ~TDFX_R_BIT(r);
 }
 
 /*
@@ -202,29 +206,19 @@ tdfx_hw_set_fog_table(struct tdfx_hw_state *hw, const uint8_t *alpha)
       hw->fog_table[i] = (e1 << 24) | (d1 << 16) | (e0 << 8) | d0;
    }
    hw->fog_table_dirty = true;
+   hw->dirty |= TDFX_R_BIT(TDFX_R_FOGMODE);
 }
 
 /* ================================================================
  * Validation and emission
  */
 
-/* Writes the changed registers before the next primitive */
+/* Writes the changed registers in mask before the next primitive */
 static void
-hw_emit(tdfxContextPtr fx)
+hw_emit(tdfxContextPtr fx, uint64_t mask)
 {
    struct tdfx_hw_state *hw = &fx->hw;
    const uint32_t fbzcp = hw->reg[TDFX_R_FBZCOLORPATH];
-   uint64_t mask = hw->dirty & hw->present;
-   unsigned i;
-
-   /* texture units are idle without texture mapping */
-   if (!(fbzcp & SST_ENTEXTUREMAP))
-      mask &= ~hw->texture_regs;
-
-   /* buffers unbound while rendering falls back to software */
-   for (i = 0; i < ARRAY_SIZE(reloc_regs); i++)
-      if (!hw->bo[reloc_regs[i]])
-         mask &= ~TDFX_R_BIT(reloc_regs[i]);
 
    /* a nop flushes the pipeline on transitions of texture mapping */
    if ((mask & TDFX_R_BIT(TDFX_R_FBZCOLORPATH)) && hw->fbzcp_emitted &&
@@ -254,6 +248,7 @@ static void
 hw_prepare(tdfxContextPtr fx, unsigned ndw)
 {
    struct tdfx_hw_state *hw = &fx->hw;
+   uint64_t mask;
 
    /* a batch references at most a share of the video memory */
    if (!hw->bos_checked) {
@@ -273,16 +268,24 @@ hw_prepare(tdfxContextPtr fx, unsigned ndw)
    if (!tdfx_cmdbuf_reserve(&fx->cmdbuf, ndw + TDFX_STATE_DW))
       tdfxFlushCmdBuf(fx);
 
-   if (hw->dirty)
-      hw_emit(fx);
+   /* texture units are idle without texture mapping */
+   mask = hw->dirty;
+   if (!(hw->reg[TDFX_R_FBZCOLORPATH] & SST_ENTEXTUREMAP))
+      mask &= ~hw->texture_regs;
+   if (mask)
+      hw_emit(fx, mask);
 }
 
 void
 tdfx_hw_lost_context(tdfxContextPtr fx)
 {
    struct tdfx_hw_state *hw = &fx->hw;
+   unsigned i;
 
    hw->dirty = hw->present;
+   for (i = 0; i < ARRAY_SIZE(reloc_regs); i++)
+      if (!hw->bo[reloc_regs[i]])
+         hw->dirty &= ~TDFX_R_BIT(reloc_regs[i]);
    hw->bos_checked = false;
    hw->fog_table_dirty = true;
    hw->fbzcp_emitted = false;
@@ -391,7 +394,7 @@ put_vertex_xy(tdfxContextPtr fx, uint32_t *dw, const tdfxVertex *v, float x,
    return dw + fx->vtx.size;
 }
 
-/* Rejects culled and zero area triangles on the host like Glide did */
+/* Culled and zero area independent triangles are rejected on the host */
 static bool
 tri_culled(const struct tdfx_hw_state *hw, const tdfxVertex *a,
            const tdfxVertex *b, const tdfxVertex *c)
@@ -654,9 +657,10 @@ tdfx_hw_fill(tdfxContextPtr fx, struct tdfx_bo *bo, uint32_t pitch,
    dw[n] = SST_FASTFILL_NODITHER;
 
    /* the regular state is written again before the next primitive */
-   hw->dirty |= (TDFX_R_BIT(TDFX_R_COLBUFFERADDR) |
-                 TDFX_R_BIT(TDFX_R_COLBUFFERSTRIDE) |
+   hw->dirty |= (TDFX_R_BIT(TDFX_R_COLBUFFERSTRIDE) |
                  TDFX_R_BIT(TDFX_R_FBZMODE) | TDFX_R_BIT(TDFX_R_COLOR1) |
                  TDFX_R_BIT(TDFX_R_RENDERMODE) |
                  TDFX_R_BIT(TDFX_R_STENCILMODE)) & hw->present;
+   if (hw->bo[TDFX_R_COLBUFFERADDR])
+      hw->dirty |= TDFX_R_BIT(TDFX_R_COLBUFFERADDR);
 }
