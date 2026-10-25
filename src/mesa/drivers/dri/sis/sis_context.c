@@ -153,7 +153,7 @@ sisCreateContext( gl_api api,
    ctx->Const.MaxTextureCoordUnits = ctx->Const.MaxTextureUnits;
    ctx->Const.MaxCombinedTextureImageUnits = ctx->Const.MaxTextureUnits;
 
-   ctx->Const.MaxTextureSize = SIS_MAX_TEXTURE_SIZE;
+   ctx->Const.MaxTextureSize = SIS_MAX_TEXTURE_SIZE / 2;
    ctx->Const.Max3DTextureLevels = 9;
    ctx->Const.StripTextureBorder = GL_TRUE;
 

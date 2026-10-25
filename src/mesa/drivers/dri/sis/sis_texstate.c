@@ -101,8 +101,8 @@ sisSetTexImages( sisContextPtr smesa, struct gl_texture_object *tObj,
 
    baseImage = tObj->Image[0][firstLevel];
    hwformat = sis_tex_format( baseImage->TexFormat );
-   if (hwformat == ~0u || baseImage->WidthLog2 > 11 ||
-       baseImage->HeightLog2 > 11)
+   if (hwformat == ~0u || baseImage->WidthLog2 > 10 ||
+       baseImage->HeightLog2 > 10)
       return GL_FALSE;
 
    numLevels = MIN2( lastLevel - firstLevel + 1, SIS_MAX_TEXTURE_LEVELS );
