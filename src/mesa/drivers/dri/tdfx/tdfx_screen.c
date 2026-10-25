@@ -298,6 +298,16 @@ tdfxInitScreen( __DRIscreen *sPriv )
 
    if (tdfxGetParam( sPriv->fd, TDFX_PARAM_DEVICE_ID, &value ) == 0)
       fxScreen->device_id = value;
+
+   /* DRM 2.1 places them away from the color buffers */
+   fxScreen->aux_domain = TDFX_GEM_DOMAIN_VRAM;
+   {
+      drmVersionPtr version = drmGetVersion( sPriv->fd );
+
+      if (version && version->version_minor >= 1)
+	 fxScreen->aux_domain |= TDFX_GEM_TOPDOWN;
+      drmFreeVersion( version );
+   }
    if (tdfxGetParam( sPriv->fd, TDFX_PARAM_APERTURE_SWIZZLE, &value ) == 0)
       fxScreen->swizzle = value;
    fxScreen->num_chips = 1;

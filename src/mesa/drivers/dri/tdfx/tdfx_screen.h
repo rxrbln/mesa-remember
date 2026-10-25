@@ -51,6 +51,7 @@ typedef struct {
    unsigned swizzle;		/* TDFX_SWIZZLE_* of CPU video memory access */
    uint64_t vram_size;
    unsigned max_submit;		/* bytes of one command stream */
+   uint32_t aux_domain;		/* GEM flags of depth and alpha buffers */
 
    __DRIscreen *driScrnPriv;
    struct tdfx_bo_manager bom;

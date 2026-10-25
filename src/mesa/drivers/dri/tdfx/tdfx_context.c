@@ -427,7 +427,7 @@ tdfx_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
       if (!drb->bo || drb->pitch != pitch || drb->bo->size < size) {
 	 struct tdfx_bo *bo = tdfx_bo_create( &fxScreen->bom,
 					      ALIGN(size, 4096),
-					      TDFX_GEM_DOMAIN_VRAM );
+					      fxScreen->aux_domain );
 	 tdfx_bo_reference( &drb->bo, bo );
 	 tdfx_bo_unref( bo );
 	 drb->pitch = pitch;
@@ -443,7 +443,7 @@ tdfx_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
       if (!arb->bo || arb->pitch != pitch || arb->bo->size < size) {
 	 struct tdfx_bo *bo = tdfx_bo_create( &fxScreen->bom,
 					      ALIGN(size, 4096),
-					      TDFX_GEM_DOMAIN_VRAM );
+					      fxScreen->aux_domain );
 	 tdfx_bo_reference( &arb->bo, bo );
 	 tdfx_bo_unref( bo );
 	 arb->pitch = pitch;
