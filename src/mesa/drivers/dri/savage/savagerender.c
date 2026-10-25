@@ -37,6 +37,7 @@
 #include "main/context.h"
 #include "main/macros.h"
 #include "main/mtypes.h"
+#include "main/fbobject.h"
 #include "main/samplerobj.h"
 #include "util/u_endian.h"
 
@@ -295,6 +296,69 @@ static void savage_emit_dma_vertices( struct gl_context *ctx, GLuint nverts,
 /*                          Render pipeline stage                     */
 /**********************************************************************/
 
+/*
+ * Guard band: a vertex buffer clipped only by the side planes is drawn
+ * whole, the scissor drops the pixels outside, when the clip rectangle
+ * lies inside the viewport and the vertices stay within the margin around
+ * the buffer.  The Savage4 rasterizes vertices up to 32768 pixels outside
+ * like clipped geometry (measured); it still walks the parts outside, a
+ * smaller margin draws the farthest triangles clipped instead.  The clip
+ * test leaves clipped vertices unprojected.
+ */
+#define SAVAGE_GUARD_BAND	1024.0f
+
+static GLboolean savage_guard_band( struct gl_context *ctx )
+{
+   savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+   struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+   const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
+   const GLfloat *m = imesa->ViewportMatrix.m;
+   const GLfloat fbw = ctx->DrawBuffer->Width;
+   const GLfloat fbh = ctx->DrawBuffer->Height;
+   const GLvector4f *clip = VB->ClipPtr, *ndc = VB->NdcPtr;
+   GLuint i;
+
+   if (imesa->isS3D || (VB->ClipOrMask & ~(CLIP_RIGHT_BIT | CLIP_LEFT_BIT |
+				   CLIP_TOP_BIT | CLIP_BOTTOM_BIT |
+				   CLIP_CULL_BIT)) ||
+       !_mesa_is_winsys_fbo(ctx->DrawBuffer) || VB->ClipPtr->size != 4 ||
+       imesa->clip.x1 < vp->X || imesa->clip.x2 > vp->X + vp->Width ||
+       imesa->clip.y1 < fbh - (vp->Y + vp->Height) ||
+       imesa->clip.y2 > fbh - vp->Y)
+      return GL_FALSE;
+
+   for (i = 0; i < VB->Count; i++) {
+      const GLfloat *c = (const GLfloat *)
+	 ((const GLubyte *) clip->start + i * clip->stride);
+      GLfloat x, y;
+
+      if (!(VB->ClipMask[i] & ~CLIP_CULL_BIT))
+	 continue;
+      if (!(c[3] > 0.0f))
+	 return GL_FALSE;
+      x = m[0] * c[0] / c[3] + m[12];
+      y = m[5] * c[1] / c[3] + m[13];
+      if (!(x >= -SAVAGE_GUARD_BAND && x <= fbw + SAVAGE_GUARD_BAND) ||
+	  !(y >= -SAVAGE_GUARD_BAND && y <= fbh + SAVAGE_GUARD_BAND))
+	 return GL_FALSE;
+   }
+
+   for (i = 0; i < VB->Count; i++) {
+      const GLfloat *c = (const GLfloat *)
+	 ((const GLubyte *) clip->start + i * clip->stride);
+      GLfloat *p = (GLfloat *) ((GLubyte *) ndc->start + i * ndc->stride);
+      const GLfloat oow = 1.0f / c[3];
+
+      if (!(VB->ClipMask[i] & ~CLIP_CULL_BIT))
+	 continue;
+      p[0] = c[0] * oow;
+      p[1] = c[1] * oow;
+      p[2] = c[2] * oow;
+      p[3] = oow;
+   }
+   return GL_TRUE;
+}
+
 static GLboolean savage_run_render( struct gl_context *ctx,
 				    struct tnl_pipeline_stage *stage )
 {
@@ -310,7 +374,7 @@ static GLboolean savage_run_render( struct gl_context *ctx,
     */
    if (!imesa->enable_fastpath || imesa->RenderIndex != 0 ||
        imesa->Fallback ||
-       (VB->ClipOrMask & ~CLIP_CULL_BIT) ||
+       ((VB->ClipOrMask & ~CLIP_CULL_BIT) && !savage_guard_band( ctx )) ||
        (flat && ctx->Light.ProvokingVertex != GL_LAST_VERTEX_CONVENTION))
       return GL_TRUE;
 
