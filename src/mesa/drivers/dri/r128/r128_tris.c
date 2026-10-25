@@ -570,14 +570,203 @@ R128_ELT_LIST( points, GL_POINTS, 1 )
 R128_ELT_LIST( lines, GL_LINES, 2 )
 R128_ELT_LIST( triangles, GL_TRIANGLES, 3 )
 
+
+/**********************************************************************/
+/*                 Hardware strips, fans and line strips              */
+/**********************************************************************/
+
+/* Draw vertices start + skip..count of unclipped vertices, as indices or
+ * vertices, as one hardware strip; a fan repeats start first, close
+ * appends start for line loops.  Longer strips continue in further packets
+ * overlapping by the vertices the next primitive needs.
+ */
+static void r128_native_prim( struct gl_context *ctx, const GLuint *elts,
+			      GLuint start, GLuint count, GLuint hwprim,
+			      GLuint skip, GLboolean close )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   const GLboolean fan = hwprim == R128_CCE_VC_CNTL_PRIM_TYPE_TRI_FAN;
+   const GLuint keep = hwprim == R128_CCE_VC_CNTL_PRIM_TYPE_TRI_STRIP ? 2 : 1;
+   const GLuint vertsize = rmesa->vertex_size;
+   const char *vertptr = rmesa->verts;
+   GLuint max, i, j, n, nr;
+   GLboolean last;
+
+   /* Even, so continued triangle strips keep their winding */
+   if (rmesa->elts_mode)
+      max = R128_MAX_INDICES - 2;
+   else
+      max = (rmesa->vert_total / (vertsize * 4) - 2) & ~1;
+
+   r128RasterPrimitive( ctx, hwprim );
+
+   for (j = start + skip; ; j += nr - keep) {
+      nr = MIN2(max, count - j);
+      last = j + nr == count;
+      n = fan + nr + (last && close);
+
+      if (rmesa->elts_mode) {
+	 if (!r128ReserveElts(rmesa, n))
+	    return;
+	 if (fan)
+	    R128_EMIT_ELT(rmesa, elts ? elts[start] : start);
+	 for (i = j; i < j + nr; i++)
+	    R128_EMIT_ELT(rmesa, elts ? elts[i] : i);
+	 if (last && close)
+	    R128_EMIT_ELT(rmesa, elts ? elts[start] : start);
+      } else {
+	 GLuint *vb = r128AllocDmaLow( rmesa, n, vertsize * 4 );
+	 GLuint k;
+
+	 if (fan)
+	    COPY_DWORDS( k, vb, vertsize, VERT(elts ? elts[start] : start) );
+	 for (i = j; i < j + nr; i++)
+	    COPY_DWORDS( k, vb, vertsize, VERT(elts ? elts[i] : i) );
+	 if (last && close)
+	    COPY_DWORDS( k, vb, vertsize, VERT(elts ? elts[start] : start) );
+      }
+
+      /* A packet holds one strip */
+      r128FlushVertices( rmesa );
+      if (last)
+	 break;
+   }
+}
+
+#define R128_SMOOTH( ctx ) ((ctx)->Light.ShadeModel == GL_SMOOTH)
+
+/* The hardware takes the colour of flat shaded primitives from their last
+ * vertex (R128_FLAT_SHADE_VERTEX_OGL), strips and fans follow the GL last
+ * vertex convention, quad strips and polygons do not
+ */
+static void r128_line_strip_native( struct gl_context *ctx,
+				    const GLuint *elts, GLuint start,
+				    GLuint count, GLuint flags )
+{
+   r128RenderPrimitive( ctx, GL_LINE_STRIP );
+   if (start + 1 < count)
+      r128_native_prim( ctx, elts, start, count,
+			R128_CCE_VC_CNTL_PRIM_TYPE_POLY_LINE, 0, GL_FALSE );
+}
+
+static void r128_line_loop_native( struct gl_context *ctx,
+				   const GLuint *elts, GLuint start,
+				   GLuint count, GLuint flags )
+{
+   const GLuint skip = (flags & PRIM_BEGIN) ? 0 : 1;
+   const GLboolean close = (flags & PRIM_END) != 0;
+
+   r128RenderPrimitive( ctx, GL_LINE_LOOP );
+   if (start + 1 < count && count - start - skip + close >= 2)
+      r128_native_prim( ctx, elts, start, count,
+			R128_CCE_VC_CNTL_PRIM_TYPE_POLY_LINE, skip, close );
+}
+
+static void r128_tri_strip_native( struct gl_context *ctx,
+				   const GLuint *elts, GLuint start,
+				   GLuint count, GLuint flags )
+{
+   r128RenderPrimitive( ctx, GL_TRIANGLE_STRIP );
+   if (start + 2 < count)
+      r128_native_prim( ctx, elts, start, count,
+			R128_CCE_VC_CNTL_PRIM_TYPE_TRI_STRIP, 0, GL_FALSE );
+}
+
+static void r128_tri_fan_native( struct gl_context *ctx,
+				 const GLuint *elts, GLuint start,
+				 GLuint count, GLuint flags )
+{
+   r128RenderPrimitive( ctx, GL_TRIANGLE_FAN );
+   if (start + 2 < count)
+      r128_native_prim( ctx, elts, start, count,
+			R128_CCE_VC_CNTL_PRIM_TYPE_TRI_FAN, 1, GL_FALSE );
+}
+
+/* Smooth only, the same triangles in the same winding */
+static void r128_quad_strip_native( struct gl_context *ctx,
+				    const GLuint *elts, GLuint start,
+				    GLuint count, GLuint flags )
+{
+   r128RenderPrimitive( ctx, GL_QUAD_STRIP );
+   count -= (count - start) & 1;
+   if (start + 3 < count)
+      r128_native_prim( ctx, elts, start, count,
+			R128_CCE_VC_CNTL_PRIM_TYPE_TRI_STRIP, 0, GL_FALSE );
+}
+
+static void r128_poly_native( struct gl_context *ctx,
+			      const GLuint *elts, GLuint start,
+			      GLuint count, GLuint flags )
+{
+   r128RenderPrimitive( ctx, GL_POLYGON );
+   if (start + 2 < count)
+      r128_native_prim( ctx, elts, start, count,
+			R128_CCE_VC_CNTL_PRIM_TYPE_TRI_FAN, 1, GL_FALSE );
+}
+
+/* Native when the hardware matches the GL rules, else the templates */
+#define R128_NATIVE( name, test )					\
+static void r128_native_##name##_verts( struct gl_context *ctx,	\
+					GLuint start, GLuint count,	\
+					GLuint flags )			\
+{									\
+   if (test)								\
+      r128_##name##_native( ctx, NULL, start, count, flags );		\
+   else if (R128_CONTEXT(ctx)->elts_mode)				\
+      r128_render_##name##_idx_verts( ctx, start, count, flags );	\
+   else									\
+      r128_render_##name##_verts( ctx, start, count, flags );		\
+}									\
+static void r128_native_##name##_elts( struct gl_context *ctx,		\
+				       GLuint start, GLuint count,	\
+				       GLuint flags )			\
+{									\
+   const GLuint *elts = TNL_CONTEXT(ctx)->vb.Elts;			\
+									\
+   if (test)								\
+      r128_##name##_native( ctx, elts, start, count, flags );		\
+   else if (R128_CONTEXT(ctx)->elts_mode)				\
+      r128_render_##name##_idx_elts( ctx, start, count, flags );	\
+   else									\
+      r128_render_##name##_elts( ctx, start, count, flags );		\
+}
+
+R128_NATIVE( line_strip, R128_LAST_PV(ctx) )
+R128_NATIVE( line_loop, R128_LAST_PV(ctx) )
+R128_NATIVE( tri_strip, R128_LAST_PV(ctx) || R128_SMOOTH(ctx) )
+R128_NATIVE( tri_fan, R128_LAST_PV(ctx) || R128_SMOOTH(ctx) )
+R128_NATIVE( quad_strip, R128_SMOOTH(ctx) )
+R128_NATIVE( poly, R128_SMOOTH(ctx) )
+
 static void r128_init_idx_tabs( void )
 {
+   static const struct {
+      GLenum mode;
+      tnl_render_func verts, elts;
+   } native[] = {
+      { GL_LINE_LOOP, r128_native_line_loop_verts, r128_native_line_loop_elts },
+      { GL_LINE_STRIP, r128_native_line_strip_verts, r128_native_line_strip_elts },
+      { GL_TRIANGLE_STRIP, r128_native_tri_strip_verts, r128_native_tri_strip_elts },
+      { GL_TRIANGLE_FAN, r128_native_tri_fan_verts, r128_native_tri_fan_elts },
+      { GL_QUAD_STRIP, r128_native_quad_strip_verts, r128_native_quad_strip_elts },
+      { GL_POLYGON, r128_native_poly_verts, r128_native_poly_elts },
+   };
+   GLuint i;
+
    r128_render_tab_idx_verts[GL_POINTS] = r128_list_points_verts;
    r128_render_tab_idx_verts[GL_LINES] = r128_list_lines_verts;
    r128_render_tab_idx_verts[GL_TRIANGLES] = r128_list_triangles_verts;
    r128_render_tab_idx_elts[GL_POINTS] = r128_list_points_elts;
    r128_render_tab_idx_elts[GL_LINES] = r128_list_lines_elts;
    r128_render_tab_idx_elts[GL_TRIANGLES] = r128_list_triangles_elts;
+
+   /* Unclipped vertex buffers, as vertices or indices */
+   for (i = 0; i < ARRAY_SIZE(native); i++) {
+      r128_render_tab_verts[native[i].mode] = native[i].verts;
+      r128_render_tab_elts[native[i].mode] = native[i].elts;
+      r128_render_tab_idx_verts[native[i].mode] = native[i].verts;
+      r128_render_tab_idx_elts[native[i].mode] = native[i].elts;
+   }
 }
 
 
@@ -710,7 +899,8 @@ static void r128RasterPrimitive( struct gl_context *ctx, GLuint hwprim )
    GLuint gmc = rmesa->setup.dp_gui_master_cntl_c & ~R128_GMC_BRUSH_NONE;
 
    if ( ctx->Polygon.StippleFlag &&
-	hwprim == R128_CCE_VC_CNTL_PRIM_TYPE_TRI_LIST ) {
+	hwprim >= R128_CCE_VC_CNTL_PRIM_TYPE_TRI_LIST &&
+	hwprim <= R128_CCE_VC_CNTL_PRIM_TYPE_TRI_STRIP ) {
       gmc |= R128_GMC_BRUSH_32x32_MONO_FG_LA;
    }
    else {
