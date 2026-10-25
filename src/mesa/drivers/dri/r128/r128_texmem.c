@@ -40,6 +40,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "main/formats.h"
 #include "main/macros.h"
 #include "main/mtypes.h"
+#include "main/samplerobj.h"
 #include "swrast/s_context.h"
 #include "swrast/swrast.h"
 #include "util/u_atomic.h"
@@ -278,8 +279,16 @@ GLboolean r128AllocTexImage( r128ContextPtr rmesa, struct r128_tex_image *img )
       if ( new_mt )
 	 r128_mt_gather( rmesa, t, new_mt );
    } else {
+      /* A base level with a mipmap filter gets its whole chain at once,
+       * growing the tree later copies the levels by the engine into VRAM
+       */
+      const GLuint last = (image->Level == t->base.Attrib.BaseLevel &&
+			   _mesa_is_mipmap_filter( &t->base.Sampler )) ?
+	 r128_mt_chain_last( image->Level, image->Width, image->Height ) :
+	 image->Level;
+
       new_mt = r128_mt_create( rmesa, image->TexFormat, image->Level,
-			       image->Level, image->Width, image->Height );
+			       last, image->Width, image->Height );
       if ( !new_mt )
 	 return GL_FALSE;
       r128_mt_reference( &img->mt, new_mt );
