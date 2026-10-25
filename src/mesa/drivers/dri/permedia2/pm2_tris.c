@@ -1109,6 +1109,7 @@ static const char *const fallbackStrings[] = {
    "alpha test",
    "stencil",
    "hardware rasterization disabled",
+   "mipmap levels blended at a clamped level of detail",
 };
 
 void

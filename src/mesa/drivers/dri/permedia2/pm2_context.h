@@ -66,6 +66,7 @@
 #define PM2_FALLBACK_ALPHA_TEST		0x0040
 #define PM2_FALLBACK_STENCIL		0x0080
 #define PM2_FALLBACK_DISABLE		0x0100
+#define PM2_FALLBACK_TEXLOD		0x0200
 
 /* Hardware state groups to emit, all are lost with each submission */
 #define PM2_UPLOAD_TARGET	0x0001

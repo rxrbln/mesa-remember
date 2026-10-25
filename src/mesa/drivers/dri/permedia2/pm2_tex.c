@@ -482,6 +482,7 @@ pm2UpdateTexture(pm2ContextPtr pm2)
    pm2->hw.texture_color_mode = 0;
    pm2->hw.texture_data_format = 0;
    FALLBACK(pm2, PM2_FALLBACK_TEXENV, GL_FALSE);
+   FALLBACK(pm2, PM2_FALLBACK_TEXLOD, GL_FALSE);
 
    if (!tObj || !(ctx->Texture._EnabledCoordUnits & 1)) {
       pm2->tex = NULL;
@@ -514,6 +515,17 @@ pm2UpdateTexture(pm2ContextPtr pm2)
                        ctx->Texture.Unit[0].LodBias;
    pm2->tex_lod = pm2->tex_mipmap ||
                   pm2->tex_min_linear != pm2->tex_mag_linear;
+
+   /*
+    * One level per primitive approximates the interpolation between levels,
+    * a fractional LOD clamp asks for the blend itself (GL 1.2 3.8.8)
+    */
+   if (pm2->tex_mipmap &&
+       (samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_LINEAR ||
+        samp->Attrib.MinFilter == GL_NEAREST_MIPMAP_LINEAR) &&
+       (samp->Attrib.MinLod != floorf(samp->Attrib.MinLod) ||
+        samp->Attrib.MaxLod != floorf(samp->Attrib.MaxLod)))
+      FALLBACK(pm2, PM2_FALLBACK_TEXLOD, GL_TRUE);
    pm2->tex_wrap = (pm2_tex_wrap(samp->Attrib.WrapS) << PM2_TRM_SWRAP_SHIFT) |
                    (pm2_tex_wrap(samp->Attrib.WrapT) << PM2_TRM_TWRAP_SHIFT);
    pm2->tex_repeat_s = samp->Attrib.WrapS == GL_REPEAT;
