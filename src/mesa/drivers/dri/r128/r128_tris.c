@@ -3,6 +3,7 @@
 
 Copyright 2000, 2001 ATI Technologies Inc., Ontario, Canada, and
                      VA Linux Systems Inc., Fremont, California.
+Copyright 2026 René Rebe <rene@exactco.de>
 
 All Rights Reserved.
 
@@ -37,6 +38,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "main/mtypes.h"
 #include "main/colormac.h"
 #include "main/macros.h"
+#include "main/state.h"
 
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
@@ -44,6 +46,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "tnl/t_context.h"
 #include "tnl/t_pipeline.h"
 
+#include "r128_context.h"
 #include "r128_tris.h"
 #include "r128_state.h"
 #include "r128_tex.h"
@@ -73,7 +76,6 @@ static void r128RenderPrimitive( struct gl_context *ctx, GLenum prim );
 #define HAVE_QUADS 0
 #define HAVE_LINES 1
 #define HAVE_POINTS 1
-#define HAVE_LE32_VERTS 1
 #define CTX_ARG r128ContextPtr rmesa
 #define GET_VERTEX_DWORDS() rmesa->vertex_size
 #define ALLOC_VERTS( n, size ) r128AllocDmaLow( rmesa, (n), (size) * 4 )
@@ -344,7 +346,7 @@ r128_fallback_tri( r128ContextPtr rmesa,
 		     r128Vertex *v1,
 		     r128Vertex *v2 )
 {
-   struct gl_context *ctx = rmesa->glCtx;
+   struct gl_context *ctx = &rmesa->glCtx;
    SWvertex v[3];
    _swsetup_Translate( ctx, v0, &v[0] );
    _swsetup_Translate( ctx, v1, &v[1] );
@@ -358,7 +360,7 @@ r128_fallback_line( r128ContextPtr rmesa,
 		    r128Vertex *v0,
 		    r128Vertex *v1 )
 {
-   struct gl_context *ctx = rmesa->glCtx;
+   struct gl_context *ctx = &rmesa->glCtx;
    SWvertex v[2];
    _swsetup_Translate( ctx, v0, &v[0] );
    _swsetup_Translate( ctx, v1, &v[1] );
@@ -370,7 +372,7 @@ static void
 r128_fallback_point( r128ContextPtr rmesa,
 		     r128Vertex *v0 )
 {
-   struct gl_context *ctx = rmesa->glCtx;
+   struct gl_context *ctx = &rmesa->glCtx;
    SWvertex v[1];
    _swsetup_Translate( ctx, v0, &v[0] );
    _swrast_Point( ctx, &v[0] );
@@ -392,7 +394,6 @@ r128_fallback_point( r128ContextPtr rmesa,
 #define RENDER_QUAD( v0, v1, v2, v3 ) \
    r128_quad( rmesa, VERT(v0), VERT(v1), VERT(v2), VERT(v3) )
 #define INIT(x) do {					\
-   if (0) fprintf(stderr, "%s\n", __FUNCTION__);	\
    r128RenderPrimitive( ctx, x );			\
 } while (0)
 #undef LOCAL_VARS
@@ -419,17 +420,45 @@ r128_fallback_point( r128ContextPtr rmesa,
 /*                    Choose render functions                         */
 /**********************************************************************/
 
+#define DD_FLATSHADE         (1 << 0)
+#define DD_TRI_LIGHT_TWOSIDE (1 << 1)
+#define DD_TRI_UNFILLED      (1 << 2)
+#define DD_TRI_SMOOTH        (1 << 3)
+#define DD_TRI_STIPPLE       (1 << 4)
+#define DD_TRI_OFFSET        (1 << 5)
+#define DD_LINE_SMOOTH       (1 << 6)
+#define DD_LINE_STIPPLE      (1 << 7)
+#define DD_POINT_SMOOTH      (1 << 8)
+
 #define POINT_FALLBACK (DD_POINT_SMOOTH)
 #define LINE_FALLBACK (DD_LINE_STIPPLE)
 #define TRI_FALLBACK (DD_TRI_SMOOTH)
 #define ANY_FALLBACK_FLAGS (POINT_FALLBACK|LINE_FALLBACK|TRI_FALLBACK)
 #define ANY_RASTER_FLAGS (DD_TRI_LIGHT_TWOSIDE|DD_TRI_OFFSET|DD_TRI_UNFILLED)
-#define _R128_NEW_RENDER_STATE (ANY_FALLBACK_FLAGS | ANY_RASTER_FLAGS)
+#define _R128_NEW_RENDER_STATE (_NEW_LINE |			\
+				_NEW_POINT |			\
+				_NEW_POLYGON |			\
+				_NEW_LIGHT |			\
+				_NEW_PROGRAM |			\
+				_NEW_POLYGONSTIPPLE)
 
 void r128ChooseRenderState(struct gl_context *ctx)
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   GLuint flags = ctx->_TriangleCaps;
+   GLuint flags =
+      ((ctx->Light.ShadeModel == GL_FLAT) ? DD_FLATSHADE : 0) |
+      ((ctx->Light.Enabled &&
+        ctx->Light.Model.TwoSide) ? DD_TRI_LIGHT_TWOSIDE : 0) |
+      ((ctx->Polygon.FrontMode != GL_FILL ||
+        ctx->Polygon.BackMode != GL_FILL) ? DD_TRI_UNFILLED : 0) |
+      (ctx->Polygon.SmoothFlag ? DD_TRI_SMOOTH : 0) |
+      (ctx->Polygon.StippleFlag ? DD_TRI_STIPPLE : 0) |
+      ((ctx->Polygon.OffsetPoint ||
+        ctx->Polygon.OffsetLine ||
+        ctx->Polygon.OffsetFill) ? DD_TRI_OFFSET : 0) |
+      (ctx->Line.SmoothFlag ? DD_LINE_SMOOTH : 0) |
+      (ctx->Line.StippleFlag ? DD_LINE_STIPPLE : 0) |
+      (ctx->Point.SmoothFlag ? DD_POINT_SMOOTH : 0);
    GLuint index = 0;
 
    if (flags & (ANY_RASTER_FLAGS|ANY_FALLBACK_FLAGS)) {
@@ -469,6 +498,7 @@ void r128ChooseRenderState(struct gl_context *ctx)
 	 tnl->Driver.Render.PrimTabVerts = _tnl_render_tab_verts;
 	 tnl->Driver.Render.PrimTabElts = _tnl_render_tab_elts;
 	 tnl->Driver.Render.ClippedPolygon = _tnl_RenderClippedPolygon;
+	 tnl->Driver.Render.ClippedLine = _tnl_RenderClippedLine;
       }
 
       rmesa->RenderIndex = index;
@@ -483,8 +513,8 @@ static void r128RunPipeline( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
 
-   if (rmesa->new_state || rmesa->NewGLState & _NEW_TEXTURE)
-      r128DDUpdateHWState( ctx );
+   r128PrepareRender( rmesa );
+   r128DDValidateState( ctx );
 
    if (!rmesa->Fallback && rmesa->NewGLState) {
       if (rmesa->NewGLState & _R128_NEW_RENDER_STATE)
@@ -512,22 +542,26 @@ static void r128RunPipeline( struct gl_context *ctx )
 static void r128RasterPrimitive( struct gl_context *ctx, GLuint hwprim )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   GLuint gmc = rmesa->setup.dp_gui_master_cntl_c & ~R128_GMC_BRUSH_NONE;
 
-   rmesa->setup.dp_gui_master_cntl_c &= ~R128_GMC_BRUSH_NONE;
-
-   if ( ctx->Polygon.StippleFlag && hwprim == GL_TRIANGLES ) {
-      rmesa->setup.dp_gui_master_cntl_c |= R128_GMC_BRUSH_32x32_MONO_FG_LA;
+   if ( ctx->Polygon.StippleFlag &&
+	hwprim == R128_CCE_VC_CNTL_PRIM_TYPE_TRI_LIST ) {
+      gmc |= R128_GMC_BRUSH_32x32_MONO_FG_LA;
    }
    else {
-      rmesa->setup.dp_gui_master_cntl_c |= R128_GMC_BRUSH_SOLID_COLOR;
+      gmc |= R128_GMC_BRUSH_SOLID_COLOR;
    }
 
-   rmesa->new_state |= R128_NEW_CONTEXT;
-   rmesa->dirty |= R128_UPLOAD_CONTEXT;
-
-   if (rmesa->hw_primitive != hwprim) {
+   /* Vertex packets hold one primitive type */
+   if (rmesa->hw_primitive != hwprim ||
+       rmesa->setup.dp_gui_master_cntl_c != gmc) {
       FLUSH_BATCH( rmesa );
       rmesa->hw_primitive = hwprim;
+   }
+
+   if (rmesa->setup.dp_gui_master_cntl_c != gmc) {
+      rmesa->setup.dp_gui_master_cntl_c = gmc;
+      rmesa->dirty |= R128_UPLOAD_CONTEXT;
    }
 }
 
@@ -561,11 +595,13 @@ static void r128RenderPrimitive( struct gl_context *ctx, GLenum prim )
 
    r128SetupAntialias( ctx, prim );
    
-   if (prim >= GL_TRIANGLES && (ctx->_TriangleCaps & DD_TRI_UNFILLED))
+   if (prim >= GL_TRIANGLES && (ctx->Polygon.FrontMode != GL_FILL ||
+				ctx->Polygon.BackMode != GL_FILL))
       return;
    r128RasterPrimitive( ctx, hw );
 }
 
+/* Attribute sizes in bytes */
 #define EMIT_ATTR( ATTR, STYLE, VF, SIZE )				\
 do {									\
    rmesa->vertex_attrs[rmesa->vertex_attr_count].attrib = (ATTR);	\
@@ -589,12 +625,11 @@ static void r128RenderStart( struct gl_context *ctx )
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
    TNLcontext *tnl = TNL_CONTEXT(ctx);
    struct vertex_buffer *VB = &tnl->vb;
-   DECLARE_RENDERINPUTS(index_bitset);
+   GLbitfield64 index_bitset = tnl->render_inputs_bitset;
    GLuint vc_frmt = 0;
    GLboolean fallback_projtex = GL_FALSE;
    GLuint offset = 0;
-
-   RENDERINPUTS_COPY( index_bitset, tnl->render_inputs_bitset );
+   GLuint i;
 
    /* Important: */
    VB->AttribPtr[VERT_ATTRIB_POS] = VB->NdcPtr;
@@ -604,13 +639,16 @@ static void r128RenderStart( struct gl_context *ctx )
    /* EMIT_ATTR's must be in order as they tell t_vertex.c how to
     * build up a hardware vertex.
     */
-   if (RENDERINPUTS_TEST_RANGE( index_bitset, _TNL_FIRST_TEX, _TNL_LAST_TEX ))
-      EMIT_ATTR( _TNL_ATTRIB_POS, EMIT_4F_VIEWPORT, R128_CCE_VC_FRMT_RHW, 4 );
+   if (index_bitset & BITFIELD64_RANGE(_TNL_ATTRIB_TEX0, _TNL_NUM_TEX))
+      EMIT_ATTR( _TNL_ATTRIB_POS, EMIT_4F_VIEWPORT, R128_CCE_VC_FRMT_RHW, 16 );
    else
-      EMIT_ATTR( _TNL_ATTRIB_POS, EMIT_3F_VIEWPORT, 0, 3 );
+      EMIT_ATTR( _TNL_ATTRIB_POS, EMIT_3F_VIEWPORT, 0, 12 );
 
-   rmesa->coloroffset = offset;
-#if MESA_LITTLE_ENDIAN 
+   /* Vertex dwords are host endian, the kernel stores them little-endian:
+    * colors are BGRA in a little-endian dword
+    */
+   rmesa->coloroffset = offset / 4;
+#if UTIL_ARCH_LITTLE_ENDIAN
    EMIT_ATTR( _TNL_ATTRIB_COLOR0, EMIT_4UB_4F_BGRA,
       R128_CCE_VC_FRMT_DIFFUSE_ARGB, 4 );
 #else
@@ -618,46 +656,48 @@ static void r128RenderStart( struct gl_context *ctx )
       R128_CCE_VC_FRMT_DIFFUSE_ARGB, 4 );
 #endif
 
-   if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_COLOR1 ) ||
-       RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_FOG )) {
-#if MESA_LITTLE_ENDIAN
-      if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_COLOR1 )) {
-	 rmesa->specoffset = offset;
+   /* The specular color shares its dword with the fog factor in alpha */
+   if (index_bitset & (BITFIELD64_BIT(_TNL_ATTRIB_COLOR1) |
+		       BITFIELD64_BIT(_TNL_ATTRIB_FOG))) {
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1))
+	 rmesa->specoffset = offset / 4;
+#if UTIL_ARCH_LITTLE_ENDIAN
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1))
 	 EMIT_ATTR( _TNL_ATTRIB_COLOR1, EMIT_3UB_3F_BGR,
-	    R128_CCE_VC_FRMT_SPEC_FRGB, 3 );
-      } else 
+		    R128_CCE_VC_FRMT_SPEC_FRGB, 3 );
+      else
 	 EMIT_PAD( 3 );
 
-      if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_FOG ))
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))
 	 EMIT_ATTR( _TNL_ATTRIB_FOG, EMIT_1UB_1F, R128_CCE_VC_FRMT_SPEC_FRGB,
 		    1 );
       else
 	 EMIT_PAD( 1 );
 #else
-      if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_FOG ))
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))
 	 EMIT_ATTR( _TNL_ATTRIB_FOG, EMIT_1UB_1F, R128_CCE_VC_FRMT_SPEC_FRGB,
 		    1 );
       else
 	 EMIT_PAD( 1 );
 
-      if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_COLOR1 )) {
-	 rmesa->specoffset = offset;
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1))
 	 EMIT_ATTR( _TNL_ATTRIB_COLOR1, EMIT_3UB_3F_RGB,
-	    R128_CCE_VC_FRMT_SPEC_FRGB, 3 );
-      } else 
+		    R128_CCE_VC_FRMT_SPEC_FRGB, 3 );
+      else
 	 EMIT_PAD( 3 );
 #endif
    }
 
-   if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_TEX(rmesa->tmu_source[0]) )) {
-      if ( VB->AttribPtr[_TNL_ATTRIB_TEX0 + rmesa->tmu_source[0]]->size > 2 )
+   /* Texture coordinates in hardware unit order, see tmu_source */
+   for (i = 0; i < 2; i++) {
+      const GLuint attr = _TNL_ATTRIB_TEX(rmesa->tmu_source[i]);
+
+      if (!(index_bitset & BITFIELD64_BIT(attr)))
+	 continue;
+      if (VB->AttribPtr[attr]->size > 2)
 	 fallback_projtex = GL_TRUE;
-      EMIT_ATTR( _TNL_ATTRIB_TEX0, EMIT_2F, R128_CCE_VC_FRMT_S_T, 8 );
-   }
-   if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_TEX(rmesa->tmu_source[1]) )) {
-      if ( VB->AttribPtr[_TNL_ATTRIB_TEX0 + rmesa->tmu_source[1]]->size > 2 )
-	 fallback_projtex = GL_TRUE;
-      EMIT_ATTR( _TNL_ATTRIB_TEX1, EMIT_2F, R128_CCE_VC_FRMT_S2_T2, 8 );
+      EMIT_ATTR( attr, EMIT_2F,
+		 i ? R128_CCE_VC_FRMT_S2_T2 : R128_CCE_VC_FRMT_S_T, 8 );
    }
 
    /* projective textures are not supported by the hardware */
@@ -666,18 +706,20 @@ static void r128RenderStart( struct gl_context *ctx )
    /* Only need to change the vertex emit code if there has been a
     * statechange to a TNL index.
     */
-   if (!RENDERINPUTS_EQUAL( index_bitset, rmesa->tnl_state_bitset )) {
+   if (index_bitset != rmesa->tnl_state_bitset ||
+       vc_frmt != rmesa->vertex_format) {
       FLUSH_BATCH( rmesa );
       rmesa->dirty |= R128_UPLOAD_CONTEXT;
 
-      rmesa->vertex_size = 
-	 _tnl_install_attrs( ctx, 
-			     rmesa->vertex_attrs, 
+      rmesa->vertex_size =
+	 _tnl_install_attrs( ctx,
+			     rmesa->vertex_attrs,
 			     rmesa->vertex_attr_count,
 			     rmesa->hw_viewport, 0 );
       rmesa->vertex_size >>= 2;
 
       rmesa->vertex_format = vc_frmt;
+      rmesa->tnl_state_bitset = index_bitset;
    }
 }
 
@@ -754,6 +796,7 @@ void r128Fallback( struct gl_context *ctx, GLuint bit, GLboolean mode )
 			     rmesa->vertex_attr_count,
 			     rmesa->hw_viewport, 0 ); 
 
+	 rmesa->tnl_state_bitset = ~0;
 	 rmesa->NewGLState |= _R128_NEW_RENDER_STATE;
 	 if ( R128_DEBUG & DEBUG_VERBOSE_FALL ) {
 	     fprintf(stderr, "R128 end rasterization fallback: 0x%x %s\n",
@@ -791,7 +834,8 @@ void r128InitTriFuncs( struct gl_context *ctx )
    _tnl_init_vertices( ctx, ctx->Const.MaxArrayLockSize + 12, 
 		       (6 + 2 * ctx->Const.MaxTextureUnits) * sizeof(GLfloat) );
    rmesa->verts = (char *)tnl->clipspace.vertex_buf;
-   RENDERINPUTS_ONES( rmesa->tnl_state_bitset );
+   rmesa->tnl_state_bitset = ~0;
+   rmesa->RenderIndex = ~0;
 
    rmesa->NewGLState |= _R128_NEW_RENDER_STATE;
 }

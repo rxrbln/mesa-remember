@@ -2,6 +2,7 @@
 
 Copyright 1999, 2000 ATI Technologies Inc. and Precision Insight, Inc.,
                                                Cedar Park, Texas.
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -35,11 +36,16 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #ifndef __R128_TEX_H__
 #define __R128_TEX_H__
 
+#include "r128_context.h"
+
 extern void r128UpdateTextureState( struct gl_context *ctx );
 
-extern void r128UploadTexImages( r128ContextPtr rmesa, r128TexObjPtr t );
+extern int r128UploadTexImages( r128ContextPtr rmesa, r128TexObjPtr t );
 
 extern void r128DestroyTexObj( r128ContextPtr rmesa, r128TexObjPtr t );
+
+extern void r128SetTexSampler( r128TexObjPtr t,
+			       const struct gl_sampler_object *samp );
 
 extern void r128InitTextureFuncs( struct dd_function_table *functions );
 
@@ -67,9 +73,9 @@ extern void r128InitTextureFuncs( struct dd_function_table *functions );
 #define R128PACKCOLOR4444( r, g, b, a )					\
    ((((a) & 0xf0) << 8) | (((r) & 0xf0) << 4) | ((g) & 0xf0) | ((b) >> 4))
 
-static INLINE uint32_t r128PackColor( GLuint cpp,
-                                       GLubyte r, GLubyte g,
-                                       GLubyte b, GLubyte a )
+static inline uint32_t r128PackColor( GLuint cpp,
+                                      GLubyte r, GLubyte g,
+                                      GLubyte b, GLubyte a )
 {
     switch ( cpp ) {
     case 2:

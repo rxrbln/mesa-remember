@@ -2,6 +2,7 @@
 
 Copyright 1999, 2000 ATI Technologies Inc. and Precision Insight, Inc.,
                                                Cedar Park, Texas.
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,268 +33,136 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
  *   Brian Paul <brianp@valinux.com>
  */
 
+#include <stdlib.h>
+#include <string.h>
+
+#include "main/glheader.h"
+#include "main/formats.h"
+#include "main/macros.h"
+#include "main/mtypes.h"
+
 #include "r128_context.h"
 #include "r128_ioctl.h"
 #include "r128_tex.h"
-
-#include "main/macros.h"
-#include "main/simple_list.h"
-#include "main/imports.h"
-
-#define TEX_0	1
-#define TEX_1	2
+#include "r128_swap.h"
 
 
 /* Destroy hardware state associated with texture `t'.
  */
 void r128DestroyTexObj( r128ContextPtr rmesa, r128TexObjPtr t )
 {
-    unsigned   i;
+   unsigned i;
+
+   if ( rmesa != NULL ) {
+      for ( i = 0 ; i < R128_MAX_TEXTURE_UNITS ; i++ ) {
+	 if ( t == rmesa->CurrentTexObj[i] )
+	    rmesa->CurrentTexObj[i] = NULL;
+      }
+   }
+
+   /* Pending submissions hold their own reference */
+   r128_bo_reference( &t->bo, NULL );
+}
 
 
-    /* See if it was the driver's current object.
-     */
+/* Copy one mip level from the system memory image, rows are stored with a
+ * pitch of their width.
+ */
+static void r128UploadLevel( r128ContextPtr rmesa, r128TexObjPtr t,
+			     GLubyte *map, GLint hwlevel )
+{
+   struct gl_context *ctx = &rmesa->glCtx;
+   const int level = hwlevel + t->firstLevel;
+   struct gl_texture_image *texImage = t->base.Image[0][level];
+   GLubyte *src, *dst, *tmp = NULL;
+   GLint srcStride, row, rowBytes;
+   unsigned elem, swap;
 
-    if ( rmesa != NULL )
-    { 
-	for ( i = 0 ; i < rmesa->glCtx->Const.MaxTextureUnits ; i++ )
-	{
-	    if ( t == rmesa->CurrentTexObj[ i ] ) {
-		assert( t->base.bound & (1 << i) );
-		rmesa->CurrentTexObj[ i ] = NULL;
-	    }
-	}
-    }
+   if ( texImage == NULL )
+      return;
+
+   rowBytes = _mesa_format_row_stride( texImage->TexFormat, texImage->Width );
+   elem = r128_format_elem_size( texImage->TexFormat );
+   swap = rmesa->r128Screen->aperture_swap;
+
+   ctx->Driver.MapTextureImage( ctx, texImage, 0, 0, 0,
+				texImage->Width, texImage->Height,
+				GL_MAP_READ_BIT, &src, &srcStride );
+   if ( !src )
+      return;
+
+   dst = map + t->offsets[hwlevel];
+
+   /* Swap units may span rows, stage the level packed first */
+   if ( r128_swap_needed( elem, swap ) ) {
+      tmp = calloc( 1, ALIGN( rowBytes * texImage->Height, 4 ) );
+      if ( !tmp ) {
+	 ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
+	 return;
+      }
+      dst = tmp;
+   }
+
+   for ( row = 0 ; row < (GLint) texImage->Height ; row++ ) {
+      memcpy( dst, src, rowBytes );
+      dst += rowBytes;
+      src += srcStride;
+   }
+
+   ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
+
+   if ( tmp ) {
+      r128_copy_swapped( map + t->offsets[hwlevel], tmp,
+			 ALIGN( rowBytes * texImage->Height, 4 ), elem, swap );
+      free( tmp );
+   }
 }
 
 
 /**
- * Upload the texture image associated with texture \a t at the specified
- * level at the address relative to \a start.
+ * Make sure the texture images are current in their buffer object.
+ *
+ * A buffer object still in use by the GPU is replaced instead of waiting
+ * for it to become idle.
  */
-static void uploadSubImage( r128ContextPtr rmesa, r128TexObjPtr t,
-			    GLint level,
-			    GLint x, GLint y, GLint width, GLint height )
+int r128UploadTexImages( r128ContextPtr rmesa, r128TexObjPtr t )
 {
-   struct gl_texture_image *image;
-   int texelsPerDword = 0;
-   int imageWidth, imageHeight;
-   int remaining, rows;
-   int format, dwords;
-   uint32_t pitch, offset;
-   int i;
+   GLubyte *map;
+   int i, numLevels;
 
-   /* Ensure we have a valid texture to upload */
-   if ( ( level < 0 ) || ( level > R128_MAX_TEXTURE_LEVELS ) )
-      return;
+   if ( (t == NULL) || (t->totalSize == 0) )
+      return -1;
 
-   image = t->base.tObj->Image[0][level];
-   if ( !image )
-      return;
+   if ( t->bo && !t->dirty && t->bo->size >= t->totalSize )
+      return 0;
 
-   switch ( _mesa_get_format_bytes(image->TexFormat) ) {
-   case 1: texelsPerDword = 4; break;
-   case 2: texelsPerDword = 2; break;
-   case 4: texelsPerDword = 1; break;
+   if ( !t->bo || t->bo->size < t->totalSize ||
+	r128_cmdbuf_references( &rmesa->cmdbuf, t->bo ) ||
+	r128_bo_busy( t->bo ) ) {
+      struct r128_bo *bo = r128_bo_create( &rmesa->r128Screen->bom,
+					   ALIGN( t->totalSize, 4096 ),
+					   R128_GEM_DOMAIN_VRAM );
+      if ( !bo )
+	 return -1;
+
+      r128_bo_reference( &t->bo, NULL );
+      t->bo = bo;
    }
 
-#if 1
-   /* FIXME: The subimage index calcs are wrong... */
-   x = 0;
-   y = 0;
-   width = image->Width;
-   height = image->Height;
-#endif
+   map = r128_bo_map( t->bo );
+   if ( !map )
+      return -1;
 
-   imageWidth  = image->Width;
-   imageHeight = image->Height;
+   numLevels = t->lastLevel - t->firstLevel + 1;
+   if ( R128_DEBUG & DEBUG_VERBOSE_API )
+      fprintf( stderr, "%s: %d levels, %u bytes\n", __func__,
+	       numLevels, t->totalSize );
 
-   format = t->textureFormat >> 16;
+   for ( i = 0 ; i < numLevels ; i++ )
+      r128UploadLevel( rmesa, t, map, i );
 
-   /* The texel upload routines have a minimum width, so force the size
-    * if needed.
-    */
-   if ( imageWidth < texelsPerDword ) {
-      int factor;
-
-      factor = texelsPerDword / imageWidth;
-      imageWidth = texelsPerDword;
-      imageHeight /= factor;
-      if ( imageHeight == 0 ) {
-	 /* In this case, the texel converter will actually walk a
-	  * texel or two off the end of the image, but normal malloc
-	  * alignment should prevent it from ever causing a fault.
-	  */
-	 imageHeight = 1;
-      }
-   }
-
-   /* We can't upload to a pitch less than 8 texels so we will need to
-    * linearly upload all modified rows for textures smaller than this.
-    * This makes the x/y/width/height different for the blitter and the
-    * texture walker.
-    */
-   if ( imageWidth >= 8 ) {
-      /* The texture walker and the blitter look identical */
-      pitch = imageWidth >> 3;
-   } else {
-      int factor;
-      int y2;
-      int start, end;
-
-      start = (y * imageWidth) & ~7;
-      end = (y + height) * imageWidth;
-
-      if ( end - start < 8 ) {
-	 /* Handle the case where the total number of texels
-	  * uploaded is < 8.
-	  */
-	 x = 0;
-	 y = start / 8;
-	 width = end - start;
-	 height = 1;
-      } else {
-	 /* Upload some number of full 8 texel blit rows */
-	 factor = 8 / imageWidth;
-
-	 y2 = y + height - 1;
-	 y /= factor;
-	 y2 /= factor;
-
-	 x = 0;
-	 width = 8;
-	 height = y2 - y + 1;
-      }
-
-      /* Fixed pitch of 8 */
-      pitch = 1;
-   }
-
-   dwords = width * height / texelsPerDword;
-   offset = t->bufAddr + t->image[level - t->base.firstLevel].offset;
-
-#if ENABLE_PERF_BOXES
-   /* Bump the performace counter */
-   rmesa->c_textureBytes += (dwords << 2);
-#endif
-
-   if ( R128_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "r128UploadSubImage: %d,%d of %d,%d at %d,%d\n",
-	       width, height, image->Width, image->Height, x, y );
-      fprintf( stderr, "          blit ofs: 0x%07x pitch: 0x%x dwords: %d "
-	       "level: %d format: %x\n",
-	       (GLuint)offset, (GLuint)pitch, dwords, level, format );
-   }
-
-   /* Subdivide the texture if required */
-   if ( dwords <= R128_BUFFER_MAX_DWORDS / 2 ) {
-      rows = height;
-   } else {
-      rows = (R128_BUFFER_MAX_DWORDS * texelsPerDword) / (2 * width);
-   }
-
-   for ( i = 0, remaining = height ;
-	 remaining > 0 ;
-	 remaining -= rows, y += rows, i++ )
-   {
-      uint32_t *dst;
-      drmBufPtr buffer;
-
-      assert(image->Data);
-
-      height = MIN2(remaining, rows);
-
-      /* Grab the indirect buffer for the texture blit */
-      LOCK_HARDWARE( rmesa );
-      buffer = r128GetBufferLocked( rmesa );
-
-      dst = (uint32_t *)((char *)buffer->address + R128_HOSTDATA_BLIT_OFFSET);
-
-      /* Copy the next chunck of the texture image into the blit buffer */
-      {
-         const GLuint texelBytes =
-            _mesa_get_format_bytes(image->TexFormat);
-         const GLubyte *src = (const GLubyte *) image->Data +
-            (y * image->Width + x) * texelBytes;            
-         const GLuint bytes = width * height * texelBytes;
-         memcpy(dst, src, bytes);
-      }
-
-      r128FireBlitLocked( rmesa, buffer,
-			  offset, pitch, format,
-			  x, y, width, height );
-      UNLOCK_HARDWARE( rmesa );
-   }
-
-   rmesa->new_state |= R128_NEW_CONTEXT;
-   rmesa->dirty |= R128_UPLOAD_CONTEXT | R128_UPLOAD_MASKS;
-}
-
-
-/* Upload the texture images associated with texture `t'.  This might
- * require removing our own and/or other client's texture objects to
- * make room for these images.
- */
-void r128UploadTexImages( r128ContextPtr rmesa, r128TexObjPtr t )
-{
-   const GLint numLevels = t->base.lastLevel - t->base.firstLevel + 1;
-   GLint i;
-
-   if ( R128_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s( %p, %p )\n",
-	       __FUNCTION__, (void *) rmesa->glCtx, (void *) t );
-   }
-
-   assert(t);
-
-   LOCK_HARDWARE( rmesa );
-
-   if ( !t->base.memBlock ) {
-      int heap;
-
-
-      heap = driAllocateTexture( rmesa->texture_heaps, rmesa->nr_heaps,
-				 (driTextureObject *) t );
-      if ( heap == -1 ) {
-	 UNLOCK_HARDWARE( rmesa );
-	 return;
-      }
-
-      /* Set the base offset of the texture image */
-      assert(t->base.memBlock);
-      t->bufAddr = rmesa->r128Screen->texOffset[heap] 
-	   + t->base.memBlock->ofs;
-
-      /* Set texture offsets for each mipmap level */
-      if ( t->setup.tex_cntl & R128_MIP_MAP_DISABLE ) {
-	 for ( i = 0 ; i < R128_MAX_TEXTURE_LEVELS ; i++ ) {
-	    t->setup.tex_offset[i] = t->bufAddr;
-	 }
-      } else {
-         for ( i = 0; i < numLevels; i++ ) {
-            const int j = numLevels - i - 1;
-            t->setup.tex_offset[j] = t->bufAddr + t->image[i].offset;
-         }
-      }
-   }
-
-   /* Let the world know we've used this memory recently.
-    */
-   driUpdateTextureLRU( (driTextureObject *) t );
-   UNLOCK_HARDWARE( rmesa );
-
-   /* Upload any images that are new */
-   if ( t->base.dirty_images[0] ) {
-      for ( i = 0 ; i < numLevels; i++ ) {
-         const GLint j = t->base.firstLevel + i;  /* the texObj's level */
-	 if ( t->base.dirty_images[0] & (1 << j) ) {
-	    uploadSubImage( rmesa, t, j, 0, 0,
-			    t->image[i].width, t->image[i].height );
-	 }
-      }
-
-      rmesa->setup.tex_cntl_c |= R128_TEX_CACHE_FLUSH;
-      rmesa->dirty |= R128_UPLOAD_CONTEXT;
-      t->base.dirty_images[0] = 0;
-   }
+   rmesa->setup.tex_cntl_c |= R128_TEX_CACHE_FLUSH;
+   rmesa->dirty |= R128_UPLOAD_CONTEXT;
+   t->dirty = GL_FALSE;
+   return 0;
 }

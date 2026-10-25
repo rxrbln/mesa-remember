@@ -2,6 +2,7 @@
 
 Copyright 1999, 2000 ATI Technologies Inc. and Precision Insight, Inc.,
                                                Cedar Park, Texas.
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -35,51 +36,30 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #ifndef __R128_SCREEN_H__
 #define __R128_SCREEN_H__
 
-#include "xmlconfig.h"
+#include <stdint.h>
+#include "util/xmlconfig.h"
+#include "r128_bo.h"
 
-typedef struct {
-   drm_handle_t handle;			/* Handle to the DRM region */
-   drmSize size;			/* Size of the DRM region */
-   unsigned char *map;			/* Mapping of the DRM region */
-} r128RegionRec, *r128RegionPtr;
-
-typedef struct {
-
-   GLint chipset;
-   GLint cpp;
-   GLint IsPCI;				/* Current card is a PCI card */
-   GLint AGPMode;
-   unsigned int irq;			/* IRQ number (0 means none) */
-
-   GLuint frontOffset;
-   GLuint frontPitch;
-   GLuint backOffset;
-   GLuint backPitch;
-
-   GLuint depthOffset;
-   GLuint depthPitch;
-   GLuint spanOffset;
-
-    /* Shared texture data */
-   GLint numTexHeaps;
-   GLint texOffset[R128_NR_TEX_HEAPS];
-   GLint texSize[R128_NR_TEX_HEAPS];
-   GLint logTexGranularity[R128_NR_TEX_HEAPS];
-
-   r128RegionRec mmio;
-   r128RegionRec agpTextures;
-
-   drmBufMapPtr buffers;
+typedef struct r128_screen {
+   int chipset;			/* PCI device ID */
+   int family;			/* R128_FAMILY_* */
+   uint64_t vram_size;
+   uint64_t gart_size;		/* bus master memory usable for textures */
+   unsigned int vertex_max;	/* max vertex data bytes of one vertex packet */
+   unsigned int aperture_swap;	/* byte swap unit of CPU VRAM accesses */
+   int is_agp;
 
    __DRIscreen *driScreen;
-   unsigned int sarea_priv_offset;
+   struct r128_bo_manager bom;
 
-   /* Configuration cache with default values for all contexts */
    driOptionCache optionCache;
-
-   const __DRIextension *extensions[4];
-
 } r128ScreenRec, *r128ScreenPtr;
 
+const char *r128GetRendererString( const r128ScreenRec *screen );
+void r128_update_renderbuffers( __DRIcontext *context,
+                                __DRIdrawable *drawable );
+void r128PrepareRender( r128ContextPtr rmesa );
+
+const __DRIextension **__driDriverGetExtensions_r128(void);
 
 #endif /* __R128_SCREEN_H__ */

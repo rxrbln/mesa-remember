@@ -2,6 +2,7 @@
 
 Copyright 1999, 2000 ATI Technologies Inc. and Precision Insight, Inc.,
                                                Cedar Park, Texas.
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,11 +33,20 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
  *
  */
 
+#include <stdlib.h>
+#include <string.h>
+
 #include "main/glheader.h"
+#include "main/api_exec.h"
 #include "main/context.h"
-#include "main/simple_list.h"
-#include "main/imports.h"
 #include "main/extensions.h"
+#include "main/fbobject.h"
+#include "main/framebuffer.h"
+#include "main/state.h"
+#include "main/version.h"
+#include "main/vtxfmt.h"
+#include "util/u_memory.h"
+#include "util/debug.h"
 
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
@@ -46,45 +56,23 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "tnl/t_pipeline.h"
 
 #include "drivers/common/driverfuncs.h"
+#include "drivers/common/meta.h"
 
 #include "r128_context.h"
 #include "r128_ioctl.h"
 #include "r128_dd.h"
-#include "r128_state.h"
 #include "r128_span.h"
+#include "r128_state.h"
 #include "r128_tex.h"
 #include "r128_tris.h"
 
-#include "vblank.h"
 #include "utils.h"
-#include "texmem.h"
-#include "xmlpool.h" /* for symbolic values of enum-type options */
 
 #ifndef R128_DEBUG
-int R128_DEBUG = 0;
+int R128_DEBUG = (0);
 #endif
 
-#define need_GL_EXT_blend_minmax
-#define need_GL_EXT_fog_coord
-#define need_GL_EXT_secondary_color
-#include "main/remap_helper.h"
-
-static const struct dri_extension card_extensions[] =
-{
-    { "GL_ARB_multitexture",               NULL },
-    { "GL_ARB_texture_env_add",            NULL },
-    { "GL_ARB_texture_mirrored_repeat",    NULL },
-    { "GL_EXT_blend_subtract",             GL_EXT_blend_minmax_functions },
-    { "GL_EXT_fog_coord",                  GL_EXT_fog_coord_functions },
-    { "GL_EXT_texture_edge_clamp",         NULL },
-    { "GL_EXT_secondary_color",            GL_EXT_secondary_color_functions },
-    { "GL_EXT_stencil_wrap",               NULL },
-    { "GL_MESA_ycbcr_texture",             NULL },
-    { "GL_NV_blend_square",                NULL },
-    { NULL,                                NULL }
-};
-
-static const struct dri_debug_control debug_control[] =
+static const struct debug_control debug_control[] =
 {
     { "ioctl", DEBUG_VERBOSE_IOCTL },
     { "verb",  DEBUG_VERBOSE_MSG },
@@ -93,119 +81,110 @@ static const struct dri_debug_control debug_control[] =
     { "sync",  DEBUG_ALWAYS_SYNC },
     { "api",   DEBUG_VERBOSE_API },
     { "fall",  DEBUG_VERBOSE_FALL },
+    { "nowait", DEBUG_NOWAIT },
     { NULL,    0 }
 };
 
+
 /* Create the device specific context.
- */
+  */
 GLboolean r128CreateContext( gl_api api,
-			     const struct gl_config *glVisual,
-			     __DRIcontext *driContextPriv,
-                             void *sharedContextPrivate )
+			       const struct gl_config *glVisual,
+			       __DRIcontext *driContextPriv,
+			       const struct __DriverContextConfig *ctx_config,
+			       unsigned *error,
+			       void *sharedContextPrivate )
 {
    struct gl_context *ctx, *shareCtx;
-   __DRIscreen *sPriv = driContextPriv->driScreenPriv;
+   __DRIscreen *driScreen = driContextPriv->driScreenPriv;
    struct dd_function_table functions;
    r128ContextPtr rmesa;
-   r128ScreenPtr r128scrn;
-   int i;
+   r128ScreenPtr r128Screen;
+
+#if DO_DEBUG
+   R128_DEBUG = parse_debug_string(getenv("R128_DEBUG"), debug_control);
+#endif
+
+   if (ctx_config->flags & ~(__DRI_CTX_FLAG_DEBUG | __DRI_CTX_FLAG_NO_ERROR)) {
+      *error = __DRI_CTX_ERROR_UNKNOWN_FLAG;
+      return GL_FALSE;
+   }
+
+   if (ctx_config->attribute_mask) {
+      *error = __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE;
+      return GL_FALSE;
+   }
 
    /* Allocate the r128 context */
-   rmesa = (r128ContextPtr) CALLOC( sizeof(*rmesa) );
-   if ( !rmesa )
+   rmesa = align_calloc( sizeof(*rmesa), 16 );
+   if ( !rmesa ) {
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
       return GL_FALSE;
+   }
 
-   /* Init default driver functions then plug in our Radeon-specific functions
+   r128Screen = rmesa->r128Screen = (r128ScreenPtr)driScreen->driverPrivate;
+   rmesa->driContext = driContextPriv;
+
+   /* Parse configuration files */
+   driParseConfigFiles( &rmesa->optionCache, &r128Screen->optionCache,
+			driScreen->myNum, "r128", NULL, NULL, NULL, 0,
+			NULL, 0 );
+
+   /* Init default driver functions then plug in our R128-specific functions
     * (the texture functions are especially important)
     */
    _mesa_init_driver_functions( &functions );
+   _tnl_init_driver_draw_function( &functions );
    r128InitDriverFuncs( &functions );
    r128InitIoctlFuncs( &functions );
    r128InitTextureFuncs( &functions );
+   r128InitRenderbufferFuncs( &functions );
 
    /* Allocate the Mesa context */
    if (sharedContextPrivate)
-      shareCtx = ((r128ContextPtr) sharedContextPrivate)->glCtx;
-   else 
+      shareCtx = &((r128ContextPtr) sharedContextPrivate)->glCtx;
+   else
       shareCtx = NULL;
-   rmesa->glCtx = _mesa_create_context(API_OPENGL, glVisual, shareCtx,
-                                       &functions, (void *) rmesa);
-   if (!rmesa->glCtx) {
-      FREE(rmesa);
+
+   if (!_mesa_initialize_context( &rmesa->glCtx, api, glVisual, shareCtx,
+				  &functions )) {
+      driDestroyOptionCache( &rmesa->optionCache );
+      align_free( rmesa );
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
       return GL_FALSE;
    }
+
+   ctx = &rmesa->glCtx;
    driContextPriv->driverPrivate = rmesa;
-   ctx = rmesa->glCtx;
+   driContextSetFlags( ctx, ctx_config->flags );
 
-   rmesa->driContext = driContextPriv;
-   rmesa->driScreen = sPriv;
-   rmesa->driDrawable = NULL;
-   rmesa->hHWContext = driContextPriv->hHWContext;
-   rmesa->driHwLock = &sPriv->pSAREA->lock;
-   rmesa->driFd = sPriv->fd;
-
-   r128scrn = rmesa->r128Screen = (r128ScreenPtr)(sPriv->private);
-
-   /* Parse configuration files */
-   driParseConfigFiles (&rmesa->optionCache, &r128scrn->optionCache,
-                        r128scrn->driScreen->myNum, "r128");
-
-   rmesa->sarea = (drm_r128_sarea_t *)((char *)sPriv->pSAREA +
-				     r128scrn->sarea_priv_offset);
+   _mesa_meta_init( ctx );
 
    rmesa->CurrentTexObj[0] = NULL;
    rmesa->CurrentTexObj[1] = NULL;
 
-   (void) memset( rmesa->texture_heaps, 0, sizeof( rmesa->texture_heaps ) );
-   make_empty_list( & rmesa->swapped );
+   rmesa->RenderIndex = -1;		/* Impossible value */
+   rmesa->num_verts = 0;
+   rmesa->new_state = R128_NEW_ALL;
+   rmesa->dirty = R128_UPLOAD_ALL;
 
-   rmesa->nr_heaps = r128scrn->numTexHeaps;
-   for ( i = 0 ; i < rmesa->nr_heaps ; i++ ) {
-      rmesa->texture_heaps[i] = driCreateTextureHeap( i, rmesa,
-	    r128scrn->texSize[i],
-	    12,
-	    R128_NR_TEX_REGIONS,
-	    (drmTextureRegionPtr)rmesa->sarea->tex_list[i],
-	    &rmesa->sarea->tex_age[i],
-	    &rmesa->swapped,
-	    sizeof( r128TexObj ),
-	    (destroy_texture_object_t *) r128DestroyTexObj );
-
-      driSetTextureSwapCounterLocation( rmesa->texture_heaps[i],
-					& rmesa->c_textureSwaps );
-   }
-   rmesa->texture_depth = driQueryOptioni (&rmesa->optionCache,
-					   "texture_depth");
+   rmesa->texture_depth = driQueryOptioni( &rmesa->optionCache,
+					   "texture_depth" );
    if (rmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_FB)
-      rmesa->texture_depth = ( r128scrn->cpp == 4 ) ?
+      rmesa->texture_depth = ( glVisual->rgbBits > 16 ) ?
 	 DRI_CONF_TEXTURE_DEPTH_32 : DRI_CONF_TEXTURE_DEPTH_16;
 
-
-   rmesa->RenderIndex = -1;		/* Impossible value */
-   rmesa->vert_buf = NULL;
-   rmesa->num_verts = 0;
-   RENDERINPUTS_ONES( rmesa->tnl_state_bitset );
-
-   /* Set the maximum texture size small enough that we can guarentee that
-    * all texture units can bind a maximal texture and have them both in
-    * texturable memory at once.
+   /* Up to 1024x1024 texels with 11 mip levels, both textures must be in
+    * video or bus master memory at once.
     */
-
    ctx->Const.MaxTextureUnits = 2;
-   ctx->Const.MaxTextureImageUnits = 2;
+   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 2;
    ctx->Const.MaxTextureCoordUnits = 2;
-
-   driCalculateMaxTextureLevels( rmesa->texture_heaps,
-				 rmesa->nr_heaps,
-				 & ctx->Const,
-				 4,
-				 10, /* max 2D texture size is 1024x1024 */
-				 0,  /* 3D textures unsupported. */
-				 0,  /* cube textures unsupported. */
-				 0,  /* texture rectangles unsupported. */
-				 11,
-				 GL_FALSE,
-				 0 );
+   ctx->Const.MaxCombinedTextureImageUnits = 2;
+   ctx->Const.MaxTextureSize = 1024;
+   ctx->Const.Max3DTextureLevels = 1;
+   ctx->Const.MaxCubeTextureLevels = 1;
+   ctx->Const.StripTextureBorder = GL_TRUE;
 
    /* No wide points.
     */
@@ -223,22 +202,15 @@ GLboolean r128CreateContext( gl_api api,
    ctx->Const.LineWidthGranularity = 1.0;
 
    ctx->Const.MaxDrawBuffers = 1;
-
-#if ENABLE_PERF_BOXES
-   rmesa->boxes = driQueryOptionb(&rmesa->optionCache, "performance_boxes");
-#endif
+   ctx->Const.MaxColorAttachments = 1;
+   ctx->Const.MaxRenderbufferSize = 4096;
 
    /* Initialize the software rasterizer and helper modules.
     */
    _swrast_CreateContext( ctx );
-   _vbo_CreateContext( ctx );
+   _vbo_CreateContext( ctx, false );
    _tnl_CreateContext( ctx );
    _swsetup_CreateContext( ctx );
-
-   /* Install the customized pipeline:
-    */
-/*     _tnl_destroy_pipeline( ctx ); */
-/*     _tnl_install_pipeline( ctx, r128_pipeline ); */
 
    /* Configure swrast and T&L to match hardware characteristics:
     */
@@ -247,28 +219,58 @@ GLboolean r128CreateContext( gl_api api,
    _tnl_allow_pixel_fog( ctx, GL_FALSE );
    _tnl_allow_vertex_fog( ctx, GL_TRUE );
 
-   driInitExtensions( ctx, card_extensions, GL_TRUE );
-   if (sPriv->drm_version.minor >= 4)
-      _mesa_enable_extension( ctx, "GL_MESA_ycbcr_texture" );
+   ctx->Extensions.MESA_ycbcr_texture = true;
 
    r128InitTriFuncs( ctx );
    r128DDInitStateFuncs( ctx );
    r128DDInitSpanFuncs( ctx );
    r128DDInitState( rmesa );
 
-   driContextPriv->driverPrivate = (void *)rmesa;
-
-#if DO_DEBUG
-   R128_DEBUG = driParseDebugString( getenv( "R128_DEBUG" ),
-				     debug_control );
-#endif
+   r128_cmdbuf_init( &rmesa->cmdbuf );
+   rmesa->vert_total = r128Screen->vertex_max;
+   rmesa->vert_used = 0;
+   rmesa->vert_buf = malloc( rmesa->vert_total );
+   rmesa->sync_bo = r128_bo_create( &r128Screen->bom, 4096,
+				      R128_GEM_DOMAIN_VRAM );
+   if ( !rmesa->verts || !rmesa->vert_buf || !rmesa->sync_bo ) {
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
+      goto fail;
+   }
 
    if (driQueryOptionb(&rmesa->optionCache, "no_rast")) {
       fprintf(stderr, "disabling 3D acceleration\n");
       FALLBACK(rmesa, R128_FALLBACK_DISABLE, 1);
    }
 
+   _mesa_override_extensions( ctx );
+   _mesa_compute_version( ctx );
+   if (ctx->Version < ctx_config->major_version * 10 +
+		      ctx_config->minor_version) {
+      *error = __DRI_CTX_ERROR_BAD_VERSION;
+      goto fail;
+   }
+
+   /* Exec table initialization requires the version to be computed */
+   _mesa_initialize_dispatch_tables( ctx );
+   _mesa_initialize_vbo_vtxfmt( ctx );
+
+   *error = __DRI_CTX_ERROR_SUCCESS;
    return GL_TRUE;
+
+fail:
+   driContextPriv->driverPrivate = NULL;
+   _swsetup_DestroyContext( ctx );
+   _tnl_DestroyContext( ctx );
+   _vbo_DestroyContext( ctx );
+   _swrast_DestroyContext( ctx );
+   _mesa_meta_free( ctx );
+   _mesa_free_context_data( ctx, true );
+   r128_bo_unref( rmesa->sync_bo );
+   r128_cmdbuf_fini( &rmesa->cmdbuf );
+   free( rmesa->vert_buf );
+   driDestroyOptionCache( &rmesa->optionCache );
+   align_free( rmesa );
+   return GL_FALSE;
 }
 
 /* Destroy the device specific context.
@@ -276,47 +278,180 @@ GLboolean r128CreateContext( gl_api api,
 void r128DestroyContext( __DRIcontext *driContextPriv  )
 {
    r128ContextPtr rmesa = (r128ContextPtr) driContextPriv->driverPrivate;
+   GET_CURRENT_CONTEXT(cur);
+   struct gl_context *ctx;
+   unsigned i;
 
    assert(rmesa);  /* should never be null */
-   if ( rmesa ) {
-      GLboolean   release_texture_heaps;
+   if ( !rmesa )
+      return;
+
+   ctx = &rmesa->glCtx;
+
+   r128FlushCmdBuf( rmesa );
+
+   _mesa_meta_free( ctx );
+
+   if (cur == ctx)
+      _mesa_make_current( NULL, NULL, NULL );
+
+   _swsetup_DestroyContext( ctx );
+   _tnl_DestroyContext( ctx );
+   _vbo_DestroyContext( ctx );
+   _swrast_DestroyContext( ctx );
 
 
-      release_texture_heaps = (rmesa->glCtx->Shared->RefCount == 1);
+   /* free the Mesa context data */
+   _mesa_free_context_data( ctx, true );
 
-      _swsetup_DestroyContext( rmesa->glCtx );
-      _tnl_DestroyContext( rmesa->glCtx );
-      _vbo_DestroyContext( rmesa->glCtx );
-      _swrast_DestroyContext( rmesa->glCtx );
+   r128_cmdbuf_fini( &rmesa->cmdbuf );
+   r128_bo_unref( rmesa->sync_bo );
+   for (i = 0; i < 2; i++)
+      r128_bo_unref( rmesa->throttle_bo[i] );
+   free( rmesa->vert_buf );
 
-      if ( release_texture_heaps ) {
-         /* This share group is about to go away, free our private
-          * texture object data.
-          */
-         int i;
+   driDestroyOptionCache( &rmesa->optionCache );
 
-         for ( i = 0 ; i < rmesa->nr_heaps ; i++ ) {
-	    driDestroyTextureHeap( rmesa->texture_heaps[ i ] );
-	    rmesa->texture_heaps[ i ] = NULL;
-         }
+   align_free( rmesa );
+   driContextPriv->driverPrivate = NULL;
+}
 
-	 assert( is_empty_list( & rmesa->swapped ) );
-      }
 
-      /* free the Mesa context */
-      rmesa->glCtx->DriverCtx = NULL;
-      _mesa_destroy_context(rmesa->glCtx);
+/**
+ * Fetch the color buffers from the window system and allocate a depth
+ * buffer of the drawable size.
+ */
+void
+r128_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
+{
+   __DRIscreen *screen = context->driScreenPriv;
+   r128ContextPtr rmesa = (r128ContextPtr) context->driverPrivate;
+   r128ScreenPtr r128Screen = rmesa->r128Screen;
+   struct r128_framebuffer *rfb = drawable->driverPrivate;
+   struct r128_renderbuffer *drb = rfb->depth_rb;
+   unsigned int attachments[2 * 2];
+   __DRIbuffer *buffers;
+   int i = 0, count;
 
-      /* free the option cache */
-      driDestroyOptionCache (&rmesa->optionCache);
+   /* Set this up front, so that in case our buffers get invalidated
+    * while we're getting new buffers, we don't clobber the stamp and
+    * thus ignore the invalidate.
+    */
+   drawable->lastStamp = drawable->dri2.stamp;
 
-      FREE( rmesa );
+   if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
+       !screen->dri2.loader->getBuffersWithFormat)
+      return;
+
+   FLUSH_BATCH( rmesa );
+
+   if (rfb->color_rb[0] &&
+       (_mesa_is_front_buffer_drawing(&rfb->base) ||
+	_mesa_is_front_buffer_reading(&rfb->base) || !rfb->color_rb[1])) {
+      attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
+      attachments[i++] = rfb->color_rb[0]->cpp * 8;
    }
 
-#if 0
-   /* Use this to force shared object profiling. */
-   glx_fini_prof();
-#endif
+   if (rfb->color_rb[1]) {
+      attachments[i++] = __DRI_BUFFER_BACK_LEFT;
+      attachments[i++] = rfb->color_rb[1]->cpp * 8;
+   }
+
+   buffers = screen->dri2.loader->getBuffersWithFormat(drawable,
+						       &drawable->w,
+						       &drawable->h,
+						       attachments, i / 2,
+						       &count,
+						       drawable->loaderPrivate);
+   if (buffers == NULL)
+      return;
+
+   for (i = 0; i < count; i++) {
+      struct r128_renderbuffer *rb;
+      struct r128_bo *bo;
+
+      switch (buffers[i].attachment) {
+      case __DRI_BUFFER_FRONT_LEFT:
+      case __DRI_BUFFER_FAKE_FRONT_LEFT:
+	 rb = rfb->color_rb[0];
+	 break;
+      case __DRI_BUFFER_BACK_LEFT:
+	 rb = rfb->color_rb[1];
+	 break;
+      default:
+	 fprintf(stderr, "r128: unhandled buffer attachment %d\n",
+		 buffers[i].attachment);
+	 continue;
+      }
+
+      if (rb == NULL)
+	 continue;
+
+      rb->pitch = buffers[i].pitch;
+      rb->cpp = buffers[i].cpp;
+
+      if (rb->bo && rb->bo->name == buffers[i].name)
+	 continue;
+
+      if (R128_DEBUG & DEBUG_VERBOSE_DRI)
+	 fprintf(stderr, "attaching buffer %d, at %d, cpp %d, pitch %d\n",
+		 buffers[i].name, buffers[i].attachment,
+		 buffers[i].cpp, buffers[i].pitch);
+
+      bo = r128_bo_open_name( &r128Screen->bom, buffers[i].name );
+      r128_bo_reference( &rb->bo, bo );
+      r128_bo_unref( bo );
+   }
+
+   /* The depth buffer has its own pitch, a multiple of 8 pixels */
+   if (drb && drawable->w > 0 && drawable->h > 0) {
+      const unsigned pitch = ALIGN(drawable->w, 32) * drb->cpp;
+      const uint64_t size = (uint64_t) pitch * drawable->h;
+
+      if (!drb->bo || drb->pitch != pitch || drb->bo->size < size) {
+	 struct r128_bo *bo = r128_bo_create( &r128Screen->bom,
+						  ALIGN(size, 4096),
+						  R128_GEM_DOMAIN_VRAM );
+	 r128_bo_reference( &drb->bo, bo );
+	 r128_bo_unref( bo );
+	 drb->pitch = pitch;
+      }
+   }
+
+   rmesa->dirty |= R128_UPLOAD_CONTEXT | R128_UPLOAD_CLIPRECTS;
+   driUpdateFramebufferSize( &rmesa->glCtx, drawable );
+}
+
+/*
+ * Check if drawable has been invalidated by dri2InvalidateDrawable().
+ * Update renderbuffers if so. This prevents a client from accessing
+ * a backbuffer that has a swap pending but not yet completed.
+ */
+void
+r128PrepareRender( r128ContextPtr rmesa )
+{
+   __DRIcontext *driContext = rmesa->driContext;
+   __DRIdrawable *drawable;
+   __DRIscreen *screen = driContext->driScreenPriv;
+
+   if (!screen->dri2.loader)
+      return;
+
+   drawable = driContext->driDrawablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.draw_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+	 r128_update_renderbuffers( driContext, drawable );
+
+      r128UpdateDrawBuffer( &rmesa->glCtx );
+      driContext->dri2.draw_stamp = drawable->dri2.stamp;
+   }
+
+   drawable = driContext->driReadablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.read_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+	 r128_update_renderbuffers( driContext, drawable );
+      driContext->dri2.read_stamp = drawable->dri2.stamp;
+   }
 }
 
 
@@ -328,33 +463,47 @@ r128MakeCurrent( __DRIcontext *driContextPriv,
                  __DRIdrawable *driDrawPriv,
                  __DRIdrawable *driReadPriv )
 {
-   if ( driContextPriv ) {
-      GET_CURRENT_CONTEXT(ctx);
-      r128ContextPtr oldR128Ctx = ctx ? R128_CONTEXT(ctx) : NULL;
-      r128ContextPtr newR128Ctx = (r128ContextPtr) driContextPriv->driverPrivate;
+   GET_CURRENT_CONTEXT(curCtx);
+   struct gl_framebuffer *drfb, *readfb;
+   r128ContextPtr rmesa;
 
-      if ( newR128Ctx != oldR128Ctx ) {
-	 newR128Ctx->new_state |= R128_NEW_CONTEXT;
-	 newR128Ctx->dirty = R128_UPLOAD_ALL;
-      }
+   rmesa = driContextPriv ? (r128ContextPtr) driContextPriv->driverPrivate
+			  : NULL;
 
-      if (driDrawPriv->swap_interval == (unsigned)-1) {
-	 driDrawPriv->vblFlags = (newR128Ctx->r128Screen->irq != 0)
-	    ? driGetDefaultVBlankFlags(&newR128Ctx->optionCache)
-	    : VBLANK_FLAG_NO_IRQ;
+   /* Pending commands to the previous context are flushed before it is
+    * released.
+    */
+   if (curCtx && (r128ContextPtr) curCtx != rmesa)
+      _mesa_flush( curCtx );
 
-	 driDrawableInitVBlank( driDrawPriv );
-      }
-      newR128Ctx->driDrawable = driDrawPriv;
-
-      _mesa_make_current( newR128Ctx->glCtx,
-                          (struct gl_framebuffer *) driDrawPriv->driverPrivate,
-                          (struct gl_framebuffer *) driReadPriv->driverPrivate );
-
-      newR128Ctx->new_state |= R128_NEW_WINDOW | R128_NEW_CLIP;
-   } else {
+   if (!rmesa) {
       _mesa_make_current( NULL, NULL, NULL );
+      return GL_TRUE;
    }
+
+   if (driDrawPriv == NULL && driReadPriv == NULL) {
+      drfb = _mesa_get_incomplete_framebuffer();
+      readfb = drfb;
+   } else {
+      drfb = driDrawPriv->driverPrivate;
+      readfb = driReadPriv->driverPrivate;
+   }
+
+   if (driDrawPriv) {
+      r128_update_renderbuffers( driContextPriv, driDrawPriv );
+      driContextPriv->dri2.draw_stamp = driDrawPriv->dri2.stamp;
+   }
+   if (driReadPriv && driDrawPriv != driReadPriv) {
+      r128_update_renderbuffers( driContextPriv, driReadPriv );
+      driContextPriv->dri2.read_stamp = driReadPriv->dri2.stamp;
+   }
+
+   rmesa->new_state |= R128_NEW_CONTEXT | R128_NEW_CLIP;
+   rmesa->dirty = R128_UPLOAD_ALL;
+
+   _mesa_make_current( &rmesa->glCtx, drfb, readfb );
+   _mesa_update_state( &rmesa->glCtx );
+   r128UpdateDrawBuffer( &rmesa->glCtx );
 
    return GL_TRUE;
 }
@@ -365,5 +514,8 @@ r128MakeCurrent( __DRIcontext *driContextPriv,
 GLboolean
 r128UnbindContext( __DRIcontext *driContextPriv )
 {
+   /* Unset current context and dispatch table */
+   _mesa_make_current( NULL, NULL, NULL );
+
    return GL_TRUE;
 }

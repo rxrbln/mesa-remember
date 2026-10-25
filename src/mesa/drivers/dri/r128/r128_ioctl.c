@@ -2,6 +2,7 @@
 
 Copyright 1999, 2000 ATI Technologies Inc. and Precision Insight, Inc.,
                                                Cedar Park, Texas.
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -30,791 +31,472 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
  *   Gareth Hughes <gareth@valinux.com>
  *
  */
-#include <errno.h>
 
-#define STANDALONE_MMIO
+#include <errno.h>
+#include <string.h>
+
+#include "main/macros.h"
+#include "main/framebuffer.h"
+#include "main/image.h"
+#include "main/state.h"
+#include "main/stencil.h"
+#include "main/fbobject.h"
+#include "swrast/swrast.h"
+
 #include "r128_context.h"
 #include "r128_state.h"
 #include "r128_ioctl.h"
-#include "main/imports.h"
-#include "main/macros.h"
+#include "r128_tex.h"
 
-#include "swrast/swrast.h"
+/* Share of video memory referenced by one submission */
+#define R128_BATCH_VRAM_PERCENT	70
 
-#include "vblank.h"
-#include "mmio.h"
-#include "drirenderbuffer.h"
-
-#define R128_TIMEOUT        2048
-#define R128_IDLE_RETRY       32
-
-
-/* =============================================================
- * Hardware vertex buffer handling
- */
-
-/* Get a new VB from the pool of vertex buffers in AGP space.
- */
-drmBufPtr r128GetBufferLocked( r128ContextPtr rmesa )
+static void
+r128Submit( r128ContextPtr rmesa )
 {
-   int fd = rmesa->r128Screen->driScreen->fd;
-   int index = 0;
-   int size = 0;
-   drmDMAReq dma;
-   drmBufPtr buf = NULL;
-   int to = 0;
-   int ret;
-
-   dma.context = rmesa->hHWContext;
-   dma.send_count = 0;
-   dma.send_list = NULL;
-   dma.send_sizes = NULL;
-   dma.flags = 0;
-   dma.request_count = 1;
-   dma.request_size = R128_BUFFER_SIZE;
-   dma.request_list = &index;
-   dma.request_sizes = &size;
-   dma.granted_count = 0;
-
-   while ( !buf && ( to++ < R128_TIMEOUT ) ) {
-      ret = drmDMA( fd, &dma );
-
-      if ( ret == 0 ) {
-	 buf = &rmesa->r128Screen->buffers->list[index];
-	 buf->used = 0;
-#if ENABLE_PERF_BOXES
-	 /* Bump the performance counter */
-	 rmesa->c_vertexBuffers++;
-#endif
-	 return buf;
-      }
-   }
-
-   if ( !buf ) {
-      drmCommandNone( fd, DRM_R128_CCE_RESET);
-      UNLOCK_HARDWARE( rmesa );
-      fprintf( stderr, "Error: Could not get new VB... exiting\n" );
-      exit( -1 );
-   }
-
-   return buf;
-}
-
-void r128FlushVerticesLocked( r128ContextPtr rmesa )
-{
-   drm_clip_rect_t *pbox = rmesa->pClipRects;
-   int nbox = rmesa->numClipRects;
-   drmBufPtr buffer = rmesa->vert_buf;
-   int count = rmesa->num_verts;
-   int prim = rmesa->hw_primitive;
-   int fd = rmesa->driScreen->fd;
-   drm_r128_vertex_t vertex;
-   int i;
-
-   rmesa->num_verts = 0;
-   rmesa->vert_buf = NULL;
-
-   if ( !buffer )
+   if (rmesa->cmdbuf.used == 0)
       return;
 
-   if ( rmesa->dirty & ~R128_UPLOAD_CLIPRECTS )
-      r128EmitHwStateLocked( rmesa );
+   /* Every submission references the sync buffer, see r128Finish */
+   if (rmesa->sync_bo)
+      r128_cmdbuf_add_bo(&rmesa->cmdbuf, rmesa->sync_bo,
+                           R128_SUBMIT_BO_READ, false);
 
-   if ( !nbox )
-      count = 0;
+   if (R128_DEBUG & DEBUG_VERBOSE_IOCTL)
+      fprintf(stderr, "%s: %u dwords, %u bos\n", __func__,
+              rmesa->cmdbuf.used, rmesa->cmdbuf.nr_bos);
 
-   if ( nbox >= R128_NR_SAREA_CLIPRECTS )
-      rmesa->dirty |= R128_UPLOAD_CLIPRECTS;
+   r128_cmdbuf_submit(&rmesa->cmdbuf, rmesa->r128Screen->driScreen->fd);
 
-   if ( !count || !(rmesa->dirty & R128_UPLOAD_CLIPRECTS) )
-   {
-      if ( nbox < 3 ) {
-	 rmesa->sarea->nbox = 0;
-      } else {
-	 rmesa->sarea->nbox = nbox;
-      }
-
-      vertex.prim = prim;
-      vertex.idx = buffer->idx;
-      vertex.count = count;
-      vertex.discard = 1;
-      drmCommandWrite( fd, DRM_R128_VERTEX, &vertex, sizeof(vertex) );
-   }
-   else
-   {
-      for ( i = 0 ; i < nbox ; ) {
-	 int nr = MIN2( i + R128_NR_SAREA_CLIPRECTS, nbox );
-	 drm_clip_rect_t *b = rmesa->sarea->boxes;
-	 int discard = 0;
-
-	 rmesa->sarea->nbox = nr - i;
-	 for ( ; i < nr ; i++ ) {
-	    *b++ = pbox[i];
-	 }
-
-	 /* Finished with the buffer?
-	  */
-	 if ( nr == nbox ) {
-	    discard = 1;
-	 }
-
-	 rmesa->sarea->dirty |= R128_UPLOAD_CLIPRECTS;
-
-         vertex.prim = prim;
-         vertex.idx = buffer->idx;
-         vertex.count = count;
-         vertex.discard = discard;
-         drmCommandWrite( fd, DRM_R128_VERTEX, &vertex, sizeof(vertex) );
-      }
-   }
-
-   rmesa->dirty &= ~R128_UPLOAD_CLIPRECTS;
+   /* The kernel does not preserve hardware state across submissions. */
+   rmesa->dirty |= R128_UPLOAD_ALL;
 }
 
-
-
-
-
-/* ================================================================
- * Texture uploads
+/**
+ * Make room for ndw dwords referencing the given buffers in the current
+ * batch, submitting it first if it would exceed the limits.  Buffers only
+ * used as textures may be placed in bus master memory, render targets need video
+ * memory.  Returns GL_FALSE if the buffers can never fit together.
  */
-
-void r128FireBlitLocked( r128ContextPtr rmesa, drmBufPtr buffer,
-			 GLint offset, GLint pitch, GLint format,
-			 GLint x, GLint y, GLint width, GLint height )
+GLboolean
+r128ReserveBatch( r128ContextPtr rmesa, struct r128_bo *const *bos,
+                    const bool *texture, unsigned nr_bos, unsigned ndw )
 {
-   drm_r128_blit_t blit;
-   GLint ret;
+   const r128ScreenRec *screen = rmesa->r128Screen;
+   const uint64_t rt_limit = screen->vram_size * R128_BATCH_VRAM_PERCENT / 100;
+   const uint64_t limit = (screen->vram_size + screen->gart_size) *
+                          R128_BATCH_VRAM_PERCENT / 100;
+   struct r128_cmdbuf *cb = &rmesa->cmdbuf;
+   uint64_t rt, tex;
 
-   blit.idx = buffer->idx;
-   blit.offset = offset;
-   blit.pitch = pitch;
-   blit.format = format;
-   blit.x = x;
-   blit.y = y;
-   blit.width = width;
-   blit.height = height;
+   r128_cmdbuf_extra_size(cb, bos, texture, nr_bos, &rt, &tex);
+   if (cb->rt_size + rt > rt_limit ||
+       cb->rt_size + cb->tex_size + rt + tex > limit ||
+       cb->used + ndw > R128_CMDBUF_FLUSH_DWORDS)
+      r128Submit(rmesa);
 
-   ret = drmCommandWrite( rmesa->driFd, DRM_R128_BLIT, 
-                          &blit, sizeof(blit) );
-
-   if ( ret ) {
-      UNLOCK_HARDWARE( rmesa );
-      fprintf( stderr, "DRM_R128_BLIT: return = %d\n", ret );
-      exit( 1 );
-   }
+   r128_cmdbuf_extra_size(cb, bos, texture, nr_bos, &rt, &tex);
+   return rt <= rt_limit && rt + tex <= limit;
 }
 
-
-/* ================================================================
- * SwapBuffers with client-side throttling
+/**
+ * Turn the pending vertices into a vertex packet, preceded by any
+ * state changes.
  */
+void
+r128FlushVertices( r128ContextPtr rmesa )
+{
+   struct drm_r128_pkt_vertex *pkt;
+   GLuint ndw = rmesa->vert_used / 4;
+   GLuint count = rmesa->num_verts;
 
-static void delay( void ) {
-/* Prevent an optimizing compiler from removing a spin loop */
+   rmesa->num_verts = 0;
+   if (!ndw)
+      return;
+
+   rmesa->vert_used = 0;
+
+   if (!rmesa->draw_rb || !rmesa->draw_rb->bo || !count)
+      return;
+
+   if (!r128EmitHwState(rmesa, 1 + sizeof(*pkt) / 4 + ndw))
+      return;
+
+   /* Host endian dwords, the kernel converts them for the engine */
+   pkt = (struct drm_r128_pkt_vertex *)
+      r128_cmdbuf_packet(&rmesa->cmdbuf, R128_PKT_VERTEX,
+                         sizeof(*pkt) / 4 + ndw);
+   if (pkt) {
+      pkt->prim = rmesa->hw_primitive;
+      pkt->format = rmesa->vertex_format;
+      pkt->count = count;
+      memcpy(pkt + 1, rmesa->vert_buf, ndw * 4);
+   }
+
+   if (R128_DEBUG & DEBUG_ALWAYS_SYNC)
+      r128FlushCmdBuf(rmesa);
 }
 
-#define R128_MAX_OUTSTANDING	2
-
-
-/* Throttle the frame rate -- only allow one pending swap buffers
- * request at a time.
- * GH: We probably don't want a timeout here, as we can wait as
- * long as we want for a frame to complete.  If it never does, then
- * the card has locked.
+/**
+ * Flush everything queued so far to the kernel.
  */
-static int r128WaitForFrameCompletion( r128ContextPtr rmesa )
+void
+r128FlushCmdBuf( r128ContextPtr rmesa )
 {
-   unsigned char *R128MMIO = rmesa->r128Screen->mmio.map;
-   int i;
-   int wait = 0;
-
-   while ( 1 ) {
-      uint32_t frame = read_MMIO_LE32( R128MMIO, R128_LAST_FRAME_REG );
-
-      if ( rmesa->sarea->last_frame - frame <= R128_MAX_OUTSTANDING ) {
-	 break;
-      }
-
-      /* Spin in place a bit so we aren't hammering the register */
-      wait++;
-      for ( i = 0 ; i < 1024 ; i++ ) {
-	 delay();
-      }
-   }
-
-   return wait;
+   FLUSH_BATCH(rmesa);
+   r128Submit(rmesa);
 }
 
-/* Copy the back color buffer to the front color buffer.
+/**
+ * Submit at the end of a frame and wait for the previous frame, so the
+ * application can not queue up an unbounded number of frames.
  */
-void r128CopyBuffer( __DRIdrawable *dPriv )
+void
+r128FlushFrame( r128ContextPtr rmesa )
 {
-   r128ContextPtr rmesa;
-   GLint nbox, i, ret;
-   GLboolean missed_target;
+   struct r128_bo **bo = &rmesa->throttle_bo[rmesa->frame & 1];
+   struct r128_bo *prev = rmesa->throttle_bo[(rmesa->frame + 1) & 1];
 
-   assert(dPriv);
-   assert(dPriv->driContextPriv);
-   assert(dPriv->driContextPriv->driverPrivate);
+   FLUSH_BATCH(rmesa);
 
-   rmesa = (r128ContextPtr) dPriv->driContextPriv->driverPrivate;
-
-   if ( R128_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "\n********************************\n" );
-      fprintf( stderr, "\n%s( %p )\n\n",
-	       __FUNCTION__, (void *)rmesa->glCtx );
-      fflush( stderr );
+   if (rmesa->cmdbuf.used) {
+      if (!*bo)
+         *bo = r128_bo_create(&rmesa->r128Screen->bom, 4096,
+                                R128_GEM_DOMAIN_VRAM);
+      if (*bo)
+         r128_cmdbuf_add_bo(&rmesa->cmdbuf, *bo, R128_SUBMIT_BO_READ,
+                              false);
+      r128Submit(rmesa);
+      rmesa->frame++;
    }
 
-   FLUSH_BATCH( rmesa );
-
-   LOCK_HARDWARE( rmesa );
-
-   /* Throttle the frame rate -- only allow one pending swap buffers
-    * request at a time.
-    */
-   if ( !r128WaitForFrameCompletion( rmesa ) ) {
-      rmesa->hardwareWentIdle = 1;
-   } else {
-      rmesa->hardwareWentIdle = 0;
-   }
-
-   UNLOCK_HARDWARE( rmesa );
-   driWaitForVBlank( dPriv, &missed_target );
-   LOCK_HARDWARE( rmesa );
-
-   nbox = dPriv->numClipRects;	/* must be in locked region */
-
-   for ( i = 0 ; i < nbox ; ) {
-      GLint nr = MIN2( i + R128_NR_SAREA_CLIPRECTS , nbox );
-      drm_clip_rect_t *box = dPriv->pClipRects;
-      drm_clip_rect_t *b = rmesa->sarea->boxes;
-      GLint n = 0;
-
-      for ( ; i < nr ; i++ ) {
-	 *b++ = box[i];
-	 n++;
-      }
-      rmesa->sarea->nbox = n;
-
-      ret = drmCommandNone( rmesa->driFd, DRM_R128_SWAP );
-
-      if ( ret ) {
-	 UNLOCK_HARDWARE( rmesa );
-	 fprintf( stderr, "DRM_R128_SWAP: return = %d\n", ret );
-	 exit( 1 );
-      }
-   }
-
-   if ( R128_DEBUG & DEBUG_ALWAYS_SYNC ) {
-      i = 0;
-      do {
-         ret = drmCommandNone(rmesa->driFd, DRM_R128_CCE_IDLE);
-      } while ( ret && errno == EBUSY && i++ < R128_IDLE_RETRY );
-   }
-
-   UNLOCK_HARDWARE( rmesa );
-
-   rmesa->new_state |= R128_NEW_CONTEXT;
-   rmesa->dirty |= (R128_UPLOAD_CONTEXT |
-		    R128_UPLOAD_MASKS |
-		    R128_UPLOAD_CLIPRECTS);
-
-#if ENABLE_PERF_BOXES
-   /* Log the performance counters if necessary */
-   r128PerformanceCounters( rmesa );
-#endif
+   if (prev && !(R128_DEBUG & DEBUG_NOWAIT))
+      r128_bo_wait(prev, 0);
 }
 
-void r128PageFlip( __DRIdrawable *dPriv )
+/**
+ * Prepare a renderbuffer for CPU access.
+ */
+void
+r128WaitRenderbuffer( r128ContextPtr rmesa, struct r128_renderbuffer *rb,
+                        GLbitfield mode )
 {
-   r128ContextPtr rmesa;
-   GLint ret;
-   GLboolean missed_target;
+   if (!rb->bo)
+      return;
 
-   assert(dPriv);
-   assert(dPriv->driContextPriv);
-   assert(dPriv->driContextPriv->driverPrivate);
+   if (r128_cmdbuf_references(&rmesa->cmdbuf, rb->bo) ||
+       (rmesa->vert_used && (rb == rmesa->draw_rb || rb == rmesa->depth_rb)))
+      r128FlushCmdBuf(rmesa);
 
-   rmesa = (r128ContextPtr) dPriv->driContextPriv->driverPrivate;
-
-   if ( R128_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "\n%s( %p ): page=%d\n\n",
-	       __FUNCTION__, (void *)rmesa->glCtx, rmesa->sarea->pfCurrentPage );
-   }
-
-   FLUSH_BATCH( rmesa );
-
-   LOCK_HARDWARE( rmesa );
-
-   /* Throttle the frame rate -- only allow one pending swap buffers
-    * request at a time.
-    */
-   if ( !r128WaitForFrameCompletion( rmesa ) ) {
-      rmesa->hardwareWentIdle = 1;
-   } else {
-      rmesa->hardwareWentIdle = 0;
-   }
-
-   UNLOCK_HARDWARE( rmesa );
-   driWaitForVBlank( dPriv, &missed_target );
-   LOCK_HARDWARE( rmesa );
-
-   /* The kernel will have been initialized to perform page flipping
-    * on a swapbuffers ioctl.
-    */
-   ret = drmCommandNone( rmesa->driFd, DRM_R128_FLIP );
-
-   UNLOCK_HARDWARE( rmesa );
-
-   if ( ret ) {
-      fprintf( stderr, "DRM_R128_FLIP: return = %d\n", ret );
-      exit( 1 );
-   }
-
-   /* Get ready for drawing next frame.  Update the renderbuffers'
-    * flippedOffset/Pitch fields so we draw into the right place.
-    */
-   driFlipRenderbuffers(rmesa->glCtx->WinSysDrawBuffer,
-                        rmesa->sarea->pfCurrentPage);
-
-   rmesa->new_state |= R128_NEW_WINDOW;
-
-   /* FIXME: Do we need this anymore? */
-   rmesa->new_state |= R128_NEW_CONTEXT;
-   rmesa->dirty |= (R128_UPLOAD_CONTEXT |
-		    R128_UPLOAD_MASKS |
-		    R128_UPLOAD_CLIPRECTS);
-
-#if ENABLE_PERF_BOXES
-   /* Log the performance counters if necessary */
-   r128PerformanceCounters( rmesa );
-#endif
+   r128_bo_wait(rb->bo, (mode & GL_MAP_WRITE_BIT) ? 0 : R128_GEM_WAIT_READ);
 }
 
+GLuint
+r128RenderFormat( GLuint cpp )
+{
+   return cpp == 2 ? R128_DATATYPE_RGB565 : R128_DATATYPE_ARGB8888;
+}
+
+/* Surfaces the engine can address, see the kernel limits */
+static GLboolean
+r128SurfaceOk( const struct r128_renderbuffer *rb )
+{
+   const GLuint pitch = rb->cpp ? rb->pitch / rb->cpp : 0;
+
+   return rb->bo && (rb->cpp == 2 || rb->cpp == 4) &&
+	  pitch && pitch % 8 == 0 && pitch <= 8184;
+}
+
+/**
+ * Screen to screen copy between two renderbuffers of the same format.
+ * Coordinates are buffer relative.
+ */
+GLboolean
+r128Blit( r128ContextPtr rmesa,
+            struct r128_renderbuffer *src, GLint srcx, GLint srcy,
+            struct r128_renderbuffer *dst, GLint dstx, GLint dsty,
+            GLsizei width, GLsizei height )
+{
+   struct drm_r128_pkt_blit *blit;
+   struct r128_bo *bos[2] = { src->bo, dst->bo };
+   static const bool tex[2] = { false, false };
+
+   if (!r128SurfaceOk(src) || !r128SurfaceOk(dst) || src->cpp != dst->cpp)
+      return GL_FALSE;
+
+   FLUSH_BATCH(rmesa);
+
+   if (!r128ReserveBatch(rmesa, bos, tex, 2, 1 + sizeof(*blit) / 4))
+      return GL_FALSE;
+
+   blit = (struct drm_r128_pkt_blit *)
+      r128_cmdbuf_packet(&rmesa->cmdbuf, R128_PKT_BLIT, sizeof(*blit) / 4);
+   if (!blit)
+      return GL_FALSE;
+
+   blit->src_bo = r128_cmdbuf_add_bo(&rmesa->cmdbuf, src->bo,
+                                       R128_SUBMIT_BO_READ, false);
+   blit->src_offset = 0;
+   blit->src_pitch = src->pitch / src->cpp;
+   blit->dst_bo = r128_cmdbuf_add_bo(&rmesa->cmdbuf, dst->bo,
+                                       R128_SUBMIT_BO_WRITE, false);
+   blit->dst_offset = 0;
+   blit->dst_pitch = dst->pitch / dst->cpp;
+   blit->format = r128RenderFormat(dst->cpp);
+   blit->src_x = srcx;
+   blit->src_y = srcy;
+   blit->dst_x = dstx;
+   blit->dst_y = dsty;
+   blit->width = width;
+   blit->height = height;
+   blit->write_mask = ~0;
+
+   /* Restore the 3D state before the next primitive */
+   rmesa->dirty |= R128_UPLOAD_ALL;
+   return GL_TRUE;
+}
+
+static GLboolean
+r128ClearBuffer( r128ContextPtr rmesa, struct r128_renderbuffer *rb,
+                   GLint x, GLint y, GLint w, GLint h,
+                   GLuint value, GLuint mask )
+{
+   struct drm_r128_pkt_clear *clear;
+   static const bool tex = false;
+
+   if (!r128SurfaceOk(rb))
+      return GL_FALSE;
+
+   if (!r128ReserveBatch(rmesa, &rb->bo, &tex, 1, 1 + sizeof(*clear) / 4))
+      return GL_FALSE;
+
+   clear = (struct drm_r128_pkt_clear *)
+      r128_cmdbuf_packet(&rmesa->cmdbuf, R128_PKT_CLEAR, sizeof(*clear) / 4);
+   if (!clear)
+      return GL_FALSE;
+
+   clear->bo = r128_cmdbuf_add_bo(&rmesa->cmdbuf, rb->bo,
+                                    R128_SUBMIT_BO_WRITE, false);
+   clear->offset = 0;
+   clear->pitch = rb->pitch / rb->cpp;
+   clear->format = r128RenderFormat(rb->cpp);
+   clear->x = x;
+   clear->y = y;
+   clear->width = w;
+   clear->height = h;
+   clear->value = value;
+   clear->write_mask = mask;
+
+   rmesa->dirty |= R128_UPLOAD_ALL;
+   return GL_TRUE;
+}
 
 /* ================================================================
  * Buffer clear
  */
 
-static void r128Clear( struct gl_context *ctx, GLbitfield mask )
+static void r128DDClear( struct gl_context *ctx, GLbitfield mask )
 {
-   r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   __DRIdrawable *dPriv = rmesa->driDrawable;
-   drm_r128_clear_t clear;
-   GLuint flags = 0;
-   GLint i;
-   GLint ret;
-   GLuint depthmask = 0;
+   r128ContextPtr rmesa = R128_CONTEXT( ctx );
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
    GLint cx, cy, cw, ch;
+   GLuint i;
 
    if ( R128_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s:\n", __FUNCTION__ );
+      fprintf( stderr, "r128DDClear\n");
    }
 
+   r128PrepareRender( rmesa );
    FLUSH_BATCH( rmesa );
 
-   /* The only state change we care about here is the RGBA colormask
-    * We'll just update that state, if needed.  If we do more then
-    * there's some strange side-effects that the conformance tests find.
-    */
-   if ( rmesa->new_state & R128_NEW_MASKS) {
-      const GLuint save_state = rmesa->new_state;
-      rmesa->new_state = R128_NEW_MASKS;
-      r128DDUpdateHWState( ctx );
-      rmesa->new_state = save_state & ~R128_NEW_MASKS;
+   if (!_mesa_is_winsys_fbo(fb) || (rmesa->Fallback & R128_FALLBACK_DISABLE)) {
+      _swrast_Clear( ctx, mask );
+      return;
    }
 
-   if ( mask & BUFFER_BIT_FRONT_LEFT ) {
-      flags |= R128_FRONT;
-      mask &= ~BUFFER_BIT_FRONT_LEFT;
-   }
+   cx = fb->_Xmin;
+   cy = fb->_Ymin;
+   cw = fb->_Xmax - cx;
+   ch = fb->_Ymax - cy;
+   if (cw <= 0 || ch <= 0)
+      return;
 
-   if ( mask & BUFFER_BIT_BACK_LEFT ) {
-      flags |= R128_BACK;
-      mask &= ~BUFFER_BIT_BACK_LEFT;
-   }
+   /* Flip top to bottom */
+   cy = fb->Height - cy - ch;
 
-   if ( ( mask & BUFFER_BIT_DEPTH ) && ctx->Depth.Mask ) {
-      flags |= R128_DEPTH;
-      /* if we're at 16 bits, extra plane mask won't hurt */
-      depthmask |= 0x00ffffff;
-      mask &= ~BUFFER_BIT_DEPTH;
-   }
+   for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
+      gl_buffer_index idx = fb->_ColorDrawBufferIndexes[i];
+      struct gl_renderbuffer *rb = fb->_ColorDrawBuffers[i];
+      struct r128_renderbuffer *rrb;
+      const GLfloat *c = ctx->Color.ClearColor.f;
+      GLubyte ub[4], m[4];
+      int j;
 
-   if ( mask & BUFFER_BIT_STENCIL &&
-	(ctx->Visual.stencilBits > 0 && ctx->Visual.depthBits == 24) ) {
-      flags |= R128_DEPTH;
-      depthmask |= ctx->Stencil.WriteMask[0] << 24;
-      mask &= ~BUFFER_BIT_STENCIL;
-   }
+      if (idx == BUFFER_NONE || !rb || !(mask & BITFIELD_BIT(idx)))
+         continue;
 
-   if ( flags ) {
-
-      LOCK_HARDWARE( rmesa );
-
-      /* compute region after locking: */
-      cx = ctx->DrawBuffer->_Xmin;
-      cy = ctx->DrawBuffer->_Ymin;
-      cw = ctx->DrawBuffer->_Xmax - cx;
-      ch = ctx->DrawBuffer->_Ymax - cy;
-
-      /* Flip top to bottom */
-      cx += dPriv->x;
-      cy  = dPriv->y + dPriv->h - cy - ch;
-
-      /* FIXME: Do we actually need this?
-       */
-      if ( rmesa->dirty & ~R128_UPLOAD_CLIPRECTS ) {
-	 r128EmitHwStateLocked( rmesa );
+      rrb = r128_renderbuffer(rb);
+      for (j = 0; j < 4; j++) {
+         UNCLAMPED_FLOAT_TO_UBYTE(ub[j], c[j]);
+         m[j] = GET_COLORMASK_BIT(ctx->Color.ColorMask, i, j) ? 0xff : 0;
       }
 
-      for ( i = 0 ; i < rmesa->numClipRects ; ) {
-	 GLint nr = MIN2( i + R128_NR_SAREA_CLIPRECTS , rmesa->numClipRects );
-	 drm_clip_rect_t *box = rmesa->pClipRects;
-	 drm_clip_rect_t *b = rmesa->sarea->boxes;
-	 GLint n = 0;
-
-	 if (cw != dPriv->w || ch != dPriv->h) {
-            /* clear subregion */
-	    for ( ; i < nr ; i++ ) {
-	       GLint x = box[i].x1;
-	       GLint y = box[i].y1;
-	       GLint w = box[i].x2 - x;
-	       GLint h = box[i].y2 - y;
-
-	       if ( x < cx ) w -= cx - x, x = cx;
-	       if ( y < cy ) h -= cy - y, y = cy;
-	       if ( x + w > cx + cw ) w = cx + cw - x;
-	       if ( y + h > cy + ch ) h = cy + ch - y;
-	       if ( w <= 0 ) continue;
-	       if ( h <= 0 ) continue;
-
-	       b->x1 = x;
-	       b->y1 = y;
-	       b->x2 = x + w;
-	       b->y2 = y + h;
-	       b++;
-	       n++;
-	    }
-	 } else {
-            /* clear whole window */
-	    for ( ; i < nr ; i++ ) {
-	       *b++ = box[i];
-	       n++;
-	    }
-	 }
-
-	 rmesa->sarea->nbox = n;
-
-	 if ( R128_DEBUG & DEBUG_VERBOSE_IOCTL ) {
-	    fprintf( stderr,
-		     "DRM_R128_CLEAR: flag 0x%x color %x depth %x nbox %d\n",
-		     flags,
-		     (GLuint)rmesa->ClearColor,
-		     (GLuint)rmesa->ClearDepth,
-		     rmesa->sarea->nbox );
-	 }
-
-         clear.flags = flags;
-         clear.clear_color = rmesa->ClearColor;
-         clear.clear_depth = rmesa->ClearDepth;
-         clear.color_mask = rmesa->setup.plane_3d_mask_c;
-         clear.depth_mask = depthmask;
-
-         ret = drmCommandWrite( rmesa->driFd, DRM_R128_CLEAR,
-                                &clear, sizeof(clear) );
-
-	 if ( ret ) {
-	    UNLOCK_HARDWARE( rmesa );
-	    fprintf( stderr, "DRM_R128_CLEAR: return = %d\n", ret );
-	    exit( 1 );
-	 }
+      if (r128ClearBuffer(rmesa, rrb, cx, cy, cw, ch,
+                            r128PackColor(rrb->cpp, ub[0], ub[1], ub[2], ub[3]),
+                            r128PackColor(rrb->cpp, m[0], m[1], m[2], m[3]))) {
+         mask &= ~BITFIELD_BIT(idx);
+         if (idx == BUFFER_FRONT_LEFT)
+            rmesa->front_buffer_dirty = GL_TRUE;
       }
-
-      UNLOCK_HARDWARE( rmesa );
-
-      rmesa->dirty |= R128_UPLOAD_CLIPRECTS;
    }
 
-   if ( mask )
+   /* The 24-bit depth buffer holds the stencil bits in the top byte */
+   if ((mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL)) && rmesa->depth_rb) {
+      struct r128_renderbuffer *drb = rmesa->depth_rb;
+      const GLboolean hwStencil = drb->cpp == 4 && fb->Visual.stencilBits;
+      GLuint value, wmask = 0;
+
+      if (drb->cpp == 2) {
+         value = (GLuint) (ctx->Depth.Clear * 0xffff);
+         if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask)
+            wmask = 0xffff;
+      } else {
+         value = ((GLuint) (ctx->Depth.Clear * 0xffffff) & 0xffffff) |
+                 ((ctx->Stencil.Clear & 0xff) << 24);
+         if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask)
+            wmask |= 0x00ffffff;
+         if ((mask & BUFFER_BIT_STENCIL) && hwStencil)
+            wmask |= (ctx->Stencil.WriteMask[0] & 0xff) << 24;
+      }
+
+      if (!wmask ||
+          r128ClearBuffer(rmesa, drb, cx, cy, cw, ch, value, wmask)) {
+         mask &= ~BUFFER_BIT_DEPTH;
+         if (hwStencil)
+            mask &= ~BUFFER_BIT_STENCIL;
+      }
+   }
+
+   if (mask)
       _swrast_Clear( ctx, mask );
 }
 
+static void
+r128Finish( struct gl_context *ctx )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
 
-/* ================================================================
- * Depth spans, pixels
+   ctx->Driver.Flush(ctx, 0);
+
+   if (rmesa->sync_bo)
+      r128_bo_wait(rmesa->sync_bo, 0);
+}
+
+static void
+r128Flush( struct gl_context *ctx, unsigned gallium_flush_flags )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   __DRIcontext *driContext = rmesa->driContext;
+
+   r128FlushCmdBuf( rmesa );
+
+   /* Teardown binds the context without a drawable */
+   if (rmesa->front_buffer_dirty && ctx->DrawBuffer &&
+       _mesa_is_winsys_fbo(ctx->DrawBuffer)) {
+      __DRIscreen *const screen = rmesa->r128Screen->driScreen;
+
+      if (screen->dri2.loader && screen->dri2.loader->base.version >= 2 &&
+          screen->dri2.loader->flushFrontBuffer &&
+          driContext->driDrawablePriv &&
+          driContext->driDrawablePriv->loaderPrivate) {
+         /* The loader flushes this context again while copying, rendering
+          * to the front buffer sets the flag again
+          */
+         rmesa->front_buffer_dirty = GL_FALSE;
+         (*screen->dri2.loader->flushFrontBuffer)(driContext->driDrawablePriv,
+                       driContext->driDrawablePriv->loaderPrivate);
+      }
+   }
+}
+
+/**
+ * CopyPixels with the blitter, without zoom, pixel transfer or per
+ * fragment operations.
  */
-
-void r128WriteDepthSpanLocked( r128ContextPtr rmesa,
-			       GLuint n, GLint x, GLint y,
-			       const GLuint depth[],
-			       const GLubyte mask[] )
+static GLboolean
+r128TryCopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
+                     GLsizei width, GLsizei height,
+                     GLint dstx, GLint dsty, GLenum type )
 {
-   drm_clip_rect_t *pbox = rmesa->pClipRects;
-   drm_r128_depth_t d;
-   int nbox = rmesa->numClipRects;
-   int fd = rmesa->driScreen->fd;
-   int i;
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct gl_framebuffer *read_fb = ctx->ReadBuffer;
+   struct r128_renderbuffer *src, *dst;
+   GLint orig_dstx, orig_dsty, orig_srcx, orig_srcy;
 
-   if ( !nbox || !n ) {
-      return;
-   }
-   if ( nbox >= R128_NR_SAREA_CLIPRECTS ) {
-      rmesa->dirty |= R128_UPLOAD_CLIPRECTS;
-   }
+   if (type != GL_COLOR ||
+       !_mesa_is_winsys_fbo(fb) || !_mesa_is_winsys_fbo(read_fb) ||
+       fb->_NumColorDrawBuffers != 1 || !fb->_ColorDrawBuffers[0] ||
+       !read_fb->_ColorReadBuffer ||
+       ctx->_ImageTransferState ||
+       ctx->Depth.Test || _mesa_stencil_is_enabled(ctx) ||
+       ctx->Fog.Enabled || ctx->Texture._MaxEnabledTexImageUnit != -1 ||
+       ctx->Color.AlphaEnabled || ctx->Color.BlendEnabled ||
+       ctx->Color.ColorLogicOpEnabled ||
+       GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf ||
+       ctx->Pixel.ZoomX != 1.0F || ctx->Pixel.ZoomY != 1.0F)
+      return GL_FALSE;
 
-   if ( !(rmesa->dirty & R128_UPLOAD_CLIPRECTS) )
-   {
-      if ( nbox < 3 ) {
-	 rmesa->sarea->nbox = 0;
-      } else {
-	 rmesa->sarea->nbox = nbox;
-      }
+   dst = r128_renderbuffer(fb->_ColorDrawBuffers[0]);
+   src = r128_renderbuffer(read_fb->_ColorReadBuffer);
+   if (!src->bo || !dst->bo)
+      return GL_FALSE;
 
-      d.func = R128_WRITE_SPAN;
-      d.n = n;
-      d.x = (int*)&x;
-      d.y = (int*)&y;
-      d.buffer = (unsigned int *)depth;
-      d.mask = (unsigned char *)mask;
+   r128PrepareRender( rmesa );
+   _mesa_update_state( ctx );
 
-      drmCommandWrite( fd, DRM_R128_DEPTH, &d, sizeof(d));
+   /* Clip to destination buffer. */
+   orig_dstx = dstx;
+   orig_dsty = dsty;
+   if (!_mesa_clip_to_region(fb->_Xmin, fb->_Ymin, fb->_Xmax, fb->_Ymax,
+                             &dstx, &dsty, &width, &height))
+      return GL_TRUE;
+   srcx += dstx - orig_dstx;
+   srcy += dsty - orig_dsty;
 
-   }
-   else
-   {
-      for (i = 0 ; i < nbox ; ) {
-	 int nr = MIN2( i + R128_NR_SAREA_CLIPRECTS, nbox );
-	 drm_clip_rect_t *b = rmesa->sarea->boxes;
+   /* Clip to source buffer. */
+   orig_srcx = srcx;
+   orig_srcy = srcy;
+   if (!_mesa_clip_to_region(0, 0, read_fb->Width, read_fb->Height,
+                             &srcx, &srcy, &width, &height))
+      return GL_TRUE;
+   dstx += srcx - orig_srcx;
+   dsty += srcy - orig_srcy;
 
-	 rmesa->sarea->nbox = nr - i;
-	 for ( ; i < nr ; i++) {
-	    *b++ = pbox[i];
-	 }
+   /* Window system buffers are stored top to bottom */
+   if (!r128Blit( rmesa, src, srcx, read_fb->Height - srcy - height,
+                    dst, dstx, fb->Height - dsty - height, width, height ))
+      return GL_FALSE;
 
-	 rmesa->sarea->dirty |= R128_UPLOAD_CLIPRECTS;
+   if (_mesa_is_front_buffer_drawing(fb))
+      rmesa->front_buffer_dirty = GL_TRUE;
 
-         d.func = R128_WRITE_SPAN;
-         d.n = n;
-         d.x = (int*)&x;
-         d.y = (int*)&y;
-         d.buffer = (unsigned int *)depth;
-         d.mask = (unsigned char *)mask;
-
-         drmCommandWrite( fd, DRM_R128_DEPTH, &d, sizeof(d));
-      }
-   }
-
-   rmesa->dirty &= ~R128_UPLOAD_CLIPRECTS;
+   return GL_TRUE;
 }
 
-void r128WriteDepthPixelsLocked( r128ContextPtr rmesa, GLuint n,
-				 const GLint x[], const GLint y[],
-				 const GLuint depth[],
-				 const GLubyte mask[] )
+static void
+r128CopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
+                  GLsizei width, GLsizei height,
+                  GLint dstx, GLint dsty, GLenum type )
 {
-   drm_clip_rect_t *pbox = rmesa->pClipRects;
-   drm_r128_depth_t d;
-   int nbox = rmesa->numClipRects;
-   int fd = rmesa->driScreen->fd;
-   int i;
-
-   if ( !nbox || !n ) {
-      return;
-   }
-   if ( nbox >= R128_NR_SAREA_CLIPRECTS ) {
-      rmesa->dirty |= R128_UPLOAD_CLIPRECTS;
-   }
-
-   if ( !(rmesa->dirty & R128_UPLOAD_CLIPRECTS) )
-   {
-      if ( nbox < 3 ) {
-	 rmesa->sarea->nbox = 0;
-      } else {
-	 rmesa->sarea->nbox = nbox;
-      }
-
-      d.func = R128_WRITE_PIXELS;
-      d.n = n;
-      d.x = (int*)&x;
-      d.y = (int*)&y;
-      d.buffer = (unsigned int *)depth;
-      d.mask = (unsigned char *)mask;
-
-      drmCommandWrite( fd, DRM_R128_DEPTH, &d, sizeof(d));
-   }
-   else
-   {
-      for (i = 0 ; i < nbox ; ) {
-	 int nr = MIN2( i + R128_NR_SAREA_CLIPRECTS, nbox );
-	 drm_clip_rect_t *b = rmesa->sarea->boxes;
-
-	 rmesa->sarea->nbox = nr - i;
-	 for ( ; i < nr ; i++) {
-	    *b++ = pbox[i];
-	 }
-
-	 rmesa->sarea->dirty |= R128_UPLOAD_CLIPRECTS;
-
-         d.func = R128_WRITE_PIXELS;
-         d.n = n;
-         d.x = (int*)&x;
-         d.y = (int*)&y;
-         d.buffer = (unsigned int *)depth;
-         d.mask = (unsigned char *)mask;
-
-         drmCommandWrite( fd, DRM_R128_DEPTH, &d, sizeof(d));
-      }
-   }
-
-   rmesa->dirty &= ~R128_UPLOAD_CLIPRECTS;
-}
-
-void r128ReadDepthSpanLocked( r128ContextPtr rmesa,
-			      GLuint n, GLint x, GLint y )
-{
-   drm_clip_rect_t *pbox = rmesa->pClipRects;
-   drm_r128_depth_t d;
-   int nbox = rmesa->numClipRects;
-   int fd = rmesa->driScreen->fd;
-   int i;
-
-   if ( !nbox || !n ) {
-      return;
-   }
-   if ( nbox >= R128_NR_SAREA_CLIPRECTS ) {
-      rmesa->dirty |= R128_UPLOAD_CLIPRECTS;
-   }
-
-   if ( !(rmesa->dirty & R128_UPLOAD_CLIPRECTS) )
-   {
-      if ( nbox < 3 ) {
-	 rmesa->sarea->nbox = 0;
-      } else {
-	 rmesa->sarea->nbox = nbox;
-      }
-
-      d.func = R128_READ_SPAN;
-      d.n = n;
-      d.x = (int*)&x;
-      d.y = (int*)&y;
-      d.buffer = NULL;
-      d.mask = NULL;
-
-      drmCommandWrite( fd, DRM_R128_DEPTH, &d, sizeof(d));
-   }
-   else
-   {
-      for (i = 0 ; i < nbox ; ) {
-	 int nr = MIN2( i + R128_NR_SAREA_CLIPRECTS, nbox );
-	 drm_clip_rect_t *b = rmesa->sarea->boxes;
-
-	 rmesa->sarea->nbox = nr - i;
-	 for ( ; i < nr ; i++) {
-	    *b++ = pbox[i];
-	 }
-
-	 rmesa->sarea->dirty |= R128_UPLOAD_CLIPRECTS;
-
-         d.func = R128_READ_SPAN;
-         d.n = n;
-         d.x = (int*)&x;
-         d.y = (int*)&y;
-         d.buffer = NULL;
-         d.mask = NULL;
-
-         drmCommandWrite( fd, DRM_R128_DEPTH, &d, sizeof(d));
-      }
-   }
-
-   rmesa->dirty &= ~R128_UPLOAD_CLIPRECTS;
-}
-
-void r128ReadDepthPixelsLocked( r128ContextPtr rmesa, GLuint n,
-				const GLint x[], const GLint y[] )
-{
-   drm_clip_rect_t *pbox = rmesa->pClipRects;
-   drm_r128_depth_t d;
-   int nbox = rmesa->numClipRects;
-   int fd = rmesa->driScreen->fd;
-   int i;
-
-   if ( !nbox || !n ) {
-      return;
-   }
-   if ( nbox >= R128_NR_SAREA_CLIPRECTS ) {
-      rmesa->dirty |= R128_UPLOAD_CLIPRECTS;
-   }
-
-   if ( !(rmesa->dirty & R128_UPLOAD_CLIPRECTS) )
-   {
-      if ( nbox < 3 ) {
-	 rmesa->sarea->nbox = 0;
-      } else {
-	 rmesa->sarea->nbox = nbox;
-      }
-
-      d.func = R128_READ_PIXELS;
-      d.n = n;
-      d.x = (int*)&x;
-      d.y = (int*)&y;
-      d.buffer = NULL;
-      d.mask = NULL;
-
-      drmCommandWrite( fd, DRM_R128_DEPTH, &d, sizeof(d));
-   }
-   else
-   {
-      for (i = 0 ; i < nbox ; ) {
-	 int nr = MIN2( i + R128_NR_SAREA_CLIPRECTS, nbox );
-	 drm_clip_rect_t *b = rmesa->sarea->boxes;
-
-	 rmesa->sarea->nbox = nr - i;
-	 for ( ; i < nr ; i++) {
-	    *b++ = pbox[i];
-	 }
-
-	 rmesa->sarea->dirty |= R128_UPLOAD_CLIPRECTS;
-
-         d.func = R128_READ_PIXELS;
-         d.n = n;
-         d.x = (int*)&x;
-         d.y = (int*)&y;
-         d.buffer = NULL;
-         d.mask = NULL;
-
-         drmCommandWrite( fd, DRM_R128_DEPTH, &d, sizeof(d));
-      }
-   }
-
-   rmesa->dirty &= ~R128_UPLOAD_CLIPRECTS;
-}
-
-
-void r128WaitForIdleLocked( r128ContextPtr rmesa )
-{
-    int fd = rmesa->r128Screen->driScreen->fd;
-    int to = 0;
-    int ret, i;
-
-    do {
-        i = 0;
-        do {
-            ret = drmCommandNone( fd, DRM_R128_CCE_IDLE);
-        } while ( ret && errno == EBUSY && i++ < R128_IDLE_RETRY );
-    } while ( ( ret == -EBUSY ) && ( to++ < R128_TIMEOUT ) );
-
-    if ( ret < 0 ) {
-        drmCommandNone( fd, DRM_R128_CCE_RESET);
-	UNLOCK_HARDWARE( rmesa );
-	fprintf( stderr, "Error: Rage 128 timed out... exiting\n" );
-	exit( -1 );
-    }
+   if (!r128TryCopyPixels( ctx, srcx, srcy, width, height, dstx, dsty, type ))
+      _swrast_CopyPixels( ctx, srcx, srcy, width, height, dstx, dsty, type );
 }
 
 void r128InitIoctlFuncs( struct dd_function_table *functions )
 {
-    functions->Clear = r128Clear;
+   functions->Clear = r128DDClear;
+   functions->Flush = r128Flush;
+   functions->Finish = r128Finish;
+   functions->CopyPixels = r128CopyPixels;
 }

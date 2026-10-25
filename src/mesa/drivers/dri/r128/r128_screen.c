@@ -2,6 +2,7 @@
 
 Copyright 1999, 2000 ATI Technologies Inc. and Precision Insight, Inc.,
                                                Cedar Park, Texas.
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,493 +33,363 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
  *
  */
 
-#include "r128_dri.h"
+#include <stdlib.h>
+#include <string.h>
+#include <xf86drm.h>
 
 #include "r128_context.h"
 #include "r128_ioctl.h"
 #include "r128_span.h"
 
 #include "main/context.h"
-#include "main/imports.h"
 #include "main/framebuffer.h"
 #include "main/renderbuffer.h"
+#include "swrast/s_renderbuffer.h"
+#include "util/u_memory.h"
+#include "util/driconf.h"
 
 #include "utils.h"
-#include "vblank.h"
 
 #include "GL/internal/dri_interface.h"
 
 /* R128 configuration
  */
-#include "xmlpool.h"
-
-PUBLIC const char __driConfigOptions[] =
-DRI_CONF_BEGIN
-    DRI_CONF_SECTION_PERFORMANCE
-        DRI_CONF_VBLANK_MODE(DRI_CONF_VBLANK_DEF_INTERVAL_0)
-    DRI_CONF_SECTION_END
+static const driOptionDescription r128_driconf[] = {
     DRI_CONF_SECTION_QUALITY
         DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_DEBUG
-        DRI_CONF_NO_RAST(false)
-#if ENABLE_PERF_BOXES
-        DRI_CONF_PERFORMANCE_BOXES(false)
-#endif
+        DRI_CONF_OPT_B(no_rast, false, "Disable 3D acceleration")
     DRI_CONF_SECTION_END
-DRI_CONF_END;
-#if ENABLE_PERF_BOXES
-static const GLuint __driNConfigOptions = 4;
-#else
-static const GLuint __driNConfigOptions = 3;
-#endif
+};
 
-#if 1
-/* Including xf86PciInfo.h introduces a bunch of errors...
- */
-#define PCI_CHIP_RAGE128LE	0x4C45
-#define PCI_CHIP_RAGE128LF	0x4C46
-#define PCI_CHIP_RAGE128PF	0x5046
-#define PCI_CHIP_RAGE128PR	0x5052
-#define PCI_CHIP_RAGE128RE	0x5245
-#define PCI_CHIP_RAGE128RF	0x5246
-#define PCI_CHIP_RAGE128RK	0x524B
-#define PCI_CHIP_RAGE128RL	0x524C
-#endif
-
-
-/* Create the device specific screen private data struct.
- */
-static r128ScreenPtr
-r128CreateScreen( __DRIscreen *sPriv )
+static char *
+r128_driconf_get_xml( const char *driver_name )
 {
-   r128ScreenPtr r128Screen;
-   R128DRIPtr r128DRIPriv = (R128DRIPtr)sPriv->pDevPriv;
-   int i;
-
-   if (sPriv->devPrivSize != sizeof(R128DRIRec)) {
-      fprintf(stderr,"\nERROR!  sizeof(R128DRIRec) does not match passed size from device driver\n");
-      return GL_FALSE;
-   }
-
-   /* Allocate the private area */
-   r128Screen = (r128ScreenPtr) CALLOC( sizeof(*r128Screen) );
-   if ( !r128Screen ) return NULL;
-
-   /* parse information in __driConfigOptions */
-   driParseOptionInfo (&r128Screen->optionCache,
-		       __driConfigOptions, __driNConfigOptions);
-
-   /* This is first since which regions we map depends on whether or
-    * not we are using a PCI card.
-    */
-   r128Screen->IsPCI = r128DRIPriv->IsPCI;
-   r128Screen->sarea_priv_offset = r128DRIPriv->sarea_priv_offset;
-   
-   if (sPriv->drm_version.minor >= 3) {
-      drm_r128_getparam_t gp;
-      int ret;
-
-      gp.param = R128_PARAM_IRQ_NR;
-      gp.value = &r128Screen->irq;
-
-      ret = drmCommandWriteRead( sPriv->fd, DRM_R128_GETPARAM,
-				    &gp, sizeof(gp));
-      if (ret) {
-         fprintf(stderr, "drmR128GetParam (R128_PARAM_IRQ_NR): %d\n", ret);
-         FREE( r128Screen );
-         return NULL;
-      }
-   }
-
-   r128Screen->mmio.handle = r128DRIPriv->registerHandle;
-   r128Screen->mmio.size   = r128DRIPriv->registerSize;
-   if ( drmMap( sPriv->fd,
-		r128Screen->mmio.handle,
-		r128Screen->mmio.size,
-		(drmAddressPtr)&r128Screen->mmio.map ) ) {
-      FREE( r128Screen );
-      return NULL;
-   }
-
-   r128Screen->buffers = drmMapBufs( sPriv->fd );
-   if ( !r128Screen->buffers ) {
-      drmUnmap( (drmAddress)r128Screen->mmio.map, r128Screen->mmio.size );
-      FREE( r128Screen );
-      return NULL;
-   }
-
-   if ( !r128Screen->IsPCI ) {
-      r128Screen->agpTextures.handle = r128DRIPriv->agpTexHandle;
-      r128Screen->agpTextures.size   = r128DRIPriv->agpTexMapSize;
-      if ( drmMap( sPriv->fd,
-		   r128Screen->agpTextures.handle,
-		   r128Screen->agpTextures.size,
-		   (drmAddressPtr)&r128Screen->agpTextures.map ) ) {
-	 drmUnmapBufs( r128Screen->buffers );
-	 drmUnmap( (drmAddress)r128Screen->mmio.map, r128Screen->mmio.size );
-	 FREE( r128Screen );
-	 return NULL;
-      }
-   }
-
-   switch ( r128DRIPriv->deviceID ) {
-   case PCI_CHIP_RAGE128RE:
-   case PCI_CHIP_RAGE128RF:
-   case PCI_CHIP_RAGE128RK:
-   case PCI_CHIP_RAGE128RL:
-      r128Screen->chipset = R128_CARD_TYPE_R128;
-      break;
-   case PCI_CHIP_RAGE128PF:
-      r128Screen->chipset = R128_CARD_TYPE_R128_PRO;
-      break;
-   case PCI_CHIP_RAGE128LE:
-   case PCI_CHIP_RAGE128LF:
-      r128Screen->chipset = R128_CARD_TYPE_R128_MOBILITY;
-      break;
-   default:
-      r128Screen->chipset = R128_CARD_TYPE_R128;
-      break;
-   }
-
-   r128Screen->cpp = r128DRIPriv->bpp / 8;
-   r128Screen->AGPMode = r128DRIPriv->AGPMode;
-
-   r128Screen->frontOffset	= r128DRIPriv->frontOffset;
-   r128Screen->frontPitch	= r128DRIPriv->frontPitch;
-   r128Screen->backOffset	= r128DRIPriv->backOffset;
-   r128Screen->backPitch	= r128DRIPriv->backPitch;
-   r128Screen->depthOffset	= r128DRIPriv->depthOffset;
-   r128Screen->depthPitch	= r128DRIPriv->depthPitch;
-   r128Screen->spanOffset	= r128DRIPriv->spanOffset;
-
-   if ( r128DRIPriv->textureSize == 0 ) {
-      r128Screen->texOffset[R128_LOCAL_TEX_HEAP] =
-	 r128DRIPriv->agpTexOffset + R128_AGP_TEX_OFFSET;
-      r128Screen->texSize[R128_LOCAL_TEX_HEAP] = r128DRIPriv->agpTexMapSize;
-      r128Screen->logTexGranularity[R128_LOCAL_TEX_HEAP] =
-	 r128DRIPriv->log2AGPTexGran;
-   } else {
-      r128Screen->texOffset[R128_LOCAL_TEX_HEAP] = r128DRIPriv->textureOffset;
-      r128Screen->texSize[R128_LOCAL_TEX_HEAP] = r128DRIPriv->textureSize;
-      r128Screen->logTexGranularity[R128_LOCAL_TEX_HEAP] = r128DRIPriv->log2TexGran;
-   }
-
-   if ( !r128Screen->agpTextures.map || r128DRIPriv->textureSize == 0 ) {
-      r128Screen->numTexHeaps = R128_NR_TEX_HEAPS - 1;
-      r128Screen->texOffset[R128_AGP_TEX_HEAP] = 0;
-      r128Screen->texSize[R128_AGP_TEX_HEAP] = 0;
-      r128Screen->logTexGranularity[R128_AGP_TEX_HEAP] = 0;
-   } else {
-      r128Screen->numTexHeaps = R128_NR_TEX_HEAPS;
-      r128Screen->texOffset[R128_AGP_TEX_HEAP] =
-	 r128DRIPriv->agpTexOffset + R128_AGP_TEX_OFFSET;
-      r128Screen->texSize[R128_AGP_TEX_HEAP] = r128DRIPriv->agpTexMapSize;
-      r128Screen->logTexGranularity[R128_AGP_TEX_HEAP] =
-	 r128DRIPriv->log2AGPTexGran;
-   }
-
-   r128Screen->driScreen = sPriv;
-
-   i = 0;
-   if ( r128Screen->irq != 0 ) {
-       r128Screen->extensions[i++] = &driSwapControlExtension.base;
-       r128Screen->extensions[i++] = &driMediaStreamCounterExtension.base;
-   }
-   r128Screen->extensions[i++] = NULL;
-   sPriv->extensions = r128Screen->extensions;
-
-   return r128Screen;
+   return driGetOptionsXml( r128_driconf, ARRAY_SIZE(r128_driconf) );
 }
+
+static const __DRIconfigOptionsExtension r128_config_options = {
+   .base = { __DRI_CONFIG_OPTIONS, 2 },
+   .xml = NULL,
+   .getXml = r128_driconf_get_xml,
+};
+
+
+static int
+r128GetParam( int fd, uint32_t param, uint64_t *value )
+{
+   struct drm_r128_getparam gp;
+   int ret;
+
+   memset( &gp, 0, sizeof(gp) );
+   gp.param = param;
+   ret = drmCommandWriteRead( fd, DRM_R128_GETPARAM, &gp, sizeof(gp) );
+   if (ret == 0)
+      *value = gp.value;
+   return ret;
+}
+
+
+static const __DRIconfig **
+r128FillInModes( void )
+{
+   /* GLX_SWAP_COPY_OML is not supported, the window system may flip. */
+   static const GLenum back_buffer_modes[] = {
+      __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
+   };
+   /* Stencil is in hardware with the 24-bit depth buffer only, like the
+    * DRI1 driver offered 16-bit depth at 16 bpp and 24/8 at 32 bpp
+    */
+   static const uint8_t depth_16[] = { 0, 16, 16 };
+   static const uint8_t stencil_16[] = { 0, 0, 8 };
+   static const uint8_t depth_32[] = { 0, 16, 24, 16 };
+   static const uint8_t stencil_32[] = { 0, 0, 8, 8 };
+   uint8_t msaa_samples_array[1] = { 0 };
+   __DRIconfig **configs, **new_configs;
+
+   configs = driCreateConfigs(MESA_FORMAT_B5G6R5_UNORM,
+			      depth_16, stencil_16, ARRAY_SIZE(depth_16),
+			      back_buffer_modes, ARRAY_SIZE(back_buffer_modes),
+			      msaa_samples_array, ARRAY_SIZE(msaa_samples_array),
+			      GL_TRUE, GL_FALSE);
+   new_configs = driCreateConfigs(MESA_FORMAT_B8G8R8A8_UNORM,
+				  depth_32, stencil_32, ARRAY_SIZE(depth_32),
+				  back_buffer_modes,
+				  ARRAY_SIZE(back_buffer_modes),
+				  msaa_samples_array,
+				  ARRAY_SIZE(msaa_samples_array),
+				  GL_TRUE, GL_FALSE);
+   configs = driConcatConfigs(configs, new_configs);
+
+   if (configs == NULL)
+      fprintf( stderr, "[%s:%u] Error creating FBConfig!\n",
+	       __func__, __LINE__ );
+
+   return (const __DRIconfig **) configs;
+}
+
+
+static void
+r128DRI2Flush( __DRIdrawable *drawable )
+{
+   r128ContextPtr rmesa;
+
+   if (!drawable->driContextPriv || !drawable->driContextPriv->driverPrivate)
+      return;
+
+   rmesa = (r128ContextPtr) drawable->driContextPriv->driverPrivate;
+   r128FlushFrame( rmesa );
+   rmesa->glCtx.Driver.Flush( &rmesa->glCtx, 0 );
+}
+
+static const struct __DRI2flushExtensionRec r128FlushExtension = {
+   .base = { __DRI2_FLUSH, 3 },
+
+   .flush               = r128DRI2Flush,
+   .invalidate          = dri2InvalidateDrawable,
+};
+
+
+static int
+r128QueryRendererInteger( __DRIscreen *psp, int param, unsigned int *value )
+{
+   r128ScreenPtr screen = (r128ScreenPtr) psp->driverPrivate;
+
+   switch (param) {
+   case __DRI2_RENDERER_VENDOR_ID:
+      value[0] = 0x1002;
+      return 0;
+   case __DRI2_RENDERER_DEVICE_ID:
+      value[0] = screen->chipset;
+      return 0;
+   case __DRI2_RENDERER_ACCELERATED:
+      value[0] = 1;
+      return 0;
+   case __DRI2_RENDERER_VIDEO_MEMORY:
+      value[0] = screen->vram_size >> 20;
+      return 0;
+   case __DRI2_RENDERER_UNIFIED_MEMORY_ARCHITECTURE:
+      value[0] = 0;
+      return 0;
+   default:
+      return driQueryRendererIntegerCommon( psp, param, value );
+   }
+}
+
+static int
+r128QueryRendererString( __DRIscreen *psp, int param, const char **value )
+{
+   r128ScreenPtr screen = (r128ScreenPtr) psp->driverPrivate;
+
+   switch (param) {
+   case __DRI2_RENDERER_VENDOR_ID:
+      value[0] = "VA Linux Systems, Inc.";
+      return 0;
+   case __DRI2_RENDERER_DEVICE_ID:
+      value[0] = r128GetRendererString( screen );
+      return 0;
+   default:
+      return -1;
+   }
+}
+
+static const __DRI2rendererQueryExtension r128RendererQueryExtension = {
+   .base = { __DRI2_RENDERER_QUERY, 1 },
+
+   .queryInteger        = r128QueryRendererInteger,
+   .queryString         = r128QueryRendererString
+};
+
+
+static const __DRIextension *r128ScreenExtensions[] = {
+    &dri2ConfigQueryExtension.base,
+    &r128FlushExtension.base,
+    &r128RendererQueryExtension.base,
+    &dri2NoErrorExtension.base,
+    NULL
+};
+
 
 /* Destroy the device specific screen private data struct.
  */
 static void
 r128DestroyScreen( __DRIscreen *sPriv )
 {
-   r128ScreenPtr r128Screen = (r128ScreenPtr)sPriv->private;
+   r128ScreenPtr r128Screen = (r128ScreenPtr) sPriv->driverPrivate;
 
    if ( !r128Screen )
       return;
 
-   if ( !r128Screen->IsPCI ) {
-      drmUnmap( (drmAddress)r128Screen->agpTextures.map,
-		r128Screen->agpTextures.size );
-   }
-   drmUnmapBufs( r128Screen->buffers );
-   drmUnmap( (drmAddress)r128Screen->mmio.map, r128Screen->mmio.size );
+   r128_bo_manager_fini( &r128Screen->bom );
+   driDestroyOptionInfo( &r128Screen->optionCache );
 
-   /* free all option information */
-   driDestroyOptionInfo (&r128Screen->optionCache);
-
-   FREE( r128Screen );
-   sPriv->private = NULL;
-}
-
-
-/* Create and initialize the Mesa and driver specific pixmap buffer
- * data.
- */
-static GLboolean
-r128CreateBuffer( __DRIscreen *driScrnPriv,
-                  __DRIdrawable *driDrawPriv,
-                  const struct gl_config *mesaVis,
-                  GLboolean isPixmap )
-{
-   r128ScreenPtr screen = (r128ScreenPtr) driScrnPriv->private;
-
-   if (isPixmap) {
-      return GL_FALSE; /* not implemented */
-   }
-   else {
-      const GLboolean swDepth = GL_FALSE;
-      const GLboolean swAlpha = GL_FALSE;
-      const GLboolean swAccum = mesaVis->accumRedBits > 0;
-      const GLboolean swStencil = mesaVis->stencilBits > 0 &&
-         mesaVis->depthBits != 24;
-      struct gl_framebuffer *fb = _mesa_create_framebuffer(mesaVis);
-
-      {
-         driRenderbuffer *frontRb
-            = driNewRenderbuffer(MESA_FORMAT_ARGB8888,
-                                 NULL,
-                                 screen->cpp,
-                                 screen->frontOffset, screen->frontPitch,
-                                 driDrawPriv);
-         r128SetSpanFunctions(frontRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_FRONT_LEFT, &frontRb->Base);
-      }
-
-      if (mesaVis->doubleBufferMode) {
-         driRenderbuffer *backRb
-            = driNewRenderbuffer(MESA_FORMAT_ARGB8888,
-                                 NULL,
-                                 screen->cpp,
-                                 screen->backOffset, screen->backPitch,
-                                 driDrawPriv);
-         r128SetSpanFunctions(backRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_BACK_LEFT, &backRb->Base);
-      }
-
-      if (mesaVis->depthBits == 16) {
-         driRenderbuffer *depthRb
-            = driNewRenderbuffer(MESA_FORMAT_Z16,
-                                 NULL,
-                                 screen->cpp,
-                                 screen->depthOffset, screen->depthPitch,
-                                 driDrawPriv);
-         r128SetSpanFunctions(depthRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-      }
-      else if (mesaVis->depthBits == 24) {
-         driRenderbuffer *depthRb
-            = driNewRenderbuffer(MESA_FORMAT_S8_Z24,
-                                 NULL,
-                                 screen->cpp,
-                                 screen->depthOffset, screen->depthPitch,
-                                 driDrawPriv);
-         r128SetSpanFunctions(depthRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-      }
-
-      if (mesaVis->stencilBits > 0 && !swStencil) {
-         driRenderbuffer *stencilRb
-            = driNewRenderbuffer(MESA_FORMAT_S8,
-                                 NULL,
-                                 screen->cpp,
-                                 screen->depthOffset, screen->depthPitch,
-                                 driDrawPriv);
-         r128SetSpanFunctions(stencilRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_STENCIL, &stencilRb->Base);
-      }
-
-      _mesa_add_soft_renderbuffers(fb,
-                                   GL_FALSE, /* color */
-                                   swDepth,
-                                   swStencil,
-                                   swAccum,
-                                   swAlpha,
-                                   GL_FALSE /* aux */);
-      driDrawPriv->driverPrivate = (void *) fb;
-
-      return (driDrawPriv->driverPrivate != NULL);
-   }
-}
-
-
-static void
-r128DestroyBuffer(__DRIdrawable *driDrawPriv)
-{
-   _mesa_reference_framebuffer((struct gl_framebuffer **)(&(driDrawPriv->driverPrivate)), NULL);
-}
-
-
-/* Copy the back color buffer to the front color buffer */
-static void
-r128SwapBuffers(__DRIdrawable *dPriv)
-{
-   if (dPriv->driContextPriv && dPriv->driContextPriv->driverPrivate) {
-      r128ContextPtr rmesa;
-      struct gl_context *ctx;
-      rmesa = (r128ContextPtr) dPriv->driContextPriv->driverPrivate;
-      ctx = rmesa->glCtx;
-      if (ctx->Visual.doubleBufferMode) {
-         _mesa_notifySwapBuffers( ctx );  /* flush pending rendering comands */
-         if ( rmesa->doPageFlip ) {
-            r128PageFlip( dPriv );
-         }
-         else {
-            r128CopyBuffer( dPriv );
-         }
-      }
-   }
-   else {
-      /* XXX this shouldn't be an error but we can't handle it for now */
-      _mesa_problem(NULL, "%s: drawable has no context!", __FUNCTION__);
-   }
-}
-
-
-/* Initialize the driver specific screen private data.
- */
-static GLboolean
-r128InitDriver( __DRIscreen *sPriv )
-{
-   sPriv->private = (void *) r128CreateScreen( sPriv );
-
-   if ( !sPriv->private ) {
-      r128DestroyScreen( sPriv );
-      return GL_FALSE;
-   }
-
-   return GL_TRUE;
-}
-
-static const __DRIconfig **
-r128FillInModes( __DRIscreen *psp,
-		 unsigned pixel_bits, unsigned depth_bits,
-		 unsigned stencil_bits, GLboolean have_back_buffer )
-{
-    __DRIconfig **configs;
-    struct gl_config * m;
-    unsigned depth_buffer_factor;
-    unsigned back_buffer_factor;
-    GLenum fb_format;
-    GLenum fb_type;
-    int i;
-
-    /* Right now GLX_SWAP_COPY_OML isn't supported, but it would be easy
-     * enough to add support.  Basically, if a context is created with an
-     * fbconfig where the swap method is GLX_SWAP_COPY_OML, pageflipping
-     * will never be used.
-     */
-    static const GLenum back_buffer_modes[] = {
-	GLX_NONE, GLX_SWAP_UNDEFINED_OML /*, GLX_SWAP_COPY_OML */
-    };
-
-    uint8_t depth_bits_array[2];
-    uint8_t stencil_bits_array[2];
-    uint8_t msaa_samples_array[1];
-
-    depth_bits_array[0] = depth_bits;
-    depth_bits_array[1] = depth_bits;
-    
-    /* Just like with the accumulation buffer, always provide some modes
-     * with a stencil buffer.  It will be a sw fallback, but some apps won't
-     * care about that.
-     */
-    stencil_bits_array[0] = 0;
-    stencil_bits_array[1] = (stencil_bits == 0) ? 8 : stencil_bits;
-
-    msaa_samples_array[0] = 0;
-
-    depth_buffer_factor = ((depth_bits != 0) || (stencil_bits != 0)) ? 2 : 1;
-    back_buffer_factor  = (have_back_buffer) ? 2 : 1;
-
-    if ( pixel_bits == 16 ) {
-        fb_format = GL_RGB;
-        fb_type = GL_UNSIGNED_SHORT_5_6_5;
-    }
-    else {
-        fb_format = GL_BGR;
-        fb_type = GL_UNSIGNED_INT_8_8_8_8_REV;
-    }
-
-    configs = driCreateConfigs(fb_format, fb_type,
-                               depth_bits_array, stencil_bits_array,
-                               depth_buffer_factor, back_buffer_modes,
-                               back_buffer_factor,
-                               msaa_samples_array, 1, GL_TRUE);
-    if (configs == NULL) {
-        fprintf(stderr, "[%s:%u] Error creating FBConfig!\n", __func__,
-                __LINE__);
-        return NULL;
-    }
-
-    /* Mark the visual as slow if there are "fake" stencil bits.
-     */
-    for (i = 0; configs[i]; i++) {
-        m = &configs[i]->modes;
-        if ((m->stencilBits != 0) && (m->stencilBits != stencil_bits)) {
-            m->visualRating = GLX_SLOW_CONFIG;
-        }
-    }
-
-    return (const __DRIconfig **) configs;
+   free( r128Screen );
+   sPriv->driverPrivate = NULL;
 }
 
 
 /**
  * This is the driver specific part of the createNewScreen entry point.
- * 
- * \todo maybe fold this into intelInitDriver
  *
  * \return the struct gl_config supported by this driver
  */
 static const __DRIconfig **
-r128InitScreen(__DRIscreen *psp)
+r128InitScreen( __DRIscreen *sPriv )
 {
-   static const __DRIversion ddx_expected = { 4, 0, 0 };
-   static const __DRIversion dri_expected = { 4, 0, 0 };
-   static const __DRIversion drm_expected = { 2, 2, 0 };
-   R128DRIPtr dri_priv = (R128DRIPtr) psp->pDevPriv;
+   r128ScreenPtr r128Screen;
+   uint64_t value;
 
-   if ( ! driCheckDriDdxDrmVersions2( "Rage128",
-				      &psp->dri_version, & dri_expected,
-				      &psp->ddx_version, & ddx_expected,
-				      &psp->drm_version, & drm_expected ) )
+   r128Screen = calloc( 1, sizeof(*r128Screen) );
+   if ( !r128Screen )
       return NULL;
 
-   if (!r128InitDriver(psp))
-       return NULL;
+   r128Screen->driScreen = sPriv;
+   sPriv->driverPrivate = r128Screen;
 
-   return r128FillInModes( psp,
-			   dri_priv->bpp,
-			   (dri_priv->bpp == 16) ? 16 : 24,
-			   (dri_priv->bpp == 16) ? 0  : 8,
-			   (dri_priv->backOffset != dri_priv->depthOffset) );
+   if ( r128GetParam( sPriv->fd, R128_PARAM_CHIP_ID, &value ) ) {
+      fprintf( stderr, "r128: kernel driver without DRI2 support\n" );
+      goto fail;
+   }
+   r128Screen->chipset = value;
+
+   if ( r128GetParam( sPriv->fd, R128_PARAM_FAMILY, &value ) )
+      goto fail;
+   r128Screen->family = value;
+
+   if ( r128GetParam( sPriv->fd, R128_PARAM_VRAM_SIZE,
+		      &r128Screen->vram_size ) ||
+	r128GetParam( sPriv->fd, R128_PARAM_VERTEX_MAX, &value ) )
+      goto fail;
+   r128Screen->vertex_max = value & ~3;
+
+   if ( r128GetParam( sPriv->fd, R128_PARAM_GART_SIZE, &value ) == 0 )
+      r128Screen->gart_size = value;
+
+   if ( r128GetParam( sPriv->fd, R128_PARAM_APERTURE_SWAP, &value ) == 0 )
+      r128Screen->aperture_swap = value;
+
+   if ( r128GetParam( sPriv->fd, R128_PARAM_IS_AGP, &value ) == 0 )
+      r128Screen->is_agp = value;
+
+   if ( !r128_bo_manager_init( &r128Screen->bom, sPriv->fd ) )
+      goto fail;
+
+   driParseOptionInfo( &r128Screen->optionCache, r128_driconf,
+		       ARRAY_SIZE(r128_driconf) );
+
+   sPriv->extensions = r128ScreenExtensions;
+   sPriv->max_gl_compat_version = 13;
+
+   return r128FillInModes();
+
+fail:
+   free( r128Screen );
+   sPriv->driverPrivate = NULL;
+   return NULL;
 }
 
-const struct __DriverAPIRec driDriverAPI = {
+
+/* Create the Mesa framebuffer and renderbuffers for a given drawable.
+ */
+static GLboolean
+r128CreateBuffer( __DRIscreen *driScrnPriv,
+		  __DRIdrawable *driDrawPriv,
+		  const struct gl_config *mesaVis,
+		  GLboolean isPixmap )
+{
+   const GLboolean swStencil = mesaVis->stencilBits > 0 &&
+			       mesaVis->depthBits != 24;
+   struct r128_framebuffer *rfb;
+   mesa_format rgbFormat;
+
+   if (isPixmap)
+      return GL_FALSE; /* not implemented */
+
+   rfb = CALLOC_STRUCT( r128_framebuffer );
+   if (!rfb)
+      return GL_FALSE;
+
+   _mesa_initialize_window_framebuffer( &rfb->base, mesaVis );
+
+   rgbFormat = (mesaVis->redBits == 5) ? MESA_FORMAT_B5G6R5_UNORM
+				       : MESA_FORMAT_B8G8R8A8_UNORM;
+
+   rfb->color_rb[0] = r128_create_renderbuffer( rgbFormat, driDrawPriv );
+   _mesa_attach_and_own_rb( &rfb->base, BUFFER_FRONT_LEFT,
+			    &rfb->color_rb[0]->base.Base );
+
+   if (mesaVis->doubleBufferMode) {
+      rfb->color_rb[1] = r128_create_renderbuffer( rgbFormat, driDrawPriv );
+      _mesa_attach_and_own_rb( &rfb->base, BUFFER_BACK_LEFT,
+			       &rfb->color_rb[1]->base.Base );
+   }
+
+   /* The depth buffer is allocated by the driver, the 24-bit depth
+    * buffer holds the stencil bits in the top byte
+    */
+   if (mesaVis->depthBits == 24) {
+      rfb->depth_rb = r128_create_renderbuffer( MESA_FORMAT_Z24_UNORM_S8_UINT,
+						driDrawPriv );
+      _mesa_attach_and_own_rb( &rfb->base, BUFFER_DEPTH,
+			       &rfb->depth_rb->base.Base );
+      if (mesaVis->stencilBits)
+	 _mesa_attach_and_reference_rb( &rfb->base, BUFFER_STENCIL,
+					&rfb->depth_rb->base.Base );
+   } else if (mesaVis->depthBits == 16) {
+      rfb->depth_rb = r128_create_renderbuffer( MESA_FORMAT_Z_UNORM16,
+						driDrawPriv );
+      _mesa_attach_and_own_rb( &rfb->base, BUFFER_DEPTH,
+			       &rfb->depth_rb->base.Base );
+   }
+
+   _swrast_add_soft_renderbuffers( &rfb->base,
+				   GL_FALSE, /* color */
+				   GL_FALSE, /* depth */
+				   swStencil,
+				   mesaVis->accumRedBits > 0,
+				   GL_FALSE /* alpha */ );
+
+   driDrawPriv->driverPrivate = rfb;
+   return GL_TRUE;
+}
+
+
+static void
+r128DestroyBuffer( __DRIdrawable *driDrawPriv )
+{
+   _mesa_reference_framebuffer((struct gl_framebuffer **)(&(driDrawPriv->driverPrivate)), NULL);
+}
+
+
+static const struct __DriverAPIRec r128_driver_api = {
    .InitScreen      = r128InitScreen,
    .DestroyScreen   = r128DestroyScreen,
    .CreateContext   = r128CreateContext,
    .DestroyContext  = r128DestroyContext,
    .CreateBuffer    = r128CreateBuffer,
    .DestroyBuffer   = r128DestroyBuffer,
-   .SwapBuffers     = r128SwapBuffers,
    .MakeCurrent     = r128MakeCurrent,
    .UnbindContext   = r128UnbindContext,
-   .GetSwapInfo     = NULL,
-   .GetDrawableMSC  = driDrawableGetMSC32,
-   .WaitForMSC      = driWaitForMSC32,
-   .WaitForSBC      = NULL,
-   .SwapBuffersMSC  = NULL
+};
+
+static const struct __DRIDriverVtableExtensionRec r128_vtable = {
+   .base = { __DRI_DRIVER_VTABLE, 1 },
+   .vtable = &r128_driver_api,
 };
 
 /* This is the table of extensions that the loader will dlsym() for. */
-PUBLIC const __DRIextension *__driDriverExtensions[] = {
+static const __DRIextension *r128_driver_extensions[] = {
     &driCoreExtension.base,
-    &driLegacyExtension.base,
+    &driDRI2Extension.base,
+    &r128_config_options.base,
+    &r128_vtable.base,
     NULL
 };
+
+PUBLIC const __DRIextension **__driDriverGetExtensions_r128(void)
+{
+   globalDriverAPI = &r128_driver_api;
+
+   return r128_driver_extensions;
+}

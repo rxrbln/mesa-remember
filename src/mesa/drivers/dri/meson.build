@@ -79,6 +79,11 @@ if with_dri_i810
   _dri_drivers += libi810
   _dri_link += 'i810_dri.so'
 endif
+if with_dri_r128
+  subdir('r128')
+  _dri_drivers += libr128
+  _dri_link += 'r128_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

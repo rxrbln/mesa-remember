@@ -2,6 +2,7 @@
 
 Copyright 1999, 2000 ATI Technologies Inc. and Precision Insight, Inc.,
                                                Cedar Park, Texas.
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -34,6 +35,8 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #ifndef __R128_DD_H__
 #define __R128_DD_H__
+
+#include "main/dd.h"
 
 extern void r128InitDriverFuncs( struct dd_function_table *functions );
 

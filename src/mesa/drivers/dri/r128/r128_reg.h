@@ -2,6 +2,7 @@
  * Copyright 1999, 2000 ATI Technologies Inc., Markham, Ontario,
  *                      Precision Insight, Inc., Cedar Park, Texas, and
  *                      VA Linux Systems Inc., Fremont, California.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -1169,21 +1170,22 @@
 #       define R128_TEX_CLAMP_T_MASK           (3  << 11)
 #       define R128_TEX_WRAP_T                 (1  << 13)
 #       define R128_TEX_PERSPECTIVE_DISABLE    (1  << 14)
-#       define R128_DATATYPE_VQ                (0  << 16)
-#       define R128_DATATYPE_CI4               (1  << 16)
-#       define R128_DATATYPE_CI8               (2  << 16)
-#       define R128_DATATYPE_ARGB1555          (3  << 16)
-#       define R128_DATATYPE_RGB565            (4  << 16)
-#       define R128_DATATYPE_RGB888            (5  << 16)
-#       define R128_DATATYPE_ARGB8888          (6  << 16)
-#       define R128_DATATYPE_RGB332            (7  << 16)
-#       define R128_DATATYPE_Y8                (8  << 16)
-#       define R128_DATATYPE_RGB8              (9  << 16)
-#       define R128_DATATYPE_CI16              (10 << 16)
-#       define R128_DATATYPE_YVYU422           (11 << 16)
-#       define R128_DATATYPE_VYUY422           (12 << 16)
-#       define R128_DATATYPE_AYUV444           (14 << 16)
-#       define R128_DATATYPE_ARGB4444          (15 << 16)
+#       define R128_TEX_DATATYPE_VQ                (0  << 16)
+#       define R128_TEX_DATATYPE_CI4               (1  << 16)
+#       define R128_TEX_DATATYPE_CI8               (2  << 16)
+#       define R128_TEX_DATATYPE_ARGB1555          (3  << 16)
+#       define R128_TEX_DATATYPE_RGB565            (4  << 16)
+#       define R128_TEX_DATATYPE_RGB888            (5  << 16)
+#       define R128_TEX_DATATYPE_ARGB8888          (6  << 16)
+#       define R128_TEX_DATATYPE_RGB332            (7  << 16)
+#       define R128_TEX_DATATYPE_Y8                (8  << 16)
+#       define R128_TEX_DATATYPE_RGB8              (9  << 16)
+#       define R128_TEX_DATATYPE_CI16              (10 << 16)
+#       define R128_TEX_DATATYPE_YVYU422           (11 << 16)
+#       define R128_TEX_DATATYPE_VYUY422           (12 << 16)
+#       define R128_TEX_DATATYPE_AYUV444           (14 << 16)
+#       define R128_TEX_DATATYPE_ARGB4444          (15 << 16)
+#       define R128_TEX_DATATYPE_MASK              (15 << 16)
 #       define R128_PALLETE_EITHER             (0  << 20)
 #       define R128_PALLETE_1                  (1  << 20)
 #       define R128_PALLETE_2                  (2  << 20)

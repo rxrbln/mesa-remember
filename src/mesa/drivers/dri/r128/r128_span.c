@@ -2,6 +2,7 @@
 
 Copyright 1999, 2000 ATI Technologies Inc. and Precision Insight, Inc.,
                                                Cedar Park, Texas.
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -33,417 +34,208 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
  *
  */
 
+#include <stdlib.h>
+
+#include "main/mtypes.h"
+#include "main/formats.h"
+#include "main/renderbuffer.h"
+#include "main/fbobject.h"
+#include "main/framebuffer.h"
+#include "swrast/swrast.h"
+#include "swrast/s_context.h"
+#include "swrast/s_renderbuffer.h"
+#include "util/u_memory.h"
+
 #include "r128_context.h"
 #include "r128_ioctl.h"
 #include "r128_span.h"
+#include "r128_swap.h"
 
-#include "swrast/swrast.h"
-
-#define DBG 0
-
-#define HAVE_HW_DEPTH_SPANS	1
-#define HAVE_HW_DEPTH_PIXELS	1
-#define HAVE_HW_STENCIL_SPANS	1
-#define HAVE_HW_STENCIL_PIXELS	1
-
-#define LOCAL_VARS							\
-   r128ContextPtr rmesa = R128_CONTEXT(ctx);				\
-   __DRIscreen *sPriv = rmesa->driScreen;			\
-   __DRIdrawable *dPriv = rmesa->driDrawable;			\
-   driRenderbuffer *drb = (driRenderbuffer *) rb;			\
-   GLuint height = dPriv->h;						\
-   GLuint p;								\
-   (void) p;
-
-#define LOCAL_DEPTH_VARS						\
-   r128ContextPtr rmesa = R128_CONTEXT(ctx);				\
-   r128ScreenPtr r128scrn = rmesa->r128Screen;				\
-   __DRIscreen *sPriv = rmesa->driScreen;			\
-   __DRIdrawable *dPriv = rmesa->driDrawable;			\
-   GLuint height = dPriv->h;						\
-   (void) r128scrn; (void) sPriv; (void) height
-
-#define LOCAL_STENCIL_VARS	LOCAL_DEPTH_VARS
-
-#define Y_FLIP( _y )		(height - _y - 1)
-
-#define HW_LOCK()
-
-#define HW_UNLOCK()
+#define R128_RB_CLASS 0x72313238	/* "r128" */
 
 
+static void
+r128DeleteRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
+{
+   free( r128_renderbuffer(rb)->map_buffer );
+   r128_bo_reference( &r128_renderbuffer(rb)->bo, NULL );
+   _mesa_delete_renderbuffer( ctx, rb );
+}
 
-/* ================================================================
- * Color buffer
+/* Window renderbuffers are sized by the window system, see
+ * r128_update_renderbuffers.
  */
+static GLboolean
+r128AllocWindowStorage( struct gl_context *ctx, struct gl_renderbuffer *rb,
+		       GLenum internalFormat, GLuint width, GLuint height )
+{
+   rb->Width = width;
+   rb->Height = height;
+   rb->InternalFormat = internalFormat;
+   return GL_TRUE;
+}
 
-/* 16 bit, RGB565 color spanline and pixel functions
- */
-#define SPANTMP_PIXEL_FMT GL_RGB
-#define SPANTMP_PIXEL_TYPE GL_UNSIGNED_SHORT_5_6_5
+struct r128_renderbuffer *
+r128_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv )
+{
+   struct r128_renderbuffer *rrb = CALLOC_STRUCT( r128_renderbuffer );
+   struct gl_renderbuffer *rb;
 
-#define TAG(x)    r128##x##_RGB565
-#define TAG2(x,y) r128##x##_RGB565##y
-#define GET_PTR(X,Y) (sPriv->pFB + drb->flippedOffset		\
-     + ((dPriv->y + (Y)) * drb->flippedPitch + (dPriv->x + (X))) * drb->cpp)
-#include "spantmp2.h"
+   if (!rrb)
+      return NULL;
 
+   rb = &rrb->base.Base;
+   _mesa_init_renderbuffer( rb, 0 );
+   rb->ClassID = R128_RB_CLASS;
+   rb->Format = format;
+   rb->_BaseFormat = _mesa_get_format_base_format( format );
+   rb->InternalFormat = _mesa_get_format_base_format( format );
+   rb->Delete = r128DeleteRenderbuffer;
+   rb->AllocStorage = r128AllocWindowStorage;
 
-/* 32 bit, ARGB8888 color spanline and pixel functions
- */
-#define SPANTMP_PIXEL_FMT GL_BGRA
-#define SPANTMP_PIXEL_TYPE GL_UNSIGNED_INT_8_8_8_8_REV
+   rrb->cpp = _mesa_get_format_bytes( format );
+   rrb->dPriv = driDrawPriv;
+   return rrb;
+}
 
-#define TAG(x)    r128##x##_ARGB8888
-#define TAG2(x,y) r128##x##_ARGB8888##y
-#define GET_PTR(X,Y) (sPriv->pFB + drb->flippedOffset		\
-     + ((dPriv->y + (Y)) * drb->flippedPitch + (dPriv->x + (X))) * drb->cpp)
-#include "spantmp2.h"
+static void
+r128MapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
+		    GLuint x, GLuint y, GLuint w, GLuint h,
+		    GLbitfield mode, GLubyte **out_map, GLint *out_stride,
+		    bool flip_y )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   struct r128_renderbuffer *rrb = r128_renderbuffer(rb);
+   GLubyte *map;
+   GLint stride;
 
-/* Idling in the depth/stencil span functions:
- * For writes, the kernel reads from the given user-space buffer at dispatch
- * time, and then writes to the depth buffer asynchronously.
- * For reads, the kernel reads from the depth buffer and writes to the span
- * temporary asynchronously.
- * So, if we're going to read from the span temporary, we need to idle before
- * doing so.  But we don't need to idle after write, because the CPU won't
- * be accessing the destination, only the accelerator (through 3d rendering or
- * depth span reads)
- * However, due to interactions from pixel cache between 2d (what we do with
- * depth) and 3d (all other parts of the system), we idle at the begin and end
- * of a set of span operations, which should cover the pix cache issue.
- * Except, we still have major issues, as shown by no_rast=true glxgears, or
- * stencilwrap.
- */
+   if (rb->ClassID != R128_RB_CLASS) {
+      _swrast_map_soft_renderbuffer( ctx, rb, x, y, w, h, mode,
+				     out_map, out_stride, flip_y );
+      return;
+   }
 
-/* ================================================================
- * Depth buffer
- */
+   /* driver does not support GL_FRAMEBUFFER_FLIP_Y_MESA */
+   assert((rb->Name == 0) == flip_y);
 
-/* These functions require locking */
-#undef HW_LOCK
-#undef HW_UNLOCK
-#define HW_LOCK()    LOCK_HARDWARE(R128_CONTEXT(ctx));
-#define HW_UNLOCK()  UNLOCK_HARDWARE(R128_CONTEXT(ctx));
+   if (!rrb->bo) {
+      *out_map = NULL;
+      *out_stride = 0;
+      return;
+   }
 
-/* 16-bit depth buffer functions
- */
-#define VALUE_TYPE GLushort
+   r128WaitRenderbuffer( rmesa, rrb, mode );
 
-#define WRITE_DEPTH_SPAN()						\
-do {									\
-   r128WriteDepthSpanLocked( rmesa, n,					\
-			     x + dPriv->x,				\
-			     y + dPriv->y,				\
-			     (const GLuint *) depth, mask );            \
-} while (0)
+   map = r128_bo_map( rrb->bo );
+   if (!map) {
+      *out_map = NULL;
+      *out_stride = 0;
+      return;
+   }
 
-#define WRITE_DEPTH_PIXELS()						\
-do {									\
-   GLint ox[MAX_WIDTH];							\
-   GLint oy[MAX_WIDTH];							\
-   for ( i = 0 ; i < n ; i++ ) {					\
-      ox[i] = x[i] + dPriv->x;						\
-      oy[i] = Y_FLIP( y[i] ) + dPriv->y;				\
-   }									\
-   r128WriteDepthPixelsLocked( rmesa, n, ox, oy, (const GLuint *) depth, mask ); \
-} while (0)
+   stride = rrb->pitch;
 
-#define READ_DEPTH_SPAN()						\
-do {									\
-   GLushort *buf = (GLushort *)((GLubyte *)sPriv->pFB +			\
-				r128scrn->spanOffset);			\
-   GLint i;								\
-									\
-   r128ReadDepthSpanLocked( rmesa, n,					\
-			    x + dPriv->x,				\
-			    y + dPriv->y );				\
-   r128WaitForIdleLocked( rmesa );					\
-									\
-   for ( i = 0 ; i < n ; i++ ) {					\
-      depth[i] = buf[i];						\
-   }									\
-} while (0)
+   /* Map a converted copy of the rows if the byte order differs */
+   if (r128_swap_needed( rrb->cpp, rmesa->r128Screen->aperture_swap )) {
+      const GLuint row = (rb->Name == 0) ? rb->Height - y - h : y;
 
-#define READ_DEPTH_PIXELS()						\
-do {									\
-   GLushort *buf = (GLushort *)((GLubyte *)sPriv->pFB +			\
-				r128scrn->spanOffset);			\
-   GLint i, remaining = n;						\
-									\
-   while ( remaining > 0 ) {						\
-      GLint ox[128];							\
-      GLint oy[128];							\
-      GLint count;							\
-									\
-      if ( remaining <= 128 ) {						\
-	 count = remaining;						\
-      } else {								\
-	 count = 128;							\
-      }									\
-      for ( i = 0 ; i < count ; i++ ) {					\
-	 ox[i] = x[i] + dPriv->x;					\
-	 oy[i] = Y_FLIP( y[i] ) + dPriv->y;				\
-      }									\
-									\
-      r128ReadDepthPixelsLocked( rmesa, count, ox, oy );		\
-      r128WaitForIdleLocked( rmesa );					\
-									\
-      for ( i = 0 ; i < count ; i++ ) {					\
-	 depth[i] = buf[i];						\
-      }									\
-      depth += count;							\
-      x += count;							\
-      y += count;							\
-      remaining -= count;						\
-   }									\
-} while (0)
+      rrb->map_buffer = malloc( (size_t) h * stride );
+      if (!rrb->map_buffer) {
+	 *out_map = NULL;
+	 *out_stride = 0;
+	 return;
+      }
+      r128_copy_swapped( rrb->map_buffer, map + (size_t) row * stride,
+			(size_t) h * stride, rrb->cpp,
+			rmesa->r128Screen->aperture_swap );
+      rrb->map_mode = mode;
+      rrb->map_row = row;
+      rrb->map_rows = h;
 
-#define TAG(x) r128##x##_z16
-#include "depthtmp.h"
+      map = rrb->map_buffer;
+      if (rb->Name == 0) {
+	 map += stride * (h - 1);
+	 stride = -stride;
+      }
+      *out_map = map + x * rrb->cpp;
+      *out_stride = stride;
+      return;
+   }
 
+   /* Window system buffers are stored top to bottom */
+   if (rb->Name == 0) {
+      map += stride * (rb->Height - 1);
+      stride = -stride;
+   }
 
-/* 24-bit depth, 8-bit stencil buffer functions
- */
-#define VALUE_TYPE GLuint
+   map += x * rrb->cpp;
+   map += (GLint) y * stride;
 
-#define WRITE_DEPTH_SPAN()						\
-do {									\
-   GLuint buf[n];							\
-   GLint i;								\
-   GLuint *readbuf = (GLuint *)((GLubyte *)sPriv->pFB +			\
-				r128scrn->spanOffset);			\
-   r128ReadDepthSpanLocked( rmesa, n,					\
-			    x + dPriv->x,				\
-			    y + dPriv->y );				\
-   r128WaitForIdleLocked( rmesa );					\
-   for ( i = 0 ; i < n ; i++ ) {					\
-      buf[i] = (readbuf[i] & 0xff000000) | (depth[i] & 0x00ffffff);	\
-   }									\
-   r128WriteDepthSpanLocked( rmesa, n,					\
-			     x + dPriv->x,				\
-			     y + dPriv->y,				\
-			     buf, mask );				\
-} while (0)
+   *out_map = map;
+   *out_stride = stride;
+}
 
-#define WRITE_DEPTH_PIXELS()						\
-do {									\
-   GLuint buf[n];							\
-   GLint ox[MAX_WIDTH];							\
-   GLint oy[MAX_WIDTH];							\
-   GLuint *readbuf = (GLuint *)((GLubyte *)sPriv->pFB +			\
-				r128scrn->spanOffset);			\
-   for ( i = 0 ; i < n ; i++ ) {					\
-      ox[i] = x[i] + dPriv->x;						\
-      oy[i] = Y_FLIP( y[i] ) + dPriv->y;				\
-   }									\
-   r128ReadDepthPixelsLocked( rmesa, n, ox, oy );			\
-   r128WaitForIdleLocked( rmesa );					\
-   for ( i = 0 ; i < n ; i++ ) {					\
-      buf[i] = (readbuf[i] & 0xff000000) | (depth[i] & 0x00ffffff);	\
-   }									\
-   r128WriteDepthPixelsLocked( rmesa, n, ox, oy, buf, mask );		\
-} while (0)
+static void
+r128UnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   struct r128_renderbuffer *rrb = r128_renderbuffer(rb);
 
-#define READ_DEPTH_SPAN()						\
-do {									\
-   GLuint *buf = (GLuint *)((GLubyte *)sPriv->pFB +			\
-			    r128scrn->spanOffset);			\
-   GLint i;								\
-									\
-   /*if (n >= 128) fprintf(stderr, "Large number of pixels: %d\n", n);*/	\
-   r128ReadDepthSpanLocked( rmesa, n,					\
-			    x + dPriv->x,				\
-			    y + dPriv->y );				\
-   r128WaitForIdleLocked( rmesa );					\
-									\
-   for ( i = 0 ; i < n ; i++ ) {					\
-      depth[i] = buf[i] & 0x00ffffff;					\
-   }									\
-} while (0)
+   if (rb->ClassID != R128_RB_CLASS) {
+      _swrast_unmap_soft_renderbuffer( ctx, rb );
+      return;
+   }
 
-#define READ_DEPTH_PIXELS()						\
-do {									\
-   GLuint *buf = (GLuint *)((GLubyte *)sPriv->pFB +			\
-			    r128scrn->spanOffset);			\
-   GLint i, remaining = n;						\
-									\
-   while ( remaining > 0 ) {						\
-      GLint ox[128];							\
-      GLint oy[128];							\
-      GLint count;							\
-									\
-      if ( remaining <= 128 ) {						\
-	 count = remaining;						\
-      } else {								\
-	 count = 128;							\
-      }									\
-      for ( i = 0 ; i < count ; i++ ) {					\
-	 ox[i] = x[i] + dPriv->x;					\
-	 oy[i] = Y_FLIP( y[i] ) + dPriv->y;				\
-      }									\
-									\
-      r128ReadDepthPixelsLocked( rmesa, count, ox, oy );		\
-      r128WaitForIdleLocked( rmesa );					\
-									\
-      for ( i = 0 ; i < count ; i++ ) {					\
-	 depth[i] = buf[i] & 0x00ffffff;				\
-      }									\
-      depth += count;							\
-      x += count;							\
-      y += count;							\
-      remaining -= count;						\
-   }									\
-} while (0)
+   if (!rrb->map_buffer)
+      return;
 
-#define TAG(x) r128##x##_z24_s8
-#include "depthtmp.h"
+   if (rrb->map_mode & GL_MAP_WRITE_BIT) {
+      GLubyte *map = r128_bo_map( rrb->bo );
 
+      if (map)
+	 r128_copy_swapped( map + (size_t) rrb->map_row * rrb->pitch,
+			   rrb->map_buffer, (size_t) rrb->map_rows * rrb->pitch,
+			   rrb->cpp, rmesa->r128Screen->aperture_swap );
+   }
 
+   free( rrb->map_buffer );
+   rrb->map_buffer = NULL;
+}
 
-/* ================================================================
- * Stencil buffer
- */
-
-/* 24 bit depth, 8 bit stencil depthbuffer functions
- */
-#define WRITE_STENCIL_SPAN()						\
-do {									\
-   GLuint buf[n];							\
-   GLint i;								\
-   GLuint *readbuf = (GLuint *)((GLubyte *)sPriv->pFB +			\
-				r128scrn->spanOffset);			\
-   r128ReadDepthSpanLocked( rmesa, n,					\
-			    x + dPriv->x,				\
-			    y + dPriv->y );				\
-   r128WaitForIdleLocked( rmesa );					\
-   for ( i = 0 ; i < n ; i++ ) {					\
-      buf[i] = (readbuf[i] & 0x00ffffff) | (stencil[i] << 24);		\
-   }									\
-   r128WriteDepthSpanLocked( rmesa, n,					\
-			     x + dPriv->x,				\
-			     y + dPriv->y,				\
-			     buf, mask );				\
-} while (0)
-
-#define WRITE_STENCIL_PIXELS()						\
-do {									\
-   GLuint buf[n];							\
-   GLint ox[MAX_WIDTH];							\
-   GLint oy[MAX_WIDTH];							\
-   GLuint *readbuf = (GLuint *)((GLubyte *)sPriv->pFB +			\
-				r128scrn->spanOffset);			\
-   for ( i = 0 ; i < n ; i++ ) {					\
-      ox[i] = x[i] + dPriv->x;						\
-      oy[i] = Y_FLIP( y[i] ) + dPriv->y;				\
-   }									\
-   r128ReadDepthPixelsLocked( rmesa, n, ox, oy );			\
-   r128WaitForIdleLocked( rmesa );					\
-   for ( i = 0 ; i < n ; i++ ) {					\
-      buf[i] = (readbuf[i] & 0x00ffffff) | (stencil[i] << 24);		\
-   }									\
-   r128WriteDepthPixelsLocked( rmesa, n, ox, oy, buf, mask );		\
-} while (0)
-
-#define READ_STENCIL_SPAN()						\
-do {									\
-   GLuint *buf = (GLuint *)((GLubyte *)sPriv->pFB +			\
-			    r128scrn->spanOffset);			\
-   GLint i;								\
-									\
-   /*if (n >= 128) fprintf(stderr, "Large number of pixels: %d\n", n);*/	\
-   r128ReadDepthSpanLocked( rmesa, n,					\
-			    x + dPriv->x,				\
-			    y + dPriv->y );				\
-   r128WaitForIdleLocked( rmesa );					\
-									\
-   for ( i = 0 ; i < n ; i++ ) {					\
-      stencil[i] = (buf[i] & 0xff000000) >> 24;				\
-   }									\
-} while (0)
-
-#define READ_STENCIL_PIXELS()						\
-do {									\
-   GLuint *buf = (GLuint *)((GLubyte *)sPriv->pFB +			\
-			    r128scrn->spanOffset);			\
-   GLint i, remaining = n;						\
-									\
-   while ( remaining > 0 ) {						\
-      GLint ox[128];							\
-      GLint oy[128];							\
-      GLint count;							\
-									\
-      if ( remaining <= 128 ) {						\
-	 count = remaining;						\
-      } else {								\
-	 count = 128;							\
-      }									\
-      for ( i = 0 ; i < count ; i++ ) {					\
-	 ox[i] = x[i] + dPriv->x;					\
-	 oy[i] = Y_FLIP( y[i] ) + dPriv->y;				\
-      }									\
-									\
-      r128ReadDepthPixelsLocked( rmesa, count, ox, oy );		\
-      r128WaitForIdleLocked( rmesa );					\
-									\
-      for ( i = 0 ; i < count ; i++ ) {					\
-	 stencil[i] = (buf[i] & 0xff000000) >> 24;			\
-      }									\
-      stencil += count;							\
-      x += count;							\
-      y += count;							\
-      remaining -= count;						\
-   }									\
-} while (0)
-
-#define TAG(x) radeon##x##_z24_s8
-#include "stenciltmp.h"
 
 static void
 r128SpanRenderStart( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   FLUSH_BATCH(rmesa);
-   LOCK_HARDWARE(rmesa);
-   r128WaitForIdleLocked( rmesa );
+
+   r128FlushCmdBuf( rmesa );
+   _swrast_span_render_start( ctx );
 }
 
 static void
 r128SpanRenderFinish( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
+
    _swrast_flush( ctx );
-   r128WaitForIdleLocked( rmesa );
-   UNLOCK_HARDWARE( rmesa );
+   _swrast_span_render_finish( ctx );
+
+   if (_mesa_is_winsys_fbo(ctx->DrawBuffer) &&
+       _mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+      rmesa->front_buffer_dirty = GL_TRUE;
+}
+
+
+void r128InitRenderbufferFuncs( struct dd_function_table *functions )
+{
+   functions->MapRenderbuffer = r128MapRenderbuffer;
+   functions->UnmapRenderbuffer = r128UnmapRenderbuffer;
 }
 
 void r128DDInitSpanFuncs( struct gl_context *ctx )
 {
    struct swrast_device_driver *swdd = _swrast_GetDeviceDriverReference(ctx);
-   swdd->SpanRenderStart	= r128SpanRenderStart;
-   swdd->SpanRenderFinish	= r128SpanRenderFinish;
-}
 
-
-/**
- * Plug in the Get/Put routines for the given driRenderbuffer.
- */
-void
-r128SetSpanFunctions(driRenderbuffer *drb, const struct gl_config *vis)
-{
-   if (drb->Base.Format == MESA_FORMAT_RGB565) {
-      r128InitPointers_RGB565(&drb->Base);
-   }
-   else if (drb->Base.Format == MESA_FORMAT_ARGB8888) {
-      r128InitPointers_ARGB8888(&drb->Base);
-   }
-   else if (drb->Base.Format == MESA_FORMAT_Z16) {
-      r128InitDepthPointers_z16(&drb->Base);
-   }
-   else if (drb->Base.Format == MESA_FORMAT_S8_Z24) {
-      r128InitDepthPointers_z24_s8(&drb->Base);
-   }
-   else if (drb->Base.Format == MESA_FORMAT_S8) {
-      radeonInitStencilPointers_z24_s8(&drb->Base);
-   }
+   swdd->SpanRenderStart = r128SpanRenderStart;
+   swdd->SpanRenderFinish = r128SpanRenderFinish;
 }

@@ -2,6 +2,7 @@
 
 Copyright 1999, 2000 ATI Technologies Inc. and Precision Insight, Inc.,
                                                Cedar Park, Texas.
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -35,11 +36,11 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #ifndef __R128_SPAN_H__
 #define __R128_SPAN_H__
 
-#include "drirenderbuffer.h"
+#include "r128_context.h"
 
 extern void r128DDInitSpanFuncs( struct gl_context *ctx );
-
-extern void
-r128SetSpanFunctions(driRenderbuffer *rb, const struct gl_config *vis);
+extern void r128InitRenderbufferFuncs( struct dd_function_table *functions );
+extern struct r128_renderbuffer *
+r128_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv );
 
 #endif

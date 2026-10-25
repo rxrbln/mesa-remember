@@ -2,6 +2,7 @@
 
 Copyright 1999, 2000 ATI Technologies Inc. and Precision Insight, Inc.,
                                                Cedar Park, Texas.
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -40,9 +41,11 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 extern void r128DDInitState( r128ContextPtr rmesa );
 extern void r128DDInitStateFuncs( struct gl_context *ctx );
 
-extern void r128DDUpdateState( struct gl_context *ctx );
 extern void r128DDUpdateHWState( struct gl_context *ctx );
+extern void r128DDValidateState( struct gl_context *ctx );
+extern void r128UpdateDrawBuffer( struct gl_context *ctx );
+extern void r128CalcViewport( struct gl_context *ctx );
 
-extern void r128EmitHwStateLocked( r128ContextPtr rmesa );
+extern GLboolean r128EmitHwState( r128ContextPtr rmesa, unsigned ndw );
 
 #endif

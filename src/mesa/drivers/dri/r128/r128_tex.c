@@ -2,6 +2,7 @@
 
 Copyright 1999, 2000 ATI Technologies Inc. and Precision Insight, Inc.,
                                                Cedar Park, Texas.
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -35,26 +36,23 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "r128_context.h"
 #include "r128_ioctl.h"
 #include "r128_tex.h"
-#include "r128_texobj.h"
 
-#include "main/simple_list.h"
 #include "main/enums.h"
+#include "main/mipmap.h"
+#include "main/samplerobj.h"
 #include "main/texstore.h"
 #include "main/teximage.h"
 #include "main/texobj.h"
-#include "main/imports.h"
+#include "main/texformat.h"
 #include "main/macros.h"
-
-#include "xmlpool.h"
-
-#define TEX_0	1
-#define TEX_1	2
+#include "swrast/swrast.h"
+#include "util/u_memory.h"
 
 
 /**
  * Set the texture wrap modes.  Currently \c GL_REPEAT, \c GL_CLAMP,
  * \c GL_CLAMP_TO_EDGE, and \c GL_MIRRORED_REPEAT are supported.
- * 
+ *
  * \param t Texture object whose wrap modes are to be set
  * \param swrap Wrap mode for the \a s texture coordinate
  * \param twrap Wrap mode for the \a t texture coordinate
@@ -65,6 +63,7 @@ static void r128SetTexWrap( r128TexObjPtr t, GLenum swrap, GLenum twrap )
 
    switch ( swrap ) {
    case GL_CLAMP:
+   case GL_CLAMP_TO_BORDER:
       t->setup.tex_cntl |= R128_TEX_CLAMP_S_BORDER_COLOR;
       break;
    case GL_CLAMP_TO_EDGE:
@@ -80,6 +79,7 @@ static void r128SetTexWrap( r128TexObjPtr t, GLenum swrap, GLenum twrap )
 
    switch ( twrap ) {
    case GL_CLAMP:
+   case GL_CLAMP_TO_BORDER:
       t->setup.tex_cntl |= R128_TEX_CLAMP_T_BORDER_COLOR;
       break;
    case GL_CLAMP_TO_EDGE:
@@ -139,42 +139,23 @@ static void r128SetTexBorderColor( r128TexObjPtr t, const GLfloat color[4] )
    t->setup.tex_border_color = r128PackColor( 4, c[0], c[1], c[2], c[3] );
 }
 
-
-static r128TexObjPtr r128AllocTexObj( struct gl_texture_object *texObj )
+/**
+ * Update the wrap, filter and border state from the sampler in effect for
+ * the texture unit.
+ */
+void r128SetTexSampler( r128TexObjPtr t,
+			const struct gl_sampler_object *samp )
 {
-   r128TexObjPtr t;
-
-   if ( R128_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s( %p )\n", __FUNCTION__, (void *) texObj );
-   }
-
-   t = (r128TexObjPtr) CALLOC_STRUCT( r128_tex_obj );
-   texObj->DriverData = t;
-   if ( t != NULL ) {
-
-      /* Initialize non-image-dependent parts of the state:
-       */
-      t->base.tObj = texObj;
-
-      /* FIXME Something here to set initial values for other parts of
-       * FIXME t->setup?
-       */
-  
-      make_empty_list( (driTextureObject *) t );
-
-      r128SetTexWrap( t, texObj->Sampler.WrapS, texObj->Sampler.WrapT );
-      r128SetTexFilter( t, texObj->Sampler.MinFilter, texObj->Sampler.MagFilter );
-      r128SetTexBorderColor( t, texObj->Sampler.BorderColor.f );
-   }
-
-   return t;
+   r128SetTexWrap( t, samp->Attrib.WrapS, samp->Attrib.WrapT );
+   r128SetTexFilter( t, samp->Attrib.MinFilter, samp->Attrib.MagFilter );
+   r128SetTexBorderColor( t, samp->Attrib.state.border_color.f );
 }
 
 
 /* Called by the _mesa_store_teximage[123]d() functions. */
-static gl_format
-r128ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
-                         GLenum format, GLenum type )
+static mesa_format
+r128ChooseTextureFormat( struct gl_context *ctx, GLenum target,
+			 GLint internalFormat, GLenum format, GLenum type )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
    const GLboolean do32bpt =
@@ -182,7 +163,6 @@ r128ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    const GLboolean force16bpt =
        ( rmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_FORCE_16 );
    (void) format;
-   (void) type;
 
    switch ( internalFormat ) {
    /* non-sized formats with alpha */
@@ -197,9 +177,9 @@ r128ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_RGBA:
    case GL_COMPRESSED_RGBA:
       if (do32bpt)
-         return _dri_texformat_argb8888;
+         return MESA_FORMAT_B8G8R8A8_UNORM;
       else
-         return _dri_texformat_argb4444;
+         return MESA_FORMAT_B4G4R4A4_UNORM;
 
    /* 16-bit formats with alpha */
    case GL_INTENSITY4:
@@ -207,7 +187,7 @@ r128ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_LUMINANCE4_ALPHA4:
    case GL_RGBA2:
    case GL_RGBA4:
-      return _dri_texformat_argb4444;
+      return MESA_FORMAT_B4G4R4A4_UNORM;
 
    /* 32-bit formats with alpha */
    case GL_INTENSITY8:
@@ -227,9 +207,9 @@ r128ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_RGBA12:
    case GL_RGBA16:
       if (!force16bpt)
-         return _dri_texformat_argb8888;
+         return MESA_FORMAT_B8G8R8A8_UNORM;
       else
-         return _dri_texformat_argb4444;
+         return MESA_FORMAT_B4G4R4A4_UNORM;
 
    /* non-sized formats without alpha */
    case 1:
@@ -239,16 +219,16 @@ r128ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_RGB:
    case GL_COMPRESSED_RGB:
       if (do32bpt)
-         return _dri_texformat_argb8888;
+         return MESA_FORMAT_B8G8R8A8_UNORM;
       else
-         return _dri_texformat_rgb565;
+         return MESA_FORMAT_B5G6R5_UNORM;
 
    /* 16-bit formats without alpha */
    case GL_LUMINANCE4:
    case GL_R3_G3_B2:
    case GL_RGB4:
    case GL_RGB5:
-      return _dri_texformat_rgb565;
+      return MESA_FORMAT_B5G6R5_UNORM;
 
    /* 32-bit formats without alpha */
    case GL_LUMINANCE8:
@@ -259,19 +239,9 @@ r128ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_RGB12:
    case GL_RGB16:
       if (!force16bpt)
-         return _dri_texformat_argb8888;
+         return MESA_FORMAT_B8G8R8A8_UNORM;
       else
-         return _dri_texformat_rgb565;
-
-   /* color-indexed formats */
-   case GL_COLOR_INDEX:
-   case GL_COLOR_INDEX1_EXT:
-   case GL_COLOR_INDEX2_EXT:
-   case GL_COLOR_INDEX4_EXT:
-   case GL_COLOR_INDEX8_EXT:
-   case GL_COLOR_INDEX12_EXT:
-   case GL_COLOR_INDEX16_EXT:
-      return _dri_texformat_ci8;
+         return MESA_FORMAT_B5G6R5_UNORM;
 
    case GL_YCBCR_MESA:
       if (type == GL_UNSIGNED_SHORT_8_8_APPLE ||
@@ -281,157 +251,36 @@ r128ChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
          return MESA_FORMAT_YCBCR_REV;
 
    default:
-      _mesa_problem( ctx, "unexpected format in %s", __FUNCTION__ );
-      return MESA_FORMAT_NONE;
+      return _mesa_choose_tex_format( ctx, target, internalFormat,
+				      format, type );
    }
 }
 
 
-static void r128TexImage1D( struct gl_context *ctx, GLenum target, GLint level,
-			    GLint internalFormat,
-			    GLint width, GLint border,
-			    GLenum format, GLenum type, const GLvoid *pixels,
-			    const struct gl_pixelstore_attrib *packing,
-			    struct gl_texture_object *texObj,
-			    struct gl_texture_image *texImage )
-{
-   driTextureObject * t = (driTextureObject *) texObj->DriverData;
-
-   if ( t ) {
-      driSwapOutTextureObject( t );
-   }
-   else {
-      t = (driTextureObject *) r128AllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexImage1D");
-         return;
-      }
-   }
-
-   /* Note, this will call r128ChooseTextureFormat */
-   _mesa_store_teximage1d( ctx, target, level, internalFormat,
-			   width, border, format, type,
-			   pixels, packing, texObj, texImage );
-
-   t->dirty_images[0] |= (1 << level);
-}
-
-
-static void r128TexSubImage1D( struct gl_context *ctx,
-			       GLenum target,
-			       GLint level,
-			       GLint xoffset,
-			       GLsizei width,
-			       GLenum format, GLenum type,
-			       const GLvoid *pixels,
-			       const struct gl_pixelstore_attrib *packing,
-			       struct gl_texture_object *texObj,
-			       struct gl_texture_image *texImage )
-{
-   driTextureObject * t = (driTextureObject *) texObj->DriverData;
-
-   assert( t ); /* this _should_ be true */
-   if ( t ) {
-      driSwapOutTextureObject( t );
-   }
-   else {
-      t = (driTextureObject *) r128AllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexSubImage1D");
-         return;
-      }
-   }
-
-   _mesa_store_texsubimage1d(ctx, target, level, xoffset, width,
-			     format, type, pixels, packing, texObj,
-			     texImage);
-
-   t->dirty_images[0] |= (1 << level);
-}
-
-
-static void r128TexImage2D( struct gl_context *ctx, GLenum target, GLint level,
-			    GLint internalFormat,
-			    GLint width, GLint height, GLint border,
-			    GLenum format, GLenum type, const GLvoid *pixels,
-			    const struct gl_pixelstore_attrib *packing,
-			    struct gl_texture_object *texObj,
-			    struct gl_texture_image *texImage )
-{
-   driTextureObject * t = (driTextureObject *) texObj->DriverData;
-
-   if ( t ) {
-      driSwapOutTextureObject( (driTextureObject *) t );
-   }
-   else {
-      t = (driTextureObject *) r128AllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexImage2D");
-         return;
-      }
-   }
-
-   /* Note, this will call r128ChooseTextureFormat */
-   _mesa_store_teximage2d(ctx, target, level, internalFormat,
-                          width, height, border, format, type, pixels,
-                          &ctx->Unpack, texObj, texImage);
-
-   t->dirty_images[0] |= (1 << level);
-}
-
-
-static void r128TexSubImage2D( struct gl_context *ctx,
-			       GLenum target,
-			       GLint level,
-			       GLint xoffset, GLint yoffset,
-			       GLsizei width, GLsizei height,
-			       GLenum format, GLenum type,
-			       const GLvoid *pixels,
-			       const struct gl_pixelstore_attrib *packing,
-			       struct gl_texture_object *texObj,
-			       struct gl_texture_image *texImage )
-{
-   driTextureObject * t = (driTextureObject *) texObj->DriverData;
-
-   assert( t ); /* this _should_ be true */
-   if ( t ) {
-      driSwapOutTextureObject( t );
-   }
-   else {
-      t = (driTextureObject *) r128AllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexImage2D");
-         return;
-      }
-   }
-
-   _mesa_store_texsubimage2d(ctx, target, level, xoffset, yoffset, width,
-			     height, format, type, pixels, packing, texObj,
-			     texImage);
-   t->dirty_images[0] |= (1 << level);
-}
-
+/* ================================================================
+ * Device Driver API texture functions
+ */
 
 static void r128TexEnv( struct gl_context *ctx, GLenum target,
-			  GLenum pname, const GLfloat *param )
+			GLenum pname, const GLfloat *param )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   struct gl_texture_unit *texUnit;
+   struct gl_fixedfunc_texture_unit *texUnit;
    GLubyte c[4];
 
    if ( R128_DEBUG & DEBUG_VERBOSE_API ) {
       fprintf( stderr, "%s( %s )\n",
-	       __FUNCTION__, _mesa_lookup_enum_by_nr( pname ) );
+	       __func__, _mesa_enum_to_string( pname ) );
    }
 
    switch ( pname ) {
    case GL_TEXTURE_ENV_MODE:
       FLUSH_BATCH( rmesa );
-      rmesa->new_state |= R128_NEW_ALPHA;
+      rmesa->new_state |= R128_NEW_ALPHA | R128_NEW_TEXTURE;
       break;
 
    case GL_TEXTURE_ENV_COLOR:
-      texUnit = &ctx->Texture.Unit[ctx->Texture.CurrentUnit];
+      texUnit = &ctx->Texture.FixedFuncUnit[ctx->Texture.CurrentUnit];
       CLAMPED_FLOAT_TO_UBYTE( c[0], texUnit->EnvColor[0] );
       CLAMPED_FLOAT_TO_UBYTE( c[1], texUnit->EnvColor[1] );
       CLAMPED_FLOAT_TO_UBYTE( c[2], texUnit->EnvColor[2] );
@@ -440,6 +289,7 @@ static void r128TexEnv( struct gl_context *ctx, GLenum target,
       if ( rmesa->setup.constant_color_c != rmesa->env_color ) {
 	 FLUSH_BATCH( rmesa );
 	 rmesa->setup.constant_color_c = rmesa->env_color;
+	 rmesa->dirty |= R128_UPLOAD_CONTEXT;
 
 	 /* More complex multitexture/multipass fallbacks for GL_BLEND
 	  * can be done later, but this allows a single pass GL_BLEND
@@ -455,6 +305,7 @@ static void r128TexEnv( struct gl_context *ctx, GLenum target,
 	      rmesa->env_color != 0xffffffff ) {
 	    rmesa->blend_flags |= R128_BLEND_ENV_COLOR;
 	 }
+	 rmesa->new_state |= R128_NEW_TEXTURE;
       }
       break;
 
@@ -499,84 +350,15 @@ static void r128TexEnv( struct gl_context *ctx, GLenum target,
    }
 }
 
-
-static void r128TexParameter( struct gl_context *ctx, GLenum target,
-                              struct gl_texture_object *tObj,
-                              GLenum pname, const GLfloat *params )
-{
-   r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   r128TexObjPtr t = (r128TexObjPtr)tObj->DriverData;
-
-   if ( R128_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s( %s )\n",
-	       __FUNCTION__, _mesa_lookup_enum_by_nr( pname ) );
-   }
-
-   if ( ( target != GL_TEXTURE_2D ) && ( target != GL_TEXTURE_1D ) )
-      return;
-
-   switch ( pname ) {
-   case GL_TEXTURE_MIN_FILTER:
-   case GL_TEXTURE_MAG_FILTER:
-      if ( t->base.bound ) FLUSH_BATCH( rmesa );
-      r128SetTexFilter( t, tObj->Sampler.MinFilter, tObj->Sampler.MagFilter );
-      break;
-
-   case GL_TEXTURE_WRAP_S:
-   case GL_TEXTURE_WRAP_T:
-      if ( t->base.bound ) FLUSH_BATCH( rmesa );
-      r128SetTexWrap( t, tObj->Sampler.WrapS, tObj->Sampler.WrapT );
-      break;
-
-   case GL_TEXTURE_BORDER_COLOR:
-      if ( t->base.bound ) FLUSH_BATCH( rmesa );
-      r128SetTexBorderColor( t, tObj->Sampler.BorderColor.f );
-      break;
-
-   case GL_TEXTURE_BASE_LEVEL:
-   case GL_TEXTURE_MAX_LEVEL:
-   case GL_TEXTURE_MIN_LOD:
-   case GL_TEXTURE_MAX_LOD:
-      /* This isn't the most efficient solution but there doesn't appear to
-       * be a nice alternative for R128.  Since there's no LOD clamping,
-       * we just have to rely on loading the right subset of mipmap levels
-       * to simulate a clamped LOD.
-       */
-      if ( t->base.bound ) FLUSH_BATCH( rmesa );
-      driSwapOutTextureObject( (driTextureObject *) t );
-      break;
-
-   default:
-      return;
-   }
-}
-
-static void r128BindTexture( struct gl_context *ctx, GLenum target,
+static void r128DeleteTexture( struct gl_context *ctx,
 			       struct gl_texture_object *tObj )
 {
-   if ( R128_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s( %p ) unit=%d\n", __FUNCTION__, (void *) tObj,
-	       ctx->Texture.CurrentUnit );
-   }
-
-   assert( (target != GL_TEXTURE_2D && target != GL_TEXTURE_1D) ||
-           (tObj->DriverData != NULL) );
-}
-
-
-static void r128DeleteTexture( struct gl_context *ctx,
-				 struct gl_texture_object *tObj )
-{
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   driTextureObject * t = (driTextureObject *) tObj->DriverData;
 
-   if ( t ) {
-      if ( t->bound && rmesa ) {
-	 FLUSH_BATCH( rmesa );
-      }
+   FLUSH_BATCH( rmesa );
+   r128DestroyTexObj( rmesa, r128_tex_obj( tObj ) );
+   rmesa->new_state |= R128_NEW_TEXTURE;
 
-      driDestroyTextureObject( t );
-   }
    /* Free mipmap images and the texture object itself */
    _mesa_delete_texture_object(ctx, tObj);
 }
@@ -584,32 +366,55 @@ static void r128DeleteTexture( struct gl_context *ctx,
 /**
  * Allocate a new texture object.
  * Called via ctx->Driver.NewTextureObject.
- * Note: we could use containment here to 'derive' the driver-specific
- * texture object from the core mesa gl_texture_object.  Not done at this time.
  */
 static struct gl_texture_object *
 r128NewTextureObject( struct gl_context *ctx, GLuint name, GLenum target )
 {
-   struct gl_texture_object *obj;
-   obj = _mesa_new_texture_object(ctx, name, target);
-   r128AllocTexObj( obj );
-   return obj;
+   r128TexObjPtr t = CALLOC_STRUCT( r128_tex_obj );
+
+   if ( t == NULL )
+      return NULL;
+
+   _mesa_initialize_texture_object( ctx, &t->base, name, target );
+   t->dirty = GL_TRUE;
+   r128SetTexSampler( t, &t->base.Sampler );
+
+   return &t->base;
+}
+
+/* Every write to a texture image goes through here, the video memory
+ * copy is refreshed before the texture is used next.
+ */
+static void
+r128MapTextureImage( struct gl_context *ctx, struct gl_texture_image *texImage,
+		     GLuint slice, GLuint x, GLuint y, GLuint w, GLuint h,
+		     GLbitfield mode, GLubyte **map, GLint *stride )
+{
+   if (mode & GL_MAP_WRITE_BIT) {
+      r128_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+      R128_CONTEXT(ctx)->new_state |= R128_NEW_TEXTURE;
+   }
+
+   _swrast_map_teximage( ctx, texImage, slice, x, y, w, h, mode, map, stride );
+}
+
+static GLboolean
+r128AllocTextureImageBuffer( struct gl_context *ctx,
+			     struct gl_texture_image *texImage )
+{
+   r128_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+   R128_CONTEXT(ctx)->new_state |= R128_NEW_TEXTURE;
+
+   return _swrast_alloc_texture_image_buffer( ctx, texImage );
 }
 
 void r128InitTextureFuncs( struct dd_function_table *functions )
 {
    functions->TexEnv			= r128TexEnv;
    functions->ChooseTextureFormat	= r128ChooseTextureFormat;
-   functions->TexImage1D		= r128TexImage1D;
-   functions->TexSubImage1D		= r128TexSubImage1D;
-   functions->TexImage2D		= r128TexImage2D;
-   functions->TexSubImage2D		= r128TexSubImage2D;
-   functions->TexParameter		= r128TexParameter;
-   functions->BindTexture		= r128BindTexture;
    functions->NewTextureObject		= r128NewTextureObject;
    functions->DeleteTexture		= r128DeleteTexture;
-   functions->IsTextureResident		= driIsTextureResident;
-
-   driInitTextureFormats();
+   functions->MapTextureImage		= r128MapTextureImage;
+   functions->AllocTextureImageBuffer	= r128AllocTextureImageBuffer;
+   functions->GenerateMipmap		= _mesa_generate_mipmap;
 }
-

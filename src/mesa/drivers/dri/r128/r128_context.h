@@ -2,6 +2,7 @@
 
 Copyright 1999, 2000 ATI Technologies Inc. and Precision Insight, Inc.,
                                                Cedar Park, Texas.
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -35,23 +36,26 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #ifndef __R128_CONTEXT_H__
 #define __R128_CONTEXT_H__
 
+#include <stdint.h>
 #include "dri_util.h"
-#include "drm.h"
-#include "r128_drm.h"
+#include "drm-uapi/r128_drm.h"
 
 #include "main/mtypes.h"
+#include "main/macros.h"
+#include "main/colormac.h"
 #include "tnl/t_vertex.h"
+#include "util/u_endian.h"
+#include "util/xmlconfig.h"
+#include "swrast/s_context.h"
 
 #include "r128_reg.h"
-
-#include "texmem.h"
+#include "r128_bo.h"
+#include "r128_cmdbuf.h"
 
 struct r128_context;
 typedef struct r128_context r128ContextRec;
 typedef struct r128_context *r128ContextPtr;
 
-#include "r128_lock.h"
-#include "r128_texobj.h"
 #include "r128_screen.h"
 
 /* Flags for what context state needs to be updated:
@@ -65,7 +69,9 @@ typedef struct r128_context *r128ContextPtr;
 #define R128_NEW_RENDER_NOT	0x0040
 #define R128_NEW_WINDOW		0x0080
 #define R128_NEW_CONTEXT	0x0100
-#define R128_NEW_ALL		0x01ff
+#define R128_NEW_TEXTURE	0x0200
+#define R128_NEW_STENCIL	0x0400
+#define R128_NEW_ALL		0x07ff
 
 /* Flags for software fallback cases:
  */
@@ -81,6 +87,33 @@ typedef struct r128_context *r128ContextPtr;
 #define R128_FALLBACK_PROJTEX		0x0200
 #define R128_FALLBACK_DISABLE		0x0400
 
+/* State to be (re-)emitted with the next vertex packet, the DRI1 state
+ * groups all travel in the context packet now
+ */
+#define R128_UPLOAD_CONTEXT		0x0001
+#define R128_UPLOAD_SETUP		R128_UPLOAD_CONTEXT
+#define R128_UPLOAD_MASKS		R128_UPLOAD_CONTEXT
+#define R128_UPLOAD_WINDOW		R128_UPLOAD_CONTEXT
+#define R128_UPLOAD_CORE		R128_UPLOAD_CONTEXT
+#define R128_UPLOAD_TEX0		0x0002
+#define R128_UPLOAD_TEX1		0x0004
+#define R128_UPLOAD_CLIPRECTS		0x0008
+#define R128_UPLOAD_STIPPLE		0x0010
+#define R128_UPLOAD_ALL			0x001f
+
+#define DRI_CONF_TEXTURE_DEPTH_FB       0
+#define DRI_CONF_TEXTURE_DEPTH_32       1
+#define DRI_CONF_TEXTURE_DEPTH_16       2
+#define DRI_CONF_TEXTURE_DEPTH_FORCE_16 3
+#define DRI_CONF_TEXTURE_DEPTH(def) \
+   DRI_CONF_OPT_E(texture_depth, def, 0, 3, \
+                  "Texture color depth", \
+                  DRI_CONF_ENUM(0, "Prefer frame buffer color depth") \
+                  DRI_CONF_ENUM(1, "Prefer 32 bits per texel") \
+                  DRI_CONF_ENUM(2, "Prefer 16 bits per texel") \
+                  DRI_CONF_ENUM(3, "Force 16 bits per texel"))
+
+#define R128_MAX_TEXTURE_UNITS		2
 
 /* Use the templated vertex format:
  */
@@ -99,27 +132,106 @@ typedef struct r128_context *r128ContextPtr;
 #define SUBPIXEL_Y  (0.125F)
 
 
-typedef void (*r128_tri_func)( r128ContextPtr, 
+typedef void (*r128_tri_func)( r128ContextPtr,
 				 r128Vertex *,
 				 r128Vertex *,
 				 r128Vertex * );
 
-typedef void (*r128_line_func)( r128ContextPtr, 
+typedef void (*r128_line_func)( r128ContextPtr,
 				  r128Vertex *,
 				  r128Vertex * );
 
 typedef void (*r128_point_func)( r128ContextPtr,
 				   r128Vertex * );
 
+/* 3D state, see drm_r128_pkt_context */
+typedef struct {
+   GLuint dp_gui_master_cntl_c;
+   GLuint z_sten_cntl_c;
+   GLuint tex_cntl_c;
+   GLuint misc_3d_state_cntl_reg;
+   GLuint texture_clr_cmp_clr_c;
+   GLuint texture_clr_cmp_msk_c;
+   GLuint fog_color_c;
+   GLuint constant_color_c;
+   GLuint pm4_vc_fpu_setup;
+   GLuint setup_cntl;
+   GLuint dp_write_mask;
+   GLuint sten_ref_mask_c;
+   GLuint plane_3d_mask_c;
+   GLuint scale_3d_cntl;
+} r128_context_regs_t;
+
+/* Texture unit registers of a texture object, see drm_r128_pkt_texture */
+typedef struct {
+   GLuint tex_cntl;
+   GLuint tex_size_pitch;
+   GLuint tex_border_color;
+} r128_texture_regs_t;
+
+/* The mip levels are stored linear with a pitch of their width, 32 byte
+ * aligned, in one buffer object per texture.
+ */
+struct r128_tex_obj {
+   struct gl_texture_object base;
+
+   struct r128_bo *bo;
+   GLuint totalSize;
+   GLboolean dirty;		/* system memory images changed */
+
+   GLint firstLevel, lastLevel;
+   GLuint offsets[R128_MAX_TEXTURE_LEVELS];
+
+   uint32_t textureFormat;	/* PRIM_TEX_CNTL datatype */
+
+   r128_texture_regs_t setup;
+};
+
+typedef struct r128_tex_obj r128TexObj, *r128TexObjPtr;
+
+static inline r128TexObjPtr
+r128_tex_obj( struct gl_texture_object *tObj )
+{
+   return (r128TexObjPtr) tObj;
+}
+
+struct r128_renderbuffer {
+   struct swrast_renderbuffer base;
+
+   struct r128_bo *bo;
+   unsigned int cpp;
+   unsigned int pitch;		/* bytes */
+   __DRIdrawable *dPriv;
+
+   /* Byte order conversion staging of a mapping, see r128_swap.h */
+   GLubyte *map_buffer;
+   GLbitfield map_mode;
+   GLuint map_row, map_rows;
+};
+
+struct r128_framebuffer {
+   struct gl_framebuffer base;
+   struct r128_renderbuffer *color_rb[2];
+   struct r128_renderbuffer *depth_rb;
+};
+
+static inline struct r128_renderbuffer *
+r128_renderbuffer( struct gl_renderbuffer *rb )
+{
+   return (struct r128_renderbuffer *) rb;
+}
 
 struct r128_context {
-   struct gl_context *glCtx;			/* Mesa context */
+   struct gl_context glCtx;		/* Mesa context */
+   __DRIcontext *driContext;		/* DRI context */
+   r128ScreenPtr r128Screen;		/* Screen private DRI data */
 
    /* Driver and hardware state management
     */
    GLuint new_state;
    GLuint dirty;			/* Hardware state to be updated */
-   drm_r128_context_regs_t setup;
+   r128_context_regs_t setup;
+   GLuint stipple[32];
 
    /* Vertex state */
    GLuint vertex_size;
@@ -129,7 +241,7 @@ struct r128_context {
    char *verts;			/* points to tnl->clipspace.vertex_buf */
    GLuint num_verts;
    int coloroffset, specoffset;
-   DECLARE_RENDERINPUTS(tnl_state_bitset);	/* tnl->render_inputs for this _tnl_install_attrs */
+   GLbitfield64 tnl_state_bitset;	/* render inputs of _tnl_install_attrs */
 
    GLuint NewGLState;
    GLuint Fallback;
@@ -139,7 +251,6 @@ struct r128_context {
 
    uint32_t ClearColor;			/* Color used to clear color buffer */
    uint32_t ClearDepth;			/* Value used to clear depth buffer */
-   uint32_t ClearStencil;		/* Value used to clear stencil */
 
    /* Map GL texture units onto hardware
     */
@@ -148,86 +259,65 @@ struct r128_context {
    GLuint tex_combine[2];
    GLuint blend_flags;
    GLuint env_color;
+   int texture_depth;
 
    /* Texture object bookkeeping
     */
-   unsigned              nr_heaps;
-   driTexHeap          * texture_heaps[ R128_NR_TEX_HEAPS ];
-   driTextureObject      swapped;
-
    r128TexObjPtr CurrentTexObj[2];
 
-   int texture_depth;
- 
-   /* Fallback rasterization functions 
+   /* Fallback rasterization functions
     */
    r128_point_func draw_point;
    r128_line_func draw_line;
    r128_tri_func draw_tri;
 
-   /* Vertex buffers
+   /* Vertex data of the next vertex packet, host endian dwords
     */
-   drmBufPtr vert_buf;
+   GLuint *vert_buf;
+   unsigned vert_total;			/* bytes */
+   unsigned vert_used;			/* bytes */
 
    GLuint hw_primitive;
    GLenum render_primitive;
 
-   /* Page flipping
+   /* Current render target and scissor
     */
-   GLuint doPageFlip;
+   struct r128_renderbuffer *draw_rb;
+   struct r128_renderbuffer *depth_rb;
+   struct drm_r128_pkt_clip clip;
+   GLboolean front_buffer_dirty;
 
-   /* Cliprect and scissor information
+   struct r128_cmdbuf cmdbuf;
+
+   /* Referenced by every submission to wait for all rendering, and
+    * alternating per-frame buffers to throttle the command queue
     */
-   GLuint numClipRects;			/* Cliprects for the draw buffer */
-   drm_clip_rect_t *pClipRects;
-
-   GLuint scissor;
-   drm_clip_rect_t ScissorRect;	/* Current software scissor */
-
-   /* Mirrors of some DRI state
-    */
-   __DRIcontext	*driContext;	/* DRI context */
-   __DRIscreen	*driScreen;	/* DRI screen */
-   __DRIdrawable	*driDrawable;	/* DRI drawable bound to this ctx */
-
-   unsigned int lastStamp;	        /* mirror driDrawable->lastStamp */
-
-   drm_context_t hHWContext;
-   drm_hw_lock_t *driHwLock;
-   int driFd;
-
-   r128ScreenPtr r128Screen;		/* Screen private DRI data */
-   drm_r128_sarea_t *sarea;		/* Private SAREA data */
-
-   /* Performance counters
-    */
-   GLuint boxes;			/* Draw performance boxes */
-   GLuint hardwareWentIdle;
-   GLuint c_clears;
-   GLuint c_drawWaits;
-   GLuint c_textureSwaps;
-   GLuint c_textureBytes;
-   GLuint c_vertexBuffers;
+   struct r128_bo *sync_bo;
+   struct r128_bo *throttle_bo[2];
+   unsigned frame;
 
    /* Configuration cache
     */
    driOptionCache optionCache;
 };
 
-#define R128_CONTEXT(ctx)		((r128ContextPtr)(ctx->DriverCtx))
+#define R128_CONTEXT(ctx)		((r128ContextPtr)(ctx))
 
 #define R128_IS_PLAIN( rmesa ) \
-		(rmesa->r128Screen->chipset == R128_CARD_TYPE_R128)
+		(rmesa->r128Screen->family == R128_FAMILY_R128)
 #define R128_IS_PRO( rmesa ) \
-		(rmesa->r128Screen->chipset == R128_CARD_TYPE_R128_PRO)
+		(rmesa->r128Screen->family == R128_FAMILY_R128_PRO)
 #define R128_IS_MOBILITY( rmesa ) \
-		(rmesa->r128Screen->chipset == R128_CARD_TYPE_R128_MOBILITY)
+		(rmesa->r128Screen->family == R128_FAMILY_R128_MOBILITY)
 
+struct __DriverContextConfig;
 
 extern GLboolean r128CreateContext( gl_api api,
 				    const struct gl_config *glVisual,
 				    __DRIcontext *driContextPriv,
-                                    void *sharedContextPrivate );
+				    const struct __DriverContextConfig *ctx_config,
+				    unsigned *error,
+				    void *sharedContextPrivate );
 
 extern void r128DestroyContext( __DRIcontext * );
 
@@ -241,7 +331,6 @@ extern GLboolean r128UnbindContext( __DRIcontext *driContextPriv );
  * Debugging:
  */
 #define DO_DEBUG		1
-#define ENABLE_PERF_BOXES	0
 
 #if DO_DEBUG
 extern int R128_DEBUG;
@@ -257,5 +346,6 @@ extern int R128_DEBUG;
 #define DEBUG_VERBOSE_IOCTL	0x20
 #define DEBUG_VERBOSE_2D	0x40
 #define DEBUG_VERBOSE_FALL	0x80
+#define DEBUG_NOWAIT		0x100
 
 #endif /* __R128_CONTEXT_H__ */

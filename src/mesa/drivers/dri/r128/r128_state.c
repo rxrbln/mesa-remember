@@ -2,6 +2,7 @@
 
 Copyright 1999, 2000 ATI Technologies Inc. and Precision Insight, Inc.,
                                                Cedar Park, Texas.
+Copyright 2026 René Rebe <rene@exactco.de>
 All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -43,13 +44,14 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "main/enums.h"
 #include "main/colormac.h"
 #include "main/macros.h"
+#include "main/framebuffer.h"
+#include "main/fbobject.h"
 #include "main/state.h"
+#include "main/viewport.h"
 #include "swrast/swrast.h"
 #include "vbo/vbo.h"
 #include "tnl/tnl.h"
 #include "swrast_setup/swrast_setup.h"
-
-#include "drirenderbuffer.h"
 
 
 /* =============================================================
@@ -59,17 +61,12 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 /**
  * Calculate the hardware blend factor setting.  This same function is used
- * for source and destination of both alpha and RGB.  
+ * for source and destination of both alpha and RGB.
  *
  * \returns
  * The hardware register value for the specified blend factor.  This value
  * will need to be shifted into the correct position for either source or
  * destination factor.
- *
- * \todo
- * Since the two cases where source and destination are handled differently
- * are essentially error cases, they should never happen.  Determine if these
- * cases can be removed.
  */
 static int blend_factor( r128ContextPtr rmesa, GLenum factor, GLboolean is_src )
 {
@@ -124,7 +121,6 @@ static int blend_factor( r128ContextPtr rmesa, GLenum factor, GLboolean is_src )
    
    return func;
 }
-
 
 static void r128UpdateAlphaMode( struct gl_context *ctx )
 {
@@ -218,7 +214,7 @@ static void r128DDAlphaFunc( struct gl_context *ctx, GLenum func, GLfloat ref )
    rmesa->new_state |= R128_NEW_ALPHA;
 }
 
-static void r128DDBlendEquationSeparate( struct gl_context *ctx, 
+static void r128DDBlendEquationSeparate( struct gl_context *ctx,
 					 GLenum modeRGB, GLenum modeA )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
@@ -229,12 +225,12 @@ static void r128DDBlendEquationSeparate( struct gl_context *ctx,
    /* BlendEquation sets ColorLogicOpEnabled in an unexpected
     * manner.
     */
-   FALLBACK( R128_CONTEXT(ctx), R128_FALLBACK_LOGICOP,
+   FALLBACK( rmesa, R128_FALLBACK_LOGICOP,
 	     (ctx->Color.ColorLogicOpEnabled &&
 	      ctx->Color.LogicOp != GL_COPY));
 
-   /* Can only do blend addition, not min, max, subtract, etc. */
-   FALLBACK( R128_CONTEXT(ctx), R128_FALLBACK_BLEND_EQ,
+   /* Can only do blend addition and subtraction, not min, max etc. */
+   FALLBACK( rmesa, R128_FALLBACK_BLEND_EQ,
 	     (modeRGB != GL_FUNC_ADD) && (modeRGB != GL_FUNC_SUBTRACT));
 
    rmesa->new_state |= R128_NEW_ALPHA;
@@ -254,15 +250,35 @@ static void r128DDBlendFuncSeparate( struct gl_context *ctx,
  * Stencil
  */
 
-static void
-r128DDStencilFuncSeparate( struct gl_context *ctx, GLenum face, GLenum func,
-                           GLint ref, GLuint mask )
+/* The hardware stencil bits live in the 24-bit depth buffer */
+static GLboolean r128HwStencil( struct gl_context *ctx )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+
+   return ctx->DrawBuffer && ctx->DrawBuffer->Visual.stencilBits > 0 &&
+	  rmesa->depth_rb && rmesa->depth_rb->cpp == 4;
+}
+
+static void r128UpdateStencil( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
    GLuint refmask = (((ctx->Stencil.Ref[0] & 0xff) << 0) |
 		     ((ctx->Stencil.ValueMask[0] & 0xff) << 16) |
-		     ((ctx->Stencil.WriteMask[0] & 0xff) << 24)); 
+		     ((ctx->Stencil.WriteMask[0] & 0xff) << 24));
    GLuint z = rmesa->setup.z_sten_cntl_c;
+   GLuint t = rmesa->setup.tex_cntl_c;
+
+   if ( !r128HwStencil( ctx ) ) {
+      t &= ~R128_STENCIL_ENABLE;
+      FALLBACK( rmesa, R128_FALLBACK_STENCIL, ctx->Stencil.Enabled );
+      goto out;
+   }
+
+   if ( ctx->Stencil.Enabled )
+      t |=  R128_STENCIL_ENABLE;
+   else
+      t &= ~R128_STENCIL_ENABLE;
+   FALLBACK( rmesa, R128_FALLBACK_STENCIL, GL_FALSE );
 
    z &= ~R128_STENCIL_TEST_MASK;
    switch ( ctx->Stencil.Function[0] ) {
@@ -291,39 +307,6 @@ r128DDStencilFuncSeparate( struct gl_context *ctx, GLenum face, GLenum func,
       z |= R128_STENCIL_TEST_ALWAYS;
       break;
    }
-
-   if ( rmesa->setup.sten_ref_mask_c != refmask ) {
-      rmesa->setup.sten_ref_mask_c = refmask;
-      rmesa->dirty |= R128_UPLOAD_MASKS;
-   }
-   if ( rmesa->setup.z_sten_cntl_c != z ) {
-      rmesa->setup.z_sten_cntl_c = z;
-      rmesa->dirty |= R128_UPLOAD_CONTEXT;
-   }
-}
-
-static void
-r128DDStencilMaskSeparate( struct gl_context *ctx, GLenum face, GLuint mask )
-{
-   r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   GLuint refmask = (((ctx->Stencil.Ref[0] & 0xff) << 0) |
-		     ((ctx->Stencil.ValueMask[0] & 0xff) << 16) |
-		     ((ctx->Stencil.WriteMask[0] & 0xff) << 24)); 
-
-   if ( rmesa->setup.sten_ref_mask_c != refmask ) {
-      rmesa->setup.sten_ref_mask_c = refmask;
-      rmesa->dirty |= R128_UPLOAD_MASKS;
-   }
-}
-
-static void r128DDStencilOpSeparate( struct gl_context *ctx, GLenum face, GLenum fail,
-                                     GLenum zfail, GLenum zpass )
-{
-   r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   GLuint z = rmesa->setup.z_sten_cntl_c;
-
-   if (!( ctx->Visual.stencilBits > 0 && ctx->Visual.depthBits == 24 ))
-      return;
 
    z &= ~(R128_STENCIL_S_FAIL_MASK | R128_STENCIL_ZPASS_MASK |
 	  R128_STENCIL_ZFAIL_MASK);
@@ -409,20 +392,48 @@ static void r128DDStencilOpSeparate( struct gl_context *ctx, GLenum face, GLenum
       break;
    }
 
+
+   if ( rmesa->setup.sten_ref_mask_c != refmask ) {
+      rmesa->setup.sten_ref_mask_c = refmask;
+      rmesa->dirty |= R128_UPLOAD_MASKS;
+   }
+out:
    if ( rmesa->setup.z_sten_cntl_c != z ) {
       rmesa->setup.z_sten_cntl_c = z;
       rmesa->dirty |= R128_UPLOAD_CONTEXT;
    }
+   if ( rmesa->setup.tex_cntl_c != t ) {
+      rmesa->setup.tex_cntl_c = t;
+      rmesa->dirty |= R128_UPLOAD_CONTEXT;
+   }
 }
 
-static void r128DDClearStencil( struct gl_context *ctx, GLint s )
+static void
+r128DDStencilFuncSeparate( struct gl_context *ctx, GLenum face, GLenum func,
+                           GLint ref, GLuint mask )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
 
-   if (ctx->Visual.stencilBits > 0 && ctx->Visual.depthBits == 24) {
-      rmesa->ClearDepth &= 0x00ffffff;
-      rmesa->ClearDepth |= ctx->Stencil.Clear << 24;
-   }
+   FLUSH_BATCH( rmesa );
+   rmesa->new_state |= R128_NEW_STENCIL;
+}
+
+static void
+r128DDStencilMaskSeparate( struct gl_context *ctx, GLenum face, GLuint mask )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+
+   FLUSH_BATCH( rmesa );
+   rmesa->new_state |= R128_NEW_STENCIL;
+}
+
+static void r128DDStencilOpSeparate( struct gl_context *ctx, GLenum face,
+				     GLenum fail, GLenum zfail, GLenum zpass )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+
+   FLUSH_BATCH( rmesa );
+   rmesa->new_state |= R128_NEW_STENCIL;
 }
 
 /* =============================================================
@@ -502,24 +513,6 @@ static void r128DDDepthMask( struct gl_context *ctx, GLboolean flag )
    rmesa->new_state |= R128_NEW_DEPTH;
 }
 
-static void r128DDClearDepth( struct gl_context *ctx, GLclampd d )
-{
-   r128ContextPtr rmesa = R128_CONTEXT(ctx);
-
-   switch ( rmesa->setup.z_sten_cntl_c &  R128_Z_PIX_WIDTH_MASK ) {
-   case R128_Z_PIX_WIDTH_16:
-      rmesa->ClearDepth = d * 0x0000ffff;
-      break;
-   case R128_Z_PIX_WIDTH_24:
-      rmesa->ClearDepth = d * 0x00ffffff;
-      rmesa->ClearDepth |= ctx->Stencil.Clear << 24;
-      break;
-   case R128_Z_PIX_WIDTH_32:
-      rmesa->ClearDepth = d * 0xffffffff;
-      break;
-   }
-}
-
 
 /* =============================================================
  * Fog
@@ -567,64 +560,27 @@ static void r128DDFogfv( struct gl_context *ctx, GLenum pname, const GLfloat *pa
  * Clipping
  */
 
+/* The scissor in drawable coordinates, the window system buffers are
+ * stored top to bottom
+ */
 static void r128UpdateClipping( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   const struct gl_framebuffer *fb = ctx->DrawBuffer;
+   int x1 = fb->_Xmin;
+   int x2 = fb->_Xmax;
+   int y1 = fb->Height - fb->_Ymax;
+   int y2 = fb->Height - fb->_Ymin;
 
-   if ( rmesa->driDrawable ) {
-      __DRIdrawable *drawable = rmesa->driDrawable;
-      int x1 = 0;
-      int y1 = 0;
-      int x2 = drawable->w - 1;
-      int y2 = drawable->h - 1;
+   rmesa->clip.x1 = MAX2(x1, 0);
+   rmesa->clip.y1 = MAX2(y1, 0);
+   rmesa->clip.x2 = MAX2(x2, 0);
+   rmesa->clip.y2 = MAX2(y2, 0);
 
-      if ( ctx->Scissor.Enabled ) {
-	 if ( ctx->Scissor.X > x1 ) {
-	    x1 = ctx->Scissor.X;
-	 }
-	 if ( drawable->h - ctx->Scissor.Y - ctx->Scissor.Height > y1 ) {
-	    y1 = drawable->h - ctx->Scissor.Y - ctx->Scissor.Height;
-	 }
-	 if ( ctx->Scissor.X + ctx->Scissor.Width - 1 < x2 ) {
-	    x2 = ctx->Scissor.X + ctx->Scissor.Width - 1;
-	 }
-	 if ( drawable->h - ctx->Scissor.Y - 1 < y2 ) {
-	    y2 = drawable->h - ctx->Scissor.Y - 1;
-	 }
-      }
-
-      x1 += drawable->x;
-      y1 += drawable->y;
-      x2 += drawable->x;
-      y2 += drawable->y;
-
-      /* Clamp values to screen to avoid wrapping problems */
-      if ( x1 < 0 )
-         x1 = 0;
-      else if ( x1 >= rmesa->driScreen->fbWidth )
-         x1 = rmesa->driScreen->fbWidth - 1;
-      if ( y1 < 0 )
-         y1 = 0;
-      else if ( y1 >= rmesa->driScreen->fbHeight )
-         y1 = rmesa->driScreen->fbHeight - 1;
-      if ( x2 < 0 )
-         x2 = 0;
-      else if ( x2 >= rmesa->driScreen->fbWidth )
-         x2 = rmesa->driScreen->fbWidth - 1;
-      if ( y2 < 0 )
-         y2 = 0;
-      else if ( y2 >= rmesa->driScreen->fbHeight )
-         y2 = rmesa->driScreen->fbHeight - 1;
-
-      rmesa->setup.sc_top_left_c     = (((y1 & 0x3FFF) << 16) | (x1 & 0x3FFF));
-      rmesa->setup.sc_bottom_right_c = (((y2 & 0x3FFF) << 16) | (x2 & 0x3FFF));
-
-      rmesa->dirty |= R128_UPLOAD_CONTEXT;
-   }
+   rmesa->dirty |= R128_UPLOAD_CLIPRECTS;
 }
 
-static void r128DDScissor( struct gl_context *ctx,
-			   GLint x, GLint y, GLsizei w, GLsizei h )
+static void r128DDScissor( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
 
@@ -700,12 +656,12 @@ static void r128DDFrontFace( struct gl_context *ctx, GLenum mode )
 static void r128UpdateMasks( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
-
-   GLuint mask = r128PackColor( rmesa->r128Screen->cpp,
-				ctx->Color.ColorMask[0][RCOMP],
-				ctx->Color.ColorMask[0][GCOMP],
-				ctx->Color.ColorMask[0][BCOMP],
-				ctx->Color.ColorMask[0][ACOMP] );
+   const GLuint cpp = rmesa->draw_rb ? rmesa->draw_rb->cpp : 4;
+   GLuint mask = r128PackColor( cpp,
+			GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 0) * 0xff,
+			GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 1) * 0xff,
+			GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 2) * 0xff,
+			GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 3) * 0xff );
 
    if ( rmesa->setup.plane_3d_mask_c != mask ) {
       rmesa->setup.plane_3d_mask_c = mask;
@@ -756,7 +712,6 @@ static void updateSpecularLighting( struct gl_context *ctx )
    if ( rmesa->setup.tex_cntl_c != t ) {
       rmesa->setup.tex_cntl_c = t;
       rmesa->dirty |= R128_UPLOAD_CONTEXT;
-      rmesa->dirty |= R128_UPLOAD_SETUP;
       rmesa->new_state |= R128_NEW_CONTEXT;
    }
 }
@@ -809,57 +764,34 @@ static void r128DDShadeModel( struct gl_context *ctx, GLenum mode )
 
 
 /* =============================================================
- * Window position
- */
-
-static void r128UpdateWindow( struct gl_context *ctx )
-{
-   r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   int x = rmesa->driDrawable->x;
-   int y = rmesa->driDrawable->y;
-   struct gl_renderbuffer *rb = ctx->DrawBuffer->_ColorDrawBuffers[0];
-   driRenderbuffer *drb = (driRenderbuffer *) rb;
-
-   rmesa->setup.window_xy_offset = (((y & 0xFFF) << R128_WINDOW_Y_SHIFT) |
-				    ((x & 0xFFF) << R128_WINDOW_X_SHIFT));
-
-   rmesa->setup.dst_pitch_offset_c = (((drb->flippedPitch/8) << 21) |
-                                      (drb->flippedOffset >> 5));
-
-
-   rmesa->dirty |= R128_UPLOAD_CONTEXT | R128_UPLOAD_WINDOW;
-}
-
-
-/* =============================================================
  * Viewport
  */
 
-static void r128CalcViewport( struct gl_context *ctx )
+/* Window coordinates of the drawable, the depth is a float in [0,1] */
+void r128CalcViewport( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   const GLfloat *v = ctx->Viewport._WindowMap.m;
    GLfloat *m = rmesa->hw_viewport;
+   float scale[3], translate[3];
+
+   _mesa_get_viewport_xform(ctx, 0, scale, translate);
 
    /* See also r128_translate_vertex.
     */
-   m[MAT_SX] =   v[MAT_SX];
-   m[MAT_TX] =   v[MAT_TX] + SUBPIXEL_X;
-   m[MAT_SY] = - v[MAT_SY];
-   m[MAT_TY] = - v[MAT_TY] + rmesa->driDrawable->h + SUBPIXEL_Y;
-   m[MAT_SZ] =   v[MAT_SZ] * rmesa->depth_scale;
-   m[MAT_TZ] =   v[MAT_TZ] * rmesa->depth_scale;
+   m[MAT_SX] =   scale[0];
+   m[MAT_TX] =   translate[0] + SUBPIXEL_X;
+   m[MAT_SY] = - scale[1];
+   m[MAT_TY] = - translate[1] + ctx->DrawBuffer->Height + SUBPIXEL_Y;
+   m[MAT_SZ] =   scale[2];
+   m[MAT_TZ] =   translate[2];
 }
 
-static void r128Viewport( struct gl_context *ctx,
-			  GLint x, GLint y,
-			  GLsizei width, GLsizei height )
+static void r128Viewport( struct gl_context *ctx )
 {
    r128CalcViewport( ctx );
 }
 
-static void r128DepthRange( struct gl_context *ctx,
-			    GLclampd nearval, GLclampd farval )
+static void r128DepthRange( struct gl_context *ctx )
 {
    r128CalcViewport( ctx );
 }
@@ -869,62 +801,95 @@ static void r128DepthRange( struct gl_context *ctx,
  * Miscellaneous
  */
 
-static void r128DDClearColor( struct gl_context *ctx,
-			      const GLfloat color[4] )
-{
-   r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   GLubyte c[4];
-
-   CLAMPED_FLOAT_TO_UBYTE(c[0], color[0]);
-   CLAMPED_FLOAT_TO_UBYTE(c[1], color[1]);
-   CLAMPED_FLOAT_TO_UBYTE(c[2], color[2]);
-   CLAMPED_FLOAT_TO_UBYTE(c[3], color[3]);
-
-   rmesa->ClearColor = r128PackColor( rmesa->r128Screen->cpp,
-				      c[0], c[1], c[2], c[3] );
-}
-
-static void r128DDLogicOpCode( struct gl_context *ctx, GLenum opcode )
+static void r128DDLogicOpCode( struct gl_context *ctx,
+			       enum gl_logicop_mode opcode )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
 
    if ( ctx->Color.ColorLogicOpEnabled ) {
       FLUSH_BATCH( rmesa );
 
-      FALLBACK( rmesa, R128_FALLBACK_LOGICOP, opcode != GL_COPY );
+      FALLBACK( rmesa, R128_FALLBACK_LOGICOP, opcode != COLOR_LOGICOP_COPY );
    }
 }
 
-static void r128DDDrawBuffer( struct gl_context *ctx, GLenum mode )
+/* Surfaces the kernel accepts as render target, see drm_r128_pkt_context */
+static GLboolean r128RenderTargetOk( const struct r128_renderbuffer *rb )
+{
+   const GLuint pitch = rb->cpp ? rb->pitch / rb->cpp : 0;
+
+   return rb->bo && (rb->cpp == 2 || rb->cpp == 4) && pitch &&
+	  pitch % 8 == 0 && pitch <= 8184 &&
+	  rb->base.Base.Width <= pitch && rb->base.Base.Height <= 8191;
+}
+
+/* Select the render target, falling back to software for buffers the
+ * hardware can not render to.
+ */
+void r128UpdateDrawBuffer( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct r128_renderbuffer *rb = NULL;
+   struct r128_renderbuffer *drb = NULL;
+   GLboolean fallback = GL_FALSE;
 
    FLUSH_BATCH( rmesa );
 
-   if (ctx->DrawBuffer->_NumColorDrawBuffers != 1) {
-      /* GL_NONE or GL_FRONT_AND_BACK or stereo left&right, etc */
-      FALLBACK( rmesa, R128_FALLBACK_DRAW_BUFFER, GL_TRUE );
-      return;
-   }
-   else {
-      switch ( ctx->DrawBuffer->_ColorDrawBufferIndexes[0] ) {
+   if (!_mesa_is_winsys_fbo(fb) || fb->_NumColorDrawBuffers != 1) {
+      /* GL_NONE or GL_FRONT_AND_BACK or user framebuffer objects */
+      fallback = GL_TRUE;
+   } else {
+      switch ( fb->_ColorDrawBufferIndexes[0] ) {
       case BUFFER_FRONT_LEFT:
       case BUFFER_BACK_LEFT:
-         FALLBACK( rmesa, R128_FALLBACK_DRAW_BUFFER, GL_FALSE );
-         break;
+	 rb = r128_renderbuffer(fb->_ColorDrawBuffers[0]);
+	 break;
       default:
-         /* GL_NONE or GL_FRONT_AND_BACK or stereo left&right, etc */
-         FALLBACK( rmesa, R128_FALLBACK_DRAW_BUFFER, GL_TRUE );
-         break;
+	 fallback = GL_TRUE;
+	 break;
       }
    }
 
-   rmesa->new_state |= R128_NEW_WINDOW;
+   if (rb && !r128RenderTargetOk( rb ))
+      fallback = GL_TRUE;
+
+   if (rb && !fallback && fb->Visual.depthBits) {
+      drb = ((struct r128_framebuffer *) fb)->depth_rb;
+      if (!drb || !drb->bo ||
+	  rb->base.Base.Width > drb->pitch / drb->cpp ||
+	  drb->pitch / drb->cpp > 8184)
+	 fallback = GL_TRUE;
+   }
+
+   if (fallback) {
+      rb = NULL;
+      drb = NULL;
+   }
+
+   if (rb != rmesa->draw_rb || drb != rmesa->depth_rb)
+      rmesa->dirty |= R128_UPLOAD_ALL;
+
+   rmesa->draw_rb = rb;
+   rmesa->depth_rb = drb;
+
+   /* Color masks and stencil depend on the buffers */
+   rmesa->new_state |= R128_NEW_MASKS | R128_NEW_STENCIL;
+
+   r128UpdateClipping( ctx );
+   r128CalcViewport( ctx );
+
+   FALLBACK( rmesa, R128_FALLBACK_DRAW_BUFFER, fallback );
+}
+
+static void r128DDDrawBuffer( struct gl_context *ctx )
+{
+   r128UpdateDrawBuffer( ctx );
 }
 
 static void r128DDReadBuffer( struct gl_context *ctx, GLenum mode )
 {
-   /* nothing, until we implement h/w glRead/CopyPixels or CopyTexImage */
+   /* nothing, reads are done by mapping the renderbuffer */
 }
 
 
@@ -935,27 +900,18 @@ static void r128DDReadBuffer( struct gl_context *ctx, GLenum mode )
 static void r128DDPolygonStipple( struct gl_context *ctx, const GLubyte *mask )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   GLuint stipple[32], i;
-   drm_r128_stipple_t stippleRec;
-
-   for (i = 0; i < 32; i++) {
-      stipple[31 - i] = ((mask[i*4+0] << 24) |
-                         (mask[i*4+1] << 16) |
-                         (mask[i*4+2] << 8)  |
-                         (mask[i*4+3]));
-   }
+   GLuint i;
 
    FLUSH_BATCH( rmesa );
-   LOCK_HARDWARE( rmesa );
 
-   stippleRec.mask = stipple;
-   drmCommandWrite( rmesa->driFd, DRM_R128_STIPPLE, 
-                    &stippleRec, sizeof(stippleRec) );
+   for (i = 0; i < 32; i++) {
+      rmesa->stipple[31 - i] = ((mask[i*4+0] << 24) |
+				(mask[i*4+1] << 16) |
+				(mask[i*4+2] << 8)  |
+				(mask[i*4+3]));
+   }
 
-   UNLOCK_HARDWARE( rmesa );
-
-   rmesa->new_state |= R128_NEW_CONTEXT;
-   rmesa->dirty |= R128_UPLOAD_CONTEXT;
+   rmesa->dirty |= R128_UPLOAD_STIPPLE;
 }
 
 
@@ -981,7 +937,7 @@ static void r128DDEnable( struct gl_context *ctx, GLenum cap, GLboolean state )
 
    if ( R128_DEBUG & DEBUG_VERBOSE_API ) {
       fprintf( stderr, "%s( %s = %s )\n",
-	       __FUNCTION__, _mesa_lookup_enum_by_nr( cap ),
+	       __func__, _mesa_enum_to_string( cap ),
 	       state ? "GL_TRUE" : "GL_FALSE" );
    }
 
@@ -1048,33 +1004,19 @@ static void r128DDEnable( struct gl_context *ctx, GLenum cap, GLboolean state )
 
    case GL_SCISSOR_TEST:
       FLUSH_BATCH( rmesa );
-      rmesa->scissor = state;
       rmesa->new_state |= R128_NEW_CLIP;
       break;
 
    case GL_STENCIL_TEST:
       FLUSH_BATCH( rmesa );
-      if ( ctx->Visual.stencilBits > 0 && ctx->Visual.depthBits == 24 ) {
-	 if ( state ) {
-	    rmesa->setup.tex_cntl_c |=  R128_STENCIL_ENABLE;
-	    /* Reset the fallback (if any) for bad stencil funcs */
-	    r128DDStencilOpSeparate( ctx, 0, ctx->Stencil.FailFunc[0],
-				     ctx->Stencil.ZFailFunc[0],
-				     ctx->Stencil.ZPassFunc[0] );
-	 } else {
-	    rmesa->setup.tex_cntl_c &= ~R128_STENCIL_ENABLE;
-	    FALLBACK( rmesa, R128_FALLBACK_STENCIL, GL_FALSE );
-	 }
-	 rmesa->dirty |= R128_UPLOAD_CONTEXT;
-      } else {
-	 FALLBACK( rmesa, R128_FALLBACK_STENCIL, state );
-      }
+      rmesa->new_state |= R128_NEW_STENCIL;
       break;
 
    case GL_TEXTURE_1D:
    case GL_TEXTURE_2D:
    case GL_TEXTURE_3D:
       FLUSH_BATCH( rmesa );
+      rmesa->new_state |= R128_NEW_TEXTURE;
       break;
 
    case GL_POLYGON_STIPPLE:
@@ -1106,95 +1048,194 @@ static void r128DDEnable( struct gl_context *ctx, GLenum cap, GLboolean state )
 static void r128DDPrintDirty( const char *msg, GLuint state )
 {
    fprintf( stderr,
-	    "%s: (0x%x) %s%s%s%s%s%s%s%s%s\n",
+	    "%s: (0x%x) %s%s%s%s%s\n",
 	    msg,
 	    state,
-	    (state & R128_UPLOAD_CORE)		? "core, " : "",
 	    (state & R128_UPLOAD_CONTEXT)	? "context, " : "",
-	    (state & R128_UPLOAD_SETUP)		? "setup, " : "",
 	    (state & R128_UPLOAD_TEX0)		? "tex0, " : "",
 	    (state & R128_UPLOAD_TEX1)		? "tex1, " : "",
-	    (state & R128_UPLOAD_MASKS)		? "masks, " : "",
-	    (state & R128_UPLOAD_WINDOW)	? "window, " : "",
 	    (state & R128_UPLOAD_CLIPRECTS)	? "cliprects, " : "",
-	    (state & R128_REQUIRE_QUIESCENCE)	? "quiescence, " : "" );
+	    (state & R128_UPLOAD_STIPPLE)	? "stipple, " : "" );
+}
+
+static void r128EmitTexture( r128ContextPtr rmesa, unsigned unit )
+{
+   r128TexObjPtr t = rmesa->CurrentTexObj[unit];
+   struct drm_r128_pkt_texture *p;
+   GLint i, last;
+
+   p = (struct drm_r128_pkt_texture *)
+      r128_cmdbuf_packet( &rmesa->cmdbuf, R128_PKT_TEXTURE, sizeof(*p) / 4 );
+   if (!p)
+      return;
+
+   p->unit = unit;
+   p->bo = r128_cmdbuf_add_bo( &rmesa->cmdbuf, t->bo,
+			       R128_SUBMIT_BO_READ, true );
+   /* The secondary unit takes the second texture coordinates */
+   p->tex_cntl = (t->setup.tex_cntl & ~R128_SEC_SELECT_SEC_ST) |
+		 (unit ? R128_SEC_SELECT_SEC_ST : 0);
+   p->tex_combine_cntl = rmesa->tex_combine[unit];
+   p->tex_size_pitch = t->setup.tex_size_pitch;
+   p->tex_border_color = t->setup.tex_border_color;
+   last = t->lastLevel - t->firstLevel;
+   for (i = 0; i < R128_MAX_TEXTURE_LEVELS; i++)
+      p->offset[i] = t->offsets[MIN2(i, last)];
+   p->pad = 0;
 }
 
 /*
- * Load the current context's state into the hardware.
- *
- * NOTE: Be VERY careful about ensuring the context state is marked for
- * upload, the only place it shouldn't be uploaded is when the setup
- * state has changed in ReducedPrimitiveChange as this comes right after
- * a state update.
- *
- * Blits of any type should always upload the context and masks after
- * they are done.
+ * Emit the dirty state ahead of ndw dwords of a vertex packet.  A context
+ * packet disables the texture units in the kernel until their texture
+ * packets follow and resets the clip rectangle, so they are emitted with
+ * it.
  */
-void r128EmitHwStateLocked( r128ContextPtr rmesa )
+GLboolean r128EmitHwState( r128ContextPtr rmesa, unsigned ndw )
 {
-   drm_r128_sarea_t *sarea = rmesa->sarea;
-   drm_r128_context_regs_t *regs = &(rmesa->setup);
-   const r128TexObjPtr t0 = rmesa->CurrentTexObj[0];
-   const r128TexObjPtr t1 = rmesa->CurrentTexObj[1];
+   struct r128_renderbuffer *rb = rmesa->draw_rb;
+   struct r128_renderbuffer *drb = rmesa->depth_rb;
+   r128TexObjPtr t[2];
+   struct r128_bo *bos[4];
+   bool tex[4];
+   unsigned nr_bos = 0, extra, i;
 
-   if ( R128_DEBUG & DEBUG_VERBOSE_MSG ) {
-      r128DDPrintDirty( "r128EmitHwStateLocked", rmesa->dirty );
+   for (i = 0; i < 2; i++) {
+      t[i] = (rmesa->setup.tex_cntl_c &
+	      (i ? R128_SEC_TEXMAP_ENABLE : R128_TEXMAP_ENABLE)) ?
+	     rmesa->CurrentTexObj[i] : NULL;
+      if (t[i] && !t[i]->bo)
+	 t[i] = NULL;
    }
 
-   if ( rmesa->dirty & (R128_UPLOAD_CONTEXT |
-			R128_UPLOAD_SETUP |
-			R128_UPLOAD_MASKS |
-			R128_UPLOAD_WINDOW |
-			R128_UPLOAD_CORE) ) {
-      memcpy( &sarea->context_state, regs, sizeof(sarea->context_state) );
-      
-      if( rmesa->dirty & R128_UPLOAD_CONTEXT )
-      {
-         /* One possible side-effect of uploading a new context is the
-          * setting of the R128_GMC_AUX_CLIP_DIS bit, which causes all
-          * auxilliary cliprects to be disabled. So the next command must
-          * upload them again. */
-         rmesa->dirty |= R128_UPLOAD_CLIPRECTS;
+   tex[nr_bos] = false;
+   bos[nr_bos++] = rb->bo;
+   if (drb) {
+      tex[nr_bos] = false;
+      bos[nr_bos++] = drb->bo;
+   }
+   for (i = 0; i < 2; i++) {
+      if (t[i]) {
+	 tex[nr_bos] = true;
+	 bos[nr_bos++] = t[i]->bo;
       }
    }
 
-   if ( (rmesa->dirty & R128_UPLOAD_TEX0) && t0 ) {
-      drm_r128_texture_regs_t *tex = &sarea->tex_state[0];
+   extra = (1 + sizeof(struct drm_r128_pkt_context) / 4) +
+	   2 * (1 + sizeof(struct drm_r128_pkt_texture) / 4) +
+	   (1 + sizeof(struct drm_r128_pkt_clip) / 4) +
+	   (1 + sizeof(struct drm_r128_pkt_stipple) / 4);
 
-      tex->tex_cntl		= t0->setup.tex_cntl;
-      tex->tex_combine_cntl	= rmesa->tex_combine[0];
-      tex->tex_size_pitch	= t0->setup.tex_size_pitch;
-      memcpy( &tex->tex_offset[0], &t0->setup.tex_offset[0],
-	      sizeof(tex->tex_offset ) );
-      tex->tex_border_color	= t0->setup.tex_border_color;
+   if (!r128ReserveBatch( rmesa, bos, tex, nr_bos, extra + ndw )) {
+      fprintf(stderr, "r128: render target and textures exceed video memory\n");
+      return GL_FALSE;
    }
 
-   if ( (rmesa->dirty & R128_UPLOAD_TEX1) && t1 ) {
-      drm_r128_texture_regs_t *tex = &sarea->tex_state[1];
+   if (rmesa->dirty & R128_UPLOAD_CONTEXT)
+      rmesa->dirty |= R128_UPLOAD_TEX0 | R128_UPLOAD_TEX1 |
+		      R128_UPLOAD_CLIPRECTS;
 
-      tex->tex_cntl		= t1->setup.tex_cntl;
-      tex->tex_combine_cntl	= rmesa->tex_combine[1];
-      tex->tex_size_pitch	= t1->setup.tex_size_pitch;
-      memcpy( &tex->tex_offset[0], &t1->setup.tex_offset[0],
-	      sizeof(tex->tex_offset ) );
-      tex->tex_border_color	= t1->setup.tex_border_color;
+   if ( R128_DEBUG & DEBUG_VERBOSE_MSG ) {
+      r128DDPrintDirty( __func__, rmesa->dirty );
    }
 
-   sarea->vertsize = rmesa->vertex_size;
-   sarea->vc_format = rmesa->vertex_format;
+   if (rmesa->dirty & R128_UPLOAD_CONTEXT) {
+      struct drm_r128_pkt_context *c;
+
+      c = (struct drm_r128_pkt_context *)
+	 r128_cmdbuf_packet( &rmesa->cmdbuf, R128_PKT_CONTEXT,
+			     sizeof(*c) / 4 );
+      if (!c)
+	 return GL_FALSE;
+
+      c->color_bo = r128_cmdbuf_add_bo( &rmesa->cmdbuf, rb->bo,
+					R128_SUBMIT_BO_READ |
+					R128_SUBMIT_BO_WRITE, false );
+      c->color_offset = 0;
+      c->color_pitch = rb->pitch / rb->cpp;
+      c->color_format = r128RenderFormat( rb->cpp );
+      if (drb) {
+	 c->depth_bo = r128_cmdbuf_add_bo( &rmesa->cmdbuf, drb->bo,
+					   R128_SUBMIT_BO_READ |
+					   R128_SUBMIT_BO_WRITE, false );
+	 c->depth_pitch = drb->pitch / drb->cpp;
+      } else {
+	 c->depth_bo = R128_NO_BO;
+	 c->depth_pitch = 0;
+      }
+      c->depth_offset = 0;
+      c->width = rb->base.Base.Width;
+      c->height = rb->base.Base.Height;
+      c->dp_gui_master_cntl_c = rmesa->setup.dp_gui_master_cntl_c;
+      c->z_sten_cntl_c = rmesa->setup.z_sten_cntl_c;
+      c->tex_cntl_c = rmesa->setup.tex_cntl_c;
+      c->misc_3d_state_cntl_reg = rmesa->setup.misc_3d_state_cntl_reg;
+      c->texture_clr_cmp_clr_c = rmesa->setup.texture_clr_cmp_clr_c;
+      c->texture_clr_cmp_msk_c = rmesa->setup.texture_clr_cmp_msk_c;
+      c->fog_color_c = rmesa->setup.fog_color_c;
+      c->constant_color_c = rmesa->setup.constant_color_c;
+      c->pm4_vc_fpu_setup = rmesa->setup.pm4_vc_fpu_setup;
+      c->setup_cntl = rmesa->setup.setup_cntl;
+      c->dp_write_mask = rmesa->setup.dp_write_mask;
+      c->sten_ref_mask_c = rmesa->setup.sten_ref_mask_c;
+      c->plane_3d_mask_c = rmesa->setup.plane_3d_mask_c;
+      c->scale_3d_cntl = rmesa->setup.scale_3d_cntl;
+      c->pad = 0;
+   }
+
+   for (i = 0; i < 2; i++)
+      if ((rmesa->dirty & (R128_UPLOAD_TEX0 << i)) && t[i])
+	 r128EmitTexture( rmesa, i );
+
+   if (rmesa->dirty & R128_UPLOAD_CLIPRECTS) {
+      const GLuint x1 = MIN2(rmesa->clip.x1, rb->base.Base.Width);
+      const GLuint y1 = MIN2(rmesa->clip.y1, rb->base.Base.Height);
+      const GLuint x2 = MIN2(rmesa->clip.x2, rb->base.Base.Width);
+      const GLuint y2 = MIN2(rmesa->clip.y2, rb->base.Base.Height);
+      struct drm_r128_pkt_clip *clip;
+
+      /* An empty scissor draws nothing, the vertices are dropped */
+      if (x1 >= x2 || y1 >= y2) {
+	 rmesa->dirty &= R128_UPLOAD_CLIPRECTS | R128_UPLOAD_STIPPLE;
+	 return GL_FALSE;
+      }
+
+      clip = (struct drm_r128_pkt_clip *)
+	 r128_cmdbuf_packet( &rmesa->cmdbuf, R128_PKT_CLIP,
+			     sizeof(*clip) / 4 );
+      if (!clip)
+	 return GL_FALSE;
+      clip->x1 = x1;
+      clip->y1 = y1;
+      clip->x2 = x2;
+      clip->y2 = y2;
+   }
+
+   if (rmesa->dirty & R128_UPLOAD_STIPPLE) {
+      struct drm_r128_pkt_stipple *s;
+
+      s = (struct drm_r128_pkt_stipple *)
+	 r128_cmdbuf_packet( &rmesa->cmdbuf, R128_PKT_STIPPLE,
+			     sizeof(*s) / 4 );
+      if (!s)
+	 return GL_FALSE;
+      memcpy( s->mask, rmesa->stipple, sizeof(s->mask) );
+   }
 
    /* Turn off the texture cache flushing */
    rmesa->setup.tex_cntl_c &= ~R128_TEX_CACHE_FLUSH;
+   rmesa->dirty = 0;
 
-   sarea->dirty |= rmesa->dirty;
-   rmesa->dirty &= R128_UPLOAD_CLIPRECTS;
+   if (rb->base.Base.Name == 0 &&
+       rmesa->glCtx.DrawBuffer->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)
+      rmesa->front_buffer_dirty = GL_TRUE;
+
+   return GL_TRUE;
 }
 
 static void r128DDPrintState( const char *msg, GLuint flags )
 {
    fprintf( stderr,
-	    "%s: (0x%x) %s%s%s%s%s%s%s%s\n",
+	    "%s: (0x%x) %s%s%s%s%s%s%s%s%s%s\n",
 	    msg,
 	    flags,
 	    (flags & R128_NEW_CONTEXT)	? "context, " : "",
@@ -1204,7 +1245,9 @@ static void r128DDPrintState( const char *msg, GLuint flags )
 	    (flags & R128_NEW_CLIP)	? "clip, " : "",
 	    (flags & R128_NEW_CULL)	? "cull, " : "",
 	    (flags & R128_NEW_MASKS)	? "masks, " : "",
-	    (flags & R128_NEW_WINDOW)	? "window, " : "" );
+	    (flags & R128_NEW_WINDOW)	? "window, " : "",
+	    (flags & R128_NEW_TEXTURE)	? "texture, " : "",
+	    (flags & R128_NEW_STENCIL)	? "stencil, " : "" );
 }
 
 void r128DDUpdateHWState( struct gl_context *ctx )
@@ -1212,7 +1255,7 @@ void r128DDUpdateHWState( struct gl_context *ctx )
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
    int new_state = rmesa->new_state;
 
-   if ( new_state || rmesa->NewGLState & _NEW_TEXTURE )
+   if ( new_state )
    {
       FLUSH_BATCH( rmesa );
 
@@ -1241,26 +1284,62 @@ void r128DDUpdateHWState( struct gl_context *ctx )
       if ( new_state & R128_NEW_MASKS )
 	 r128UpdateMasks( ctx );
 
-      if ( new_state & R128_NEW_WINDOW )
-      {
-	 r128UpdateWindow( ctx );
-	 r128CalcViewport( ctx );
-      }
+      if ( new_state & R128_NEW_STENCIL )
+	 r128UpdateStencil( ctx );
 
-      if ( rmesa->NewGLState & _NEW_TEXTURE ) {
+      if ( new_state & R128_NEW_WINDOW )
+	 r128CalcViewport( ctx );
+
+      if ( new_state & R128_NEW_TEXTURE )
 	 r128UpdateTextureState( ctx );
-      }
    }
 }
 
-
-static void r128DDInvalidateState( struct gl_context *ctx, GLuint new_state )
+/* Driver state derived from the core state, the per state hooks above
+ * cover the same state but are not the only way it changes
+ */
+static void r128DDInvalidateState( struct gl_context *ctx )
 {
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   GLuint new_state = ctx->NewState;
+
+   if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
+      _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
+
    _swrast_InvalidateState( ctx, new_state );
    _swsetup_InvalidateState( ctx, new_state );
-   _vbo_InvalidateState( ctx, new_state );
    _tnl_InvalidateState( ctx, new_state );
-   R128_CONTEXT(ctx)->NewGLState |= new_state;
+   rmesa->NewGLState |= new_state;
+
+   if (new_state & _NEW_COLOR)
+      rmesa->new_state |= R128_NEW_ALPHA | R128_NEW_MASKS;
+   if (new_state & _NEW_DEPTH)
+      rmesa->new_state |= R128_NEW_DEPTH;
+   if (new_state & _NEW_FOG)
+      rmesa->new_state |= R128_NEW_FOG;
+   if (new_state & _NEW_POLYGON)
+      rmesa->new_state |= R128_NEW_CULL;
+   if (new_state & _NEW_STENCIL)
+      rmesa->new_state |= R128_NEW_STENCIL;
+   if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
+      rmesa->new_state |= R128_NEW_CLIP | R128_NEW_WINDOW;
+   if (new_state & (_NEW_TEXTURE_OBJECT | _NEW_TEXTURE_STATE))
+      rmesa->new_state |= R128_NEW_TEXTURE;
+}
+
+/* Validate the derived state ahead of rendering */
+void r128DDValidateState( struct gl_context *ctx )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+
+   if (rmesa->NewGLState & _NEW_BUFFERS)
+      r128UpdateDrawBuffer( ctx );
+
+   if (rmesa->NewGLState & (_NEW_LIGHT | _NEW_PROGRAM))
+      updateSpecularLighting( ctx );
+
+   if (rmesa->new_state)
+      r128DDUpdateHWState( ctx );
 }
 
 
@@ -1269,47 +1348,33 @@ static void r128DDInvalidateState( struct gl_context *ctx, GLuint new_state )
  */
 void r128DDInitState( r128ContextPtr rmesa )
 {
-   int dst_bpp, depth_bpp;
-
-   switch ( rmesa->r128Screen->cpp ) {
-   case 2:
-      dst_bpp = R128_GMC_DST_16BPP;
-      break;
-   case 4:
-      dst_bpp = R128_GMC_DST_32BPP;
-      break;
-   default:
-      fprintf( stderr, "Error: Unsupported pixel depth... exiting\n" );
-      exit( -1 );
-   }
+   int depth_bpp;
 
    rmesa->ClearColor = 0x00000000;
 
-   switch ( rmesa->glCtx->Visual.depthBits ) {
-   case 16:
-      rmesa->ClearDepth = 0x0000ffff;
-      depth_bpp = R128_Z_PIX_WIDTH_16;
-      rmesa->depth_scale = 1.0 / (GLfloat)0xffff;
-      break;
+   /* The 3D engine takes the depth as a float in [0,1] */
+   switch ( rmesa->glCtx.Visual.depthBits ) {
    case 24:
       rmesa->ClearDepth = 0x00ffffff;
       depth_bpp = R128_Z_PIX_WIDTH_24;
       rmesa->depth_scale = 1.0 / (GLfloat)0xffffff;
       break;
+   case 16:
    default:
-      fprintf( stderr, "Error: Unsupported depth %d... exiting\n",
-	       rmesa->glCtx->Visual.depthBits );
-      exit( -1 );
+      rmesa->ClearDepth = 0x0000ffff;
+      depth_bpp = R128_Z_PIX_WIDTH_16;
+      rmesa->depth_scale = 1.0 / (GLfloat)0xffff;
+      break;
    }
 
    rmesa->Fallback = 0;
 
-   /* Hardware state:
+   /* Hardware state, the kernel fills in the destination datatype,
+    * pitch/offset and clipping controls:
     */
    rmesa->setup.dp_gui_master_cntl_c = (R128_GMC_DST_PITCH_OFFSET_CNTL |
 					R128_GMC_DST_CLIPPING |
 					R128_GMC_BRUSH_SOLID_COLOR |
-					dst_bpp |
 					R128_GMC_SRC_DATATYPE_COLOR |
 					R128_GMC_BYTE_MSB_TO_LSB |
 					R128_GMC_CONVERSION_TEMP_6500 |
@@ -1319,13 +1384,6 @@ void r128DDInitState( r128ContextPtr rmesa )
 					R128_GMC_CLR_CMP_CNTL_DIS |
 					R128_GMC_AUX_CLIP_DIS |
 					R128_GMC_WR_MSK_DIS);
-
-   rmesa->setup.sc_top_left_c     = 0x00000000;
-   rmesa->setup.sc_bottom_right_c = 0x1fff1fff;
-
-   rmesa->setup.z_offset_c = rmesa->r128Screen->depthOffset;
-   rmesa->setup.z_pitch_c = ((rmesa->r128Screen->depthPitch >> 3) |
-			     R128_Z_TILE);
 
    rmesa->setup.z_sten_cntl_c = (depth_bpp |
 				 R128_Z_TEST_LESS |
@@ -1377,14 +1435,11 @@ void r128DDInitState( r128ContextPtr rmesa )
 			      R128_SU_POLY_LINE_NOT_LAST |
 			      R128_SUB_PIX_4BITS);
 
-   rmesa->setup.tex_size_pitch_c = 0x00000000;
    rmesa->setup.constant_color_c = 0x00ffffff;
 
    rmesa->setup.dp_write_mask   = 0xffffffff;
    rmesa->setup.sten_ref_mask_c = 0xffff0000;
    rmesa->setup.plane_3d_mask_c = 0xffffffff;
-
-   rmesa->setup.window_xy_offset = 0x00000000;
 
    rmesa->setup.scale_3d_cntl = (R128_SCALE_DITHER_TABLE |
 				 R128_TEX_CACHE_SIZE_FULL |
@@ -1400,7 +1455,10 @@ void r128DDInitState( r128ContextPtr rmesa )
 				 R128_TEX_MAP_ALPHA_IN_TEXTURE |
 				 R128_TEX_CACHE_LINE_SIZE_4QW);
 
+   memset( rmesa->stipple, 0xff, sizeof(rmesa->stipple) );
+
    rmesa->new_state = R128_NEW_ALL;
+   rmesa->dirty = R128_UPLOAD_ALL;
 }
 
 /* Initialize the driver's state functions.
@@ -1409,8 +1467,6 @@ void r128DDInitStateFuncs( struct gl_context *ctx )
 {
    ctx->Driver.UpdateState		= r128DDInvalidateState;
 
-   ctx->Driver.ClearColor		= r128DDClearColor;
-   ctx->Driver.ClearStencil		= r128DDClearStencil;
    ctx->Driver.DrawBuffer		= r128DDDrawBuffer;
    ctx->Driver.ReadBuffer		= r128DDReadBuffer;
 
@@ -1418,18 +1474,14 @@ void r128DDInitStateFuncs( struct gl_context *ctx )
    ctx->Driver.AlphaFunc		= r128DDAlphaFunc;
    ctx->Driver.BlendEquationSeparate	= r128DDBlendEquationSeparate;
    ctx->Driver.BlendFuncSeparate	= r128DDBlendFuncSeparate;
-   ctx->Driver.ClearDepth		= r128DDClearDepth;
    ctx->Driver.CullFace			= r128DDCullFace;
    ctx->Driver.FrontFace		= r128DDFrontFace;
    ctx->Driver.DepthFunc		= r128DDDepthFunc;
    ctx->Driver.DepthMask		= r128DDDepthMask;
    ctx->Driver.Enable			= r128DDEnable;
    ctx->Driver.Fogfv			= r128DDFogfv;
-   ctx->Driver.Hint			= NULL;
-   ctx->Driver.Lightfv			= NULL;
    ctx->Driver.LightModelfv		= r128DDLightModelfv;
    ctx->Driver.LogicOpcode		= r128DDLogicOpCode;
-   ctx->Driver.PolygonMode		= NULL;
    ctx->Driver.PolygonStipple		= r128DDPolygonStipple;
    ctx->Driver.RenderMode		= r128DDRenderMode;
    ctx->Driver.Scissor			= r128DDScissor;
@@ -1438,6 +1490,6 @@ void r128DDInitStateFuncs( struct gl_context *ctx )
    ctx->Driver.StencilMaskSeparate	= r128DDStencilMaskSeparate;
    ctx->Driver.StencilOpSeparate	= r128DDStencilOpSeparate;
 
-   ctx->Driver.DepthRange               = r128DepthRange;
-   ctx->Driver.Viewport                 = r128Viewport;
+   ctx->Driver.DepthRange		= r128DepthRange;
+   ctx->Driver.Viewport			= r128Viewport;
 }

@@ -2,6 +2,7 @@
 
 Copyright 2000, 2001 ATI Technologies Inc., Ontario, Canada, and
                      VA Linux Systems Inc., Fremont, California.
+Copyright 2026 René Rebe <rene@exactco.de>
 
 All Rights Reserved.
 
@@ -41,7 +42,7 @@ extern void r128InitTriFuncs( struct gl_context *ctx );
 extern void r128ChooseRenderState( struct gl_context *ctx );
 
 extern void r128Fallback( struct gl_context *ctx, GLuint bit, GLboolean mode );
-#define FALLBACK( rmesa, bit, mode ) r128Fallback( rmesa->glCtx, bit, mode )
+#define FALLBACK( rmesa, bit, mode ) r128Fallback( &(rmesa)->glCtx, bit, mode )
 
 
 #endif /* __R128_TRIS_H__ */
