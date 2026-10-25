@@ -48,6 +48,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "r128_context.h"
 #include "r128_state.h"
 #include "r128_ioctl.h"
+#include "r128_blit.h"
 #include "r128_span.h"
 #include "r128_tex.h"
 
@@ -415,6 +416,10 @@ r128FlushFrame( r128ContextPtr rmesa )
       r128Submit(rmesa);
       rmesa->frame++;
    }
+
+   /* Staging buffers hold video memory, keep them for one frame only */
+   if (!rmesa->staging_maps)
+      r128FreeStaging(rmesa);
 
    if (prev && !(R128_DEBUG & DEBUG_NOWAIT))
       r128_bo_wait(prev, 0);
