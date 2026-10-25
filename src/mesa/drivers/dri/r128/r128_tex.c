@@ -265,8 +265,6 @@ static void r128TexEnv( struct gl_context *ctx, GLenum target,
 			GLenum pname, const GLfloat *param )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   struct gl_fixedfunc_texture_unit *texUnit;
-   GLubyte c[4];
 
    if ( R128_DEBUG & DEBUG_VERBOSE_API ) {
       fprintf( stderr, "%s( %s )\n",
@@ -277,36 +275,6 @@ static void r128TexEnv( struct gl_context *ctx, GLenum target,
    case GL_TEXTURE_ENV_MODE:
       FLUSH_BATCH( rmesa );
       rmesa->new_state |= R128_NEW_ALPHA | R128_NEW_TEXTURE;
-      break;
-
-   case GL_TEXTURE_ENV_COLOR:
-      texUnit = &ctx->Texture.FixedFuncUnit[ctx->Texture.CurrentUnit];
-      CLAMPED_FLOAT_TO_UBYTE( c[0], texUnit->EnvColor[0] );
-      CLAMPED_FLOAT_TO_UBYTE( c[1], texUnit->EnvColor[1] );
-      CLAMPED_FLOAT_TO_UBYTE( c[2], texUnit->EnvColor[2] );
-      CLAMPED_FLOAT_TO_UBYTE( c[3], texUnit->EnvColor[3] );
-      rmesa->env_color = r128PackColor( 4, c[0], c[1], c[2], c[3] );
-      if ( rmesa->setup.constant_color_c != rmesa->env_color ) {
-	 FLUSH_BATCH( rmesa );
-	 rmesa->setup.constant_color_c = rmesa->env_color;
-	 rmesa->dirty |= R128_UPLOAD_CONTEXT;
-
-	 /* More complex multitexture/multipass fallbacks for GL_BLEND
-	  * can be done later, but this allows a single pass GL_BLEND
-	  * in some cases (ie. Performer town demo).  This is only
-	  * applicable to the regular Rage 128, as the Pro and M3 can
-	  * handle true single-pass GL_BLEND texturing.
-	  */
-	 rmesa->blend_flags &= ~R128_BLEND_ENV_COLOR;
-	 if ( R128_IS_PLAIN( rmesa ) &&
-	      rmesa->env_color != 0x00000000 &&
-	      rmesa->env_color != 0xff000000 &&
-	      rmesa->env_color != 0x00ffffff &&
-	      rmesa->env_color != 0xffffffff ) {
-	    rmesa->blend_flags |= R128_BLEND_ENV_COLOR;
-	 }
-	 rmesa->new_state |= R128_NEW_TEXTURE;
-      }
       break;
 
    case GL_TEXTURE_LOD_BIAS:

@@ -122,9 +122,8 @@ typedef struct r128_context *r128ContextPtr;
 #include "tnl_dd/t_dd_vertex.h"
 #undef TAG
 
-/* Reasons why the GL_BLEND fallback mightn't work:
+/* Reason why the GL_BLEND fallback mightn't work:
  */
-#define R128_BLEND_ENV_COLOR	0x1
 #define R128_BLEND_MULTITEX	0x2
 
 /* Subpixel offsets for window coordinates (triangles):
@@ -261,7 +260,8 @@ struct r128_context {
    GLint tmu_source[2];
    GLuint tex_combine[2];
    GLuint blend_flags;
-   GLuint env_color;
+   GLuint env_color[2];			/* of the units, packed ARGB */
+   GLuint const_units;			/* units reading the constant color */
    int texture_depth;
 
    /* Texture object bookkeeping

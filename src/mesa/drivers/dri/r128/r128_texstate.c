@@ -187,6 +187,341 @@ static GLboolean r128SetTexImages( r128ContextPtr rmesa,
 #define INPUT_PREVIOUS			(R128_INPUT_FACTOR_PREV_COLOR |	\
 					 R128_INP_FACTOR_A_PREV_ALPHA)
 
+
+/* ================================================================
+ * GL_COMBINE: the combiner computes op(color factor, input factor) like a
+ * Direct3D texture stage, the color factor is the texture side argument
+ * (texture, constant or previous color), the input factor the fragment
+ * side one (interpolated, constant or previous color).
+ */
+
+#define R128_NO_ARG		0xffffffff
+
+/* Combiner arguments with GL_PREVIOUS of the first stage resolved */
+struct r128_comb_args {
+   GLenum src[3];
+   GLenum op[3];
+};
+
+static GLboolean r128TexHasAlpha( uint32_t datatype )
+{
+   return datatype == R128_TEX_DATATYPE_ARGB8888 ||
+	  datatype == R128_TEX_DATATYPE_ARGB4444 ||
+	  datatype == R128_TEX_DATATYPE_ARGB1555;
+}
+
+static GLuint r128ColorFactor( GLenum src, GLenum op, GLboolean texAlpha )
+{
+   switch ( src ) {
+   case GL_TEXTURE:
+      switch ( op ) {
+      case GL_SRC_COLOR:		return R128_COLOR_FACTOR_TEX;
+      case GL_ONE_MINUS_SRC_COLOR:	return R128_COLOR_FACTOR_NTEX;
+      case GL_SRC_ALPHA:
+	 return texAlpha ? R128_COLOR_FACTOR_ALPHA : R128_NO_ARG;
+      case GL_ONE_MINUS_SRC_ALPHA:
+	 return texAlpha ? R128_COLOR_FACTOR_NALPHA : R128_NO_ARG;
+      }
+      break;
+   case GL_CONSTANT:
+      if ( op == GL_SRC_COLOR )
+	 return R128_COLOR_FACTOR_CONST_COLOR;
+      if ( op == GL_ONE_MINUS_SRC_COLOR )
+	 return R128_COLOR_FACTOR_NCONST_COLOR;
+      break;
+   case GL_PREVIOUS:
+      if ( op == GL_SRC_COLOR )
+	 return R128_COLOR_FACTOR_PREV_COLOR;
+      break;
+   }
+   return R128_NO_ARG;
+}
+
+static GLuint r128InputFactor( GLenum src, GLenum op )
+{
+   const GLboolean alpha = (op == GL_SRC_ALPHA);
+
+   if ( op != GL_SRC_COLOR && op != GL_SRC_ALPHA )
+      return R128_NO_ARG;
+
+   switch ( src ) {
+   case GL_PRIMARY_COLOR:
+      return alpha ? R128_INPUT_FACTOR_INT_ALPHA : R128_INPUT_FACTOR_INT_COLOR;
+   case GL_CONSTANT:
+      return alpha ? R128_INPUT_FACTOR_CONST_ALPHA :
+		     R128_INPUT_FACTOR_CONST_COLOR;
+   case GL_PREVIOUS:
+      return alpha ? R128_INPUT_FACTOR_PREV_ALPHA :
+		     R128_INPUT_FACTOR_PREV_COLOR;
+   }
+   return R128_NO_ARG;
+}
+
+static GLuint r128AlphaFactor( GLenum src, GLenum op, GLboolean texAlpha )
+{
+   if ( src != GL_TEXTURE || !texAlpha )
+      return R128_NO_ARG;
+   return op == GL_SRC_ALPHA ? R128_ALPHA_FACTOR_TEX_ALPHA :
+			       R128_ALPHA_FACTOR_NTEX_ALPHA;
+}
+
+static GLuint r128AlphaInput( GLenum src, GLenum op )
+{
+   if ( op != GL_SRC_ALPHA )
+      return R128_NO_ARG;
+
+   switch ( src ) {
+   case GL_PRIMARY_COLOR:	return R128_INP_FACTOR_A_INT_ALPHA;
+   case GL_CONSTANT:		return R128_INP_FACTOR_A_CONST_ALPHA;
+   case GL_PREVIOUS:		return R128_INP_FACTOR_A_PREV_ALPHA;
+   }
+   return R128_NO_ARG;
+}
+
+static GLboolean r128SameArg( const struct r128_comb_args *a, int i, int j )
+{
+   return a->src[i] == a->src[j] && a->op[i] == a->op[j];
+}
+
+/* Assign two arguments of a commutative function to the factor and input,
+ * the previous stage preferably as input like the X driver used it
+ */
+static GLboolean r128CommuteArgs( const struct r128_comb_args *a,
+				  GLboolean texAlpha, GLboolean alpha,
+				  GLuint *f, GLuint *i )
+{
+   const int first = (a->src[0] == GL_PREVIOUS);
+   int n, k;
+
+   for ( n = 0 ; n < 2 ; n++ ) {
+      k = n ^ first;
+      if ( alpha ) {
+	 *f = r128AlphaFactor( a->src[k], a->op[k], texAlpha );
+	 *i = r128AlphaInput( a->src[!k], a->op[!k] );
+      } else {
+	 *f = r128ColorFactor( a->src[k], a->op[k], texAlpha );
+	 *i = r128InputFactor( a->src[!k], a->op[!k] );
+      }
+      if ( *f != R128_NO_ARG && *i != R128_NO_ARG )
+	 return GL_TRUE;
+   }
+   return GL_FALSE;
+}
+
+static GLboolean r128CombineColor( r128ContextPtr rmesa,
+				   const struct gl_tex_env_combine_state *c,
+				   struct r128_comb_args *a, GLboolean texAlpha,
+				   GLuint input, GLuint *out )
+{
+   GLuint f = R128_COLOR_FACTOR_TEX, i = input, func;
+   GLenum tmp;
+
+   switch ( c->ModeRGB ) {
+   case GL_INTERPOLATE:
+      if ( c->ScaleShiftRGB )
+	 return GL_FALSE;
+
+      /* The function weights the factor, swap for the inverted weight */
+      if ( a->op[2] == GL_ONE_MINUS_SRC_ALPHA ||
+	   a->op[2] == GL_ONE_MINUS_SRC_COLOR ) {
+	 tmp = a->src[0]; a->src[0] = a->src[1]; a->src[1] = tmp;
+	 tmp = a->op[0]; a->op[0] = a->op[1]; a->op[1] = tmp;
+      }
+
+      /* Equal arguments or the alpha 1 of a texture without alpha */
+      if ( r128SameArg( a, 0, 1 ) ||
+	   (a->src[2] == GL_TEXTURE && !texAlpha &&
+	    (a->op[2] == GL_SRC_ALPHA || a->op[2] == GL_ONE_MINUS_SRC_ALPHA)) )
+	 goto replace;
+
+      if ( a->op[2] == GL_SRC_ALPHA || a->op[2] == GL_ONE_MINUS_SRC_ALPHA ) {
+	 switch ( a->src[2] ) {
+	 case GL_TEXTURE:	func = R128_COMB_BLEND_TEXTURE;	break;
+	 case GL_PRIMARY_COLOR:	func = R128_COMB_BLEND_VERTEX;	break;
+	 case GL_CONSTANT:	func = R128_COMB_BLEND_CONST;	break;
+	 case GL_PREVIOUS:	func = R128_COMB_BLEND_PREV;	break;
+	 default:		return GL_FALSE;
+	 }
+      } else {
+	 /* Weighted by the texture color, the GL_BLEND function of the Pro */
+	 if ( a->src[2] != GL_TEXTURE || R128_IS_PLAIN( rmesa ) )
+	    return GL_FALSE;
+	 func = R128_COMB_MODULATE2X | R128_COMB_FCN_MSB;
+      }
+
+      f = r128ColorFactor( a->src[0], a->op[0], texAlpha );
+      i = r128InputFactor( a->src[1], a->op[1] );
+      if ( f == R128_NO_ARG || i == R128_NO_ARG )
+	 return GL_FALSE;
+      break;
+
+   case GL_REPLACE:
+      if ( c->ScaleShiftRGB )
+	 return GL_FALSE;
+   replace:
+      func = R128_COMB_COPY_INP;
+      i = r128InputFactor( a->src[0], a->op[0] );
+      if ( i == R128_NO_ARG ) {
+	 func = R128_COMB_COPY;
+	 i = input;
+	 f = r128ColorFactor( a->src[0], a->op[0], texAlpha );
+	 if ( f == R128_NO_ARG )
+	    return GL_FALSE;
+      }
+      break;
+
+   case GL_MODULATE:
+      func = c->ScaleShiftRGB == 2 ? R128_COMB_MODULATE4X :
+	     c->ScaleShiftRGB == 1 ? R128_COMB_MODULATE2X : R128_COMB_MODULATE;
+      if ( !r128CommuteArgs( a, texAlpha, GL_FALSE, &f, &i ) )
+	 return GL_FALSE;
+      break;
+
+   case GL_ADD:
+      if ( c->ScaleShiftRGB )
+	 return GL_FALSE;
+      func = R128_COMB_ADD;
+      if ( !r128CommuteArgs( a, texAlpha, GL_FALSE, &f, &i ) )
+	 return GL_FALSE;
+      break;
+
+   case GL_ADD_SIGNED:
+      if ( c->ScaleShiftRGB > 1 )
+	 return GL_FALSE;
+      func = c->ScaleShiftRGB ? R128_COMB_ADD_SIGNED2X : R128_COMB_ADD_SIGNED;
+      if ( !r128CommuteArgs( a, texAlpha, GL_FALSE, &f, &i ) )
+	 return GL_FALSE;
+      break;
+
+   default:
+      return GL_FALSE;
+   }
+
+   *out = func | f | i;
+   return GL_TRUE;
+}
+
+static GLboolean r128CombineAlpha( const struct gl_tex_env_combine_state *c,
+				   struct r128_comb_args *a, GLboolean texAlpha,
+				   GLuint input, GLuint *out )
+{
+   GLuint f = R128_ALPHA_FACTOR_TEX_ALPHA, i = input, func;
+
+   switch ( c->ModeA ) {
+   case GL_INTERPOLATE:
+      if ( c->ScaleShiftA )
+	 return GL_FALSE;
+      if ( a->src[2] == GL_TEXTURE && !texAlpha ) {
+	 /* Weight 1 or 0 */
+	 if ( a->op[2] == GL_ONE_MINUS_SRC_ALPHA ) {
+	    a->src[0] = a->src[1];
+	    a->op[0] = a->op[1];
+	 }
+      } else if ( !r128SameArg( a, 0, 1 ) ) {
+	 return GL_FALSE;
+      }
+      goto replace;
+
+   case GL_REPLACE:
+      if ( c->ScaleShiftA )
+	 return GL_FALSE;
+   replace:
+      func = R128_COMB_ALPHA_COPY_INP;
+      i = r128AlphaInput( a->src[0], a->op[0] );
+      if ( i == R128_NO_ARG ) {
+	 func = R128_COMB_ALPHA_COPY;
+	 i = input;
+	 f = r128AlphaFactor( a->src[0], a->op[0], texAlpha );
+	 if ( f == R128_NO_ARG )
+	    return GL_FALSE;
+      }
+      break;
+
+   case GL_MODULATE:
+      func = c->ScaleShiftA == 2 ? R128_COMB_ALPHA_MODULATE4X :
+	     c->ScaleShiftA == 1 ? R128_COMB_ALPHA_MODULATE2X :
+	     R128_COMB_ALPHA_MODULATE;
+      if ( !r128CommuteArgs( a, texAlpha, GL_TRUE, &f, &i ) )
+	 return GL_FALSE;
+      break;
+
+   case GL_ADD:
+      if ( c->ScaleShiftA )
+	 return GL_FALSE;
+      func = R128_COMB_ALPHA_ADD;
+      if ( !r128CommuteArgs( a, texAlpha, GL_TRUE, &f, &i ) )
+	 return GL_FALSE;
+      break;
+
+   case GL_ADD_SIGNED:
+      if ( c->ScaleShiftA > 1 )
+	 return GL_FALSE;
+      func = c->ScaleShiftA ? R128_COMB_ALPHA_ADD_SIGNED2X :
+			      R128_COMB_ALPHA_ADD_SIGNED;
+      if ( !r128CommuteArgs( a, texAlpha, GL_TRUE, &f, &i ) )
+	 return GL_FALSE;
+      break;
+
+   default:
+      return GL_FALSE;
+   }
+
+   *out = func | f | i;
+   return GL_TRUE;
+}
+
+static GLboolean r128UsesConstant( const struct gl_tex_env_combine_state *c )
+{
+   int k;
+
+   for ( k = 0 ; k < c->_NumArgsRGB ; k++ ) {
+      if ( c->SourceRGB[k] == GL_CONSTANT )
+	 return GL_TRUE;
+   }
+   for ( k = 0 ; k < c->_NumArgsA ; k++ ) {
+      if ( c->SourceA[k] == GL_CONSTANT )
+	 return GL_TRUE;
+   }
+   return GL_FALSE;
+}
+
+static GLboolean r128UpdateTextureCombine( struct gl_context *ctx, int unit,
+					   GLuint *combine )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   const struct gl_tex_env_combine_state *c =
+      &ctx->Texture.FixedFuncUnit[rmesa->tmu_source[unit]].Combine;
+   const GLboolean texAlpha =
+      r128TexHasAlpha( rmesa->CurrentTexObj[unit]->textureFormat );
+   struct r128_comb_args rgb, alpha;
+   GLuint color, a;
+   int k;
+
+   for ( k = 0 ; k < 3 ; k++ ) {
+      /* The previous stage of the first one is the primary color */
+      rgb.src[k] = (c->SourceRGB[k] == GL_PREVIOUS && unit == 0) ?
+		   GL_PRIMARY_COLOR : c->SourceRGB[k];
+      rgb.op[k] = c->OperandRGB[k];
+      alpha.src[k] = (c->SourceA[k] == GL_PREVIOUS && unit == 0) ?
+		     GL_PRIMARY_COLOR : c->SourceA[k];
+      alpha.op[k] = c->OperandA[k];
+   }
+
+   if ( !r128CombineColor( rmesa, c, &rgb, texAlpha,
+			   unit ? R128_INPUT_FACTOR_PREV_COLOR :
+				  R128_INPUT_FACTOR_INT_COLOR, &color ) ||
+	!r128CombineAlpha( c, &alpha, texAlpha,
+			   unit ? R128_INP_FACTOR_A_PREV_ALPHA :
+				  R128_INP_FACTOR_A_INT_ALPHA, &a ) )
+      return GL_FALSE;
+
+   if ( r128UsesConstant( c ) )
+      rmesa->const_units |= 1 << unit;
+
+   *combine = color | a;
+   return GL_TRUE;
+}
+
 static GLboolean r128UpdateTextureEnv( struct gl_context *ctx, int unit )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
@@ -195,11 +530,24 @@ static GLboolean r128UpdateTextureEnv( struct gl_context *ctx, int unit )
       &ctx->Texture.FixedFuncUnit[source];
    const struct gl_texture_object *tObj = ctx->Texture.Unit[source]._Current;
    const GLenum format = tObj->Image[0][tObj->Attrib.BaseLevel]->_BaseFormat;
-   GLuint combine;
+   GLuint combine, env_color;
+   GLubyte c[4];
+   int k;
 
    if ( R128_DEBUG & DEBUG_VERBOSE_API ) {
       fprintf( stderr, "%s( %p, %d )\n",
 	       __func__, (void *) ctx, unit );
+   }
+
+   for ( k = 0 ; k < 4 ; k++ )
+      CLAMPED_FLOAT_TO_UBYTE( c[k], texUnit->EnvColor[k] );
+   env_color = r128PackColor( 4, c[0], c[1], c[2], c[3] );
+   rmesa->env_color[unit] = env_color;
+
+   if ( texUnit->EnvMode == GL_COMBINE ) {
+      if ( !r128UpdateTextureCombine( ctx, unit, &combine ) )
+	 return GL_FALSE;
+      goto done;
    }
 
    if ( unit == 0 ) {
@@ -285,6 +633,7 @@ static GLboolean r128UpdateTextureEnv( struct gl_context *ctx, int unit )
        */
       if ( !R128_IS_PLAIN( rmesa ) ) {
          /* XXX this hasn't been fully tested, I don't have a Pro card. -BP */
+	 rmesa->const_units |= 1 << unit;
 	 switch ( format ) {
 	 case GL_RGBA:
 	 case GL_LUMINANCE_ALPHA:
@@ -305,7 +654,7 @@ static GLboolean r128UpdateTextureEnv( struct gl_context *ctx, int unit )
 
 	 case GL_INTENSITY:
 	    /* GH: We could be smarter about this... */
-	    switch ( rmesa->env_color & 0xff000000 ) {
+	    switch ( env_color & 0xff000000 ) {
 	    case 0x00000000:
 	       combine |= (COLOR_COMB_BLEND_COLOR |	/* C = Cf(1-It)+CcIt */
 			   ALPHA_COMB_MODULATE_NTEX);	/* A = Af(1-It)      */
@@ -327,13 +676,15 @@ static GLboolean r128UpdateTextureEnv( struct gl_context *ctx, int unit )
       /* Rage 128 has to fake some cases of GL_BLEND, otherwise fallback
        * to software rendering.
        */
-      if ( rmesa->blend_flags ) {
+      if ( (rmesa->blend_flags & R128_BLEND_MULTITEX) ||
+	   (env_color != 0x00000000 && env_color != 0xff000000 &&
+	    env_color != 0x00ffffff && env_color != 0xffffffff) ) {
 	 return GL_FALSE;
       }
       switch ( format ) {
       case GL_RGBA:
       case GL_LUMINANCE_ALPHA:
-	 switch ( rmesa->env_color & 0x00ffffff ) {
+	 switch ( env_color & 0x00ffffff ) {
 	 case 0x00000000:
 	    combine |= (COLOR_COMB_MODULATE_NTEX |	/* C = Cf(1-Ct)      */
 			ALPHA_COMB_MODULATE);		/* A = AfAt          */
@@ -358,7 +709,7 @@ static GLboolean r128UpdateTextureEnv( struct gl_context *ctx, int unit )
 	 break;
       case GL_RGB:
       case GL_LUMINANCE:
-	 switch ( rmesa->env_color & 0x00ffffff ) {
+	 switch ( env_color & 0x00ffffff ) {
 	 case 0x00000000:
 	    combine |= (COLOR_COMB_MODULATE_NTEX |	/* C = Cf(1-Ct)      */
 			ALPHA_COMB_COPY_INPUT);		/* A = Af            */
@@ -391,7 +742,7 @@ static GLboolean r128UpdateTextureEnv( struct gl_context *ctx, int unit )
 	 }
 	 break;
       case GL_INTENSITY:
-	 switch ( rmesa->env_color & 0x00ffffff ) {
+	 switch ( env_color & 0x00ffffff ) {
 	 case 0x00000000:
 	    combine |= COLOR_COMB_MODULATE_NTEX;	/* C = Cf(1-It)      */
 	    break;
@@ -410,7 +761,7 @@ static GLboolean r128UpdateTextureEnv( struct gl_context *ctx, int unit )
 			ALPHA_COMB_MODULATE);		/* A = fallback      */
 	    return GL_FALSE;
 	 }
-	 switch ( rmesa->env_color & 0xff000000 ) {
+	 switch ( env_color & 0xff000000 ) {
 	 case 0x00000000:
 	    combine |= ALPHA_COMB_MODULATE_NTEX;	/* A = Af(1-It)      */
 	    break;
@@ -466,6 +817,7 @@ static GLboolean r128UpdateTextureEnv( struct gl_context *ctx, int unit )
       return GL_FALSE;
    }
 
+done:
    if ( rmesa->tex_combine[unit] != combine ) {
      rmesa->tex_combine[unit] = combine;
      rmesa->dirty |= R128_UPLOAD_TEX0 << unit;
@@ -569,8 +921,22 @@ void r128UpdateTextureState( struct gl_context *ctx )
       rmesa->tmu_source[1] = 0;
    }
 
+   rmesa->const_units = 0;
    ok = (updateTextureUnit( ctx, 0, (enabled & 0x03) != 0 ) &&
 	 updateTextureUnit( ctx, 1, (enabled & 0x03) == 0x03 ));
+
+   /* Both units share the constant color register */
+   if ( ok && rmesa->const_units ) {
+      const int unit = (rmesa->const_units & 1) ? 0 : 1;
+
+      if ( rmesa->const_units == 0x3 &&
+	   rmesa->env_color[0] != rmesa->env_color[1] )
+	 ok = GL_FALSE;
+      else if ( rmesa->setup.constant_color_c != rmesa->env_color[unit] ) {
+	 rmesa->setup.constant_color_c = rmesa->env_color[unit];
+	 rmesa->dirty |= R128_UPLOAD_CONTEXT;
+      }
+   }
 
    FALLBACK( rmesa, R128_FALLBACK_TEXTURE, !ok );
 }

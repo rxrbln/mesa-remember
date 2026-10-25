@@ -220,6 +220,7 @@ GLboolean r128CreateContext( gl_api api,
    _tnl_allow_vertex_fog( ctx, GL_TRUE );
 
    ctx->Extensions.MESA_ycbcr_texture = true;
+   ctx->Extensions.ARB_texture_env_combine = true;
 
    r128InitTriFuncs( ctx );
    r128DDInitStateFuncs( ctx );
