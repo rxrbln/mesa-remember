@@ -102,6 +102,31 @@ extern float log2_table[LOG2_TABLE_SIZE];
 /**
  * Fast approximation to log2(x).
  */
+/**
+ * Reciprocal square root.  PowerPC without a square root instruction (603,
+ * 750, 7400) refines its frsqrte estimate instead of calling a software
+ * sqrt and dividing, within 1 ulp of 1 / sqrtf(x).
+ */
+static inline float
+util_rsqrtf(float x)
+{
+#if defined(__GNUC__) && defined(_ARCH_PPCGR) && !defined(_ARCH_PPCSQ)
+   double y;
+
+   if (!(x > 0.0f) || isinf(x))
+      return 1.0f / sqrtf(x);
+   __asm__("frsqrte %0,%1" : "=f"(y) : "f"((double)x));
+   /* each Newton step doubles the 5 bits of the estimate */
+   y = y * (1.5 - 0.5 * x * y * y);
+   y = y * (1.5 - 0.5 * x * y * y);
+   y = y * (1.5 - 0.5 * x * y * y);
+   return (float)y;
+#else
+   return 1.0f / sqrtf(x);
+#endif
+}
+
+
 static inline float
 util_fast_log2(float x)
 {
