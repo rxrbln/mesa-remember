@@ -101,8 +101,10 @@ r128_cmdbuf_add_bo(struct r128_cmdbuf *cb, struct r128_bo *bo, uint32_t flags,
          cb->bo_list[i].flags |= flags;
          if (cb->bo_tex[i] && !texture) {
             cb->bo_tex[i] = false;
-            cb->tex_size -= bo->size;
-            cb->rt_size += bo->size;
+            if (!bo->pinned) {
+               cb->tex_size -= bo->size;
+               cb->rt_size += bo->size;
+            }
          }
          return i;
       }
@@ -137,7 +139,10 @@ r128_cmdbuf_add_bo(struct r128_cmdbuf *cb, struct r128_bo *bo, uint32_t flags,
    cb->bo_list[i].handle = bo->handle;
    cb->bo_list[i].flags = flags;
    cb->nr_bos++;
-   if (texture)
+   /* Pinned scanout buffers need no room in the batch */
+   if (bo->pinned)
+      ;
+   else if (texture)
       cb->tex_size += bo->size;
    else
       cb->rt_size += bo->size;
@@ -178,7 +183,7 @@ r128_cmdbuf_extra_size(const struct r128_cmdbuf *cb,
    *rt = 0;
    *tex = 0;
    for (i = 0; i < n; i++) {
-      if (!bos[i] || r128_cmdbuf_references(cb, bos[i]))
+      if (!bos[i] || bos[i]->pinned || r128_cmdbuf_references(cb, bos[i]))
          continue;
       for (j = 0; j < i; j++)
          if (bos[j] == bos[i])

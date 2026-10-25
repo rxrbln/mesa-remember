@@ -48,6 +48,7 @@ struct r128_bo {
    uint32_t name;		/* flink name, 0 for local objects */
    uint64_t size;
    void *map;
+   bool pinned;			/* scanout buffer of the X server */
 };
 
 bool r128_bo_manager_init(struct r128_bo_manager *bom, int fd);

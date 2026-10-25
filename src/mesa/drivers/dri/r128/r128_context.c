@@ -69,6 +69,11 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #include "utils.h"
 
+/* DRI2 buffer flag of the X driver: the buffer object is a pinned screen
+ * image (the reservation or a page flip image)
+ */
+#define R128_DRI2_BUFFER_PINNED		0x1
+
 #ifndef R128_DEBUG
 int R128_DEBUG = (0);
 #endif
@@ -421,6 +426,8 @@ r128_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
 		 buffers[i].cpp, buffers[i].pitch);
 
       bo = r128_bo_open_name( &r128Screen->bom, buffers[i].name );
+      if (bo && (buffers[i].flags & R128_DRI2_BUFFER_PINNED))
+	 bo->pinned = true;
       r128_bo_reference( &rb->bo, bo );
       r128_bo_unref( bo );
    }
