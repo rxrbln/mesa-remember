@@ -333,6 +333,9 @@ ffbCreateContext(gl_api api,
 	ctx->Const.MaxDrawBuffers = 1;
 	ctx->Const.MaxColorAttachments = 1;
 
+	/* textures are rendered by swrast from system memory */
+	ctx->Const.Max3DTextureLevels = 9;
+
 	/* Instead of having GCC emit these constants a zillion times
 	 * everywhere in the driver, put them here.
 	 */
