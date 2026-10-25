@@ -1053,11 +1053,52 @@ static GLboolean r128SetupProjTex( struct gl_context *ctx,
    return GL_TRUE;
 }
 
+/**
+ * The texture unit samples 1/64 texel too low at positive coordinates and
+ * exactly at negative ones (probed).  Repeating coordinates of the vertex
+ * buffer are moved below zero by a whole (for mirrored: even) number of
+ * texture sizes, clamped ones get the offset of the base level added.
+ */
+static void r128SetupTexShift( struct gl_context *ctx, const GLuint *attr,
+			       GLuint nr )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+   GLuint i, j, k;
+
+   for ( k = 0 ; k < nr ; k++ ) {
+      const GLvector4f *v = VB->AttribPtr[attr[k]];
+
+      for ( j = 0 ; j < 2 ; j++ ) {
+	 GLfloat max = 0.0F, shift;
+
+	 if ( !rmesa->st_wrap[k][j] ) {
+	    rmesa->st_add[k][j] = rmesa->st_bias[k][j];
+	    continue;
+	 }
+	 if ( j < v->size ) {
+	    for ( i = 0 ; i < VB->Count ; i++ ) {
+	       const GLfloat *c = r128AttribElt( v, i );
+	       const GLfloat st = rmesa->ptex && v->size == 4 ?
+				  c[j] / c[3] : c[j];
+
+	       if ( i == 0 || st > max )
+		  max = st;
+	    }
+	 }
+	 shift = -(floorf( max ) + 1.0F);
+	 if ( rmesa->st_wrap[k][j] == 2 && fmodf( shift, 2.0F ) )
+	    shift -= 1.0F;
+	 rmesa->st_add[k][j] = shift;
+      }
+   }
+}
+
 static void r128BuildVertices( struct gl_context *ctx, GLuint start,
 			       GLuint end, GLuint newinputs )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
-   GLuint i;
+   GLuint i, k;
 
    _tnl_build_vertices( ctx, start, end, newinputs );
 
@@ -1067,6 +1108,20 @@ static void r128BuildVertices( struct gl_context *ctx, GLuint start,
       for ( i = start ; i < end ; i++ ) {
 	 rmesa->ptex_q[i] = r128AttribElt( v, i )[3];
 	 r128FoldQ( rmesa, i, rmesa->ptex_q[i] );
+      }
+   }
+
+   /* Interpolation and the folded q keep a constant offset */
+   for ( k = 0 ; k < 2 ; k++ ) {
+      const GLuint st = rmesa->ptex_st[k];
+      GLfloat *v;
+
+      if ( !st )
+	 continue;
+      for ( i = start ; i < end ; i++ ) {
+	 v = (GLfloat *) (rmesa->verts + i * rmesa->vertex_size * 4);
+	 v[st] += rmesa->st_add[k][0];
+	 v[st + 1] += rmesa->st_add[k][1];
       }
    }
 }
@@ -1203,6 +1258,7 @@ static void r128RenderStart( struct gl_context *ctx )
 
    FALLBACK( rmesa, R128_FALLBACK_PROJTEX,
 	     !r128SetupProjTex( ctx, tex_attr, nr_tex ) );
+   r128SetupTexShift( ctx, tex_attr, nr_tex );
 
    /* Only need to change the vertex emit code if there has been a
     * statechange to a TNL index.

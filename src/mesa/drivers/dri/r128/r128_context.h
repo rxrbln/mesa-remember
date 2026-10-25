@@ -255,6 +255,9 @@ struct r128_context {
    GLboolean ptex;
    GLuint ptex_attr;			/* attribute holding q */
    GLuint ptex_st[2];			/* dword of s per unit, 0 if unused */
+   GLfloat st_bias[2][2];		/* per unit, see r128SetupTexShift */
+   GLubyte st_wrap[2][2];		/* 0 clamping, 1 repeat, 2 mirrored */
+   GLfloat st_add[2][2];		/* added to s and t of the vertices */
    GLfloat *ptex_q;			/* q per vertex, tnl vb.Size entries */
 
    GLuint NewGLState;

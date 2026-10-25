@@ -853,6 +853,23 @@ static GLboolean update_tex_common( struct gl_context *ctx, int unit )
    rmesa->CurrentTexObj[unit] = t;
    rmesa->dirty |= R128_UPLOAD_TEX0 << unit;
 
+   /* The texture unit samples 1/64 texel too low at positive coordinates
+    * (probed), see r128SetupTexShift()
+    */
+   {
+      const struct gl_texture_image *base = tObj->Image[0][t->firstLevel];
+      const GLenum wrap[2] = { samp->Attrib.WrapS,
+			       tObj->Target == GL_TEXTURE_1D ? GL_REPEAT :
+			       samp->Attrib.WrapT };
+      int j;
+
+      rmesa->st_bias[unit][0] = 1.0F / (64 * base->Width);
+      rmesa->st_bias[unit][1] = 1.0F / (64 * base->Height);
+      for ( j = 0 ; j < 2 ; j++ )
+	 rmesa->st_wrap[unit][j] = wrap[j] == GL_REPEAT ? 1 :
+				   wrap[j] == GL_MIRRORED_REPEAT ? 2 : 0;
+   }
+
    if ( unit == 0 ) {
       rmesa->setup.tex_cntl_c       |= R128_TEXMAP_ENABLE;
       rmesa->setup.scale_3d_cntl    &= ~R128_TEX_CACHE_SPLIT;
