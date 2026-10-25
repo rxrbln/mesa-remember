@@ -70,6 +70,20 @@ static const struct debug_control debug_control[] = {
 };
 
 
+/* glGetString(): the renderer names the chip, the rest is core Mesa's */
+static const GLubyte *
+pm2GetString(struct gl_context *ctx, GLenum name)
+{
+   switch (name) {
+   case GL_VENDOR:
+      return (const GLubyte *) "René Rebe";
+   case GL_RENDERER:
+      return (const GLubyte *) pm2GetRendererString(PM2_CONTEXT(ctx)->screen);
+   default:
+      return NULL;
+   }
+}
+
 GLboolean
 pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
                  __DRIcontext *driContextPriv,
@@ -103,6 +117,7 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
                        sPriv->myNum, "permedia2", NULL, NULL, NULL, 0, NULL, 0);
 
    _mesa_init_driver_functions(&functions);
+   functions.GetString = pm2GetString;
    _tnl_init_driver_draw_function(&functions);
    pm2InitTextureFuncs(&functions);
    pm2InitRenderFuncs(&functions);
