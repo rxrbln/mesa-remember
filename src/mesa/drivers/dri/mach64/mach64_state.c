@@ -667,14 +667,25 @@ void mach64UpdateDrawBuffer( struct gl_context *ctx )
    FALLBACK( mmesa, MACH64_FALLBACK_DRAW_BUFFER, fallback );
 }
 
+/* The front buffer is fetched from the window system on first use */
 static void mach64DDDrawBuffer( struct gl_context *ctx )
 {
+   __DRIcontext *driContext = MACH64_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+       driContext->driDrawablePriv)
+      mach64_update_renderbuffers( driContext, driContext->driDrawablePriv );
+
    mach64UpdateDrawBuffer( ctx );
 }
 
 static void mach64DDReadBuffer( struct gl_context *ctx, GLenum mode )
 {
-   /* nothing, reads are done by mapping the renderbuffer */
+   __DRIcontext *driContext = MACH64_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+       driContext->driReadablePriv)
+      mach64_update_renderbuffers( driContext, driContext->driReadablePriv );
 }
 
 /* =============================================================
