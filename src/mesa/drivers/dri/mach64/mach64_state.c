@@ -411,30 +411,14 @@ static void mach64DDScissor( struct gl_context *ctx )
 static void mach64UpdateCull( struct gl_context *ctx )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   GLfloat backface_sign = 1;
+   GLboolean ccw = ctx->Polygon.FrontFace == GL_CCW;
+   GLenum mode = ctx->Polygon.CullFlag ? ctx->Polygon.CullFaceMode : GL_NONE;
 
-   if ( ctx->Polygon.CullFlag /*&& ctx->PB->primitive == GL_POLYGON*/ ) {
-      backface_sign = 1;
-      switch ( ctx->Polygon.CullFaceMode ) {
-      case GL_BACK:
-	 if ( ctx->Polygon.FrontFace == GL_CCW )
-	    backface_sign = -1;
-	 break;
-      case GL_FRONT:
-	 if ( ctx->Polygon.FrontFace != GL_CCW )
-	    backface_sign = -1;
-	 break;
-      default:
-      case GL_FRONT_AND_BACK:
-	 backface_sign = 0;
-	 break;
-      }
-   } else {
-      backface_sign = 0;
-   }
-
-   mmesa->backface_sign = backface_sign;
-
+   /* CCW front faces have a negative window area */
+   mmesa->cull_neg_area = mode == GL_FRONT_AND_BACK ||
+			  (mode == GL_FRONT && ccw) || (mode == GL_BACK && !ccw);
+   mmesa->cull_pos_area = mode == GL_FRONT_AND_BACK ||
+			  (mode == GL_FRONT && !ccw) || (mode == GL_BACK && ccw);
 }
 
 static void mach64DDCullFace( struct gl_context *ctx, GLenum mode )

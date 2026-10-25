@@ -237,8 +237,8 @@ struct mach64_context {
    mach64_line_func draw_line;
    mach64_tri_func draw_tri;
 
-   /* Culling */
-   GLfloat backface_sign;
+   /* Culling by the sign of the window area */
+   GLboolean cull_neg_area, cull_pos_area;
 
    /* Vertex data of the next vertex packet, a little-endian register
     * write stream

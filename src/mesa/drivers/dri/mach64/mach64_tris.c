@@ -150,9 +150,7 @@ static inline void mach64_draw_quad( mach64ContextPtr mmesa,
    a = (xx[0] - xx[2]) * (yy[1] - yy[2]) -
        (yy[0] - yy[2]) * (xx[1] - xx[2]);
 
-   if ( (mmesa->backface_sign &&
-	((a < 0 && !signbit( mmesa->backface_sign )) || 
-	(a > 0 && signbit( mmesa->backface_sign )))) ) {
+   if ( (a < 0 && mmesa->cull_neg_area) || (a > 0 && mmesa->cull_pos_area) ) {
       /* cull quad */
       if ( MACH64_DEBUG & DEBUG_VERBOSE_PRIMS )
 	 fprintf(stderr,"Quad culled\n");
@@ -226,9 +224,7 @@ static inline void mach64_draw_triangle( mach64ContextPtr mmesa,
    a = (xx[0] - xx[2]) * (yy[1] - yy[2]) -
        (yy[0] - yy[2]) * (xx[1] - xx[2]);
    
-   if ( mmesa->backface_sign &&
-	((a < 0 && !signbit( mmesa->backface_sign )) || 
-	(a > 0 && signbit( mmesa->backface_sign ))) ) {
+   if ( (a < 0 && mmesa->cull_neg_area) || (a > 0 && mmesa->cull_pos_area) ) {
       /* cull triangle */
       if ( MACH64_DEBUG & DEBUG_VERBOSE_PRIMS )
 	 fprintf(stderr,"Triangle culled\n");
@@ -779,9 +775,7 @@ static void mach64FastRenderClippedPoly( struct gl_context *ctx, const GLuint *e
    a = (xx[0] - xx[2]) * (yy[1] - yy[2]) -
        (yy[0] - yy[2]) * (xx[1] - xx[2]);
 
-   if ( (mmesa->backface_sign &&
-	((a < 0 && !signbit( mmesa->backface_sign )) || 
-	(a > 0 && signbit( mmesa->backface_sign )))) ) {
+   if ( (a < 0 && mmesa->cull_neg_area) || (a > 0 && mmesa->cull_pos_area) ) {
       /* cull polygon */
       if ( MACH64_DEBUG & DEBUG_VERBOSE_PRIMS )
 	 fprintf(stderr,"Polygon culled\n");
