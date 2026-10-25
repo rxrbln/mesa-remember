@@ -427,9 +427,11 @@ savageCreateContext( gl_api api,
    ctx->Const.MaxTextureCoordUnits = ctx->Const.MaxTextureUnits;
    ctx->Const.MaxCombinedTextureImageUnits = ctx->Const.MaxTextureUnits;
 
-   /* 2D textures up to 2048x2048, no 3D, cube or rectangle textures */
+   /* 2D textures up to 2048x2048 in hardware, GL 1.2 3D textures up to
+    * 256x256x256 through swrast, no cube or rectangle textures
+    */
    ctx->Const.MaxTextureSize = 1 << SAVAGE_TEX_MAX_LOG2;
-   ctx->Const.Max3DTextureLevels = 1;
+   ctx->Const.Max3DTextureLevels = 9;
    ctx->Const.MaxCubeTextureLevels = 1;
    ctx->Const.StripTextureBorder = GL_TRUE;
 
