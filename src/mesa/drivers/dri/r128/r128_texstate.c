@@ -852,6 +852,12 @@ static GLboolean update_tex_common( struct gl_context *ctx, int unit )
    if ( tObj->Image[0][tObj->Attrib.BaseLevel]->Border > 0 )
       return GL_FALSE;
 
+   /* The border color mode clamps the coordinates to [0,1] like GL_CLAMP */
+   if ( samp->Attrib.WrapS == GL_CLAMP_TO_BORDER ||
+	(tObj->Target != GL_TEXTURE_1D &&
+	 samp->Attrib.WrapT == GL_CLAMP_TO_BORDER) )
+      return GL_FALSE;
+
    r128SetTexSampler( t, samp );
    if ( !r128SetTexImages( rmesa, tObj, samp ) )
       return GL_FALSE;

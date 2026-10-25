@@ -221,6 +221,7 @@ GLboolean r128CreateContext( gl_api api,
 
    ctx->Extensions.MESA_ycbcr_texture = true;
    ctx->Extensions.ARB_texture_env_combine = true;
+   ctx->Extensions.ARB_texture_border_clamp = true;
 
    r128InitTriFuncs( ctx );
    r128DDInitStateFuncs( ctx );

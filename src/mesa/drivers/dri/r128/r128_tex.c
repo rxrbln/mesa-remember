@@ -50,21 +50,25 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
 /**
- * Set the texture wrap modes.  Currently \c GL_REPEAT, \c GL_CLAMP,
- * \c GL_CLAMP_TO_EDGE, and \c GL_MIRRORED_REPEAT are supported.
+ * Set the texture wrap modes.  The border color mode implements GL_CLAMP,
+ * which samples the border color with linear filtering only; with nearest
+ * filtering GL_CLAMP equals GL_CLAMP_TO_EDGE.  GL_CLAMP_TO_BORDER needs
+ * the software rasterizer.
  *
  * \param t Texture object whose wrap modes are to be set
  * \param swrap Wrap mode for the \a s texture coordinate
  * \param twrap Wrap mode for the \a t texture coordinate
+ * \param nearest Minification and magnification sample the nearest texel
  */
-static void r128SetTexWrap( r128TexObjPtr t, GLenum swrap, GLenum twrap )
+static void r128SetTexWrap( r128TexObjPtr t, GLenum swrap, GLenum twrap,
+			    GLboolean nearest )
 {
    t->setup.tex_cntl &= ~(R128_TEX_CLAMP_S_MASK | R128_TEX_CLAMP_T_MASK);
 
    switch ( swrap ) {
    case GL_CLAMP:
-   case GL_CLAMP_TO_BORDER:
-      t->setup.tex_cntl |= R128_TEX_CLAMP_S_BORDER_COLOR;
+      t->setup.tex_cntl |= nearest ? R128_TEX_CLAMP_S_CLAMP :
+				     R128_TEX_CLAMP_S_BORDER_COLOR;
       break;
    case GL_CLAMP_TO_EDGE:
       t->setup.tex_cntl |= R128_TEX_CLAMP_S_CLAMP;
@@ -79,8 +83,8 @@ static void r128SetTexWrap( r128TexObjPtr t, GLenum swrap, GLenum twrap )
 
    switch ( twrap ) {
    case GL_CLAMP:
-   case GL_CLAMP_TO_BORDER:
-      t->setup.tex_cntl |= R128_TEX_CLAMP_T_BORDER_COLOR;
+      t->setup.tex_cntl |= nearest ? R128_TEX_CLAMP_T_CLAMP :
+				     R128_TEX_CLAMP_T_BORDER_COLOR;
       break;
    case GL_CLAMP_TO_EDGE:
       t->setup.tex_cntl |= R128_TEX_CLAMP_T_CLAMP;
@@ -146,7 +150,12 @@ static void r128SetTexBorderColor( r128TexObjPtr t, const GLfloat color[4] )
 void r128SetTexSampler( r128TexObjPtr t,
 			const struct gl_sampler_object *samp )
 {
-   r128SetTexWrap( t, samp->Attrib.WrapS, samp->Attrib.WrapT );
+   const GLenum minf = samp->Attrib.MinFilter;
+
+   r128SetTexWrap( t, samp->Attrib.WrapS, samp->Attrib.WrapT,
+		   samp->Attrib.MagFilter == GL_NEAREST &&
+		   (minf == GL_NEAREST || minf == GL_NEAREST_MIPMAP_NEAREST ||
+		    minf == GL_NEAREST_MIPMAP_LINEAR) );
    r128SetTexFilter( t, samp->Attrib.MinFilter, samp->Attrib.MagFilter );
    r128SetTexBorderColor( t, samp->Attrib.state.border_color.f );
 }
