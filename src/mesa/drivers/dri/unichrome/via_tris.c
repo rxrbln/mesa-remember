@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -31,11 +32,15 @@
 #include "main/macros.h"
 #include "main/colormac.h"
 #include "main/enums.h"
+#include "main/state.h"
+#include "util/u_endian.h"
 
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
+#include "tnl/tnl.h"
 #include "tnl/t_context.h"
 #include "tnl/t_pipeline.h"
+#include "tnl/t_vertex.h"
 
 #include "via_context.h"
 #include "via_tris.h"
@@ -55,25 +60,6 @@
 #define ANY_RASTER_FLAGS (DD_TRI_LIGHT_TWOSIDE|DD_TRI_OFFSET|DD_TRI_UNFILLED)
 
 
-#if 0
-#define COPY_DWORDS(vb, vertsize, v) 		\
-do {						\
-   via_sse_memcpy(vb, v, vertsize * 4);		\
-   vb += vertsize;				\
-} while (0)
-#else
-#if defined( USE_X86_ASM )
-#define COPY_DWORDS(vb, vertsize, v)					\
-    do {								\
-        int j;								\
-        int __tmp;							\
-        __asm__ __volatile__("rep ; movsl"				\
-                              : "=%c" (j), "=D" (vb), "=S" (__tmp)	\
-                              : "0" (vertsize),				\
-                                "D" ((long)vb),				\
-                                "S" ((long)v));				\
-    } while (0)
-#else
 #define COPY_DWORDS(vb, vertsize, v)		\
     do {					\
         int j;					\
@@ -81,8 +67,7 @@ do {						\
             vb[j] = ((GLuint *)v)[j];		\
         vb += vertsize;				\
     } while (0)
-#endif
-#endif
+
 
 static void via_draw_triangle(struct via_context *vmesa,
 			      viaVertexPtr v0,
@@ -443,9 +428,11 @@ static const GLenum hwPrim[GL_POLYGON + 2] = {
 #undef  DO_TWOSIDE
 #undef  DO_FLAT
 #define DO_FALLBACK (0)
-#define DO_OFFSET   (ctx->_TriangleCaps & DD_TRI_OFFSET)
-#define DO_UNFILLED (ctx->_TriangleCaps & DD_TRI_UNFILLED)
-#define DO_TWOSIDE  (ctx->_TriangleCaps & DD_TRI_LIGHT_TWOSIDE)
+#define DO_OFFSET   (ctx->Polygon.OffsetPoint || ctx->Polygon.OffsetLine || \
+                     ctx->Polygon.OffsetFill)
+#define DO_UNFILLED (ctx->Polygon.FrontMode != GL_FILL || \
+                     ctx->Polygon.BackMode != GL_FILL)
+#define DO_TWOSIDE  (ctx->Light.Enabled && ctx->Light.Model.TwoSide)
 #define DO_FLAT     1
 #define TAG(x) x##_flat_specular
 #define IND VIA_MAX_TRIFUNC
@@ -490,7 +477,7 @@ via_fallback_tri(struct via_context *vmesa,
                  viaVertex *v1,
                  viaVertex *v2)
 {    
-    struct gl_context *ctx = vmesa->glCtx;
+    struct gl_context *ctx = &vmesa->glCtx;
     SWvertex v[3];
     _swsetup_Translate(ctx, v0, &v[0]);
     _swsetup_Translate(ctx, v1, &v[1]);
@@ -506,7 +493,7 @@ via_fallback_line(struct via_context *vmesa,
                   viaVertex *v0,
                   viaVertex *v1)
 {
-    struct gl_context *ctx = vmesa->glCtx;
+    struct gl_context *ctx = &vmesa->glCtx;
     SWvertex v[2];
     _swsetup_Translate(ctx, v0, &v[0]);
     _swsetup_Translate(ctx, v1, &v[1]);
@@ -520,7 +507,7 @@ static void
 via_fallback_point(struct via_context *vmesa,
                    viaVertex *v0)
 {
-    struct gl_context *ctx = vmesa->glCtx;
+    struct gl_context *ctx = &vmesa->glCtx;
     SWvertex v[1];
     _swsetup_Translate(ctx, v0, &v[0]);
     viaSpanRenderStart( ctx );
@@ -582,30 +569,17 @@ static void viaRenderClippedPoly(struct gl_context *ctx, const GLuint *elts,
                                  GLuint n)
 {
     TNLcontext *tnl = TNL_CONTEXT(ctx);
-    struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
     GLuint prim = VIA_CONTEXT(ctx)->renderPrimitive;
 
     /* Render the new vertices as an unclipped polygon.
      */
-    {
-        GLuint *tmp = VB->Elts;
-        VB->Elts = (GLuint *)elts;
-        tnl->Driver.Render.PrimTabElts[GL_POLYGON](ctx, 0, n,
-                                                   PRIM_BEGIN|PRIM_END);
-        VB->Elts = tmp;
-    }
+    _tnl_RenderClippedPolygon(ctx, elts, n);
 
     /* Restore the render primitive
      */
     if (prim != GL_POLYGON &&
 	prim != GL_POLYGON + 1)
        tnl->Driver.Render.PrimitiveNotify( ctx, prim );
-}
-
-static void viaRenderClippedLine(struct gl_context *ctx, GLuint ii, GLuint jj)
-{
-    TNLcontext *tnl = TNL_CONTEXT(ctx);
-    tnl->Driver.Render.Line(ctx, ii, jj);
 }
 
 static void viaFastRenderClippedPoly(struct gl_context *ctx, const GLuint *elts,
@@ -616,7 +590,7 @@ static void viaFastRenderClippedPoly(struct gl_context *ctx, const GLuint *elts,
     GLuint *vb = viaExtendPrimitive(vmesa, (n - 2) * 3 * 4 * vertsize);
     GLubyte *vertptr = (GLubyte *)vmesa->verts;
     const GLuint *start = (const GLuint *)V(elts[0]);
-    int i;
+    GLuint i;
 
     for (i = 2; i < n; i++) {
 	COPY_DWORDS(vb, vertsize, V(elts[i - 1]));
@@ -632,24 +606,34 @@ static void viaFastRenderClippedPoly(struct gl_context *ctx, const GLuint *elts,
 
 
 #define _VIA_NEW_VERTEX (_NEW_TEXTURE |                         \
-                         _DD_NEW_SEPARATE_SPECULAR |            \
-                         _DD_NEW_TRI_UNFILLED |                 \
-                         _DD_NEW_TRI_LIGHT_TWOSIDE |            \
+                         _NEW_LIGHT |                           \
+                         _NEW_POLYGON |                         \
                          _NEW_FOG)
 
-#define _VIA_NEW_RENDERSTATE (_DD_NEW_LINE_STIPPLE |            \
-                              _DD_NEW_TRI_UNFILLED |            \
-                              _DD_NEW_TRI_LIGHT_TWOSIDE |       \
-                              _DD_NEW_TRI_OFFSET |              \
-                              _DD_NEW_TRI_STIPPLE |             \
+#define _VIA_NEW_RENDERSTATE (_NEW_LINE |                       \
+                              _NEW_LIGHT |                      \
+                              _NEW_POLYGON |                    \
                               _NEW_POLYGONSTIPPLE)
+
+#define DD_TRI_LIGHT_TWOSIDE (1 << 1)
+#define DD_TRI_UNFILLED      (1 << 2)
+#define DD_TRI_OFFSET        (1 << 5)
+#define DD_SEPARATE_SPECULAR (1 << 9)
 
 
 static void viaChooseRenderState(struct gl_context *ctx)
 {
    TNLcontext *tnl = TNL_CONTEXT(ctx);
    struct via_context *vmesa = VIA_CONTEXT(ctx);
-   GLuint flags = ctx->_TriangleCaps;
+   GLuint flags =
+      ((ctx->Light.Enabled &&
+        ctx->Light.Model.TwoSide) ? DD_TRI_LIGHT_TWOSIDE : 0) |
+      ((ctx->Polygon.FrontMode != GL_FILL ||
+        ctx->Polygon.BackMode != GL_FILL) ? DD_TRI_UNFILLED : 0) |
+      ((ctx->Polygon.OffsetPoint ||
+        ctx->Polygon.OffsetLine ||
+        ctx->Polygon.OffsetFill) ? DD_TRI_OFFSET : 0) |
+      (_mesa_need_secondary_color(ctx) ? DD_SEPARATE_SPECULAR : 0);
    GLuint index = 0;
 
    if (vmesa->ptexHack) {
@@ -705,7 +689,7 @@ static void viaChooseRenderState(struct gl_context *ctx)
       else {
 	 tnl->Driver.Render.PrimTabVerts = _tnl_render_tab_verts;
 	 tnl->Driver.Render.PrimTabElts = _tnl_render_tab_elts;
-	 tnl->Driver.Render.ClippedLine = viaRenderClippedLine;
+	 tnl->Driver.Render.ClippedLine = _tnl_RenderClippedLine;
 	 tnl->Driver.Render.ClippedPolygon = viaRenderClippedPoly;
       }
    }
@@ -743,18 +727,17 @@ static void viaChooseVertexState( struct gl_context *ctx )
 {
    struct via_context *vmesa = VIA_CONTEXT(ctx);
    TNLcontext *tnl = TNL_CONTEXT(ctx);
-   DECLARE_RENDERINPUTS(index_bitset);
+   GLbitfield64 index_bitset = tnl->render_inputs_bitset;
    GLuint regCmdB = HC_HVPMSK_X | HC_HVPMSK_Y | HC_HVPMSK_Z;
    GLuint setupIndex = 0;
 
-   RENDERINPUTS_COPY( index_bitset, tnl->render_inputs_bitset );
    vmesa->vertex_attr_count = 0;
  
    /* EMIT_ATTR's must be in order as they tell t_vertex.c how to
     * build up a hardware vertex.
     */
-   if (RENDERINPUTS_TEST_RANGE( index_bitset, _TNL_FIRST_TEX, _TNL_LAST_TEX ) ||
-       RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_FOG )) {
+   if ((index_bitset & BITFIELD64_RANGE(_TNL_FIRST_TEX, _TNL_NUM_TEX)) ||
+       (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))) {
       EMIT_ATTR( _TNL_ATTRIB_POS, EMIT_4F_VIEWPORT, VIA_EMIT_W, HC_HVPMSK_W );
       vmesa->coloroffset = 4;
    }
@@ -763,14 +746,36 @@ static void viaChooseVertexState( struct gl_context *ctx )
       vmesa->coloroffset = 3;
    }
 
-   /* t_context.c always includes a diffuse color */
+   /* t_context.c always includes a diffuse color.  The engine takes the
+    * colors as little-endian 0xAARRGGBB words, on big-endian hosts the
+    * kernel swaps whole words.
+    */
+#if UTIL_ARCH_BIG_ENDIAN
+   EMIT_ATTR( _TNL_ATTRIB_COLOR0, EMIT_4UB_4F_ARGB, VIA_EMIT_RGBA, 
+	      HC_HVPMSK_Cd );
+#else
    EMIT_ATTR( _TNL_ATTRIB_COLOR0, EMIT_4UB_4F_BGRA, VIA_EMIT_RGBA, 
 	      HC_HVPMSK_Cd );
+#endif
       
    vmesa->specoffset = 0;
-   if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_COLOR1 ) ||
-       RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_FOG )) {
-      if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_COLOR1 )) {
+   if ((index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1)) ||
+       (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))) {
+#if UTIL_ARCH_BIG_ENDIAN
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))
+	 EMIT_ATTR( _TNL_ATTRIB_FOG, EMIT_1UB_1F, VIA_EMIT_FOG, HC_HVPMSK_Cs );
+      else
+	 EMIT_PAD( 1 );
+
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1)) {
+	 vmesa->specoffset = vmesa->coloroffset + 1;
+	 EMIT_ATTR( _TNL_ATTRIB_COLOR1, EMIT_3UB_3F_RGB, VIA_EMIT_SPEC, 
+		    HC_HVPMSK_Cs );
+      }
+      else
+	 EMIT_PAD( 3 );
+#else
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1)) {
 	 vmesa->specoffset = vmesa->coloroffset + 1;
 	 EMIT_ATTR( _TNL_ATTRIB_COLOR1, EMIT_3UB_3F_BGR, VIA_EMIT_SPEC, 
 		    HC_HVPMSK_Cs );
@@ -778,13 +783,14 @@ static void viaChooseVertexState( struct gl_context *ctx )
       else
 	 EMIT_PAD( 3 );
 
-      if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_FOG ))
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))
 	 EMIT_ATTR( _TNL_ATTRIB_FOG, EMIT_1UB_1F, VIA_EMIT_FOG, HC_HVPMSK_Cs );
       else
 	 EMIT_PAD( 1 );
+#endif
    }
 
-   if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_TEX0 )) {
+   if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_TEX0)) {
       if (vmesa->ptexHack)
 	 EMIT_ATTR( _TNL_ATTRIB_TEX0, EMIT_3F_XYW, VIA_EMIT_PTEX0, 
 		    (HC_HVPMSK_S | HC_HVPMSK_T) );
@@ -793,7 +799,7 @@ static void viaChooseVertexState( struct gl_context *ctx )
 		    (HC_HVPMSK_S | HC_HVPMSK_T) );
    }
 
-   if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_TEX1 )) {
+   if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_TEX1)) {
       EMIT_ATTR( _TNL_ATTRIB_TEX1, EMIT_2F, VIA_EMIT_TEX1, 
 		 (HC_HVPMSK_S | HC_HVPMSK_T) );
    }
@@ -826,19 +832,20 @@ static GLboolean viaCheckPTexHack( struct gl_context *ctx )
 {
    TNLcontext *tnl = TNL_CONTEXT(ctx);
    struct vertex_buffer *VB = &tnl->vb;
-   DECLARE_RENDERINPUTS(index_bitset);
+   GLbitfield64 index_bitset = tnl->render_inputs_bitset;
    GLboolean fallback = GL_FALSE;
    GLboolean ptexHack = GL_FALSE;
 
-   RENDERINPUTS_COPY( index_bitset, tnl->render_inputs_bitset );
-
-   if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_TEX0 ) && VB->AttribPtr[_TNL_ATTRIB_TEX0]->size == 4) {
-      if (!RENDERINPUTS_TEST_RANGE( index_bitset, _TNL_ATTRIB_TEX1, _TNL_LAST_TEX ))
+   if ((index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_TEX0)) &&
+       VB->AttribPtr[_TNL_ATTRIB_TEX0]->size == 4) {
+      if (!(index_bitset & BITFIELD64_RANGE(_TNL_ATTRIB_TEX1,
+                                            _TNL_NUM_TEX - 1)))
 	 ptexHack = GL_TRUE; 
       else
 	 fallback = GL_TRUE;
    }
-   if (RENDERINPUTS_TEST( index_bitset, _TNL_ATTRIB_TEX1 ) && VB->AttribPtr[_TNL_ATTRIB_TEX1]->size == 4)
+   if ((index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_TEX1)) &&
+       VB->AttribPtr[_TNL_ATTRIB_TEX1]->size == 4)
       fallback = GL_TRUE;
 
    FALLBACK(VIA_CONTEXT(ctx), VIA_FALLBACK_PROJ_TEXTURE, fallback);
@@ -907,23 +914,24 @@ void viaRasterPrimitive(struct gl_context *ctx,
 
    if (VIA_DEBUG & DEBUG_PRIMS) 
       fprintf(stderr, "%s: %s/%s/%s\n", 
-	      __FUNCTION__, _mesa_lookup_enum_by_nr(glprim),
-	      _mesa_lookup_enum_by_nr(hwprim),
-	      _mesa_lookup_enum_by_nr(ctx->Light.ShadeModel));
+	      __func__, _mesa_enum_to_string(glprim),
+	      _mesa_enum_to_string(hwprim),
+	      _mesa_enum_to_string(ctx->Light.ShadeModel));
 
    assert (!vmesa->newState);
 
    vmesa->renderPrimitive = glprim;
 
    if (hwprim != vmesa->hwPrimitive ||
-       ctx->Light.ShadeModel != vmesa->hwShadeModel) {
+       ctx->Light.ShadeModel != vmesa->hwShadeModel ||
+       vmesa->emitDirty) {
 
       VIA_FINISH_PRIM(vmesa);
 
       /* Ensure no wrapping inside this function  */    
       viaCheckDma( vmesa, 1024 );	
 
-      if (vmesa->newEmitState) {
+      if (vmesa->emitDirty) {
 	 viaEmitState(vmesa);
       }
        
@@ -995,22 +1003,6 @@ void viaRasterPrimitive(struct gl_context *ctx,
     
 /*     assert((vmesa->dmaLow & 0x4) == 0); */
 
-      if (vmesa->dmaCliprectAddr == ~0) {
-	 if (VIA_DEBUG & DEBUG_DMA) 
-	    fprintf(stderr, "reserve cliprect space at %x\n", vmesa->dmaLow);
-	 vmesa->dmaCliprectAddr = vmesa->dmaLow;
-	 BEGIN_RING(8);
-	 OUT_RING( HC_HEADER2 );    
-	 OUT_RING( (HC_ParaType_NotTex << 16) );
-	 OUT_RING( 0xCCCCCCCC );
-	 OUT_RING( 0xCCCCCCCC );
-	 OUT_RING( 0xCCCCCCCC );
-	 OUT_RING( 0xCCCCCCCC );
-	 OUT_RING( 0xCCCCCCCC );
-	 OUT_RING( 0xCCCCCCCC );
-	 ADVANCE_RING();
-      }
-
       assert(vmesa->dmaLastPrim == 0);
 
       BEGIN_RING(8);
@@ -1028,9 +1020,6 @@ void viaRasterPrimitive(struct gl_context *ctx,
       vmesa->hwPrimitive = hwprim;        
       vmesa->dmaLastPrim = vmesa->dmaLow;
    }
-   else {
-      assert(!vmesa->newEmitState);
-   }
 }
 
 /* Callback for mesa:
@@ -1044,9 +1033,9 @@ static void viaRenderPrimitive( struct gl_context *ctx, GLuint prim )
 void viaFinishPrimitive(struct via_context *vmesa)
 {
    if (VIA_DEBUG & (DEBUG_DMA|DEBUG_PRIMS)) 
-      fprintf(stderr, "%s\n", __FUNCTION__);
+      fprintf(stderr, "%s\n", __func__);
 
-   if (!vmesa->dmaLastPrim || vmesa->dmaCliprectAddr == ~0) {
+   if (!vmesa->dmaLastPrim) {
       assert(0);
    }
    else if (vmesa->dmaLow != vmesa->dmaLastPrim) {
@@ -1056,9 +1045,8 @@ void viaFinishPrimitive(struct via_context *vmesa)
 
       vmesa->dmaLastPrim = 0;
 
-      /* KW: modified 0x1 to 0x4 below:
-       */
-      if ((vmesa->dmaLow & 0x4) || !vmesa->useAgp) {
+      /* The primitive list ends qword aligned, a repeated fire pads */
+      if (vmesa->dmaLow & 0x4) {
 	 BEGIN_RING_NOCHECK( 1 );
 	 OUT_RING( cmdA );
 	 ADVANCE_RING();
@@ -1081,13 +1069,6 @@ void viaFinishPrimitive(struct via_context *vmesa)
        */
       vmesa->dmaLastPrim = 0;
       vmesa->dmaLow -= 8 * sizeof(GLuint);
-
-      /* Maybe remove the cliprect as well:
-       */
-      if (vmesa->dmaCliprectAddr == vmesa->dmaLow - 8 * sizeof(GLuint)) {
-	 vmesa->dmaLow -= 8 * sizeof(GLuint);
-	 vmesa->dmaCliprectAddr = ~0;
-      }
    }
 
    vmesa->renderPrimitive = GL_POLYGON + 1;
@@ -1103,7 +1084,7 @@ void viaFinishPrimitive(struct via_context *vmesa)
 
 void viaFallback(struct via_context *vmesa, GLuint bit, GLboolean mode)
 {
-    struct gl_context *ctx = vmesa->glCtx;
+    struct gl_context *ctx = &vmesa->glCtx;
     TNLcontext *tnl = TNL_CONTEXT(ctx);
     GLuint oldfallback = vmesa->Fallback;
     
@@ -1151,6 +1132,8 @@ void viaFallback(struct via_context *vmesa, GLuint bit, GLboolean mode)
 static void viaRunPipeline( struct gl_context *ctx )
 {
    struct via_context *vmesa = VIA_CONTEXT(ctx);
+
+   viaPrepareRender(vmesa);
 
    if (vmesa->newState) {
       vmesa->newRenderState |= vmesa->newState;

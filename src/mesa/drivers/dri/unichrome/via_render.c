@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -65,9 +66,9 @@
    viaRasterPrimitive(ctx, prim, prim);	\
 } while (0)
 #define GET_CURRENT_VB_MAX_VERTS() \
-    ((VIA_DMA_BUF_SZ - (512 + (int)vmesa->dmaLow)) / (vmesa->vertexSize * 4))
+    ((VIA_DMA_HIGHWATER - (int)vmesa->dmaLow) / (vmesa->vertexSize * 4))
 #define GET_SUBSEQUENT_VB_MAX_VERTS() \
-    (VIA_DMA_BUF_SZ - 512) / (vmesa->vertexSize * 4)
+    ((VIA_DMA_HIGHWATER - 1024) / (vmesa->vertexSize * 4))
 
 #define ALLOC_VERTS( nr ) \
     viaExtendPrimitive( vmesa, (nr) * vmesa->vertexSize * 4)
@@ -97,7 +98,7 @@ static GLboolean via_run_fastrender(struct gl_context *ctx,
 
     tnl->Driver.Render.Start(ctx);
     
-    if (VB->ClipOrMask || 
+    if (VB->ClipOrMask || vmesa->Fallback ||
 	vmesa->renderIndex != 0 || 
 	!via_fastvalidate_render( ctx, VB )) {
 	tnl->Driver.Render.Finish(ctx);
@@ -111,7 +112,7 @@ static GLboolean via_run_fastrender(struct gl_context *ctx,
         GLuint start = VB->Primitive[i].start;
         GLuint length = VB->Primitive[i].count;
         if (length)
-            via_fastrender_tab_verts[mode & PRIM_MODE_MASK](ctx, start, start+length, mode);
+            via_fastrender_tab_verts[mode & PRIM_MODE_MASK](ctx, start, length, mode);
     }
 
     tnl->Driver.Render.Finish(ctx);

@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -22,6 +23,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+
 #ifndef _VIAIOCTL_H
 #define _VIAIOCTL_H
 
@@ -30,18 +32,16 @@
 
 void viaFinishPrimitive(struct via_context *vmesa);
 void viaFlushDma(struct via_context *vmesa);
-void viaFlushDmaLocked(struct via_context *vmesa, GLuint flags);
+void viaFlushCmdBuf(struct via_context *vmesa);
+void viaFlushFrame(struct via_context *vmesa);
+GLboolean viaReserveBatch(struct via_context *vmesa, struct via_bo *const *bos,
+                          const bool *texture, unsigned nr_bos, unsigned ndw);
+void viaWaitRenderbuffer(struct via_context *vmesa,
+                         struct via_renderbuffer *rb, GLbitfield mode);
 
-void viaInitIoctlFuncs(struct gl_context *ctx);
-void viaCopyBuffer(__DRIdrawable *dpriv);
-void viaPageFlip(__DRIdrawable *dpriv);
+void viaInitIoctlFuncs(struct dd_function_table *functions);
 void viaCheckDma(struct via_context *vmesa, GLuint bytes);
-void viaResetPageFlippingLocked(struct via_context *vmesa);
-void viaWaitIdle(struct via_context *vmesa, GLboolean light);
-void viaWaitIdleLocked(struct via_context *vmesa, GLboolean light);
-
-GLboolean viaCheckBreadcrumb( struct via_context *vmesa, GLuint value );
-void viaEmitBreadcrumb( struct via_context *vmesa );
+void viaWaitIdle(struct via_context *vmesa);
 
 
 #define VIA_FINISH_PRIM(vmesa) do {		\
@@ -54,11 +54,11 @@ void viaEmitBreadcrumb( struct via_context *vmesa );
    if (vmesa->dmaLow) 		\
       viaFlushDma(vmesa);			\
 } while (0)
-    
+
 
 void viaWrapPrimitive( struct via_context *vmesa );
 
-static INLINE GLuint *viaAllocDma(struct via_context *vmesa, int bytes)
+static inline GLuint *viaAllocDma(struct via_context *vmesa, int bytes)
 {
    if (vmesa->dmaLow + bytes > VIA_DMA_HIGHWATER) {
       viaFlushDma(vmesa);
@@ -72,7 +72,7 @@ static INLINE GLuint *viaAllocDma(struct via_context *vmesa, int bytes)
 }
 
 
-static GLuint INLINE *viaExtendPrimitive(struct via_context *vmesa, int bytes)
+static inline GLuint *viaExtendPrimitive(struct via_context *vmesa, int bytes)
 {
    if (vmesa->dmaLow + bytes > VIA_DMA_HIGHWATER) {
       viaWrapPrimitive(vmesa);
@@ -127,7 +127,4 @@ static GLuint INLINE *viaExtendPrimitive(struct via_context *vmesa, int bytes)
    }						\
 } while (0)
 
-#define VIA_GEQ_WRAP(left, right) \
-    (((left) - (right)) < ( 1 << 23))
-      
 #endif

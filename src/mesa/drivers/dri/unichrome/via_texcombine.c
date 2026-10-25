@@ -1,5 +1,6 @@
 /*
  * (C) Copyright IBM Corporation 2004
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -110,8 +111,8 @@ viaTexCombineState( struct via_context *vmesa,
    unsigned constant_alpha[3];
    unsigned bias_alpha = 0;
    unsigned abc_alpha = 0;
-   const struct gl_texture_unit * texUnit = 
-      &vmesa->glCtx->Texture.Unit[unit];
+   const struct gl_fixedfunc_texture_unit *texUnit =
+      &vmesa->glCtx.Texture.FixedFuncUnit[unit];
    unsigned env_color[4];
 
    /* It seems that the color clamping can be overwhelmed at the 4x

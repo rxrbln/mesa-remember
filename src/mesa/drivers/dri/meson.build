@@ -89,6 +89,11 @@ if with_dri_sis
   _dri_drivers += libsis
   _dri_link += 'sis_dri.so'
 endif
+if with_dri_unichrome
+  subdir('unichrome')
+  _dri_drivers += libunichrome
+  _dri_link += 'unichrome_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -25,11 +26,14 @@
 #ifndef _VIA_SPAN_H
 #define _VIA_SPAN_H
 
+#include "via_context.h"
+
 extern void viaInitSpanFuncs(struct gl_context *ctx);
+extern void viaInitRenderbufferFuncs(struct dd_function_table *functions);
 extern void viaSpanRenderStart( struct gl_context *ctx );
 extern void viaSpanRenderFinish( struct gl_context *ctx );
 
-extern void
-viaSetSpanFunctions(struct via_renderbuffer *vrb, const struct gl_config *vis);
+extern struct via_renderbuffer *
+via_create_renderbuffer(mesa_format format, __DRIdrawable *driDrawPriv);
 
 #endif

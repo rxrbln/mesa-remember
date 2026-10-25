@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -22,178 +23,204 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
-#include "main/glheader.h"
-#include "main/formats.h"
-#include "main/macros.h"
+#include <stdlib.h>
+
 #include "main/mtypes.h"
-#include "main/colormac.h"
-#include "via_context.h"
-#include "via_span.h"
-#include "via_ioctl.h"
+#include "main/formats.h"
+#include "main/renderbuffer.h"
+#include "main/fbobject.h"
+#include "main/framebuffer.h"
 #include "swrast/swrast.h"
+#include "swrast/s_context.h"
+#include "swrast/s_renderbuffer.h"
+#include "util/u_memory.h"
 
-#define DBG 0
+#include "via_context.h"
+#include "via_ioctl.h"
+#include "via_span.h"
+#include "via_swap.h"
 
-#define Y_FLIP(_y) (height - _y - 1)
-
-#define HW_LOCK() 
-
-#define HW_UNLOCK()
-
-#undef LOCAL_VARS
-#define LOCAL_VARS                                                   	\
-    struct via_renderbuffer *vrb = (struct via_renderbuffer *) rb;   	\
-    __DRIdrawable *dPriv = vrb->dPriv;                           \
-    GLuint pitch = vrb->pitch;                                          \
-    GLuint height = dPriv->h;                                        	\
-    GLint p = 0;							\
-    char *buf = (char *)(vrb->origMap);					\
-    (void) p;
-
-/* ================================================================
- * Color buffer
- */
-
-/* 16 bit, RGB565 color spanline and pixel functions
- */
-#define GET_PTR(_x, _y) (buf + (_x) * 2 + (_y) * pitch)
-#define SPANTMP_PIXEL_FMT GL_RGB
-#define SPANTMP_PIXEL_TYPE GL_UNSIGNED_SHORT_5_6_5
-
-#define TAG(x)    via##x##_565
-#define TAG2(x,y) via##x##_565##y
-#include "spantmp2.h"
+#define VIA_RB_CLASS 0x76696172	/* "viar" */
 
 
-/* 32 bit, ARGB8888 color spanline and pixel functions
- */
-#define GET_PTR(_x, _y) (buf + (_x) * 4 + (_y) * pitch)
-#define SPANTMP_PIXEL_FMT GL_BGRA
-#define SPANTMP_PIXEL_TYPE GL_UNSIGNED_INT_8_8_8_8_REV
-
-#define TAG(x)    via##x##_8888
-#define TAG2(x,y) via##x##_8888##y
-#include "spantmp2.h"
-
-
-/* 16 bit depthbuffer functions.
- */
-#define LOCAL_DEPTH_VARS                                            \
-    struct via_renderbuffer *vrb = (struct via_renderbuffer *) rb;  \
-    __DRIdrawable *dPriv = vrb->dPriv;                       \
-    GLuint depth_pitch = vrb->pitch;                                \
-    GLuint height = dPriv->h;                                       \
-    char *buf = (char *)(vrb->map)
-
-#define LOCAL_STENCIL_VARS LOCAL_DEPTH_VARS 
-
-#define VALUE_TYPE GLushort
-
-#define WRITE_DEPTH(_x, _y, d)                      \
-    *(GLushort *)(buf + (_x) * 2 + (_y) * depth_pitch) = d;
-
-#define READ_DEPTH(d, _x, _y)                       \
-    d = *(volatile GLushort *)(buf + (_x) * 2 + (_y) * depth_pitch);
-
-#define TAG(x) via##x##_z16
-#include "depthtmp.h"
-
-/* 32 bit depthbuffer functions.
- */
-#define VALUE_TYPE GLuint
-
-#define WRITE_DEPTH(_x, _y, d)                      \
-    *(GLuint *)(buf + (_x) * 4 + (_y) * depth_pitch) = d;
-
-#define READ_DEPTH(d, _x, _y)                       \
-    d = *(volatile GLuint *)(buf + (_x) * 4 + (_y) * depth_pitch);
-
-#define TAG(x) via##x##_z32
-#include "depthtmp.h"
-
-
-
-/* 24/8 bit interleaved depth/stencil functions
- */
-#define VALUE_TYPE GLuint
-
-#define WRITE_DEPTH( _x, _y, d ) {			\
-   GLuint tmp = *(GLuint *)(buf + (_x)*4 + (_y)*depth_pitch);	\
-   tmp &= 0x000000ff;					\
-   tmp |= ((d)<<8);				\
-   *(GLuint *)(buf + (_x)*4 + (_y)*depth_pitch) = tmp;		\
+static void
+viaDeleteRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
+{
+   free(via_renderbuffer(rb)->map_buffer);
+   via_bo_reference(&via_renderbuffer(rb)->bo, NULL);
+   _mesa_delete_renderbuffer(ctx, rb);
 }
 
-#define READ_DEPTH( d, _x, _y )		\
-   d = (*(GLuint *)(buf + (_x)*4 + (_y)*depth_pitch)) >> 8;
-
-
-#define TAG(x) via##x##_z24_s8
-#include "depthtmp.h"
-
-#define WRITE_STENCIL( _x, _y, d ) {			\
-   GLuint tmp = *(GLuint *)(buf + (_x)*4 + (_y)*depth_pitch);	\
-   tmp &= 0xffffff00;					\
-   tmp |= (d);					\
-   *(GLuint *)(buf + (_x)*4 + (_y)*depth_pitch) = tmp;		\
+/* Window renderbuffers are sized by the window system, see
+ * via_update_renderbuffers.
+ */
+static GLboolean
+viaAllocWindowStorage(struct gl_context *ctx, struct gl_renderbuffer *rb,
+                      GLenum internalFormat, GLuint width, GLuint height)
+{
+   rb->Width = width;
+   rb->Height = height;
+   rb->InternalFormat = internalFormat;
+   return GL_TRUE;
 }
 
-#define READ_STENCIL( d, _x, _y )			\
-   d = *(GLuint *)(buf + (_x)*4 + (_y)*depth_pitch) & 0xff;
+struct via_renderbuffer *
+via_create_renderbuffer(mesa_format format, __DRIdrawable *driDrawPriv)
+{
+   struct via_renderbuffer *vrb = CALLOC_STRUCT(via_renderbuffer);
+   struct gl_renderbuffer *rb;
 
-#define TAG(x) via##x##_z24_s8
-#include "stenciltmp.h"
+   if (!vrb)
+      return NULL;
+
+   rb = &vrb->base.Base;
+   _mesa_init_renderbuffer(rb, 0);
+   rb->ClassID = VIA_RB_CLASS;
+   rb->Format = format;
+   rb->_BaseFormat = _mesa_get_format_base_format(format);
+   rb->InternalFormat = _mesa_get_format_base_format(format);
+   rb->Delete = viaDeleteRenderbuffer;
+   rb->AllocStorage = viaAllocWindowStorage;
+
+   vrb->cpp = _mesa_get_format_bytes(format);
+   vrb->dPriv = driDrawPriv;
+   return vrb;
+}
+
+static void
+viaMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
+                   GLuint x, GLuint y, GLuint w, GLuint h,
+                   GLbitfield mode, GLubyte **out_map, GLint *out_stride,
+                   bool flip_y)
+{
+   struct via_context *vmesa = VIA_CONTEXT(ctx);
+   struct via_renderbuffer *vrb = via_renderbuffer(rb);
+   GLubyte *map;
+   GLint stride;
+
+   if (rb->ClassID != VIA_RB_CLASS) {
+      _swrast_map_soft_renderbuffer(ctx, rb, x, y, w, h, mode,
+                                    out_map, out_stride, flip_y);
+      return;
+   }
+
+   /* driver does not support GL_FRAMEBUFFER_FLIP_Y_MESA */
+   assert((rb->Name == 0) == flip_y);
+
+   if (!vrb->bo) {
+      *out_map = NULL;
+      *out_stride = 0;
+      return;
+   }
+
+   viaWaitRenderbuffer(vmesa, vrb, mode);
+
+   map = via_bo_map(vrb->bo);
+   if (!map) {
+      *out_map = NULL;
+      *out_stride = 0;
+      return;
+   }
+
+   stride = vrb->pitch;
+
+   /* Map a converted copy of the rows if the byte order differs */
+   if (via_swap_needed(vrb->cpp)) {
+      const GLuint row = (rb->Name == 0) ? rb->Height - y - h : y;
+
+      vrb->map_buffer = malloc((size_t) h * stride);
+      if (!vrb->map_buffer) {
+         *out_map = NULL;
+         *out_stride = 0;
+         return;
+      }
+      via_copy_swapped(vrb->map_buffer, map + (size_t) row * stride,
+                       (size_t) h * stride, vrb->cpp);
+      vrb->map_mode = mode;
+      vrb->map_row = row;
+      vrb->map_rows = h;
+
+      map = vrb->map_buffer;
+      if (rb->Name == 0) {
+         map += stride * (h - 1);
+         stride = -stride;
+      }
+      *out_map = map + x * vrb->cpp;
+      *out_stride = stride;
+      return;
+   }
+
+   /* Window system buffers are stored top to bottom */
+   if (rb->Name == 0) {
+      map += stride * (rb->Height - 1);
+      stride = -stride;
+   }
+
+   map += x * vrb->cpp;
+   map += (GLint) y * stride;
+
+   *out_map = map;
+   *out_stride = stride;
+}
+
+static void
+viaUnmapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
+{
+   struct via_renderbuffer *vrb = via_renderbuffer(rb);
+
+   if (rb->ClassID != VIA_RB_CLASS) {
+      _swrast_unmap_soft_renderbuffer(ctx, rb);
+      return;
+   }
+
+   if (!vrb->map_buffer)
+      return;
+
+   if (vrb->map_mode & GL_MAP_WRITE_BIT) {
+      GLubyte *map = via_bo_map(vrb->bo);
+
+      if (map)
+         via_copy_swapped(map + (size_t) vrb->map_row * vrb->pitch,
+                          vrb->map_buffer, (size_t) vrb->map_rows * vrb->pitch,
+                          vrb->cpp);
+   }
+
+   free(vrb->map_buffer);
+   vrb->map_buffer = NULL;
+}
 
 
-
-
-/* Move locking out to get reasonable span performance.
- */
 void viaSpanRenderStart( struct gl_context *ctx )
 {
-   struct via_context *vmesa = VIA_CONTEXT(ctx);     
-   viaWaitIdle(vmesa, GL_FALSE);
-   LOCK_HARDWARE(vmesa);
+   struct via_context *vmesa = VIA_CONTEXT(ctx);
+
+   viaFlushCmdBuf(vmesa);
+   _swrast_span_render_start(ctx);
 }
 
 void viaSpanRenderFinish( struct gl_context *ctx )
 {
    struct via_context *vmesa = VIA_CONTEXT(ctx);
-   _swrast_flush( ctx );
-   UNLOCK_HARDWARE( vmesa );
+
+   _swrast_flush(ctx);
+   _swrast_span_render_finish(ctx);
+
+   if (_mesa_is_winsys_fbo(ctx->DrawBuffer) &&
+       _mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+      vmesa->front_buffer_dirty = GL_TRUE;
+}
+
+
+void viaInitRenderbufferFuncs(struct dd_function_table *functions)
+{
+   functions->MapRenderbuffer = viaMapRenderbuffer;
+   functions->UnmapRenderbuffer = viaUnmapRenderbuffer;
 }
 
 void viaInitSpanFuncs(struct gl_context *ctx)
 {
-    struct swrast_device_driver *swdd = _swrast_GetDeviceDriverReference(ctx);
-    swdd->SpanRenderStart = viaSpanRenderStart;
-    swdd->SpanRenderFinish = viaSpanRenderFinish; 
-}
+   struct swrast_device_driver *swdd = _swrast_GetDeviceDriverReference(ctx);
 
-
-
-/**
- * Plug in the Get/Put routines for the given driRenderbuffer.
- */
-void
-viaSetSpanFunctions(struct via_renderbuffer *vrb, const struct gl_config *vis)
-{
-   if (vrb->Base.Format == MESA_FORMAT_RGB565) {
-      viaInitPointers_565(&vrb->Base);
-   }
-   else if (vrb->Base.Format == MESA_FORMAT_ARGB8888) {
-      viaInitPointers_8888(&vrb->Base);
-   }
-   else if (vrb->Base.Format == MESA_FORMAT_Z16) {
-      viaInitDepthPointers_z16(&vrb->Base);
-   }
-   else if (vrb->Base.Format == MESA_FORMAT_Z24_S8) {
-      viaInitDepthPointers_z24_s8(&vrb->Base);
-   }
-   else if (vrb->Base.Format == MESA_FORMAT_Z32) {
-      viaInitDepthPointers_z32(&vrb->Base);
-   }
-   else if (vrb->Base.Format == MESA_FORMAT_S8) {
-      viaInitStencilPointers_z24_s8(&vrb->Base);
-   }
+   swdd->SpanRenderStart = viaSpanRenderStart;
+   swdd->SpanRenderFinish = viaSpanRenderFinish;
 }

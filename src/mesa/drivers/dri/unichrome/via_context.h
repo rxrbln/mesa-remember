@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -28,29 +29,17 @@
 
 #include "dri_util.h"
 
-#include "drm.h"
-
 #include "main/mtypes.h"
-#include "main/mm.h"
+#include "swrast/s_context.h"
 #include "tnl/t_vertex.h"
+#include "util/xmlconfig.h"
 
+#include "drm-uapi/via_drm.h"
+#include "via_bo.h"
+#include "via_cmdbuf.h"
 #include "via_screen.h"
-#include "via_tex.h"
-#include "via_drm.h"
 
 struct via_context;
-
-/* Chip tags.  These are used to group the adapters into
- * related families.
- */
-enum VIACHIPTAGS {
-    VIA_UNKNOWN = 0,
-    VIA_CLE266,
-    VIA_KM400,
-    VIA_K8M800,
-    VIA_PM800,
-    VIA_LAST
-};
 
 #define VIA_FALLBACK_TEXTURE           	0x1
 #define VIA_FALLBACK_DRAW_BUFFER       	0x2
@@ -65,11 +54,15 @@ enum VIACHIPTAGS {
 #define VIA_FALLBACK_USER_DISABLE      	0x800
 #define VIA_FALLBACK_PROJ_TEXTURE      	0x1000
 #define VIA_FALLBACK_POLY_STIPPLE	0x2000
+#define VIA_FALLBACK_SCISSOR		0x4000
 
-#define VIA_DMA_BUFSIZ                  4096
-#define VIA_DMA_HIGHWATER               (VIA_DMA_BUFSIZ - 128)
+/* Raw 3D command run, flushed into the packet stream as one VIA_PKT_HC */
+#define VIA_DMA_BUFSIZ                  (32 * 1024)
+#define VIA_DMA_HIGHWATER               (VIA_DMA_BUFSIZ - 512)
 
-#define VIA_NO_CLIPRECTS 0x1
+/* Hardware state not yet in the packet stream */
+#define VIA_EMIT_SURFACE		0x1	/* surface, clip and texture images */
+#define VIA_EMIT_STATE			0x2	/* attribute registers */
 
 
 /* Use the templated vertex formats:
@@ -84,89 +77,52 @@ typedef void (*via_line_func)(struct via_context *, viaVertex *, viaVertex *);
 typedef void (*via_point_func)(struct via_context *, viaVertex *);
 
 /**
- * Derived from gl_renderbuffer.
+ * Window system renderbuffer backed by a buffer object.  Color buffers
+ * come from the DRI2 loader, depth buffers are allocated by the driver.
  */
 struct via_renderbuffer {
-   struct gl_renderbuffer Base;  /* must be first! */
-   drm_handle_t handle;
-   drmSize size;
-   unsigned long offset;
-   unsigned long index;
-   GLuint pitch;
-   GLuint bpp;
-   char *map;
-   GLuint orig;		/* The drawing origin, 
-			 * at (drawX,drawY) in screen space.
-			 */
-   char *origMap;
-
-   int drawX;                   /* origin of drawable in draw buffer */
-   int drawY;    
-   int drawW;                  
-   int drawH;    
-
+   struct swrast_renderbuffer base;	/* must be first! */
+   struct via_bo *bo;
+   GLuint pitch;			/* bytes */
+   GLuint cpp;
    __DRIdrawable *dPriv;
+
+   /* Converted copy mapped on big-endian hosts */
+   GLubyte *map_buffer;
+   GLbitfield map_mode;
+   GLuint map_row, map_rows;
+};
+
+struct via_framebuffer {
+   struct gl_framebuffer base;
+   struct via_renderbuffer *color_rb[2];	/* front, back */
+   struct via_renderbuffer *depth_rb;
 };
 
 
-#define VIA_MAX_TEXLEVELS	10
-
-struct via_tex_buffer {
-   struct via_tex_buffer *next, *prev;
-   struct via_texture_image *image;
-   unsigned long index;
-   unsigned long offset;
-   GLuint size;
-   GLuint memType;    
-   unsigned char *bufAddr;
-   GLuint texBase;
-   GLuint lastUsed;
-};
-
-
-
-struct via_texture_image {
-   struct gl_texture_image image;
-   struct via_tex_buffer *texMem;
-   GLint pitchLog2;
-};
+#define VIA_MAX_TEXLEVELS	VIA_MAX_TEX_LEVELS
 
 struct via_texture_object {
    struct gl_texture_object obj; /* The "parent" object */
 
-   GLuint texelBytes;
-   GLuint memType;
+   struct via_bo *bo;		/* all levels, uploaded on use */
+   GLboolean dirty;		/* system images changed */
 
-   GLuint regTexFM;
-   GLuint regTexWidthLog2[2];
-   GLuint regTexHeightLog2[2];
-   GLuint regTexBaseH[4];
-   struct {
-      GLuint baseL;
-      GLuint pitchLog2;
-   } regTexBaseAndPitch[12];
-
-   GLint firstLevel, lastLevel;  /* upload tObj->Image[first .. lastLevel] */
-};              
-
+   GLuint texFormat;		/* HC_HTXnFM_* */
+   GLuint firstLevel, lastLevel;  /* upload tObj->Image[first .. lastLevel] */
+   GLuint totalSize;
+   struct drm_via_tex_level level[VIA_MAX_TEXLEVELS];
+};
 
 
 struct via_context {
-   GLint refcount;   
-   struct gl_context *glCtx;
-   struct gl_context *shareCtx;
+   struct gl_context glCtx;	/* must be first */
 
-   /* XXX These don't belong here.  They should be per-drawable state. */
-   struct via_renderbuffer front;
-   struct via_renderbuffer back;
-   struct via_renderbuffer depth;
-   struct via_renderbuffer stencil; /* mirrors depth */
-   struct via_renderbuffer breadcrumb;
+   viaScreenPrivate *viaScreen;
+   __DRIcontext *driContext;
 
-   GLboolean hasBack;
    GLboolean hasDepth;
    GLboolean hasStencil;
-   GLboolean hasAccum;
    GLuint    depthBits;
    GLuint    stencilBits;
 
@@ -177,17 +133,23 @@ struct via_context {
    GLfloat depth_max;
    GLfloat polygon_offset_scale;
 
-   GLubyte    *dma;
-   viaRegion tex;
-    
-   /* Bit flag to keep 0track of fallbacks.
+   /* Raw 3D command run */
+   GLubyte *dma;
+   GLuint dmaLow;
+   GLuint dmaLastPrim;
+
+   /* Packet stream of the next submission */
+   struct via_cmdbuf cmdbuf;
+   GLuint emitDirty;		/* VIA_EMIT_* */
+   GLboolean texDirty;		/* clear the texture cache */
+
+   /* Bit flag to keep track of fallbacks.
     */
    GLuint Fallback;
 
    /* State for via_tris.c.
     */
    GLuint newState;            /* _NEW_* flags */
-   GLuint newEmitState;            /* _NEW_* flags */
    GLuint newRenderState;            /* _NEW_* flags */
 
    struct tnl_attr_map vertex_attrs[VERT_ATTRIB_MAX];
@@ -201,15 +163,7 @@ struct via_context {
    GLenum hwShadeModel;
    unsigned char *verts;
 
-   /* drmBufPtr dma_buffer;
-    */
-   GLuint dmaLow;
-   GLuint dmaCliprectAddr;
-   GLuint dmaLastPrim;
-   GLboolean useAgp;
-   
-
-   /* Fallback rasterization functions 
+   /* Fallback rasterization functions
     */
    via_point_func drawPoint;
    via_line_func drawLine;
@@ -246,7 +200,7 @@ struct via_context {
 
    GLuint regHLP;
    GLuint regHLPRF;
-   
+
    GLuint regHTXnCLOD[2];
    GLuint regHTXnTB[2];
    GLuint regHTXnMPMD[2];
@@ -269,105 +223,46 @@ struct via_context {
    int coloroffset;
    int specoffset;
 
-   GLint lastStamp;
-
    GLuint ClearColor;
    GLuint ClearMask;
 
-   /* DRI stuff
-    */
-   GLboolean doPageFlip;
-
-   struct via_renderbuffer *drawBuffer;
-
-   GLuint numClipRects;         /* cliprects for that buffer */
-   drm_clip_rect_t *pClipRects;
-
-   GLboolean scissor;
-   drm_clip_rect_t drawRect;
-   drm_clip_rect_t scissorRect;
-
-   drm_context_t hHWContext;
-   drm_hw_lock_t *driHwLock;
-   int driFd;
-
-   /**
-    * DRI drawable bound to this context for drawing.
-    */
-   __DRIdrawable	*driDrawable;
-
-   /**
-    * DRI drawable bound to this context for reading.
-    */
-   __DRIdrawable	*driReadable;
-
-   __DRIscreen *driScreen;
-   viaScreenPrivate *viaScreen;
-   drm_via_sarea_t *sarea;
-   volatile GLuint* regMMIOBase;
-   volatile GLuint* pnGEMode;
-   volatile GLuint* regEngineStatus;
-   volatile GLuint* regTranSet;
-   volatile GLuint* regTranSpace;
-   GLuint agpBase;
-   GLuint drawType;
-
-   GLuint nDoneFirstFlip;
-   GLuint agpFullCount;
-
-   GLboolean clearTexCache;
-   GLboolean thrashing;
+   /* Render target of the next primitives, buffer coordinates */
+   struct via_renderbuffer *drawRb;
+   struct via_renderbuffer *depthRb;
+   drm_clip_rect_t clipRect;
+   GLboolean front_buffer_dirty;
 
    /* Configuration cache
     */
    driOptionCache optionCache;
 
-   int64_t swap_ust;
-   int64_t swap_missed_ust;
-
-   GLuint swap_count;
-   GLuint swap_missed_count;
-
-
-   GLuint pfCurrentOffset;
-   GLboolean allowPageFlip;
-
-   GLuint lastBreadcrumbRead;
-   GLuint lastBreadcrumbWrite;
-   GLuint lastSwap[2];
-   GLuint lastDma;
-   
-   GLuint total_alloc[VIA_MEM_SYSTEM+1];
-
-   struct via_tex_buffer tex_image_list[VIA_MEM_SYSTEM+1];
-   struct via_tex_buffer freed_tex_buffers;
-   
+   /* Synchronization: every submission references sync_bo, frames are
+    * throttled by waiting for the previous one
+    */
+   struct via_bo *sync_bo;
+   struct via_bo *throttle_bo[2];
+   unsigned frame;
 };
 
 
+static inline struct via_context *
+VIA_CONTEXT(const struct gl_context *ctx)
+{
+   return (struct via_context *) ctx;
+}
 
-#define VIA_CONTEXT(ctx)   ((struct via_context *)(ctx->DriverCtx))
+static inline struct via_renderbuffer *
+via_renderbuffer(struct gl_renderbuffer *rb)
+{
+   return (struct via_renderbuffer *) rb;
+}
 
+static inline struct via_texture_object *
+via_tex_obj(struct gl_texture_object *t)
+{
+   return (struct via_texture_object *) t;
+}
 
-
-/* Lock the hardware and validate our state.  
- */
-#define LOCK_HARDWARE(vmesa)                                	\
-	do {                                                    \
-    	    char __ret = 0;                                     \
-    	    DRM_CAS(vmesa->driHwLock, vmesa->hHWContext,        \
-        	(DRM_LOCK_HELD|vmesa->hHWContext), __ret);      \
-    	    if (__ret)                                          \
-        	viaGetLock(vmesa, 0);                           \
-	} while (0)
-
-
-/* Release the kernel lock.
- */
-#define UNLOCK_HARDWARE(vmesa)                                  	\
-	DRM_UNLOCK(vmesa->driFd, vmesa->driHwLock, vmesa->hHWContext);	
-
-	
 
 extern GLuint VIA_DEBUG;
 
@@ -387,34 +282,18 @@ extern GLuint VIA_DEBUG;
 #define DEBUG_2D        0x2000
 
 
-extern void viaGetLock(struct via_context *vmesa, GLuint flags);
-extern void viaLock(struct via_context *vmesa, GLuint flags);
-extern void viaUnLock(struct via_context *vmesa, GLuint flags);
-extern void viaEmitHwStateLocked(struct via_context *vmesa);
-extern void viaEmitScissorValues(struct via_context *vmesa, int box_nr, int emit);
-extern void viaXMesaSetBackClipRects(struct via_context *vmesa);
-extern void viaXMesaSetFrontClipRects(struct via_context *vmesa);
-extern void viaReAllocateBuffers(struct gl_context *ctx, struct gl_framebuffer *drawbuffer, GLuint width, GLuint height);
-extern void viaXMesaWindowMoved(struct via_context *vmesa);
-
 extern GLboolean viaTexCombineState(struct via_context *vmesa,
-				    const struct gl_tex_env_combine_state * combine, 
+				    const struct gl_tex_env_combine_state * combine,
 				    unsigned unit );
+
+extern void via_update_renderbuffers(__DRIcontext *context,
+				     __DRIdrawable *drawable);
+extern void viaPrepareRender(struct via_context *vmesa);
+extern void viaUpdateDrawBuffer(struct gl_context *ctx);
 
 /* Via hw already adjusted for GL pixel centers:
  */
 #define SUBPIXEL_X 0
 #define SUBPIXEL_Y 0
-
-/* TODO XXX _SOLO temp defines to make code compilable */
-#ifndef GLX_PBUFFER_BIT
-#define GLX_PBUFFER_BIT        0x00000004
-#endif
-#ifndef GLX_WINDOW_BIT
-#define GLX_WINDOW_BIT 0x00000001
-#endif
-#ifndef VERT_BIT_CLIP
-#define VERT_BIT_CLIP       0x1000000
-#endif
 
 #endif

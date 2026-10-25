@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -23,288 +24,349 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xf86drm.h>
 
-#include "dri_util.h"
-#include "utils.h"
-#include "main/glheader.h"
 #include "main/context.h"
 #include "main/framebuffer.h"
 #include "main/renderbuffer.h"
-#include "main/simple_list.h"
-#include "vblank.h"
+#include "swrast/s_renderbuffer.h"
+#include "util/u_memory.h"
 
-#include "via_state.h"
-#include "via_tex.h"
-#include "via_span.h"
-#include "via_screen.h"
-#include "via_dri.h"
-
+#include "utils.h"
+#include "dri_util.h"
 #include "GL/internal/dri_interface.h"
-#include "drirenderbuffer.h"
 
-#include "xmlpool.h"
+#include "via_context.h"
+#include "via_ioctl.h"
+#include "via_screen.h"
+#include "via_span.h"
+#include "via_state.h"
 
-PUBLIC const char __driConfigOptions[] =
-DRI_CONF_BEGIN
-    DRI_CONF_SECTION_PERFORMANCE
-        DRI_CONF_VBLANK_MODE(DRI_CONF_VBLANK_DEF_INTERVAL_0)
-    DRI_CONF_SECTION_END
+static const driOptionDescription via_driconf[] = {
     DRI_CONF_SECTION_QUALITY
         DRI_CONF_EXCESS_MIPMAP(false)
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_DEBUG
         DRI_CONF_NO_RAST(false)
     DRI_CONF_SECTION_END
-DRI_CONF_END;
-static const GLuint __driNConfigOptions = 3;
+};
 
-static drmBufMapPtr via_create_empty_buffers(void)
+static char *
+via_driconf_get_xml(const char *driver_name)
 {
-    drmBufMapPtr retval;
-
-    retval = (drmBufMapPtr)MALLOC(sizeof(drmBufMap));
-    if (retval == NULL) return NULL;
-    memset(retval, 0, sizeof(drmBufMap));
-
-    retval->list = (drmBufPtr)MALLOC(sizeof(drmBuf) * VIA_DMA_BUF_NR);
-    if (retval->list == NULL) {
-       FREE(retval);
-       return NULL;
-    }
-    memset(retval->list, 0, sizeof(drmBuf) * VIA_DMA_BUF_NR);
-    return retval;
+   return driGetOptionsXml(via_driconf, ARRAY_SIZE(via_driconf));
 }
 
-static void via_free_empty_buffers( drmBufMapPtr bufs )
-{
-   if (bufs && bufs->list)
-      FREE(bufs->list);
+static const __DRIconfigOptionsExtension via_config_options = {
+   .base = { __DRI_CONFIG_OPTIONS, 2 },
+   .xml = NULL,
+   .getXml = via_driconf_get_xml,
+};
 
-   if (bufs)
-      FREE(bufs);
+
+static int
+viaGetParam(int fd, uint32_t param, uint64_t *value)
+{
+   struct drm_via_getparam gp;
+
+   memset(&gp, 0, sizeof(gp));
+   gp.param = param;
+   if (drmIoctl(fd, DRM_IOCTL_VIA_GETPARAM, &gp))
+      return -1;
+   *value = gp.value;
+   return 0;
 }
 
 
-static GLboolean
-viaInitDriver(__DRIscreen *sPriv)
+const char *
+viaGetRendererString(const viaScreenPrivate *screen)
 {
-    viaScreenPrivate *viaScreen;
-    VIADRIPtr gDRIPriv = (VIADRIPtr)sPriv->pDevPriv;
-    int i;
-
-    if (sPriv->devPrivSize != sizeof(VIADRIRec)) {
-      fprintf(stderr,"\nERROR!  sizeof(VIADRIRec) does not match passed size from device driver\n");
-      return GL_FALSE;
-    }
-
-    /* Allocate the private area */
-    viaScreen = (viaScreenPrivate *) CALLOC(sizeof(viaScreenPrivate));
-    if (!viaScreen) {
-        __driUtilMessage("viaInitDriver: alloc viaScreenPrivate struct failed");
-        return GL_FALSE;
-    }
-
-    /* parse information in __driConfigOptions */
-    driParseOptionInfo (&viaScreen->optionCache,
-			__driConfigOptions, __driNConfigOptions);
-
-
-    viaScreen->driScrnPriv = sPriv;
-    sPriv->private = (void *)viaScreen;
-
-    viaScreen->deviceID = gDRIPriv->deviceID;
-    viaScreen->width = gDRIPriv->width;
-    viaScreen->height = gDRIPriv->height;
-    viaScreen->mem = gDRIPriv->mem;
-    viaScreen->bitsPerPixel = gDRIPriv->bytesPerPixel * 8;
-    viaScreen->bytesPerPixel = gDRIPriv->bytesPerPixel;
-    viaScreen->fbOffset = 0;
-    viaScreen->fbSize = gDRIPriv->fbSize;
-    viaScreen->irqEnabled = gDRIPriv->irqEnabled;
-
-    if (VIA_DEBUG & DEBUG_DRI) {
-	fprintf(stderr, "deviceID = %08x\n", viaScreen->deviceID);
-	fprintf(stderr, "width = %08x\n", viaScreen->width);	
-	fprintf(stderr, "height = %08x\n", viaScreen->height);	
-	fprintf(stderr, "cpp = %08x\n", viaScreen->cpp);	
-	fprintf(stderr, "fbOffset = %08x\n", viaScreen->fbOffset);	
-    }
-
-    viaScreen->bufs = via_create_empty_buffers();
-    if (viaScreen->bufs == NULL) {
-        __driUtilMessage("viaInitDriver: via_create_empty_buffers() failed");
-        FREE(viaScreen);
-        return GL_FALSE;
-    }
-
-    if (drmMap(sPriv->fd,
-               gDRIPriv->regs.handle,
-               gDRIPriv->regs.size,
-               &viaScreen->reg) != 0) {
-        FREE(viaScreen);
-        sPriv->private = NULL;
-        __driUtilMessage("viaInitDriver: drmMap regs failed");
-        return GL_FALSE;
-    }
-
-    if (gDRIPriv->agp.size) {
-        if (drmMap(sPriv->fd,
-                   gDRIPriv->agp.handle,
-                   gDRIPriv->agp.size,
-	           (drmAddress *)&viaScreen->agpLinearStart) != 0) {
-	    drmUnmap(viaScreen->reg, gDRIPriv->regs.size);
-	    FREE(viaScreen);
-	    sPriv->private = NULL;
-	    __driUtilMessage("viaInitDriver: drmMap agp failed");
-	    return GL_FALSE;
-	}
-
-	viaScreen->agpBase = drmAgpBase(sPriv->fd);
-    } else
-	viaScreen->agpLinearStart = 0;
-
-    viaScreen->sareaPrivOffset = gDRIPriv->sarea_priv_offset;
-
-    i = 0;
-    viaScreen->extensions[i++] = &driReadDrawableExtension;
-    if ( viaScreen->irqEnabled ) {
-	viaScreen->extensions[i++] = &driSwapControlExtension.base;
-	viaScreen->extensions[i++] = &driMediaStreamCounterExtension.base;
-    }
-
-    viaScreen->extensions[i++] = NULL;
-    sPriv->extensions = viaScreen->extensions;
-
-    return GL_TRUE;
+   switch (screen->deviceID) {
+   case 0x3022:
+   case 0x3122:
+      return "UniChrome (CLE266)";
+   case 0x7205:
+      return "UniChrome (KM400/P4M800)";
+   case 0x3108:
+      return "UniChrome Pro (K8M800)";
+   case 0x3118:
+      return "UniChrome Pro (PM8x0/CN400)";
+   case 0x3344:
+      return "UniChrome Pro (P4M800 Pro/CN700)";
+   case 0x3157:
+      return "UniChrome Pro II (CX700)";
+   case 0x3343:
+      return "UniChrome Pro II (P4M890)";
+   default:
+      return "UniChrome";
+   }
 }
+
+
+static const __DRIconfig **
+viaFillInModes(void)
+{
+   static const mesa_format formats[3] = {
+      MESA_FORMAT_B5G6R5_UNORM,
+      MESA_FORMAT_B8G8R8X8_UNORM,
+      MESA_FORMAT_B8G8R8A8_UNORM
+   };
+   /* GLX_SWAP_COPY_OML is not supported, the window system may flip. */
+   static const GLenum back_buffer_modes[] = {
+      __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
+   };
+   static const uint8_t depth_bits[4]   = { 0, 16, 24, 32 };
+   static const uint8_t stencil_bits[4] = { 0,  0,  8,  0 };
+   uint8_t msaa_samples_array[1] = { 0 };
+   __DRIconfig **configs = NULL;
+   unsigned i;
+
+   for (i = 0; i < ARRAY_SIZE(formats); i++) {
+      __DRIconfig **new_configs;
+
+      new_configs = driCreateConfigs(formats[i], depth_bits, stencil_bits,
+                                     ARRAY_SIZE(depth_bits),
+                                     back_buffer_modes,
+                                     ARRAY_SIZE(back_buffer_modes),
+                                     msaa_samples_array,
+                                     ARRAY_SIZE(msaa_samples_array),
+                                     GL_TRUE, GL_FALSE);
+      configs = driConcatConfigs(configs, new_configs);
+   }
+
+   if (configs == NULL)
+      fprintf(stderr, "[%s:%u] Error creating FBConfig!\n", __func__,
+              __LINE__);
+
+   return (const __DRIconfig **) configs;
+}
+
+
+static void
+viaDRI2Flush(__DRIdrawable *drawable)
+{
+   struct via_context *vmesa;
+
+   if (!drawable->driContextPriv || !drawable->driContextPriv->driverPrivate)
+      return;
+
+   vmesa = (struct via_context *) drawable->driContextPriv->driverPrivate;
+   viaFlushFrame(vmesa);
+   vmesa->glCtx.Driver.Flush(&vmesa->glCtx, 0);
+}
+
+static const struct __DRI2flushExtensionRec viaFlushExtension = {
+   .base = { __DRI2_FLUSH, 3 },
+
+   .flush               = viaDRI2Flush,
+   .invalidate          = dri2InvalidateDrawable,
+};
+
+
+static int
+viaQueryRendererInteger(__DRIscreen *psp, int param, unsigned int *value)
+{
+   viaScreenPrivate *screen = (viaScreenPrivate *) psp->driverPrivate;
+
+   switch (param) {
+   case __DRI2_RENDERER_VENDOR_ID:
+      value[0] = 0x1106;
+      return 0;
+   case __DRI2_RENDERER_DEVICE_ID:
+      value[0] = screen->deviceID;
+      return 0;
+   case __DRI2_RENDERER_ACCELERATED:
+      value[0] = 1;
+      return 0;
+   case __DRI2_RENDERER_VIDEO_MEMORY:
+      value[0] = screen->vram_size >> 20;
+      return 0;
+   case __DRI2_RENDERER_UNIFIED_MEMORY_ARCHITECTURE:
+      value[0] = 1;
+      return 0;
+   default:
+      return driQueryRendererIntegerCommon(psp, param, value);
+   }
+}
+
+static int
+viaQueryRendererString(__DRIscreen *psp, int param, const char **value)
+{
+   viaScreenPrivate *screen = (viaScreenPrivate *) psp->driverPrivate;
+
+   switch (param) {
+   case __DRI2_RENDERER_VENDOR_ID:
+      value[0] = "VIA Technology";
+      return 0;
+   case __DRI2_RENDERER_DEVICE_ID:
+      value[0] = viaGetRendererString(screen);
+      return 0;
+   default:
+      return -1;
+   }
+}
+
+static const __DRI2rendererQueryExtension viaRendererQueryExtension = {
+   .base = { __DRI2_RENDERER_QUERY, 1 },
+
+   .queryInteger        = viaQueryRendererInteger,
+   .queryString         = viaQueryRendererString
+};
+
+
+static const __DRIextension *viaScreenExtensions[] = {
+   &dri2ConfigQueryExtension.base,
+   &viaFlushExtension.base,
+   &viaRendererQueryExtension.base,
+   &dri2NoErrorExtension.base,
+   NULL
+};
+
 
 static void
 viaDestroyScreen(__DRIscreen *sPriv)
 {
-    viaScreenPrivate *viaScreen = (viaScreenPrivate *)sPriv->private;
-    VIADRIPtr gDRIPriv = (VIADRIPtr)sPriv->pDevPriv;
+   viaScreenPrivate *viaScreen = (viaScreenPrivate *) sPriv->driverPrivate;
 
-    drmUnmap(viaScreen->reg, gDRIPriv->regs.size);
-    if (gDRIPriv->agp.size)
-        drmUnmap(viaScreen->agpLinearStart, gDRIPriv->agp.size);
+   if (!viaScreen)
+      return;
 
-    via_free_empty_buffers(viaScreen->bufs);
+   via_bo_manager_fini(&viaScreen->bom);
+   driDestroyOptionInfo(&viaScreen->optionCache);
 
-    driDestroyOptionInfo(&viaScreen->optionCache);
-
-    FREE(viaScreen);
-    sPriv->private = NULL;
+   free(viaScreen);
+   sPriv->driverPrivate = NULL;
 }
 
 
+/**
+ * This is the driver specific part of the createNewScreen entry point.
+ *
+ * \return the struct gl_config supported by this driver
+ */
+static const __DRIconfig **
+viaInitScreen(__DRIscreen *sPriv)
+{
+   viaScreenPrivate *viaScreen;
+   uint64_t value;
+
+   viaScreen = calloc(1, sizeof(*viaScreen));
+   if (!viaScreen)
+      return NULL;
+
+   viaScreen->driScrnPriv = sPriv;
+   sPriv->driverPrivate = viaScreen;
+
+   if (viaGetParam(sPriv->fd, VIA_PARAM_CHIP_ID, &value)) {
+      fprintf(stderr, "unichrome: kernel driver without DRI2 support\n");
+      goto fail;
+   }
+   viaScreen->deviceID = value;
+
+   if (viaGetParam(sPriv->fd, VIA_PARAM_CHIP_REV, &value) == 0)
+      viaScreen->chipRev = value;
+
+   if (viaGetParam(sPriv->fd, VIA_PARAM_VRAM_SIZE, &viaScreen->vram_size) ||
+       viaGetParam(sPriv->fd, VIA_PARAM_HC_MAX, &value))
+      goto fail;
+   viaScreen->hc_max = value;
+
+   if (viaGetParam(sPriv->fd, VIA_PARAM_AGP_SIZE, &value) == 0)
+      viaScreen->agp_size = value;
+
+   if (!via_bo_manager_init(&viaScreen->bom, sPriv->fd))
+      goto fail;
+
+   driParseOptionInfo(&viaScreen->optionCache, via_driconf,
+                      ARRAY_SIZE(via_driconf));
+
+   sPriv->extensions = viaScreenExtensions;
+   sPriv->max_gl_compat_version = 13;
+
+   return viaFillInModes();
+
+fail:
+   free(viaScreen);
+   sPriv->driverPrivate = NULL;
+   return NULL;
+}
+
+
+/**
+ * Create the Mesa framebuffer and renderbuffers for a given window/drawable.
+ */
 static GLboolean
 viaCreateBuffer(__DRIscreen *driScrnPriv,
                 __DRIdrawable *driDrawPriv,
                 const struct gl_config *mesaVis,
                 GLboolean isPixmap)
 {
-#if 0
-    viaScreenPrivate *screen = (viaScreenPrivate *) driScrnPriv->private;
-#endif
+   struct via_framebuffer *vfb;
+   mesa_format rgbFormat;
 
-    GLboolean swStencil = (mesaVis->stencilBits > 0 && 
-			   mesaVis->depthBits != 24);
-    GLboolean swAccum = mesaVis->accumRedBits > 0;
+   if (isPixmap)
+      return GL_FALSE; /* not implemented */
 
-    if (isPixmap) {
-       /* KW: This needs work, disabled for now:
-	*/
-#if 0
-	driDrawPriv->driverPrivate = (void *)
-            _mesa_create_framebuffer(mesaVis,
-                                     GL_FALSE,	/* software depth buffer? */
-                                     swStencil,
-                                     mesaVis->accumRedBits > 0,
-                                     GL_FALSE 	/* s/w alpha planes */);
+   vfb = CALLOC_STRUCT(via_framebuffer);
+   if (!vfb)
+      return GL_FALSE;
 
-        return (driDrawPriv->driverPrivate != NULL);
-#endif
-	return GL_FALSE;
-    }
-    else {
-      struct gl_framebuffer *fb = _mesa_create_framebuffer(mesaVis);
+   _mesa_initialize_window_framebuffer(&vfb->base, mesaVis);
 
-      /* The front color, back color and depth renderbuffers are
-       * set up later in calculate_buffer_parameters().
-       * Only create/connect software-based buffers here.
-       */
+   if (mesaVis->redBits == 5)
+      rgbFormat = MESA_FORMAT_B5G6R5_UNORM;
+   else if (mesaVis->alphaBits == 0)
+      rgbFormat = MESA_FORMAT_B8G8R8X8_UNORM;
+   else
+      rgbFormat = MESA_FORMAT_B8G8R8A8_UNORM;
 
-#if 000
-      /* This code _should_ be put to use.  We have to move the
-       * viaRenderbuffer members out of the via_context structure.
-       * Those members should just be the renderbuffers hanging off the
-       * gl_framebuffer object.
-       */
-      /* XXX check/fix the offset/pitch parameters! */
-      {
-         driRenderbuffer *frontRb
-            = driNewRenderbuffer(MESA_FORMAT_ARGB8888, NULL,
-                                 screen->bytesPerPixel,
-                                 0, screen->width, driDrawPriv);
-         viaSetSpanFunctions(frontRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_FRONT_LEFT, &frontRb->Base);
-      }
+   vfb->color_rb[0] = via_create_renderbuffer(rgbFormat, driDrawPriv);
+   _mesa_attach_and_own_rb(&vfb->base, BUFFER_FRONT_LEFT,
+                           &vfb->color_rb[0]->base.Base);
 
-      if (mesaVis->doubleBufferMode) {
-         driRenderbuffer *backRb
-            = driNewRenderbuffer(MESA_FORMAT_ARGB8888, NULL,
-                                 screen->bytesPerPixel,
-                                 0, screen->width, driDrawPriv);
-         viaSetSpanFunctions(backRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_BACK_LEFT, &backRb->Base);
-      }
-
-      if (mesaVis->depthBits == 16) {
-         driRenderbuffer *depthRb
-            = driNewRenderbuffer(MESA_FORMAT_Z16, NULL,
-                                 screen->bytesPerPixel,
-                                 0, screen->width, driDrawPriv);
-         viaSetSpanFunctions(depthRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-      }
-      else if (mesaVis->depthBits == 24) {
-         driRenderbuffer *depthRb
-            = driNewRenderbuffer(MESA_FORMAT_Z24_S8, NULL,
-                                 screen->bytesPerPixel,
-                                 0, screen->width, driDrawPriv);
-         viaSetSpanFunctions(depthRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-      }
-      else if (mesaVis->depthBits == 32) {
-         driRenderbuffer *depthRb
-            = driNewRenderbuffer(MESA_FORMAT_Z32, NULL,
-                                 screen->bytesPerPixel,
-                                 0, screen->width, driDrawPriv);
-         viaSetSpanFunctions(depthRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-      }
-
-      if (mesaVis->stencilBits > 0 && !swStencil) {
-         driRenderbuffer *stencilRb
-            = driNewRenderbuffer(MESA_FORMAT_S8, NULL,
-                                 screen->bytesPerPixel,
-                                 0, screen->width, driDrawPriv);
-         viaSetSpanFunctions(stencilRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_STENCIL, &stencilRb->Base);
-      }
-#endif
-
-      _mesa_add_soft_renderbuffers(fb,
-                                   GL_FALSE, /* color */
-                                   GL_FALSE, /* depth */
-                                   swStencil,
-                                   swAccum,
-                                   GL_FALSE, /* alpha */
-                                   GL_FALSE /* aux */);
-      driDrawPriv->driverPrivate = (void *) fb;
-
-      return (driDrawPriv->driverPrivate != NULL);
+   if (mesaVis->doubleBufferMode) {
+      vfb->color_rb[1] = via_create_renderbuffer(rgbFormat, driDrawPriv);
+      _mesa_attach_and_own_rb(&vfb->base, BUFFER_BACK_LEFT,
+                              &vfb->color_rb[1]->base.Base);
    }
+
+   /* Depth and stencil share one buffer allocated by the driver */
+   if (mesaVis->depthBits == 24 && mesaVis->stencilBits == 8) {
+      vfb->depth_rb = via_create_renderbuffer(MESA_FORMAT_S8_UINT_Z24_UNORM,
+                                              driDrawPriv);
+      _mesa_attach_and_own_rb(&vfb->base, BUFFER_DEPTH,
+                              &vfb->depth_rb->base.Base);
+      _mesa_attach_and_reference_rb(&vfb->base, BUFFER_STENCIL,
+                                    &vfb->depth_rb->base.Base);
+   } else if (mesaVis->depthBits == 24) {
+      vfb->depth_rb = via_create_renderbuffer(MESA_FORMAT_X8_UINT_Z24_UNORM,
+                                              driDrawPriv);
+      _mesa_attach_and_own_rb(&vfb->base, BUFFER_DEPTH,
+                              &vfb->depth_rb->base.Base);
+   } else if (mesaVis->depthBits == 32) {
+      vfb->depth_rb = via_create_renderbuffer(MESA_FORMAT_Z_UNORM32,
+                                              driDrawPriv);
+      _mesa_attach_and_own_rb(&vfb->base, BUFFER_DEPTH,
+                              &vfb->depth_rb->base.Base);
+   } else if (mesaVis->depthBits == 16) {
+      vfb->depth_rb = via_create_renderbuffer(MESA_FORMAT_Z_UNORM16,
+                                              driDrawPriv);
+      _mesa_attach_and_own_rb(&vfb->base, BUFFER_DEPTH,
+                              &vfb->depth_rb->base.Base);
+   }
+
+   _swrast_add_soft_renderbuffers(&vfb->base,
+                                  GL_FALSE, /* color */
+                                  GL_FALSE, /* depth */
+                                  mesaVis->stencilBits > 0 &&
+                                  mesaVis->depthBits != 24,
+                                  mesaVis->accumRedBits > 0,
+                                  GL_FALSE /* alpha */);
+
+   driDrawPriv->driverPrivate = vfb;
+   return GL_TRUE;
 }
 
 
@@ -314,134 +376,179 @@ viaDestroyBuffer(__DRIdrawable *driDrawPriv)
    _mesa_reference_framebuffer((struct gl_framebuffer **)(&(driDrawPriv->driverPrivate)), NULL);
 }
 
-static const __DRIconfig **
-viaFillInModes( __DRIscreen *psp,
-		unsigned pixel_bits, GLboolean have_back_buffer )
-{
-    __DRIconfig **configs;
-    const unsigned back_buffer_factor = (have_back_buffer) ? 2 : 1;
-    GLenum fb_format;
-    GLenum fb_type;
-
-    /* Right now GLX_SWAP_COPY_OML isn't supported, but it would be easy
-     * enough to add support.  Basically, if a context is created with an
-     * fbconfig where the swap method is GLX_SWAP_COPY_OML, pageflipping
-     * will never be used.
-     */
-    static const GLenum back_buffer_modes[] = {
-	GLX_NONE, GLX_SWAP_UNDEFINED_OML /*, GLX_SWAP_COPY_OML */
-    };
-
-    /* The 32-bit depth-buffer mode isn't supported yet, so don't actually
-     * enable it.
-     */
-    static const uint8_t depth_bits_array[4]   = { 0, 16, 24, 32 };
-    static const uint8_t stencil_bits_array[4] = { 0,  0,  8,  0 };
-    uint8_t msaa_samples_array[1] = { 0 };
-    const unsigned depth_buffer_factor = 3;
-
-    if ( pixel_bits == 16 ) {
-        fb_format = GL_RGB;
-        fb_type = GL_UNSIGNED_SHORT_5_6_5;
-    }
-    else {
-        fb_format = GL_BGRA;
-        fb_type = GL_UNSIGNED_INT_8_8_8_8_REV;
-    }
-
-    configs = driCreateConfigs(fb_format, fb_type,
-			       depth_bits_array, stencil_bits_array,
-			       depth_buffer_factor, back_buffer_modes,
-			       back_buffer_factor,
-                               msaa_samples_array, 1, GL_TRUE);
-    if (configs == NULL) {
-	fprintf(stderr, "[%s:%u] Error creating FBConfig!\n", __func__,
-		__LINE__);
-	return NULL;
-    }
-
-    return (const __DRIconfig **) configs;
-}
-
 
 /**
- * This is the driver specific part of the createNewScreen entry point.
- * 
- * \todo maybe fold this into intelInitDriver
- *
- * \return the struct gl_config supported by this driver
+ * Fetch the color buffers from the window system and allocate the depth
+ * buffer matching the drawable size.
  */
-static const __DRIconfig **
-viaInitScreen(__DRIscreen *psp)
+void
+via_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
 {
-   static const __DRIversion ddx_expected = { VIA_DRIDDX_VERSION_MAJOR,
-                                              VIA_DRIDDX_VERSION_MINOR,
-                                              VIA_DRIDDX_VERSION_PATCH };
-   static const __DRIversion dri_expected = { 4, 0, 0 };
-   static const __DRIversion drm_expected = { 2, 3, 0 };
-   static const char *driver_name = "Unichrome";
-   VIADRIPtr dri_priv = (VIADRIPtr) psp->pDevPriv;
+   __DRIscreen *screen = context->driScreenPriv;
+   struct via_context *vmesa = (struct via_context *) context->driverPrivate;
+   viaScreenPrivate *viaScreen = vmesa->viaScreen;
+   struct via_framebuffer *vfb = drawable->driverPrivate;
+   struct via_renderbuffer *drb = vfb->depth_rb;
+   unsigned int attachments[2 * 2];
+   __DRIbuffer *buffers;
+   int i = 0, count;
 
-   if ( ! driCheckDriDdxDrmVersions2( driver_name,
-				      &psp->dri_version, & dri_expected,
-				      &psp->ddx_version, & ddx_expected,
-				      &psp->drm_version, & drm_expected) )
-      return NULL;
+   /* Set this up front, so that in case our buffers get invalidated
+    * while we're getting new buffers, we don't clobber the stamp and
+    * thus ignore the invalidate.
+    */
+   drawable->lastStamp = drawable->dri2.stamp;
 
-   if (!viaInitDriver(psp))
-       return NULL;
+   if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
+       !screen->dri2.loader->getBuffersWithFormat)
+      return;
 
-   return viaFillInModes( psp, dri_priv->bytesPerPixel * 8, GL_TRUE );
+   /* The server fills a fake front from the real front, pending front
+    * rendering has to reach the real front first
+    */
+   if (vmesa->front_buffer_dirty)
+      vmesa->glCtx.Driver.Flush(&vmesa->glCtx, 0);
 
-}
+   VIA_FLUSH_DMA(vmesa);
 
-
-/**
- * Get information about previous buffer swaps.
- */
-static int
-getSwapInfo( __DRIdrawable *dPriv, __DRIswapInfo * sInfo )
-{
-   struct via_context *vmesa;
-
-   if ( (dPriv == NULL) || (dPriv->driContextPriv == NULL)
-	|| (dPriv->driContextPriv->driverPrivate == NULL)
-	|| (sInfo == NULL) ) {
-      return -1;
+   if (vfb->color_rb[0] &&
+       (_mesa_is_front_buffer_drawing(&vfb->base) ||
+        _mesa_is_front_buffer_reading(&vfb->base) || !vfb->color_rb[1])) {
+      attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
+      attachments[i++] = vfb->color_rb[0]->cpp * 8;
    }
 
-   vmesa = (struct via_context *) dPriv->driContextPriv->driverPrivate;
-   sInfo->swap_count = vmesa->swap_count;
-   sInfo->swap_ust = vmesa->swap_ust;
-   sInfo->swap_missed_count = vmesa->swap_missed_count;
+   if (vfb->color_rb[1]) {
+      attachments[i++] = __DRI_BUFFER_BACK_LEFT;
+      attachments[i++] = vfb->color_rb[1]->cpp * 8;
+   }
 
-   sInfo->swap_missed_usage = (sInfo->swap_missed_count != 0)
-       ? driCalculateSwapUsage( dPriv, 0, vmesa->swap_missed_ust )
-       : 0.0;
+   buffers = screen->dri2.loader->getBuffersWithFormat(drawable,
+                                                       &drawable->w,
+                                                       &drawable->h,
+                                                       attachments, i / 2,
+                                                       &count,
+                                                       drawable->loaderPrivate);
+   if (buffers == NULL)
+      return;
 
-   return 0;
+   for (i = 0; i < count; i++) {
+      struct via_renderbuffer *rb;
+      struct via_bo *bo;
+
+      switch (buffers[i].attachment) {
+      case __DRI_BUFFER_FRONT_LEFT:
+      case __DRI_BUFFER_FAKE_FRONT_LEFT:
+         rb = vfb->color_rb[0];
+         break;
+      case __DRI_BUFFER_BACK_LEFT:
+         rb = vfb->color_rb[1];
+         break;
+      default:
+         fprintf(stderr, "unichrome: unhandled buffer attachment %d\n",
+                 buffers[i].attachment);
+         continue;
+      }
+
+      if (rb == NULL)
+         continue;
+
+      rb->pitch = buffers[i].pitch;
+      rb->cpp = buffers[i].cpp;
+
+      if (rb->bo && rb->bo->name == buffers[i].name)
+         continue;
+
+      if (VIA_DEBUG & DEBUG_DRI)
+         fprintf(stderr, "attaching buffer %d, at %d, cpp %d, pitch %d\n",
+                 buffers[i].name, buffers[i].attachment,
+                 buffers[i].cpp, buffers[i].pitch);
+
+      bo = via_bo_open_name(&viaScreen->bom, buffers[i].name);
+      via_bo_reference(&rb->bo, bo);
+      via_bo_unref(bo);
+   }
+
+   /* Depth buffer rows are aligned like the DRI1 driver did */
+   if (drb && drawable->w > 0 && drawable->h > 0) {
+      const unsigned pitch = ALIGN(drawable->w, 16) * drb->cpp + 32;
+      const uint64_t size = (uint64_t) pitch * drawable->h;
+
+      if (!drb->bo || drb->pitch != pitch || drb->bo->size < size) {
+         struct via_bo *bo = via_bo_create(&viaScreen->bom,
+                                           ALIGN(size, 4096),
+                                           VIA_GEM_DOMAIN_VRAM);
+         via_bo_reference(&drb->bo, bo);
+         via_bo_unref(bo);
+         drb->pitch = pitch;
+      }
+   }
+
+   vmesa->emitDirty |= VIA_EMIT_SURFACE;
+   driUpdateFramebufferSize(&vmesa->glCtx, drawable);
 }
 
-const struct __DriverAPIRec driDriverAPI = {
+/*
+ * Check if drawable has been invalidated by dri2InvalidateDrawable().
+ * Update renderbuffers if so. This prevents a client from accessing
+ * a backbuffer that has a swap pending but not yet completed.
+ */
+void
+viaPrepareRender(struct via_context *vmesa)
+{
+   __DRIcontext *driContext = vmesa->driContext;
+   __DRIdrawable *drawable;
+   __DRIscreen *screen = driContext->driScreenPriv;
+
+   if (!screen->dri2.loader)
+      return;
+
+   drawable = driContext->driDrawablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.draw_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+         via_update_renderbuffers(driContext, drawable);
+
+      viaUpdateDrawBuffer(&vmesa->glCtx);
+      driContext->dri2.draw_stamp = drawable->dri2.stamp;
+   }
+
+   drawable = driContext->driReadablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.read_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+         via_update_renderbuffers(driContext, drawable);
+      driContext->dri2.read_stamp = drawable->dri2.stamp;
+   }
+}
+
+
+static const struct __DriverAPIRec via_driver_api = {
    .InitScreen      = viaInitScreen,
    .DestroyScreen   = viaDestroyScreen,
    .CreateContext   = viaCreateContext,
    .DestroyContext  = viaDestroyContext,
    .CreateBuffer    = viaCreateBuffer,
    .DestroyBuffer   = viaDestroyBuffer,
-   .SwapBuffers     = viaSwapBuffers,
    .MakeCurrent     = viaMakeCurrent,
    .UnbindContext   = viaUnbindContext,
-   .GetSwapInfo     = getSwapInfo,
-   .GetDrawableMSC  = driDrawableGetMSC32,
-   .WaitForMSC      = driWaitForMSC32,
-   .WaitForSBC      = NULL,
-   .SwapBuffersMSC  = NULL
+};
+
+static const struct __DRIDriverVtableExtensionRec via_vtable = {
+   .base = { __DRI_DRIVER_VTABLE, 1 },
+   .vtable = &via_driver_api,
 };
 
 /* This is the table of extensions that the loader will dlsym() for. */
-PUBLIC const __DRIextension *__driDriverExtensions[] = {
+static const __DRIextension *via_driver_extensions[] = {
     &driCoreExtension.base,
-    &driLegacyExtension.base,
+    &driDRI2Extension.base,
+    &via_config_options.base,
+    &via_vtable.base,
     NULL
 };
+
+PUBLIC const __DRIextension **__driDriverGetExtensions_unichrome(void)
+{
+   globalDriverAPI = &via_driver_api;
+
+   return via_driver_extensions;
+}

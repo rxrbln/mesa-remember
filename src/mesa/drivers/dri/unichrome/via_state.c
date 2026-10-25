@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -30,12 +31,18 @@
 #include "main/colormac.h"
 #include "main/enums.h"
 #include "main/dd.h"
-#include "main/mm.h"
+#include "main/fbobject.h"
+#include "main/framebuffer.h"
+#include "main/samplerobj.h"
+#include "main/state.h"
+#include "main/stencil.h"
+#include "main/viewport.h"
 
 #include "via_context.h"
 #include "via_state.h"
 #include "via_tex.h"
 #include "via_ioctl.h"
+#include "via_tris.h"
 #include "via_3d_reg.h"
 
 #include "swrast/swrast.h"
@@ -43,6 +50,8 @@
 #include "tnl/tnl.h"
 #include "swrast_setup/swrast_setup.h"
 
+
+#define PACK_COLOR_888(r, g, b) (((r) << 16) | ((g) << 8) | (b))
 
 static GLuint ROP[16] = {
     HC_HROP_BLACK,    /* GL_CLEAR           0                      	*/
@@ -76,466 +85,200 @@ static GLuint viaComputeLodBias(GLfloat bias)
    return (GLuint) b;
 }
 
+/* Surface, clip and texture images of the next primitives */
+static void viaEmitSurface(struct via_context *vmesa)
+{
+   struct gl_context *ctx = &vmesa->glCtx;
+   struct via_renderbuffer *crb = vmesa->drawRb;
+   struct via_renderbuffer *drb = vmesa->depthRb;
+   struct drm_via_pkt_surface *surf;
+   struct drm_via_pkt_clip *clip;
+   struct via_bo *bos[4];
+   bool tex[4];
+   GLuint n = 0, unit, hwunit = 0;
+
+   if (!crb || !crb->bo)
+      return;
+
+   bos[n] = crb->bo;
+   tex[n++] = false;
+   if (drb && drb->bo) {
+      bos[n] = drb->bo;
+      tex[n++] = false;
+   }
+   for (unit = 0; unit < 2; unit++) {
+      struct gl_texture_object *tObj = ctx->Texture.Unit[unit]._Current;
+
+      if (tObj && via_tex_obj(tObj)->bo) {
+         bos[n] = via_tex_obj(tObj)->bo;
+         tex[n++] = true;
+      }
+   }
+
+   /* Room for the state and a full command run in the same submission */
+   viaReserveBatch(vmesa, bos, tex, n,
+                   2 + sizeof(*surf) / 4 + sizeof(*clip) / 4 +
+                   2 * (1 + sizeof(struct drm_via_pkt_texture) / 4) +
+                   1 + VIA_DMA_BUFSIZ / 4);
+
+   surf = (struct drm_via_pkt_surface *)
+      via_cmdbuf_packet(&vmesa->cmdbuf, VIA_PKT_SURFACE, sizeof(*surf) / 4);
+   if (!surf)
+      return;
+   surf->color_bo = via_cmdbuf_add_bo(&vmesa->cmdbuf, crb->bo,
+                                      VIA_SUBMIT_BO_WRITE, false);
+   surf->color_offset = 0;
+   surf->color_pitch = crb->pitch;
+   surf->color_format = crb->cpp == 2 ? HC_HDBFM_RGB565 : HC_HDBFM_ARGB8888;
+   surf->width = MIN2(ctx->DrawBuffer->Width, VIA_MAX_SURFACE);
+   surf->height = MIN2(ctx->DrawBuffer->Height, VIA_MAX_SURFACE);
+   if (drb && drb->bo) {
+      surf->depth_bo = via_cmdbuf_add_bo(&vmesa->cmdbuf, drb->bo,
+                                         VIA_SUBMIT_BO_READ | VIA_SUBMIT_BO_WRITE,
+                                         false);
+      surf->depth_offset = 0;
+      surf->depth_pitch = drb->pitch;
+      switch (vmesa->depthBits) {
+      case 16:
+         surf->depth_format = HC_HZWBFM_16;
+         break;
+      case 24:
+         surf->depth_format = HC_HZWBFM_24;
+         break;
+      default:
+         surf->depth_format = HC_HZWBFM_32;
+         break;
+      }
+      surf->depth_format |= HC_HZONEasFF_MASK;
+   } else {
+      /* Depth accesses are disabled, they would stay in the color buffer */
+      surf->depth_bo = VIA_NO_BO;
+      surf->depth_format = crb->cpp == 2 ? HC_HZWBFM_16 : HC_HZWBFM_32;
+   }
+
+   clip = (struct drm_via_pkt_clip *)
+      via_cmdbuf_packet(&vmesa->cmdbuf, VIA_PKT_CLIP, sizeof(*clip) / 4);
+   if (!clip)
+      return;
+   clip->x1 = vmesa->clipRect.x1;
+   clip->y1 = vmesa->clipRect.y1;
+   clip->x2 = vmesa->clipRect.x2;
+   clip->y2 = vmesa->clipRect.y2;
+
+   /* The first enabled unit is hardware unit 0 */
+   for (unit = 0; unit < 2; unit++)
+      if (ctx->Texture.Unit[unit]._Current &&
+          viaEmitTexture(vmesa, unit, hwunit))
+         hwunit++;
+}
+
 void viaEmitState(struct via_context *vmesa)
 {
-   struct gl_context *ctx = vmesa->glCtx;
-   GLuint i = 0;
-   GLuint j = 0;
+   struct gl_context *ctx = &vmesa->glCtx;
+   GLuint unit, hwunit = 0;
+   GLuint nDummyValue;
    RING_VARS;
 
-   viaCheckDma(vmesa, 0x110);
-    
-   BEGIN_RING(5);
+   /* Packets follow the commands collected so far */
+   viaFlushDma(vmesa);
+   viaEmitSurface(vmesa);
+
+   BEGIN_RING(8);
    OUT_RING( HC_HEADER2 );
    OUT_RING( (HC_ParaType_NotTex << 16) );
    OUT_RING( ((HC_SubA_HEnable << 24) | vmesa->regEnable) );
    OUT_RING( ((HC_SubA_HFBBMSKL << 24) | vmesa->regHFBBMSKL) );    
    OUT_RING( ((HC_SubA_HROP << 24) | vmesa->regHROP) );        
+   OUT_RING( (HC_SubA_HZWTMD << 24) | vmesa->regHZWTMD );
+   OUT_RING( (HC_SubA_HSTREF << 24) | vmesa->regHSTREF );
+   OUT_RING( (HC_SubA_HSTMD << 24) | vmesa->regHSTMD );
    ADVANCE_RING();
-    
-   if (vmesa->have_hw_stencil) {
-      GLuint pitch, format, offset;
-	
-      format = HC_HZWBFM_24;	    	
-      offset = vmesa->depth.offset;
-      pitch = vmesa->depth.pitch;
-	
-      BEGIN_RING(6);
-      OUT_RING( (HC_SubA_HZWBBasL << 24) | (offset & 0xFFFFFF) );
-      OUT_RING( (HC_SubA_HZWBBasH << 24) | ((offset & 0xFF000000) >> 24) );	
-      OUT_RING( (HC_SubA_HZWBType << 24) | HC_HDBLoc_Local | HC_HZONEasFF_MASK |
-	         format | pitch );            
-      OUT_RING( (HC_SubA_HZWTMD << 24) | vmesa->regHZWTMD );
-      OUT_RING( (HC_SubA_HSTREF << 24) | vmesa->regHSTREF );
-      OUT_RING( (HC_SubA_HSTMD << 24) | vmesa->regHSTMD );
-      ADVANCE_RING();
-   }
-   else if (vmesa->hasDepth) {
-      GLuint pitch, format, offset;
-	
-      if (vmesa->depthBits == 16) {
-	 format = HC_HZWBFM_16;
-      }	    
-      else {
-	 format = HC_HZWBFM_32;
-      }
-	    
-	    
-      offset = vmesa->depth.offset;
-      pitch = vmesa->depth.pitch;
-	
-      BEGIN_RING(4);
-      OUT_RING( (HC_SubA_HZWBBasL << 24) | (offset & 0xFFFFFF) );
-      OUT_RING( (HC_SubA_HZWBBasH << 24) | ((offset & 0xFF000000) >> 24) );
-      OUT_RING( (HC_SubA_HZWBType << 24) | HC_HDBLoc_Local | HC_HZONEasFF_MASK |
-	         format | pitch );
-      OUT_RING( (HC_SubA_HZWTMD << 24) | vmesa->regHZWTMD );
-      ADVANCE_RING();
-   }
-    
-   if (ctx->Color.AlphaEnabled) {
-      BEGIN_RING(1);
-      OUT_RING( (HC_SubA_HATMD << 24) | vmesa->regHATMD );
-      ADVANCE_RING();
-      i++;
-   }   
 
-   if (ctx->Color.BlendEnabled) {
-      BEGIN_RING(11);
-      OUT_RING( (HC_SubA_HABLCsat << 24) | vmesa->regHABLCsat );
-      OUT_RING( (HC_SubA_HABLCop  << 24) | vmesa->regHABLCop ); 
-      OUT_RING( (HC_SubA_HABLAsat << 24) | vmesa->regHABLAsat );        
-      OUT_RING( (HC_SubA_HABLAop  << 24) | vmesa->regHABLAop ); 
-      OUT_RING( (HC_SubA_HABLRCa  << 24) | vmesa->regHABLRCa ); 
-      OUT_RING( (HC_SubA_HABLRFCa << 24) | vmesa->regHABLRFCa );        
-      OUT_RING( (HC_SubA_HABLRCbias << 24) | vmesa->regHABLRCbias ); 
-      OUT_RING( (HC_SubA_HABLRCb  << 24) | vmesa->regHABLRCb ); 
-      OUT_RING( (HC_SubA_HABLRFCb << 24) | vmesa->regHABLRFCb );        
-      OUT_RING( (HC_SubA_HABLRAa  << 24) | vmesa->regHABLRAa ); 
-      OUT_RING( (HC_SubA_HABLRAb  << 24) | vmesa->regHABLRAb ); 
-      ADVANCE_RING();
-   }
-    
-   if (ctx->Fog.Enabled) {
-      BEGIN_RING(3);
-      OUT_RING( (HC_SubA_HFogLF << 24) | vmesa->regHFogLF ); 
-      OUT_RING( (HC_SubA_HFogCL << 24) | vmesa->regHFogCL ); 
-      OUT_RING( (HC_SubA_HFogCH << 24) | vmesa->regHFogCH ); 
-      ADVANCE_RING();
-   }
-    
-   if (ctx->Line.StippleFlag) {
-      BEGIN_RING(2);
-      OUT_RING( (HC_SubA_HLP << 24) | ctx->Line.StipplePattern ); 
-      OUT_RING( (HC_SubA_HLPRF << 24) | ctx->Line.StippleFactor );
-      ADVANCE_RING();
-   }
-
-   BEGIN_RING(1);
+   BEGIN_RING(18);
+   OUT_RING( (HC_SubA_HATMD << 24) | vmesa->regHATMD );
+   OUT_RING( (HC_SubA_HABLCsat << 24) | vmesa->regHABLCsat );
+   OUT_RING( (HC_SubA_HABLCop  << 24) | vmesa->regHABLCop ); 
+   OUT_RING( (HC_SubA_HABLAsat << 24) | vmesa->regHABLAsat );        
+   OUT_RING( (HC_SubA_HABLAop  << 24) | vmesa->regHABLAop ); 
+   OUT_RING( (HC_SubA_HABLRCa  << 24) | vmesa->regHABLRCa ); 
+   OUT_RING( (HC_SubA_HABLRFCa << 24) | vmesa->regHABLRFCa );        
+   OUT_RING( (HC_SubA_HABLRCbias << 24) | vmesa->regHABLRCbias ); 
+   OUT_RING( (HC_SubA_HABLRCb  << 24) | vmesa->regHABLRCb ); 
+   OUT_RING( (HC_SubA_HABLRFCb << 24) | vmesa->regHABLRFCb );        
+   OUT_RING( (HC_SubA_HABLRAa  << 24) | vmesa->regHABLRAa ); 
+   OUT_RING( (HC_SubA_HABLRAb  << 24) | vmesa->regHABLRAb ); 
+   OUT_RING( (HC_SubA_HFogLF << 24) | vmesa->regHFogLF ); 
+   OUT_RING( (HC_SubA_HFogCL << 24) | vmesa->regHFogCL ); 
+   OUT_RING( (HC_SubA_HFogCH << 24) | vmesa->regHFogCH ); 
+   OUT_RING( (HC_SubA_HLP << 24) | ctx->Line.StipplePattern ); 
+   OUT_RING( (HC_SubA_HLPRF << 24) | ctx->Line.StippleFactor );
    OUT_RING( (HC_SubA_HPixGC << 24) | 0x0 ); 
    ADVANCE_RING();
-    
+
    QWORD_PAD_RING();
 
+   if (ctx->Texture.Unit[0]._Current && ctx->Texture.Unit[1]._Current)
+      nDummyValue = (HC_SubA_HTXSMD << 24) | (1 << 3);
+   else
+      nDummyValue = (HC_SubA_HTXSMD << 24) | 0;
 
-   if (ctx->Texture._EnabledUnits) {
-    
-      struct gl_texture_unit *texUnit0 = &ctx->Texture.Unit[0];
-      struct gl_texture_unit *texUnit1 = &ctx->Texture.Unit[1];
-
-      {
-	 GLuint nDummyValue = 0;
-
-	 BEGIN_RING( 8 );
-	 OUT_RING( HC_HEADER2 );
-	 OUT_RING( (HC_ParaType_Tex << 16) | (HC_SubType_TexGeneral << 24) );
-
-	 if (texUnit0->Enabled && texUnit1->Enabled) {
-	    nDummyValue = (HC_SubA_HTXSMD << 24) | (1 << 3);                
-	 }
-	 else {
-	    nDummyValue = (HC_SubA_HTXSMD << 24) | 0;
-	 }
-
-	 if (vmesa->clearTexCache) {
-	    vmesa->clearTexCache = 0;
-	    OUT_RING( nDummyValue | HC_HTXCHCLR_MASK );
-	    OUT_RING( nDummyValue );
-	 }
-	 else {
-	    OUT_RING( nDummyValue );
-	    OUT_RING( nDummyValue );
-	 }
-
-	 OUT_RING( HC_HEADER2 );
-	 OUT_RING( HC_ParaType_NotTex << 16 );
-	 OUT_RING( (HC_SubA_HEnable << 24) | vmesa->regEnable );
-	 OUT_RING( (HC_SubA_HEnable << 24) | vmesa->regEnable );
-	 ADVANCE_RING();
-      }
-
-      if (texUnit0->Enabled) {
-	 struct gl_texture_object *texObj = texUnit0->_Current;
-	 struct via_texture_object *t = (struct via_texture_object *)texObj;
-	 GLuint numLevels = t->lastLevel - t->firstLevel + 1;
-	 if (VIA_DEBUG & DEBUG_STATE) {
-	    fprintf(stderr, "texture0 enabled\n");
-	 }		
-	 if (numLevels == 8) {
-	    BEGIN_RING(27);
-	    OUT_RING( HC_HEADER2 );
-	    OUT_RING( (HC_ParaType_Tex << 16) |  (0 << 24) );
-	    OUT_RING( t->regTexFM );
-	    OUT_RING( (HC_SubA_HTXnL0OS << 24) |
-	       ((t->lastLevel) << HC_HTXnLVmax_SHIFT) | t->firstLevel );
-	    OUT_RING( t->regTexWidthLog2[0] );
-	    OUT_RING( t->regTexWidthLog2[1] );
-	    OUT_RING( t->regTexHeightLog2[0] );
-	    OUT_RING( t->regTexHeightLog2[1] );
-	    OUT_RING( t->regTexBaseH[0] );
-	    OUT_RING( t->regTexBaseH[1] );
-	    OUT_RING( t->regTexBaseH[2] );
-	    OUT_RING( t->regTexBaseAndPitch[0].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[0].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[1].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[1].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[2].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[2].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[3].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[3].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[4].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[4].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[5].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[5].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[6].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[6].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[7].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[7].pitchLog2 );
-	    ADVANCE_RING();
-	 }
-	 else if (numLevels > 1) {
-
-	    BEGIN_RING(12 + numLevels * 2);
-	    OUT_RING( HC_HEADER2 );
-	    OUT_RING( (HC_ParaType_Tex << 16) |  (0 << 24) );
-	    OUT_RING( t->regTexFM );
-	    OUT_RING( (HC_SubA_HTXnL0OS << 24) |
-	       ((t->lastLevel) << HC_HTXnLVmax_SHIFT) | t->firstLevel );
-	    OUT_RING( t->regTexWidthLog2[0] );
-	    OUT_RING( t->regTexHeightLog2[0] );
-		
-	    if (numLevels > 6) {
-	       OUT_RING( t->regTexWidthLog2[1] );
-	       OUT_RING( t->regTexHeightLog2[1] );
-	    }
-                
-	    OUT_RING( t->regTexBaseH[0] );
-		
-	    if (numLevels > 3) {
-	       OUT_RING( t->regTexBaseH[1] );
-	    }
-	    if (numLevels > 6) {
-	       OUT_RING( t->regTexBaseH[2] );
-	    }
-	    if (numLevels > 9)  {
-	       OUT_RING( t->regTexBaseH[3] );
-	    }
-
-	    for (j = 0; j < numLevels; j++) {
-	       OUT_RING( t->regTexBaseAndPitch[j].baseL );
-	       OUT_RING( t->regTexBaseAndPitch[j].pitchLog2 );
-	    }
-
-	    ADVANCE_RING_VARIABLE();
-	 }
-	 else {
-
-	    BEGIN_RING(9);
-	    OUT_RING( HC_HEADER2 );
-	    OUT_RING( (HC_ParaType_Tex << 16) |  (0 << 24) );
-	    OUT_RING( t->regTexFM );
-	    OUT_RING( (HC_SubA_HTXnL0OS << 24) |
-	       ((t->lastLevel) << HC_HTXnLVmax_SHIFT) | t->firstLevel );
-	    OUT_RING( t->regTexWidthLog2[0] );
-	    OUT_RING( t->regTexHeightLog2[0] );
-	    OUT_RING( t->regTexBaseH[0] );
-	    OUT_RING( t->regTexBaseAndPitch[0].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[0].pitchLog2 );
-	    ADVANCE_RING();
-	 }
-
-	 BEGIN_RING(14);
-	 OUT_RING( (HC_SubA_HTXnTB << 24) | vmesa->regHTXnTB[0] );
-	 OUT_RING( (HC_SubA_HTXnMPMD << 24) | vmesa->regHTXnMPMD[0] );
-	 OUT_RING( (HC_SubA_HTXnTBLCsat << 24) | vmesa->regHTXnTBLCsat[0] );
-	 OUT_RING( (HC_SubA_HTXnTBLCop << 24) | vmesa->regHTXnTBLCop[0] );
-	 OUT_RING( (HC_SubA_HTXnTBLMPfog << 24) | vmesa->regHTXnTBLMPfog[0] );
-	 OUT_RING( (HC_SubA_HTXnTBLAsat << 24) | vmesa->regHTXnTBLAsat[0] );
-	 OUT_RING( (HC_SubA_HTXnTBLRCb << 24) | vmesa->regHTXnTBLRCb[0] );
-	 OUT_RING( (HC_SubA_HTXnTBLRAa << 24) | vmesa->regHTXnTBLRAa[0] );
-	 OUT_RING( (HC_SubA_HTXnTBLRFog << 24) | vmesa->regHTXnTBLRFog[0] );
-	 OUT_RING( (HC_SubA_HTXnTBLRCa << 24) | vmesa->regHTXnTBLRCa[0] );
-	 OUT_RING( (HC_SubA_HTXnTBLRCc << 24) | vmesa->regHTXnTBLRCc[0] );
-	 OUT_RING( (HC_SubA_HTXnTBLRCbias << 24) | vmesa->regHTXnTBLRCbias[0] );
-	 OUT_RING( (HC_SubA_HTXnTBC << 24) | vmesa->regHTXnTBC[0] );
-	 OUT_RING( (HC_SubA_HTXnTRAH << 24) | vmesa->regHTXnTRAH[0] );
-/* 	 OUT_RING( (HC_SubA_HTXnCLODu << 24) | vmesa->regHTXnCLOD[0] ); */
-	 ADVANCE_RING();
-
-	 /* KW:  This test never succeeds:
-	  */
-	 if (t->regTexFM == HC_HTXnFM_Index8) {
-	    const struct gl_color_table *table = &texObj->Palette;
-	    const GLfloat *tableF = table->TableF;
-
-	    BEGIN_RING(2 + table->Size);
-	    OUT_RING( HC_HEADER2 );
-	    OUT_RING( (HC_ParaType_Palette << 16) | (0 << 24) );
-	    for (j = 0; j < table->Size; j++) 
-	       OUT_RING( tableF[j] );
-	    ADVANCE_RING();
-	       
-	 }
-
-	 QWORD_PAD_RING();
-      }
-	
-      if (texUnit1->Enabled) {
-	 struct gl_texture_object *texObj = texUnit1->_Current;
-	 struct via_texture_object *t = (struct via_texture_object *)texObj;
-	 GLuint numLevels = t->lastLevel - t->firstLevel + 1;
-	 int texunit = (texUnit0->Enabled ? 1 : 0);
-	 if (VIA_DEBUG & DEBUG_STATE) {
-	    fprintf(stderr, "texture1 enabled\n");
-	 }		
-	 if (numLevels == 8) {
-	    BEGIN_RING(27);
-	    OUT_RING( HC_HEADER2 );
-	    OUT_RING( (HC_ParaType_Tex << 16) |  (texunit << 24) );
-	    OUT_RING( t->regTexFM );
-	    OUT_RING( (HC_SubA_HTXnL0OS << 24) |
-	       ((t->lastLevel) << HC_HTXnLVmax_SHIFT) | t->firstLevel );
-	    OUT_RING( t->regTexWidthLog2[0] );
-	    OUT_RING( t->regTexWidthLog2[1] );
-	    OUT_RING( t->regTexHeightLog2[0] );
-	    OUT_RING( t->regTexHeightLog2[1] );
-	    OUT_RING( t->regTexBaseH[0] );
-	    OUT_RING( t->regTexBaseH[1] );
-	    OUT_RING( t->regTexBaseH[2] );
-	    OUT_RING( t->regTexBaseAndPitch[0].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[0].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[1].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[1].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[2].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[2].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[3].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[3].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[4].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[4].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[5].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[5].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[6].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[6].pitchLog2 );
-	    OUT_RING( t->regTexBaseAndPitch[7].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[7].pitchLog2 );
-	    ADVANCE_RING();
-	 }
-	 else if (numLevels > 1) {
-	    BEGIN_RING(12 + numLevels * 2);
-	    OUT_RING( HC_HEADER2 );
-	    OUT_RING( (HC_ParaType_Tex << 16) |  (texunit << 24) );
-	    OUT_RING( t->regTexFM );
-	    OUT_RING( (HC_SubA_HTXnL0OS << 24) |
-	       ((t->lastLevel) << HC_HTXnLVmax_SHIFT) | t->firstLevel );
-	    OUT_RING( t->regTexWidthLog2[0] );
-	    OUT_RING( t->regTexHeightLog2[0] );
-		
-	    if (numLevels > 6) {
-	       OUT_RING( t->regTexWidthLog2[1] );
-	       OUT_RING( t->regTexHeightLog2[1] );
-	       i += 2;
-	    }
-                
-	    OUT_RING( t->regTexBaseH[0] );
-		
-	    if (numLevels > 3) { 
-	       OUT_RING( t->regTexBaseH[1] );
-	    }
-	    if (numLevels > 6) {
-	       OUT_RING( t->regTexBaseH[2] );
-	    }
-	    if (numLevels > 9)  {
-	       OUT_RING( t->regTexBaseH[3] );
-	    }
-		
-	    for (j = 0; j < numLevels; j++) {
-	       OUT_RING( t->regTexBaseAndPitch[j].baseL );
-	       OUT_RING( t->regTexBaseAndPitch[j].pitchLog2 );
-	    }
-	    ADVANCE_RING_VARIABLE();
-	 }
-	 else {
-	    BEGIN_RING(9);
-	    OUT_RING( HC_HEADER2 );
-	    OUT_RING( (HC_ParaType_Tex << 16) |  (texunit << 24) );
-	    OUT_RING( t->regTexFM );
-	    OUT_RING( (HC_SubA_HTXnL0OS << 24) |
-	       ((t->lastLevel) << HC_HTXnLVmax_SHIFT) | t->firstLevel );
-	    OUT_RING( t->regTexWidthLog2[0] );
-	    OUT_RING( t->regTexHeightLog2[0] );
-	    OUT_RING( t->regTexBaseH[0] );
-	    OUT_RING( t->regTexBaseAndPitch[0].baseL );
-	    OUT_RING( t->regTexBaseAndPitch[0].pitchLog2 );
-	    ADVANCE_RING();
-	 }
-
-	 BEGIN_RING(14);
-	 OUT_RING( (HC_SubA_HTXnTB << 24) | vmesa->regHTXnTB[1] );
-	 OUT_RING( (HC_SubA_HTXnMPMD << 24) | vmesa->regHTXnMPMD[1] );
-	 OUT_RING( (HC_SubA_HTXnTBLCsat << 24) | vmesa->regHTXnTBLCsat[1] );
-	 OUT_RING( (HC_SubA_HTXnTBLCop << 24) | vmesa->regHTXnTBLCop[1] );
-	 OUT_RING( (HC_SubA_HTXnTBLMPfog << 24) | vmesa->regHTXnTBLMPfog[1] );
-	 OUT_RING( (HC_SubA_HTXnTBLAsat << 24) | vmesa->regHTXnTBLAsat[1] );
-	 OUT_RING( (HC_SubA_HTXnTBLRCb << 24) | vmesa->regHTXnTBLRCb[1] );
-	 OUT_RING( (HC_SubA_HTXnTBLRAa << 24) | vmesa->regHTXnTBLRAa[1] );
-	 OUT_RING( (HC_SubA_HTXnTBLRFog << 24) | vmesa->regHTXnTBLRFog[1] );
-	 OUT_RING( (HC_SubA_HTXnTBLRCa << 24) | vmesa->regHTXnTBLRCa[1] );
-	 OUT_RING( (HC_SubA_HTXnTBLRCc << 24) | vmesa->regHTXnTBLRCc[1] );
-	 OUT_RING( (HC_SubA_HTXnTBLRCbias << 24) | vmesa->regHTXnTBLRCbias[1] );
-	 OUT_RING( (HC_SubA_HTXnTBC << 24) | vmesa->regHTXnTBC[1] );
-	 OUT_RING( (HC_SubA_HTXnTRAH << 24) | vmesa->regHTXnTRAH[1] );
-/* 	 OUT_RING( (HC_SubA_HTXnCLODu << 24) | vmesa->regHTXnCLOD[1] ); */
-	 ADVANCE_RING();
-
-	 /* KW:  This test never succeeds:
-	  */
-	 if (t->regTexFM == HC_HTXnFM_Index8) {
-	    const struct gl_color_table *table = &texObj->Palette;
-	    const GLfloat *tableF = table->TableF;
-
-	    BEGIN_RING(2 + table->Size);
-	    OUT_RING( HC_HEADER2 );
-	    OUT_RING( (HC_ParaType_Palette << 16) | (texunit << 24) );
-	    for (j = 0; j < table->Size; j++) {
-	       OUT_RING( tableF[j] );
-	    }
-	    ADVANCE_RING();
-	 }
-
-	 QWORD_PAD_RING();
-      }
+   BEGIN_RING(8);
+   OUT_RING( HC_HEADER2 );
+   OUT_RING( (HC_ParaType_Tex << 16) | (HC_SubType_TexGeneral << 24) );
+   if (vmesa->texDirty) {
+      vmesa->texDirty = GL_FALSE;
+      OUT_RING( nDummyValue | HC_HTXCHCLR_MASK );
+      OUT_RING( nDummyValue );
    }
-    
-#if 0
-   /* Polygon stipple is broken - for certain stipple values,
-    * eg. 0xf0f0f0f0, the hardware will refuse to accept the stipple.
-    * Coincidentally, conform generates just such a stipple.
-    */
-   if (ctx->Polygon.StippleFlag) {
-      GLuint *stipple = &ctx->PolygonStipple[0];
-      __DRIdrawable *dPriv = vmesa->driDrawable;
-      struct via_renderbuffer *const vrb = 
-	(struct via_renderbuffer *) dPriv->driverPrivate;
-      GLint i;
-        
-      BEGIN_RING(38);
-      OUT_RING( HC_HEADER2 );             
+   else {
+      OUT_RING( nDummyValue );
+      OUT_RING( nDummyValue );
+   }
+   OUT_RING( HC_HEADER2 );
+   OUT_RING( HC_ParaType_NotTex << 16 );
+   OUT_RING( (HC_SubA_HEnable << 24) | vmesa->regEnable );
+   OUT_RING( (HC_SubA_HEnable << 24) | vmesa->regEnable );
+   ADVANCE_RING();
 
-      OUT_RING( ((HC_ParaType_Palette << 16) | (HC_SubType_Stipple << 24)) );
-      for (i = 31; i >= 0; i--) {
-	 GLint j;
-	 GLuint k = 0;
+   for (unit = 0; unit < 2; unit++) {
+      if (!ctx->Texture.Unit[unit]._Current)
+         continue;
 
-	 /* Need to flip bits left to right:
-	  */
-	 for (j = 0 ; j < 32; j++)
-	    if (stipple[i] & (1<<j))
-	       k |= 1 << (31-j);
-
-	 OUT_RING( k );     
-      }
-
-      OUT_RING( HC_HEADER2 );                     
-      OUT_RING( (HC_ParaType_NotTex << 16) );
-      OUT_RING( (HC_SubA_HSPXYOS << 24) );
-      OUT_RING( (HC_SubA_HSPXYOS << 24) );
-
+      BEGIN_RING(16);
+      OUT_RING( HC_HEADER2 );
+      OUT_RING( (HC_ParaType_Tex << 16) | (hwunit << 24) );
+      OUT_RING( (HC_SubA_HTXnTB << 24) | vmesa->regHTXnTB[unit] );
+      OUT_RING( (HC_SubA_HTXnMPMD << 24) | vmesa->regHTXnMPMD[unit] );
+      OUT_RING( (HC_SubA_HTXnTBLCsat << 24) | vmesa->regHTXnTBLCsat[unit] );
+      OUT_RING( (HC_SubA_HTXnTBLCop << 24) | vmesa->regHTXnTBLCop[unit] );
+      OUT_RING( (HC_SubA_HTXnTBLMPfog << 24) | vmesa->regHTXnTBLMPfog[unit] );
+      OUT_RING( (HC_SubA_HTXnTBLAsat << 24) | vmesa->regHTXnTBLAsat[unit] );
+      OUT_RING( (HC_SubA_HTXnTBLRCb << 24) | vmesa->regHTXnTBLRCb[unit] );
+      OUT_RING( (HC_SubA_HTXnTBLRAa << 24) | vmesa->regHTXnTBLRAa[unit] );
+      OUT_RING( (HC_SubA_HTXnTBLRFog << 24) | vmesa->regHTXnTBLRFog[unit] );
+      OUT_RING( (HC_SubA_HTXnTBLRCa << 24) | vmesa->regHTXnTBLRCa[unit] );
+      OUT_RING( (HC_SubA_HTXnTBLRCc << 24) | vmesa->regHTXnTBLRCc[unit] );
+      OUT_RING( (HC_SubA_HTXnTBLRCbias << 24) | vmesa->regHTXnTBLRCbias[unit] );
+      OUT_RING( (HC_SubA_HTXnTBC << 24) | vmesa->regHTXnTBC[unit] );
+      OUT_RING( (HC_SubA_HTXnTRAH << 24) | vmesa->regHTXnTRAH[unit] );
       ADVANCE_RING();
+      hwunit++;
    }
-#endif
-   
-   vmesa->newEmitState = 0;
+
+   vmesa->emitDirty = 0;
 }
 
-
-static INLINE GLuint viaPackColor(GLuint bpp,
-                                  GLubyte r, GLubyte g,
-                                  GLubyte b, GLubyte a)
-{
-    switch (bpp) {
-    case 16:
-        return PACK_COLOR_565(r, g, b);
-    case 32:
-        return PACK_COLOR_8888(a, r, g, b);        
-    default:
-       assert(0);
-       return 0;
-   }
-}
 
 static void viaBlendEquationSeparate(struct gl_context *ctx,
 				     GLenum rgbMode, 
 				     GLenum aMode)
 {
     if (VIA_DEBUG & DEBUG_STATE) 
-       fprintf(stderr, "%s in\n", __FUNCTION__);
-
-    /* GL_EXT_blend_equation_separate not supported */
-    ASSERT(rgbMode == aMode);
+       fprintf(stderr, "%s in\n", __func__);
 
     /* Can only do GL_ADD equation in hardware */
     FALLBACK(VIA_CONTEXT(ctx), VIA_FALLBACK_BLEND_EQ, 
-	     rgbMode != GL_FUNC_ADD_EXT);
+	     rgbMode != GL_FUNC_ADD || aMode != GL_FUNC_ADD);
 
     /* BlendEquation sets ColorLogicOpEnabled in an unexpected
      * manner.
@@ -550,7 +293,7 @@ static void viaBlendFunc(struct gl_context *ctx, GLenum sfactor, GLenum dfactor)
     struct via_context *vmesa = VIA_CONTEXT(ctx);
     GLboolean fallback = GL_FALSE;
     if (VIA_DEBUG & DEBUG_STATE) 
-       fprintf(stderr, "%s in\n", __FUNCTION__);
+       fprintf(stderr, "%s in\n", __func__);
 
     switch (ctx->Color.Blend[0].SrcRGB) {
     case GL_SRC_ALPHA_SATURATE:  
@@ -584,193 +327,11 @@ static void viaBlendFuncSeparate(struct gl_context *ctx, GLenum sfactorRGB,
                                  GLenum dfactorRGB, GLenum sfactorA,
                                  GLenum dfactorA)
 {
-    if (dfactorRGB != dfactorA || sfactorRGB != sfactorA) {
-        _mesa_error(ctx, GL_INVALID_OPERATION, "glBlendEquation (disabled)");
-    }
-
     viaBlendFunc(ctx, sfactorRGB, dfactorRGB);
 }
 
 
 
-
-/* =============================================================
- * Hardware clipping
- */
-static void viaScissor(struct gl_context *ctx, GLint x, GLint y,
-                       GLsizei w, GLsizei h)
-{
-    struct via_context *vmesa = VIA_CONTEXT(ctx);
-
-    if (!vmesa->driDrawable)
-       return;
-
-    if (VIA_DEBUG & DEBUG_STATE)
-       fprintf(stderr, "%s %d,%d %dx%d, drawH %d\n", __FUNCTION__, 
-	       x,y,w,h, vmesa->driDrawable->h);
-
-    if (vmesa->scissor) {
-        VIA_FLUSH_DMA(vmesa); /* don't pipeline cliprect changes */
-    }
-
-    vmesa->scissorRect.x1 = x;
-    vmesa->scissorRect.y1 = vmesa->driDrawable->h - y - h;
-    vmesa->scissorRect.x2 = x + w;
-    vmesa->scissorRect.y2 = vmesa->driDrawable->h - y;
-}
-
-static void viaEnable(struct gl_context *ctx, GLenum cap, GLboolean state)
-{
-   struct via_context *vmesa = VIA_CONTEXT(ctx);
-
-   switch (cap) {
-   case GL_SCISSOR_TEST:
-      VIA_FLUSH_DMA(vmesa);
-      vmesa->scissor = state;
-      break;
-   default:
-      break;
-   }
-}
-
-
-
-/* Fallback to swrast for select and feedback.
- */
-static void viaRenderMode(struct gl_context *ctx, GLenum mode)
-{
-    FALLBACK(VIA_CONTEXT(ctx), VIA_FALLBACK_RENDERMODE, (mode != GL_RENDER));
-}
-
-
-static void viaDrawBuffer(struct gl_context *ctx, GLenum mode)
-{
-   struct via_context *vmesa = VIA_CONTEXT(ctx);
-
-   if (VIA_DEBUG & (DEBUG_DRI|DEBUG_STATE)) 
-      fprintf(stderr, "%s in\n", __FUNCTION__);
-
-   if (!ctx->DrawBuffer)
-      return;
-
-   if (ctx->DrawBuffer->_NumColorDrawBuffers != 1) {
-      FALLBACK(vmesa, VIA_FALLBACK_DRAW_BUFFER, GL_TRUE);
-      return;
-   }
-
-   switch ( ctx->DrawBuffer->_ColorDrawBufferIndexes[0] ) {
-   case BUFFER_FRONT_LEFT:
-      VIA_FLUSH_DMA(vmesa);
-      vmesa->drawBuffer = &vmesa->front;
-      FALLBACK(vmesa, VIA_FALLBACK_DRAW_BUFFER, GL_FALSE);
-      break;
-   case BUFFER_BACK_LEFT:
-      VIA_FLUSH_DMA(vmesa);
-      vmesa->drawBuffer = &vmesa->back;
-      FALLBACK(vmesa, VIA_FALLBACK_DRAW_BUFFER, GL_FALSE);
-      break;
-   default:
-      FALLBACK(vmesa, VIA_FALLBACK_DRAW_BUFFER, GL_TRUE);
-      return;
-   }
-
-
-   viaXMesaWindowMoved(vmesa);
-}
-
-static void viaClearColor(struct gl_context *ctx, const GLfloat color[4])
-{
-    struct via_context *vmesa = VIA_CONTEXT(ctx);
-    GLubyte pcolor[4];
-    CLAMPED_FLOAT_TO_UBYTE(pcolor[0], color[0]);
-    CLAMPED_FLOAT_TO_UBYTE(pcolor[1], color[1]);
-    CLAMPED_FLOAT_TO_UBYTE(pcolor[2], color[2]);
-    CLAMPED_FLOAT_TO_UBYTE(pcolor[3], color[3]);
-    vmesa->ClearColor = viaPackColor(vmesa->viaScreen->bitsPerPixel,
-                                     pcolor[0], pcolor[1],
-                                     pcolor[2], pcolor[3]);
-}
-
-#define WRITEMASK_ALPHA_SHIFT 31
-#define WRITEMASK_RED_SHIFT   30
-#define WRITEMASK_GREEN_SHIFT 29
-#define WRITEMASK_BLUE_SHIFT  28
-
-static void viaColorMask(struct gl_context *ctx,
-			 GLboolean r, GLboolean g,
-			 GLboolean b, GLboolean a)
-{
-   struct via_context *vmesa = VIA_CONTEXT( ctx );
-
-   if (VIA_DEBUG & DEBUG_STATE)
-      fprintf(stderr, "%s r(%d) g(%d) b(%d) a(%d)\n", __FUNCTION__, r, g, b, a);
-
-   vmesa->ClearMask = (((!r) << WRITEMASK_RED_SHIFT) |
-		       ((!g) << WRITEMASK_GREEN_SHIFT) |
-		       ((!b) << WRITEMASK_BLUE_SHIFT) |
-		       ((!a) << WRITEMASK_ALPHA_SHIFT));
-}
-
-
-
-/* This hardware just isn't capable of private back buffers without
- * glitches and/or a hefty locking scheme.
- */
-void viaCalcViewport(struct gl_context *ctx)
-{
-    struct via_context *vmesa = VIA_CONTEXT(ctx);
-    __DRIdrawable *dPriv = vmesa->driDrawable;
-    struct via_renderbuffer *const vrb = 
-      (struct via_renderbuffer *) dPriv->driverPrivate;
-    const GLfloat *v = ctx->Viewport._WindowMap.m;
-    GLfloat *m = vmesa->ViewportMatrix.m;
-    
-    m[MAT_SX] =   v[MAT_SX];
-    m[MAT_TX] =   v[MAT_TX] + vrb->drawX + SUBPIXEL_X;
-    m[MAT_SY] = - v[MAT_SY];
-    m[MAT_TY] = - v[MAT_TY] + vrb->drawY + SUBPIXEL_Y + vrb->drawH;
-    m[MAT_SZ] =   v[MAT_SZ] * (1.0 / vmesa->depth_max);
-    m[MAT_TZ] =   v[MAT_TZ] * (1.0 / vmesa->depth_max);
-}
-
-static void viaViewport(struct gl_context *ctx,
-                        GLint x, GLint y,
-                        GLsizei width, GLsizei height)
-{
-    viaCalcViewport(ctx);
-}
-
-static void viaDepthRange(struct gl_context *ctx,
-                          GLclampd nearval, GLclampd farval)
-{
-    viaCalcViewport(ctx);
-}
-
-void viaInitState(struct gl_context *ctx)
-{
-    struct via_context *vmesa = VIA_CONTEXT(ctx);
-
-    vmesa->regCmdB = HC_ACMD_HCmdB;
-    vmesa->regEnable = HC_HenCW_MASK;
-
-   /* Mesa should do this for us:
-    */
-
-   ctx->Driver.BlendEquationSeparate( ctx, 
-				      ctx->Color.Blend[0].EquationRGB,
-				      ctx->Color.Blend[0].EquationA);
-
-   ctx->Driver.BlendFuncSeparate( ctx,
-				  ctx->Color.Blend[0].SrcRGB,
-				  ctx->Color.Blend[0].DstRGB,
-				  ctx->Color.Blend[0].SrcA,
-				  ctx->Color.Blend[0].DstA);
-
-   ctx->Driver.Scissor( ctx, ctx->Scissor.X, ctx->Scissor.Y,
-			ctx->Scissor.Width, ctx->Scissor.Height );
-
-   ctx->Driver.DrawBuffer( ctx, ctx->Color.DrawBuffer[0] );
-}
 
 /**
  * Convert S and T texture coordinate wrap modes to hardware bits.
@@ -865,87 +426,55 @@ get_minmag_filter( GLenum min, GLenum mag )
 }
 
 
+/* Filter, wrap and combine state of the enabled units, the images are set
+ * up by viaUpdateTextureState
+ */
 static GLboolean viaChooseTextureState(struct gl_context *ctx) 
 {
     struct via_context *vmesa = VIA_CONTEXT(ctx);
-    struct gl_texture_unit *texUnit0 = &ctx->Texture.Unit[0];
-    struct gl_texture_unit *texUnit1 = &ctx->Texture.Unit[1];
+    GLboolean enabled = GL_FALSE;
+    GLuint unit;
 
-    if (texUnit0->_ReallyEnabled || texUnit1->_ReallyEnabled) {
+    for (unit = 0; unit < 2; unit++) {
+        struct gl_texture_object *texObj = ctx->Texture.Unit[unit]._Current;
+        const struct gl_sampler_object *samp;
+        GLfloat bias;
+
+        if (!texObj)
+            continue;
+
+        enabled = GL_TRUE;
+        samp = _mesa_get_samplerobj(ctx, unit);
+
+        vmesa->regHTXnTB[unit] = get_minmag_filter( samp->Attrib.MinFilter,
+                                                    samp->Attrib.MagFilter );
+
+        vmesa->regHTXnMPMD[unit] &= ~(HC_HTXnMPMD_SMASK | HC_HTXnMPMD_TMASK);
+        vmesa->regHTXnMPMD[unit] |= get_wrap_mode( samp->Attrib.WrapS,
+                                                   samp->Attrib.WrapT );
+
+        bias = ctx->Texture.Unit[unit].LodBias + samp->Attrib.LodBias;
+        if (bias != 0.0f) {
+            GLuint b = viaComputeLodBias(bias);
+            vmesa->regHTXnTB[unit] &= ~HC_HTXnFLDs_MASK;
+            vmesa->regHTXnTB[unit] |= HC_HTXnFLDs_ConstLOD;
+            vmesa->regHTXnCLOD[unit] = (b&0x1f) | (((~b)&0x1f)<<10); /* FIXME */
+        }
+
+        if (!viaTexCombineState( vmesa,
+                                 ctx->Texture.FixedFuncUnit[unit]._CurrentCombine,
+                                 unit )) {
+            if (VIA_DEBUG & DEBUG_TEXTURE)
+                fprintf(stderr, "viaTexCombineState failed for unit %u\n", unit);
+            return GL_FALSE;
+        }
+    }
+
+    if (enabled)
         vmesa->regEnable |= HC_HenTXMP_MASK | HC_HenTXCH_MASK | HC_HenTXPP_MASK;
-
-        if (texUnit0->_ReallyEnabled) {
-            struct gl_texture_object *texObj = texUnit0->_Current;
-   
-	    vmesa->regHTXnTB[0] = get_minmag_filter( texObj->Sampler.MinFilter,
-						    texObj->Sampler.MagFilter );
-
-	    vmesa->regHTXnMPMD[0] &= ~(HC_HTXnMPMD_SMASK | HC_HTXnMPMD_TMASK);
-	    vmesa->regHTXnMPMD[0] |= get_wrap_mode( texObj->Sampler.WrapS,
-						   texObj->Sampler.WrapT );
-
-	    vmesa->regHTXnTB[0] &= ~(HC_HTXnTB_TBC_S | HC_HTXnTB_TBC_T);
-            if (texObj->Image[0][texObj->BaseLevel]->Border > 0) {
-	       vmesa->regHTXnTB[0] |= (HC_HTXnTB_TBC_S | HC_HTXnTB_TBC_T);
-	       vmesa->regHTXnTBC[0] = 
-		  PACK_COLOR_888(FLOAT_TO_UBYTE(texObj->Sampler.BorderColor.f[0]),
-				 FLOAT_TO_UBYTE(texObj->Sampler.BorderColor.f[1]),
-				 FLOAT_TO_UBYTE(texObj->Sampler.BorderColor.f[2]));
-	       vmesa->regHTXnTRAH[0] = FLOAT_TO_UBYTE(texObj->Sampler.BorderColor.f[3]);
-            }
-
-	    if (texUnit0->LodBias != 0.0f) {
-	       GLuint b = viaComputeLodBias(texUnit0->LodBias);
-	       vmesa->regHTXnTB[0] &= ~HC_HTXnFLDs_MASK;
-	       vmesa->regHTXnTB[0] |= HC_HTXnFLDs_ConstLOD;
-	       vmesa->regHTXnCLOD[0] = (b&0x1f) | (((~b)&0x1f)<<10); /* FIXME */
-	    }
-
-	    if (!viaTexCombineState( vmesa, texUnit0->_CurrentCombine, 0 )) {
-	       if (VIA_DEBUG & DEBUG_TEXTURE)
-		  fprintf(stderr, "viaTexCombineState failed for unit 0\n");
-	       return GL_FALSE;
-	    }
-        }
-
-        if (texUnit1->_ReallyEnabled) {
-            struct gl_texture_object *texObj = texUnit1->_Current;
-
-	    vmesa->regHTXnTB[1] = get_minmag_filter( texObj->Sampler.MinFilter,
-						    texObj->Sampler.MagFilter );
-	    vmesa->regHTXnMPMD[1] &= ~(HC_HTXnMPMD_SMASK | HC_HTXnMPMD_TMASK);
-	    vmesa->regHTXnMPMD[1] |= get_wrap_mode( texObj->Sampler.WrapS,
-						   texObj->Sampler.WrapT );
-
-	    vmesa->regHTXnTB[1] &= ~(HC_HTXnTB_TBC_S | HC_HTXnTB_TBC_T);
-            if (texObj->Image[0][texObj->BaseLevel]->Border > 0) {
-	       vmesa->regHTXnTB[1] |= (HC_HTXnTB_TBC_S | HC_HTXnTB_TBC_T);
-	       vmesa->regHTXnTBC[1] = 
-		  PACK_COLOR_888(FLOAT_TO_UBYTE(texObj->Sampler.BorderColor.f[0]),
-				 FLOAT_TO_UBYTE(texObj->Sampler.BorderColor.f[1]),
-				 FLOAT_TO_UBYTE(texObj->Sampler.BorderColor.f[2]));
-	       vmesa->regHTXnTRAH[1] = FLOAT_TO_UBYTE(texObj->Sampler.BorderColor.f[3]);
-            }
-
-
-	    if (texUnit1->LodBias != 0.0f) {
-	       GLuint b = viaComputeLodBias(texUnit1->LodBias);
-	       vmesa->regHTXnTB[1] &= ~HC_HTXnFLDs_MASK;
-	       vmesa->regHTXnTB[1] |= HC_HTXnFLDs_ConstLOD;
-	       vmesa->regHTXnCLOD[1] = (b&0x1f) | (((~b)&0x1f)<<10); /* FIXME */
-	    }
-
-	    if (!viaTexCombineState( vmesa, texUnit1->_CurrentCombine, 1 )) {
-	       if (VIA_DEBUG & DEBUG_TEXTURE)
-		  fprintf(stderr, "viaTexCombineState failed for unit 1\n");
-	       return GL_FALSE;
-	    }
-        }
-    }
-    else {
+    else
         vmesa->regEnable &= ~(HC_HenTXMP_MASK | HC_HenTXCH_MASK | 
-			      HC_HenTXPP_MASK);
-    }
+                              HC_HenTXPP_MASK);
     
     return GL_TRUE;
 }
@@ -1026,7 +555,7 @@ static void viaChooseColorState(struct gl_context *ctx)
             break;
         case GL_DST_ALPHA:
             {
-                if (vmesa->viaScreen->bitsPerPixel == 16) {
+                if (vmesa->drawRb && vmesa->drawRb->cpp == 2) {
                     /* (1, 1, 1, 1)
                      */
                     vmesa->regHABLCsat |= (HC_HABLFCa_InvOPC | 
@@ -1046,7 +575,7 @@ static void viaChooseColorState(struct gl_context *ctx)
             break;
         case GL_ONE_MINUS_DST_ALPHA:
             {
-                if (vmesa->viaScreen->bitsPerPixel == 16) {
+                if (vmesa->drawRb && vmesa->drawRb->cpp == 2) {
                     /* (1, 1, 1, 1) - (1, 1, 1, 1) = (0, 0, 0, 0)
                      */
                     vmesa->regHABLCsat |= HC_HABLFCa_OPC | HC_HABLFCa_HABLRCa;
@@ -1064,7 +593,7 @@ static void viaChooseColorState(struct gl_context *ctx)
             break;
         case GL_SRC_ALPHA_SATURATE:
             {
-                if (vmesa->viaScreen->bitsPerPixel == 16) {
+                if (vmesa->drawRb && vmesa->drawRb->cpp == 2) {
                     /* (f, f, f, 1), f = min(As, 1 - Ad) = min(As, 1 - 1) = 0
                      * So (f, f, f, 1) = (0, 0, 0, 1)
                      */
@@ -1159,7 +688,7 @@ static void viaChooseColorState(struct gl_context *ctx)
             break;
         case GL_DST_ALPHA:
             {
-                if (vmesa->viaScreen->bitsPerPixel == 16) {
+                if (vmesa->drawRb && vmesa->drawRb->cpp == 2) {
                     /* (1, 1, 1, 1)
                      */
                     vmesa->regHABLCop |= HC_HABLFCb_InvOPC | HC_HABLFCb_HABLRCb;
@@ -1177,7 +706,7 @@ static void viaChooseColorState(struct gl_context *ctx)
             break;
         case GL_ONE_MINUS_DST_ALPHA:
             {
-                if (vmesa->viaScreen->bitsPerPixel == 16) {
+                if (vmesa->drawRb && vmesa->drawRb->cpp == 2) {
                     /* (1, 1, 1, 1) - (1, 1, 1, 1) = (0, 0, 0, 0)
                      */
                     vmesa->regHABLCop |= HC_HABLFCb_OPC | HC_HABLFCb_HABLRCb;
@@ -1201,7 +730,7 @@ static void viaChooseColorState(struct gl_context *ctx)
             break;
         }
 
-        if (vmesa->viaScreen->bitsPerPixel <= 16)
+        if (vmesa->drawRb && vmesa->drawRb->cpp == 2)
             vmesa->regEnable &= ~HC_HenDT_MASK;
 
     }
@@ -1218,7 +747,7 @@ static void viaChooseColorState(struct gl_context *ctx)
         vmesa->regEnable &= (~HC_HenAT_MASK);
     }
 
-    if (ctx->Color.DitherFlag && (vmesa->viaScreen->bitsPerPixel < 32)) {
+    if (ctx->Color.DitherFlag && vmesa->drawRb && vmesa->drawRb->cpp == 2) {
         if (ctx->Color.BlendEnabled) {
             vmesa->regEnable &= ~HC_HenDT_MASK;
         }
@@ -1235,12 +764,12 @@ static void viaChooseColorState(struct gl_context *ctx)
     else
         vmesa->regHROP = HC_HROP_P;
 
-    vmesa->regHFBBMSKL = PACK_COLOR_888(ctx->Color.ColorMask[0][0],
-					ctx->Color.ColorMask[0][1],
-					ctx->Color.ColorMask[0][2]);
-    vmesa->regHROP |= ctx->Color.ColorMask[0][3];
+    vmesa->regHFBBMSKL = PACK_COLOR_888(GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 0) * 0xff,
+                                        GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 1) * 0xff,
+                                        GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 2) * 0xff);
+    vmesa->regHROP |= GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 3) * 0xff;
 
-    if (ctx->Color.ColorMask[0][3])
+    if (GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 3))
         vmesa->regEnable |= HC_HenAW_MASK;
     else
         vmesa->regEnable &= ~HC_HenAW_MASK;
@@ -1339,7 +868,7 @@ static void viaChooseStencilState(struct gl_context *ctx)
 {
     struct via_context *vmesa = VIA_CONTEXT(ctx);
     
-    if (ctx->Stencil._Enabled) {
+    if (_mesa_stencil_is_enabled(ctx)) {
         GLuint temp;
 
         vmesa->regEnable |= HC_HenST_MASK;
@@ -1364,9 +893,15 @@ static void viaChooseStencilState(struct gl_context *ctx)
             temp |= HC_HSTOPSF_INVERT;
             break;
         case GL_INCR:
-            temp |= HC_HSTOPSF_INCR;
+            temp |= HC_HSTOPSF_INCRSAT;
             break;
         case GL_DECR:
+            temp |= HC_HSTOPSF_DECRSAT;
+            break;
+        case GL_INCR_WRAP:
+            temp |= HC_HSTOPSF_INCR;
+            break;
+        case GL_DECR_WRAP:
             temp |= HC_HSTOPSF_DECR;
             break;
         }
@@ -1385,9 +920,15 @@ static void viaChooseStencilState(struct gl_context *ctx)
             temp |= HC_HSTOPSPZF_INVERT;
             break;
         case GL_INCR:
-            temp |= HC_HSTOPSPZF_INCR;
+            temp |= HC_HSTOPSPZF_INCRSAT;
             break;
         case GL_DECR:
+            temp |= HC_HSTOPSPZF_DECRSAT;
+            break;
+        case GL_INCR_WRAP:
+            temp |= HC_HSTOPSPZF_INCR;
+            break;
+        case GL_DECR_WRAP:
             temp |= HC_HSTOPSPZF_DECR;
             break;
         }
@@ -1406,9 +947,15 @@ static void viaChooseStencilState(struct gl_context *ctx)
             temp |= HC_HSTOPSPZP_INVERT;
             break;
         case GL_INCR:
-            temp |= HC_HSTOPSPZP_INCR;
+            temp |= HC_HSTOPSPZP_INCRSAT;
             break;
         case GL_DECR:
+            temp |= HC_HSTOPSPZP_DECRSAT;
+            break;
+        case GL_INCR_WRAP:
+            temp |= HC_HSTOPSPZP_INCR;
+            break;
+        case GL_DECR_WRAP:
             temp |= HC_HSTOPSPZP_DECR;
             break;
         }
@@ -1440,23 +987,195 @@ static void viaChooseTriangle(struct gl_context *ctx)
                 vmesa->regCmdB &= ~HC_HBFace_MASK;
             break;
         case GL_FRONT_AND_BACK:
+            FALLBACK(vmesa, VIA_FALLBACK_POLY_STIPPLE, GL_TRUE);
             return;
         }
     }
+}
+
+
+
+/* =============================================================
+ * Render target, clip rectangle and viewport
+ */
+
+/* Clip rectangle in buffer coordinates: the drawable intersected with
+ * the scissor rectangle, limited to the engine clip range.
+ */
+static void viaUpdateClipping(struct gl_context *ctx)
+{
+   struct via_context *vmesa = VIA_CONTEXT(ctx);
+   const struct gl_framebuffer *fb = ctx->DrawBuffer;
+   int x1 = fb->_Xmin;
+   int x2 = fb->_Xmax;
+   int y1 = fb->_Ymin;
+   int y2 = fb->_Ymax;
+
+   if (_mesa_is_winsys_fbo(fb)) {
+      y1 = fb->Height - fb->_Ymax;
+      y2 = fb->Height - fb->_Ymin;
+   }
+
+   vmesa->clipRect.x1 = CLAMP(x1, 0, VIA_MAX_CLIP);
+   vmesa->clipRect.y1 = CLAMP(y1, 0, VIA_MAX_CLIP);
+   vmesa->clipRect.x2 = CLAMP(x2, 0, VIA_MAX_CLIP);
+   vmesa->clipRect.y2 = CLAMP(y2, 0, VIA_MAX_CLIP);
+
+   /* Nothing is drawn, swrast skips it without touching the buffers */
+   FALLBACK(vmesa, VIA_FALLBACK_SCISSOR,
+            vmesa->clipRect.x1 >= vmesa->clipRect.x2 ||
+            vmesa->clipRect.y1 >= vmesa->clipRect.y2);
+
+   vmesa->emitDirty |= VIA_EMIT_SURFACE;
+}
+
+static void viaScissor(struct gl_context *ctx)
+{
+   VIA_FLUSH_DMA(VIA_CONTEXT(ctx));
+   _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
+   viaUpdateClipping(ctx);
+}
+
+void viaCalcViewport(struct gl_context *ctx)
+{
+   struct via_context *vmesa = VIA_CONTEXT(ctx);
+   float scale[3], translate[3];
+
+   _mesa_get_viewport_xform(ctx, 0, scale, translate);
+
+   if (_mesa_is_winsys_fbo(ctx->DrawBuffer)) {
+      scale[1] = -scale[1];
+      translate[1] = ctx->DrawBuffer->Height - translate[1];
+   }
+
+   translate[0] += SUBPIXEL_X;
+   translate[1] += SUBPIXEL_Y;
+
+   /* The engine takes depth in [0, 1] */
+   _math_matrix_viewport(&vmesa->ViewportMatrix, scale, translate, 1.0);
+}
+
+static void viaViewport(struct gl_context *ctx)
+{
+    viaCalcViewport(ctx);
+}
+
+static void viaDepthRange(struct gl_context *ctx)
+{
+    viaCalcViewport(ctx);
+}
+
+/* Render target of the hardware path, window system buffers only */
+void viaUpdateDrawBuffer(struct gl_context *ctx)
+{
+   struct via_context *vmesa = VIA_CONTEXT(ctx);
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct via_renderbuffer *crb = NULL;
+   GLboolean fallback = GL_TRUE;
+
+   VIA_FLUSH_DMA(vmesa);
+
+   if (fb && _mesa_is_winsys_fbo(fb) && fb->_NumColorDrawBuffers == 1 &&
+       fb->_ColorDrawBuffers[0] &&
+       (fb->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT ||
+        fb->_ColorDrawBufferIndexes[0] == BUFFER_BACK_LEFT)) {
+      crb = via_renderbuffer(fb->_ColorDrawBuffers[0]);
+      fallback = !crb->bo || fb->Width > VIA_MAX_SURFACE ||
+                 fb->Height > VIA_MAX_SURFACE;
+   }
+
+   vmesa->drawRb = crb;
+   vmesa->depthRb = NULL;
+   if (fb && _mesa_is_winsys_fbo(fb) && fb->Attachment[BUFFER_DEPTH].Renderbuffer)
+      vmesa->depthRb =
+         via_renderbuffer(fb->Attachment[BUFFER_DEPTH].Renderbuffer);
+
+   FALLBACK(vmesa, VIA_FALLBACK_DRAW_BUFFER, fallback);
+
+   if (fb) {
+      _mesa_update_draw_buffer_bounds(ctx, fb);
+      viaUpdateClipping(ctx);
+      viaCalcViewport(ctx);
+   }
+   vmesa->emitDirty |= VIA_EMIT_SURFACE | VIA_EMIT_STATE;
+   vmesa->newState |= _NEW_COLOR;
+}
+
+/* Window front buffers are only requested from the loader while used */
+static void viaDrawBuffer(struct gl_context *ctx)
+{
+   struct via_context *vmesa = VIA_CONTEXT(ctx);
+   __DRIcontext *driContext = vmesa->driContext;
+
+   if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+       driContext->driDrawablePriv)
+      via_update_renderbuffers(driContext, driContext->driDrawablePriv);
+
+   viaUpdateDrawBuffer(ctx);
+}
+
+static void viaReadBuffer(struct gl_context *ctx, GLenum mode)
+{
+   struct via_context *vmesa = VIA_CONTEXT(ctx);
+   __DRIcontext *driContext = vmesa->driContext;
+
+   if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+       driContext->driReadablePriv)
+      via_update_renderbuffers(driContext, driContext->driReadablePriv);
+}
+
+
+/* Fallback to swrast for select and feedback.
+ */
+static void viaRenderMode(struct gl_context *ctx, GLenum mode)
+{
+    FALLBACK(VIA_CONTEXT(ctx), VIA_FALLBACK_RENDERMODE, (mode != GL_RENDER));
+}
+
+
+void viaInitState(struct gl_context *ctx)
+{
+    struct via_context *vmesa = VIA_CONTEXT(ctx);
+
+    vmesa->regCmdB = HC_ACMD_HCmdB;
+    vmesa->regEnable = HC_HenCW_MASK;
+
+    /* Mesa should do this for us:
+     */
+    viaBlendEquationSeparate( ctx,
+			      ctx->Color.Blend[0].EquationRGB,
+			      ctx->Color.Blend[0].EquationA);
+
+    viaBlendFuncSeparate( ctx,
+			  ctx->Color.Blend[0].SrcRGB,
+			  ctx->Color.Blend[0].DstRGB,
+			  ctx->Color.Blend[0].SrcA,
+			  ctx->Color.Blend[0].DstA);
+
+    vmesa->newState = ~0;
 }
 
 void viaValidateState( struct gl_context *ctx )
 {
     struct via_context *vmesa = VIA_CONTEXT(ctx);
 
+    if (vmesa->newState & _NEW_BUFFERS)
+        viaUpdateDrawBuffer(ctx);
+
+    if (vmesa->newState & (_NEW_SCISSOR | _NEW_VIEWPORT)) {
+        viaUpdateClipping(ctx);
+        viaCalcViewport(ctx);
+    }
+
     if (vmesa->newState & _NEW_TEXTURE) {
        GLboolean ok = (viaChooseTextureState(ctx) &&
 		       viaUpdateTextureState(ctx));
 
        FALLBACK(vmesa, VIA_FALLBACK_TEXTURE, !ok);
+       vmesa->emitDirty |= VIA_EMIT_SURFACE;
     }
 
-    if (vmesa->newState & _NEW_COLOR)
+    if (vmesa->newState & (_NEW_COLOR | _NEW_BUFFERS))
         viaChooseColorState(ctx);
 
     if (vmesa->newState & _NEW_DEPTH)
@@ -1469,6 +1188,7 @@ void viaValidateState( struct gl_context *ctx )
         viaChooseLineState(ctx);
 
     if (vmesa->newState & (_NEW_POLYGON | _NEW_POLYGONSTIPPLE)) {
+        FALLBACK(vmesa, VIA_FALLBACK_POLY_STIPPLE, GL_FALSE);
         viaChoosePolygonState(ctx);
 	viaChooseTriangle(ctx);
     }
@@ -1476,7 +1196,7 @@ void viaValidateState( struct gl_context *ctx )
     if ((vmesa->newState & _NEW_STENCIL) && vmesa->have_hw_stencil)
         viaChooseStencilState(ctx);
     
-    if (ctx->_TriangleCaps & DD_SEPARATE_SPECULAR)
+    if (_mesa_need_secondary_color(ctx))
         vmesa->regEnable |= HC_HenCS_MASK;
     else
         vmesa->regEnable &= ~HC_HenCS_MASK;
@@ -1488,21 +1208,24 @@ void viaValidateState( struct gl_context *ctx )
     else 
         vmesa->regEnable &= ~HC_HenAA_MASK;
 
-    vmesa->newEmitState |= vmesa->newState;
+    vmesa->emitDirty |= VIA_EMIT_STATE;
     vmesa->newState = 0;
 }
 
-static void viaInvalidateState(struct gl_context *ctx, GLuint newState)
+static void viaInvalidateState(struct gl_context *ctx)
 {
     struct via_context *vmesa = VIA_CONTEXT(ctx);
+    GLuint new_state = ctx->NewState;
 
     VIA_FINISH_PRIM( vmesa );
-    vmesa->newState |= newState;
+    vmesa->newState |= new_state;
 
-    _swrast_InvalidateState(ctx, newState);
-    _swsetup_InvalidateState(ctx, newState);
-    _vbo_InvalidateState(ctx, newState);
-    _tnl_InvalidateState(ctx, newState);
+    if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
+       _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
+
+    _swrast_InvalidateState(ctx, new_state);
+    _swsetup_InvalidateState(ctx, new_state);
+    _tnl_InvalidateState(ctx, new_state);
 }
 
 void viaInitStateFuncs(struct gl_context *ctx)
@@ -1515,15 +1238,10 @@ void viaInitStateFuncs(struct gl_context *ctx)
      */
     ctx->Driver.BlendEquationSeparate = viaBlendEquationSeparate;
     ctx->Driver.BlendFuncSeparate = viaBlendFuncSeparate;
-    ctx->Driver.ClearColor = viaClearColor;
-    ctx->Driver.ColorMask = viaColorMask;
     ctx->Driver.DrawBuffer = viaDrawBuffer;
+    ctx->Driver.ReadBuffer = viaReadBuffer;
     ctx->Driver.RenderMode = viaRenderMode;
     ctx->Driver.Scissor = viaScissor;
     ctx->Driver.DepthRange = viaDepthRange;
     ctx->Driver.Viewport = viaViewport;
-    ctx->Driver.Enable = viaEnable;
-
-    /* XXX this should go away */
-    ctx->Driver.ResizeBuffers = viaReAllocateBuffers;
 }

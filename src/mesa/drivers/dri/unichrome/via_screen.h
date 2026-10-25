@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -25,53 +26,30 @@
 #ifndef _VIAINIT_H
 #define _VIAINIT_H
 
-#include <sys/time.h>
+#include <stdint.h>
 #include "dri_util.h"
-#include "via_dri.h"
-#include "xmlconfig.h"
+#include "util/driconf.h"
+#include "util/xmlconfig.h"
+#include "via_bo.h"
+
+#define DRI_CONF_EXCESS_MIPMAP(def) \
+   DRI_CONF_OPT_B(excess_mipmap, def, "Enable an additional mipmap level")
+
+#define DRI_CONF_NO_RAST(def) \
+   DRI_CONF_OPT_B(no_rast, def, "Disable 3D acceleration")
 
 typedef struct {
-    viaRegion regs;
-    viaRegion agp;
-    int deviceID;
-    int width;
-    int height;
-    int mem;
-
-    int cpp;                    
-    int bitsPerPixel;
-    int bytesPerPixel;
-    int fbFormat;
-    int fbOffset;
-    int fbSize;
-    
-    int fbStride;
-
-    int backOffset;
-    int depthOffset;
-
-    int backPitch;
-    int backPitchBits;
-
-    int textureOffset;
-    int textureSize;
-    int logTextureGranularity;
-    
-    drmAddress reg;
-    drmAddress agpLinearStart;
-    GLuint agpBase;
-
     __DRIscreen *driScrnPriv;
-    drmBufMapPtr bufs;
-    unsigned int sareaPrivOffset;
-    /*=* John Sheng [2003.12.9] Tuxracer & VQ *=*/
-    int VQEnable;
-    int irqEnabled;
+    struct via_bo_manager bom;
+
+    int deviceID;		/* PCI device ID */
+    int chipRev;
+    uint64_t vram_size;
+    uint64_t agp_size;		/* texture memory in the AGP aperture */
+    unsigned hc_max;		/* bytes of one raw command packet */
 
     /* Configuration cache with default values for all contexts */
     driOptionCache optionCache;
-
-    const __DRIextension *extensions[5];
 } viaScreenPrivate;
 
 
@@ -79,6 +57,8 @@ extern GLboolean
 viaCreateContext(gl_api api,
 		 const struct gl_config *mesaVis,
                  __DRIcontext *driContextPriv,
+                 const struct __DriverContextConfig *ctx_config,
+                 unsigned *error,
                  void *sharedContextPrivate);
 
 extern void
@@ -92,7 +72,8 @@ viaMakeCurrent(__DRIcontext *driContextPriv,
                __DRIdrawable *driDrawPriv,
                __DRIdrawable *driReadPriv);
 
-extern void
-viaSwapBuffers(__DRIdrawable *drawablePrivate);
+extern const char *viaGetRendererString(const viaScreenPrivate *screen);
+
+const __DRIextension **__driDriverGetExtensions_unichrome(void);
 
 #endif
