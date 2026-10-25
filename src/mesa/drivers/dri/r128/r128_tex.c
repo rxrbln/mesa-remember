@@ -400,6 +400,25 @@ r128CopyTexSubImage( struct gl_context *ctx, GLuint dims,
 				  slice, rb, x, y, width, height );
 }
 
+/* The engine draws every level from the one above it, bilinear filtered at
+ * half the size like a 2x2 box filter; other formats are filtered on the CPU
+ */
+static void
+r128GenerateMipmap( struct gl_context *ctx, GLenum target,
+		    struct gl_texture_object *texObj )
+{
+   const struct gl_texture_image *base =
+      _mesa_select_tex_image( texObj, target, texObj->Attrib.BaseLevel );
+
+   if ( base && r128TexImageHwStorage( base ) &&
+	(base->TexFormat == MESA_FORMAT_B5G6R5_UNORM ||
+	 base->TexFormat == MESA_FORMAT_B8G8R8A8_UNORM ||
+	 base->TexFormat == MESA_FORMAT_B8G8R8X8_UNORM) )
+      _mesa_meta_GenerateMipmap( ctx, target, texObj );
+   else
+      _mesa_generate_mipmap( ctx, target, texObj );
+}
+
 void r128InitTextureFuncs( struct dd_function_table *functions )
 {
    functions->TexEnv			= r128TexEnv;
@@ -412,5 +431,5 @@ void r128InitTextureFuncs( struct dd_function_table *functions )
    functions->MapTextureImage		= r128MapTextureImage;
    functions->UnmapTextureImage		= r128UnmapTextureImage;
    functions->CopyTexSubImage		= r128CopyTexSubImage;
-   functions->GenerateMipmap		= _mesa_generate_mipmap;
+   functions->GenerateMipmap		= r128GenerateMipmap;
 }
