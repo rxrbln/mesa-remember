@@ -85,16 +85,9 @@
 #define TDFX_FALLBACK_LINE_STIPPLE	0x0400
 #define TDFX_FALLBACK_DISABLE		0x0800
 
-/* Flags for buffer clears
- */
-#define TDFX_FRONT		0x1
-#define TDFX_BACK		0x2
-#define TDFX_DEPTH		0x4
-#define TDFX_STENCIL		0x8
-
 /*
  * Subpixel offsets to adjust Mesa's (true) window coordinates to
- * Glide coordinates.  We need these to ensure precise rasterization.
+ * hardware coordinates.  We need these to ensure precise rasterization.
  * Otherwise, we'll fail a bunch of conformance tests.
  */
 #define TRI_X_OFFSET    ( 0.0F)
@@ -103,8 +96,6 @@
 #define LINE_Y_OFFSET   ( 0.125F)
 #define PNT_X_OFFSET    ( 0.375F)
 #define PNT_Y_OFFSET    ( 0.375F)
-
-#define TDFX_DEPTH_BIAS_SCALE	128
 
 #define TDFX_IS_BANSHEE( fxMesa ) \
 		( fxMesa->fxScreen->chip == TDFX_CHIP_BANSHEE )

@@ -28,7 +28,6 @@ files_tdfx = files(
   'tdfx_context.h',
   'tdfx_dd.c',
   'tdfx_dd.h',
-  'tdfx_glide.h',
   'tdfx_hw.c',
   'tdfx_hw.h',
   'tdfx_regs.h',

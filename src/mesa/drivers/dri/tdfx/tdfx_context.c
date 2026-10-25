@@ -413,7 +413,7 @@ tdfx_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
    }
 
    /* The aux buffer is addressed with its own stride, keep the layout of
-    * the color buffer like Glide's windowed rendering did
+    * the color buffer
     */
    crb = tfb->color_rb[1] ? tfb->color_rb[1] : tfb->color_rb[0];
    if (drb && crb && crb->bo && crb->cpp && drawable->h > 0) {
