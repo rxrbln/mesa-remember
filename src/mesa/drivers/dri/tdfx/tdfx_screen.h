@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*-
  *
  * Copyright 2000 VA Linux Systems Inc., Fremont, California.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -36,37 +37,28 @@
 #ifndef __TDFX_SCREEN_H__
 #define __TDFX_SCREEN_H__
 
-typedef struct {
-   drm_handle_t handle;
-   drmSize size;
-   drmAddress map;
-} tdfxRegion, *tdfxRegionPtr;
+#include <stdint.h>
+#include "dri_util.h"
+#include "util/xmlconfig.h"
+#include "drm-uapi/tdfx_drm.h"
+#include "tdfx_bo.h"
 
 typedef struct {
-   tdfxRegion regs;
-
-   int deviceID;
-   int width;
-   int height;
-   int mem;
-   int cpp;
-   int stride;
-
-   int fifoOffset;
-   int fifoSize;
-
-   int fbOffset;
-   int backOffset;
-   int depthOffset;
-   int textureOffset;
-   int textureSize;
+   unsigned chip;		/* TDFX_CHIP_* */
+   unsigned device_id;
+   unsigned num_tmus;
+   unsigned num_chips;		/* only the first one is driven */
+   unsigned swizzle;		/* TDFX_SWIZZLE_* of CPU video memory access */
+   uint64_t vram_size;
+   unsigned max_submit;		/* bytes of one command stream */
 
    __DRIscreen *driScrnPriv;
-   unsigned int sarea_priv_offset;
+   struct tdfx_bo_manager bom;
 
    /* Configuration cache with default values for all contexts */
    driOptionCache optionCache;
 } tdfxScreenPrivate;
 
+const __DRIextension **__driDriverGetExtensions_tdfx(void);
 
 #endif

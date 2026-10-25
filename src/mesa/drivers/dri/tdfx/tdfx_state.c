@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*-
  *
  * Copyright 2000 VA Linux Systems Inc., Fremont, California.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -40,6 +41,10 @@
 
 #include "main/mtypes.h"
 #include "main/colormac.h"
+#include "main/framebuffer.h"
+#include "main/fbobject.h"
+#include "main/stencil.h"
+#include "main/viewport.h"
 
 #include "swrast/swrast.h"
 #include "vbo/vbo.h"
@@ -53,6 +58,8 @@
 #include "tdfx_texman.h"
 #include "tdfx_texstate.h"
 #include "tdfx_render.h"
+#include "tdfx_tris.h"
+#include "tdfx_vb.h"
 
 
 
@@ -73,7 +80,7 @@ static void tdfxUpdateAlphaMode( struct gl_context *ctx )
    GLboolean haveAlpha = fxMesa->haveHwAlpha;
 
    if ( TDFX_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s()\n", __FUNCTION__ );
+      fprintf( stderr, "%s()\n", __func__ );
    }
 
    if ( ctx->Color.AlphaEnabled ) {
@@ -117,11 +124,13 @@ static void tdfxUpdateAlphaMode( struct gl_context *ctx )
 	    srcRGB = GR_BLEND_SAME_COLOR_EXT;
 	    break;
          }
+         FALLTHROUGH;
       case GL_ONE_MINUS_SRC_COLOR:
          if (isNapalm) {
 	    srcRGB = GR_BLEND_ONE_MINUS_SAME_COLOR_EXT;
 	    break;
          }
+         FALLTHROUGH;
       default:
 	 srcRGB = GR_BLEND_ONE;
       }
@@ -186,11 +195,13 @@ static void tdfxUpdateAlphaMode( struct gl_context *ctx )
 	    dstRGB = GR_BLEND_SAME_COLOR_EXT;
 	    break;
          }
+         FALLTHROUGH;
       case GL_ONE_MINUS_DST_COLOR:
          if (isNapalm) {
 	    dstRGB = GR_BLEND_ONE_MINUS_SAME_COLOR_EXT;
 	    break;
          }
+         FALLTHROUGH;
       default:
 	 dstRGB = GR_BLEND_ZERO;
       }
@@ -327,7 +338,7 @@ void tdfxUpdateStipple( struct gl_context *ctx )
    GrStippleMode_t mode = GR_STIPPLE_DISABLE;
 
    if ( TDFX_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s()\n", __FUNCTION__ );
+      fprintf( stderr, "%s()\n", __func__ );
    }
 
    FLUSH_BATCH( fxMesa );
@@ -355,7 +366,7 @@ static void tdfxUpdateZMode( struct gl_context *ctx )
    FxBool mask;
 
    if ( TDFX_DEBUG & DEBUG_VERBOSE_API ) 
-      fprintf( stderr, "%s()\n", __FUNCTION__ );
+      fprintf( stderr, "%s()\n", __func__ );
 
 
    bias = (FxI32) (ctx->Polygon.OffsetUnits * TDFX_DEPTH_BIAS_SCALE);
@@ -402,13 +413,6 @@ static void tdfxDDDepthMask( struct gl_context *ctx, GLboolean flag )
    fxMesa->new_state |= TDFX_NEW_DEPTH;
 }
 
-static void tdfxDDClearDepth( struct gl_context *ctx, GLclampd d )
-{
-   tdfxContextPtr fxMesa = TDFX_CONTEXT( ctx );
-
-   FLUSH_BATCH( fxMesa );
-   fxMesa->new_state |= TDFX_NEW_DEPTH;
-}
 
 
 
@@ -450,11 +454,11 @@ static void tdfxUpdateStencil( struct gl_context *ctx )
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
 
    if ( TDFX_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s()\n", __FUNCTION__ );
+      fprintf( stderr, "%s()\n", __func__ );
    }
 
    if (fxMesa->haveHwStencil) {
-      if (ctx->Stencil._Enabled) {
+      if (_mesa_stencil_is_enabled(ctx)) {
          fxMesa->Stencil.Function = ctx->Stencil.Function[0] - GL_NEVER + GR_CMP_NEVER;
          fxMesa->Stencil.RefValue = ctx->Stencil.Ref[0] & 0xff;
          fxMesa->Stencil.ValueMask = ctx->Stencil.ValueMask[0] & 0xff;
@@ -510,7 +514,7 @@ static void tdfxUpdateFogAttrib( struct gl_context *ctx )
    GrColor_t color;
 
    if ( TDFX_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s()\n", __FUNCTION__ );
+      fprintf( stderr, "%s()\n", __func__ );
    }
 
    if ( ctx->Fog.Enabled ) {
@@ -543,13 +547,13 @@ static void tdfxUpdateFogAttrib( struct gl_context *ctx )
    {
       switch( ctx->Fog.Mode ) {
       case GL_EXP:
-	 fxMesa->Glide.guFogGenerateExp( fxMesa->Fog.Table, ctx->Fog.Density );
+	 tdfx_guFogGenerateExp( fxMesa->Fog.Table, ctx->Fog.Density );
 	 break;
       case GL_EXP2:
-	 fxMesa->Glide.guFogGenerateExp2( fxMesa->Fog.Table, ctx->Fog.Density);
+	 tdfx_guFogGenerateExp2( fxMesa->Fog.Table, ctx->Fog.Density);
 	 break;
       case GL_LINEAR:
-	 fxMesa->Glide.guFogGenerateLinear( fxMesa->Fog.Table,
+	 tdfx_guFogGenerateLinear( fxMesa->Fog.Table,
                                             ctx->Fog.Start, ctx->Fog.End );
 	 break;
       }
@@ -595,96 +599,40 @@ static void tdfxDDFogfv( struct gl_context *ctx, GLenum pname, const GLfloat *pa
  * Clipping
  */
 
-static int intersect_rect( drm_clip_rect_t *out,
-			   const drm_clip_rect_t *a,
-			   const drm_clip_rect_t *b)
-{
-   *out = *a;
-   if (b->x1 > out->x1) out->x1 = b->x1;
-   if (b->y1 > out->y1) out->y1 = b->y1;
-   if (b->x2 < out->x2) out->x2 = b->x2;
-   if (b->y2 < out->y2) out->y2 = b->y2;
-   if (out->x1 >= out->x2) return 0;
-   if (out->y1 >= out->y2) return 0;
-   return 1;
-}
-
-
 /*
- * Examine XF86 cliprect list and scissor state to recompute our
- * cliprect list.
+ * The hardware clip window is the scissor box intersected with the draw
+ * buffer, in the top to bottom coordinates of the window system buffers.
  */
 void tdfxUpdateClipping( struct gl_context *ctx )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
-   __DRIdrawable *dPriv = fxMesa->driDrawable;
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   int width = fb ? fb->Width : 0, height = fb ? fb->Height : 0;
+   int x1, y1, x2, y2;
 
    if ( TDFX_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s()\n", __FUNCTION__ );
+      fprintf( stderr, "%s()\n", __func__ );
    }
 
-   assert(ctx);
-   assert(fxMesa);
-   assert(dPriv);
-
-   if ( dPriv->x != fxMesa->x_offset || dPriv->y != fxMesa->y_offset ||
-	dPriv->w != fxMesa->width || dPriv->h != fxMesa->height ) {
-      fxMesa->x_offset = dPriv->x;
-      fxMesa->y_offset = dPriv->y;
-      fxMesa->width = dPriv->w;
-      fxMesa->height = dPriv->h;
-      fxMesa->y_delta =
-	 fxMesa->screen_height - fxMesa->y_offset - fxMesa->height;
+   if ( fxMesa->width != width || fxMesa->height != height ) {
+      fxMesa->width = width;
+      fxMesa->height = height;
       tdfxUpdateViewport( ctx );
    }
 
-   if (fxMesa->scissoredClipRects && fxMesa->pClipRects) {
-      free(fxMesa->pClipRects);
+   if (fb) {
+      x1 = fb->_Xmin;
+      x2 = fb->_Xmax;
+      y1 = height - fb->_Ymax;
+      y2 = height - fb->_Ymin;
+   } else {
+      x1 = y1 = x2 = y2 = 0;
    }
 
-   if (ctx->Scissor.Enabled) {
-      /* intersect OpenGL scissor box with all cliprects to make a new
-       * list of cliprects.
-       */
-      drm_clip_rect_t scissor;
-      int x1 = ctx->Scissor.X + fxMesa->x_offset;
-      int y1 = fxMesa->screen_height - fxMesa->y_delta
-             - ctx->Scissor.Y - ctx->Scissor.Height;
-      int x2 = x1 + ctx->Scissor.Width;
-      int y2 = y1 + ctx->Scissor.Height;
-      scissor.x1 = MAX2(x1, 0);
-      scissor.y1 = MAX2(y1, 0);
-      scissor.x2 = MAX2(x2, 0);
-      scissor.y2 = MAX2(y2, 0);
-
-      assert(scissor.x2 >= scissor.x1);
-      assert(scissor.y2 >= scissor.y1);
-
-      fxMesa->pClipRects = malloc(dPriv->numClipRects
-                                  * sizeof(drm_clip_rect_t));
-      if (fxMesa->pClipRects) {
-         int i;
-         fxMesa->numClipRects = 0;
-         for (i = 0; i < dPriv->numClipRects; i++) {
-            if (intersect_rect(&fxMesa->pClipRects[fxMesa->numClipRects],
-                               &scissor, &dPriv->pClipRects[i])) {
-               fxMesa->numClipRects++;
-            }
-         }
-         fxMesa->scissoredClipRects = GL_TRUE;
-      }
-      else {
-         /* out of memory, forgo scissor */
-         fxMesa->numClipRects = dPriv->numClipRects;
-         fxMesa->pClipRects = dPriv->pClipRects;
-         fxMesa->scissoredClipRects = GL_FALSE;
-      }
-   }
-   else {
-      fxMesa->numClipRects = dPriv->numClipRects;
-      fxMesa->pClipRects = dPriv->pClipRects;
-      fxMesa->scissoredClipRects = GL_FALSE;
-   }
+   fxMesa->Scissor.minX = MAX2(x1, 0);
+   fxMesa->Scissor.minY = MAX2(y1, 0);
+   fxMesa->Scissor.maxX = MAX2(x2, (int) fxMesa->Scissor.minX);
+   fxMesa->Scissor.maxY = MAX2(y2, (int) fxMesa->Scissor.minY);
 
    fxMesa->dirty |= TDFX_UPLOAD_CLIP;
 }
@@ -706,18 +654,19 @@ void tdfxUpdateCull( struct gl_context *ctx )
    if ( ctx->Polygon.CullFlag ) {
       switch ( ctx->Polygon.CullFaceMode ) {
       case GL_FRONT:
+	 /* buffers are stored top to bottom, the y flip reverses windings */
 	 if ( ctx->Polygon.FrontFace == GL_CCW ) {
-	    mode = GR_CULL_POSITIVE;
-	 } else {
 	    mode = GR_CULL_NEGATIVE;
+	 } else {
+	    mode = GR_CULL_POSITIVE;
 	 }
 	 break;
 
       case GL_BACK:
 	 if ( ctx->Polygon.FrontFace == GL_CCW ) {
-	    mode = GR_CULL_NEGATIVE;
-	 } else {
 	    mode = GR_CULL_POSITIVE;
+	 } else {
+	    mode = GR_CULL_NEGATIVE;
 	 }
 	 break;
 
@@ -726,7 +675,7 @@ void tdfxUpdateCull( struct gl_context *ctx )
 	 return;
 
       default:
-	 ASSERT(0);
+	 assert(0);
 	 break;
       }
    }
@@ -763,7 +712,7 @@ static void tdfxUpdateLine( struct gl_context *ctx )
    tdfxContextPtr fxMesa = TDFX_CONTEXT( ctx );
 
    if ( TDFX_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s()\n", __FUNCTION__ );
+      fprintf( stderr, "%s()\n", __func__ );
    }
 
    FLUSH_BATCH( fxMesa );
@@ -810,12 +759,15 @@ static void tdfxDDColorMask( struct gl_context *ctx,
 }
 
 
-static void tdfxDDClearColor( struct gl_context *ctx,
-			      const GLfloat color[4] )
+/* Clear values in the Glide formats, the GL state has no driver hooks */
+void tdfxUpdateClearValues( struct gl_context *ctx )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
+   const GLfloat *color = ctx->Color.ClearColor.f;
    GLubyte c[4];
-   FLUSH_BATCH( fxMesa );
+
+   fxMesa->Depth.Clear = (FxU32) (ctx->DrawBuffer->_DepthMaxF * ctx->Depth.Clear);
+   fxMesa->Stencil.Clear = ctx->Stencil.Clear & 0xff;
    CLAMPED_FLOAT_TO_UBYTE(c[0], color[0]);
    CLAMPED_FLOAT_TO_UBYTE(c[1], color[1]);
    CLAMPED_FLOAT_TO_UBYTE(c[2], color[2]);
@@ -856,7 +808,7 @@ static void tdfxDDShadeModel( struct gl_context *ctx, GLenum mode )
  */
 
 static void
-tdfxDDScissor(struct gl_context * ctx, GLint x, GLint y, GLsizei w, GLsizei h)
+tdfxDDScissor(struct gl_context * ctx)
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
    FLUSH_BATCH( fxMesa );
@@ -869,9 +821,7 @@ tdfxDDScissor(struct gl_context * ctx, GLint x, GLint y, GLsizei w, GLsizei h)
 
 static void tdfxUpdateRenderAttrib( struct gl_context *ctx )
 {
-   tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
-   FLUSH_BATCH( fxMesa );
-   fxMesa->dirty |= TDFX_UPLOAD_RENDER_BUFFER;
+   tdfxUpdateDrawBuffer( ctx );
 }
 
 /* =============================================================
@@ -881,22 +831,25 @@ static void tdfxUpdateRenderAttrib( struct gl_context *ctx )
 void tdfxUpdateViewport( struct gl_context *ctx )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
-   const GLfloat *v = ctx->Viewport._WindowMap.m;
+   const GLfloat depthMax = ctx->DrawBuffer ? ctx->DrawBuffer->_DepthMaxF : 1.0f;
    GLfloat *m = fxMesa->hw_viewport;
+   float scale[3], translate[3];
 
-   m[MAT_SX] = v[MAT_SX];
-   m[MAT_TX] = v[MAT_TX] + fxMesa->x_offset + TRI_X_OFFSET;
-   m[MAT_SY] = v[MAT_SY];
-   m[MAT_TY] = v[MAT_TY] + fxMesa->y_delta + TRI_Y_OFFSET;
-   m[MAT_SZ] = v[MAT_SZ];
-   m[MAT_TZ] = v[MAT_TZ];
+   _mesa_get_viewport_xform(ctx, 0, scale, translate);
+
+   /* window system buffers are stored top to bottom */
+   m[MAT_SX] = scale[0];
+   m[MAT_TX] = translate[0] + TRI_X_OFFSET;
+   m[MAT_SY] = -scale[1];
+   m[MAT_TY] = fxMesa->height - translate[1] + TRI_Y_OFFSET;
+   m[MAT_SZ] = scale[2] * depthMax;
+   m[MAT_TZ] = translate[2] * depthMax;
 
    fxMesa->SetupNewInputs |= VERT_BIT_POS;
 }
 
 
-static void tdfxDDViewport( struct gl_context *ctx, GLint x, GLint y,
-			    GLsizei w, GLsizei h )
+static void tdfxDDViewport( struct gl_context *ctx )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
    FLUSH_BATCH( fxMesa );
@@ -904,7 +857,7 @@ static void tdfxDDViewport( struct gl_context *ctx, GLint x, GLint y,
 }
 
 
-static void tdfxDDDepthRange( struct gl_context *ctx, GLclampd nearVal, GLclampd farVal )
+static void tdfxDDDepthRange( struct gl_context *ctx )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
    FLUSH_BATCH( fxMesa );
@@ -1015,48 +968,91 @@ static void tdfxDDEnable( struct gl_context *ctx, GLenum cap, GLboolean state )
 
 
 
-/* Set the buffer used for drawing */
-/* XXX support for separate read/draw buffers hasn't been tested */
-static void tdfxDDDrawBuffer( struct gl_context *ctx, GLenum mode )
+/*
+ * Select the window system buffers rendered to, other framebuffers are
+ * rendered by swrast.
+ */
+void tdfxUpdateDrawBuffer( struct gl_context *ctx )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
-
-   if ( TDFX_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s()\n", __FUNCTION__ );
-   }
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct tdfx_renderbuffer *rb = NULL;
+   struct tdfx_renderbuffer *drb = NULL;
+   GLboolean fallback = GL_FALSE;
 
    FLUSH_BATCH( fxMesa );
 
-   if (ctx->DrawBuffer->_NumColorDrawBuffers > 1) {
-      FALLBACK( fxMesa, TDFX_FALLBACK_DRAW_BUFFER, GL_TRUE );
-      return;
+   if (!fb || !_mesa_is_winsys_fbo(fb) || fb->_NumColorDrawBuffers != 1) {
+      /* GL_NONE or GL_FRONT_AND_BACK or user framebuffer objects */
+      fallback = GL_TRUE;
+   } else {
+      switch ( fb->_ColorDrawBufferIndexes[0] ) {
+      case BUFFER_FRONT_LEFT:
+      case BUFFER_BACK_LEFT:
+	 rb = tdfx_renderbuffer(fb->_ColorDrawBuffers[0]);
+	 break;
+      default:
+	 fallback = GL_TRUE;
+	 break;
+      }
    }
 
-   switch ( ctx->DrawBuffer->_ColorDrawBufferIndexes[0] ) {
-   case BUFFER_FRONT_LEFT:
-      fxMesa->DrawBuffer = fxMesa->ReadBuffer = GR_BUFFER_FRONTBUFFER;
-      fxMesa->new_state |= TDFX_NEW_RENDER;
-      FALLBACK( fxMesa, TDFX_FALLBACK_DRAW_BUFFER, GL_FALSE );
-      break;
-   case BUFFER_BACK_LEFT:
-      fxMesa->DrawBuffer = fxMesa->ReadBuffer = GR_BUFFER_BACKBUFFER;
-      fxMesa->new_state |= TDFX_NEW_RENDER;
-      FALLBACK( fxMesa, TDFX_FALLBACK_DRAW_BUFFER, GL_FALSE );
-      break;
-   case -1:
-      FX_grColorMaskv( ctx, false4 );
-      FALLBACK( fxMesa, TDFX_FALLBACK_DRAW_BUFFER, GL_FALSE );
-      break;
-   default:
-      FALLBACK( fxMesa, TDFX_FALLBACK_DRAW_BUFFER, GL_TRUE );
-      break;
+   /* 3D rendering is limited to 2048 pixels and the clip window fields */
+   if (rb && (!rb->bo || (rb->cpp != 2 && rb->cpp != 4) ||
+	      (rb->cpp == 4 && !TDFX_IS_NAPALM(fxMesa)) ||
+	      rb->base.Base.Width > 2048 || rb->base.Base.Height > 2048 ||
+	      rb->pitch % 16))
+      fallback = GL_TRUE;
+
+   if (rb && !fallback && fb->Visual.depthBits) {
+      drb = ((struct tdfx_framebuffer *) fb)->depth_rb;
+      if (!drb || !drb->bo || drb->cpp != rb->cpp)
+	 fallback = GL_TRUE;
    }
+
+   if (fallback) {
+      rb = NULL;
+      drb = NULL;
+   }
+
+   if (rb != fxMesa->draw_rb || drb != fxMesa->depth_rb)
+      fxMesa->dirty |= TDFX_UPLOAD_RENDER_BUFFER | TDFX_UPLOAD_CLIP;
+
+   fxMesa->draw_rb = rb;
+   fxMesa->depth_rb = drb;
+   fxMesa->dirty |= TDFX_UPLOAD_RENDER_BUFFER;
+
+   tdfxUpdateClipping( ctx );
+   tdfxUpdateViewport( ctx );
+
+   FALLBACK( fxMesa, TDFX_FALLBACK_DRAW_BUFFER, fallback );
+}
+
+static void tdfxDDDrawBuffer( struct gl_context *ctx )
+{
+   tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
+   __DRIcontext *driContext = fxMesa->driContext;
+
+   if ( TDFX_DEBUG & DEBUG_VERBOSE_API ) {
+      fprintf( stderr, "%s()\n", __func__ );
+   }
+
+   if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+       driContext->driDrawablePriv)
+      tdfx_update_renderbuffers( driContext, driContext->driDrawablePriv );
+
+   tdfxUpdateDrawBuffer( ctx );
 }
 
 
 static void tdfxDDReadBuffer( struct gl_context *ctx, GLenum mode )
 {
-   /* XXX ??? */
+   tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
+   __DRIcontext *driContext = fxMesa->driContext;
+
+   if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+       driContext->driReadablePriv)
+      tdfx_update_renderbuffers( driContext, driContext->driReadablePriv );
 }
 
 
@@ -1156,7 +1152,7 @@ void tdfxDDUpdateHwState( struct gl_context *ctx )
    int new_state = fxMesa->new_state;
 
    if ( TDFX_DEBUG & DEBUG_VERBOSE_API ) {
-      fprintf( stderr, "%s()\n", __FUNCTION__ );
+      fprintf( stderr, "%s()\n", __func__ );
    }
 
    if ( new_state )
@@ -1180,6 +1176,9 @@ void tdfxDDUpdateHwState( struct gl_context *ctx )
       if ( new_state & TDFX_NEW_FOG )
 	 tdfxUpdateFogAttrib( ctx );
 
+      if ( new_state & TDFX_NEW_RENDER )
+	 tdfxUpdateRenderAttrib( ctx );
+
       if ( new_state & TDFX_NEW_CLIP )
 	 tdfxUpdateClipping( ctx );
 
@@ -1195,17 +1194,12 @@ void tdfxDDUpdateHwState( struct gl_context *ctx )
       if ( new_state & TDFX_NEW_VIEWPORT )
 	 tdfxUpdateViewport( ctx );
 
-      if ( new_state & TDFX_NEW_RENDER )
-	 tdfxUpdateRenderAttrib( ctx );
-
       if ( new_state & TDFX_NEW_STENCIL )
          tdfxUpdateStencil( ctx );
 
-      if ( new_state & TDFX_NEW_TEXTURE ) {
+      if ( new_state & (TDFX_NEW_TEXTURE | TDFX_NEW_TEXTURE_BIND) ) {
 	 tdfxUpdateTextureState( ctx );
-      }
-      else if ( new_state & TDFX_NEW_TEXTURE_BIND ) {
-	 tdfxUpdateTextureBinding( ctx );
+	 fxMesa->dirty |= TDFX_UPLOAD_TEXTURE_IMAGES;
       }
    }
 
@@ -1219,20 +1213,41 @@ void tdfxDDUpdateHwState( struct gl_context *ctx )
    }
 
    if ( fxMesa->dirty ) {
-      LOCK_HARDWARE( fxMesa );
       tdfxEmitHwStateLocked( fxMesa );
-      UNLOCK_HARDWARE( fxMesa );
    }
 }
 
 
-static void tdfxDDInvalidateState( struct gl_context *ctx, GLuint new_state )
+static void tdfxDDInvalidateState( struct gl_context *ctx )
 {
+   tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
+   GLuint new_state = ctx->NewState;
+
+   if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
+      _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
+
    _swrast_InvalidateState( ctx, new_state );
    _swsetup_InvalidateState( ctx, new_state );
-   _vbo_InvalidateState( ctx, new_state );
    _tnl_InvalidateState( ctx, new_state );
-   TDFX_CONTEXT(ctx)->new_gl_state |= new_state;
+   fxMesa->new_gl_state |= new_state;
+
+   /* not every state change calls a driver hook */
+   if (new_state & _NEW_COLOR)
+      fxMesa->new_state |= TDFX_NEW_ALPHA;
+   if (new_state & (_NEW_DEPTH | _NEW_POLYGON))
+      fxMesa->new_state |= TDFX_NEW_DEPTH;
+   if (new_state & _NEW_FOG)
+      fxMesa->new_state |= TDFX_NEW_FOG;
+   if (new_state & _NEW_STENCIL)
+      fxMesa->new_state |= TDFX_NEW_STENCIL;
+   if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
+      fxMesa->new_state |= TDFX_NEW_CLIP | TDFX_NEW_VIEWPORT;
+   if (new_state & _NEW_BUFFERS)
+      fxMesa->new_state |= TDFX_NEW_RENDER;
+   if (new_state & _NEW_POLYGON)
+      fxMesa->new_state |= TDFX_NEW_CULL | TDFX_NEW_STIPPLE;
+   if (new_state & _NEW_TEXTURE)
+      fxMesa->new_state |= TDFX_NEW_TEXTURE;
 }
 
 
@@ -1242,7 +1257,6 @@ static void tdfxDDInvalidateState( struct gl_context *ctx, GLuint new_state )
  */
 void tdfxInitState( tdfxContextPtr fxMesa )
 {
-   struct gl_context *ctx = fxMesa->glCtx;
    GLint i;
 
    fxMesa->ColorCombine.Function	= GR_COMBINE_FUNCTION_LOCAL;
@@ -1280,11 +1294,9 @@ void tdfxInitState( tdfxContextPtr fxMesa )
    fxMesa->sScale0 = fxMesa->tScale0 = 1.0;
    fxMesa->sScale1 = fxMesa->tScale1 = 1.0;
 
-   fxMesa->TexPalette.Type = 0;
-   fxMesa->TexPalette.Data = NULL;
-
    for ( i = 0 ; i < TDFX_NUM_TMU ; i++ ) {
-      fxMesa->TexSource[i].StartAddress	= 0;
+      fxMesa->TexSource[i].bo		= NULL;
+      fxMesa->TexSource[i].Base		= 0;
       fxMesa->TexSource[i].EvenOdd	= GR_MIPMAPLEVELMASK_EVEN;
       fxMesa->TexSource[i].Info		= NULL;
 
@@ -1308,17 +1320,6 @@ void tdfxInitState( tdfxContextPtr fxMesa )
       fxMesa->TexParams[i].LODblend	= FXFALSE;
       fxMesa->TexParams[i].LodBias	= 0.0;
 
-      fxMesa->TexState.EnvMode[i]	= ~0;
-      fxMesa->TexState.TexFormat[i]	= ~0;
-      fxMesa->TexState.Enabled[i]	= 0;
-   }
-
-   if ( ctx->Visual.doubleBufferMode) {
-      fxMesa->DrawBuffer		= GR_BUFFER_BACKBUFFER;
-      fxMesa->ReadBuffer		= GR_BUFFER_BACKBUFFER;
-   } else {
-      fxMesa->DrawBuffer		= GR_BUFFER_FRONTBUFFER;
-      fxMesa->ReadBuffer		= GR_BUFFER_FRONTBUFFER;
    }
 
    fxMesa->Color.ClearColor		= 0x00000000;
@@ -1334,11 +1335,11 @@ void tdfxInitState( tdfxContextPtr fxMesa )
    fxMesa->Color.BlendSrcRGB		= GR_BLEND_ONE;
    fxMesa->Color.BlendDstRGB		= GR_BLEND_ZERO;
    fxMesa->Color.BlendSrcA		= GR_BLEND_ONE;
-   fxMesa->Color.BlendSrcA		= GR_BLEND_ZERO;
+   fxMesa->Color.BlendDstA		= GR_BLEND_ZERO;
 
    fxMesa->Color.Dither			= GR_DITHER_2x2;
 
-   if ( fxMesa->glCtx->Visual.depthBits > 0 ) {
+   if ( fxMesa->glCtx.Visual.depthBits > 0 ) {
       fxMesa->Depth.Mode		= GR_DEPTHBUFFER_ZBUFFER;
    } else {
       fxMesa->Depth.Mode		= GR_DEPTHBUFFER_DISABLE;
@@ -1351,7 +1352,6 @@ void tdfxInitState( tdfxContextPtr fxMesa )
 
    fxMesa->Fog.Mode			= GR_FOG_DISABLE;
    fxMesa->Fog.Color			= 0x00000000;
-   fxMesa->Fog.Table			= NULL;
    fxMesa->Fog.Density			= 1.0;
    fxMesa->Fog.Near			= 1.0;
    fxMesa->Fog.Far			= 1.0;
@@ -1383,9 +1383,6 @@ void tdfxInitState( tdfxContextPtr fxMesa )
 
    fxMesa->CullMode			= GR_CULL_DISABLE;
 
-   fxMesa->Glide.ColorFormat		= GR_COLORFORMAT_ABGR;
-   fxMesa->Glide.Origin			= GR_ORIGIN_LOWER_LEFT;
-   fxMesa->Glide.Initialized		= FXFALSE;
 }
 
 
@@ -1396,14 +1393,12 @@ void tdfxDDInitStateFuncs( struct gl_context *ctx )
 
    ctx->Driver.UpdateState		= tdfxDDInvalidateState;
 
-   ctx->Driver.ClearColor		= tdfxDDClearColor;
    ctx->Driver.DrawBuffer		= tdfxDDDrawBuffer;
    ctx->Driver.ReadBuffer		= tdfxDDReadBuffer;
 
    ctx->Driver.AlphaFunc		= tdfxDDAlphaFunc;
    ctx->Driver.BlendEquationSeparate	= tdfxDDBlendEquationSeparate;
    ctx->Driver.BlendFuncSeparate	= tdfxDDBlendFuncSeparate;
-   ctx->Driver.ClearDepth		= tdfxDDClearDepth;
    ctx->Driver.ColorMask		= tdfxDDColorMask;
    ctx->Driver.CullFace			= tdfxDDCullFace;
    ctx->Driver.FrontFace		= tdfxDDFrontFace;

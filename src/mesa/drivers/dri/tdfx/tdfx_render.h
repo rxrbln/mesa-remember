@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*-
  *
  * Copyright 2000 VA Linux Systems Inc., Fremont, California.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -39,11 +40,15 @@
 #include "tdfx_context.h"
 
 extern void tdfxInitRenderFuncs( struct dd_function_table *functions );
-
 extern void tdfxEmitHwStateLocked( tdfxContextPtr fxMesa );
-
 extern void tdfxUploadClipping( tdfxContextPtr fxMesa );
+extern void tdfxFlushCmdBuf( tdfxContextPtr fxMesa );
+extern void tdfxFlushFrame( tdfxContextPtr fxMesa );
+extern void tdfxWaitRenderbuffer( tdfxContextPtr fxMesa,
+                                  struct tdfx_renderbuffer *rb,
+                                  GLbitfield mode );
 
-#define FLUSH_BATCH( fxMesa )
+/* primitives are emitted into the command buffer right away */
+#define FLUSH_BATCH( fxMesa )	do { (void) (fxMesa); } while (0)
 
 #endif

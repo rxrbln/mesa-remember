@@ -1,6 +1,7 @@
 /*
  * GLX Hardware Device Driver for Intel i810
  * Copyright (C) 1999 Keith Whitwell
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -23,22 +24,26 @@
  *
  */
  
+#include <string.h>
+
 #include "main/glheader.h"
 #include "main/mtypes.h"
-#include "main/imports.h"
+#include "tnl/t_context.h"
+#include "util/u_memory.h"
 #include "main/macros.h"
 #include "main/colormac.h"
 
 #include "tdfx_context.h"
 #include "tdfx_vb.h"
 #include "tdfx_render.h"
+#include "tdfx_tris.h"
 
 static void copy_pv( struct gl_context *ctx, GLuint edst, GLuint esrc )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT( ctx );
    tdfxVertex *dst = fxMesa->verts + edst;
    tdfxVertex *src = fxMesa->verts + esrc;
-   *(GLuint *)&dst->color = *(GLuint *)&src->color;
+   memcpy(dst->color, src->color, 4);
 }
 
 static struct {
@@ -53,6 +58,16 @@ static struct {
 
 
 #define GET_COLOR(ptr, idx) ((ptr)->data[idx])
+
+#define INTERP_F( t, dst, out, in ) dst = LINTERP( t, out, in )
+
+#define INTERP_UB( t, dstub, outub, inub )		\
+do {							\
+   GLfloat inf = UBYTE_TO_FLOAT( inub );		\
+   GLfloat outf = UBYTE_TO_FLOAT( outub );		\
+   GLfloat dstf = LINTERP( t, outf, inf );		\
+   UNCLAMPED_FLOAT_TO_UBYTE( dstub, dstf );		\
+} while (0)
 
 
 static void interp_extras( struct gl_context *ctx,
@@ -225,7 +240,7 @@ void tdfxCheckTexSizes( struct gl_context *ctx )
 	  * In the unfilled and twosided cases we are using the
 	  * swrast_setup ones anyway, so leave them in place.
 	  */
-	 if (!(ctx->_TriangleCaps & (DD_TRI_LIGHT_TWOSIDE|DD_TRI_UNFILLED))) {
+	 if (!tdfxNeedExtraVertexState(ctx)) {
 	    tnl->Driver.Render.Interp = setup_tab[fxMesa->SetupIndex].interp;
 	    tnl->Driver.Render.CopyPV = setup_tab[fxMesa->SetupIndex].copy_pv;
 	 }
@@ -284,14 +299,14 @@ void tdfxChooseVertexState( struct gl_context *ctx )
    fxMesa->tmu_source[0] = 0;
    fxMesa->tmu_source[1] = 1;
 
-   if (ctx->Texture._EnabledUnits & 0x2) {
-      if (ctx->Texture._EnabledUnits & 0x1) {
+   if (ctx->Texture._EnabledCoordUnits & 0x2) {
+      if (ctx->Texture._EnabledCoordUnits & 0x1) {
          ind |= TDFX_TEX1_BIT;
       }
       ind |= TDFX_W_BIT|TDFX_TEX0_BIT;
       fxMesa->tmu_source[0] = 1;
       fxMesa->tmu_source[1] = 0;
-   } else if (ctx->Texture._EnabledUnits & 0x1) {
+   } else if (ctx->Texture._EnabledCoordUnits & 0x1) {
       /* unit 0 enabled */
       ind |= TDFX_W_BIT|TDFX_TEX0_BIT;
    } else if (fxMesa->Fog.Mode != GR_FOG_DISABLE) {
@@ -304,7 +319,7 @@ void tdfxChooseVertexState( struct gl_context *ctx )
 
    fxMesa->SetupIndex = ind;
 
-   if (ctx->_TriangleCaps & (DD_TRI_LIGHT_TWOSIDE|DD_TRI_UNFILLED)) {
+   if (tdfxNeedExtraVertexState(ctx)) {
       tnl->Driver.Render.Interp = interp_extras;
       tnl->Driver.Render.CopyPV = copy_pv_extras;
    } else {
@@ -331,7 +346,7 @@ void tdfxInitVB( struct gl_context *ctx )
       firsttime = 0;
    }
 
-   fxMesa->verts = _mesa_align_malloc(size * sizeof(tdfxVertex), 32);
+   fxMesa->verts = align_malloc(size * sizeof(tdfxVertex), 32);
    fxMesa->vertexFormat = TDFX_LAYOUT_TINY;
    fxMesa->SetupIndex = TDFX_XYZ_BIT|TDFX_RGBA_BIT;
 }
@@ -341,7 +356,7 @@ void tdfxFreeVB( struct gl_context *ctx )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
    if (fxMesa->verts) {
-      _mesa_align_free(fxMesa->verts);
+      align_free(fxMesa->verts);
       fxMesa->verts = 0;
    }
 }

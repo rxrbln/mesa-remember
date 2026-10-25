@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*-
  *
  * Copyright 2000 VA Linux Systems Inc., Fremont, California.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -37,8 +38,11 @@
 #define __TDFX_DD_H__
 
 #include "main/context.h"
+#include "tdfx_context.h"
 
 extern void tdfxDDInitDriverFuncs( const struct gl_config *visual,
                                    struct dd_function_table *functions );
+
+extern const char *tdfxGetHardwareString( const tdfxScreenPrivate *fxScreen );
 
 #endif

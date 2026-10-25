@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*-
  *
  * Copyright 2000 VA Linux Systems Inc., Fremont, California.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -33,418 +34,386 @@
  *
  */
 
-#include "tdfx_dri.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xf86drm.h>
+
 #include "tdfx_context.h"
-#include "tdfx_lock.h"
+#include "tdfx_dd.h"
+#include "tdfx_render.h"
 #include "tdfx_span.h"
 
 #include "main/framebuffer.h"
 #include "main/renderbuffer.h"
-#include "xmlpool.h"
+#include "swrast/s_renderbuffer.h"
+#include "util/u_memory.h"
+#include "util/driconf.h"
 
 #include "utils.h"
-
-#ifdef DEBUG_LOCKING
-char *prevLockFile = 0;
-int prevLockLine = 0;
-#endif
 
 #ifndef TDFX_DEBUG
 int TDFX_DEBUG = 0;
 #endif
 
-PUBLIC const char __driConfigOptions[] =
-DRI_CONF_BEGIN
+#define DRI_CONF_NO_RAST(def) \
+   DRI_CONF_OPT_B(no_rast, def, "Disable 3D acceleration")
+
+static const driOptionDescription tdfx_driconf[] = {
     DRI_CONF_SECTION_DEBUG
         DRI_CONF_NO_RAST(false)
     DRI_CONF_SECTION_END
-DRI_CONF_END;
-
-static const __DRIextension *tdfxExtensions[] = {
-    &driReadDrawableExtension,
-    NULL
 };
 
-static const GLuint __driNConfigOptions = 1;
-
-static GLboolean
-tdfxCreateScreen( __DRIscreen *sPriv )
+static char *
+tdfx_driconf_get_xml(const char *driver_name)
 {
-   tdfxScreenPrivate *fxScreen;
-   TDFXDRIPtr fxDRIPriv = (TDFXDRIPtr) sPriv->pDevPriv;
-
-   if (sPriv->devPrivSize != sizeof(TDFXDRIRec)) {
-      fprintf(stderr,"\nERROR!  sizeof(TDFXDRIRec) does not match passed size from device driver\n");
-      return GL_FALSE;
-   }
-
-   /* Allocate the private area */
-   fxScreen = (tdfxScreenPrivate *) CALLOC( sizeof(tdfxScreenPrivate) );
-   if ( !fxScreen )
-      return GL_FALSE;
-
-   /* parse information in __driConfigOptions */
-   driParseOptionInfo (&fxScreen->optionCache,
-		       __driConfigOptions, __driNConfigOptions);
-
-   fxScreen->driScrnPriv = sPriv;
-   sPriv->private = (void *) fxScreen;
-
-   fxScreen->regs.handle	= fxDRIPriv->regs;
-   fxScreen->regs.size		= fxDRIPriv->regsSize;
-   fxScreen->deviceID		= fxDRIPriv->deviceID;
-   fxScreen->width		= fxDRIPriv->width;
-   fxScreen->height		= fxDRIPriv->height;
-   fxScreen->mem		= fxDRIPriv->mem;
-   fxScreen->cpp		= fxDRIPriv->cpp;
-   fxScreen->stride		= fxDRIPriv->stride;
-   fxScreen->fifoOffset		= fxDRIPriv->fifoOffset;
-   fxScreen->fifoSize		= fxDRIPriv->fifoSize;
-   fxScreen->fbOffset		= fxDRIPriv->fbOffset;
-   fxScreen->backOffset		= fxDRIPriv->backOffset;
-   fxScreen->depthOffset	= fxDRIPriv->depthOffset;
-   fxScreen->textureOffset	= fxDRIPriv->textureOffset;
-   fxScreen->textureSize	= fxDRIPriv->textureSize;
-   fxScreen->sarea_priv_offset	= fxDRIPriv->sarea_priv_offset;
-
-   if ( drmMap( sPriv->fd, fxScreen->regs.handle,
-		fxScreen->regs.size, &fxScreen->regs.map ) ) {
-      return GL_FALSE;
-   }
-
-   sPriv->extensions = tdfxExtensions;
-
-   return GL_TRUE;
+   return driGetOptionsXml(tdfx_driconf, ARRAY_SIZE(tdfx_driconf));
 }
+
+static const __DRIconfigOptionsExtension tdfx_config_options = {
+   .base = { __DRI_CONFIG_OPTIONS, 2 },
+   .xml = NULL,
+   .getXml = tdfx_driconf_get_xml,
+};
+
+
+static int
+tdfxGetParam( int fd, uint32_t param, uint64_t *value )
+{
+   struct drm_tdfx_getparam gp;
+   int ret;
+
+   memset( &gp, 0, sizeof(gp) );
+   gp.param = param;
+   ret = drmCommandWriteRead( fd, DRM_TDFX_GETPARAM, &gp, sizeof(gp) );
+   if (ret == 0)
+      *value = gp.value;
+   return ret;
+}
+
+
+/*
+ * Banshee and Avenger render 16 bpp only, Napalm also 32 bpp.  Depth
+ * buffers match the color depth, stencil is in hardware with 24 bit depth.
+ */
+static const __DRIconfig **
+tdfxFillInModes( const tdfxScreenPrivate *fxScreen )
+{
+   static const mesa_format formats[3] = {
+      MESA_FORMAT_B5G6R5_UNORM,
+      MESA_FORMAT_B8G8R8X8_UNORM,
+      MESA_FORMAT_B8G8R8A8_UNORM
+   };
+   /* GLX_SWAP_COPY_OML is not supported, the window system may flip. */
+   static const GLenum back_buffer_modes[] = {
+      __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
+   };
+   static const uint8_t depth16[] = { 0, 16, 16 }, stencil16[] = { 0, 0, 8 };
+   static const uint8_t depth32[] = { 0, 24, 24 }, stencil32[] = { 0, 0, 8 };
+   uint8_t msaa_samples_array[1] = { 0 };
+   const unsigned nformats = fxScreen->chip == TDFX_CHIP_VSA100 ? 3 : 1;
+   __DRIconfig **configs = NULL;
+   unsigned i;
+
+   for (i = 0; i < nformats; i++) {
+      const GLboolean is16 = formats[i] == MESA_FORMAT_B5G6R5_UNORM;
+      __DRIconfig **new_configs;
+
+      new_configs = driCreateConfigs(formats[i],
+				     is16 ? depth16 : depth32,
+				     is16 ? stencil16 : stencil32,
+				     is16 ? ARRAY_SIZE(depth16) : ARRAY_SIZE(depth32),
+				     back_buffer_modes,
+				     ARRAY_SIZE(back_buffer_modes),
+				     msaa_samples_array,
+				     ARRAY_SIZE(msaa_samples_array),
+				     GL_TRUE, GL_FALSE);
+      configs = driConcatConfigs(configs, new_configs);
+   }
+
+   if (configs == NULL)
+      fprintf( stderr, "[%s:%u] Error creating FBConfig!\n",
+	       __func__, __LINE__ );
+
+   return (const __DRIconfig **) configs;
+}
+
+
+static void
+tdfxDRI2Flush( __DRIdrawable *drawable )
+{
+   tdfxContextPtr fxMesa;
+
+   if (!drawable->driContextPriv || !drawable->driContextPriv->driverPrivate)
+      return;
+
+   fxMesa = (tdfxContextPtr) drawable->driContextPriv->driverPrivate;
+   tdfxFlushFrame( fxMesa );
+   fxMesa->glCtx.Driver.Flush( &fxMesa->glCtx, 0 );
+}
+
+static const struct __DRI2flushExtensionRec tdfxFlushExtension = {
+   .base = { __DRI2_FLUSH, 3 },
+
+   .flush               = tdfxDRI2Flush,
+   .invalidate          = dri2InvalidateDrawable,
+};
+
+
+static int
+tdfxQueryRendererInteger( __DRIscreen *psp, int param, unsigned int *value )
+{
+   tdfxScreenPrivate *fxScreen = (tdfxScreenPrivate *) psp->driverPrivate;
+
+   switch (param) {
+   case __DRI2_RENDERER_VENDOR_ID:
+      value[0] = 0x121a;
+      return 0;
+   case __DRI2_RENDERER_DEVICE_ID:
+      value[0] = fxScreen->device_id;
+      return 0;
+   case __DRI2_RENDERER_ACCELERATED:
+      value[0] = 1;
+      return 0;
+   case __DRI2_RENDERER_VIDEO_MEMORY:
+      value[0] = fxScreen->vram_size >> 20;
+      return 0;
+   case __DRI2_RENDERER_UNIFIED_MEMORY_ARCHITECTURE:
+      value[0] = 0;
+      return 0;
+   default:
+      return driQueryRendererIntegerCommon( psp, param, value );
+   }
+}
+
+static int
+tdfxQueryRendererString( __DRIscreen *psp, int param, const char **value )
+{
+   tdfxScreenPrivate *fxScreen = (tdfxScreenPrivate *) psp->driverPrivate;
+
+   switch (param) {
+   case __DRI2_RENDERER_VENDOR_ID:
+      value[0] = "VA Linux Systems, Inc.";
+      return 0;
+   case __DRI2_RENDERER_DEVICE_ID:
+      value[0] = tdfxGetHardwareString( fxScreen );
+      return 0;
+   default:
+      return -1;
+   }
+}
+
+static const __DRI2rendererQueryExtension tdfxRendererQueryExtension = {
+   .base = { __DRI2_RENDERER_QUERY, 1 },
+
+   .queryInteger        = tdfxQueryRendererInteger,
+   .queryString         = tdfxQueryRendererString
+};
+
+
+static const __DRIextension *tdfxScreenExtensions[] = {
+    &dri2ConfigQueryExtension.base,
+    &tdfxFlushExtension.base,
+    &tdfxRendererQueryExtension.base,
+    &dri2NoErrorExtension.base,
+    NULL
+};
 
 
 static void
 tdfxDestroyScreen( __DRIscreen *sPriv )
 {
-   tdfxScreenPrivate *fxScreen = (tdfxScreenPrivate *) sPriv->private;
+   tdfxScreenPrivate *fxScreen = (tdfxScreenPrivate *) sPriv->driverPrivate;
+
+   if ( TDFX_DEBUG & DEBUG_VERBOSE_DRI ) {
+      fprintf( stderr, "%s( %p )\n", __func__, (void *)sPriv );
+   }
 
    if (!fxScreen)
       return;
 
-   drmUnmap( fxScreen->regs.map, fxScreen->regs.size );
+   tdfx_bo_manager_fini( &fxScreen->bom );
 
    /* free all option information */
-   driDestroyOptionInfo (&fxScreen->optionCache);
+   driDestroyOptionInfo( &fxScreen->optionCache );
 
-   FREE( fxScreen );
-   sPriv->private = NULL;
+   free( fxScreen );
+   sPriv->driverPrivate = NULL;
 }
 
 
-static GLboolean
-tdfxInitDriver( __DRIscreen *sPriv )
+static const __DRIconfig **
+tdfxInitScreen( __DRIscreen *sPriv )
 {
+   tdfxScreenPrivate *fxScreen;
+   uint64_t value;
+
    if ( TDFX_DEBUG & DEBUG_VERBOSE_DRI ) {
-      fprintf( stderr, "%s( %p )\n", __FUNCTION__, (void *)sPriv );
+      fprintf( stderr, "%s( %p )\n", __func__, (void *)sPriv );
    }
 
-   if ( !tdfxCreateScreen( sPriv ) ) {
-      tdfxDestroyScreen( sPriv );
-      return GL_FALSE;
+   fxScreen = calloc( 1, sizeof(*fxScreen) );
+   if (!fxScreen)
+      return NULL;
+
+   fxScreen->driScrnPriv = sPriv;
+   sPriv->driverPrivate = fxScreen;
+
+   if (tdfxGetParam( sPriv->fd, TDFX_PARAM_CHIP, &value )) {
+      fprintf( stderr, "tdfx: kernel driver without DRI2 support\n" );
+      goto fail;
+   }
+   fxScreen->chip = value;
+   if (fxScreen->chip != TDFX_CHIP_BANSHEE &&
+       fxScreen->chip != TDFX_CHIP_VOODOO3 &&
+       fxScreen->chip != TDFX_CHIP_VSA100) {
+      fprintf( stderr, "tdfx: unrecognized chip %u\n", fxScreen->chip );
+      goto fail;
    }
 
-   return GL_TRUE;
+   if (tdfxGetParam( sPriv->fd, TDFX_PARAM_VRAM_SIZE, &fxScreen->vram_size ) ||
+       tdfxGetParam( sPriv->fd, TDFX_PARAM_NUM_TMUS, &value ))
+      goto fail;
+   fxScreen->num_tmus = value;
+
+   if (tdfxGetParam( sPriv->fd, TDFX_PARAM_DEVICE_ID, &value ) == 0)
+      fxScreen->device_id = value;
+   if (tdfxGetParam( sPriv->fd, TDFX_PARAM_APERTURE_SWIZZLE, &value ) == 0)
+      fxScreen->swizzle = value;
+   fxScreen->num_chips = 1;
+   if (tdfxGetParam( sPriv->fd, TDFX_PARAM_NUM_CHIPS, &value ) == 0)
+      fxScreen->num_chips = value;
+   if (tdfxGetParam( sPriv->fd, TDFX_PARAM_MAX_SUBMIT, &value ))
+      goto fail;
+   fxScreen->max_submit = value;
+
+   if (!tdfx_bo_manager_init( &fxScreen->bom, sPriv->fd ))
+      goto fail;
+
+   /* parse information in __driConfigOptions */
+   driParseOptionInfo( &fxScreen->optionCache, tdfx_driconf,
+		       ARRAY_SIZE(tdfx_driconf) );
+
+   sPriv->extensions = tdfxScreenExtensions;
+   sPriv->max_gl_compat_version = 13;
+
+   return tdfxFillInModes( fxScreen );
+
+fail:
+   free( fxScreen );
+   sPriv->driverPrivate = NULL;
+   return NULL;
 }
 
 
+/**
+ * Create the Mesa framebuffer and renderbuffers for a given window/drawable.
+ */
 static GLboolean
 tdfxCreateBuffer( __DRIscreen *driScrnPriv,
                   __DRIdrawable *driDrawPriv,
                   const struct gl_config *mesaVis,
                   GLboolean isPixmap )
 {
-   tdfxScreenPrivate *screen = (tdfxScreenPrivate *) driScrnPriv->private;
+   const GLboolean swStencil = mesaVis->stencilBits > 0 &&
+			       mesaVis->depthBits != 24;
+   struct tdfx_framebuffer *tfb;
+   mesa_format rgbFormat;
 
-   if (isPixmap) {
+   if (isPixmap)
       return GL_FALSE; /* not implemented */
+
+   tfb = CALLOC_STRUCT( tdfx_framebuffer );
+   if (!tfb)
+      return GL_FALSE;
+
+   _mesa_initialize_window_framebuffer( &tfb->base, mesaVis );
+
+   if (mesaVis->redBits == 5)
+      rgbFormat = MESA_FORMAT_B5G6R5_UNORM;
+   else if (mesaVis->alphaBits == 0)
+      rgbFormat = MESA_FORMAT_B8G8R8X8_UNORM;
+   else
+      rgbFormat = MESA_FORMAT_B8G8R8A8_UNORM;
+
+   tfb->color_rb[0] = tdfx_create_renderbuffer( rgbFormat, driDrawPriv );
+   _mesa_attach_and_own_rb( &tfb->base, BUFFER_FRONT_LEFT,
+			    &tfb->color_rb[0]->base.Base );
+
+   if (mesaVis->doubleBufferMode) {
+      tfb->color_rb[1] = tdfx_create_renderbuffer( rgbFormat, driDrawPriv );
+      _mesa_attach_and_own_rb( &tfb->base, BUFFER_BACK_LEFT,
+			       &tfb->color_rb[1]->base.Base );
    }
-   else {
-      struct gl_framebuffer *fb = _mesa_create_framebuffer(mesaVis);
 
-      {
-         driRenderbuffer *frontRb
-            = driNewRenderbuffer(MESA_FORMAT_ARGB8888, NULL, screen->cpp,
-                                 screen->fbOffset, screen->width, driDrawPriv);
-         tdfxSetSpanFunctions(frontRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_FRONT_LEFT, &frontRb->Base);
-      }
-
-      if (mesaVis->doubleBufferMode) {
-         driRenderbuffer *backRb
-            = driNewRenderbuffer(MESA_FORMAT_ARGB8888, NULL, screen->cpp,
-                                 screen->backOffset, screen->width,
-                                 driDrawPriv);
-         tdfxSetSpanFunctions(backRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_BACK_LEFT, &backRb->Base);
-	 backRb->backBuffer = GL_TRUE;
-      }
-
-      if (mesaVis->depthBits == 16) {
-         driRenderbuffer *depthRb
-            = driNewRenderbuffer(MESA_FORMAT_Z16, NULL, screen->cpp,
-                                 screen->depthOffset, screen->width,
-                                 driDrawPriv);
-         tdfxSetSpanFunctions(depthRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-      }
-      else if (mesaVis->depthBits == 24) {
-         driRenderbuffer *depthRb
-            = driNewRenderbuffer(MESA_FORMAT_Z24_S8, NULL, screen->cpp,
-                                 screen->depthOffset, screen->width,
-                                 driDrawPriv);
-         tdfxSetSpanFunctions(depthRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-      }
-
-      if (mesaVis->stencilBits > 0) {
-         driRenderbuffer *stencilRb
-            = driNewRenderbuffer(MESA_FORMAT_S8, NULL, screen->cpp,
-                                 screen->depthOffset, screen->width,
-                                 driDrawPriv);
-         tdfxSetSpanFunctions(stencilRb, mesaVis);
-         _mesa_add_renderbuffer(fb, BUFFER_STENCIL, &stencilRb->Base);
-      }
-
-      _mesa_add_soft_renderbuffers(fb,
-                                   GL_FALSE, /* color */
-                                   GL_FALSE, /* depth */
-                                   GL_FALSE, /*swStencil,*/
-                                   mesaVis->accumRedBits > 0,
-                                   GL_FALSE, /* alpha */
-                                   GL_FALSE /* aux */);
-      driDrawPriv->driverPrivate = (void *) fb;
-
-      return (driDrawPriv->driverPrivate != NULL);
+   /* The aux buffer is allocated by the driver with the color pitch */
+   if (mesaVis->depthBits == 24 && mesaVis->stencilBits == 8) {
+      tfb->depth_rb = tdfx_create_renderbuffer( MESA_FORMAT_S8_UINT_Z24_UNORM,
+						driDrawPriv );
+      _mesa_attach_and_own_rb( &tfb->base, BUFFER_DEPTH,
+			       &tfb->depth_rb->base.Base );
+      _mesa_attach_and_reference_rb( &tfb->base, BUFFER_STENCIL,
+				     &tfb->depth_rb->base.Base );
+   } else if (mesaVis->depthBits == 24) {
+      tfb->depth_rb = tdfx_create_renderbuffer( MESA_FORMAT_X8_UINT_Z24_UNORM,
+						driDrawPriv );
+      _mesa_attach_and_own_rb( &tfb->base, BUFFER_DEPTH,
+			       &tfb->depth_rb->base.Base );
+   } else if (mesaVis->depthBits == 16) {
+      tfb->depth_rb = tdfx_create_renderbuffer( MESA_FORMAT_Z_UNORM16,
+						driDrawPriv );
+      _mesa_attach_and_own_rb( &tfb->base, BUFFER_DEPTH,
+			       &tfb->depth_rb->base.Base );
    }
+
+   _swrast_add_soft_renderbuffers( &tfb->base,
+				   GL_FALSE, /* color */
+				   GL_FALSE, /* depth */
+				   swStencil,
+				   mesaVis->accumRedBits > 0,
+				   GL_FALSE /* alpha */ );
+
+   driDrawPriv->driverPrivate = tfb;
+   return GL_TRUE;
 }
 
 
 static void
-tdfxDestroyBuffer(__DRIdrawable *driDrawPriv)
+tdfxDestroyBuffer( __DRIdrawable *driDrawPriv )
 {
    _mesa_reference_framebuffer((struct gl_framebuffer **)(&(driDrawPriv->driverPrivate)), NULL);
 }
 
 
-static void
-tdfxSwapBuffers( __DRIdrawable *driDrawPriv )
-
-{
-   GET_CURRENT_CONTEXT(ctx);
-   tdfxContextPtr fxMesa = 0;
-   struct gl_framebuffer *mesaBuffer;
-
-   if ( TDFX_DEBUG & DEBUG_VERBOSE_DRI ) {
-      fprintf( stderr, "%s( %p )\n", __FUNCTION__, (void *)driDrawPriv );
-   }
-
-   mesaBuffer = (struct gl_framebuffer *) driDrawPriv->driverPrivate;
-   if ( !mesaBuffer->Visual.doubleBufferMode )
-      return; /* can't swap a single-buffered window */
-
-   /* If the current context's drawable matches the given drawable
-    * we have to do a glFinish (per the GLX spec).
-    */
-   if ( ctx ) {
-      __DRIdrawable *curDrawPriv;
-      fxMesa = TDFX_CONTEXT(ctx);
-      curDrawPriv = fxMesa->driContext->driDrawablePriv;
-
-      if ( curDrawPriv == driDrawPriv ) {
-	 /* swapping window bound to current context, flush first */
-	 _mesa_notifySwapBuffers( ctx );
-	 LOCK_HARDWARE( fxMesa );
-      }
-      else {
-         /* find the fxMesa context previously bound to the window */
-	 fxMesa = (tdfxContextPtr) driDrawPriv->driContextPriv->driverPrivate;
-         if (!fxMesa)
-            return;
-	 LOCK_HARDWARE( fxMesa );
-	 fxMesa->Glide.grSstSelect( fxMesa->Glide.Board );
-#ifdef DEBUG
-         printf("SwapBuf SetState 1\n");
-#endif
-	 fxMesa->Glide.grGlideSetState(fxMesa->Glide.State );
-      }
-   }
-
-#ifdef STATS
-   {
-      int stalls;
-      static int prevStalls = 0;
-
-      stalls = fxMesa->Glide.grFifoGetStalls();
-
-      fprintf( stderr, "%s:\n", __FUNCTION__ );
-      if ( stalls != prevStalls ) {
-	 fprintf( stderr, "    %d stalls occurred\n",
-		  stalls - prevStalls );
-	 prevStalls = stalls;
-      }
-      if ( fxMesa && fxMesa->texSwaps ) {
-	 fprintf( stderr, "    %d texture swaps occurred\n",
-		  fxMesa->texSwaps );
-	 fxMesa->texSwaps = 0;
-      }
-   }
-#endif
-
-   assert(fxMesa);
-
-   if (fxMesa->scissoredClipRects) {
-      /* restore clip rects without scissor box */
-      fxMesa->Glide.grDRIPosition( driDrawPriv->x, driDrawPriv->y,
-                                   driDrawPriv->w, driDrawPriv->h,
-                                   driDrawPriv->numClipRects,
-                                   driDrawPriv->pClipRects );
-   }
-
-   fxMesa->Glide.grDRIBufferSwap( fxMesa->Glide.SwapInterval );
-
-   if (fxMesa->scissoredClipRects) {
-      /* restore clip rects WITH scissor box */
-      fxMesa->Glide.grDRIPosition( driDrawPriv->x, driDrawPriv->y,
-                                   driDrawPriv->w, driDrawPriv->h,
-                                   fxMesa->numClipRects, fxMesa->pClipRects );
-   }
-
-
-#if 0
-   {
-      FxI32 result;
-      do {
-         FxI32 result;
-         fxMesa->Glide.grGet(GR_PENDING_BUFFERSWAPS, 4, &result);
-      } while ( result > fxMesa->maxPendingSwapBuffers );
-   }
-#endif
-
-   fxMesa->stats.swapBuffer++;
-
-   if (ctx) {
-      if (ctx->DriverCtx != fxMesa) {
-         fxMesa = TDFX_CONTEXT(ctx);
-	 fxMesa->Glide.grSstSelect( fxMesa->Glide.Board );
-#ifdef DEBUG
-         printf("SwapBuf SetState 2\n");
-#endif
-	 fxMesa->Glide.grGlideSetState(fxMesa->Glide.State );
-      }
-      UNLOCK_HARDWARE( fxMesa );
-   }
-}
-
-static const __DRIconfig **
-tdfxFillInModes(__DRIscreen *psp,
-		unsigned pixel_bits,
-		unsigned depth_bits,
-		unsigned stencil_bits,
-		GLboolean have_back_buffer)
-{
-	unsigned deep = (depth_bits > 17);
-
-	/* Right now GLX_SWAP_COPY_OML isn't supported, but it would be easy
-	 * enough to add support.  Basically, if a context is created with an
-	 * fbconfig where the swap method is GLX_SWAP_COPY_OML, pageflipping
-	 * will never be used.
-	 */
-
-	static const GLenum db_modes[2] = { GLX_NONE, GLX_SWAP_UNDEFINED_OML };
-	uint8_t depth_bits_array[4];
-	uint8_t stencil_bits_array[4];
-        uint8_t msaa_samples_array[1];
-	if(deep) {
-		depth_bits_array[0] = 0;
-		depth_bits_array[1] = 24;
-		stencil_bits_array[0] = 0;
-		stencil_bits_array[1] = 8;
-	} else {
-		depth_bits_array[0] = depth_bits;
-		depth_bits_array[1] = 0;
-		depth_bits_array[2] = depth_bits;
-		depth_bits_array[3] = 0;
-		stencil_bits_array[0] = 0;
-		stencil_bits_array[1] = 0;
-		stencil_bits_array[2] = 8;
-		stencil_bits_array[3] = 8;
-	}
-
-	msaa_samples_array[0] = 0;
-
-	return (const __DRIconfig **)
-	   driCreateConfigs(deep ? GL_RGBA : GL_RGB,
-			    deep ? GL_UNSIGNED_INT_8_8_8_8 :
-				   GL_UNSIGNED_SHORT_5_6_5,
-			    depth_bits_array,
-			    stencil_bits_array,
-			    deep ? 2 : 4,
-			    db_modes, 2,
-			    msaa_samples_array, 1,
-			    GL_TRUE);
-}
-
-/**
- * This is the driver specific part of the createNewScreen entry point.
- * 
- * \todo maybe fold this into intelInitDriver
- *
- * \return the struct gl_config supported by this driver
- */
-static const __DRIconfig **
-tdfxInitScreen(__DRIscreen *psp)
-{
-   static const __DRIversion ddx_expected = { 1, 1, 0 };
-   static const __DRIversion dri_expected = { 4, 0, 0 };
-   static const __DRIversion drm_expected = { 1, 0, 0 };
-
-   /* divined from tdfx_dri.c, sketchy */
-   TDFXDRIPtr dri_priv = (TDFXDRIPtr) psp->pDevPriv;
-
-   /* XXX i wish it was like this */
-   /* bpp = dri_priv->bpp */
-   int bpp = (dri_priv->cpp > 2) ? 24 : 16;
-
-   if ( ! driCheckDriDdxDrmVersions2( "tdfx",
-				      &psp->dri_version, & dri_expected,
-				      &psp->ddx_version, & ddx_expected,
-				      &psp->drm_version, & drm_expected ) )
-      return NULL;
-
-   if (!tdfxInitDriver(psp))
-      return NULL;
-      
-   return tdfxFillInModes(psp,
-			  bpp, (bpp == 16) ? 16 : 24,
-			  (bpp == 16) ? 0 : 8,
-			  (dri_priv->backOffset!=dri_priv->depthOffset));
-}
-
-const struct __DriverAPIRec driDriverAPI = {
+static const struct __DriverAPIRec tdfx_driver_api = {
    .InitScreen      = tdfxInitScreen,
    .DestroyScreen   = tdfxDestroyScreen,
    .CreateContext   = tdfxCreateContext,
    .DestroyContext  = tdfxDestroyContext,
    .CreateBuffer    = tdfxCreateBuffer,
    .DestroyBuffer   = tdfxDestroyBuffer,
-   .SwapBuffers     = tdfxSwapBuffers,
    .MakeCurrent     = tdfxMakeCurrent,
    .UnbindContext   = tdfxUnbindContext,
-   .GetSwapInfo     = NULL,
-   .GetDrawableMSC  = NULL,
-   .WaitForMSC      = NULL,
-   .WaitForSBC      = NULL,
-   .SwapBuffersMSC  = NULL
+};
+
+static const struct __DRIDriverVtableExtensionRec tdfx_vtable = {
+   .base = { __DRI_DRIVER_VTABLE, 1 },
+   .vtable = &tdfx_driver_api,
 };
 
 /* This is the table of extensions that the loader will dlsym() for. */
-PUBLIC const __DRIextension *__driDriverExtensions[] = {
+static const __DRIextension *tdfx_driver_extensions[] = {
     &driCoreExtension.base,
-    &driLegacyExtension.base,
+    &driDRI2Extension.base,
+    &tdfx_config_options.base,
+    &tdfx_vtable.base,
     NULL
 };
+
+PUBLIC const __DRIextension **__driDriverGetExtensions_tdfx(void)
+{
+   globalDriverAPI = &tdfx_driver_api;
+
+   return tdfx_driver_extensions;
+}

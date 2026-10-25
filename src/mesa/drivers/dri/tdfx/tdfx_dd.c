@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*-
  *
  * Copyright 2000 VA Linux Systems Inc., Fremont, California.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -33,9 +34,10 @@
  */
 
 #include "tdfx_context.h"
+#include <string.h>
+
+#include "tdfx_context.h"
 #include "tdfx_dd.h"
-#include "tdfx_lock.h"
-#include "tdfx_pixels.h"
 
 #include "utils.h"
 #include "main/context.h"
@@ -46,6 +48,21 @@ const GLboolean false4[4] = { GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE };
 const GLboolean true4[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
 
 
+const char *
+tdfxGetHardwareString( const tdfxScreenPrivate *fxScreen )
+{
+   switch (fxScreen->chip) {
+   case TDFX_CHIP_BANSHEE:
+      return "Banshee";
+   case TDFX_CHIP_VOODOO3:
+      return "Voodoo3";
+   case TDFX_CHIP_VSA100:
+      return fxScreen->num_chips > 1 ? "Voodoo5" : "Voodoo4";
+   default:
+      return "unknown";
+   }
+}
+
 
 /* KW: Put the word Mesa in the render string because quakeworld
  * checks for this rather than doing a glGet(GL_MAX_TEXTURE_SIZE).
@@ -53,44 +70,16 @@ const GLboolean true4[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
  */
 static const GLubyte *tdfxDDGetString( struct gl_context *ctx, GLenum name )
 {
-   tdfxContextPtr fxMesa = (tdfxContextPtr) ctx->DriverCtx;
+   tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
 
    switch (name) {
    case GL_RENDERER:
-   {
       /* The renderer string must be per-context state to handle
        * multihead correctly.
        */
-      char *const buffer = fxMesa->rendererString;
-      char hardware[64];
-
-      LOCK_HARDWARE(fxMesa);
-      strncpy(hardware, fxMesa->Glide.grGetString(GR_HARDWARE),
-	      sizeof(hardware));
-      hardware[sizeof(hardware) - 1] = '\0';
-      UNLOCK_HARDWARE(fxMesa);
-
-      if ((strncmp(hardware, "Voodoo3", 7) == 0)
-	  || (strncmp(hardware, "Voodoo4", 7) == 0)
-	  || (strncmp(hardware, "Voodoo5", 7) == 0)) {
-	 hardware[7] = '\0';
-      }
-      else if (strncmp(hardware, "Voodoo Banshee", 14) == 0) {
-	 strcpy(&hardware[6], "Banshee");
-      }
-      else {
-	 /* unexpected result: replace spaces with hyphens */
-	 int i;
-	 for (i = 0; i < sizeof(hardware) && hardware[i]; i++) {
-	    if (hardware[i] == ' ' || hardware[i] == '\t') {
-	       hardware[i] = '-';
-	    }
-	 }
-      }
-
-      (void) driGetRendererString(buffer, hardware, 0);
-      return (const GLubyte *) buffer;
-   }
+      (void) driGetRendererString(fxMesa->rendererString,
+                                  tdfxGetHardwareString(fxMesa->fxScreen), 0);
+      return (const GLubyte *) fxMesa->rendererString;
    case GL_VENDOR:
       return (const GLubyte *)"VA Linux Systems, Inc.";
    default:
@@ -99,83 +88,15 @@ static const GLubyte *tdfxDDGetString( struct gl_context *ctx, GLenum name )
 }
 
 
-static void
-tdfxBeginQuery(struct gl_context *ctx, struct gl_query_object *q)
-{
-   tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
-
-   (void) q;
-
-   if (q->Target == GL_SAMPLES_PASSED_ARB) {
-      LOCK_HARDWARE(fxMesa);
-      fxMesa->Glide.grFinish();
-      fxMesa->Glide.grReset(GR_STATS_PIXELS);
-      UNLOCK_HARDWARE(fxMesa);
-   }
-}
-
-
-static void
-tdfxEndQuery(struct gl_context *ctx, struct gl_query_object *q)
-{
-   tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
-   FxI32 total_pixels;
-   FxI32 z_fail_pixels;
-
-
-   if (q->Target == GL_SAMPLES_PASSED_ARB) {
-      LOCK_HARDWARE(fxMesa);
-      fxMesa->Glide.grFinish();
-
-      fxMesa->Glide.grGet(GR_STATS_PIXELS_DEPTHFUNC_FAIL, sizeof(FxI32),
-			  &z_fail_pixels);
-      fxMesa->Glide.grGet(GR_STATS_PIXELS_IN, sizeof(FxI32), &total_pixels);
-
-      q->Result = total_pixels - z_fail_pixels;
-      
-      /* Apparently, people have seen z_fail_pixels > total_pixels under
-       * some conditions on some 3Dfx hardware.  The occlusion query spec
-       * requires that we clamp to 0.
-       */
-      if (q->Result < 0) {
-	 q->Result = 0;
-      }
-
-      q->Ready = GL_TRUE;
-
-      UNLOCK_HARDWARE(fxMesa);
-   }
-}
-
-
-#define VISUAL_EQUALS_RGBA(vis, r, g, b, a)        \
-   ((vis->redBits == r) &&                         \
-    (vis->greenBits == g) &&                       \
-    (vis->blueBits == b) &&                        \
-    (vis->alphaBits == a))
-
 void tdfxDDInitDriverFuncs( const struct gl_config *visual,
                             struct dd_function_table *functions )
 {
    if ( MESA_VERBOSE & VERBOSE_DRIVER ) {
-      fprintf( stderr, "tdfx: %s()\n", __FUNCTION__ );
+      fprintf( stderr, "tdfx: %s()\n", __func__ );
    }
 
+   (void) visual;
    functions->GetString         = tdfxDDGetString;
-   functions->BeginQuery        = tdfxBeginQuery;
-   functions->EndQuery          = tdfxEndQuery;
-
-   /* Accelerated paths
-    */
-   if ( VISUAL_EQUALS_RGBA(visual, 8, 8, 8, 8) )
-   {
-      functions->DrawPixels	= tdfx_drawpixels_R8G8B8A8;
-      functions->ReadPixels	= tdfx_readpixels_R8G8B8A8;
-   }
-   else if ( VISUAL_EQUALS_RGBA(visual, 5, 6, 5, 0) )
-   {
-      functions->ReadPixels	= tdfx_readpixels_R5G6B5;
-   }
 }
 
 
@@ -184,39 +105,25 @@ void tdfxDDInitDriverFuncs( const struct gl_config *visual,
  */
 
 void
-FX_grColorMaskv(struct gl_context *ctx, const GLboolean rgba[4])
-{
-   tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
-   LOCK_HARDWARE(fxMesa);
-   if (ctx->Visual.redBits == 8) {
-      /* 32bpp mode */
-      ASSERT( fxMesa->Glide.grColorMaskExt );
-      fxMesa->Glide.grColorMaskExt(rgba[RCOMP], rgba[GCOMP],
-                                   rgba[BCOMP], rgba[ACOMP]);
-   }
-   else {
-      /* 16 bpp mode */
-      /* we never have an alpha buffer */
-      fxMesa->Glide.grColorMask(rgba[RCOMP] || rgba[GCOMP] || rgba[BCOMP],
-                                GL_FALSE);
-   }
-   UNLOCK_HARDWARE(fxMesa);
-}
-
-void
 FX_grColorMaskv_NoLock(struct gl_context *ctx, const GLboolean rgba[4])
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
+
    if (ctx->Visual.redBits == 8) {
       /* 32bpp mode */
-      ASSERT( fxMesa->Glide.grColorMaskExt );
-      fxMesa->Glide.grColorMaskExt(rgba[RCOMP], rgba[GCOMP],
-                                   rgba[BCOMP], rgba[ACOMP]);
+      tdfx_grColorMaskExt(fxMesa, rgba[RCOMP], rgba[GCOMP],
+                          rgba[BCOMP], rgba[ACOMP]);
    }
    else {
       /* 16 bpp mode */
       /* we never have an alpha buffer */
-      fxMesa->Glide.grColorMask(rgba[RCOMP] || rgba[GCOMP] || rgba[BCOMP],
-                                GL_FALSE);
+      tdfx_grColorMask(fxMesa, rgba[RCOMP] || rgba[GCOMP] || rgba[BCOMP],
+                       GL_FALSE);
    }
+}
+
+void
+FX_grColorMaskv(struct gl_context *ctx, const GLboolean rgba[4])
+{
+   FX_grColorMaskv_NoLock(ctx, rgba);
 }

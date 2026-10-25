@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*-
  *
  * Copyright 2000 VA Linux Systems Inc., Fremont, California.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -37,63 +38,20 @@
 #ifndef _TDFX_TEX_H_
 #define _TDFX_TEX_H_
 
-
-#define tdfxDDIsCompressedFormatMacro(internalFormat) \
-    (((internalFormat) == GL_COMPRESSED_RGB_FXT1_3DFX) || \
-     ((internalFormat) == GL_COMPRESSED_RGBA_FXT1_3DFX))
-#define tdfxDDIsCompressedGlideFormatMacro(internalFormat) \
-    ((internalFormat) == GR_TEXFMT_ARGB_CMP_FXT1)
-
-
+#include "tdfx_context.h"
 
 extern void
-tdfxTexValidate(struct gl_context * ctx, struct gl_texture_object *tObj);
+tdfxTexGetInfo(const struct gl_context *ctx, int w, int h,
+               GrLOD_t *lodlevel, GrAspectRatio_t *aspectratio,
+               float *sscale, float *tscale,
+               int *wscale, int *hscale);
 
-
-#if 000 /* DEAD? */
-extern void
-fxDDTexUseGlobalPalette(struct gl_context * ctx, GLboolean state);
-#endif
+extern GrTextureFormat_t
+tdfxGlideFormat(mesa_format mesaFormat);
 
 extern GLboolean
-tdfxTestProxyTexImage(struct gl_context *ctx, GLenum target,
-                        GLint level, GLint internalFormat,
-                        GLenum format, GLenum type,
-                        GLint width, GLint height,
-                        GLint depth, GLint border);
-
-extern GLvoid *
-tdfxDDGetTexImage(struct gl_context * ctx, GLenum target, GLint level,
-                  const struct gl_texture_object *texObj,
-                  GLenum * formatOut, GLenum * typeOut,
-                  GLboolean * freeImageOut);
-
-extern void
-tdfxDDGetCompressedTexImage( struct gl_context *ctx, GLenum target,
-                             GLint lod, void *image,
-                             const struct gl_texture_object *texObj,
-                             struct gl_texture_image *texImage );
-
-extern GLint
-tdfxSpecificCompressedTexFormat(struct gl_context *ctx,
-                                  GLint internalFormat,
-                                  GLint numDimensions);
-
-extern GLint
-tdfxBaseCompressedTexFormat(struct gl_context *ctx,
-                              GLint internalFormat);
-
-extern GLboolean
-tdfxDDIsCompressedFormat(struct gl_context *ctx, GLint internalFormat);
-
-extern GLsizei
-tdfxDDCompressedImageSize(struct gl_context *ctx,
-                          GLenum intFormat,
-                          GLuint numDimensions,
-                          GLuint width,
-                          GLuint height,
-                          GLuint depth);
-
+tdfxTexValidate(struct gl_context *ctx, struct gl_texture_object *tObj,
+                GLuint unit);
 
 extern void
 tdfxInitTextureFuncs( struct dd_function_table *functions );
