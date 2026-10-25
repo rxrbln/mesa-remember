@@ -42,5 +42,13 @@ extern void r128DDInitSpanFuncs( struct gl_context *ctx );
 extern void r128InitRenderbufferFuncs( struct dd_function_table *functions );
 extern struct r128_renderbuffer *
 r128_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv );
+extern void r128DeleteRenderbuffer( struct gl_context *ctx,
+				    struct gl_renderbuffer *rb );
+
+#define R128_RB_CLASS 0x72313238	/* "r128" */
+
+/* r128_fbo.c */
+extern void r128InitFboFuncs( struct dd_function_table *functions );
+extern GLboolean r128UpdateTextureRenderbuffer( struct r128_renderbuffer *rrb );
 
 #endif

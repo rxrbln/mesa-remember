@@ -60,6 +60,8 @@ int r128_cmdbuf_add_bo(struct r128_cmdbuf *cb, struct r128_bo *bo,
                       uint32_t flags, bool texture);
 bool r128_cmdbuf_references(const struct r128_cmdbuf *cb,
                            const struct r128_bo *bo);
+uint32_t r128_cmdbuf_bo_flags(const struct r128_cmdbuf *cb,
+                             const struct r128_bo *bo);
 void r128_cmdbuf_extra_size(const struct r128_cmdbuf *cb,
                            struct r128_bo *const *bos, const bool *texture,
                            unsigned n, uint64_t *rt, uint64_t *tex);

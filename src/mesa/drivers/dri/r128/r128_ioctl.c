@@ -48,6 +48,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "r128_context.h"
 #include "r128_state.h"
 #include "r128_ioctl.h"
+#include "r128_span.h"
 #include "r128_tex.h"
 
 /* Share of video memory referenced by one submission */
@@ -58,7 +59,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #define R128_VBO_MIN_SIZE	(16 * 1024)
 #define R128_VBO_MAX		8	/* buffers, created with the context */
 
-static void
+void
 r128Submit( r128ContextPtr rmesa )
 {
    if (rmesa->cmdbuf.used == 0)
@@ -450,7 +451,7 @@ r128SurfaceOk( const struct r128_renderbuffer *rb )
    const GLuint pitch = rb->cpp ? rb->pitch / rb->cpp : 0;
 
    return rb->bo && (rb->cpp == 2 || rb->cpp == 4) &&
-	  pitch && pitch % 8 == 0 && pitch <= 8184;
+	  pitch && pitch % 8 == 0 && pitch <= 8184 && rb->offset % 32 == 0;
 }
 
 /**
@@ -482,11 +483,11 @@ r128Blit( r128ContextPtr rmesa,
 
    blit->src_bo = r128_cmdbuf_add_bo(&rmesa->cmdbuf, src->bo,
                                        R128_SUBMIT_BO_READ, false);
-   blit->src_offset = 0;
+   blit->src_offset = src->offset;
    blit->src_pitch = src->pitch / src->cpp;
    blit->dst_bo = r128_cmdbuf_add_bo(&rmesa->cmdbuf, dst->bo,
                                        R128_SUBMIT_BO_WRITE, false);
-   blit->dst_offset = 0;
+   blit->dst_offset = dst->offset;
    blit->dst_pitch = dst->pitch / dst->cpp;
    blit->format = r128RenderFormat(dst->cpp);
    blit->src_x = srcx;
@@ -523,7 +524,7 @@ r128ClearBuffer( r128ContextPtr rmesa, struct r128_renderbuffer *rb,
 
    clear->bo = r128_cmdbuf_add_bo(&rmesa->cmdbuf, rb->bo,
                                     R128_SUBMIT_BO_WRITE, false);
-   clear->offset = 0;
+   clear->offset = rb->offset;
    clear->pitch = rb->pitch / rb->cpp;
    clear->format = r128RenderFormat(rb->cpp);
    clear->x = x;
@@ -541,10 +542,45 @@ r128ClearBuffer( r128ContextPtr rmesa, struct r128_renderbuffer *rb,
  * Buffer clear
  */
 
+/* Clear value of a depth buffer, the 24-bit one holds the stencil bits in
+ * the top byte
+ */
+static GLuint
+r128DepthClearValue( struct gl_context *ctx, mesa_format format,
+		     GLuint *depth_mask )
+{
+   switch ( format ) {
+   case MESA_FORMAT_Z_UNORM16:
+      *depth_mask = 0xffff;
+      return (GLuint) (ctx->Depth.Clear * 0xffff);
+   case MESA_FORMAT_Z_UNORM32:
+      *depth_mask = 0xffffffff;
+      return (GLuint) (ctx->Depth.Clear * 0xffffffff);
+   default:
+      *depth_mask = 0x00ffffff;
+      return ((GLuint) (ctx->Depth.Clear * 0xffffff) & 0xffffff) |
+	     ((ctx->Stencil.Clear & 0xff) << 24);
+   }
+}
+
+/* Renderbuffer of an attachment the engine can access */
+static struct r128_renderbuffer *
+r128EngineBuffer( struct gl_renderbuffer *rb )
+{
+   struct r128_renderbuffer *rrb;
+
+   if ( !rb || rb->ClassID != R128_RB_CLASS )
+      return NULL;
+   rrb = r128_renderbuffer(rb);
+   r128UpdateTextureRenderbuffer( rrb );
+   return rrb;
+}
+
 static void r128DDClear( struct gl_context *ctx, GLbitfield mask )
 {
    r128ContextPtr rmesa = R128_CONTEXT( ctx );
    struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct r128_renderbuffer *drb, *srb;
    GLint cx, cy, cw, ch;
    GLuint i;
 
@@ -555,7 +591,7 @@ static void r128DDClear( struct gl_context *ctx, GLbitfield mask )
    r128PrepareRender( rmesa );
    FLUSH_BATCH( rmesa );
 
-   if (!_mesa_is_winsys_fbo(fb) || (rmesa->Fallback & R128_FALLBACK_DISABLE)) {
+   if (rmesa->Fallback & R128_FALLBACK_DISABLE) {
       _swrast_Clear( ctx, mask );
       return;
    }
@@ -567,64 +603,72 @@ static void r128DDClear( struct gl_context *ctx, GLbitfield mask )
    if (cw <= 0 || ch <= 0)
       return;
 
-   /* Flip top to bottom */
-   cy = fb->Height - cy - ch;
+   /* Window system buffers are stored top to bottom */
+   if (_mesa_is_winsys_fbo(fb))
+      cy = fb->Height - cy - ch;
 
    for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
       gl_buffer_index idx = fb->_ColorDrawBufferIndexes[i];
-      struct gl_renderbuffer *rb = fb->_ColorDrawBuffers[i];
       struct r128_renderbuffer *rrb;
       const GLfloat *c = ctx->Color.ClearColor.f;
       GLubyte ub[4], m[4];
       int j;
 
-      if (idx == BUFFER_NONE || !rb || !(mask & BITFIELD_BIT(idx)))
+      if (idx == BUFFER_NONE || !(mask & BITFIELD_BIT(idx)))
          continue;
 
-      rrb = r128_renderbuffer(rb);
+      rrb = r128EngineBuffer( fb->_ColorDrawBuffers[i] );
+      if (!rrb || !r128ColorFormat( rrb ))
+         continue;
+
       for (j = 0; j < 4; j++) {
          UNCLAMPED_FLOAT_TO_UBYTE(ub[j], c[j]);
          m[j] = GET_COLORMASK_BIT(ctx->Color.ColorMask, i, j) ? 0xff : 0;
       }
 
       if (r128ClearBuffer(rmesa, rrb, cx, cy, cw, ch,
-                            r128PackColor(rrb->cpp, ub[0], ub[1], ub[2], ub[3]),
-                            r128PackColor(rrb->cpp, m[0], m[1], m[2], m[3]))) {
+                          r128PackFormatColor(rrb->base.Base.Format, ub),
+                          r128PackFormatColor(rrb->base.Base.Format, m))) {
          mask &= ~BITFIELD_BIT(idx);
          if (idx == BUFFER_FRONT_LEFT)
             rmesa->front_buffer_dirty = GL_TRUE;
       }
    }
 
-   /* The 24-bit depth buffer holds the stencil bits in the top byte */
-   if ((mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL)) && rmesa->depth_rb) {
-      struct r128_renderbuffer *drb = rmesa->depth_rb;
-      const GLboolean hwStencil = drb->cpp == 4 && fb->Visual.stencilBits;
-      GLuint value, wmask = 0;
+   drb = (mask & BUFFER_BIT_DEPTH) ?
+         r128EngineBuffer( fb->Attachment[BUFFER_DEPTH].Renderbuffer ) : NULL;
+   srb = (mask & BUFFER_BIT_STENCIL) ?
+         r128EngineBuffer( fb->Attachment[BUFFER_STENCIL].Renderbuffer ) : NULL;
 
-      if (drb->cpp == 2) {
-         value = (GLuint) (ctx->Depth.Clear * 0xffff);
-         if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask)
-            wmask = 0xffff;
-      } else if (drb->base.Base.Format == MESA_FORMAT_Z_UNORM32) {
-         value = (GLuint) (ctx->Depth.Clear * 0xffffffff);
-         if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask)
-            wmask = 0xffffffff;
-      } else {
-         value = ((GLuint) (ctx->Depth.Clear * 0xffffff) & 0xffffff) |
-                 ((ctx->Stencil.Clear & 0xff) << 24);
-         if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask)
-            wmask |= 0x00ffffff;
-         if ((mask & BUFFER_BIT_STENCIL) && hwStencil)
-            wmask |= (ctx->Stencil.WriteMask[0] & 0xff) << 24;
-      }
+   /* Stencil bits are only in the 24-bit depth buffer */
+   if (srb && srb->base.Base.Format != MESA_FORMAT_Z24_UNORM_S8_UINT)
+      srb = NULL;
+
+   if (drb) {
+      GLuint depth_mask, wmask = 0;
+      const GLuint value = r128DepthClearValue( ctx, drb->base.Base.Format,
+                                                &depth_mask );
+
+      if (ctx->Depth.Mask)
+         wmask = depth_mask;
+      if (srb == drb)
+         wmask |= (ctx->Stencil.WriteMask[0] & 0xff) << 24;
 
       if (!wmask ||
           r128ClearBuffer(rmesa, drb, cx, cy, cw, ch, value, wmask)) {
          mask &= ~BUFFER_BIT_DEPTH;
-         if (hwStencil)
+         if (srb == drb)
             mask &= ~BUFFER_BIT_STENCIL;
       }
+   }
+
+   if ((mask & BUFFER_BIT_STENCIL) && srb && srb != drb) {
+      const GLuint wmask = (ctx->Stencil.WriteMask[0] & 0xff) << 24;
+
+      if (!wmask ||
+          r128ClearBuffer(rmesa, srb, cx, cy, cw, ch,
+                          (ctx->Stencil.Clear & 0xff) << 24, wmask))
+         mask &= ~BUFFER_BIT_STENCIL;
    }
 
    if (mask)
@@ -682,10 +726,10 @@ r128TryCopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
    struct gl_framebuffer *fb = ctx->DrawBuffer;
    struct gl_framebuffer *read_fb = ctx->ReadBuffer;
    struct r128_renderbuffer *src, *dst;
-   GLint orig_dstx, orig_dsty, orig_srcx, orig_srcy;
+   GLint orig_dstx, orig_dsty, orig_srcx, orig_srcy, sy, dy, i;
+   GLboolean reverse;
 
    if (type != GL_COLOR ||
-       !_mesa_is_winsys_fbo(fb) || !_mesa_is_winsys_fbo(read_fb) ||
        fb->_NumColorDrawBuffers != 1 || !fb->_ColorDrawBuffers[0] ||
        !read_fb->_ColorReadBuffer ||
        ctx->_ImageTransferState ||
@@ -697,9 +741,10 @@ r128TryCopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
        ctx->Pixel.ZoomX != 1.0F || ctx->Pixel.ZoomY != 1.0F)
       return GL_FALSE;
 
-   dst = r128_renderbuffer(fb->_ColorDrawBuffers[0]);
-   src = r128_renderbuffer(read_fb->_ColorReadBuffer);
-   if (!src->bo || !dst->bo)
+   dst = r128EngineBuffer( fb->_ColorDrawBuffers[0] );
+   src = r128EngineBuffer( read_fb->_ColorReadBuffer );
+   if (!src || !dst || !src->bo || !dst->bo ||
+       src->base.Base.Format != dst->base.Base.Format)
       return GL_FALSE;
 
    r128PrepareRender( rmesa );
@@ -723,10 +768,23 @@ r128TryCopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
    dstx += srcx - orig_srcx;
    dsty += srcy - orig_srcy;
 
-   /* Window system buffers are stored top to bottom */
-   if (!r128Blit( rmesa, src, srcx, read_fb->Height - srcy - height,
-                    dst, dstx, fb->Height - dsty - height, width, height ))
-      return GL_FALSE;
+   /* Window system buffers are stored top to bottom, the rows are copied
+    * one by one between buffers of opposite orientation; after a failure
+    * swrast copies all rows again
+    */
+   sy = _mesa_is_winsys_fbo(read_fb) ? read_fb->Height - srcy - height : srcy;
+   dy = _mesa_is_winsys_fbo(fb) ? fb->Height - dsty - height : dsty;
+   reverse = _mesa_is_winsys_fbo(read_fb) != _mesa_is_winsys_fbo(fb);
+
+   if (!reverse) {
+      if (!r128Blit( rmesa, src, srcx, sy, dst, dstx, dy, width, height ))
+         return GL_FALSE;
+   } else {
+      for (i = 0; i < height; i++)
+         if (!r128Blit( rmesa, src, srcx, sy + i,
+                        dst, dstx, dy + height - 1 - i, width, 1 ))
+            return GL_FALSE;
+   }
 
    if (_mesa_is_front_buffer_drawing(fb))
       rmesa->front_buffer_dirty = GL_TRUE;

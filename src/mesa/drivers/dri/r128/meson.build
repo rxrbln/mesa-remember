@@ -19,6 +19,8 @@
 # SOFTWARE.
 
 files_r128 = files(
+  'r128_blit.c',
+  'r128_blit.h',
   'r128_bo.c',
   'r128_bo.h',
   'r128_cmdbuf.c',
@@ -27,6 +29,7 @@ files_r128 = files(
   'r128_context.h',
   'r128_dd.c',
   'r128_dd.h',
+  'r128_fbo.c',
   'r128_ioctl.c',
   'r128_ioctl.h',
   'r128_reg.h',

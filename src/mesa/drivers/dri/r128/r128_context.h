@@ -169,15 +169,14 @@ typedef struct {
    GLuint tex_border_color;
 } r128_texture_regs_t;
 
-/* The mip levels are stored linear with a pitch of their width, 32 byte
- * aligned, in one buffer object per texture.
- */
+struct r128_mipmap_tree;
+
+/* The levels in use are in one mipmap tree, see r128_tex.h */
 struct r128_tex_obj {
    struct gl_texture_object base;
 
-   struct r128_bo *bo;
-   GLuint totalSize;
-   GLboolean dirty;		/* system memory images changed */
+   struct r128_mipmap_tree *mt;	/* tree new images go to */
+   struct r128_bo *bo;		/* buffer of the validated levels */
 
    GLint firstLevel, lastLevel;
    GLuint offsets[R128_MAX_TEXTURE_LEVELS];
@@ -201,6 +200,8 @@ struct r128_renderbuffer {
    struct r128_bo *bo;
    unsigned int cpp;
    unsigned int pitch;		/* bytes */
+   unsigned int offset;		/* bytes, of a texture level */
+   unsigned int layer;		/* slice of a texture image */
    __DRIdrawable *dPriv;
 
    /* Byte order conversion staging of a mapping, see r128_swap.h */
@@ -308,10 +309,12 @@ struct r128_context {
    struct r128_bo *vb_bo;
    unsigned vb_offset;
 
-   /* Current render target and scissor
+   /* Current render target and scissor, user framebuffers are stored
+    * bottom to top
     */
    struct r128_renderbuffer *draw_rb;
    struct r128_renderbuffer *depth_rb;
+   GLboolean draw_y_up;
    struct drm_r128_pkt_clip clip;
    GLboolean front_buffer_dirty;
 

@@ -47,5 +47,8 @@ extern void r128UpdateDrawBuffer( struct gl_context *ctx );
 extern void r128CalcViewport( struct gl_context *ctx );
 
 extern GLboolean r128EmitHwState( r128ContextPtr rmesa, unsigned ndw );
+extern GLuint r128ColorFormat( const struct r128_renderbuffer *rb );
+extern void r128ReferenceRenderbuffer( struct r128_renderbuffer **ptr,
+				       struct r128_renderbuffer *rb );
 
 #endif

@@ -155,6 +155,18 @@ r128_cmdbuf_references(const struct r128_cmdbuf *cb, const struct r128_bo *bo)
    return false;
 }
 
+/* Submission flags of bo in the batch, 0 if it is not referenced. */
+uint32_t
+r128_cmdbuf_bo_flags(const struct r128_cmdbuf *cb, const struct r128_bo *bo)
+{
+   unsigned i;
+
+   for (i = 0; i < cb->nr_bos; i++)
+      if (cb->bos[i] == bo)
+         return cb->bo_list[i].flags;
+   return 0;
+}
+
 /* Sizes the given buffers would add to the batch. */
 void
 r128_cmdbuf_extra_size(const struct r128_cmdbuf *cb,

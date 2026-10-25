@@ -38,9 +38,61 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #include "r128_context.h"
 
+/* Mip levels of one size chain in a buffer object, linear with a pitch of
+ * their width and 32 byte aligned, the layout the texture unit reads.
+ */
+struct r128_mipmap_tree {
+   int refcount;
+   struct r128_bo *bo;
+   mesa_format format;
+   GLuint cpp;
+   GLuint firstLevel, lastLevel;
+   GLuint width0, height0;		/* of firstLevel */
+   GLuint offsets[MAX_TEXTURE_LEVELS];	/* bytes, by GL level */
+};
+
+/* Images of hardware texture formats live in a mipmap tree, which is the
+ * only copy of their texels; other images use swrast memory.
+ */
+struct r128_tex_image {
+   struct swrast_texture_image base;
+   struct r128_mipmap_tree *mt;
+
+   /* Mapping, see r128MapTexImage() */
+   GLuint map_count;
+   GLbitfield map_mode;
+   GLubyte *map_buffer;			/* host byte order copy */
+   GLuint map_start, map_size;		/* bytes of the level it holds */
+};
+
+static inline struct r128_tex_image *
+r128_tex_image( struct gl_texture_image *image )
+{
+   return (struct r128_tex_image *) image;
+}
+
+static inline GLuint
+r128_mt_width( const struct r128_mipmap_tree *mt, GLuint level )
+{
+   return MAX2( mt->width0 >> (level - mt->firstLevel), 1 );
+}
+
+static inline GLuint
+r128_mt_height( const struct r128_mipmap_tree *mt, GLuint level )
+{
+   return MAX2( mt->height0 >> (level - mt->firstLevel), 1 );
+}
+
+/* Row pitch of a level in bytes */
+static inline GLuint
+r128_mt_pitch( const struct r128_mipmap_tree *mt, GLuint level )
+{
+   return r128_mt_width( mt, level ) * mt->cpp;
+}
+
 extern void r128UpdateTextureState( struct gl_context *ctx );
 
-extern int r128UploadTexImages( r128ContextPtr rmesa, r128TexObjPtr t );
+extern uint32_t r128TexFormat( mesa_format format );
 
 extern void r128DestroyTexObj( r128ContextPtr rmesa, r128TexObjPtr t );
 
@@ -48,6 +100,22 @@ extern void r128SetTexSampler( r128TexObjPtr t,
 			       const struct gl_sampler_object *samp );
 
 extern void r128InitTextureFuncs( struct dd_function_table *functions );
+
+extern void r128_mt_reference( struct r128_mipmap_tree **dst,
+			       struct r128_mipmap_tree *src );
+extern GLboolean r128TexImageHwStorage( const struct gl_texture_image *image );
+extern GLboolean r128AllocTexImage( r128ContextPtr rmesa,
+				    struct r128_tex_image *img );
+extern void r128FreeTexImage( struct r128_tex_image *img );
+extern GLboolean r128ValidateTexStorage( r128ContextPtr rmesa,
+					 r128TexObjPtr t, GLint firstLevel,
+					 GLint numLevels );
+extern void r128MapTexImage( r128ContextPtr rmesa, struct r128_tex_image *img,
+			     GLuint x, GLuint y, GLuint w, GLuint h,
+			     GLbitfield mode, GLubyte **map, GLint *stride );
+extern void r128UnmapTexImage( r128ContextPtr rmesa,
+			       struct r128_tex_image *img );
+extern void r128MapBoundTextures( struct gl_context *ctx );
 
 
 /* ================================================================
@@ -72,6 +140,20 @@ extern void r128InitTextureFuncs( struct dd_function_table *functions );
 
 #define R128PACKCOLOR4444( r, g, b, a )					\
    ((((a) & 0xf0) << 8) | (((r) & 0xf0) << 4) | ((g) & 0xf0) | ((b) >> 4))
+
+/* Clear value or write mask of a render target format */
+static inline uint32_t r128PackFormatColor( mesa_format format,
+					    const GLubyte c[4] )
+{
+   switch ( format ) {
+   case MESA_FORMAT_B5G6R5_UNORM:
+      return R128PACKCOLOR565( c[0], c[1], c[2] );
+   case MESA_FORMAT_B2G3R3_UNORM:
+      return R128PACKCOLOR332( c[0], c[1], c[2] );
+   default:
+      return R128PACKCOLOR8888( c[0], c[1], c[2], c[3] );
+   }
+}
 
 static inline uint32_t r128PackColor( GLuint cpp,
                                       GLubyte r, GLubyte g,

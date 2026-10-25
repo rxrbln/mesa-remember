@@ -40,6 +40,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "r128_context.h"
 #include "r128_state.h"
 #include "r128_ioctl.h"
+#include "r128_span.h"
 #include "r128_tris.h"
 #include "r128_tex.h"
 
@@ -49,6 +50,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "main/macros.h"
 #include "main/framebuffer.h"
 #include "main/fbobject.h"
+#include "main/renderbuffer.h"
 #include "main/state.h"
 #include "main/viewport.h"
 #include "swrast/swrast.h"
@@ -449,8 +451,10 @@ static void r128UpdateZMode( struct gl_context *ctx )
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
    GLuint z = rmesa->setup.z_sten_cntl_c;
    GLuint t = rmesa->setup.tex_cntl_c;
+   /* A stencil only buffer has no depth to test or write */
+   const GLboolean depth = ctx->DrawBuffer->Visual.depthBits > 0;
 
-   if ( ctx->Depth.Test ) {
+   if ( ctx->Depth.Test && depth ) {
       z &= ~R128_Z_TEST_MASK;
 
       switch ( ctx->Depth.Func ) {
@@ -485,7 +489,7 @@ static void r128UpdateZMode( struct gl_context *ctx )
       t &= ~R128_Z_ENABLE;
    }
 
-   if ( ctx->Depth.Mask ) {
+   if ( ctx->Depth.Mask && depth ) {
       t |=  R128_Z_WRITE_ENABLE;
    } else {
       t &= ~R128_Z_WRITE_ENABLE;
@@ -636,10 +640,11 @@ static void r128UpdateClipping( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
    const struct gl_framebuffer *fb = ctx->DrawBuffer;
+   const GLboolean flip = _mesa_is_winsys_fbo(fb);
    int x1 = fb->_Xmin;
    int x2 = fb->_Xmax;
-   int y1 = fb->Height - fb->_Ymax;
-   int y2 = fb->Height - fb->_Ymin;
+   int y1 = flip ? fb->Height - fb->_Ymax : fb->_Ymin;
+   int y2 = flip ? fb->Height - fb->_Ymin : fb->_Ymax;
 
    rmesa->clip.x1 = MAX2(x1, 0);
    rmesa->clip.y1 = MAX2(y1, 0);
@@ -669,14 +674,11 @@ static void r128UpdateCull( struct gl_context *ctx )
 
    f &= ~R128_FRONT_DIR_MASK;
 
-   switch ( ctx->Polygon.FrontFace ) {
-   case GL_CW:
+   /* The winding reverses without the window system y flip */
+   if ( (ctx->Polygon.FrontFace == GL_CW) != rmesa->draw_y_up )
       f |= R128_FRONT_DIR_CW;
-      break;
-   case GL_CCW:
+   else
       f |= R128_FRONT_DIR_CCW;
-      break;
-   }
 
    f |= R128_BACKFACE_SOLID | R128_FRONTFACE_SOLID;
 
@@ -849,8 +851,13 @@ void r128CalcViewport( struct gl_context *ctx )
     */
    m[MAT_SX] =   scale[0];
    m[MAT_TX] =   translate[0] + SUBPIXEL_X;
-   m[MAT_SY] = - scale[1];
-   m[MAT_TY] = - translate[1] + ctx->DrawBuffer->Height + SUBPIXEL_Y;
+   if ( _mesa_is_winsys_fbo(ctx->DrawBuffer) ) {
+      m[MAT_SY] = - scale[1];
+      m[MAT_TY] = - translate[1] + ctx->DrawBuffer->Height + SUBPIXEL_Y;
+   } else {
+      m[MAT_SY] =   scale[1];
+      m[MAT_TY] =   translate[1] + SUBPIXEL_Y;
+   }
    m[MAT_SZ] =   scale[2];
    m[MAT_TZ] =   translate[2];
 }
@@ -882,14 +889,92 @@ static void r128DDLogicOpCode( struct gl_context *ctx,
    }
 }
 
+/* Color datatype of a render target, 0 if the engine does not draw to it */
+GLuint r128ColorFormat( const struct r128_renderbuffer *rb )
+{
+   switch ( rb->base.Base.Format ) {
+   case MESA_FORMAT_B5G6R5_UNORM:
+      return R128_DATATYPE_RGB565;
+   case MESA_FORMAT_B8G8R8A8_UNORM:
+   case MESA_FORMAT_B8G8R8X8_UNORM:
+      return R128_DATATYPE_ARGB8888;
+   default:
+      return 0;
+   }
+}
+
+/* Z_PIX_WIDTH of a depth buffer format */
+static GLboolean r128DepthFormat( const struct r128_renderbuffer *rb,
+				  GLuint *width )
+{
+   switch ( rb->base.Base.Format ) {
+   case MESA_FORMAT_Z_UNORM16:
+      *width = R128_Z_PIX_WIDTH_16;
+      return GL_TRUE;
+   case MESA_FORMAT_Z24_UNORM_S8_UINT:
+   case MESA_FORMAT_Z24_UNORM_X8_UINT:
+      *width = R128_Z_PIX_WIDTH_24;
+      return GL_TRUE;
+   case MESA_FORMAT_Z_UNORM32:
+      *width = R128_Z_PIX_WIDTH_32;
+      return GL_TRUE;
+   default:
+      return GL_FALSE;
+   }
+}
+
 /* Surfaces the kernel accepts as render target, see drm_r128_pkt_context */
-static GLboolean r128RenderTargetOk( const struct r128_renderbuffer *rb )
+static GLboolean r128SurfaceAddressable( const struct r128_renderbuffer *rb,
+					 GLuint width )
 {
    const GLuint pitch = rb->cpp ? rb->pitch / rb->cpp : 0;
 
-   return rb->bo && (rb->cpp == 2 || rb->cpp == 4) && pitch &&
-	  pitch % 8 == 0 && pitch <= 8184 &&
-	  rb->base.Base.Width <= pitch && rb->base.Base.Height <= 8191;
+   return rb->base.Base.ClassID == R128_RB_CLASS && rb->bo &&
+	  (rb->cpp == 2 || rb->cpp == 4) && pitch && pitch % 8 == 0 &&
+	  pitch <= 8184 && rb->offset % 32 == 0 &&
+	  width <= pitch && rb->base.Base.Height <= 8191;
+}
+
+static GLboolean r128RenderTargetOk( const struct r128_renderbuffer *rb )
+{
+   return r128SurfaceAddressable( rb, rb->base.Base.Width ) &&
+	  r128ColorFormat( rb );
+}
+
+/* The depth and stencil attachment of user framebuffers have to be one
+ * buffer, the stencil bits are part of the 24-bit depth buffer
+ */
+static struct r128_renderbuffer *
+r128GetDepthBuffer( struct gl_framebuffer *fb )
+{
+   struct gl_renderbuffer *depth = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
+   struct gl_renderbuffer *stencil =
+      fb->Attachment[BUFFER_STENCIL].Renderbuffer;
+
+   if ( _mesa_is_winsys_fbo(fb) )
+      return fb->Visual.depthBits ?
+	     ((struct r128_framebuffer *) fb)->depth_rb : NULL;
+   if ( depth && stencil && depth != stencil )
+      return NULL;
+   if ( !depth )
+      depth = stencil;
+   if ( !depth || depth->ClassID != R128_RB_CLASS )
+      return NULL;
+   return r128_renderbuffer(depth);
+}
+
+static void r128DDPolygonStipple( struct gl_context *ctx, const GLubyte *mask );
+
+/* The render targets are referenced, queued vertices are flushed to them
+ * after framebuffer objects and renderbuffers got deleted
+ */
+void r128ReferenceRenderbuffer( struct r128_renderbuffer **ptr,
+				struct r128_renderbuffer *rb )
+{
+   struct gl_renderbuffer *old = *ptr ? &(*ptr)->base.Base : NULL;
+
+   _mesa_reference_renderbuffer( &old, rb ? &rb->base.Base : NULL );
+   *ptr = rb;
 }
 
 /* Select the render target, falling back to software for buffers the
@@ -899,20 +984,31 @@ void r128UpdateDrawBuffer( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
    struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct gl_renderbuffer *crb = fb->_ColorDrawBuffers[0];
    struct r128_renderbuffer *rb = NULL;
    struct r128_renderbuffer *drb = NULL;
+   const GLboolean y_up = !_mesa_is_winsys_fbo(fb);
    GLboolean fallback = GL_FALSE;
+   GLuint zwidth;
 
    FLUSH_BATCH( rmesa );
 
-   if (!_mesa_is_winsys_fbo(fb) || fb->_NumColorDrawBuffers != 1) {
-      /* GL_NONE or GL_FRONT_AND_BACK or user framebuffer objects */
+   if (fb->_NumColorDrawBuffers != 1 || !crb) {
+      /* GL_NONE or GL_FRONT_AND_BACK */
       fallback = GL_TRUE;
+   } else if (y_up) {
+      if (crb->ClassID == R128_RB_CLASS) {
+	 rb = r128_renderbuffer(crb);
+	 if (r128UpdateTextureRenderbuffer( rb ))
+	    rmesa->dirty |= R128_UPLOAD_ALL;
+      } else {
+	 fallback = GL_TRUE;
+      }
    } else {
       switch ( fb->_ColorDrawBufferIndexes[0] ) {
       case BUFFER_FRONT_LEFT:
       case BUFFER_BACK_LEFT:
-	 rb = r128_renderbuffer(fb->_ColorDrawBuffers[0]);
+	 rb = r128_renderbuffer(crb);
 	 break;
       default:
 	 fallback = GL_TRUE;
@@ -923,11 +1019,12 @@ void r128UpdateDrawBuffer( struct gl_context *ctx )
    if (rb && !r128RenderTargetOk( rb ))
       fallback = GL_TRUE;
 
-   if (rb && !fallback && fb->Visual.depthBits) {
-      drb = ((struct r128_framebuffer *) fb)->depth_rb;
-      if (!drb || !drb->bo ||
-	  rb->base.Base.Width > drb->pitch / drb->cpp ||
-	  drb->pitch / drb->cpp > 8184)
+   if (rb && !fallback &&
+       (fb->Visual.depthBits || (y_up && fb->Visual.stencilBits))) {
+      drb = r128GetDepthBuffer( fb );
+      if (!drb || !r128SurfaceAddressable( drb, rb->base.Base.Width ) ||
+	  drb->base.Base.Height < rb->base.Base.Height ||
+	  !r128DepthFormat( drb, &zwidth ))
 	 fallback = GL_TRUE;
    }
 
@@ -939,11 +1036,28 @@ void r128UpdateDrawBuffer( struct gl_context *ctx )
    if (rb != rmesa->draw_rb || drb != rmesa->depth_rb)
       rmesa->dirty |= R128_UPLOAD_ALL;
 
-   rmesa->draw_rb = rb;
-   rmesa->depth_rb = drb;
+   r128ReferenceRenderbuffer( &rmesa->draw_rb, rb );
+   r128ReferenceRenderbuffer( &rmesa->depth_rb, drb );
 
-   /* Color masks and stencil depend on the buffers */
-   rmesa->new_state |= R128_NEW_MASKS | R128_NEW_STENCIL;
+   if (drb) {
+      GLuint z = (rmesa->setup.z_sten_cntl_c & ~R128_Z_PIX_WIDTH_MASK) |
+		 zwidth;
+
+      if (rmesa->setup.z_sten_cntl_c != z) {
+	 rmesa->setup.z_sten_cntl_c = z;
+	 rmesa->dirty |= R128_UPLOAD_CONTEXT;
+      }
+   }
+
+   /* Winding and stipple rows follow the y orientation */
+   if (rmesa->draw_y_up != y_up) {
+      rmesa->draw_y_up = y_up;
+      rmesa->new_state |= R128_NEW_CULL;
+      r128DDPolygonStipple( ctx, NULL );
+   }
+
+   /* Color masks, depth and stencil depend on the buffers */
+   rmesa->new_state |= R128_NEW_MASKS | R128_NEW_STENCIL | R128_NEW_DEPTH;
 
    r128UpdateClipping( ctx );
    r128CalcViewport( ctx );
@@ -977,6 +1091,7 @@ static void r128DDReadBuffer( struct gl_context *ctx, GLenum mode )
  * Polygon stipple
  */
 
+/* The rows unpacked by Mesa, in the order of the render target */
 static void r128DDPolygonStipple( struct gl_context *ctx, const GLubyte *mask )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
@@ -984,12 +1099,8 @@ static void r128DDPolygonStipple( struct gl_context *ctx, const GLubyte *mask )
 
    FLUSH_BATCH( rmesa );
 
-   for (i = 0; i < 32; i++) {
-      rmesa->stipple[31 - i] = ((mask[i*4+0] << 24) |
-				(mask[i*4+1] << 16) |
-				(mask[i*4+2] << 8)  |
-				(mask[i*4+3]));
-   }
+   for (i = 0; i < 32; i++)
+      rmesa->stipple[rmesa->draw_y_up ? i : 31 - i] = ctx->PolygonStipple[i];
 
    rmesa->dirty |= R128_UPLOAD_STIPPLE;
 }
@@ -1178,6 +1289,13 @@ GLboolean r128EmitHwState( r128ContextPtr rmesa, unsigned ndw )
    bool tex[4];
    unsigned nr_bos = 0, extra, i;
 
+   /* Rendered texture levels may have moved to another buffer object */
+   if (r128UpdateTextureRenderbuffer( rb )) {
+      rmesa->dirty |= R128_UPLOAD_ALL;
+      if (!rb->bo)
+	 return GL_FALSE;
+   }
+
    for (i = 0; i < 2; i++) {
       t[i] = (rmesa->setup.tex_cntl_c &
 	      (i ? R128_SEC_TEXMAP_ENABLE : R128_TEXMAP_ENABLE)) ?
@@ -1196,6 +1314,16 @@ GLboolean r128EmitHwState( r128ContextPtr rmesa, unsigned ndw )
       if (t[i]) {
 	 tex[nr_bos] = true;
 	 bos[nr_bos++] = t[i]->bo;
+      }
+   }
+
+   /* The texture unit only sees engine writes of earlier submissions */
+   for (i = 0; i < 2; i++) {
+      if (t[i] && (rmesa->dirty & (R128_UPLOAD_TEX0 << i)) &&
+	  (r128_cmdbuf_bo_flags( &rmesa->cmdbuf, t[i]->bo ) &
+	   R128_SUBMIT_BO_WRITE)) {
+	 r128Submit( rmesa );
+	 break;
       }
    }
 
@@ -1229,19 +1357,20 @@ GLboolean r128EmitHwState( r128ContextPtr rmesa, unsigned ndw )
       c->color_bo = r128_cmdbuf_add_bo( &rmesa->cmdbuf, rb->bo,
 					R128_SUBMIT_BO_READ |
 					R128_SUBMIT_BO_WRITE, false );
-      c->color_offset = 0;
+      c->color_offset = rb->offset;
       c->color_pitch = rb->pitch / rb->cpp;
-      c->color_format = r128RenderFormat( rb->cpp );
+      c->color_format = r128ColorFormat( rb );
       if (drb) {
 	 c->depth_bo = r128_cmdbuf_add_bo( &rmesa->cmdbuf, drb->bo,
 					   R128_SUBMIT_BO_READ |
 					   R128_SUBMIT_BO_WRITE, false );
+	 c->depth_offset = drb->offset;
 	 c->depth_pitch = drb->pitch / drb->cpp;
       } else {
 	 c->depth_bo = R128_NO_BO;
+	 c->depth_offset = 0;
 	 c->depth_pitch = 0;
       }
-      c->depth_offset = 0;
       c->width = rb->base.Base.Width;
       c->height = rb->base.Base.Height;
       c->dp_gui_master_cntl_c = rmesa->setup.dp_gui_master_cntl_c;

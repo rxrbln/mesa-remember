@@ -141,6 +141,7 @@ GLboolean r128CreateContext( gl_api api,
    r128InitIoctlFuncs( &functions );
    r128InitTextureFuncs( &functions );
    r128InitRenderbufferFuncs( &functions );
+   r128InitFboFuncs( &functions );
 
    /* Allocate the Mesa context */
    if (sharedContextPrivate)
@@ -297,6 +298,8 @@ void r128DestroyContext( __DRIcontext *driContextPriv  )
    ctx = &rmesa->glCtx;
 
    r128FlushCmdBuf( rmesa );
+   r128ReferenceRenderbuffer( &rmesa->draw_rb, NULL );
+   r128ReferenceRenderbuffer( &rmesa->depth_rb, NULL );
 
    _mesa_meta_free( ctx );
 

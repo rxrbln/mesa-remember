@@ -44,7 +44,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "r128_tex.h"
 
 /* Datatype of a texture format, 0 if the hardware can not texture from it */
-static uint32_t r128TexFormat( mesa_format format )
+uint32_t r128TexFormat( mesa_format format )
 {
    switch ( format ) {
    case MESA_FORMAT_B8G8R8A8_UNORM:	return R128_TEX_DATATYPE_ARGB8888;
@@ -64,9 +64,9 @@ static GLboolean r128IsMipmapFilter( GLenum minf )
 }
 
 /**
- * Compute the mipmap layout and the image dependent register state, and
- * bring the buffer object up to date.  There is no LOD clamping, the LOD
- * range selects the levels loaded like the DRI1 driver did.
+ * Compute the image dependent register state and gather the levels in one
+ * buffer object.  There is no LOD clamping, the LOD range selects the
+ * levels loaded like the DRI1 driver did.
  */
 static GLboolean r128SetTexImages( r128ContextPtr rmesa,
 				   struct gl_texture_object *tObj,
@@ -76,7 +76,6 @@ static GLboolean r128SetTexImages( r128ContextPtr rmesa,
    struct gl_texture_image *baseImage;
    GLint log2Pitch, log2Height, log2Size, log2MinSize;
    GLint firstLevel, lastLevel, numLevels, i;
-   GLuint totalSize;
 
    if ( R128_DEBUG & DEBUG_VERBOSE_API )
       fprintf( stderr, "%s( %p )\n", __func__, (void *) tObj );
@@ -109,7 +108,6 @@ static GLboolean r128SetTexImages( r128ContextPtr rmesa,
    log2MinSize = log2Size;
 
    numLevels = MIN2( lastLevel - firstLevel + 1, R128_MAX_TEXTURE_LEVELS );
-   totalSize = 0;
    for ( i = 0 ; i < numLevels ; i++ ) {
       const struct gl_texture_image *texImage =
 	 tObj->Image[0][i + firstLevel];
@@ -118,24 +116,13 @@ static GLboolean r128SetTexImages( r128ContextPtr rmesa,
 	 break;
 
       log2MinSize = texImage->MaxNumLevels - 1;
-      t->offsets[i] = totalSize;
-
-      /* Offsets must be 32-byte aligned */
-      totalSize += _mesa_format_row_stride( texImage->TexFormat,
-					    texImage->Width ) *
-		   texImage->Height;
-      totalSize = (totalSize + 31) & ~31;
    }
    numLevels = i;
 
-   /* A changed layout needs a new upload */
-   if ( t->firstLevel != firstLevel ||
-	t->lastLevel != firstLevel + numLevels - 1 ||
-	t->totalSize != totalSize )
-      t->dirty = GL_TRUE;
+   if ( !r128ValidateTexStorage( rmesa, t, firstLevel, numLevels ) )
+      return GL_FALSE;
    t->firstLevel = firstLevel;
    t->lastLevel = firstLevel + numLevels - 1;
-   t->totalSize = totalSize;
 
    t->setup.tex_cntl &= ~(R128_TEX_DATATYPE_MASK | R128_MIP_MAP_DISABLE);
    t->setup.tex_cntl |= t->textureFormat;
@@ -147,7 +134,7 @@ static GLboolean r128SetTexImages( r128ContextPtr rmesa,
 			      (log2Height  << R128_TEX_HEIGHT_SHIFT) |
 			      (log2MinSize << R128_TEX_MIN_SIZE_SHIFT));
 
-   return r128UploadTexImages( rmesa, t ) == 0;
+   return GL_TRUE;
 }
 
 

@@ -40,7 +40,13 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "main/formats.h"
 #include "main/macros.h"
 #include "main/mtypes.h"
+#include "swrast/s_context.h"
+#include "swrast/swrast.h"
+#include "util/u_atomic.h"
+#include "util/u_math.h"
+#include "util/u_memory.h"
 
+#include "r128_blit.h"
 #include "r128_context.h"
 #include "r128_ioctl.h"
 #include "r128_tex.h"
@@ -62,107 +68,425 @@ void r128DestroyTexObj( r128ContextPtr rmesa, r128TexObjPtr t )
 
    /* Pending submissions hold their own reference */
    r128_bo_reference( &t->bo, NULL );
+   r128_mt_reference( &t->mt, NULL );
 }
 
 
-/* Copy one mip level from the system memory image, rows are stored with a
- * pitch of their width.
+/* ================================================================
+ * Mipmap trees
  */
-static void r128UploadLevel( r128ContextPtr rmesa, r128TexObjPtr t,
-			     GLubyte *map, GLint hwlevel )
+
+void r128_mt_reference( struct r128_mipmap_tree **dst,
+			struct r128_mipmap_tree *src )
 {
-   struct gl_context *ctx = &rmesa->glCtx;
-   const int level = hwlevel + t->firstLevel;
-   struct gl_texture_image *texImage = t->base.Image[0][level];
-   GLubyte *src, *dst, *tmp = NULL;
-   GLint srcStride, row, rowBytes;
-   unsigned elem, swap;
+   if ( src )
+      p_atomic_inc( &src->refcount );
+   if ( *dst && p_atomic_dec_zero( &(*dst)->refcount ) ) {
+      r128_bo_unref( (*dst)->bo );
+      free( *dst );
+   }
+   *dst = src;
+}
 
-   if ( texImage == NULL )
-      return;
+static struct r128_mipmap_tree *
+r128_mt_create( r128ContextPtr rmesa, mesa_format format,
+		GLuint firstLevel, GLuint lastLevel,
+		GLuint width0, GLuint height0 )
+{
+   struct r128_mipmap_tree *mt = CALLOC_STRUCT( r128_mipmap_tree );
+   GLuint level, size = 0;
 
-   rowBytes = _mesa_format_row_stride( texImage->TexFormat, texImage->Width );
-   elem = r128_format_elem_size( texImage->TexFormat );
-   swap = rmesa->r128Screen->aperture_swap;
+   if ( !mt )
+      return NULL;
 
-   ctx->Driver.MapTextureImage( ctx, texImage, 0, 0, 0,
-				texImage->Width, texImage->Height,
-				GL_MAP_READ_BIT, &src, &srcStride );
-   if ( !src )
-      return;
+   mt->refcount = 1;
+   mt->format = format;
+   mt->cpp = _mesa_get_format_bytes( format );
+   mt->firstLevel = firstLevel;
+   mt->lastLevel = lastLevel;
+   mt->width0 = width0;
+   mt->height0 = height0;
 
-   dst = map + t->offsets[hwlevel];
-
-   /* Swap units may span rows, stage the level packed first */
-   if ( r128_swap_needed( elem, swap ) ) {
-      tmp = calloc( 1, ALIGN( rowBytes * texImage->Height, 4 ) );
-      if ( !tmp ) {
-	 ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
-	 return;
-      }
-      dst = tmp;
+   /* Levels take at least the 32 bytes the engine copies, see
+    * r128_mt_copy_level()
+    */
+   for ( level = firstLevel ; level <= lastLevel ; level++ ) {
+      mt->offsets[level] = size;
+      size += ALIGN( r128_mt_pitch( mt, level ) *
+		     r128_mt_height( mt, level ), 32 );
    }
 
-   for ( row = 0 ; row < (GLint) texImage->Height ; row++ ) {
-      memcpy( dst, src, rowBytes );
-      dst += rowBytes;
-      src += srcStride;
+   mt->bo = r128_bo_create( &rmesa->r128Screen->bom, ALIGN( size, 4096 ),
+			    R128_GEM_DOMAIN_VRAM );
+   if ( !mt->bo ) {
+      free( mt );
+      return NULL;
+   }
+   return mt;
+}
+
+/* Last level of the size chain down to 1x1 */
+static GLuint r128_mt_chain_last( GLuint firstLevel, GLuint width,
+				  GLuint height )
+{
+   return MIN2( firstLevel + util_logbase2( MAX2( width, height ) ),
+		MAX_TEXTURE_LEVELS - 1 );
+}
+
+static GLboolean r128_mt_fits( const struct r128_mipmap_tree *mt,
+			       const struct gl_texture_image *image )
+{
+   return mt->format == image->TexFormat &&
+	  image->Level >= mt->firstLevel && image->Level <= mt->lastLevel &&
+	  image->Width == r128_mt_width( mt, image->Level ) &&
+	  image->Height == r128_mt_height( mt, image->Level );
+}
+
+/* Whether image continues the size chain of mt outside of its levels,
+ * returns the first level and its size of the chain covering both.
+ */
+static GLboolean r128_mt_extends( const struct r128_mipmap_tree *mt,
+				  const struct gl_texture_image *image,
+				  GLuint *first, GLuint *width0,
+				  GLuint *height0 )
+{
+   const GLuint level = image->Level;
+
+   if ( mt->format != image->TexFormat ||
+	(level >= mt->firstLevel && level <= mt->lastLevel) )
+      return GL_FALSE;
+
+   if ( level > mt->lastLevel ) {
+      *first = mt->firstLevel;
+      *width0 = mt->width0;
+      *height0 = mt->height0;
+      return level <= r128_mt_chain_last( mt->firstLevel, mt->width0,
+					  mt->height0 ) &&
+	     image->Width == r128_mt_width( mt, level ) &&
+	     image->Height == r128_mt_height( mt, level );
    }
 
-   ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
+   *first = level;
+   *width0 = image->Width;
+   *height0 = image->Height;
+   return MAX2( image->Width >> (mt->firstLevel - level), 1 ) == mt->width0 &&
+	  MAX2( image->Height >> (mt->firstLevel - level), 1 ) == mt->height0;
+}
 
-   if ( tmp ) {
-      r128_copy_swapped( map + t->offsets[hwlevel], tmp,
-			 ALIGN( rowBytes * texImage->Height, 4 ), elem, swap );
-      free( tmp );
+static GLboolean r128_mt_busy( r128ContextPtr rmesa,
+			       const struct r128_mipmap_tree *mt )
+{
+   return r128_cmdbuf_references( &rmesa->cmdbuf, mt->bo ) ||
+	  r128_bo_busy( mt->bo );
+}
+
+/* Copy a level between trees of the same chain, by the engine behind the
+ * queued rendering
+ */
+static GLboolean r128_mt_copy_level( r128ContextPtr rmesa,
+				     struct r128_mipmap_tree *src,
+				     struct r128_mipmap_tree *dst,
+				     GLuint level )
+{
+   const GLuint size = ALIGN( r128_mt_pitch( dst, level ) *
+			      r128_mt_height( dst, level ), 32 );
+   GLubyte *s, *d;
+
+   if ( r128CopyLinear( rmesa, src->bo, src->offsets[level],
+			dst->bo, dst->offsets[level], size ) )
+      return GL_TRUE;
+
+   /* The CPU views of both buffers have the same byte order */
+   r128FlushCmdBuf( rmesa );
+   s = r128_bo_map( src->bo );
+   d = r128_bo_map( dst->bo );
+   if ( !s || !d || r128_bo_wait( src->bo, R128_GEM_WAIT_READ ) ||
+	r128_bo_wait( dst->bo, 0 ) )
+      return GL_FALSE;
+   memcpy( d + dst->offsets[level], s + src->offsets[level], size );
+   return GL_TRUE;
+}
+
+/* Move the images of t fitting dst into it */
+static void r128_mt_gather( r128ContextPtr rmesa, r128TexObjPtr t,
+			    struct r128_mipmap_tree *dst )
+{
+   GLuint level;
+
+   for ( level = dst->firstLevel ; level <= dst->lastLevel ; level++ ) {
+      struct gl_texture_image *image = t->base.Image[0][level];
+      struct r128_tex_image *img;
+
+      if ( !image )
+	 continue;
+      img = r128_tex_image( image );
+      if ( !img->mt || img->mt == dst || img->map_count ||
+	   !r128_mt_fits( dst, image ) )
+	 continue;
+      if ( r128_mt_copy_level( rmesa, img->mt, dst, level ) )
+	 r128_mt_reference( &img->mt, dst );
    }
 }
 
+
+/* ================================================================
+ * Texture images
+ */
+
+/* Images the hardware can texture from */
+GLboolean r128TexImageHwStorage( const struct gl_texture_image *image )
+{
+   const GLenum target = image->TexObject->Target;
+
+   return (target == GL_TEXTURE_1D || target == GL_TEXTURE_2D) &&
+	  image->Depth == 1 && image->Border == 0 &&
+	  r128TexFormat( image->TexFormat ) &&
+	  util_is_power_of_two_nonzero( image->Width ) &&
+	  util_is_power_of_two_nonzero( image->Height ) &&
+	  image->Width <= 1024 && image->Height <= 1024;
+}
 
 /**
- * Make sure the texture images are current in their buffer object.
- *
- * A buffer object still in use by the GPU is replaced instead of waiting
- * for it to become idle.
+ * Place an image in the tree of its texture if it fits, a busy tree no
+ * other image uses is replaced instead of waited for.  A tree outgrown by
+ * the chain is replaced by one holding all levels, an image of another
+ * size gets its own tree.
  */
-int r128UploadTexImages( r128ContextPtr rmesa, r128TexObjPtr t )
+GLboolean r128AllocTexImage( r128ContextPtr rmesa, struct r128_tex_image *img )
 {
-   GLubyte *map;
-   int i, numLevels;
+   struct gl_texture_image *image = &img->base.Base;
+   r128TexObjPtr t = r128_tex_obj( image->TexObject );
+   struct r128_mipmap_tree *mt = t->mt, *new_mt;
+   GLuint first, width0, height0;
 
-   if ( (t == NULL) || (t->totalSize == 0) )
-      return -1;
+   r128FreeTexImage( img );
+   if ( !_swrast_init_texture_image( image ) )
+      return GL_FALSE;
 
-   if ( t->bo && !t->dirty && t->bo->size >= t->totalSize )
-      return 0;
-
-   if ( !t->bo || t->bo->size < t->totalSize ||
-	r128_cmdbuf_references( &rmesa->cmdbuf, t->bo ) ||
-	r128_bo_busy( t->bo ) ) {
-      struct r128_bo *bo = r128_bo_create( &rmesa->r128Screen->bom,
-					   ALIGN( t->totalSize, 4096 ),
-					   R128_GEM_DOMAIN_VRAM );
-      if ( !bo )
-	 return -1;
-
-      r128_bo_reference( &t->bo, NULL );
-      t->bo = bo;
+   if ( mt && r128_mt_fits( mt, image ) ) {
+      if ( mt->refcount > 1 || !r128_mt_busy( rmesa, mt ) ) {
+	 r128_mt_reference( &img->mt, mt );
+	 return GL_TRUE;
+      }
+      new_mt = r128_mt_create( rmesa, mt->format, mt->firstLevel,
+			       mt->lastLevel, mt->width0, mt->height0 );
+   } else if ( mt && r128_mt_extends( mt, image, &first, &width0, &height0 ) ) {
+      new_mt = r128_mt_create( rmesa, image->TexFormat, first,
+			       r128_mt_chain_last( first, width0, height0 ),
+			       width0, height0 );
+      if ( new_mt )
+	 r128_mt_gather( rmesa, t, new_mt );
+   } else {
+      new_mt = r128_mt_create( rmesa, image->TexFormat, image->Level,
+			       image->Level, image->Width, image->Height );
+      if ( !new_mt )
+	 return GL_FALSE;
+      r128_mt_reference( &img->mt, new_mt );
+      /* The base level decides the chain of the following images */
+      if ( mt && image->Level != t->base.Attrib.BaseLevel ) {
+	 r128_mt_reference( &new_mt, NULL );
+	 return GL_TRUE;
+      }
    }
 
-   map = r128_bo_map( t->bo );
-   if ( !map )
-      return -1;
+   if ( !new_mt )
+      return GL_FALSE;
+   r128_mt_reference( &img->mt, new_mt );
+   r128_mt_reference( &t->mt, NULL );
+   t->mt = new_mt;
+   return GL_TRUE;
+}
 
-   numLevels = t->lastLevel - t->firstLevel + 1;
-   if ( R128_DEBUG & DEBUG_VERBOSE_API )
-      fprintf( stderr, "%s: %d levels, %u bytes\n", __func__,
-	       numLevels, t->totalSize );
+void r128FreeTexImage( struct r128_tex_image *img )
+{
+   struct swrast_texture_image *swImage = &img->base;
+
+   r128_mt_reference( &img->mt, NULL );
+   free( swImage->ImageSlices );
+   swImage->ImageSlices = NULL;
+}
+
+/**
+ * Bring the levels the hardware reads into one tree and point the texture
+ * at them.
+ */
+GLboolean r128ValidateTexStorage( r128ContextPtr rmesa, r128TexObjPtr t,
+				  GLint firstLevel, GLint numLevels )
+{
+   struct gl_texture_image *base = t->base.Image[0][firstLevel];
+   struct r128_mipmap_tree *mt = r128_tex_image( base )->mt;
+   GLint i;
+
+   if ( !mt )
+      return GL_FALSE;
+
+   for ( i = 1 ; i < numLevels ; i++ )
+      if ( r128_tex_image( t->base.Image[0][firstLevel + i] )->mt != mt )
+	 break;
+
+   if ( i < numLevels ) {
+      mt = r128_mt_create( rmesa, base->TexFormat, firstLevel,
+			   r128_mt_chain_last( firstLevel, base->Width,
+					       base->Height ),
+			   base->Width, base->Height );
+      if ( !mt )
+	 return GL_FALSE;
+      r128_mt_gather( rmesa, t, mt );
+      r128_mt_reference( &t->mt, NULL );
+      t->mt = mt;
+
+      for ( i = 0 ; i < numLevels ; i++ )
+	 if ( r128_tex_image( t->base.Image[0][firstLevel + i] )->mt != mt )
+	    return GL_FALSE;
+   }
 
    for ( i = 0 ; i < numLevels ; i++ )
-      r128UploadLevel( rmesa, t, map, i );
+      t->offsets[i] = mt->offsets[firstLevel + i];
+   r128_bo_reference( &t->bo, mt->bo );
+   return GL_TRUE;
+}
 
-   rmesa->setup.tex_cntl_c |= R128_TEX_CACHE_FLUSH;
-   rmesa->dirty |= R128_UPLOAD_CONTEXT;
-   t->dirty = GL_FALSE;
-   return 0;
+
+/* ================================================================
+ * Texture image mapping
+ */
+
+/**
+ * Map a region of an image in a tree.  The buffer is mapped directly when
+ * its CPU view has the host byte order, other formats are converted
+ * through a copy of whole rows (or the whole level if swap units span
+ * rows).  A second mapping of an image shares the first one, which has
+ * to cover the whole level if it is a copy.
+ */
+void r128MapTexImage( r128ContextPtr rmesa, struct r128_tex_image *img,
+		      GLuint x, GLuint y, GLuint w, GLuint h,
+		      GLbitfield mode, GLubyte **map, GLint *stride )
+{
+   struct r128_mipmap_tree *mt = img->mt;
+   const GLuint level = img->base.Base.Level;
+   const GLuint pitch = r128_mt_pitch( mt, level );
+   const GLuint size = pitch * r128_mt_height( mt, level );
+   const unsigned elem = r128_format_elem_size( mt->format );
+   const unsigned swap = rmesa->r128Screen->aperture_swap;
+   uint32_t flags;
+   GLuint start, bytes;
+   GLubyte *base;
+
+   *map = NULL;
+   *stride = 0;
+
+   if ( img->map_count && img->map_buffer ) {
+      if ( img->map_start || img->map_size < size )
+	 return;
+      img->map_count++;
+      img->map_mode |= mode;
+      *map = img->map_buffer + y * pitch + x * mt->cpp;
+      *stride = pitch;
+      return;
+   }
+
+   /* Queued vertices may still sample the old contents */
+   FLUSH_BATCH( rmesa );
+   flags = r128_cmdbuf_bo_flags( &rmesa->cmdbuf, mt->bo );
+   if ( (flags & R128_SUBMIT_BO_WRITE) ||
+	(flags && (mode & GL_MAP_WRITE_BIT)) )
+      r128FlushCmdBuf( rmesa );
+   if ( r128_bo_wait( mt->bo, (mode & GL_MAP_WRITE_BIT) ? 0 :
+		      R128_GEM_WAIT_READ ) == -EIO )
+      fprintf( stderr, "r128: texture contents lost to an engine reset\n" );
+
+   base = r128_bo_map( mt->bo );
+   if ( !base )
+      return;
+   base += mt->offsets[level];
+
+   if ( !r128_swap_needed( elem, swap ) ) {
+      img->map_count++;
+      *map = base + y * pitch + x * mt->cpp;
+      *stride = pitch;
+      return;
+   }
+
+   if ( pitch % 4 ) {
+      start = 0;
+      bytes = ALIGN( size, 4 );
+   } else {
+      start = y * pitch;
+      bytes = h * pitch;
+   }
+
+   img->map_buffer = malloc( bytes );
+   if ( !img->map_buffer )
+      return;
+
+   /* Texels outside of the region are written back as well */
+   if ( (mode & GL_MAP_READ_BIT) || x || w != r128_mt_width( mt, level ) ||
+	start != y * pitch || bytes != h * pitch )
+      r128_copy_swapped( img->map_buffer, base + start, bytes, elem, swap );
+
+   img->map_count = 1;
+   img->map_mode = mode;
+   img->map_start = start;
+   img->map_size = bytes;
+   *map = img->map_buffer + (y * pitch - start) + x * mt->cpp;
+   *stride = pitch;
+}
+
+void r128UnmapTexImage( r128ContextPtr rmesa, struct r128_tex_image *img )
+{
+   struct r128_mipmap_tree *mt = img->mt;
+   GLubyte *base;
+
+   if ( !img->map_count || --img->map_count )
+      return;
+
+   if ( img->map_buffer ) {
+      if ( img->map_mode & GL_MAP_WRITE_BIT ) {
+	 base = r128_bo_map( mt->bo );
+	 if ( base )
+	    r128_copy_swapped( base + mt->offsets[img->base.Base.Level] +
+			       img->map_start, img->map_buffer,
+			       img->map_size, r128_format_elem_size( mt->format ),
+			       rmesa->r128Screen->aperture_swap );
+      }
+      free( img->map_buffer );
+      img->map_buffer = NULL;
+   }
+   img->map_mode = 0;
+}
+
+/* Map the hardware textures for software rendering read only, swrast
+ * would map them for writing as well
+ */
+void r128MapBoundTextures( struct gl_context *ctx )
+{
+   GLint unit;
+   GLuint level;
+
+   for ( unit = 0 ; unit <= ctx->Texture._MaxEnabledTexImageUnit ; unit++ ) {
+      struct gl_texture_object *texObj = ctx->Texture.Unit[unit]._Current;
+
+      if ( !texObj )
+	 continue;
+
+      for ( level = texObj->Attrib.BaseLevel ;
+	    level < MAX_TEXTURE_LEVELS ; level++ ) {
+	 struct gl_texture_image *image = texObj->Image[0][level];
+	 struct swrast_texture_image *swImage;
+	 GLubyte *map;
+	 GLint stride;
+
+	 if ( !image || !r128_tex_image( image )->mt )
+	    continue;
+	 swImage = swrast_texture_image( image );
+	 if ( !swImage->ImageSlices || swImage->ImageSlices[0] )
+	    continue;
+
+	 ctx->Driver.MapTextureImage( ctx, image, 0, 0, 0, image->Width,
+				      image->Height, GL_MAP_READ_BIT,
+				      &map, &stride );
+	 swImage->ImageSlices[0] = map;
+	 swImage->RowStride = stride;
+      }
+   }
 }

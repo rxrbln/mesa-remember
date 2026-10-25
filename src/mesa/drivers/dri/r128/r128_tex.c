@@ -323,36 +323,67 @@ r128NewTextureObject( struct gl_context *ctx, GLuint name, GLenum target )
       return NULL;
 
    _mesa_initialize_texture_object( ctx, &t->base, name, target );
-   t->dirty = GL_TRUE;
    r128SetTexSampler( t, &t->base.Sampler );
 
    return &t->base;
 }
 
-/* Every write to a texture image goes through here, the video memory
- * copy is refreshed before the texture is used next.
- */
-static void
-r128MapTextureImage( struct gl_context *ctx, struct gl_texture_image *texImage,
-		     GLuint slice, GLuint x, GLuint y, GLuint w, GLuint h,
-		     GLbitfield mode, GLubyte **map, GLint *stride )
+static struct gl_texture_image *
+r128NewTextureImage( struct gl_context *ctx )
 {
-   if (mode & GL_MAP_WRITE_BIT) {
-      r128_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
-      R128_CONTEXT(ctx)->new_state |= R128_NEW_TEXTURE;
-   }
+   struct r128_tex_image *img = CALLOC_STRUCT( r128_tex_image );
 
-   _swrast_map_teximage( ctx, texImage, slice, x, y, w, h, mode, map, stride );
+   return img ? &img->base.Base : NULL;
 }
 
 static GLboolean
 r128AllocTextureImageBuffer( struct gl_context *ctx,
 			     struct gl_texture_image *texImage )
 {
-   r128_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
-   R128_CONTEXT(ctx)->new_state |= R128_NEW_TEXTURE;
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
 
-   return _swrast_alloc_texture_image_buffer( ctx, texImage );
+   rmesa->new_state |= R128_NEW_TEXTURE;
+
+   if ( !r128TexImageHwStorage( texImage ) )
+      return _swrast_alloc_texture_image_buffer( ctx, texImage );
+   return r128AllocTexImage( rmesa, r128_tex_image( texImage ) );
+}
+
+static void
+r128FreeTextureImageBuffer( struct gl_context *ctx,
+			    struct gl_texture_image *texImage )
+{
+   struct r128_tex_image *img = r128_tex_image( texImage );
+
+   if ( img->mt )
+      r128FreeTexImage( img );
+   else
+      _swrast_free_texture_image_buffer( ctx, texImage );
+}
+
+static void
+r128MapTextureImage( struct gl_context *ctx, struct gl_texture_image *texImage,
+		     GLuint slice, GLuint x, GLuint y, GLuint w, GLuint h,
+		     GLbitfield mode, GLubyte **map, GLint *stride )
+{
+   struct r128_tex_image *img = r128_tex_image( texImage );
+
+   if ( img->mt )
+      r128MapTexImage( R128_CONTEXT(ctx), img, x, y, w, h, mode, map,
+		       stride );
+   else
+      _swrast_map_teximage( ctx, texImage, slice, x, y, w, h, mode, map,
+			    stride );
+}
+
+static void
+r128UnmapTextureImage( struct gl_context *ctx,
+		       struct gl_texture_image *texImage, GLuint slice )
+{
+   struct r128_tex_image *img = r128_tex_image( texImage );
+
+   if ( img->mt )
+      r128UnmapTexImage( R128_CONTEXT(ctx), img );
 }
 
 void r128InitTextureFuncs( struct dd_function_table *functions )
@@ -361,7 +392,10 @@ void r128InitTextureFuncs( struct dd_function_table *functions )
    functions->ChooseTextureFormat	= r128ChooseTextureFormat;
    functions->NewTextureObject		= r128NewTextureObject;
    functions->DeleteTexture		= r128DeleteTexture;
-   functions->MapTextureImage		= r128MapTextureImage;
+   functions->NewTextureImage		= r128NewTextureImage;
    functions->AllocTextureImageBuffer	= r128AllocTextureImageBuffer;
+   functions->FreeTextureImageBuffer	= r128FreeTextureImageBuffer;
+   functions->MapTextureImage		= r128MapTextureImage;
+   functions->UnmapTextureImage		= r128UnmapTextureImage;
    functions->GenerateMipmap		= _mesa_generate_mipmap;
 }

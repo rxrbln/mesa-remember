@@ -43,6 +43,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "r128_context.h"
 #include "r128_reg.h"
 
+void r128Submit( r128ContextPtr rmesa );
 void r128FlushVertices( r128ContextPtr rmesa );
 void r128FlushCmdBuf( r128ContextPtr rmesa );
 void r128FlushFrame( r128ContextPtr rmesa );

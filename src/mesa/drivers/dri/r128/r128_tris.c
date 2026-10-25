@@ -174,7 +174,8 @@ static struct {
 #define VERT_X(_v) _v->v.x
 #define VERT_Y(_v) _v->v.y
 #define VERT_Z(_v) _v->v.z
-#define AREA_IS_CCW( a ) (a > 0)
+/* The area sign of a winding flips with the window system y flip */
+#define AREA_IS_CCW( a ) (rmesa->draw_y_up ? (a) < 0 : (a) > 0)
 #define GET_VERTEX(e) (rmesa->verts + (e * rmesa->vertex_size * sizeof(int)))
 
 #define VERT_SET_RGBA( v, c )  					\

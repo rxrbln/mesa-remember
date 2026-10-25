@@ -50,11 +50,10 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "r128_ioctl.h"
 #include "r128_span.h"
 #include "r128_swap.h"
+#include "r128_tex.h"
 
-#define R128_RB_CLASS 0x72313238	/* "r128" */
 
-
-static void
+void
 r128DeleteRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
 {
    free( r128_renderbuffer(rb)->map_buffer );
@@ -117,6 +116,13 @@ r128MapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
 
    /* driver does not support GL_FRAMEBUFFER_FLIP_Y_MESA */
    assert((rb->Name == 0) == flip_y);
+
+   /* Texture images are mapped as such */
+   if (rb->TexImage) {
+      ctx->Driver.MapTextureImage( ctx, rb->TexImage, rrb->layer, x, y, w, h,
+				   mode, out_map, out_stride );
+      return;
+   }
 
    if (!rrb->bo) {
       *out_map = NULL;
@@ -186,6 +192,11 @@ r128UnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
       return;
    }
 
+   if (rb->TexImage) {
+      ctx->Driver.UnmapTextureImage( ctx, rb->TexImage, rrb->layer );
+      return;
+   }
+
    if (!rrb->map_buffer)
       return;
 
@@ -209,6 +220,7 @@ r128SpanRenderStart( struct gl_context *ctx )
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
 
    r128FlushCmdBuf( rmesa );
+   r128MapBoundTextures( ctx );
    _swrast_span_render_start( ctx );
 }
 
