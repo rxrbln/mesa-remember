@@ -1108,7 +1108,7 @@ _swrast_put_row(struct gl_context *ctx, struct gl_renderbuffer *rb,
             if (runLen > 0) {
                if (datatype == GL_UNSIGNED_BYTE) {
                   _mesa_pack_ubyte_rgba_row(rb->Format, runLen,
-                                     (uint8_t *)values + runStart,
+                                     (const uint8_t *)values + runStart * 4,
                                      dst + runStart * bpp);
                }
                else {
