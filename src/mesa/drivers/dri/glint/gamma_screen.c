@@ -75,6 +75,10 @@ gammaCreateScreen(__DRIscreen *sPriv)
       goto fail;
    gammaScreen->max_cmd = value;
 
+   if (gammaGetParam(sPriv->fd, GLINT_PARAM_FB_AVAIL, &gammaScreen->fb_avail) ||
+       !gammaScreen->fb_avail)
+      gammaScreen->fb_avail = gammaScreen->fb_size;
+
    if (gammaGetParam(sPriv->fd, GLINT_PARAM_FB_STRIDE, &value) == 0)
       gammaScreen->fb_stride = value;
    if (gammaGetParam(sPriv->fd, GLINT_PARAM_FB_PITCH, &value) == 0)

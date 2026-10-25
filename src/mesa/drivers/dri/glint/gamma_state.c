@@ -722,7 +722,7 @@ GLboolean gammaEmitState( gammaContextPtr gmesa, unsigned ndw )
    const gammaScreenRec *screen = gmesa->gammaScreen;
    struct gamma_cmdbuf *cb = &gmesa->cmdbuf;
    struct gamma_renderbuffer *rb = gmesa->draw_rb;
-   const uint64_t fb_limit = screen->fb_size * GAMMA_BATCH_FB_PERCENT / 100;
+   const uint64_t fb_limit = screen->fb_avail * GAMMA_BATCH_FB_PERCENT / 100;
 
    if (!rb || !rb->bo)
       return GL_FALSE;

@@ -43,6 +43,7 @@ typedef struct gamma_screen {
 
    unsigned rasterizers;	/* GLINT MX chips behind the Gamma */
    uint64_t fb_size;		/* bytes of the FB aperture */
+   uint64_t fb_avail;		/* of it left beside the scanout reservation */
    uint64_t lb_size;		/* bytes of LB per rasterizer, 0 if unknown */
    unsigned fb_stride;		/* two rasterizers: aperture bytes per row */
    unsigned fb_pitch;		/* two rasterizers: engine bytes per row */
