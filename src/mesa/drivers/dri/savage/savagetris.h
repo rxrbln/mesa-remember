@@ -2,6 +2,7 @@
 
 Copyright 2000, 2001 ATI Technologies Inc., Ontario, Canada, and
                      VA Linux Systems Inc., Fremont, California.
+Copyright (C) 2026 René Rebe <rene@exactco.de>
 
 All Rights Reserved.
 
@@ -33,8 +34,8 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
  *
  */
 
-#ifndef __R128_TRIS_H__
-#define __R128_TRIS_H__
+#ifndef __SAVAGE_TRIS_H__
+#define __SAVAGE_TRIS_H__
 
 #include "main/mtypes.h"
 
@@ -45,4 +46,4 @@ extern void savageFallback( struct gl_context *ctx, GLuint bit, GLboolean mode )
 #define FALLBACK( ctx, bit, mode ) savageFallback( ctx, bit, mode )
 
 
-#endif /* __R128_TRIS_H__ */
+#endif /* __SAVAGE_TRIS_H__ */

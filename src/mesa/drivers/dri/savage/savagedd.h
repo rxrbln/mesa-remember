@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -26,7 +27,9 @@
 #ifndef SAVAGEDD_INC
 #define SAVAGEDD_INC
 
-#include "main/context.h"
+#include "main/dd.h"
+#include "savagecontext.h"
 
-void savageDDInitDriverFuncs( struct gl_context *ctx );
+const char *savageGetRendererString( const savageScreenPrivate *screen );
+void savageDDInitDriverFuncs( struct dd_function_table *functions );
 #endif

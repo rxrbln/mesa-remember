@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -22,641 +23,631 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+/**
+ * \file savageioctl.c
+ * Command submission, clears, copies and buffer synchronization.
+ */
 
+#include <errno.h>
 #include <stdio.h>
-#include <unistd.h>
-#include <sys/mman.h>
+#include <string.h>
 
 #include "main/mtypes.h"
 #include "main/macros.h"
 #include "main/dd.h"
-#include "main/context.h"
-#include "main/colormac.h"
-#include "main/mm.h"
+#include "main/framebuffer.h"
+#include "main/image.h"
+#include "main/state.h"
+#include "main/stencil.h"
+#include "main/fbobject.h"
 #include "swrast/swrast.h"
 
 #include "savagecontext.h"
 #include "savageioctl.h"
 #include "savagestate.h"
+#include "savagetex.h"
 #include "savagespan.h"
-
-#include "drm.h"
-#include <sys/timeb.h>
 
 #define DEPTH_SCALE_16 ((1<<16)-1)
 #define DEPTH_SCALE_24 ((1<<24)-1)
 
+/* Share of video (plus AGP) memory referenced by one submission */
+#define SAVAGE_BATCH_VRAM_PERCENT	70
 
-void savageGetDMABuffer( savageContextPtr imesa )
+static void
+savageSubmit( savageContextPtr imesa )
 {
-   int idx = 0;
-   int size = 0;
-   drmDMAReq dma;
-   int retcode;
-   drmBufPtr buf;
+   if (imesa->cmdbuf.used == 0)
+      return;
 
-   assert (imesa->savageScreen->bufs);
+   /* Every submission references the sync buffer, see savageDDFinish */
+   if (imesa->sync_bo)
+      savage_cmdbuf_add_bo(&imesa->cmdbuf, imesa->sync_bo,
+                           SAVAGE_SUBMIT_BO_READ, false);
 
    if (SAVAGE_DEBUG & DEBUG_DMA)
-      fprintf(stderr,  "Getting dma buffer\n");
+      fprintf(stderr, "%s: %u dwords, %u bos\n", __func__,
+              imesa->cmdbuf.used, imesa->cmdbuf.nr_bos);
 
-   dma.context = imesa->hHWContext;
-   dma.send_count = 0;
-   dma.send_list = NULL;
-   dma.send_sizes = NULL;
-   dma.flags = 0;
-   dma.request_count = 1;
-   dma.request_size = imesa->bufferSize;
-   dma.request_list = &idx;
-   dma.request_sizes = &size;
-   dma.granted_count = 0;
+   savage_cmdbuf_submit(&imesa->cmdbuf, imesa->savageScreen->sPriv->fd);
 
-
-   if (SAVAGE_DEBUG & DEBUG_DMA)
-      fprintf(stderr, "drmDMA (get) ctx %d count %d size 0x%x\n",
-	   dma.context, dma.request_count,
-	   dma.request_size);
-
-   while (1) {
-      retcode = drmDMA(imesa->driFd, &dma);
-
-      if (SAVAGE_DEBUG & DEBUG_DMA)
-	 fprintf(stderr, "retcode %d sz %d idx %d count %d\n",
-		 retcode,
-		 dma.request_sizes[0],
-		 dma.request_list[0],
-		 dma.granted_count);
-
-      if (retcode == 0 &&
-	  dma.request_sizes[0] &&
-	  dma.granted_count)
-	 break;
-
-      if (SAVAGE_DEBUG & DEBUG_DMA)
-	 fprintf(stderr, "\n\nflush");
-   }
-
-   buf = &(imesa->savageScreen->bufs->list[idx]);
-
-   if (SAVAGE_DEBUG & DEBUG_DMA)
-      fprintf(stderr,
-	   "drmDMA (get) returns size[0] 0x%x idx[0] %d\n"
-	   "dma_buffer now: buf idx: %d size: %d used: %d addr %p\n",
-	   dma.request_sizes[0], dma.request_list[0],
-	   buf->idx, buf->total,
-	   buf->used, buf->address);
-
-   imesa->dmaVtxBuf.total = buf->total / 4;
-   imesa->dmaVtxBuf.used = 0;
-   imesa->dmaVtxBuf.flushed = 0;
-   imesa->dmaVtxBuf.idx = buf->idx;
-   imesa->dmaVtxBuf.buf = (uint32_t *)buf->address;
-
-   if (SAVAGE_DEBUG & DEBUG_DMA)
-      fprintf(stderr, "finished getbuffer\n");
+   /* The kernel does not preserve hardware state across submissions. */
+   imesa->dirty |= SAVAGE_UPLOAD_ALL;
 }
 
-#if 0
-/* Still keeping this around because it demonstrates page flipping and
- * automatic z-clear. */
-static void savage_BCI_clear(struct gl_context *ctx, drm_savage_clear_t *pclear)
-{
-	savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
-	int nbox = imesa->sarea->nbox;
-	drm_clip_rect_t *pbox = imesa->sarea->boxes;
-        int i;
-
-	
-      	if (nbox > SAVAGE_NR_SAREA_CLIPRECTS)
-     		nbox = SAVAGE_NR_SAREA_CLIPRECTS;
-
-	for (i = 0 ; i < nbox ; i++, pbox++) {
-		unsigned int x = pbox->x1;
-		unsigned int y = pbox->y1;
-		unsigned int width = pbox->x2 - x;
-		unsigned int height = pbox->y2 - y;
- 		uint32_t *bciptr;
-
-		if (pbox->x1 > pbox->x2 ||
-		    pbox->y1 > pbox->y2 ||
-		    pbox->x2 > imesa->savageScreen->width ||
-		    pbox->y2 > imesa->savageScreen->height)
-			continue;
-
-	   	if ( pclear->flags & SAVAGE_FRONT ) {
-		        bciptr = savageDMAAlloc (imesa, 8);
-			WRITE_CMD((bciptr) , 0x4BCC8C00,uint32_t);
-			WRITE_CMD((bciptr) , imesa->savageScreen->frontOffset,uint32_t);
-			WRITE_CMD((bciptr) , imesa->savageScreen->frontBitmapDesc,uint32_t);
-			WRITE_CMD((bciptr) , pclear->clear_color,uint32_t);
-			WRITE_CMD((bciptr) , (y <<16) | x,uint32_t);
-			WRITE_CMD((bciptr) , (height << 16) | width,uint32_t);
-			savageDMACommit (imesa, bciptr);
-		}
-		if ( pclear->flags & SAVAGE_BACK ) {
-		        bciptr = savageDMAAlloc (imesa, 8);
-			WRITE_CMD((bciptr) , 0x4BCC8C00,uint32_t);
-			WRITE_CMD((bciptr) , imesa->savageScreen->backOffset,uint32_t);
-			WRITE_CMD((bciptr) , imesa->savageScreen->backBitmapDesc,uint32_t);
-			WRITE_CMD((bciptr) , pclear->clear_color,uint32_t);
-			WRITE_CMD((bciptr) , (y <<16) | x,uint32_t);
-			WRITE_CMD((bciptr) , (height << 16) | width,uint32_t);
-			savageDMACommit (imesa, bciptr);
-		}
-		
-		if ( pclear->flags & (SAVAGE_DEPTH |SAVAGE_STENCIL) ) {
-		        uint32_t writeMask = 0x0;
-		        if(imesa->hw_stencil)
-		        {        
-		            if(pclear->flags & SAVAGE_STENCIL)
-		            {
-		          
-		                 writeMask |= 0xFF000000;
-		            }
-		            if(pclear->flags & SAVAGE_DEPTH)
-		            {
-		                 writeMask |= 0x00FFFFFF;
-		            }
-                        }
-		        if(imesa->IsFullScreen && imesa->NotFirstFrame &&
-			   imesa->savageScreen->chipset >= S3_SAVAGE4)
-		        {
-		            imesa->regs.s4.zBufCtrl.ni.autoZEnable = GL_TRUE;
-                            imesa->regs.s4.zBufCtrl.ni.frameID =
-				~imesa->regs.s4.zBufCtrl.ni.frameID;
-                            
-                            imesa->dirty |= SAVAGE_UPLOAD_GLOBAL;
-		        }
-		        else
-		        {
-		            if(imesa->IsFullScreen)
-		                imesa->NotFirstFrame = GL_TRUE;
-		                
-			    if(imesa->hw_stencil)
-			    {
-				bciptr = savageDMAAlloc (imesa, 10);
-			        if(writeMask != 0xFFFFFFFF)
-			        {
-                                    WRITE_CMD((bciptr) , 0x960100D7,uint32_t);
-                                    WRITE_CMD((bciptr) , writeMask,uint32_t);
-                                }
-                            }
-			    else
-			    {
-				bciptr = savageDMAAlloc (imesa, 6);
-			    }
-
-			    WRITE_CMD((bciptr) , 0x4BCC8C00,uint32_t);
-			    WRITE_CMD((bciptr) , imesa->savageScreen->depthOffset,uint32_t);
-			    WRITE_CMD((bciptr) , imesa->savageScreen->depthBitmapDesc,uint32_t);
-			    WRITE_CMD((bciptr) , pclear->clear_depth,uint32_t);
-			    WRITE_CMD((bciptr) , (y <<16) | x,uint32_t);
-			    WRITE_CMD((bciptr) , (height << 16) | width,uint32_t);
-			    if(imesa->hw_stencil)
-			    {
-			        if(writeMask != 0xFFFFFFFF)
-			        {
-			           WRITE_CMD((bciptr) , 0x960100D7,uint32_t);
-                                   WRITE_CMD((bciptr) , 0xFFFFFFFF,uint32_t);  
-			        }
-			    }
-			    savageDMACommit (imesa, bciptr);
-			}
-		}
-	}
-	/* FK: Make sure that the clear stuff is emitted. Otherwise a
-	   software fallback may get overwritten by a delayed clear. */
-	savageDMAFlush (imesa);
-}
-
-static void savage_BCI_swap(savageContextPtr imesa)
-{
-    int nbox = imesa->sarea->nbox;
-    drm_clip_rect_t *pbox = imesa->sarea->boxes;
-    int i;
-    volatile uint32_t *bciptr;
-    
-    if (nbox > SAVAGE_NR_SAREA_CLIPRECTS)
-        nbox = SAVAGE_NR_SAREA_CLIPRECTS;
-    savageDMAFlush (imesa);
-    
-    if(imesa->IsFullScreen)
-    { /* full screen*/
-        unsigned int tmp0;
-        tmp0 = imesa->savageScreen->frontOffset; 
-        imesa->savageScreen->frontOffset = imesa->savageScreen->backOffset;
-        imesa->savageScreen->backOffset = tmp0;
-        
-        if(imesa->toggle == TARGET_BACK)
-            imesa->toggle = TARGET_FRONT;
-        else
-            imesa->toggle = TARGET_BACK; 
-        
-        driFlipRenderbuffers(imesa->glCtx->DrawBuffer,
-                             imesa->toggle != TARGET_FRONT);
-
-        imesa->regs.s4.destCtrl.ni.offset = imesa->savageScreen->backOffset>>11;
-        imesa->dirty |= SAVAGE_UPLOAD_GLOBAL;
-        bciptr = SAVAGE_GET_BCI_POINTER(imesa,3);
-        *(bciptr) = 0x960100B0;
-        *(bciptr) = (imesa->savageScreen->frontOffset); 
-        *(bciptr) = 0xA0000000;
-    } 
-    
-    else
-    {  /* Use bitblt copy from back to front buffer*/
-        
-        for (i = 0 ; i < nbox; i++, pbox++)
-        {
-            unsigned int w = pbox->x2 - pbox->x1;
-            unsigned int h = pbox->y2 - pbox->y1;
-            
-            if (pbox->x1 > pbox->x2 ||
-                pbox->y1 > pbox->y2 ||
-                pbox->x2 > imesa->savageScreen->width ||
-                pbox->y2 > imesa->savageScreen->height)
-                continue;
-
-            bciptr = SAVAGE_GET_BCI_POINTER(imesa,6);
-            
-            *(bciptr) = 0x4BCC00C0;
-            
-            *(bciptr) = imesa->savageScreen->backOffset;
-            *(bciptr) = imesa->savageScreen->backBitmapDesc;
-            *(bciptr) = (pbox->y1 <<16) | pbox->x1;   /*x0, y0*/
-            *(bciptr) = (pbox->y1 <<16) | pbox->x1;
-            *(bciptr) = (h << 16) | w;
-        }
-        
-    }
-}
-#endif
-
-
-static GLboolean intersect_rect( drm_clip_rect_t *out,
-				 const drm_clip_rect_t *a,
-				 const drm_clip_rect_t *b )
-{
-   *out = *a;
-   if (b->x1 > out->x1) out->x1 = b->x1;
-   if (b->y1 > out->y1) out->y1 = b->y1;
-   if (b->x2 < out->x2) out->x2 = b->x2;
-   if (b->y2 < out->y2) out->y2 = b->y2;
-
-   return ((out->x1 < out->x2) && (out->y1 < out->y2));
-}
-
-
-static GLuint savageIntersectClipRects(drm_clip_rect_t *dest,
-				       const drm_clip_rect_t *src,
-				       GLuint nsrc,
-				       const drm_clip_rect_t *clip)
-{
-    GLuint i, ndest;
-
-    for (i = 0, ndest = 0; i < nsrc; ++i, ++src) {
-	if (intersect_rect(dest, src, clip)) {
-	    dest++;
-	    ndest++;
-	}
-    }
-
-    return ndest;
-}
-
-
-static void savageDDClear( struct gl_context *ctx, GLbitfield mask )
-{
-   savageContextPtr imesa = SAVAGE_CONTEXT( ctx );
-   GLuint colorMask, depthMask, clearColor, clearDepth, flags;
-   GLint cx = ctx->DrawBuffer->_Xmin;
-   GLint cy = ctx->DrawBuffer->_Ymin;
-   GLint cw = ctx->DrawBuffer->_Xmax - cx;
-   GLint ch = ctx->DrawBuffer->_Ymax - cy;
-
-   /* XXX FIX ME: the cx,cy,cw,ch vars are currently ignored! */
-   (void) ch;
-   (void) cw;
-
-   if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG)
-       fprintf (stderr, "%s\n", __FUNCTION__);
-
-   clearColor = imesa->ClearColor;
-   if (imesa->float_depth) {
-       if (imesa->savageScreen->zpp == 2)
-	   clearDepth = savageEncodeFloat16(1.0 - ctx->Depth.Clear);
-       else
-	   clearDepth = savageEncodeFloat24(1.0 - ctx->Depth.Clear);
-   } else {
-       if (imesa->savageScreen->zpp == 2)
-	   clearDepth = (GLuint) ((1.0 - ctx->Depth.Clear) * DEPTH_SCALE_16);
-       else
-	   clearDepth = (GLuint) ((1.0 - ctx->Depth.Clear) * DEPTH_SCALE_24);
-   }
-
-   colorMask = 0;
-   depthMask = 0;
-   switch (imesa->savageScreen->cpp) {
-   case 2:
-       colorMask = PACK_COLOR_565(ctx->Color.ColorMask[0][0],
-				  ctx->Color.ColorMask[0][1],
-				  ctx->Color.ColorMask[0][2]);
-       break;
-   case 4:
-       colorMask = PACK_COLOR_8888(ctx->Color.ColorMask[0][3],
-				   ctx->Color.ColorMask[0][2],
-				   ctx->Color.ColorMask[0][1],
-				   ctx->Color.ColorMask[0][0]);
-       break;
-   }
-
-   flags = 0;
-
-   if (mask & BUFFER_BIT_FRONT_LEFT) {
-      flags |= SAVAGE_FRONT;
-      mask &= ~BUFFER_BIT_FRONT_LEFT;
-   }
-
-   if (mask & BUFFER_BIT_BACK_LEFT) {
-      flags |= SAVAGE_BACK;
-      mask &= ~BUFFER_BIT_BACK_LEFT;
-   }
-
-   if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask) {
-      flags |= SAVAGE_DEPTH;
-      depthMask |=
-	  (imesa->savageScreen->zpp == 2) ? 0xffffffff : 0x00ffffff;
-      mask &= ~BUFFER_BIT_DEPTH;
-   }
-   
-   if((mask & BUFFER_BIT_STENCIL) && imesa->hw_stencil)
-   {
-      flags |= SAVAGE_DEPTH;
-      depthMask |= 0xff000000;
-      mask &= ~BUFFER_BIT_STENCIL;
-   }
-
-   savageFlushVertices(imesa);
-
-   if (flags) {
-       GLboolean depthCleared = GL_FALSE;
-       if (flags & (SAVAGE_FRONT|SAVAGE_BACK)) {
-	   drm_savage_cmd_header_t *cmd;
-	   cmd = savageAllocCmdBuf(imesa, sizeof(drm_savage_cmd_header_t));
-	   cmd[0].clear0.cmd = SAVAGE_CMD_CLEAR;
-	   if ((flags & SAVAGE_DEPTH) &&
-	       clearDepth == clearColor && depthMask == colorMask) {
-	       cmd[0].clear0.flags = flags;
-	       depthCleared = GL_TRUE;
-	   } else
-	       cmd[0].clear0.flags = flags & (SAVAGE_FRONT|SAVAGE_BACK);
-	   cmd[1].clear1.mask = colorMask;
-	   cmd[1].clear1.value = clearColor;
-       }
-
-       if ((flags & SAVAGE_DEPTH) && !depthCleared) {
-	   drm_savage_cmd_header_t *cmd;
-	   cmd = savageAllocCmdBuf(imesa, sizeof(drm_savage_cmd_header_t));
-	   cmd[0].clear0.cmd = SAVAGE_CMD_CLEAR;
-	   cmd[0].clear0.flags = SAVAGE_DEPTH;
-	   cmd[1].clear1.mask = depthMask;
-	   cmd[1].clear1.value = clearDepth;
-       }
-   }
-
-   if (mask) 
-      _swrast_Clear( ctx, mask );
-}
-
-/*
- * Copy the back buffer to the front buffer. 
+/**
+ * Make room for ndw dwords referencing the given buffers in the current
+ * batch, submitting it first if it would exceed the limits.  Buffers only
+ * used as textures may be placed in AGP memory, everything else needs
+ * video memory.  Returns GL_FALSE if the buffers can never fit together.
  */
-void savageSwapBuffers( __DRIdrawable *dPriv )
+GLboolean
+savageReserveBatch( savageContextPtr imesa, struct savage_bo *const *bos,
+                    const bool *texture, unsigned nr_bos, unsigned ndw )
 {
-   savageContextPtr imesa;
+   const savageScreenPrivate *screen = imesa->savageScreen;
+   const uint64_t rt_limit = screen->vram_size *
+                             SAVAGE_BATCH_VRAM_PERCENT / 100;
+   const uint64_t limit = (screen->vram_size + screen->agp_size) *
+                          SAVAGE_BATCH_VRAM_PERCENT / 100;
+   struct savage_cmdbuf *cb = &imesa->cmdbuf;
+   uint64_t rt, tex;
 
-   if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG)
-       fprintf (stderr, "%s\n================================\n", __FUNCTION__);
+   savage_cmdbuf_extra_size(cb, bos, texture, nr_bos, &rt, &tex);
+   if (cb->rt_size + rt > rt_limit ||
+       cb->rt_size + cb->tex_size + rt + tex > limit ||
+       cb->used + ndw > SAVAGE_CMDBUF_FLUSH_DWORDS)
+      savageSubmit(imesa);
 
-   assert(dPriv);
-   assert(dPriv->driContextPriv);
-   assert(dPriv->driContextPriv->driverPrivate);
+   savage_cmdbuf_extra_size(cb, bos, texture, nr_bos, &rt, &tex);
+   return rt <= rt_limit && rt + tex <= limit;
+}
 
-   imesa = (savageContextPtr) dPriv->driContextPriv->driverPrivate;
-   if (imesa->IsDouble)
-       _mesa_notifySwapBuffers( imesa->glCtx );
+/* Emit the dirty state ahead of ndw dwords of primitive packets. */
+GLboolean
+savageEmitHwState( savageContextPtr imesa, unsigned ndw )
+{
+   struct savage_renderbuffer *rb = imesa->draw_rb;
+   struct savage_renderbuffer *drb = imesa->depth_rb;
+   struct savage_bo *bos[4];
+   bool tex[4];
+   unsigned nr_bos = 0, extra, u;
+
+   tex[nr_bos] = false;
+   bos[nr_bos++] = rb->bo;
+   if (drb) {
+      tex[nr_bos] = false;
+      bos[nr_bos++] = drb->bo;
+   }
+   for (u = 0; u < 2; u++) {
+      struct savage_bo *bo = savageTexUnitBO(imesa, u);
+
+      if (bo) {
+	 tex[nr_bos] = true;
+	 bos[nr_bos++] = bo;
+      }
+   }
+
+   extra = (1 + sizeof(struct drm_savage_pkt_target) / 4) +
+	   2 * (1 + sizeof(struct drm_savage_pkt_texture) / 4) +
+	   (1 + sizeof(struct drm_savage_pkt_clip) / 4) +
+	   SAVAGE_STATE_MAX_DWORDS;
+
+   if (!savageReserveBatch( imesa, bos, tex, nr_bos, extra + ndw )) {
+      fprintf(stderr, "savage: render target and textures exceed video memory\n");
+      return GL_FALSE;
+   }
+
+   if (imesa->dirty & SAVAGE_UPLOAD_TARGET) {
+      struct drm_savage_pkt_target *t;
+
+      t = (struct drm_savage_pkt_target *)
+	 savage_cmdbuf_packet( &imesa->cmdbuf, SAVAGE_PKT_TARGET, sizeof(*t) / 4 );
+      if (!t)
+	 return GL_FALSE;
+
+      t->color_bo = savage_cmdbuf_add_bo( &imesa->cmdbuf, rb->bo,
+					  SAVAGE_SUBMIT_BO_WRITE, false );
+      t->color_offset = 0;
+      t->color_pitch = rb->pitch;
+      t->color_cpp = rb->cpp;
+      t->width = rb->base.Base.Width;
+      t->height = rb->base.Base.Height;
+      if (drb) {
+	 t->depth_bo = savage_cmdbuf_add_bo( &imesa->cmdbuf, drb->bo,
+					     SAVAGE_SUBMIT_BO_READ |
+					     SAVAGE_SUBMIT_BO_WRITE, false );
+	 t->depth_pitch = drb->pitch;
+	 t->depth_cpp = drb->cpp;
+      } else {
+	 t->depth_bo = SAVAGE_NO_BO;
+	 t->depth_pitch = 0;
+	 t->depth_cpp = 0;
+      }
+      t->depth_offset = 0;
+
+      imesa->dirty |= SAVAGE_UPLOAD_CLIP;
+   }
+
+   for (u = 0; u < 2; u++) {
+      struct savage_bo *bo = savageTexUnitBO(imesa, u);
+      struct drm_savage_pkt_texture *t;
+
+      if (!(imesa->dirty & (SAVAGE_UPLOAD_TEX0 << u)) || !bo)
+	 continue;
+
+      t = (struct drm_savage_pkt_texture *)
+	 savage_cmdbuf_packet( &imesa->cmdbuf, SAVAGE_PKT_TEXTURE, sizeof(*t) / 4 );
+      if (!t)
+	 return GL_FALSE;
+      t->unit = u;
+      t->bo = savage_cmdbuf_add_bo( &imesa->cmdbuf, bo,
+				    SAVAGE_SUBMIT_BO_READ, true );
+      t->offset = 0;
+      t->pad = 0;
+   }
+
+   if (!savageEmitChangedState( imesa ))
+      return GL_FALSE;
+
+   if (imesa->dirty & SAVAGE_UPLOAD_CLIP) {
+      const GLuint x1 = MIN2(imesa->clip.x1, rb->base.Base.Width);
+      const GLuint y1 = MIN2(imesa->clip.y1, rb->base.Base.Height);
+      const GLuint x2 = MIN2(imesa->clip.x2, rb->base.Base.Width);
+      const GLuint y2 = MIN2(imesa->clip.y2, rb->base.Base.Height);
+      struct drm_savage_pkt_clip *clip;
+
+      /* An empty scissor draws nothing, the vertices are dropped */
+      if (x1 >= x2 || y1 >= y2) {
+	 imesa->dirty = SAVAGE_UPLOAD_CLIP;
+	 return GL_FALSE;
+      }
+
+      clip = (struct drm_savage_pkt_clip *)
+	 savage_cmdbuf_packet( &imesa->cmdbuf, SAVAGE_PKT_CLIP, sizeof(*clip) / 4 );
+      if (!clip)
+	 return GL_FALSE;
+      clip->x1 = x1;
+      clip->y1 = y1;
+      clip->x2 = x2;
+      clip->y2 = y2;
+   }
+
+   imesa->dirty = 0;
+
+   if (rb->base.Base.Name == 0 &&
+       imesa->glCtx.DrawBuffer->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)
+      imesa->front_buffer_dirty = GL_TRUE;
+
+   return GL_TRUE;
+}
+
+/**
+ * Turn the pending vertices into primitive packets, preceded by any state
+ * changes.  Triangle lists are split at multiples of three vertices.
+ */
+void
+savageFlushVertices( savageContextPtr imesa )
+{
+   const GLuint vsize = imesa->vb_vsize;
+   const GLuint ndw = imesa->vb_used;
+   GLuint nverts, maxverts, packets, start, n;
+
+   if (!ndw)
+      return;
+
+   imesa->vb_used = 0;
+
+   if (!imesa->draw_rb || !imesa->draw_rb->bo)
+      return;
+
+   nverts = ndw / vsize;
+   maxverts = (SAVAGE_PKT_MAX_DWORDS - 2) / vsize / 3 * 3;
+   packets = DIV_ROUND_UP(nverts, maxverts);
+
+   if (!savageEmitHwState(imesa, ndw + packets * 3))
+      return;
+
+   for (start = 0; start < nverts; start += n) {
+      uint32_t *pkt;
+
+      n = MIN2(nverts - start, maxverts);
+      pkt = savage_cmdbuf_packet(&imesa->cmdbuf, SAVAGE_PKT_PRIM, 2 + n * vsize);
+      if (!pkt)
+	 return;
+      pkt[0] = SAVAGE_PRIM(imesa->vb_prim, imesa->vb_skip);
+      pkt[1] = n;
+      memcpy(pkt + 2, imesa->vb + start * vsize, n * vsize * 4);
+   }
+}
+
+/**
+ * Flush everything queued so far to the kernel.
+ */
+void
+savageFlushCmdBuf( savageContextPtr imesa )
+{
+   FLUSH_BATCH(imesa);
+   savageSubmit(imesa);
+}
+
+/**
+ * Submit at the end of a frame and wait for the previous frame, so the
+ * application can not queue up an unbounded number of frames.
+ */
+void
+savageFlushFrame( savageContextPtr imesa )
+{
+   struct savage_bo **bo = &imesa->throttle_bo[imesa->frame & 1];
+   struct savage_bo *prev = imesa->throttle_bo[(imesa->frame + 1) & 1];
 
    FLUSH_BATCH(imesa);
 
-   if (imesa->sync_frames)
-       imesa->lastSwap = savageEmitEvent( imesa, 0 );
+   if (imesa->cmdbuf.used) {
+      if (!*bo)
+         *bo = savage_bo_create(&imesa->savageScreen->bom, 4096,
+                                SAVAGE_GEM_DOMAIN_VRAM);
+      if (*bo)
+         savage_cmdbuf_add_bo(&imesa->cmdbuf, *bo, SAVAGE_SUBMIT_BO_READ,
+                              false);
+      savageSubmit(imesa);
+      imesa->frame++;
 
-   if (imesa->lastSwap != 0)
-       savageWaitEvent( imesa, imesa->lastSwap );
-
-   {
-       drm_savage_cmd_header_t *cmd = savageAllocCmdBuf(imesa, 0);
-       cmd->cmd.cmd = SAVAGE_CMD_SWAP;
-       imesa->inSwap = GL_TRUE; /* ignore scissors in savageFlushCmdBuf */
-       savageFlushCmdBuf(imesa, GL_FALSE);
-       imesa->inSwap = GL_FALSE;
+      /* sync_frames waits for the frame just submitted */
+      if (imesa->sync_frames && *bo)
+         savage_bo_wait(*bo, 0);
    }
 
-   if (!imesa->sync_frames)
-       /* don't sync, but limit the lag to one frame. */
-       imesa->lastSwap = savageEmitEvent( imesa, 0 );
+   if (prev)
+      savage_bo_wait(prev, 0);
 }
 
-unsigned int savageEmitEventLocked( savageContextPtr imesa, unsigned int flags )
+void
+savageRenderbufferSurface( const struct savage_renderbuffer *rb,
+                           struct savage_surface *surf )
 {
-    drm_savage_event_emit_t event;
-    int ret;
-    event.count = 0;
-    event.flags = flags;
-    ret = drmCommandWriteRead( imesa->driFd, DRM_SAVAGE_BCI_EVENT_EMIT,
-			       &event, sizeof(event) );
-    if (ret) {
-	fprintf (stderr, "emit event returned %d\n", ret);
-	exit (1);
-    }
-    return event.count;
-}
-unsigned int savageEmitEvent( savageContextPtr imesa, unsigned int flags )
-{
-    unsigned int ret;
-    LOCK_HARDWARE( imesa );
-    ret = savageEmitEventLocked( imesa, flags );
-    UNLOCK_HARDWARE( imesa );
-    return ret;
+   surf->bo = rb->bo;
+   surf->pitch = rb->pitch;
+   surf->cpp = rb->cpp;
+   surf->tiled = rb->tiled;
 }
 
-
-void savageWaitEvent( savageContextPtr imesa, unsigned int count )
+/* The 2D engine limits of the kernel interface for a rectangle */
+static GLboolean
+savageSurfaceOK( const struct savage_surface *s, GLint x, GLint y,
+                 GLsizei w, GLsizei h )
 {
-    drm_savage_event_wait_t event;
-    int ret;
-    event.count = count;
-    event.flags = 0;
-    ret = drmCommandWriteRead( imesa->driFd, DRM_SAVAGE_BCI_EVENT_WAIT,
-			       &event, sizeof(event) );
-    if (ret) {
-	fprintf (stderr, "wait event returned %d\n", ret);
-	exit (1);
-    }
+   uint64_t size;
+
+   if (!s->bo || x < 0 || y < 0 || w <= 0 || h <= 0 ||
+       x + w > 4096 || y + h > 4096 ||
+       (s->cpp != 1 && s->cpp != 2 && s->cpp != 4) ||
+       (s->tiled && s->cpp == 1) || !s->pitch || s->pitch % s->cpp ||
+       (uint64_t) (x + w) * s->cpp > s->pitch)
+      return GL_FALSE;
+
+   if (s->tiled) {
+      if (s->pitch % SAVAGE_TILE_PITCH)
+	 return GL_FALSE;
+      size = (uint64_t) ALIGN(y + h, SAVAGE_TILE_ROWS) * s->pitch;
+   } else {
+      if (s->pitch % 32)
+	 return GL_FALSE;
+      size = (uint64_t) (y + h - 1) * s->pitch + (uint64_t) (x + w) * s->cpp;
+   }
+   return size <= s->bo->size;
 }
 
-
-void savageFlushVertices( savageContextPtr imesa )
+/**
+ * Copy a rectangle between two surfaces of the same cpp, each tiled or
+ * linear.  Coordinates are top-down buffer coordinates.
+ */
+GLboolean
+savageBlitSurface( savageContextPtr imesa,
+                   const struct savage_surface *src, GLint srcx, GLint srcy,
+                   const struct savage_surface *dst, GLint dstx, GLint dsty,
+                   GLsizei width, GLsizei height )
 {
-    struct savage_vtxbuf_t *buffer = imesa->vtxBuf;
+   struct drm_savage_pkt_blit *blit;
+   struct savage_bo *bos[2] = { src->bo, dst->bo };
+   static const bool tex[2] = { false, false };
 
-    if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG)
-	fprintf (stderr, "%s\n", __FUNCTION__);
+   if (src->cpp != dst->cpp ||
+       !savageSurfaceOK(src, srcx, srcy, width, height) ||
+       !savageSurfaceOK(dst, dstx, dsty, width, height))
+      return GL_FALSE;
 
-    if (!buffer->total)
-	return;
+   FLUSH_BATCH(imesa);
 
-    if (buffer->used > buffer->flushed) {
-	drm_savage_cmd_header_t *cmd;
-	/* State must be updated "per primitive" because hardware
-	 * culling must be disabled for unfilled primitives, points
-	 * and lines. */
-	savageEmitChangedState (imesa);
-	cmd = savageAllocCmdBuf(imesa, 0);
-	cmd->prim.cmd = buffer == &imesa->dmaVtxBuf ?
-	    SAVAGE_CMD_DMA_PRIM : SAVAGE_CMD_VB_PRIM;
-	cmd->prim.prim = imesa->HwPrim;
-	cmd->prim.skip = imesa->skip;
-	cmd->prim.start = buffer->flushed / imesa->HwVertexSize;
-	cmd->prim.count = buffer->used / imesa->HwVertexSize - cmd->prim.start;
-	buffer->flushed = buffer->used;
-    }
+   if (!savageReserveBatch(imesa, bos, tex, 2, 1 + sizeof(*blit) / 4))
+      return GL_FALSE;
+
+   blit = (struct drm_savage_pkt_blit *)
+      savage_cmdbuf_packet(&imesa->cmdbuf, SAVAGE_PKT_BLIT, sizeof(*blit) / 4);
+   if (!blit)
+      return GL_FALSE;
+
+   blit->src_bo = savage_cmdbuf_add_bo(&imesa->cmdbuf, src->bo,
+                                       SAVAGE_SUBMIT_BO_READ, false);
+   blit->src_offset = 0;
+   blit->src_pitch = src->pitch;
+   blit->src_tiled = src->tiled;
+   blit->dst_bo = savage_cmdbuf_add_bo(&imesa->cmdbuf, dst->bo,
+                                       SAVAGE_SUBMIT_BO_WRITE, false);
+   blit->dst_offset = 0;
+   blit->dst_pitch = dst->pitch;
+   blit->dst_tiled = dst->tiled;
+   blit->cpp = dst->cpp;
+   blit->src_x = srcx;
+   blit->src_y = srcy;
+   blit->dst_x = dstx;
+   blit->dst_y = dsty;
+   blit->width = width;
+   blit->height = height;
+   return GL_TRUE;
 }
 
-void savageFlushCmdBufLocked( savageContextPtr imesa, GLboolean discard )
+/* Solid fill through the bit plane write mask, 16 bit values replicated */
+static GLboolean
+savageFillRenderbuffer( savageContextPtr imesa, struct savage_renderbuffer *rb,
+                        GLint x, GLint y, GLint w, GLint h,
+                        GLuint value, GLuint mask )
 {
-    __DRIdrawable *dPriv = imesa->driDrawable;
+   struct drm_savage_pkt_fill *fill;
+   struct savage_surface surf;
+   static const bool tex = false;
 
-    if (!imesa->dmaVtxBuf.total)
-	discard = GL_FALSE;
+   savageRenderbufferSurface(rb, &surf);
+   if (!surf.tiled || !savageSurfaceOK(&surf, x, y, w, h))
+      return GL_FALSE;
 
-    /* complete indexed drawing commands */
-    savageFlushElts(imesa);
+   if (!savageReserveBatch(imesa, &rb->bo, &tex, 1, 1 + sizeof(*fill) / 4))
+      return GL_FALSE;
 
-    if (imesa->cmdBuf.write != imesa->cmdBuf.start || discard) {
-	drm_savage_cmdbuf_t cmdbuf;
-	drm_savage_cmd_header_t *start;
-	int ret;
+   fill = (struct drm_savage_pkt_fill *)
+      savage_cmdbuf_packet(&imesa->cmdbuf, SAVAGE_PKT_FILL, sizeof(*fill) / 4);
+   if (!fill)
+      return GL_FALSE;
 
-	/* If we lost the context we must restore the initial state (at
-	 * the start of the command buffer). */
-	if (imesa->lostContext) {
-	    start = imesa->cmdBuf.base;
-	    imesa->lostContext = GL_FALSE;
-	} else
-	    start = imesa->cmdBuf.start;
+   if (rb->cpp == 2) {
+      value = (value & 0xffff) | (value << 16);
+      mask = (mask & 0xffff) | (mask << 16);
+   }
 
-	if ((SAVAGE_DEBUG & DEBUG_DMA) && discard)
-	    fprintf (stderr, "Discarding DMA buffer, used=%u\n",
-		     imesa->dmaVtxBuf.used);
-
-	cmdbuf.dma_idx = imesa->dmaVtxBuf.idx;
-	cmdbuf.discard = discard;
-	cmdbuf.vb_addr = imesa->clientVtxBuf.buf;
-	cmdbuf.vb_size = imesa->clientVtxBuf.total*4;
-	cmdbuf.vb_stride = imesa->HwVertexSize;
-	cmdbuf.cmd_addr = start;
-	cmdbuf.size = (imesa->cmdBuf.write - start);
-	if (!imesa->inSwap && imesa->scissor.enabled) {
-	    drm_clip_rect_t *box = dPriv->pClipRects, *ibox;
-	    drm_clip_rect_t scissor;
-	    GLuint nbox = dPriv->numClipRects, nibox;
-	    /* transform and clip scissor to viewport */
-	    scissor.x1 = MAX2(imesa->scissor.x, 0) + dPriv->x;
-	    scissor.y1 = MAX2(dPriv->h - imesa->scissor.y - imesa->scissor.h,
-			      0) + dPriv->y;
-	    scissor.x2 = MIN2(imesa->scissor.x + imesa->scissor.w,
-			      dPriv->w) + dPriv->x;
-	    scissor.y2 = MIN2(dPriv->h - imesa->scissor.y,
-			      dPriv->h) + dPriv->y;
-	    /* intersect cliprects with scissor */
-	    ibox = malloc(dPriv->numClipRects*sizeof(drm_clip_rect_t));
-	    if (!ibox) {
-		fprintf(stderr, "Out of memory.\n");
-		exit(1);
-	    }
-	    nibox = savageIntersectClipRects(ibox, box, nbox, &scissor);
-	    cmdbuf.nbox = nibox;
-	    cmdbuf.box_addr = ibox;
-	} else {
-	    cmdbuf.nbox = dPriv->numClipRects;
-	    cmdbuf.box_addr = dPriv->pClipRects;
-	}
-
-	ret = drmCommandWrite( imesa->driFd, DRM_SAVAGE_BCI_CMDBUF,
-			       &cmdbuf, sizeof(cmdbuf) );
-	if (ret) {
-	    fprintf (stderr, "cmdbuf ioctl returned %d\n", ret);
-	    exit(1);
-	}
-
-	if (cmdbuf.box_addr != dPriv->pClipRects) {
-	    free(cmdbuf.box_addr);
-	}
-
-	/* Save the current state at the start of the command buffer. That
-	 * state will only be emitted, if the context was lost since the
-	 * last command buffer. */
-	imesa->cmdBuf.write = imesa->cmdBuf.base;
-	savageEmitOldState(imesa);
-	imesa->cmdBuf.start = imesa->cmdBuf.write;
-    }
-
-    if (discard) {
-	assert (!savageHaveIndexedVerts(imesa));
-	imesa->dmaVtxBuf.total = 0;
-	imesa->dmaVtxBuf.used = 0;
-	imesa->dmaVtxBuf.flushed = 0;
-    }
-    if (!savageHaveIndexedVerts(imesa)) {
-	imesa->clientVtxBuf.used = 0;
-	imesa->clientVtxBuf.flushed = 0;
-    }
+   fill->bo = savage_cmdbuf_add_bo(&imesa->cmdbuf, rb->bo,
+                                   SAVAGE_SUBMIT_BO_WRITE, false);
+   fill->offset = 0;
+   fill->pitch = rb->pitch;
+   fill->cpp = rb->cpp;
+   fill->tiled = 1;
+   fill->x = x;
+   fill->y = y;
+   fill->width = w;
+   fill->height = h;
+   fill->color = value;
+   fill->mask = mask;
+   return GL_TRUE;
 }
 
-
-void savageFlushCmdBuf( savageContextPtr imesa, GLboolean discard ) 
+static GLuint
+savagePackColor( GLuint cpp, const GLubyte c[4] )
 {
-    if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG)
-	fprintf (stderr, "%s\n", __FUNCTION__);
-    LOCK_HARDWARE(imesa);
-    savageFlushCmdBufLocked (imesa, discard);
-    UNLOCK_HARDWARE(imesa);
+   return cpp == 2 ? SAVAGEPACKCOLOR565(c[0], c[1], c[2]) :
+		     SAVAGEPACKCOLOR8888(c[0], c[1], c[2], c[3]);
 }
 
-
-static void savageDDFlush( struct gl_context *ctx )
+static void
+savageDDClear( struct gl_context *ctx, GLbitfield mask )
 {
-    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
-    if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG)
-	fprintf (stderr, "%s\n", __FUNCTION__);
-    savageFlushVertices (imesa);
-    savageFlushCmdBuf(imesa, GL_FALSE);
+   savageContextPtr imesa = SAVAGE_CONTEXT( ctx );
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   GLint cx, cy, cw, ch;
+   GLuint i;
+
+   if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG)
+       fprintf (stderr, "%s\n", __func__);
+
+   savagePrepareRender( imesa );
+   savageValidateState( ctx );
+   FLUSH_BATCH( imesa );
+
+   if (!_mesa_is_winsys_fbo(fb) || imesa->no_rast) {
+      _swrast_Clear( ctx, mask );
+      return;
+   }
+
+   /* The scissor box, top-down */
+   cx = fb->_Xmin;
+   cy = fb->_Ymin;
+   cw = fb->_Xmax - cx;
+   ch = fb->_Ymax - cy;
+   if (cw <= 0 || ch <= 0)
+      return;
+   cy = fb->Height - cy - ch;
+
+   for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
+      gl_buffer_index idx = fb->_ColorDrawBufferIndexes[i];
+      struct gl_renderbuffer *rb = fb->_ColorDrawBuffers[i];
+      struct savage_renderbuffer *srb;
+      const GLfloat *c = ctx->Color.ClearColor.f;
+      GLubyte ub[4], m[4];
+      int j;
+
+      if (idx == BUFFER_NONE || !rb || !(mask & BITFIELD_BIT(idx)))
+         continue;
+
+      srb = savage_renderbuffer(rb);
+      for (j = 0; j < 4; j++) {
+         UNCLAMPED_FLOAT_TO_UBYTE(ub[j], c[j]);
+         m[j] = GET_COLORMASK_BIT(ctx->Color.ColorMask, i, j) ? 0xff : 0;
+      }
+
+      if (savageFillRenderbuffer(imesa, srb, cx, cy, cw, ch,
+                                 savagePackColor(srb->cpp, ub),
+                                 savagePackColor(srb->cpp, m))) {
+         mask &= ~BITFIELD_BIT(idx);
+         if (idx == BUFFER_FRONT_LEFT)
+            imesa->front_buffer_dirty = GL_TRUE;
+      }
+   }
+
+   if ((mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL)) && imesa->depth_rb) {
+      struct savage_renderbuffer *drb = imesa->depth_rb;
+      GLuint value = 0, wmask = 0;
+      GLbitfield done = 0;
+
+      if (mask & BUFFER_BIT_DEPTH) {
+         /* Depth range is reversed, see savageCalcViewport */
+         if (ctx->Depth.Mask) {
+            const GLdouble z = 1.0 - ctx->Depth.Clear;
+
+            if (drb->cpp == 2) {
+               value = imesa->float_depth ? savageEncodeFloat16(z) :
+                  (GLuint) (z * DEPTH_SCALE_16);
+               wmask = 0xffffffff;
+            } else {
+               value = imesa->float_depth ? savageEncodeFloat24(z) :
+                  (GLuint) (z * DEPTH_SCALE_24);
+               wmask = 0x00ffffff;
+            }
+         }
+         done |= BUFFER_BIT_DEPTH;
+      }
+
+      if ((mask & BUFFER_BIT_STENCIL) && imesa->hw_stencil) {
+         value |= (ctx->Stencil.Clear & 0xff) << 24;
+         wmask |= (ctx->Stencil.WriteMask[0] & 0xff) << 24;
+         done |= BUFFER_BIT_STENCIL;
+      }
+
+      if (!wmask || savageFillRenderbuffer(imesa, drb, cx, cy, cw, ch,
+                                           value, wmask))
+         mask &= ~done;
+   }
+
+   if (mask)
+      _swrast_Clear( ctx, mask );
 }
 
-static void savageDDFinish( struct gl_context *ctx  ) 
+static void
+savageDDFinish( struct gl_context *ctx )
 {
-    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
-    if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG)
-	fprintf (stderr, "%s\n", __FUNCTION__);
-    savageFlushVertices (imesa);
-    savageFlushCmdBuf(imesa, GL_FALSE);
-    WAIT_IDLE_EMPTY(imesa);
+   savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+
+   ctx->Driver.Flush(ctx, 0);
+
+   if (imesa->sync_bo)
+      savage_bo_wait(imesa->sync_bo, 0);
 }
 
-void savageDDInitIoctlFuncs( struct gl_context *ctx )
+static void
+savageDDFlush( struct gl_context *ctx, unsigned gallium_flush_flags )
 {
-   ctx->Driver.Clear = savageDDClear;
-   ctx->Driver.Flush = savageDDFlush;
-   ctx->Driver.Finish = savageDDFinish;
+   savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+   __DRIcontext *driContext = imesa->driContext;
+
+   savageFlushCmdBuf( imesa );
+
+   /* Teardown binds the context without a drawable */
+   if (imesa->front_buffer_dirty && ctx->DrawBuffer &&
+       _mesa_is_winsys_fbo(ctx->DrawBuffer)) {
+      __DRIscreen *const screen = imesa->savageScreen->sPriv;
+
+      if (screen->dri2.loader && screen->dri2.loader->base.version >= 2 &&
+          screen->dri2.loader->flushFrontBuffer &&
+          driContext->driDrawablePriv &&
+          driContext->driDrawablePriv->loaderPrivate) {
+         /* The loader flushes this context again while copying, rendering
+          * to the front buffer sets the flag again
+          */
+         imesa->front_buffer_dirty = GL_FALSE;
+         (*screen->dri2.loader->flushFrontBuffer)(driContext->driDrawablePriv,
+                       driContext->driDrawablePriv->loaderPrivate);
+      }
+   }
+}
+
+/**
+ * CopyPixels with the blitter, without zoom, pixel transfer or per
+ * fragment operations.
+ */
+static GLboolean
+savageTryCopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
+                     GLsizei width, GLsizei height,
+                     GLint dstx, GLint dsty, GLenum type )
+{
+   savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct gl_framebuffer *read_fb = ctx->ReadBuffer;
+   struct savage_surface src, dst;
+   GLint orig_dstx, orig_dsty, orig_srcx, orig_srcy;
+
+   if (type != GL_COLOR ||
+       !_mesa_is_winsys_fbo(fb) || !_mesa_is_winsys_fbo(read_fb) ||
+       fb->_NumColorDrawBuffers != 1 || !fb->_ColorDrawBuffers[0] ||
+       !read_fb->_ColorReadBuffer ||
+       ctx->_ImageTransferState ||
+       ctx->Depth.Test || _mesa_stencil_is_enabled(ctx) ||
+       ctx->Fog.Enabled || ctx->Texture._MaxEnabledTexImageUnit != -1 ||
+       ctx->Color.AlphaEnabled || ctx->Color.BlendEnabled ||
+       ctx->Color.ColorLogicOpEnabled ||
+       GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf ||
+       ctx->Pixel.ZoomX != 1.0F || ctx->Pixel.ZoomY != 1.0F)
+      return GL_FALSE;
+
+   savagePrepareRender( imesa );
+   _mesa_update_state( ctx );
+
+   savageRenderbufferSurface(savage_renderbuffer(fb->_ColorDrawBuffers[0]),
+                             &dst);
+   savageRenderbufferSurface(savage_renderbuffer(read_fb->_ColorReadBuffer),
+                             &src);
+   if (!src.bo || !dst.bo || !src.tiled || !dst.tiled)
+      return GL_FALSE;
+
+   /* Clip to destination buffer. */
+   orig_dstx = dstx;
+   orig_dsty = dsty;
+   if (!_mesa_clip_to_region(fb->_Xmin, fb->_Ymin, fb->_Xmax, fb->_Ymax,
+			     &dstx, &dsty, &width, &height))
+      return GL_TRUE;
+   srcx += dstx - orig_dstx;
+   srcy += dsty - orig_dsty;
+
+   /* Clip to source buffer. */
+   orig_srcx = srcx;
+   orig_srcy = srcy;
+   if (!_mesa_clip_to_region(0, 0, read_fb->Width, read_fb->Height,
+			     &srcx, &srcy, &width, &height))
+      return GL_TRUE;
+   dstx += srcx - orig_srcx;
+   dsty += srcy - orig_srcy;
+
+   /* Window system buffers are stored top to bottom */
+   if (!savageBlitSurface( imesa, &src, srcx, read_fb->Height - srcy - height,
+                           &dst, dstx, fb->Height - dsty - height,
+                           width, height ))
+      return GL_FALSE;
+
+   if (_mesa_is_front_buffer_drawing(fb))
+      imesa->front_buffer_dirty = GL_TRUE;
+
+   return GL_TRUE;
+}
+
+static void
+savageDDCopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
+                    GLsizei width, GLsizei height,
+                    GLint dstx, GLint dsty, GLenum type )
+{
+   if (!savageTryCopyPixels( ctx, srcx, srcy, width, height, dstx, dsty, type ))
+      _swrast_CopyPixels( ctx, srcx, srcy, width, height, dstx, dsty, type );
+}
+
+void savageDDInitIoctlFuncs( struct dd_function_table *functions )
+{
+   functions->Clear = savageDDClear;
+   functions->Flush = savageDDFlush;
+   functions->Finish = savageDDFinish;
+   functions->CopyPixels = savageDDCopyPixels;
 }

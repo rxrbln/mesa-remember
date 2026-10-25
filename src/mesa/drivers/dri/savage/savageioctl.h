@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -28,176 +29,62 @@
 
 #include "savagecontext.h"
 
-void savageFlushVertices( savageContextPtr mmesa ); 
+/* Maximum payload dwords of one packet */
+#define SAVAGE_PKT_MAX_DWORDS	0xffff
 
-unsigned int savageEmitEventLocked( savageContextPtr imesa, unsigned int flags );
-unsigned int savageEmitEvent( savageContextPtr imesa, unsigned int flags );
-void savageWaitEvent( savageContextPtr imesa, unsigned int event);
+/* A 2D engine surface, see struct drm_savage_pkt_fill */
+struct savage_surface {
+   struct savage_bo *bo;
+   GLuint pitch;		/* bytes */
+   GLuint cpp;
+   GLboolean tiled;
+};
 
-void savageFlushCmdBufLocked( savageContextPtr imesa, GLboolean discard );
-void savageFlushCmdBuf( savageContextPtr imesa, GLboolean discard );
+void savageFlushVertices( savageContextPtr imesa );
+void savageFlushCmdBuf( savageContextPtr imesa );
+void savageFlushFrame( savageContextPtr imesa );
+GLboolean savageReserveBatch( savageContextPtr imesa,
+                              struct savage_bo *const *bos,
+                              const bool *texture, unsigned nr_bos,
+                              unsigned ndw );
+GLboolean savageEmitHwState( savageContextPtr imesa, unsigned ndw );
+GLboolean savageBlitSurface( savageContextPtr imesa,
+                             const struct savage_surface *src,
+                             GLint srcx, GLint srcy,
+                             const struct savage_surface *dst,
+                             GLint dstx, GLint dsty,
+                             GLsizei width, GLsizei height );
+void savageRenderbufferSurface( const struct savage_renderbuffer *rb,
+                                struct savage_surface *surf );
 
-void savageDDInitIoctlFuncs( struct gl_context *ctx );
+void savageDDInitIoctlFuncs( struct dd_function_table *functions );
 
-void savageSwapBuffers( __DRIdrawable *dPriv );
-
-#define WAIT_IDLE_EMPTY(imesa) do { \
-    if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG) \
-        fprintf (stderr, "WAIT_IDLE_EMPTY in %s\n", __FUNCTION__); \
-    savageWaitEvent(imesa, \
-		    savageEmitEvent(imesa, SAVAGE_WAIT_2D|SAVAGE_WAIT_3D)); \
+#define FLUSH_BATCH(imesa) do {						\
+    if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG)				\
+        fprintf (stderr, "FLUSH_BATCH in %s\n", __func__);		\
+    if ((imesa)->vb_used) savageFlushVertices(imesa);			\
 } while (0)
 
-#define WAIT_IDLE_EMPTY_LOCKED(imesa) do { \
-    if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG) \
-        fprintf (stderr, "WAIT_IDLE_EMPTY_LOCKED in %s\n", __FUNCTION__); \
-    savageWaitEvent(imesa, savageEmitEventLocked( \
-			imesa, SAVAGE_WAIT_2D|SAVAGE_WAIT_3D)); \
-} while (0)
-
-#define FLUSH_BATCH(imesa) do { \
-    if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG) \
-        fprintf (stderr, "FLUSH_BATCH in %s\n", __FUNCTION__); \
-    savageFlushVertices(imesa); \
-    savageFlushCmdBuf(imesa, GL_FALSE); \
-} while (0)
-
-extern void savageGetDMABuffer( savageContextPtr imesa );
-
-static INLINE
-void savageReleaseIndexedVerts( savageContextPtr imesa )
-{
-    imesa->firstElt = -1;
-}
-
-static INLINE
-GLboolean savageHaveIndexedVerts( savageContextPtr imesa )
-{
-    return (imesa->firstElt != -1);
-}
-
-static INLINE
+/* Room for words dwords of vertices of the current primitive type */
+static inline
 uint32_t *savageAllocVtxBuf( savageContextPtr imesa, GLuint words )
 {
-   struct savage_vtxbuf_t *buffer = imesa->vtxBuf;
    uint32_t *head;
 
-   if (buffer == &imesa->dmaVtxBuf) {
-       if (!buffer->total) {
-	   LOCK_HARDWARE(imesa);
-	   savageGetDMABuffer(imesa);
-	   UNLOCK_HARDWARE(imesa);
-       } else if (buffer->used + words > buffer->total) {
-	   if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG)
-	       fprintf (stderr, "... flushing DMA buffer in %s\n",
-			__FUNCTION__);
-	   savageReleaseIndexedVerts(imesa);
-	   savageFlushVertices(imesa);
-	   LOCK_HARDWARE(imesa);
-	   savageFlushCmdBufLocked(imesa, GL_TRUE); /* discard DMA buffer */
-	   savageGetDMABuffer(imesa);
-	   UNLOCK_HARDWARE(imesa);
-       }
-   } else if (buffer->used + words > buffer->total) {
-       if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG)
-	   fprintf (stderr, "... flushing client vertex buffer in %s\n",
-		    __FUNCTION__);
-       savageReleaseIndexedVerts(imesa);
-       savageFlushVertices(imesa);
-       LOCK_HARDWARE(imesa);
-       savageFlushCmdBufLocked(imesa, GL_FALSE); /* free clientVtxBuf */
-       UNLOCK_HARDWARE(imesa);
-   }
+   assert(words <= imesa->vb_size);
 
-   head = &buffer->buf[buffer->used];
+   if (imesa->vb_used &&
+       (imesa->vb_prim != imesa->HwPrim || imesa->vb_skip != imesa->skip ||
+	imesa->vb_used + words > imesa->vb_size))
+      savageFlushVertices(imesa);
 
-   buffer->used += words;
+   imesa->vb_prim = imesa->HwPrim;
+   imesa->vb_skip = imesa->skip;
+   imesa->vb_vsize = imesa->HwVertexSize;
+
+   head = imesa->vb + imesa->vb_used;
+   imesa->vb_used += words;
    return head;
-}
-
-static INLINE
-uint32_t *savageAllocIndexedVerts( savageContextPtr imesa, GLuint n )
-{
-    uint32_t *ret;
-    savageFlushVertices(imesa);
-    ret = savageAllocVtxBuf(imesa, n*imesa->HwVertexSize);
-    imesa->firstElt = imesa->vtxBuf->flushed / imesa->HwVertexSize;
-    imesa->vtxBuf->flushed = imesa->vtxBuf->used;
-    return ret;
-}
-
-/* Flush Elts:
- * - Complete the drawing command with the correct number of indices.
- * - Actually allocate entries for the indices in the command buffer.
- *   (This allocation must succeed without wrapping the cmd buffer!)
- */
-static INLINE
-void savageFlushElts( savageContextPtr imesa )
-{
-    if (imesa->elts.cmd) {
-	GLuint qwords = (imesa->elts.n + 3) >> 2;
-	assert(imesa->cmdBuf.write - imesa->cmdBuf.base + qwords
-	       <= imesa->cmdBuf.size);
-	imesa->cmdBuf.write += qwords;
-
-	imesa->elts.cmd->idx.count = imesa->elts.n;
-	imesa->elts.cmd = NULL;
-    }
-}
-
-/* Allocate a command buffer entry with <bytes> bytes of arguments:
- * - implies savageFlushElts
- */
-static INLINE
-drm_savage_cmd_header_t *savageAllocCmdBuf( savageContextPtr imesa, GLuint bytes )
-{
-    drm_savage_cmd_header_t *ret;
-    GLuint qwords = ((bytes + 7) >> 3) + 1; /* round up */
-    assert (qwords < imesa->cmdBuf.size);
-
-    savageFlushElts(imesa);
-
-    if (imesa->cmdBuf.write - imesa->cmdBuf.base + qwords > imesa->cmdBuf.size)
-	savageFlushCmdBuf(imesa, GL_FALSE);
-
-    ret = (drm_savage_cmd_header_t *)imesa->cmdBuf.write;
-    imesa->cmdBuf.write += qwords;
-    return ret;
-}
-
-/* Allocate Elts:
- * - if it doesn't fit, flush the cmd buffer first
- * - allocates the drawing command on the cmd buffer if there is no
- *   incomplete indexed drawing command yet
- * - increments the number of elts. Final allocation is done in savageFlushElts
- */
-static INLINE
-uint16_t *savageAllocElts( savageContextPtr imesa, GLuint n )
-{
-    uint16_t *ret;
-    GLuint qwords;
-    assert (savageHaveIndexedVerts(imesa));
-
-    if (imesa->elts.cmd)
-	qwords = (imesa->elts.n + n + 3) >> 2;
-    else
-	qwords = ((n + 3) >> 2) + 1;
-    if (imesa->cmdBuf.write - imesa->cmdBuf.base + qwords > imesa->cmdBuf.size)
-	savageFlushCmdBuf(imesa, GL_FALSE); /* implies savageFlushElts */
-
-    if (!imesa->elts.cmd) {
-	savageFlushVertices(imesa);
-	imesa->elts.cmd = savageAllocCmdBuf(imesa, 0);
-	imesa->elts.cmd->idx.cmd = (imesa->vtxBuf == &imesa->dmaVtxBuf) ?
-	    SAVAGE_CMD_DMA_IDX : SAVAGE_CMD_VB_IDX;
-	imesa->elts.cmd->idx.prim = imesa->HwPrim;
-	imesa->elts.cmd->idx.skip = imesa->skip;
-	imesa->elts.n = 0;
-    }
-
-    ret = (uint16_t *)(imesa->elts.cmd+1) + imesa->elts.n;
-    imesa->elts.n += n;
-    return ret;
 }
 
 #endif

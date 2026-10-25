@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -22,261 +23,346 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+/**
+ * \file savagespan.c
+ * CPU access to the tiled renderbuffers: mapped rectangles are copied
+ * through a linear staging buffer object with the 2D engine.
+ */
+
+#include <stdlib.h>
+#include <string.h>
+
 #include "main/mtypes.h"
-#include "savagedd.h"
-#include "savagespan.h"
-#include "savageioctl.h"
-#include "savage_3d_reg.h"
+#include "main/formats.h"
+#include "main/renderbuffer.h"
+#include "main/fbobject.h"
+#include "main/framebuffer.h"
 #include "swrast/swrast.h"
+#include "swrast/s_context.h"
+#include "swrast/s_renderbuffer.h"
+#include "util/u_memory.h"
 
-#define DBG 0
+#include "savagecontext.h"
+#include "savageioctl.h"
+#include "savagespan.h"
+#include "savage_swap.h"
 
-#define LOCAL_VARS						\
-   driRenderbuffer *drb = (driRenderbuffer *) rb;		\
-   __DRIdrawable *const dPriv = drb->dPriv;		\
-   GLuint cpp   = drb->cpp;					\
-   GLuint pitch = drb->pitch;					\
-   GLuint height = dPriv->h;					\
-   GLubyte *buf = drb->Base.Data + dPriv->x * cpp + dPriv->y * pitch;	\
-   GLuint p;							\
-   (void) p
-
-#define LOCAL_DEPTH_VARS					\
-   driRenderbuffer *drb = (driRenderbuffer *) rb;		\
-   __DRIdrawable *const dPriv = drb->dPriv;		\
-   GLuint zpp   = drb->cpp;					\
-   GLuint pitch = drb->pitch;					\
-   GLuint height = dPriv->h;					\
-   GLubyte *buf = drb->Base.Data + dPriv->x * zpp + dPriv->y * pitch;
-
-#define LOCAL_STENCIL_VARS LOCAL_DEPTH_VARS
-
-#define Y_FLIP(_y) (height - _y - 1)
-
-#define HW_LOCK()
-
-#define HW_UNLOCK()
-
-#define HW_WRITE_LOCK()
-
-#define HW_READ_LOCK()
+#define SAVAGE_RB_CLASS 0x53415652	/* "SAVR" */
 
 
-/* 16 bit, 565 rgb color spanline and pixel functions
- */
-#define SPANTMP_PIXEL_FMT GL_RGB
-#define SPANTMP_PIXEL_TYPE GL_UNSIGNED_SHORT_5_6_5
-
-#define TAG(x) savage##x##_565
-#define TAG2(x,y) savage##x##_565##y
-#include "spantmp2.h"
-
-
-/* 32 bit, 8888 ARGB color spanline and pixel functions
- */
-#define SPANTMP_PIXEL_FMT GL_BGRA
-#define SPANTMP_PIXEL_TYPE GL_UNSIGNED_INT_8_8_8_8_REV
-
-#define TAG(x) savage##x##_8888
-#define TAG2(x,y) savage##x##_8888##y
-#include "spantmp2.h"
-
-
-#undef HW_WRITE_LOCK
-#define HW_WRITE_LOCK()
-#undef HW_READ_LOCK
-#define HW_READ_LOCK()
-
-
-
-/* 16 bit integer depthbuffer functions
- * Depth range is reversed. See also savageCalcViewport.
- */
-#define VALUE_TYPE GLushort
-
-#define WRITE_DEPTH( _x, _y, d ) \
-    *(GLushort *)(buf + ((_x)<<1) + (_y)*pitch) = 0xFFFF - d
-
-#define READ_DEPTH( d, _x, _y ) \
-    d = 0xFFFF - *(GLushort *)(buf + ((_x)<<1) + (_y)*pitch)
-
-#define TAG(x) savage##x##_z16
-#include "depthtmp.h"
-
-
-
-
-/* 16 bit float depthbuffer functions
- */
-#define VALUE_TYPE GLushort
-
-#define WRITE_DEPTH( _x, _y, d ) \
-    *(GLushort *)(buf + ((_x)<<1) + (_y)*pitch) = \
-        savageEncodeFloat16( 1.0 - (GLfloat)d/65535.0 )
-
-#define READ_DEPTH( d, _x, _y ) \
-    d = 65535 - \
-        savageDecodeFloat16( *(GLushort *)(buf + ((_x)<<1) + (_y)*pitch) ) * \
-	65535.0
-
-#define TAG(x) savage##x##_z16f
-#include "depthtmp.h"
-
-
-
-
-/* 8-bit stencil /24-bit integer depth depthbuffer functions.
- * Depth range is reversed. See also savageCalcViewport.
- */
-#define VALUE_TYPE GLuint
-
-#define WRITE_DEPTH( _x, _y, d ) do {				\
-   GLuint tmp = *(GLuint *)(buf + ((_x)<<2) + (_y)*pitch);	\
-   tmp &= 0xFF000000;						\
-   tmp |= 0x00FFFFFF - d;					\
-   *(GLuint *)(buf + (_x<<2) + _y*pitch)  = tmp;		\
-} while(0)
-
-#define READ_DEPTH( d, _x, _y )	\
-   d = 0x00FFFFFF - (*(GLuint *)(buf + ((_x)<<2) + (_y)*pitch) & 0x00FFFFFF)
-
-#define TAG(x) savage##x##_s8_z24
-#include "depthtmp.h"
-
-
-
-
-/* 24 bit float depthbuffer functions
- */
-#define VALUE_TYPE GLuint
-
-#define WRITE_DEPTH( _x, _y, d ) do {				\
-    GLuint tmp = *(GLuint *)(buf + ((_x)<<2) + (_y)*pitch);	\
-    tmp &= 0xFF000000;						\
-    tmp |= savageEncodeFloat24( 1.0 - (GLfloat)d/16777215.0 );	\
-   *(GLuint *)(buf + (_x<<2) + _y*pitch)  = tmp;		\
-} while(0)
-
-#define READ_DEPTH( d, _x, _y )					\
-    d = 16777215 - savageDecodeFloat24(				\
-	*(GLuint *)(buf + ((_x)<<2) + (_y)*pitch) & 0x00FFFFFF)	\
-	* 16777215.0
-
-#define TAG(x) savage##x##_s8_z24f
-#include "depthtmp.h"
-
-
-#define WRITE_STENCIL( _x, _y, d ) do {				\
-   GLuint tmp = *(GLuint *)(buf + ((_x)<<2) + (_y)*pitch);	\
-   tmp &= 0x00FFFFFF;						\
-   tmp |= (((GLuint)d)<<24) & 0xFF000000;			\
-   *(GLuint *)(buf + ((_x)<<2) + (_y)*pitch) = tmp;		\
-} while(0)
-
-#define READ_STENCIL( d, _x, _y ) \
-   d = (GLstencil)((*(GLuint *)(buf + ((_x)<<2) + (_y)*pitch) & 0xFF000000) >> 24)
-
-#define TAG(x) savage##x##_s8_z24
-#include "stenciltmp.h"
-
-
-
-/*
- * Wrappers around _swrast_Copy/Draw/ReadPixels that make sure all
- * primitives are flushed and the hardware is idle before accessing
- * the frame buffer.
- */
 static void
-savageCopyPixels( struct gl_context *ctx,
-		  GLint srcx, GLint srcy, GLsizei width, GLsizei height,
-		  GLint destx, GLint desty,
-		  GLenum type )
+savageDeleteRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
 {
-    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
-    FLUSH_BATCH(imesa);
-    WAIT_IDLE_EMPTY(imesa);
-    _swrast_CopyPixels(ctx, srcx, srcy, width, height, destx, desty, type);
-}
-static void
-savageDrawPixels( struct gl_context *ctx,
-		  GLint x, GLint y,
-		  GLsizei width, GLsizei height,
-		  GLenum format, GLenum type,
-		  const struct gl_pixelstore_attrib *packing,
-		  const GLvoid *pixels )
-{
-    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
-    FLUSH_BATCH(imesa);
-    WAIT_IDLE_EMPTY(imesa);
-    _swrast_DrawPixels(ctx, x, y, width, height, format, type, packing, pixels);
-}
-static void
-savageReadPixels( struct gl_context *ctx,
-		  GLint x, GLint y, GLsizei width, GLsizei height,
-		  GLenum format, GLenum type,
-		  const struct gl_pixelstore_attrib *packing,
-		  GLvoid *pixels )
-{
-    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
-    FLUSH_BATCH(imesa);
-    WAIT_IDLE_EMPTY(imesa);
-    _swrast_ReadPixels(ctx, x, y, width, height, format, type, packing, pixels);
+   struct savage_renderbuffer *srb = savage_renderbuffer(rb);
+
+   free( srb->map_buffer );
+   savage_bo_reference( &srb->map_bo, NULL );
+   savage_bo_reference( &srb->bo, NULL );
+   _mesa_delete_renderbuffer( ctx, rb );
 }
 
-/*
- * Make sure the hardware is idle when span-rendering.
+/* Window renderbuffers are sized by the window system, see
+ * savage_update_renderbuffers.
  */
-static void savageSpanRenderStart( struct gl_context *ctx )
+static GLboolean
+savageAllocWindowStorage( struct gl_context *ctx, struct gl_renderbuffer *rb,
+                          GLenum internalFormat, GLuint width, GLuint height )
+{
+   rb->Width = width;
+   rb->Height = height;
+   rb->InternalFormat = internalFormat;
+   return GL_TRUE;
+}
+
+struct savage_renderbuffer *
+savage_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv )
+{
+   struct savage_renderbuffer *srb = CALLOC_STRUCT( savage_renderbuffer );
+   struct gl_renderbuffer *rb;
+
+   if (!srb)
+      return NULL;
+
+   rb = &srb->base.Base;
+   _mesa_init_renderbuffer( rb, 0 );
+   rb->ClassID = SAVAGE_RB_CLASS;
+   rb->Format = format;
+   rb->_BaseFormat = _mesa_get_format_base_format( format );
+   rb->InternalFormat = _mesa_get_format_base_format( format );
+   rb->Delete = savageDeleteRenderbuffer;
+   rb->AllocStorage = savageAllocWindowStorage;
+
+   srb->cpp = _mesa_get_format_bytes( format );
+   srb->dPriv = driDrawPriv;
+   return srb;
+}
+
+static GLboolean
+savage_is_depth( const struct savage_renderbuffer *srb )
+{
+   const GLenum base = srb->base.Base._BaseFormat;
+
+   return base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL;
+}
+
+/* Depth is stored reversed (and optionally as float), see
+ * savageCalcViewport.  The conversion is its own inverse for integers.
+ */
+static void
+savage_convert_depth( savageContextPtr imesa, struct savage_renderbuffer *srb,
+                      GLubyte *row, GLuint w, GLboolean to_hw )
+{
+   GLuint i;
+
+   if (srb->cpp == 2) {
+      uint16_t *p = (uint16_t *) row;
+
+      for (i = 0; i < w; i++) {
+         if (!imesa->float_depth)
+            p[i] = 0xffff - p[i];
+         else if (to_hw)
+            p[i] = savageEncodeFloat16( 1.0 - p[i] / 65535.0 );
+         else
+            p[i] = (uint16_t) ((1.0 - savageDecodeFloat16( p[i] )) * 65535.0);
+      }
+   } else {
+      uint32_t *p = (uint32_t *) row;
+
+      for (i = 0; i < w; i++) {
+         uint32_t d = p[i] & 0x00ffffff;
+
+         if (!imesa->float_depth)
+            d = 0x00ffffff - d;
+         else if (to_hw)
+            d = savageEncodeFloat24( 1.0 - d / 16777215.0 );
+         else
+            d = (uint32_t) ((1.0 - savageDecodeFloat24( d )) * 16777215.0);
+         p[i] = (p[i] & 0xff000000) | d;
+      }
+   }
+}
+
+/* Copy rows between the staging map and the host copy of a mapping */
+static void
+savage_copy_rows( savageContextPtr imesa, struct savage_renderbuffer *srb,
+                  GLubyte *bo_map, GLuint bo_pitch, GLboolean to_hw )
+{
+   const unsigned swap = imesa->savageScreen->aperture_swap;
+   const GLuint bytes = srb->map_w * srb->cpp;
+   const GLboolean depth = savage_is_depth(srb);
+   GLuint y;
+
+   for (y = 0; y < srb->map_h; y++) {
+      GLubyte *host = srb->map_buffer + y * srb->map_pitch;
+      GLubyte *hw = bo_map + y * bo_pitch;
+
+      if (to_hw) {
+         if (depth)
+            savage_convert_depth(imesa, srb, host, srb->map_w, GL_TRUE);
+         savage_copy_swapped(hw, host, bytes, srb->cpp, swap);
+      } else {
+         savage_copy_swapped(host, hw, bytes, srb->cpp, swap);
+         if (depth)
+            savage_convert_depth(imesa, srb, host, srb->map_w, GL_FALSE);
+      }
+   }
+}
+
+/* Linear staging buffer of the mapped rectangle, reused while big enough */
+static GLboolean
+savage_staging( savageContextPtr imesa, struct savage_renderbuffer *srb,
+                struct savage_surface *lin )
+{
+   const uint64_t size = ALIGN((uint64_t) srb->map_pitch * srb->map_h, 4096);
+
+   if (!srb->map_bo || srb->map_bo->size < size) {
+      struct savage_bo *bo = savage_bo_create( &imesa->savageScreen->bom, size,
+                                               SAVAGE_GEM_DOMAIN_VRAM );
+      if (!bo)
+         return GL_FALSE;
+      savage_bo_reference( &srb->map_bo, NULL );
+      srb->map_bo = bo;
+   }
+
+   lin->bo = srb->map_bo;
+   lin->pitch = srb->map_pitch;
+   lin->cpp = srb->cpp;
+   lin->tiled = GL_FALSE;
+   return GL_TRUE;
+}
+
+/* Wait for the GPU to finish with a buffer before CPU access */
+static void
+savage_wait_bo( savageContextPtr imesa, struct savage_bo *bo, uint32_t flags )
+{
+   if (savage_cmdbuf_references(&imesa->cmdbuf, bo) || imesa->vb_used)
+      savageFlushCmdBuf(imesa);
+   savage_bo_wait(bo, flags);
+}
+
+static void
+savageMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
+                       GLuint x, GLuint y, GLuint w, GLuint h,
+                       GLbitfield mode, GLubyte **out_map, GLint *out_stride,
+                       bool flip_y )
 {
    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
-   FLUSH_BATCH(imesa);
-   WAIT_IDLE_EMPTY(imesa);
+   struct savage_renderbuffer *srb = savage_renderbuffer(rb);
+   struct savage_surface surf, lin;
+   GLubyte *map, *bo_map;
+   GLint stride;
+
+   if (rb->ClassID != SAVAGE_RB_CLASS) {
+      _swrast_map_soft_renderbuffer( ctx, rb, x, y, w, h, mode,
+                                     out_map, out_stride, flip_y );
+      return;
+   }
+
+   /* driver does not support GL_FRAMEBUFFER_FLIP_Y_MESA */
+   assert((rb->Name == 0) == flip_y);
+
+   *out_map = NULL;
+   *out_stride = 0;
+   if (!srb->bo || !w || !h)
+      return;
+
+   /* Window system buffers are stored top to bottom */
+   srb->map_x = x;
+   srb->map_y = (rb->Name == 0) ? rb->Height - y - h : y;
+   srb->map_w = w;
+   srb->map_h = h;
+   srb->map_pitch = ALIGN(w * srb->cpp, 32);
+   srb->map_mode = mode;
+
+   free( srb->map_buffer );
+   srb->map_buffer = malloc( (size_t) srb->map_pitch * h );
+   if (!srb->map_buffer)
+      return;
+
+   if (srb->tiled) {
+      if (!savage_staging( imesa, srb, &lin )) {
+         free( srb->map_buffer );
+         srb->map_buffer = NULL;
+         return;
+      }
+
+      if (!(mode & GL_MAP_INVALIDATE_RANGE_BIT) || !(mode & GL_MAP_WRITE_BIT)) {
+         savageRenderbufferSurface( srb, &surf );
+         if (!savageBlitSurface( imesa, &surf, srb->map_x, srb->map_y,
+                                 &lin, 0, 0, w, h ))
+            fprintf(stderr, "savage: renderbuffer readback of %ux%u failed\n",
+                    w, h);
+         savage_wait_bo( imesa, lin.bo, SAVAGE_GEM_WAIT_READ );
+         bo_map = savage_bo_map( lin.bo );
+         if (bo_map)
+            savage_copy_rows( imesa, srb, bo_map, lin.pitch, GL_FALSE );
+      }
+   } else {
+      /* Linear buffers are accessed in place through the aperture */
+      savage_wait_bo( imesa, srb->bo,
+                      (mode & GL_MAP_WRITE_BIT) ? 0 : SAVAGE_GEM_WAIT_READ );
+      bo_map = savage_bo_map( srb->bo );
+      if (!bo_map) {
+         free( srb->map_buffer );
+         srb->map_buffer = NULL;
+         return;
+      }
+      savage_copy_rows( imesa, srb, bo_map + (size_t) srb->map_y * srb->pitch +
+                        srb->map_x * srb->cpp, srb->pitch, GL_FALSE );
+   }
+
+   map = srb->map_buffer;
+   stride = srb->map_pitch;
+   if (rb->Name == 0) {
+      map += (size_t) stride * (h - 1);
+      stride = -stride;
+   }
+
+   *out_map = map;
+   *out_stride = stride;
 }
 
+static void
+savageUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
+{
+   savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+   struct savage_renderbuffer *srb = savage_renderbuffer(rb);
+   struct savage_surface surf, lin;
+   GLubyte *bo_map;
+
+   if (rb->ClassID != SAVAGE_RB_CLASS) {
+      _swrast_unmap_soft_renderbuffer( ctx, rb );
+      return;
+   }
+
+   if (!srb->map_buffer)
+      return;
+
+   if (srb->map_mode & GL_MAP_WRITE_BIT) {
+      if (srb->tiled) {
+         lin.bo = srb->map_bo;
+         lin.pitch = srb->map_pitch;
+         lin.cpp = srb->cpp;
+         lin.tiled = GL_FALSE;
+
+         savage_wait_bo( imesa, lin.bo, 0 );
+         bo_map = savage_bo_map( lin.bo );
+         if (bo_map) {
+            savage_copy_rows( imesa, srb, bo_map, lin.pitch, GL_TRUE );
+            savageRenderbufferSurface( srb, &surf );
+            if (!savageBlitSurface( imesa, &lin, 0, 0, &surf,
+                                    srb->map_x, srb->map_y,
+                                    srb->map_w, srb->map_h ))
+               fprintf(stderr, "savage: renderbuffer write back of %ux%u failed\n",
+                       srb->map_w, srb->map_h);
+         }
+      } else {
+         bo_map = savage_bo_map( srb->bo );
+         if (bo_map)
+            savage_copy_rows( imesa, srb, bo_map +
+                              (size_t) srb->map_y * srb->pitch +
+                              srb->map_x * srb->cpp, srb->pitch, GL_TRUE );
+      }
+   }
+
+   free( srb->map_buffer );
+   srb->map_buffer = NULL;
+}
+
+
+static void
+savageSpanRenderStart( struct gl_context *ctx )
+{
+   savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+
+   FLUSH_BATCH( imesa );
+   _swrast_span_render_start( ctx );
+}
+
+static void
+savageSpanRenderFinish( struct gl_context *ctx )
+{
+   savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+
+   _swrast_flush( ctx );
+   _swrast_span_render_finish( ctx );
+
+   if (_mesa_is_winsys_fbo(ctx->DrawBuffer) &&
+       _mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+      imesa->front_buffer_dirty = GL_TRUE;
+}
+
+
+void savageInitRenderbufferFuncs( struct dd_function_table *functions )
+{
+   functions->MapRenderbuffer = savageMapRenderbuffer;
+   functions->UnmapRenderbuffer = savageUnmapRenderbuffer;
+}
 
 void savageDDInitSpanFuncs( struct gl_context *ctx )
 {
    struct swrast_device_driver *swdd = _swrast_GetDeviceDriverReference(ctx);
+
    swdd->SpanRenderStart = savageSpanRenderStart;
-
-   /* XXX these should probably be plugged in elsewhere */
-   ctx->Driver.CopyPixels = savageCopyPixels;
-   ctx->Driver.DrawPixels = savageDrawPixels;
-   ctx->Driver.ReadPixels = savageReadPixels;
-}
-
-
-
-/**
- * Plug in the Get/Put routines for the given driRenderbuffer.
- */
-void
-savageSetSpanFunctions(driRenderbuffer *drb, const struct gl_config *vis,
-                       GLboolean float_depth)
-{
-   if (drb->Base.Format == MESA_FORMAT_RGB565) {
-      savageInitPointers_565(&drb->Base);
-   }
-   else if (drb->Base.Format == MESA_FORMAT_ARGB8888) {
-      savageInitPointers_8888(&drb->Base);
-   }
-   else if (drb->Base.Format == MESA_FORMAT_Z16) {
-      if (float_depth) {
-         savageInitDepthPointers_z16f(&drb->Base);
-      }
-      else {
-         savageInitDepthPointers_z16(&drb->Base);
-      }
-   }
-   else if (drb->Base.Format == MESA_FORMAT_S8_Z24) {
-      if (float_depth) {
-         savageInitDepthPointers_s8_z24f(&drb->Base);
-      }
-      else {
-         savageInitDepthPointers_s8_z24(&drb->Base);
-      }
-   }
-   else if (drb->Base.Format == MESA_FORMAT_S8) {
-      savageInitStencilPointers_s8_z24(&drb->Base);
-   }
+   swdd->SpanRenderFinish = savageSpanRenderFinish;
 }

@@ -74,6 +74,11 @@ if with_dri_ffb
   _dri_drivers += libffb
   _dri_link += 'ffb_dri.so'
 endif
+if with_dri_savage
+  subdir('savage')
+  _dri_drivers += libsavage
+  _dri_link += 'savage_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

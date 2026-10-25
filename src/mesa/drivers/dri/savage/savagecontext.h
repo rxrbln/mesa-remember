@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -23,7 +24,6 @@
  */
 
 
-
 #ifndef SAVAGECONTEXT_INC
 #define SAVAGECONTEXT_INC
 
@@ -31,29 +31,62 @@ typedef struct savage_context_t savageContext;
 typedef struct savage_context_t *savageContextPtr;
 typedef struct savage_texture_object_t *savageTextureObjectPtr;
 
+#include <stdint.h>
 #include "dri_util.h"
 #include "main/mtypes.h"
-#include "xf86drm.h"
-#include "drm.h"
-#include "savage_drm.h"
-#include "savage_init.h"
-#include "savage_3d_reg.h"
-#include "main/mm.h"
+#include "main/macros.h"
+#include "main/colormac.h"
+#include "math/m_matrix.h"
 #include "tnl/t_vertex.h"
+#include "swrast/s_context.h"
+#include "util/xmlconfig.h"
 
-#include "texmem.h"
+#include "drm-uapi/savage_drm.h"
+#include "savage_bo.h"
+#include "savage_cmdbuf.h"
+#include "savage_3d_reg.h"
 
-#include "xmlconfig.h"
+#define DRI_CONF_COLOR_REDUCTION_ROUND 0
+#define DRI_CONF_COLOR_REDUCTION_DITHER 1
+#define DRI_CONF_COLOR_REDUCTION(def) \
+   DRI_CONF_OPT_E(color_reduction, def, 0, 1, \
+                  "Initial color reduction method", \
+                  DRI_CONF_ENUM(0, "Round colors") \
+                  DRI_CONF_ENUM(1, "Dither colors"))
+
+#define DRI_CONF_TEXTURE_DEPTH_FB       0
+#define DRI_CONF_TEXTURE_DEPTH_32       1
+#define DRI_CONF_TEXTURE_DEPTH_16       2
+#define DRI_CONF_TEXTURE_DEPTH_FORCE_16 3
+#define DRI_CONF_TEXTURE_DEPTH(def) \
+   DRI_CONF_OPT_E(texture_depth, def, 0, 3, \
+                  "Texture color depth", \
+                  DRI_CONF_ENUM(0, "Prefer frame buffer color depth") \
+                  DRI_CONF_ENUM(1, "Prefer 32 bits per texel") \
+                  DRI_CONF_ENUM(2, "Prefer 16 bits per texel") \
+                  DRI_CONF_ENUM(3, "Force 16 bits per texel"))
+
+#define DRI_CONF_FLOAT_DEPTH(def) \
+   DRI_CONF_OPT_B(float_depth, def, "Use floating point depth buffer")
+
+#define DRI_CONF_NO_RAST(def) \
+   DRI_CONF_OPT_B(no_rast, def, "Disable 3D acceleration")
+
+#define SAVAGE_ENABLE_FASTPATH(def) \
+   DRI_CONF_OPT_B(enable_fastpath, def, "Use fast path for unclipped primitives")
+
+#define SAVAGE_SYNC_FRAMES(def) \
+   DRI_CONF_OPT_B(sync_frames, def, \
+                  "Synchronize with graphics hardware after each frame")
 
 /* Reasons to fallback on all primitives.
  */
 #define SAVAGE_FALLBACK_TEXTURE        0x1
 #define SAVAGE_FALLBACK_DRAW_BUFFER    0x2
 #define SAVAGE_FALLBACK_READ_BUFFER    0x4
-#define SAVAGE_FALLBACK_COLORMASK      0x8  
-#define SAVAGE_FALLBACK_SPECULAR       0x10 
+#define SAVAGE_FALLBACK_COLORMASK      0x8
+#define SAVAGE_FALLBACK_SPECULAR       0x10
 #define SAVAGE_FALLBACK_LOGICOP        0x20
-/*frank 2001/11/12 add the stencil fallbak*/
 #define SAVAGE_FALLBACK_STENCIL        0x40
 #define SAVAGE_FALLBACK_RENDERMODE     0x80
 #define SAVAGE_FALLBACK_BLEND_EQ       0x100
@@ -68,23 +101,16 @@ typedef struct savage_texture_object_t *savageTextureObjectPtr;
 #define SAVAGE_NEW_TEXTURE 0x1
 #define SAVAGE_NEW_CULL    0x2
 
-/* What needs to be changed for the current vertex dma buffer?
- * This will go away!
+/* State to be (re-)emitted ahead of the next primitive packet.
  */
-#define SAVAGE_UPLOAD_LOCAL	0x1  /* DrawLocalCtrl (S4) or 
-					DrawCtrl and ZBufCtrl (S3D) */
-#define SAVAGE_UPLOAD_TEX0	0x2  /* texture unit 0 */
-#define SAVAGE_UPLOAD_TEX1	0x4  /* texture unit 1 (S4 only) */
-#define SAVAGE_UPLOAD_FOGTBL	0x8  /* fog table */
-#define SAVAGE_UPLOAD_GLOBAL	0x10 /* most global regs */
-#define SAVAGE_UPLOAD_TEXGLOBAL 0x20 /* TexBlendColor (S4 only) */
-
-/*define the max numer of vertex in vertex buf*/
-#define SAVAGE_MAX_VERTEXS 0x10000
-
-/* Don't make it too big. We don't want to buffer up a whole frame
- * that would force the application to wait later. */
-#define SAVAGE_CMDBUF_SIZE 1024
+#define SAVAGE_UPLOAD_TARGET	0x1	/* TARGET packet */
+#define SAVAGE_UPLOAD_CLIP	0x2	/* CLIP packet */
+#define SAVAGE_UPLOAD_TEX0	0x4	/* TEXTURE packet of unit 0 */
+#define SAVAGE_UPLOAD_TEX1	0x8	/* TEXTURE packet of unit 1 (S4) */
+#define SAVAGE_UPLOAD_REGS	0x10	/* all registers, not only changed */
+#define SAVAGE_UPLOAD_ALL	(SAVAGE_UPLOAD_TARGET | SAVAGE_UPLOAD_CLIP | \
+				 SAVAGE_UPLOAD_TEX0 | SAVAGE_UPLOAD_TEX1 | \
+				 SAVAGE_UPLOAD_REGS)
 
 /* Use the templated vertex formats:
  */
@@ -98,91 +124,94 @@ typedef void (*savage_line_func)( savageContextPtr,
 				  savageVertex *, savageVertex * );
 typedef void (*savage_point_func)( savageContextPtr, savageVertex * );
 
+/* Kernel limits of render targets, see struct drm_savage_pkt_target */
+#define SAVAGE_MAX_TARGET	2048
+#define SAVAGE_MAX_COLOR_TILES	127
+#define SAVAGE_MAX_DEPTH_TILES	63
 
-/**************************************************************
- ****************    enums for chip IDs ************************
- **************************************************************/
+#define SAVAGE_TEX_MAXLEVELS 12
 
-#define CHIP_S3GX3MS1NB             0x8A25
-#define CHIP_S3GX3MS1NBK            0x8A26
-#define CHIP_S3TWISTER              0x8D01
-#define CHIP_S3TWISTERK             0x8D02
-#define CHIP_S3TWISTER_P4M          0x8D04
-#define CHIP_S3PARAMOUNT128         0x8C22              /*SuperSavage 128/MX*/
-#define CHIP_S3TRISTAR128SDR        0x8C2A              /*SuperSavage 128/IX*/
-#define CHIP_S3TRISTAR64SDRM7       0x8C2C              /*SuperSavage/IX M7 Package*/
-#define CHIP_S3TRISTAR64SDR         0x8C2E              /*SuperSavage/IX*/
-#define CHIP_S3TRISTAR64CDDR        0x8C2F              /*SuperSavage/IXC DDR*/
+/** \brief Texture tiling information */
+typedef struct savage_tileinfo_t {
+    GLuint width, height;       /**< tile width and height */
+    GLuint wInSub, hInSub;      /**< tile width and height in subtiles */
+    GLuint subWidth, subHeight; /**< subtile width and height */
+    GLuint tinyOffset[2];       /**< internal offsets size 1 and 2 images */
+} savageTileInfo, *savageTileInfoPtr;
 
-#define IS_SAVAGE(imesa) (imesa->savageScreen->deviceID == CHIP_S3GX3MS1NB ||	\
-			imesa->savageScreen->deviceID == CHIP_S3GX3MS1NBK || \
-                        imesa->savageScreen->deviceID == CHIP_S3TWISTER || \
-                        imesa->savageScreen->deviceID == CHIP_S3TWISTERK || \
-                        imesa->savageScreen->deviceID == CHIP_S3TWISTER_P4M || \
-                        imesa->savageScreen->deviceID == CHIP_S3PARAMOUNT128 || \
-                        imesa->savageScreen->deviceID == CHIP_S3TRISTAR128SDR || \
-                        imesa->savageScreen->deviceID == CHIP_S3TRISTAR64SDRM7 || \
-                        imesa->savageScreen->deviceID == CHIP_S3TRISTAR64SDR || \
-			imesa->savageScreen->deviceID == CHIP_S3TRISTAR64CDDR )
+/* All mipmap levels of a texture are stored in one buffer object in the
+ * tiled layout of the hardware, at the level offsets the hardware derives
+ * from the base level size.
+ */
+typedef struct savage_texture_object_t {
+    struct gl_texture_object base;
 
+    struct savage_bo *bo;
+    GLuint totalSize;		/* bytes the hardware may read */
+    GLint firstLevel, lastLevel;
+    GLuint offsets[SAVAGE_TEX_MAXLEVELS];
+    GLboolean dirty;		/* system images changed */
 
-struct savage_vtxbuf_t {
-    GLuint total, used, flushed; /* in 32 bit units */
-    GLuint idx;		/* for DMA buffers */
-    uint32_t *buf;
+    GLuint hwFormat;
+    GLuint texelBytes;
+    const savageTileInfo *tileInfo;
+} savageTexObj, *savageTexObjPtr;
+
+typedef struct savage_screen_private {
+   unsigned chip;		/* PCI device id */
+   unsigned family;		/* SAVAGE_FAMILY_* */
+   uint64_t vram_size;		/* video memory for buffer objects */
+   uint64_t agp_size;		/* AGP memory for textures */
+   unsigned aperture_swap;	/* byte swap unit of CPU VRAM accesses */
+
+   __DRIscreen *sPriv;
+   struct savage_bo_manager bom;
+   driOptionCache optionCache;
+} savageScreenPrivate;
+
+struct savage_renderbuffer {
+   struct swrast_renderbuffer base;
+
+   struct savage_bo *bo;
+   unsigned int cpp;
+   unsigned int pitch;		/* bytes */
+   GLboolean tiled;
+   __DRIdrawable *dPriv;
+
+   /* Linear copy of a mapped rectangle, see savagespan.c */
+   struct savage_bo *map_bo;
+   GLubyte *map_buffer;
+   GLbitfield map_mode;
+   GLuint map_x, map_y, map_w, map_h;	/* top-down buffer coordinates */
+   GLuint map_pitch;
 };
 
-struct savage_cmdbuf_t {
-    GLuint size; /* size in qwords */
-    drm_savage_cmd_header_t *base;  /* initial state starts here */
-    drm_savage_cmd_header_t *start; /* drawing/state commands start here */
-    drm_savage_cmd_header_t *write; /* append stuff here */
+struct savage_framebuffer {
+   struct gl_framebuffer base;
+   struct savage_renderbuffer *color_rb[2];
+   struct savage_renderbuffer *depth_rb;
 };
-
-struct savage_elt_t {
-    GLuint n;				/* number of elts currently allocated */
-    drm_savage_cmd_header_t *cmd;	/* the indexed drawing command */
-};
-
 
 struct savage_context_t {
-    GLint refcount;
+    struct gl_context glCtx;
+    __DRIcontext *driContext;
+    savageScreenPrivate *savageScreen;
+    GLboolean isS3D;		/* Savage3D, Savage/MX/IX */
 
-    struct gl_context *glCtx;
+    savageTexObjPtr CurrentTexObj[2];
 
-    int lastTexHeap;
-    driTexHeap *textureHeaps[SAVAGE_NR_TEX_HEAPS];
-    driTextureObject swapped;
-
-    driTextureObject *CurrentTexObj[2];
-
-    /* Hardware state
+    /* Hardware state: the register shadow and the values emitted in the
+     * current batch.
      */
-
-    savageRegisters regs, oldRegs, globalRegMask;
+    savageRegisters regs, oldRegs;
 
     /* Manage our own state */
-    GLuint new_state; 
-    GLuint new_gl_state;
+    GLuint new_state;
+    GLuint NewGLState;
     GLboolean ptexHack;
 
-    /* Command buffer */
-    struct savage_cmdbuf_t cmdBuf;
-
-    /* Elt book-keeping */
-    struct savage_elt_t elts;
-    GLint firstElt;
-
-    /* Vertex buffers */
-    struct savage_vtxbuf_t dmaVtxBuf, clientVtxBuf;
-    struct savage_vtxbuf_t *vtxBuf;
-
-    /* aperture base */
-    GLubyte *apertureBase[5];
-    GLuint aperturePitch;
     /* Manage hardware state */
     GLuint dirty;
-    GLboolean lostContext;
     GLuint bTexEn1;
     /* One of the few bits of hardware state that can't be calculated
      * completely on the fly:
@@ -190,20 +219,19 @@ struct savage_context_t {
     GLuint LcsCullMode;
     GLuint texEnvColor;
 
-   /* Vertex state 
+   /* Vertex state
     */
    GLuint vertex_size;
    struct tnl_attr_map vertex_attrs[VERT_ATTRIB_MAX];
    GLuint vertex_attr_count;
-   char *verts;			/* points to tnl->clipspace.vertex_buf */
+   GLubyte *verts;		/* points to tnl->clipspace.vertex_buf */
+   GLmatrix ViewportMatrix;
 
-   /* Rasterization state 
+   /* Rasterization state
     */
-   GLuint SetupNewInputs;
    GLuint SetupIndex;
    GLuint RenderIndex;
-   
-   GLuint hw_primitive;
+
    GLenum raster_primitive;
    GLenum render_primitive;
 
@@ -211,78 +239,39 @@ struct savage_context_t {
    GLubyte HwPrim;
    GLuint HwVertexSize;
 
-   /* Fallback rasterization functions 
+   /* Fallback rasterization functions
     */
    savage_point_func draw_point;
    savage_line_func draw_line;
    savage_tri_func draw_tri;
 
-    /* Funny mesa mirrors
-     */
-    GLuint MonoColor;
-    GLuint ClearColor;
-    GLfloat depth_scale;
-    GLfloat hw_viewport[16];
-    /* DRI stuff */
-    GLuint bufferSize;
-
-    struct gl_framebuffer *glBuffer;
-   
     /* Two flags to keep track of fallbacks. */
     GLuint Fallback;
 
-    GLuint needClip;
+    /* Current render target */
+    struct savage_renderbuffer *draw_rb;
+    struct savage_renderbuffer *depth_rb;
+    struct drm_savage_pkt_clip clip;
+    GLboolean front_buffer_dirty;
 
-    /* These refer to the current draw (front vs. back) buffer:
+    /* Vertices of the next primitive packet, SAVAGE_PRIM(vb_prim, vb_skip)
+     * with vb_vsize dwords per vertex
      */
-    int drawX;   		/* origin of drawable in draw buffer */
-    int drawY;
-    GLuint numClipRects;		/* cliprects for that buffer */
-    GLint currentClip;
-    drm_clip_rect_t *pClipRects;
+    GLuint *vb;
+    GLuint vb_used;		/* dwords */
+    GLuint vb_size;		/* dwords */
+    GLuint vb_prim, vb_skip, vb_vsize;
 
-    /*  use this bit to support single/double buffer */
-    GLuint IsDouble;
-    /*  use this to indicate Fullscreen mode */   
-    GLuint IsFullScreen; /* FIXME - open/close fullscreen is gone, is this needed? */
-    GLuint backup_frontOffset;
-    GLuint backup_backOffset;
-    GLuint backup_frontBitmapDesc;
-    GLuint toggle;
-    GLuint backup_streamFIFO;
-    GLuint NotFirstFrame;
-   
-    GLboolean inSwap;
-    GLuint lastSwap;
-    GLuint ctxAge;
-    GLuint dirtyAge;
-    GLuint any_contend;		/* throttle me harder */
+    struct savage_cmdbuf cmdbuf;
 
-    /* Scissor state needs to be mirrored so buffered commands can be
-     * emitted with the old scissor state when scissor state changes.
+    /* Referenced by every submission to wait for all rendering, and
+     * alternating per-frame buffers to throttle the command queue
      */
-    struct {
-	GLboolean enabled;
-	GLint x, y;
-	GLsizei w, h;
-    } scissor;
-
-    drm_context_t hHWContext;
-    drm_hw_lock_t *driHwLock;
-    GLuint driFd;
-
-    __DRIdrawable *driDrawable;
-    __DRIdrawable *driReadable;
-
-    __DRIscreen *driScreen;
-    savageScreenPrivate *savageScreen; 
-    drm_savage_sarea_t *sarea;
+    struct savage_bo *sync_bo;
+    struct savage_bo *throttle_bo[2];
+    unsigned frame;
 
     GLboolean hw_stencil;
-
-    /* Performance counters
-     */
-    GLuint c_textureSwaps;
 
     /* Configuration cache
      */
@@ -291,14 +280,25 @@ struct savage_context_t {
     GLboolean no_rast;
     GLboolean float_depth;
     GLboolean enable_fastpath;
-    GLboolean enable_vdma;
     GLboolean sync_frames;
 };
 
-#define SAVAGE_CONTEXT(ctx) ((savageContextPtr)(ctx->DriverCtx))
+#define SAVAGE_CONTEXT(ctx) ((savageContextPtr)(ctx))
+
+static inline struct savage_renderbuffer *
+savage_renderbuffer(struct gl_renderbuffer *rb)
+{
+   return (struct savage_renderbuffer *) rb;
+}
+
+static inline savageTexObjPtr
+savage_tex_obj(struct gl_texture_object *tObj)
+{
+   return (savageTexObjPtr) tObj;
+}
 
 /* To remove all debugging, make sure SAVAGE_DEBUG is defined as a
- * preprocessor symbol, and equal to zero.  
+ * preprocessor symbol, and equal to zero.
  */
 #ifndef SAVAGE_DEBUG
 extern int SAVAGE_DEBUG;
@@ -311,11 +311,12 @@ extern int SAVAGE_DEBUG;
 #define DEBUG_DMA            0x010
 #define DEBUG_STATE          0x020
 
-#define TARGET_FRONT    0x0
-#define TARGET_BACK     0x1
-#define TARGET_DEPTH    0x2
-
 #define SUBPIXEL_X -0.5
 #define SUBPIXEL_Y -0.375
+
+void savage_update_renderbuffers( __DRIcontext *context,
+                                  __DRIdrawable *drawable );
+void savagePrepareRender( savageContextPtr imesa );
+const __DRIextension **__driDriverGetExtensions_savage(void);
 
 #endif
