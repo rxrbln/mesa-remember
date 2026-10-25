@@ -138,8 +138,8 @@ typedef struct {
    GLuint tex_cntl;
 } mach64_context_regs_t;
 
-/* Only the base level is used, stored with a pitch of its width in one
- * buffer object per texture.
+/* The base level, or the mipmap chain from it, stored with a pitch of the
+ * level width in one buffer object per texture.
  */
 struct mach64_texture_object {
    struct gl_texture_object base;
@@ -147,6 +147,8 @@ struct mach64_texture_object {
    struct mach64_bo *bo;
    GLuint totalSize;
    GLboolean dirty;		/* system memory image changed */
+   GLuint levels;		/* levels stored in the buffer object */
+   GLuint levelOffset[MACH64_TEX_MAX_LEVELS];
 
    GLint widthLog2;
    GLint heightLog2;
@@ -157,6 +159,8 @@ struct mach64_texture_object {
 
    GLboolean BilinearMin;
    GLboolean BilinearMag;
+   GLboolean MipMin;		/* minification selects mipmap levels */
+   GLboolean MipLinear;		/* and blends between two of them */
    GLboolean ClampS;
    GLboolean ClampT;
 };

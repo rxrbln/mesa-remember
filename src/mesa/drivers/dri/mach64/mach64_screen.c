@@ -263,6 +263,9 @@ mach64InitScreen( __DRIscreen *driScreen )
    if ( mach64GetParam( driScreen->fd, MACH64_PARAM_APERTURE_SWAP, &value ) == 0 )
       mach64Screen->aperture_swap = value;
 
+   if ( mach64GetParam( driScreen->fd, MACH64_PARAM_TEX_LEVELS, &value ) == 0 )
+      mach64Screen->tex_levels = MIN2( value, MACH64_TEX_MAX_LEVELS );
+
    if ( !mach64_bo_manager_init( &mach64Screen->bom, driScreen->fd ) )
       goto fail;
 

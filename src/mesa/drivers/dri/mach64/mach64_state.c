@@ -836,7 +836,7 @@ GLboolean mach64EmitHwState( mach64ContextPtr mmesa, unsigned ndw )
    }
 
    extra = (1 + sizeof(struct drm_mach64_pkt_context) / 4) +
-	   (1 + sizeof(struct drm_mach64_pkt_texture) / 4) +
+	   (1 + sizeof(struct drm_mach64_pkt_texture_mip) / 4) +
 	   (1 + sizeof(struct drm_mach64_pkt_clip) / 4);
 
    if (!mach64ReserveBatch( mmesa, bos, tex, nr_bos, extra + ndw )) {
@@ -889,11 +889,25 @@ GLboolean mach64EmitHwState( mach64ContextPtr mmesa, unsigned ndw )
    if ((mmesa->dirty & MACH64_UPLOAD_TEXTURE) && t[0] && t[0]->bo) {
       struct drm_mach64_pkt_texture *p;
 
-      p = (struct drm_mach64_pkt_texture *)
-	 mach64_cmdbuf_packet( &mmesa->cmdbuf, MACH64_PKT_TEXTURE,
-			       sizeof(*p) / 4 );
-      if (!p)
-	 return GL_FALSE;
+      if (t[0]->levels > 1) {
+	 struct drm_mach64_pkt_texture_mip *mip;
+
+	 mip = (struct drm_mach64_pkt_texture_mip *)
+	    mach64_cmdbuf_packet( &mmesa->cmdbuf, MACH64_PKT_TEXTURE_MIP,
+				  sizeof(*mip) / 4 );
+	 if (!mip)
+	    return GL_FALSE;
+	 mip->levels = t[0]->levels;
+	 for (i = 0; i < MACH64_TEX_MAX_LEVELS; i++)
+	    mip->level_offset[i] = i < t[0]->levels ? t[0]->levelOffset[i] : 0;
+	 p = &mip->tex;
+      } else {
+	 p = (struct drm_mach64_pkt_texture *)
+	    mach64_cmdbuf_packet( &mmesa->cmdbuf, MACH64_PKT_TEXTURE,
+				  sizeof(*p) / 4 );
+	 if (!p)
+	    return GL_FALSE;
+      }
 
       p->tex_cntl = mmesa->setup.tex_cntl;
       p->pad = 0;

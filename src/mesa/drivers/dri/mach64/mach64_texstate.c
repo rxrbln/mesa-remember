@@ -54,13 +54,16 @@ static GLint mach64TexFormat( mesa_format format )
    }
 }
 
-/* Only the base level is used, with a pitch of its width */
+/* The base level and `levels - 1' mipmap levels, each with a pitch of its
+ * width
+ */
 static GLboolean mach64SetTexImages( mach64ContextPtr mmesa,
-				     struct gl_texture_object *tObj )
+				     struct gl_texture_object *tObj,
+				     GLuint levels )
 {
    mach64TexObjPtr t = mach64_tex_obj( tObj );
    struct gl_texture_image *baseImage = tObj->Image[0][tObj->Attrib.BaseLevel];
-   GLuint totalSize;
+   GLuint totalSize, l;
 
    if ( MACH64_DEBUG & DEBUG_VERBOSE_API )
       fprintf( stderr, "%s( %p )\n", __func__, (void *) tObj );
@@ -72,14 +75,27 @@ static GLboolean mach64SetTexImages( mach64ContextPtr mmesa,
 	baseImage->Height != 1u << baseImage->HeightLog2 )
       return GL_FALSE;
 
-   totalSize = ( baseImage->Height *
-		 baseImage->Width *
-		 _mesa_get_format_bytes(baseImage->TexFormat) );
+   totalSize = 0;
+   for ( l = 0 ; l < levels ; l++ ) {
+      const struct gl_texture_image *image =
+	 tObj->Image[0][tObj->Attrib.BaseLevel + l];
 
-   totalSize = (totalSize + 31) & ~31;
-   if ( t->totalSize != totalSize )
+      if ( !image || image->TexFormat != baseImage->TexFormat ||
+	   image->Width != MAX2( baseImage->Width >> l, 1 ) ||
+	   image->Height != MAX2( baseImage->Height >> l, 1 ) )
+	 return GL_FALSE;
+
+      if ( t->levelOffset[l] != totalSize )
+	 t->dirty = GL_TRUE;
+      t->levelOffset[l] = totalSize;
+      totalSize += ALIGN( image->Height * image->Width *
+			  _mesa_get_format_bytes( image->TexFormat ), 32 );
+   }
+
+   if ( t->totalSize != totalSize || t->levels != levels )
       t->dirty = GL_TRUE;
    t->totalSize = totalSize;
+   t->levels = levels;
 
    /* Set the texture format */
    if ( ( baseImage->_BaseFormat == GL_RGBA ) ||
@@ -280,8 +296,10 @@ static void mach64UpdateTextureUnit( struct gl_context *ctx, int unit )
    int source = mmesa->tmu_source[unit];
    const struct gl_texture_unit *texUnit = &ctx->Texture.Unit[source];
    struct gl_texture_object *tObj = texUnit->_Current;
+   const struct gl_sampler_object *samp;
    mach64TexObjPtr t;
    GLuint s = mmesa->setup.scale_3d_cntl;
+   GLuint levels = 1;
 
    assert(unit == 0 || unit == 1);  /* only two tex units */
 
@@ -306,11 +324,31 @@ static void mach64UpdateTextureUnit( struct gl_context *ctx, int unit )
       return;
    }
 
-   mach64SetTexSampler( t, _mesa_get_samplerobj( ctx, source ) );
+   samp = _mesa_get_samplerobj( ctx, source );
+   mach64SetTexSampler( t, samp );
+
+   /* Only the primary texture has a register per mipmap level */
+   if ( t->MipMin && unit == 0 && mmesa->mach64Screen->tex_levels ) {
+      const struct gl_texture_image *baseImage =
+	 tObj->Image[0][tObj->Attrib.BaseLevel];
+
+      levels = MAX2( baseImage->WidthLog2, baseImage->HeightLog2 ) + 1;
+
+      /* The engine selects from the whole chain: level and LOD clamps are
+       * rendered in software
+       */
+      if ( levels > mmesa->mach64Screen->tex_levels ||
+	   tObj->_MaxLevel - tObj->Attrib.BaseLevel + 1 < (GLint) levels ||
+	   samp->Attrib.MinLod > 0.0F ||
+	   samp->Attrib.MaxLod < (GLfloat) (levels - 1) ) {
+	 FALLBACK( mmesa, MACH64_FALLBACK_TEXTURE, GL_TRUE );
+	 return;
+      }
+   }
 
    /* Upload teximages */
    FLUSH_BATCH( mmesa );
-   if ( !mach64SetTexImages( mmesa, tObj ) ) {
+   if ( !mach64SetTexImages( mmesa, tObj, levels ) ) {
       FALLBACK( mmesa, MACH64_FALLBACK_TEXTURE, GL_TRUE );
       return;
    }
@@ -325,9 +363,14 @@ static void mach64UpdateTextureUnit( struct gl_context *ctx, int unit )
 	     MACH64_TEX_CACHE_SPLIT |
 	     MACH64_TEX_BLEND_FCN_MASK |
 	     MACH64_TEX_MAP_AEN);
+      s |= MACH64_MIP_MAP_DISABLE;
+      if ( t->levels > 1 )
+	 s &= ~MACH64_MIP_MAP_DISABLE;
 
       if ( mmesa->multitex ) {
 	 s |= MACH64_TEX_BLEND_FCN_TRILINEAR | MACH64_TEX_CACHE_SPLIT;
+      } else if ( t->levels > 1 && t->MipLinear ) {
+	 s |= MACH64_TEX_BLEND_FCN_TRILINEAR;
       } else if ( t->BilinearMin ) {
 	 s |= MACH64_TEX_BLEND_FCN_LINEAR;
       } else {
