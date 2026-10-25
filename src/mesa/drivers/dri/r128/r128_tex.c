@@ -152,7 +152,10 @@ void r128SetTexSampler( r128TexObjPtr t,
 {
    const GLenum minf = samp->Attrib.MinFilter;
 
-   r128SetTexWrap( t, samp->Attrib.WrapS, samp->Attrib.WrapT,
+   /* 1D textures are one row high, GL ignores their t wrap mode */
+   r128SetTexWrap( t, samp->Attrib.WrapS,
+		   t->base.Target == GL_TEXTURE_1D ? GL_REPEAT :
+		   samp->Attrib.WrapT,
 		   samp->Attrib.MagFilter == GL_NEAREST &&
 		   (minf == GL_NEAREST || minf == GL_NEAREST_MIPMAP_NEAREST ||
 		    minf == GL_NEAREST_MIPMAP_LINEAR) );
