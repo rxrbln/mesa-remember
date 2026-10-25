@@ -214,6 +214,9 @@ struct sis_context
   GLenum render_primitive;
   GLboolean flat_shade;
   GLboolean cull_ccw;
+  GLboolean is6326;		/* SiS 6326 register layout */
+  GLuint cull_faces;		/* 6326 culling: bit n drops (area > 0) == n */
+  GLfloat z_scale;		/* window Z to engine Z, also for polygon offset */
 
   __GLSiSHardware hw;
   struct sis_tex_unit tex[SIS_MAX_TEXTURES];

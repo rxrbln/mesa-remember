@@ -109,7 +109,7 @@ sis_blend_src( GLenum factor )
    }
 }
 
-static const GLuint sis_rop[16] = {
+const GLuint sis_rop[16] = {
    [COLOR_LOGICOP_CLEAR]         = LOP_CLEAR,
    [COLOR_LOGICOP_AND]           = LOP_AND,
    [COLOR_LOGICOP_AND_REVERSE]   = LOP_AND_REVERSE,
@@ -214,8 +214,11 @@ sisCalcViewport( struct gl_context *ctx )
    translate[0] += SUBPIXEL_X;
    translate[1] += SUBPIXEL_Y;
 
-   /* The engine takes depth in [0, 1] like the DRI1 driver passed it */
-   _math_matrix_viewport(&smesa->ViewportMatrix, scale, translate, 1.0);
+   /* The engine takes depth in [0, 1] like the DRI1 driver passed it, the
+    * 6326 stores it times 32768
+    */
+   _math_matrix_viewport(&smesa->ViewportMatrix, scale, translate,
+			 smesa->z_scale);
 }
 
 /* =============================================================
@@ -339,6 +342,11 @@ sisUpdateHWState( struct gl_context *ctx, GLuint new_state )
    const GLuint cmask = GET_COLORMASK(ctx->Color.ColorMask, 0);
    GLboolean blend_fallback = GL_FALSE;
    GLubyte refbyte;
+
+   if (smesa->is6326) {
+      sis6326UpdateHWState( ctx );
+      return;
+   }
 
    hw->hwCapEnable &= MASK_TextureEnable | MASK_TextureNumUsed;
    hw->hwCapEnable |= MASK_FogPerspectiveEnable | MASK_TextureCacheEnable |
@@ -556,7 +564,17 @@ sisEmitHwState( sisContextPtr smesa, unsigned ndw )
       return GL_FALSE;
    }
 
-   if (smesa->dirty & SIS_UPLOAD_CONTEXT) {
+   if ((smesa->dirty & SIS_UPLOAD_CONTEXT) && smesa->is6326) {
+      struct drm_sis_pkt_context_6326 *c;
+
+      c = (struct drm_sis_pkt_context_6326 *)
+	 sis_cmdbuf_packet( &smesa->cmdbuf, SIS_PKT_CONTEXT_6326,
+			    sizeof(*c) / 4 );
+      if (!c)
+	 return GL_FALSE;
+      sis6326SetupContextPacket( smesa, c );
+      smesa->dirty |= SIS_UPLOAD_CLIP;
+   } else if (smesa->dirty & SIS_UPLOAD_CONTEXT) {
       struct drm_sis_pkt_context *c;
 
       c = (struct drm_sis_pkt_context *)
@@ -630,7 +648,7 @@ sisValidateState( struct gl_context *ctx )
       sisCalcViewport( ctx );
    }
 
-   if (new_state & _NEW_TEXTURE)
+   if ((new_state & _NEW_TEXTURE) && !smesa->is6326)
       sisUpdateTextureState( ctx );
 
    if (smesa->NewGLState & _SIS_NEW_HWSTATE)

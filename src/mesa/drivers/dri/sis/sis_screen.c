@@ -86,8 +86,11 @@ sisGetParam( int fd, uint32_t param, uint64_t *value )
    return ret;
 }
 
+/* The 6326 renders RGB565 with 16 bit depth only, its X driver has no
+ * 32 bpp mode
+ */
 static const __DRIconfig **
-sisFillInModes( void )
+sisFillInModes( bool is6326 )
 {
    static const mesa_format formats[3] = {
       MESA_FORMAT_B5G6R5_UNORM,
@@ -101,15 +104,17 @@ sisFillInModes( void )
    /* Depth formats of the DRI1 driver, stencil only interleaved */
    static const uint8_t depth_bits[] = { 0, 16, 24, 32 };
    static const uint8_t stencil_bits[] = { 0, 0, 8, 0 };
+   const unsigned nr_formats = is6326 ? 1 : ARRAY_SIZE(formats);
+   const unsigned nr_depths = is6326 ? 2 : ARRAY_SIZE(depth_bits);
    uint8_t msaa_samples_array[1] = { 0 };
    __DRIconfig **configs = NULL;
    unsigned i;
 
-   for (i = 0; i < ARRAY_SIZE(formats); i++) {
+   for (i = 0; i < nr_formats; i++) {
       __DRIconfig **new_configs;
 
       new_configs = driCreateConfigs(formats[i], depth_bits, stencil_bits,
-				     ARRAY_SIZE(depth_bits),
+				     nr_depths,
 				     back_buffer_modes,
 				     ARRAY_SIZE(back_buffer_modes),
 				     msaa_samples_array,
@@ -245,7 +250,8 @@ sisInitScreen( __DRIscreen *sPriv )
 
    if (sisScreen->chipset != SIS_CHIP_300 &&
        sisScreen->chipset != SIS_CHIP_540 &&
-       sisScreen->chipset != SIS_CHIP_630) {
+       sisScreen->chipset != SIS_CHIP_630 &&
+       sisScreen->chipset != SIS_CHIP_6326) {
       fprintf( stderr, "sis: unrecognized chipset %d\n", sisScreen->chipset );
       goto fail;
    }
@@ -271,7 +277,7 @@ sisInitScreen( __DRIscreen *sPriv )
    sPriv->extensions = sisScreenExtensions;
    sPriv->max_gl_compat_version = 13;
 
-   return sisFillInModes();
+   return sisFillInModes( sisScreen->chipset == SIS_CHIP_6326 );
 
 fail:
    free( sisScreen );

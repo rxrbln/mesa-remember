@@ -49,6 +49,7 @@ sisGetRendererString( const sisScreenRec *screen )
    driGetRendererString( buffer,
 			 screen->chipset == SIS_CHIP_300 ? "SiS 300" :
 			 screen->chipset == SIS_CHIP_540 ? "SiS 540" :
+			 screen->chipset == SIS_CHIP_6326 ? "SiS 6326" :
 			 "SiS 630", 0 );
    strcat( buffer, screen->agp_size ? " AGP DRI2" : " DRI2" );
    return buffer;

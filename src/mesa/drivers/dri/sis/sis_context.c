@@ -43,6 +43,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "sis_state.h"
 #include "sis_tex.h"
 #include "sis_tris.h"
+#include "sis6326_reg.h"
 
 #include "main/api_exec.h"
 #include "main/context.h"
@@ -109,6 +110,8 @@ sisCreateContext( gl_api api,
 
    smesa->sisScreen = sisScreen;
    smesa->driContext = driContextPriv;
+   smesa->is6326 = sisScreen->chipset == SIS_CHIP_6326;
+   smesa->z_scale = smesa->is6326 ? S6326_Z_SCALE : 1.0f;
 
    /* Parse configuration files */
    driParseConfigFiles( &smesa->optionCache, &sisScreen->optionCache,
@@ -147,13 +150,14 @@ sisCreateContext( gl_api api,
    SIS_DEBUG = parse_debug_string( getenv("SIS_DEBUG"), debug_control );
 #endif
 
-   ctx->Const.MaxTextureUnits = SIS_MAX_TEXTURES;
+   /* One 512x512 texture unit on the 6326 */
+   ctx->Const.MaxTextureUnits = smesa->is6326 ? 1 : SIS_MAX_TEXTURES;
    ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits =
       ctx->Const.MaxTextureUnits;
    ctx->Const.MaxTextureCoordUnits = ctx->Const.MaxTextureUnits;
    ctx->Const.MaxCombinedTextureImageUnits = ctx->Const.MaxTextureUnits;
 
-   ctx->Const.MaxTextureSize = SIS_MAX_TEXTURE_SIZE / 2;
+   ctx->Const.MaxTextureSize = smesa->is6326 ? 512 : SIS_MAX_TEXTURE_SIZE / 2;
    ctx->Const.Max3DTextureLevels = 9;
    ctx->Const.StripTextureBorder = GL_TRUE;
 

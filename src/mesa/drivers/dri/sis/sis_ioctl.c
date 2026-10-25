@@ -131,9 +131,12 @@ sisFlushVertices( sisContextPtr smesa )
       return;
 
    hdr->prim = smesa->hw_primitive;
-   hdr->flags = smesa->vtx_format |
-		(smesa->flat_shade ? SIS_VTX_FLAT : 0) |
-		(smesa->cull_ccw ? SIS_VTX_CULL_CCW : 0);
+   if (smesa->is6326)
+      hdr->flags = smesa->vtx_format | SIS_VTX_DIR;
+   else
+      hdr->flags = smesa->vtx_format |
+		   (smesa->flat_shade ? SIS_VTX_FLAT : 0) |
+		   (smesa->cull_ccw ? SIS_VTX_CULL_CCW : 0);
    memcpy(hdr + 1, smesa->vb, ndw * 4);
 }
 

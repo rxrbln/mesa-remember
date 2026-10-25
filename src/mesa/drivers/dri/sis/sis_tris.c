@@ -92,6 +92,88 @@ static void sisRenderPrimitive( struct gl_context *ctx, GLenum prim );
 #undef LOCAL_VARS
 
 /***********************************************************************
+ *     SiS 6326: sorted primitives, each after its direction dword     *
+ ***********************************************************************/
+
+/* A flat primitive takes the colors of its provoking (last) vertex, the
+ * fog factor in the specular alpha stays per vertex
+ */
+static inline GLuint *
+sis6326_copy_vertex( const sisContextPtr smesa, GLuint *vb,
+		     const sisVertex *v, const sisVertex *pv )
+{
+   memcpy( vb, v, smesa->vertex_size * 4 );
+   if (pv) {
+      vb[smesa->coloroffset] = pv->ui[smesa->coloroffset];
+      if (smesa->specoffset)
+	 vb[smesa->specoffset] = (vb[smesa->specoffset] & 0xff000000) |
+				 (pv->ui[smesa->specoffset] & 0x00ffffff);
+   }
+   return vb + smesa->vertex_size;
+}
+
+/*
+ * The engine does not order vertices: top to bottom, the direction dword
+ * set for a middle vertex left of the long edge.  Culling is done here,
+ * zero area triangles draw nothing.
+ */
+static void
+sis6326_triangle( sisContextPtr smesa, sisVertex *v0, sisVertex *v1,
+		  sisVertex *v2 )
+{
+   const sisVertex *pv = smesa->flat_shade ? v2 : NULL;
+   const sisVertex *v[3] = { v0, v1, v2 }, *t;
+   const GLfloat cc = (v0->v.x - v2->v.x) * (v1->v.y - v2->v.y) -
+		      (v0->v.y - v2->v.y) * (v1->v.x - v2->v.x);
+   GLfloat cross;
+   GLuint *vb;
+
+   if (!(cc != 0.0f) || (smesa->cull_faces & (1 << (cc > 0.0f))))
+      return;
+
+   if (v[0]->v.y > v[1]->v.y) { t = v[0]; v[0] = v[1]; v[1] = t; }
+   if (v[1]->v.y > v[2]->v.y) { t = v[1]; v[1] = v[2]; v[2] = t; }
+   if (v[0]->v.y > v[1]->v.y) { t = v[0]; v[0] = v[1]; v[1] = t; }
+   cross = (v[2]->v.x - v[0]->v.x) * (v[1]->v.y - v[0]->v.y) -
+	   (v[1]->v.x - v[0]->v.x) * (v[2]->v.y - v[0]->v.y);
+
+   vb = sisAllocDmaLow( smesa, (1 + 3 * smesa->vertex_size) * 4 );
+   *vb++ = cross > 0.0f;
+   vb = sis6326_copy_vertex( smesa, vb, v[0], pv );
+   vb = sis6326_copy_vertex( smesa, vb, v[1], pv );
+   sis6326_copy_vertex( smesa, vb, v[2], pv );
+}
+
+static void
+sis6326_quad( sisContextPtr smesa, sisVertex *v0, sisVertex *v1,
+	      sisVertex *v2, sisVertex *v3 )
+{
+   sis6326_triangle( smesa, v0, v1, v3 );
+   sis6326_triangle( smesa, v1, v2, v3 );
+}
+
+/* Direction dword set for Y major lines */
+static void
+sis6326_line( sisContextPtr smesa, sisVertex *v0, sisVertex *v1 )
+{
+   const sisVertex *pv = smesa->flat_shade ? v1 : NULL;
+   GLuint *vb = sisAllocDmaLow( smesa, (1 + 2 * smesa->vertex_size) * 4 );
+
+   *vb++ = fabsf(v1->v.y - v0->v.y) > fabsf(v1->v.x - v0->v.x);
+   vb = sis6326_copy_vertex( smesa, vb, v0, pv );
+   sis6326_copy_vertex( smesa, vb, v1, pv );
+}
+
+static void
+sis6326_point( sisContextPtr smesa, sisVertex *v0 )
+{
+   GLuint *vb = sisAllocDmaLow( smesa, (1 + smesa->vertex_size) * 4 );
+
+   *vb++ = 0;
+   sis6326_copy_vertex( smesa, vb, v0, NULL );
+}
+
+/***********************************************************************
  *          Macros for t_dd_tritmp.h to draw basic primitives          *
  ***********************************************************************/
 
@@ -99,6 +181,8 @@ static void sisRenderPrimitive( struct gl_context *ctx, GLenum prim );
 do {						\
    if (DO_FALLBACK)				\
       smesa->draw_tri( smesa, a, b, c );	\
+   else if (smesa->is6326)			\
+      sis6326_triangle( smesa, a, b, c );	\
    else						\
       sis_triangle( smesa, a, b, c );		\
 } while (0)
@@ -108,7 +192,9 @@ do {						\
    if (DO_FALLBACK) {				\
       smesa->draw_tri( smesa, a, b, d );	\
       smesa->draw_tri( smesa, b, c, d );	\
-   } else					\
+   } else if (smesa->is6326)			\
+      sis6326_quad( smesa, a, b, c, d );	\
+   else						\
       sis_quad( smesa, a, b, c, d );		\
 } while (0)
 
@@ -116,6 +202,8 @@ do {						\
 do {						\
    if (DO_FALLBACK)				\
       smesa->draw_line( smesa, v0, v1 );	\
+   else if (smesa->is6326)			\
+      sis6326_line( smesa, v0, v1 );		\
    else						\
       sis_line( smesa, v0, v1 );		\
 } while (0)
@@ -124,6 +212,8 @@ do {						\
 do {						\
    if (DO_FALLBACK)				\
       smesa->draw_point( smesa, v0 );		\
+   else if (smesa->is6326)			\
+      sis6326_point( smesa, v0 );		\
    else						\
       sis_point( smesa, v0 );			\
 } while (0)
@@ -164,8 +254,8 @@ static struct {
 #define VERTEX sisVertex
 #define TAB rast_tab
 
-/* vertex Z is in [0,1], the template scales the units by _MRD */
-#define DEPTH_SCALE 1.0
+/* vertex Z is in [0, z_scale], the template scales the units by _MRD */
+#define DEPTH_SCALE smesa->z_scale
 #define UNFILLED_TRI unfilled_tri
 #define UNFILLED_QUAD unfilled_quad
 #define VERT_X(_v) _v->v.x
@@ -475,9 +565,9 @@ sisChooseRenderState( struct gl_context *ctx )
 	 if (flags & DD_TRI_UNFILLED)      index |= SIS_UNFILLED_BIT;
       }
 
-      smesa->draw_point = sis_point;
-      smesa->draw_line = sis_line;
-      smesa->draw_tri = sis_triangle;
+      smesa->draw_point = smesa->is6326 ? sis6326_point : sis_point;
+      smesa->draw_line = smesa->is6326 ? sis6326_line : sis_line;
+      smesa->draw_tri = smesa->is6326 ? sis6326_triangle : sis_triangle;
       /* Hook in fallbacks for specific primitives.
        */
       if (flags & ANY_FALLBACK_FLAGS) {

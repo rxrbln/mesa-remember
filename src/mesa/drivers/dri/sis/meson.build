@@ -36,6 +36,8 @@ files_sis = files(
   'sis_span.c',
   'sis_span.h',
   'sis_state.c',
+  'sis6326_state.c',
+  'sis6326_reg.h',
   'sis_state.h',
   'sis_stencil.c',
   'sis_swap.h',

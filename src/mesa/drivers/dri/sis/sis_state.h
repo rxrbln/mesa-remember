@@ -44,6 +44,10 @@ extern void sisUpdateClipping( struct gl_context *ctx );
 extern void sisCalcViewport( struct gl_context *ctx );
 extern void sisUpdateDrawBuffer( struct gl_context *ctx );
 extern void sisValidateState( struct gl_context *ctx );
+extern const GLuint sis_rop[16];
+extern void sis6326UpdateHWState( struct gl_context *ctx );
+extern void sis6326SetupContextPacket( sisContextPtr smesa,
+				       struct drm_sis_pkt_context_6326 *c );
 extern void sisSetupContextPacket( sisContextPtr smesa,
                                    struct drm_sis_pkt_context *c );
 extern GLboolean sisEmitHwState( sisContextPtr smesa, unsigned ndw );
