@@ -452,8 +452,10 @@ savageCreateContext( gl_api api,
    ctx->Const.MaxCubeTextureLevels = 1;
    ctx->Const.StripTextureBorder = GL_TRUE;
 
+   /* Framebuffer objects are drawn by swrast, which handles several
+    * color attachment points; one draw buffer */
    ctx->Const.MaxDrawBuffers = 1;
-   ctx->Const.MaxColorAttachments = 1;
+   ctx->Const.MaxColorAttachments = 4;
    ctx->Const.MaxRenderbufferSize = SAVAGE_MAX_TARGET;
 
    imesa->texture_depth = driQueryOptioni (&imesa->optionCache,
