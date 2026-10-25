@@ -195,7 +195,7 @@ sis_2d_ok( const struct sis_renderbuffer *rb )
 {
    return rb->bo && (rb->cpp == 2 || rb->cpp == 4) && rb->pitch % 4 == 0 &&
 	  rb->pitch <= 0xfffc && rb->base.Base.Width <= 4096 &&
-	  rb->base.Base.Height <= 4096;
+	  rb->base.Base.Height <= 2048;
 }
 
 /**
