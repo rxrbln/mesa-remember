@@ -2,6 +2,7 @@
  * Mesa 3-D graphics library
  *
  * Copyright (C) 1999-2007  Brian Paul   All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -132,6 +133,8 @@ apply_stencil_op(const struct gl_context *ctx, GLenum oper, GLuint face,
    const GLubyte ref = _mesa_get_stencil_ref(ctx, face);
    const GLubyte wrtmask = ctx->Stencil.WriteMask[face];
    const GLubyte invmask = (GLubyte) (~wrtmask);
+   /* buffers with fewer stencil bits saturate below 255 */
+   const GLint stencilMax = (1 << MIN2(ctx->DrawBuffer->Visual.stencilBits, 8)) - 1;
    GLuint i, j;
 
    switch (oper) {
@@ -148,7 +151,7 @@ apply_stencil_op(const struct gl_context *ctx, GLenum oper, GLuint face,
       break;
    case GL_INCR:
       /* increment stencil buf values, with clamping */
-      STENCIL_OP(clamp(s + 1));
+      STENCIL_OP(MIN2(clamp(s + 1), stencilMax));
       break;
    case GL_DECR:
       /* increment stencil buf values, with clamping */
