@@ -56,6 +56,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 /* Vertex buffer objects of a context, at most a quarter of the GART */
 #define R128_VBO_SIZE		(256 * 1024)
 #define R128_VBO_MIN_SIZE	(16 * 1024)
+#define R128_VBO_MAX		8	/* buffers, created with the context */
 
 static void
 r128Submit( r128ContextPtr rmesa )
@@ -135,8 +136,10 @@ r128NewVertexBo( r128ContextPtr rmesa )
 }
 
 /**
- * Size the vertex buffer object ring by the GART beside the ring.  One
- * buffer is created up front, so storing vertices never fails later.
+ * Size the vertex buffer object ring by the GART beside the ring.  All
+ * buffers are created up front: storing vertices never fails later and no
+ * GART bind, which may wait for the engine to drain (UniNorth), happens
+ * while rendering.
  */
 void
 r128InitVertexBos( r128ContextPtr rmesa )
@@ -148,7 +151,7 @@ r128InitVertexBos( r128ContextPtr rmesa )
       return;
 
    rmesa->vbo_size = size;
-   rmesa->vbo_max = MAX2(2, gart / 4 / size);
+   rmesa->vbo_max = CLAMP(gart / 4 / size, 2, R128_VBO_MAX);
    rmesa->vbo = calloc(rmesa->vbo_max, sizeof(*rmesa->vbo));
    if (rmesa->vbo)
       rmesa->vbo[0] = r128NewVertexBo(rmesa);
@@ -159,6 +162,9 @@ r128InitVertexBos( r128ContextPtr rmesa )
       return;
    }
    rmesa->vbo_nr = 1;
+   while (rmesa->vbo_nr < rmesa->vbo_max &&
+	  (rmesa->vbo[rmesa->vbo_nr] = r128NewVertexBo(rmesa)))
+      rmesa->vbo_nr++;
    rmesa->vbo_cur = 0;
    rmesa->vbo_used = 0;
 }
