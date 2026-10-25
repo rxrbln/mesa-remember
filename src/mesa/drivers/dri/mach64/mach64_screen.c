@@ -257,6 +257,11 @@ mach64InitScreen( __DRIscreen *driScreen )
       goto fail;
    mach64Screen->vertex_max = value & ~3;
 
+   if ( mach64GetParam( driScreen->fd, MACH64_PARAM_VRAM_AVAIL,
+			&mach64Screen->vram_avail ) ||
+	!mach64Screen->vram_avail )
+      mach64Screen->vram_avail = mach64Screen->vram_size;
+
    if ( mach64GetParam( driScreen->fd, MACH64_PARAM_AGP_SIZE, &value ) == 0 )
       mach64Screen->agp_size = value;
 

@@ -81,8 +81,8 @@ mach64ReserveBatch( mach64ContextPtr mmesa, struct mach64_bo *const *bos,
                     const bool *texture, unsigned nr_bos, unsigned ndw )
 {
    const mach64ScreenRec *screen = mmesa->mach64Screen;
-   const uint64_t rt_limit = screen->vram_size * MACH64_BATCH_VRAM_PERCENT / 100;
-   const uint64_t limit = (screen->vram_size + screen->agp_size) *
+   const uint64_t rt_limit = screen->vram_avail * MACH64_BATCH_VRAM_PERCENT / 100;
+   const uint64_t limit = (screen->vram_avail + screen->agp_size) *
                           MACH64_BATCH_VRAM_PERCENT / 100;
    struct mach64_cmdbuf *cb = &mmesa->cmdbuf;
    uint64_t rt, tex;
