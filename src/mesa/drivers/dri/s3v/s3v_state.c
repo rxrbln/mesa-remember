@@ -229,14 +229,25 @@ static void s3vRenderMode( struct gl_context *ctx, GLenum mode )
    FALLBACK( ctx, S3V_FALLBACK_RENDERMODE, (mode != GL_RENDER) );
 }
 
+/* The front buffer is fetched from the window system on first use */
 static void s3vDDDrawBuffer( struct gl_context *ctx )
 {
+   __DRIcontext *driContext = S3V_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+       driContext->driDrawablePriv)
+      s3v_update_renderbuffers( driContext, driContext->driDrawablePriv );
+
    s3vUpdateDrawBuffer( ctx );
 }
 
 static void s3vDDReadBuffer( struct gl_context *ctx, GLenum mode )
 {
-   /* nothing, reads are done by mapping the renderbuffer */
+   __DRIcontext *driContext = S3V_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+       driContext->driReadablePriv)
+      s3v_update_renderbuffers( driContext, driContext->driReadablePriv );
 }
 
 static void s3vViewport( struct gl_context *ctx )
