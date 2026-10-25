@@ -745,11 +745,8 @@ savage_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
       const uint64_t size = ALIGN((uint64_t) pitch *
 				  ALIGN(drawable->h, SAVAGE_TILE_ROWS), 4096);
 
-      /* Beyond the 3D engine limits drawing falls back to software */
-      if (pitch / SAVAGE_TILE_PITCH > SAVAGE_MAX_DEPTH_TILES ||
-	  drawable->w > SAVAGE_MAX_TARGET || drawable->h > SAVAGE_MAX_TARGET) {
-	 savage_bo_reference( &drb->bo, NULL );
-      } else if (!drb->bo || drb->pitch != pitch || drb->bo->size < size) {
+      /* Beyond the 3D engine limits only software renders to it */
+      if (!drb->bo || drb->pitch != pitch || drb->bo->size < size) {
 	 struct savage_bo *bo = savage_bo_create( &savageScreen->bom, size,
 						  SAVAGE_GEM_DOMAIN_VRAM );
 	 savage_bo_reference( &drb->bo, bo );
