@@ -54,8 +54,9 @@ s3v_pack_delta( int hi, int lo )
 
 /**
  * Compute the register block of one triangle, see S3VIRGE_PKT_TRI.  The
- * engine walks from the lowest vertex on screen upwards; x is 12.20,
- * z 16.15 and the colors 8.7 fixed point.
+ * engine draws dy02 rows upwards from YSTART; x is 12.20 (S11.20), z 16.15
+ * and the colors 8.7 fixed point.  Rows are covered when their center is
+ * inside, start values are taken at the center of the first row.
  */
 static void
 s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
@@ -64,9 +65,9 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
    const GLboolean tex = vmesa->tri_prim != S3VIRGE_TRI_GOURAUD;
    const GLfloat h = vmesa->draw_rb->base.Base.Height;
    const s3vVertex *vv[3] = { v0, v1, v2 }, *v[3];
-   int64_t x[3], y[3], z[3], dx01, dy01, dx02, dy02, dx12, dy12;
+   int64_t x[3], y[3], z[3], dy01, dy02, dy12;
    int64_t delt01 = 0, delt02, delt12 = 0, tmp;
-   GLfloat fy[3], ydiff;
+   GLfloat fy[3], fd01, fd02, fd12, ydiff, wpx;
    GLuint lr, *b;
    int i, c[3][4];
    int ctmp[4], cx[4] = { 0, 0, 0, 0 };
@@ -99,36 +100,37 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
    for (i = 0; i < 3; i++) {
       x[i] = s3v_fixed( v[i]->v.x * 1024.0 * 1024.0 );
       fy[i] = h - v[i]->v.y;
-      y[i] = (int) fy[i];
+      /* lowest row whose center lies above the vertex */
+      y[i] = (int) ceilf( fy[i] - 0.5f ) - 1;
       z[i] = s3v_fixed( v[i]->v.z * 65535.0 * 32768.0 );
    }
 
    dy02 = y[0] - y[2];
-   if (dy02 == 0)
+   if (dy02 <= 0)
       return;
-
-   ydiff = fy[0] - (GLfloat) y[0];
-   dx12 = x[2] - x[1];
-   dy12 = y[1] - y[2];
-   dx01 = x[1] - x[0];
    dy01 = y[0] - y[1];
-   dx02 = x[2] - x[0];
+   dy12 = y[1] - y[2];
 
-   if (dy01)
-      delt01 = dx01 / dy01;
-   if (dy12)
-      delt12 = dx12 / dy12;
-   delt02 = dx02 / dy02;
+   /* Slopes per row over the vertex distances */
+   fd02 = fy[0] - fy[2];
+   fd01 = fy[0] - fy[1];
+   fd12 = fy[1] - fy[2];
+   ydiff = fy[0] - ((GLfloat) y[0] + 0.5f);
+   delt02 = s3v_fixed( (x[2] - x[0]) / fd02 );
+   if (fd01 > 0.0f)
+      delt01 = s3v_fixed( (x[1] - x[0]) / fd01 );
+   if (fd12 > 0.0f)
+      delt12 = s3v_fixed( (x[2] - x[1]) / fd12 );
 
    /* Width at the middle vertex, the sign selects the scan direction */
-   tmp = x[1] - (dy01 * delt02 + x[0]);
+   tmp = x[1] - s3v_fixed( fd01 * delt02 + x[0] );
    if (tmp > 0) {
       lr = 0x80000000;
    } else {
       tmp = -tmp;
       lr = 0;
    }
-   tmp >>= 20;
+   wpx = tmp / (1024.0f * 1024.0f);
 
    b = s3vAllocVerts( vmesa, vmesa->tri_prim,
 		      tex ? S3VIRGE_TRI_TEX_DWORDS : S3VIRGE_TRI_GOURAUD_DWORDS );
@@ -170,15 +172,15 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
       else
 	 basev = (basev >> 8) - 1;
 
-      deltuy = s3v_fixed( (ru[2] - ru[0]) / dy02 );
-      deltvy = s3v_fixed( (rv[2] - rv[0]) / dy02 );
+      deltuy = s3v_fixed( (ru[2] - ru[0]) / fd02 );
+      deltvy = s3v_fixed( (rv[2] - rv[0]) / fd02 );
       for (i = 0; i < 3; i++)
 	 rw[i] *= 1024.0f * 512.0f;
-      deltwy = s3v_fixed( (rw[2] - rw[0]) / dy02 );
-      if (tmp) {
-	 deltux = s3v_fixed( (ru[1] - (dy01 * deltuy + ru[0])) / tmp );
-	 deltvx = s3v_fixed( (rv[1] - (dy01 * deltvy + rv[0])) / tmp );
-	 deltwx = s3v_fixed( (rw[1] - (dy01 * deltwy + rw[0])) / tmp );
+      deltwy = s3v_fixed( (rw[2] - rw[0]) / fd02 );
+      if (wpx >= 1.0f) {
+	 deltux = s3v_fixed( (ru[1] - (fd01 * deltuy + ru[0])) / wpx );
+	 deltvx = s3v_fixed( (rv[1] - (fd01 * deltvy + rv[0])) / wpx );
+	 deltwx = s3v_fixed( (rw[1] - (fd01 * deltwy + rw[0])) / wpx );
       }
 
       /* BASEU high bits as set by the experimental driver */
@@ -206,9 +208,10 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
       c[i][3] = v[i]->v.color[2];
    }
    for (i = 0; i < 4; i++) {
-      ctmp[i] = ((c[2][i] - c[0][i]) << 7) / dy02;
-      if (tmp)
-	 cx[i] = ((c[1][i] << 7) - (dy01 * ctmp[i] + (c[0][i] << 7))) / tmp;
+      ctmp[i] = (int) (((c[2][i] - c[0][i]) << 7) / fd02);
+      if (wpx >= 1.0f)
+	 cx[i] = (int) (((c[1][i] << 7) - (fd01 * ctmp[i] + (c[0][i] << 7))) /
+			wpx);
    }
 
    *b++ = s3v_pack_delta( cx[2], cx[3] );		/* GBX */
@@ -221,15 +224,16 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
 	  ((int) (ydiff * ctmp[1] + (c[0][1] << 7)) & 0x7fff);
 
    {
-      const int64_t deltzy = (z[2] - z[0]) / dy02;
-      const int64_t deltzx = tmp ? (z[1] - (dy01 * deltzy + z[0])) / tmp : 0;
+      const int64_t deltzy = s3v_fixed( (z[2] - z[0]) / fd02 );
+      const int64_t deltzx = wpx >= 1.0f ?
+	 s3v_fixed( (z[1] - (fd01 * deltzy + z[0])) / wpx ) : 0;
 
       *b++ = deltzx;
       *b++ = deltzy;
       *b++ = s3v_fixed( deltzy * ydiff + z[0] );
    }
    *b++ = delt12;
-   *b++ = s3v_fixed( x[1] + (fy[1] - (GLfloat) y[1]) * delt12 );
+   *b++ = s3v_fixed( x[1] + (fy[1] - ((GLfloat) y[1] + 0.5f)) * delt12 );
    *b++ = delt01;
    *b++ = s3v_fixed( x[0] + ydiff * delt01 );
    *b++ = delt02;
