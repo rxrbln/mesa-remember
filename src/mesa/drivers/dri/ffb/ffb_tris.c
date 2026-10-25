@@ -352,7 +352,8 @@ static struct {
 
 #define UNFILLED_TRI      unfilled_tri
 #define UNFILLED_QUAD     unfilled_quad
-#define DEPTH_SCALE       (fmesa->depth_scale)
+/* vertex Z is in [0,1], the template scales the units by _MRD */
+#define DEPTH_SCALE       1.0
 #define VERT_X(_v)        (_v->x)
 #define VERT_Y(_v)        (_v->y)
 #define VERT_Z(_v)	  (_v->z)
