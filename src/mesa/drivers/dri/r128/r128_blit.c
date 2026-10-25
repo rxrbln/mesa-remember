@@ -174,3 +174,77 @@ r128CopyLinear( r128ContextPtr rmesa, struct r128_bo *src, GLuint src_offset,
    }
    return GL_TRUE;
 }
+
+/* Size of the staging buffers reused for small uploads */
+#define R128_STAGING_SIZE	(512 * 1024)
+
+static GLboolean
+r128StagingIdle( r128ContextPtr rmesa, struct r128_bo *bo )
+{
+   return !r128_cmdbuf_references( &rmesa->cmdbuf, bo ) && !r128_bo_busy( bo );
+}
+
+/**
+ * Room for bytes of upload data in a buffer object, 32 byte aligned.
+ * Small uploads are packed into two alternating buffers that stay in
+ * video memory once used, larger ones get a buffer of their own.  Returns
+ * the CPU view, the buffer is referenced for the caller.
+ */
+GLubyte *
+r128AllocStaging( r128ContextPtr rmesa, GLuint bytes,
+                  struct r128_bo **bo, GLuint *offset )
+{
+   struct r128_bo_manager *bom = &rmesa->r128Screen->bom;
+   GLuint start = ALIGN( rmesa->staging_used, 32 );
+   GLubyte *map;
+
+   if ( bytes > R128_STAGING_SIZE ) {
+      *bo = r128_bo_create( bom, ALIGN( bytes, 4096 ), R128_GEM_DOMAIN_VRAM );
+      *offset = 0;
+      map = *bo ? r128_bo_map( *bo ) : NULL;
+      if ( !map )
+         r128_bo_reference( bo, NULL );
+      return map;
+   }
+
+   if ( !rmesa->staging_bo || start + bytes > R128_STAGING_SIZE ) {
+      const GLboolean pending = rmesa->staging_maps > 0;
+      struct r128_bo *next;
+
+      /* Open staged mappings have no engine copy queued yet */
+      if ( !pending && rmesa->staging_bo &&
+           r128StagingIdle( rmesa, rmesa->staging_bo ) ) {
+         next = rmesa->staging_bo;
+      } else if ( !pending && rmesa->staging_spare &&
+                  r128StagingIdle( rmesa, rmesa->staging_spare ) ) {
+         next = rmesa->staging_spare;
+      } else {
+         r128_bo_reference( &rmesa->staging_spare, NULL );
+         next = r128_bo_create( bom, R128_STAGING_SIZE, R128_GEM_DOMAIN_VRAM );
+         if ( !next )
+            return NULL;
+      }
+      if ( next != rmesa->staging_bo ) {
+         rmesa->staging_spare = rmesa->staging_bo;
+         rmesa->staging_bo = next;
+      }
+      start = 0;
+   }
+
+   map = r128_bo_map( rmesa->staging_bo );
+   if ( !map )
+      return NULL;
+
+   rmesa->staging_used = start + bytes;
+   *bo = NULL;
+   r128_bo_reference( bo, rmesa->staging_bo );
+   *offset = start;
+   return map + start;
+}
+
+void
+r128FreeStaging( r128ContextPtr rmesa )
+{
+   r128_bo_reference( &rmesa->staging_bo, NULL );
+   r128_bo_reference( &rmesa->staging_spare, NULL );
+}

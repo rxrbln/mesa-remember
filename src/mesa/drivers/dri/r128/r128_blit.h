@@ -42,6 +42,9 @@ GLboolean r128EmitClear( r128ContextPtr rmesa, GLuint cpp,
                          struct r128_bo *bo, GLuint offset, GLuint pitch,
                          GLint x, GLint y, GLsizei width, GLsizei height,
                          GLuint value, GLuint mask );
+GLubyte *r128AllocStaging( r128ContextPtr rmesa, GLuint bytes,
+                           struct r128_bo **bo, GLuint *offset );
+void r128FreeStaging( r128ContextPtr rmesa );
 GLboolean r128CopyLinear( r128ContextPtr rmesa,
                           struct r128_bo *src, GLuint src_offset,
                           struct r128_bo *dst, GLuint dst_offset,

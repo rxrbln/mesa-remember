@@ -46,6 +46,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "main/texformat.h"
 #include "main/macros.h"
 #include "swrast/swrast.h"
+#include "drivers/common/meta.h"
 #include "util/u_memory.h"
 
 
@@ -386,6 +387,19 @@ r128UnmapTextureImage( struct gl_context *ctx,
       r128UnmapTexImage( R128_CONTEXT(ctx), img );
 }
 
+static void
+r128CopyTexSubImage( struct gl_context *ctx, GLuint dims,
+		     struct gl_texture_image *texImage,
+		     GLint xoffset, GLint yoffset, GLint slice,
+		     struct gl_renderbuffer *rb, GLint x, GLint y,
+		     GLsizei width, GLsizei height )
+{
+   if ( !r128CopyTexImageBlit( R128_CONTEXT(ctx), r128_tex_image( texImage ),
+			       xoffset, yoffset, rb, x, y, width, height ) )
+      _mesa_meta_CopyTexSubImage( ctx, dims, texImage, xoffset, yoffset,
+				  slice, rb, x, y, width, height );
+}
+
 void r128InitTextureFuncs( struct dd_function_table *functions )
 {
    functions->TexEnv			= r128TexEnv;
@@ -397,5 +411,6 @@ void r128InitTextureFuncs( struct dd_function_table *functions )
    functions->FreeTextureImageBuffer	= r128FreeTextureImageBuffer;
    functions->MapTextureImage		= r128MapTextureImage;
    functions->UnmapTextureImage		= r128UnmapTextureImage;
+   functions->CopyTexSubImage		= r128CopyTexSubImage;
    functions->GenerateMipmap		= _mesa_generate_mipmap;
 }

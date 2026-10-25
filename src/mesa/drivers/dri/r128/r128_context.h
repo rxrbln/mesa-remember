@@ -320,6 +320,12 @@ struct r128_context {
 
    struct r128_cmdbuf cmdbuf;
 
+   /* Staging buffers of engine uploads, see r128AllocStaging() */
+   struct r128_bo *staging_bo;
+   struct r128_bo *staging_spare;
+   unsigned staging_used;		/* bytes */
+   unsigned staging_maps;		/* open staged mappings */
+
    /* Referenced by every submission to wait for all rendering, and
     * alternating per-frame buffers to throttle the command queue
     */

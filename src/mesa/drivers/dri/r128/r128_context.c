@@ -58,6 +58,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "drivers/common/driverfuncs.h"
 #include "drivers/common/meta.h"
 
+#include "r128_blit.h"
 #include "r128_context.h"
 #include "r128_ioctl.h"
 #include "r128_dd.h"
@@ -316,6 +317,7 @@ void r128DestroyContext( __DRIcontext *driContextPriv  )
    _mesa_free_context_data( ctx, true );
 
    r128_cmdbuf_fini( &rmesa->cmdbuf );
+   r128FreeStaging( rmesa );
    r128_bo_unref( rmesa->sync_bo );
    for (i = 0; i < 2; i++)
       r128_bo_unref( rmesa->throttle_bo[i] );

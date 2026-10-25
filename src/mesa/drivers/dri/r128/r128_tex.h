@@ -63,6 +63,11 @@ struct r128_tex_image {
    GLbitfield map_mode;
    GLubyte *map_buffer;			/* host byte order copy */
    GLuint map_start, map_size;		/* bytes of the level it holds */
+
+   /* Staging of a write to a busy tree, copied by the engine at unmap */
+   struct r128_bo *map_bo;
+   GLuint map_bo_offset, map_bo_pitch;	/* bytes */
+   GLuint map_x, map_y, map_w, map_h;
 };
 
 static inline struct r128_tex_image *
@@ -116,6 +121,12 @@ extern void r128MapTexImage( r128ContextPtr rmesa, struct r128_tex_image *img,
 extern void r128UnmapTexImage( r128ContextPtr rmesa,
 			       struct r128_tex_image *img );
 extern void r128MapBoundTextures( struct gl_context *ctx );
+extern GLboolean r128CopyTexImageBlit( r128ContextPtr rmesa,
+				       struct r128_tex_image *img,
+				       GLint dstx, GLint dsty,
+				       struct gl_renderbuffer *rb,
+				       GLint x, GLint y,
+				       GLsizei width, GLsizei height );
 
 
 /* ================================================================
