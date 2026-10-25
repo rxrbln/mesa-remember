@@ -59,9 +59,10 @@ static GLuint i128TexFormat( mesa_format format )
 
 /*
  * The base level and `levels - 1' mipmap levels.  The engine derives the
- * pitch of level n from level 0 shifted right by n, level 0 is padded so
- * that every level row still fits; each level is 16 byte aligned and
- * followed by the cache line fetch guard the kernel checks.
+ * pitch of level n from level 0 in 16 byte units shifted right by n, level 0
+ * is padded so that every level of more than one row keeps its rows apart;
+ * each level is 16 byte aligned and followed by the cache line fetch guard
+ * the kernel checks.
  */
 static GLboolean i128SetTexImages( i128ContextPtr mmesa,
 				   struct gl_texture_object *tObj,
@@ -84,8 +85,8 @@ static GLboolean i128SetTexImages( i128ContextPtr mmesa,
 
    pitch = 16;
    for ( l = 0 ; l < levels ; l++ )
-      pitch = MAX2( pitch, (MAX2( baseImage->Width >> l, 1 ) * bpp) << l );
-   pitch = ALIGN( pitch, 16 );
+      if ( l == 0 || baseImage->Height >> l > 1 )
+	 pitch = MAX2( pitch, ALIGN( MAX2( baseImage->Width >> l, 1 ) * bpp, 16 ) << l );
 
    totalSize = 0;
    for ( l = 0 ; l < levels ; l++ ) {
