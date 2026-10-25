@@ -513,6 +513,25 @@ static void gammaUpdateHwState( struct gl_context *ctx )
    gmesa->Begin = begin;
 }
 
+/* The front buffer is fetched from the window system on first use */
+static void gammaDDDrawBuffer( struct gl_context *ctx )
+{
+   __DRIcontext *driContext = GAMMA_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+       driContext->driDrawablePriv)
+      gamma_update_renderbuffers( driContext, driContext->driDrawablePriv );
+}
+
+static void gammaDDReadBuffer( struct gl_context *ctx, GLenum mode )
+{
+   __DRIcontext *driContext = GAMMA_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+       driContext->driReadablePriv)
+      gamma_update_renderbuffers( driContext, driContext->driReadablePriv );
+}
+
 void gammaValidateState( struct gl_context *ctx )
 {
    gammaContextPtr gmesa = GAMMA_CONTEXT(ctx);
@@ -777,6 +796,8 @@ static void gammaRunPipeline( struct gl_context *ctx )
 void gammaDDInitStateFuncs( struct gl_context *ctx )
 {
    ctx->Driver.UpdateState = gammaDDInvalidateState;
+   ctx->Driver.DrawBuffer = gammaDDDrawBuffer;
+   ctx->Driver.ReadBuffer = gammaDDReadBuffer;
    ctx->Driver.RenderMode = gammaRenderMode;
 
    TNL_CONTEXT(ctx)->Driver.RunPipeline = gammaRunPipeline;
