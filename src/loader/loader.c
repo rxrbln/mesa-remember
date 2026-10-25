@@ -194,6 +194,15 @@ is_kernel_sis(int fd)
 
    free(kernel_driver);
    return is_sis;
+/* VIA Chrome9 and the openchrome KMS driver are not handled by unichrome */
+bool
+is_kernel_via(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_via = kernel_driver && strcmp(kernel_driver, "via") == 0;
+
+   free(kernel_driver);
+   return is_via;
 }
 
 #if defined(HAVE_LIBDRM)
