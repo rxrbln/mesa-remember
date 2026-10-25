@@ -124,6 +124,9 @@ savageEmitHwState( savageContextPtr imesa, unsigned ndw )
       savageRenderbufferRelease( imesa, rb );
    if (drb && drb->map_buffer)
       savageRenderbufferRelease( imesa, drb );
+   rb->fill_known = GL_FALSE;
+   if (drb)
+      drb->fill_known = GL_FALSE;
 
    tex[nr_bos] = false;
    bos[nr_bos++] = rb->bo;
@@ -493,6 +496,7 @@ savageFillRenderbuffer( savageContextPtr imesa, struct savage_renderbuffer *rb,
    fill->height = h;
    fill->color = value;
    fill->mask = mask;
+   savageRenderbufferFilled(rb, x, y, w, h, value, mask);
    return GL_TRUE;
 }
 
@@ -676,6 +680,7 @@ savageTryCopyPixels( struct gl_context *ctx, GLint srcx, GLint srcy,
    savageRenderbufferSync( imesa, savage_renderbuffer(read_fb->_ColorReadBuffer) );
    savageRenderbufferRelease( imesa,
                               savage_renderbuffer(fb->_ColorDrawBuffers[0]) );
+   savage_renderbuffer(fb->_ColorDrawBuffers[0])->fill_known = GL_FALSE;
 
    /* Clip to destination buffer. */
    orig_dstx = dstx;

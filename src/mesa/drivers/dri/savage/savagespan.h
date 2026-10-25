@@ -35,6 +35,9 @@ void savageInitRenderbufferFuncs( struct dd_function_table *functions );
 void savageDDInitSpanFuncs( struct gl_context *ctx );
 void savageRenderbufferSync( savageContextPtr imesa,
                              struct savage_renderbuffer *srb );
+void savageRenderbufferFilled( struct savage_renderbuffer *srb,
+                               GLint x, GLint y, GLint w, GLint h,
+                               GLuint value, GLuint mask );
 void savageRenderbufferRelease( savageContextPtr imesa,
                                 struct savage_renderbuffer *srb );
 void savageSyncRenderbuffers( savageContextPtr imesa );

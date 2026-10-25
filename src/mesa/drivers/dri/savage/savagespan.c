@@ -168,6 +168,52 @@ savage_copy_rows( savageContextPtr imesa, struct savage_renderbuffer *srb,
    }
 }
 
+/* A buffer the engine filled completely needs no readback: the copy is
+ * filled on the CPU with the value of the last fills
+ */
+void
+savageRenderbufferFilled( struct savage_renderbuffer *srb,
+                          GLint x, GLint y, GLint w, GLint h,
+                          GLuint value, GLuint mask )
+{
+   const GLuint full = srb->cpp == 2 ? 0xffff : 0xffffffff;
+
+   value &= full;
+   mask &= full;
+   if (x > 0 || y > 0 || x + w < (GLint) srb->base.Base.Width ||
+       y + h < (GLint) srb->base.Base.Height)
+      srb->fill_known = GL_FALSE;
+   else if (mask == full) {
+      srb->fill_known = GL_TRUE;
+      srb->fill_value = value;
+   } else if (srb->fill_known)
+      srb->fill_value = (srb->fill_value & ~mask) | (value & mask);
+}
+
+static void
+savage_fill_rows( savageContextPtr imesa, struct savage_renderbuffer *srb )
+{
+   GLuint x, y;
+
+   for (y = 0; y < srb->map_h; y++) {
+      GLubyte *row = srb->map_buffer + y * srb->map_pitch;
+
+      if (srb->cpp == 2) {
+	 uint16_t *p = (uint16_t *) row;
+
+	 for (x = 0; x < srb->map_w; x++)
+	    p[x] = srb->fill_value;
+      } else {
+	 uint32_t *p = (uint32_t *) row;
+
+	 for (x = 0; x < srb->map_w; x++)
+	    p[x] = srb->fill_value;
+      }
+      if (savage_is_depth(srb))
+	 savage_convert_depth(imesa, srb, row, srb->map_w, GL_FALSE);
+   }
+}
+
 /* Linear staging buffer of the mapped rectangle, reused while big enough */
 static GLboolean
 savage_staging( savageContextPtr imesa, struct savage_renderbuffer *srb,
@@ -358,7 +404,16 @@ savageMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
    if (!srb->map_buffer)
       return;
 
-   if (srb->tiled) {
+   if (srb->fill_known && savage_cacheable(srb)) {
+      /* The staging buffer carries the write back */
+      if (!savage_staging( imesa, srb, &lin )) {
+         free( srb->map_buffer );
+         srb->map_buffer = NULL;
+         return;
+      }
+      if (!(mode & GL_MAP_INVALIDATE_RANGE_BIT) || !(mode & GL_MAP_WRITE_BIT))
+	 savage_fill_rows( imesa, srb );
+   } else if (srb->tiled) {
       if (!savage_staging( imesa, srb, &lin )) {
          free( srb->map_buffer );
          srb->map_buffer = NULL;
@@ -416,8 +471,10 @@ savageUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
    if (!srb->map_buffer || !srb->map_count || --srb->map_count)
       return;
 
-   if (srb->map_mode & GL_MAP_WRITE_BIT)
+   if (srb->map_mode & GL_MAP_WRITE_BIT) {
       srb->map_dirty = GL_TRUE;
+      srb->fill_known = GL_FALSE;
+   }
 
    /* Cached copies are written back when the buffer is used next */
    if (!savage_cacheable(srb)) {
