@@ -627,6 +627,146 @@ do {									\
    offset += (SIZE);							\
 } while (0)
 
+/* ================================================================
+ * Projective texture coordinates: with s' = s/q, t' = t/q and the vertex
+ * 1/w' = q/w the hardware interpolates s'/w' / (1/w') = s/q perspective
+ * correctly.  Both units share 1/w, so all of them need the same q.
+ */
+
+static inline const GLfloat *r128AttribElt( const GLvector4f *v, GLuint i )
+{
+   return (const GLfloat *) ((const GLubyte *) v->data + i * v->stride);
+}
+
+/* Scale the texture coordinates of vertex e, 1/w by 1/f */
+static void r128ScaleVertexST( r128ContextPtr rmesa, GLuint e, GLfloat f )
+{
+   GLfloat *v = (GLfloat *) (rmesa->verts + e * rmesa->vertex_size * 4);
+   GLuint k;
+
+   for ( k = 0 ; k < 2 ; k++ ) {
+      if ( rmesa->ptex_st[k] ) {
+	 v[rmesa->ptex_st[k]] *= f;
+	 v[rmesa->ptex_st[k] + 1] *= f;
+      }
+   }
+}
+
+static void r128FoldQ( r128ContextPtr rmesa, GLuint e, GLfloat q )
+{
+   GLfloat *v = (GLfloat *) (rmesa->verts + e * rmesa->vertex_size * 4);
+
+   v[3] *= q;
+   r128ScaleVertexST( rmesa, e, 1.0F / q );
+}
+
+/**
+ * Decide on folding q of the hardware unit coordinates attr[] into 1/w.
+ * \return GL_FALSE if the coordinates need the software rasterizer
+ */
+static GLboolean r128SetupProjTex( struct gl_context *ctx,
+				   const GLuint *attr, GLuint nr )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+   const GLvector4f *v[2] = { NULL, NULL };
+   GLboolean proj = GL_FALSE;
+   GLuint i, k;
+
+   rmesa->ptex = GL_FALSE;
+   for ( k = 0 ; k < nr ; k++ ) {
+      if ( VB->AttribPtr[attr[k]]->size == 4 ) {
+	 v[k] = VB->AttribPtr[attr[k]];
+	 rmesa->ptex_attr = attr[k];
+      }
+   }
+   if ( !v[0] && !v[1] )
+      return GL_TRUE;
+
+   for ( i = 0 ; i < VB->Count ; i++ ) {
+      const GLfloat q0 = v[0] ? r128AttribElt( v[0], i )[3] : 1.0F;
+      const GLfloat q1 = v[1] ? r128AttribElt( v[1], i )[3] : 1.0F;
+
+      if ( (nr == 2 && q0 != q1) || q0 == 0.0F || q1 == 0.0F )
+	 return GL_FALSE;
+      if ( q0 != 1.0F || q1 != 1.0F )
+	 proj = GL_TRUE;
+   }
+   if ( !proj )
+      return GL_TRUE;
+
+   if ( !rmesa->ptex_q ) {
+      rmesa->ptex_q = malloc( VB->Size * sizeof(GLfloat) );
+      if ( !rmesa->ptex_q )
+	 return GL_FALSE;
+   }
+   rmesa->ptex = GL_TRUE;
+   return GL_TRUE;
+}
+
+static void r128BuildVertices( struct gl_context *ctx, GLuint start,
+			       GLuint end, GLuint newinputs )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   GLuint i;
+
+   _tnl_build_vertices( ctx, start, end, newinputs );
+
+   if ( rmesa->ptex ) {
+      const GLvector4f *v = TNL_CONTEXT(ctx)->vb.AttribPtr[rmesa->ptex_attr];
+
+      for ( i = start ; i < end ; i++ ) {
+	 rmesa->ptex_q[i] = r128AttribElt( v, i )[3];
+	 r128FoldQ( rmesa, i, rmesa->ptex_q[i] );
+      }
+   }
+}
+
+/* Clipping interpolates s, t and q linearly in clip space */
+static void r128Interp( struct gl_context *ctx, GLfloat t, GLuint edst,
+			GLuint eout, GLuint ein, GLboolean force_boundary )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   const GLuint e[2] = { eout, ein };
+   GLfloat st[2][2][2], q;
+   GLuint j, k;
+
+   if ( !rmesa->ptex ) {
+      _tnl_interp( ctx, t, edst, eout, ein, force_boundary );
+      return;
+   }
+
+   for ( j = 0 ; j < 2 ; j++ ) {
+      const GLfloat *v = (const GLfloat *)
+	 (rmesa->verts + e[j] * rmesa->vertex_size * 4);
+
+      for ( k = 0 ; k < 2 ; k++ ) {
+	 if ( rmesa->ptex_st[k] ) {
+	    st[j][k][0] = v[rmesa->ptex_st[k]];
+	    st[j][k][1] = v[rmesa->ptex_st[k] + 1];
+	 }
+      }
+      r128ScaleVertexST( rmesa, e[j], rmesa->ptex_q[e[j]] );
+   }
+
+   _tnl_interp( ctx, t, edst, eout, ein, force_boundary );
+
+   for ( j = 0 ; j < 2 ; j++ ) {
+      GLfloat *v = (GLfloat *) (rmesa->verts + e[j] * rmesa->vertex_size * 4);
+
+      for ( k = 0 ; k < 2 ; k++ ) {
+	 if ( rmesa->ptex_st[k] ) {
+	    v[rmesa->ptex_st[k]] = st[j][k][0];
+	    v[rmesa->ptex_st[k] + 1] = st[j][k][1];
+	 }
+      }
+   }
+
+   q = LINTERP( t, rmesa->ptex_q[eout], rmesa->ptex_q[ein] );
+   rmesa->ptex_q[edst] = q;
+   r128FoldQ( rmesa, edst, q );
+}
+
 static void r128RenderStart( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
@@ -634,7 +774,7 @@ static void r128RenderStart( struct gl_context *ctx )
    struct vertex_buffer *VB = &tnl->vb;
    GLbitfield64 index_bitset = tnl->render_inputs_bitset;
    GLuint vc_frmt = 0;
-   GLboolean fallback_projtex = GL_FALSE;
+   GLuint tex_attr[2], nr_tex = 0;
    GLuint offset = 0;
    GLuint i;
 
@@ -703,16 +843,17 @@ static void r128RenderStart( struct gl_context *ctx )
    for (i = 0; i < 2; i++) {
       const GLuint attr = _TNL_ATTRIB_TEX(rmesa->tmu_source[i]);
 
+      rmesa->ptex_st[i] = 0;
       if (!(index_bitset & BITFIELD64_BIT(attr)))
 	 continue;
-      if (VB->AttribPtr[attr]->size > 2)
-	 fallback_projtex = GL_TRUE;
+      rmesa->ptex_st[i] = offset / 4;
+      tex_attr[nr_tex++] = attr;
       EMIT_ATTR( attr, EMIT_2F,
 		 i ? R128_CCE_VC_FRMT_S2_T2 : R128_CCE_VC_FRMT_S_T, 8 );
    }
 
-   /* projective textures are not supported by the hardware */
-   FALLBACK( rmesa, R128_FALLBACK_PROJTEX, fallback_projtex );
+   FALLBACK( rmesa, R128_FALLBACK_PROJTEX,
+	     !r128SetupProjTex( ctx, tex_attr, nr_tex ) );
 
    /* Only need to change the vertex emit code if there has been a
     * statechange to a TNL index.
@@ -796,9 +937,9 @@ void r128Fallback( struct gl_context *ctx, GLuint bit, GLboolean mode )
 	 tnl->Driver.Render.PrimitiveNotify = r128RenderPrimitive;
 	 tnl->Driver.Render.Finish = r128RenderFinish;
 
-	 tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
+	 tnl->Driver.Render.BuildVertices = r128BuildVertices;
 	 tnl->Driver.Render.CopyPV = _tnl_copy_pv;
-	 tnl->Driver.Render.Interp = _tnl_interp;
+	 tnl->Driver.Render.Interp = r128Interp;
 
 	 _tnl_invalidate_vertex_state( ctx, ~0 );
 	 _tnl_invalidate_vertices( ctx, ~0 );
@@ -838,9 +979,9 @@ void r128InitTriFuncs( struct gl_context *ctx )
    tnl->Driver.Render.Finish = r128RenderFinish;
    tnl->Driver.Render.PrimitiveNotify = r128RenderPrimitive;
    tnl->Driver.Render.ResetLineStipple = _swrast_ResetLineStipple;
-   tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
+   tnl->Driver.Render.BuildVertices = r128BuildVertices;
    tnl->Driver.Render.CopyPV = _tnl_copy_pv;
-   tnl->Driver.Render.Interp = _tnl_interp;
+   tnl->Driver.Render.Interp = r128Interp;
 
    _tnl_init_vertices( ctx, ctx->Const.MaxArrayLockSize + 12, 
 		       (6 + 2 * ctx->Const.MaxTextureUnits) * sizeof(GLfloat) );

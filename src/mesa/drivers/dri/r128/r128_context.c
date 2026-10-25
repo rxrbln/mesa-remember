@@ -311,6 +311,7 @@ void r128DestroyContext( __DRIcontext *driContextPriv  )
    for (i = 0; i < 2; i++)
       r128_bo_unref( rmesa->throttle_bo[i] );
    free( rmesa->vert_buf );
+   free( rmesa->ptex_q );
 
    driDestroyOptionCache( &rmesa->optionCache );
 

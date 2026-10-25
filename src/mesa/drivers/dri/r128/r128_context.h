@@ -245,6 +245,12 @@ struct r128_context {
    int coloroffset, specoffset;
    GLbitfield64 tnl_state_bitset;	/* render inputs of _tnl_install_attrs */
 
+   /* Projective texture coordinates folded into 1/w, see r128_tris.c */
+   GLboolean ptex;
+   GLuint ptex_attr;			/* attribute holding q */
+   GLuint ptex_st[2];			/* dword of s per unit, 0 if unused */
+   GLfloat *ptex_q;			/* q per vertex, tnl vb.Size entries */
+
    GLuint NewGLState;
    GLuint Fallback;
    GLuint RenderIndex;
