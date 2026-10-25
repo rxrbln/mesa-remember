@@ -154,6 +154,17 @@ is_kernel_mach64(int fd)
    return is_mach64;
 }
 
+/* ATI Rage 128 cards share the vendor ID with the Radeon drivers */
+bool
+is_kernel_r128(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_r128 = kernel_driver && strcmp(kernel_driver, "r128") == 0;
+
+   free(kernel_driver);
+   return is_r128;
+}
+
 /* Other S3 devices (Savage, Chrome) are not driven by s3virge */
 bool
 is_kernel_s3virge(int fd)
