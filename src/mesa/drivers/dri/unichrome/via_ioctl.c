@@ -88,8 +88,8 @@ viaReserveBatch(struct via_context *vmesa, struct via_bo *const *bos,
                 const bool *texture, unsigned nr_bos, unsigned ndw)
 {
    const viaScreenPrivate *screen = vmesa->viaScreen;
-   const uint64_t rt_limit = screen->vram_size * VIA_BATCH_VRAM_PERCENT / 100;
-   const uint64_t limit = (screen->vram_size + screen->agp_size) *
+   const uint64_t rt_limit = screen->vram_avail * VIA_BATCH_VRAM_PERCENT / 100;
+   const uint64_t limit = (screen->vram_avail + screen->agp_size) *
                           VIA_BATCH_VRAM_PERCENT / 100;
    struct via_cmdbuf *cb = &vmesa->cmdbuf;
    uint64_t rt, tex;

@@ -45,6 +45,7 @@ typedef struct {
     int deviceID;		/* PCI device ID */
     int chipRev;
     uint64_t vram_size;
+    uint64_t vram_avail;	/* of it left beside the pinned buffers */
     uint64_t agp_size;		/* texture memory in the AGP aperture */
     unsigned hc_max;		/* bytes of one raw command packet */
 
