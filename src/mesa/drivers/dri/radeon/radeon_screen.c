@@ -38,6 +38,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include <errno.h>
 #include "main/glheader.h"
 #include "main/mtypes.h"
+#include "main/context.h"
 #include "main/framebuffer.h"
 #include "main/renderbuffer.h"
 #include "main/fbobject.h"
@@ -195,11 +196,29 @@ radeonDRI2Flush(__DRIdrawable *drawable)
     radeonFlush(&rmesa->glCtx, 0);
 }
 
+static void
+radeonDRI2FlushWithFlags(__DRIcontext *cPriv, __DRIdrawable *dPriv,
+                         unsigned flags, enum __DRI2throttleReason reason)
+{
+    radeonContextPtr rmesa = cPriv->driverPrivate;
+    struct gl_context *ctx;
+
+    if (!rmesa)
+        return;
+
+    ctx = &rmesa->glCtx;
+    FLUSH_VERTICES(ctx, 0, 0);
+    radeonFlush(ctx, 0);
+    if (reason == __DRI2_THROTTLE_SWAPBUFFER)
+        radeonSwapThrottle(rmesa);
+}
+
 static const struct __DRI2flushExtensionRec radeonFlushExtension = {
-   .base = { __DRI2_FLUSH, 3 },
+   .base = { __DRI2_FLUSH, 4 },
 
    .flush               = radeonDRI2Flush,
    .invalidate          = dri2InvalidateDrawable,
+   .flush_with_flags    = radeonDRI2FlushWithFlags,
 };
 
 static __DRIimage *

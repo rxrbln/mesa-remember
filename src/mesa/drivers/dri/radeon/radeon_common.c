@@ -606,6 +606,22 @@ int rcommonFlushCmdBufLocked(radeonContextPtr rmesa, const char *caller)
 
 	radeonEmitQueryEnd(&rmesa->glCtx);
 
+	/* The kernel fences every buffer of the relocation list, a NOP reloc
+	 * makes the throttle buffer signal the end of this command buffer
+	 */
+	if (rmesa->cmdbuf.cs->cdw && !rmesa->throttle_fenced) {
+		struct radeon_bo *bo = rmesa->throttle_bo[rmesa->throttle_frame & 1];
+
+		if (bo && !radeon_cs_space_check_with_bo(rmesa->cmdbuf.cs, bo,
+							 RADEON_GEM_DOMAIN_GTT, 0)) {
+			radeon_cs_begin(rmesa->cmdbuf.cs, 2, __FILE__, __func__, __LINE__);
+			radeon_cs_write_reloc(rmesa->cmdbuf.cs, bo,
+					      RADEON_GEM_DOMAIN_GTT, 0, 0);
+			radeon_cs_end(rmesa->cmdbuf.cs, __FILE__, __func__, __LINE__);
+			rmesa->throttle_fenced = GL_TRUE;
+		}
+	}
+
 	if (rmesa->cmdbuf.cs->cdw) {
 		ret = radeon_cs_emit(rmesa->cmdbuf.cs);
 		rmesa->hw.all_dirty = GL_TRUE;
@@ -617,6 +633,23 @@ int rcommonFlushCmdBufLocked(radeonContextPtr rmesa, const char *caller)
 		fprintf(stderr,"failed to revalidate buffers\n");
 
 	return ret;
+}
+
+/**
+ * Called at the end of a frame: wait for the first command buffer of the
+ * previous frame like i965, so one frame stays queued behind the one just
+ * finished.  Without it frames queue up without bound when the swap does
+ * not wait for vertical blank, and each wait for the GPU (GART updates
+ * behind the UniNorth bridge, CPU access) costs the whole queue.
+ */
+void radeonSwapThrottle(radeonContextPtr rmesa)
+{
+	struct radeon_bo *bo = rmesa->throttle_bo[(rmesa->throttle_frame + 1) & 1];
+
+	if (bo)
+		radeon_bo_wait(bo);
+	rmesa->throttle_frame++;
+	rmesa->throttle_fenced = GL_FALSE;
 }
 
 int rcommonFlushCmdBuf(radeonContextPtr rmesa, const char *caller)

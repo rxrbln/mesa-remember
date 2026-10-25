@@ -386,6 +386,13 @@ struct radeon_context {
 
   struct radeon_dma dma;
   struct radeon_hw_state hw;
+
+   /* Swap throttling: the first command buffer of a frame references
+    * throttle_bo[throttle_frame & 1], see radeonSwapThrottle()
+    */
+   struct radeon_bo *throttle_bo[2];
+   unsigned throttle_frame;
+   GLboolean throttle_fenced;
    /* Rasterization and vertex state:
     */
    GLuint TclFallback;

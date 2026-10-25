@@ -192,6 +192,11 @@ GLboolean radeonInitContext(radeonContextPtr radeon,
 
 	radeon_init_dma(radeon);
 
+	for (int i = 0; i < 2; i++)
+		radeon->throttle_bo[i] = radeon_bo_open(radeon->radeonScreen->bom,
+							0, 4096, 4096,
+							RADEON_GEM_DOMAIN_GTT, 0);
+
         /* _mesa_initialize_context calls _mesa_init_queryobj which
          * initializes all of the counter sizes to 64.  The counters on r100
          * and r200 are only 32-bits for occlusion queries.  Those are the
@@ -261,6 +266,9 @@ void radeonDestroyContext(__DRIcontext *driContextPriv )
 	}
 
 	radeonFreeDmaRegions(radeon);
+	for (int i = 0; i < 2; i++)
+		if (radeon->throttle_bo[i])
+			radeon_bo_unref(radeon->throttle_bo[i]);
 	radeonReleaseArrays(&radeon->glCtx, ~0);
 	if (radeon->vtbl.free_context)
 		radeon->vtbl.free_context(&radeon->glCtx);
