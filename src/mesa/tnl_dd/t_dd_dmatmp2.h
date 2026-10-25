@@ -833,12 +833,13 @@ static void TAG(render_quad_strip_elts)( struct gl_context *ctx,
 	    {
 	       GLint quads = (nr/2)-1;
 	       ELT_TYPE *dest = ALLOC_ELTS( quads*6 );
+	       const GLuint *e = elts + j;
 	       GLint i;
 
-	       for ( i = j-start ; i < j-start+quads ; i++, elts += 2 ) {
-		  EMIT_TWO_ELTS( dest, 0, elts[0], elts[1] );
-		  EMIT_TWO_ELTS( dest, 2, elts[2], elts[1] );
-		  EMIT_TWO_ELTS( dest, 4, elts[3], elts[2] );
+	       for ( i = 0 ; i < quads ; i++, e += 2 ) {
+		  EMIT_TWO_ELTS( dest, 0, e[0], e[1] );
+		  EMIT_TWO_ELTS( dest, 2, e[2], e[1] );
+		  EMIT_TWO_ELTS( dest, 4, e[3], e[2] );
 		  dest += 6;
 	       }
 
@@ -893,12 +894,13 @@ static void TAG(render_quads_elts)( struct gl_context *ctx,
 	 {
 	    GLint quads = nr/4;
 	    ELT_TYPE *dest = ALLOC_ELTS( quads * 6 );
+	    const GLuint *e = elts + j;
 	    GLint i;
 
-	    for ( i = j-start ; i < j-start+quads ; i++, elts += 4 ) {
-	       EMIT_TWO_ELTS( dest, 0, elts[0], elts[1] );
-	       EMIT_TWO_ELTS( dest, 2, elts[3], elts[1] );
-	       EMIT_TWO_ELTS( dest, 4, elts[2], elts[3] );
+	    for ( i = 0 ; i < quads ; i++, e += 4 ) {
+	       EMIT_TWO_ELTS( dest, 0, e[0], e[1] );
+	       EMIT_TWO_ELTS( dest, 2, e[3], e[1] );
+	       EMIT_TWO_ELTS( dest, 4, e[2], e[3] );
 	       dest += 6;
 	    }
 
