@@ -93,7 +93,8 @@ init_static_data( void )
  * near and far clip plane distances).
  * Fog coordinates from eye z are negative behind the eye in perspective
  * projections, they give unfogged factors there.
- * Fog blend factors are in the range [0,1].
+ * Linear factors are left unclamped so the clipper interpolates them along
+ * the edge, the rasterizers clamp them to [0,1].
  */
 static void
 compute_fog_blend_factors(struct gl_context *ctx, GLvector4f *out, const GLvector4f *in)
@@ -116,8 +117,7 @@ compute_fog_blend_factors(struct gl_context *ctx, GLvector4f *out, const GLvecto
          d = 1.0F / (ctx->Fog.End - ctx->Fog.Start);
       for ( i = 0 ; i < n ; i++, STRIDE_F(v, stride)) {
          const GLfloat z = *v;
-         GLfloat f = (end - z) * d;
-	 data[i][0] = CLAMP(f, 0.0F, 1.0F);
+	 data[i][0] = (end - z) * d;
       }
       break;
    case GL_EXP:
