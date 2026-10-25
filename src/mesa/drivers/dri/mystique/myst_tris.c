@@ -380,8 +380,8 @@ myst_tri_hw( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
 	 a[i] = v[i]->v.z * (65535.0 * 32768.0);
       myst_plane( &p, a, fx, fy, ia, cx, cy );
       mystReg( mmesa, MYST_DR0, myst_clamp_start( p.start, 2147483647.0 ) );
-      mystReg( mmesa, MYST_DR2, myst_fixed( p.dx ) );
-      mystReg( mmesa, MYST_DR3, myst_fixed( p.dy ) );
+      mystSlope( mmesa, 0, MYST_DR2, myst_fixed( p.dx ) );
+      mystSlope( mmesa, 1, MYST_DR3, myst_fixed( p.dy ) );
    }
 
    /* colors 9.15, start, d/dx, d/dy */
@@ -394,8 +394,8 @@ myst_tri_hw( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
 		 v[i]->v.color[c]) * 32768.0;
       myst_plane( &p, a, fx, fy, ia, cx, cy );
       mystReg( mmesa, reg[c], myst_clamp_start( p.start, 255.0 * 32768.0 + 32767.0 ) );
-      mystReg( mmesa, reg[c] + 8, myst_color_slope( p.dx ) );
-      mystReg( mmesa, reg[c] + 12, myst_color_slope( p.dy ) );
+      mystSlope( mmesa, 2 + 2 * c, reg[c] + 8, myst_color_slope( p.dx ) );
+      mystSlope( mmesa, 3 + 2 * c, reg[c] + 12, myst_color_slope( p.dy ) );
    }
 
    /* s/q, t/q, q in 8.24, s and t normalized to the stored level, q the

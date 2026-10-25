@@ -249,6 +249,8 @@ struct myst_context {
    GLuint blk;			/* dword index of the open block header */
    GLuint blk_n;		/* registers in the open block, 0 if none */
    GLuint cur_dwgctl;		/* written in this packet, ~0 if none */
+   GLuint slope[8];		/* static DR slope registers written in */
+   GLuint slope_valid;		/* this packet, bit per entry */
 
    struct myst_cmdbuf cmdbuf;
 

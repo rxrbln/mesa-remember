@@ -106,8 +106,6 @@
 #	define MYST_TC_TW8			1	/* palettized */
 #	define MYST_TC_TW15			2	/* ARGB1555 */
 #	define MYST_TC_TW16			3	/* RGB565 */
-#	define MYST_TC_TW12			4	/* ARGB4444 */
-#	define MYST_TC_TW32			6	/* ARGB8888 */
 #	define MYST_TC_TPITCH_SHIFT		16	/* log2(pitch) - 3 */
 #	define MYST_TC_TAKEY			(1 << 25)
 #	define MYST_TC_TAMASK			(1 << 26)	/* alpha key: */

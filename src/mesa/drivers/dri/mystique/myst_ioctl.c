@@ -226,6 +226,7 @@ mystFlushVertices( mystContextPtr mmesa )
    mmesa->vb_used = 0;
    mmesa->blk_n = 0;
    mmesa->cur_dwgctl = ~0u;
+   mmesa->slope_valid = 0;
 
    if (!mmesa->draw_rb || !mmesa->draw_rb->bo)
       return;

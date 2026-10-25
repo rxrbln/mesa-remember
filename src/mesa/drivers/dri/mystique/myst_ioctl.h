@@ -70,4 +70,17 @@ mystReg( mystContextPtr mmesa, GLuint reg, GLuint val )
    mmesa->blk_n = (n + 1) & 3;
 }
 
+/* The DR slope registers are static (2164W 3-43ff): written only when
+ * they change within a draw packet, i indexes mmesa->slope
+ */
+static inline void
+mystSlope( mystContextPtr mmesa, GLuint i, GLuint reg, GLuint val )
+{
+   if ((mmesa->slope_valid & (1u << i)) && mmesa->slope[i] == val)
+      return;
+   mmesa->slope[i] = val;
+   mmesa->slope_valid |= 1u << i;
+   mystReg( mmesa, reg, val );
+}
+
 #endif

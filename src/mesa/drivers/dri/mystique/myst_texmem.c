@@ -47,6 +47,7 @@
 
 static GLboolean mystRowAlphaBinary( mesa_format format, const GLubyte *row,
 				     GLuint w );
+static GLboolean mystTexDirect( mesa_format format );
 
 /**
  * Copy a level image into its 2^log2w x 2^log2h texels with a pitch of
@@ -61,24 +62,32 @@ mystUploadLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
    const unsigned swap = mmesa->mystScreen->aperture_swap;
    const GLuint w = texImage->Width, h = texImage->Height;
    const GLuint pw = 1u << l->log2w, ph = 1u << l->log2h;
-   GLuint bytes, elem, pitch, x, y, sy, staged = ~0u;
+   const GLboolean direct = mystTexDirect( texImage->TexFormat );
+   const GLuint pitch = 2u << l->pitch_log2;
+   GLuint x, y, sy, staged = ~0u;
    GLubyte *src, *row = NULL, *buf = NULL;
+   GLubyte (*rgba)[4] = NULL;
    GLint srcStride;
 
-   bytes = _mesa_get_format_bytes( texImage->TexFormat );
-   elem = myst_format_elem_size( texImage->TexFormat );
-   pitch = bytes << l->pitch_log2;
-
-   if (w < pw) {
+   /* Other formats are converted to RGB565 row by row */
+   if (w < pw || !direct) {
       buf = calloc( 1, pitch );
       if (!buf)
 	 return GL_FALSE;
+   }
+   if (!direct) {
+      rgba = malloc( w * 4 );
+      if (!rgba) {
+	 free( buf );
+	 return GL_FALSE;
+      }
    }
 
    ctx->Driver.MapTextureImage( ctx, texImage, 0, 0, 0, w, h,
 				GL_MAP_READ_BIT, &src, &srcStride );
    if (!src) {
       free( buf );
+      free( rgba );
       return GL_FALSE;
    }
 
@@ -90,20 +99,28 @@ mystUploadLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
 	 if (y < h && !mystRowAlphaBinary( texImage->TexFormat, row, w ))
 	    mmesa->tex_alpha_binary = GL_FALSE;
 	 if (buf) {
-	    memcpy( buf, row, w * bytes );
+	    GLushort *d = (GLushort *) buf;
+
+	    if (direct) {
+	       memcpy( buf, row, w * 2 );
+	    } else {
+	       _mesa_unpack_ubyte_rgba_row( texImage->TexFormat, w, row, rgba );
+	       for ( x = 0 ; x < w ; x++ )
+		  d[x] = ((rgba[x][0] >> 3) << 11) | ((rgba[x][1] >> 2) << 5) |
+			 (rgba[x][2] >> 3);
+	    }
 	    for ( x = w ; x < pw ; x++ )
-	       memcpy( buf + x * bytes, buf + (repeat ? x % w : w - 1) * bytes,
-		       bytes );
+	       d[x] = d[repeat ? x % w : w - 1];
 	    row = buf;
 	 }
 	 staged = sy;
       }
-      myst_copy_swapped( dst + y * pitch, row, MIN2( pitch, pw * bytes ),
-			 elem, swap );
+      myst_copy_swapped( dst + y * pitch, row, MIN2( pitch, pw * 2 ), 2, swap );
    }
 
    ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
    free( buf );
+   free( rgba );
    return GL_TRUE;
 }
 
@@ -132,21 +149,22 @@ mystRowAlphaBinary( mesa_format format, const GLubyte *row, GLuint w )
    }
 }
 
+/* The engine samples RGB565, ARGB1555 (and palettes): the HAL's texture
+ * formats for 051a/051b, tformat 4 and 6 do not decode as ARGB4444 and
+ * ARGB8888 (measured).  Other formats are stored converted to RGB565, the
+ * alpha only matters to the engine through the keyed copy.
+ */
+static GLboolean
+mystTexDirect( mesa_format format )
+{
+   return format == MESA_FORMAT_B5G6R5_UNORM ||
+	  format == MESA_FORMAT_B5G5R5A1_UNORM;
+}
+
 static GLuint
 mystTexFormat( mesa_format format )
 {
-   switch (format) {
-   case MESA_FORMAT_B5G6R5_UNORM:
-      return MYST_TC_TW16;
-   case MESA_FORMAT_B5G5R5A1_UNORM:
-      return MYST_TC_TW15;
-   case MESA_FORMAT_B4G4R4A4_UNORM:
-      return MYST_TC_TW12;
-   case MESA_FORMAT_B8G8R8A8_UNORM:
-      return MYST_TC_TW32;
-   default:
-      return ~0u;
-   }
+   return format == MESA_FORMAT_B5G5R5A1_UNORM ? MYST_TC_TW15 : MYST_TC_TW16;
 }
 
 /* Room for nr level entries */
@@ -189,8 +207,6 @@ mystSetupTexture( mystContextPtr mmesa, mystTextureObjectPtr t,
       return GL_FALSE;
 
    fmt = mystTexFormat( img->TexFormat );
-   if (fmt == ~0u)
-      return GL_FALSE;
 
    mystSetTexSampler( t, samp );
    if (t->fallback)
@@ -207,7 +223,7 @@ mystSetupTexture( mystContextPtr mmesa, mystTextureObjectPtr t,
    if (t->firstLevel != first || nr > t->validLevels)
       t->dirty = GL_TRUE;
 
-   bytes = _mesa_get_format_bytes( img->TexFormat );
+   bytes = 2;
    for (i = 0; i < nr; i++) {
       const struct gl_texture_image *li = tObj->Image[0][first + i];
       struct myst_tex_level *l = &t->levels[i];
