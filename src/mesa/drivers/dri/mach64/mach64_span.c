@@ -129,12 +129,6 @@ mach64MapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
       return;
    }
 
-   /* The first CPU read after drawing may return zeroes on VTB and later
-    * chips, an engine caching effect described in the X driver
-    */
-   if (mode & GL_MAP_READ_BIT)
-      (void) *(volatile GLuint *) map;
-
    stride = mrb->pitch;
 
    /* Map a converted copy of the rows if the byte order differs */
