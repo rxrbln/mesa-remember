@@ -64,7 +64,7 @@ _mesa_x86_64_transform_points4_general:
  */
 	_CET_ENDBR
 	movl V4F_COUNT(%rdx), %ecx	/* count */
-	movzbl V4F_STRIDE(%rdx), %eax	/* stride */
+	movl V4F_STRIDE(%rdx), %eax	/* stride */
 
 	movl %ecx, V4F_COUNT(%rdi)	/* set dest count */
 	movl $4, V4F_SIZE(%rdi)		/* set dest size */
@@ -147,7 +147,7 @@ _mesa_x86_64_transform_points4_3d:
 	movaps 16(%rax), %xmm10
 
 	movl V4F_COUNT(%rdx), %ecx	/* count */
-	movzbl V4F_STRIDE(%rdx), %eax	/* stride */
+	movl V4F_STRIDE(%rdx), %eax	/* stride */
 
 	movl %ecx, V4F_COUNT(%rdi)	/* set dest count */
 	movl $4, V4F_SIZE(%rdi)		/* set dest size */
@@ -208,7 +208,7 @@ p4_3d_done:
 _mesa_x86_64_transform_points4_identity:
 	_CET_ENDBR
 	movl V4F_COUNT(%rdx), %ecx	/* count */
-	movzbl V4F_STRIDE(%rdx), %eax	/* stride */
+	movl V4F_STRIDE(%rdx), %eax	/* stride */
 
 	movl %ecx, V4F_COUNT(%rdi)	/* set dest count */
 	movl $4, V4F_SIZE(%rdi)		/* set dest size */
@@ -242,7 +242,7 @@ p4_identity_done:
 _mesa_3dnow_transform_points4_3d_no_rot:
 	_CET_ENDBR
 	movl V4F_COUNT(%rdx), %ecx	/* count */
-	movzbl V4F_STRIDE(%rdx), %eax	/* stride */
+	movl V4F_STRIDE(%rdx), %eax	/* stride */
 
 	movl %ecx, V4F_COUNT(%rdi)	/* set dest count */
 	movl $4, V4F_SIZE(%rdi)		/* set dest size */
@@ -307,7 +307,7 @@ p4_3d_no_rot_done:
 _mesa_3dnow_transform_points4_perspective:
 	_CET_ENDBR
 	movl V4F_COUNT(%rdx), %ecx	/* count */
-	movzbl V4F_STRIDE(%rdx), %eax	/* stride */
+	movl V4F_STRIDE(%rdx), %eax	/* stride */
 
 	movl %ecx, V4F_COUNT(%rdi)	/* set dest count */
 	movl $4, V4F_SIZE(%rdi)		/* set dest size */
@@ -374,7 +374,7 @@ p4_perspective_done:
 _mesa_3dnow_transform_points4_2d_no_rot:
 	_CET_ENDBR
 	movl V4F_COUNT(%rdx), %ecx	/* count */
-	movzbl V4F_STRIDE(%rdx), %eax	/* stride */
+	movl V4F_STRIDE(%rdx), %eax	/* stride */
 
 	movl %ecx, V4F_COUNT(%rdi)	/* set dest count */
 	movl $4, V4F_SIZE(%rdi)		/* set dest size */
@@ -430,7 +430,7 @@ p4_2d_no_rot_done:
 _mesa_3dnow_transform_points4_2d:
 	_CET_ENDBR
 	movl V4F_COUNT(%rdx), %ecx	/* count */
-	movzbl V4F_STRIDE(%rdx), %eax	/* stride */
+	movl V4F_STRIDE(%rdx), %eax	/* stride */
 
 	movl %ecx, V4F_COUNT(%rdi)	/* set dest count */
 	movl $4, V4F_SIZE(%rdi)		/* set dest size */
