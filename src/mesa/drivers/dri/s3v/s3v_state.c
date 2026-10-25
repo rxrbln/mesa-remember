@@ -193,6 +193,9 @@ static void s3vUpdateHwState( struct gl_context *ctx )
    } else {
       cmd |= S3VIRGE_CMD_ZBUF_OFF;
    }
+   /* compare mode 000 turns Z buffering off instead of failing (databook 15.4.6) */
+   FALLBACK( ctx, S3V_FALLBACK_DEPTH_NEVER, ctx->Depth.Test && vmesa->depth_rb &&
+	     ctx->Depth.Func == GL_NEVER );
 
    /* Textured triangles take the alpha of the texture unit */
    if (ctx->Color.BlendEnabled)

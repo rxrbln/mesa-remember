@@ -850,7 +850,8 @@ static const char * const fallbackStrings[] = {
    "Color mask",
    "Fog",
    "Stencil",
-   "rasterization fallback option"
+   "rasterization fallback option",
+   "Depth test GL_NEVER"
 };
 
 static const char *getFallbackString( GLuint bit )
