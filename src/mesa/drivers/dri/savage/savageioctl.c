@@ -105,8 +105,10 @@ savageReserveBatch( savageContextPtr imesa, struct savage_bo *const *bos,
    if (!savage_cmdbuf_reserve_bos(cb, cb->nr_bos + nr_bos + 2))
       return GL_FALSE;
 
+   /* Alone in a batch the buffers may use all of the memory left */
    savage_cmdbuf_extra_size(cb, bos, texture, nr_bos, &rt, &tex);
-   return rt <= rt_limit && rt + tex <= limit;
+   return rt <= screen->vram_avail &&
+	  rt + tex <= screen->vram_avail + screen->agp_size;
 }
 
 /* Emit the dirty state ahead of ndw dwords of primitive packets. */
