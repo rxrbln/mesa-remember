@@ -154,45 +154,120 @@ static int savage_strip_third( const uint16_t *s, GLuint len,
    return -1;
 }
 
-/* One strip of the list's triangles with their windings, runs joined by
- * zero area triangles.  Returns the strip length, 0 if not shorter.
- */
-static GLuint savage_list_to_strip( const uint16_t *tri, GLuint n,
-				    uint16_t *s )
+/* Triangles from tri[3k] on continuing the fan of tri[3k] rotated by rot */
+static GLuint savage_fan_len( const uint16_t *tri, GLuint ntri, GLuint k,
+			      GLuint rot )
 {
-   GLuint i, j, rot, len = 0;
+   const GLuint a = tri[3 * k + rot];
+   GLuint last = tri[3 * k + (rot + 2) % 3], m, i;
 
-   for (i = 0; i < n; i += 3) {
-      const uint16_t *t = tri + i;
-      int r = len ? savage_strip_third( s, len, t ) : -1;
+   for (m = k + 1; m < ntri; m++) {
+      const uint16_t *u = tri + 3 * m;
 
-      if (r >= 0) {
-	 s[len++] = r;
-	 continue;
-      }
-
-      /* A new run starts rotated so the next triangle continues it */
-      rot = 0;
-      for (j = 0; i + 3 < n && j < 3; j++) {
-	 const uint16_t u[3] = { t[j], t[(j + 1) % 3], t[(j + 2) % 3] };
-
-	 if (savage_strip_third( u, 3, t + 3 ) >= 0) {
-	    rot = j;
+      for (i = 0; i < 3; i++) {
+	 if (u[i] == a && u[(i + 1) % 3] == last)
 	    break;
+      }
+      if (i == 3)
+	 break;
+      last = u[(i + 2) % 3];
+   }
+   return m - k;
+}
+
+/* Triangles from tri[3k] on continuing the strip of tri[3k] rotated by
+ * rot, its indices written to s when not NULL */
+static GLuint savage_strip_len( const uint16_t *tri, GLuint ntri, GLuint k,
+				GLuint rot, uint16_t *s )
+{
+   const uint16_t *t = tri + 3 * k;
+   uint16_t run[3];
+   GLuint len = 3, m;
+   int r;
+
+   run[0] = t[rot];
+   run[1] = t[(rot + 1) % 3];
+   run[2] = t[(rot + 2) % 3];
+   if (s)
+      memcpy( s, run, sizeof(run) );
+   for (m = k + 1; m < ntri; m++, len++) {
+      /* only the last two indices and the parity decide */
+      r = savage_strip_third( run + 3 - 2 - (len & 1), 2 + (len & 1),
+			      tri + 3 * m );
+      if (r < 0)
+	 break;
+      run[0] = run[1];
+      run[1] = run[2];
+      run[2] = r;
+      if (s)
+	 s[len] = r;
+   }
+   return m - k;
+}
+
+/*
+ * The triangles of a list in order and with their windings as runs: a fan
+ * or strip of two or more triangles each, single triangles gathered in
+ * lists.  Returns the number of indices written to out, the run
+ * descriptors to runs and their number to nruns.
+ */
+static GLuint savage_list_to_runs( const uint16_t *tri, GLuint n,
+				   uint16_t *out, uint32_t *runs,
+				   GLuint *nruns )
+{
+   const GLuint ntri = n / 3;
+   GLuint k = 0, len = 0, nr = 0;
+
+   while (k < ntri) {
+      const uint16_t *t = tri + 3 * k;
+      GLuint best = 1, type = SAVAGE_PRIM_TRILIST, rot = 0, j, m;
+
+      for (j = 0; j < 3; j++) {
+	 m = savage_fan_len( tri, ntri, k, j );
+	 if (m > best) {
+	    best = m;
+	    type = SAVAGE_PRIM_TRIFAN;
+	    rot = j;
+	 }
+	 m = savage_strip_len( tri, ntri, k, j, NULL );
+	 if (m > best) {
+	    best = m;
+	    type = SAVAGE_PRIM_TRISTRIP;
+	    rot = j;
 	 }
       }
-      if (len) {
-	 s[len] = s[len - 1];
-	 len++;
-	 s[len++] = t[rot];
-	 if (len & 1)
-	    s[len++] = t[rot];
+
+      if (type == SAVAGE_PRIM_TRIFAN) {
+	 GLuint last = t[(rot + 2) % 3], i;
+
+	 out[len++] = t[rot];
+	 out[len++] = t[(rot + 1) % 3];
+	 out[len++] = last;
+	 for (m = k + 1; m < k + best; m++) {
+	    const uint16_t *u = tri + 3 * m;
+
+	    for (i = 0; u[i] != t[rot] || u[(i + 1) % 3] != last; i++)
+	       ;
+	    last = u[(i + 2) % 3];
+	    out[len++] = last;
+	 }
+	 runs[nr++] = SAVAGE_RUN(type, best + 2);
+      } else if (type == SAVAGE_PRIM_TRISTRIP) {
+	 savage_strip_len( tri, ntri, k, rot, out + len );
+	 len += best + 2;
+	 runs[nr++] = SAVAGE_RUN(type, best + 2);
+      } else {
+	 if (!nr || SAVAGE_RUN_PRIM(runs[nr - 1]) != SAVAGE_PRIM_TRILIST)
+	    runs[nr++] = SAVAGE_RUN(SAVAGE_PRIM_TRILIST, 0);
+	 runs[nr - 1] += 3;
+	 out[len++] = t[0];
+	 out[len++] = t[1];
+	 out[len++] = t[2];
       }
-      s[len++] = t[rot];
-      s[len++] = t[(rot + 1) % 3];
-      s[len++] = t[(rot + 2) % 3];
+      k += best;
    }
-   return len < n ? len : 0;
+   *nruns = nr;
+   return len;
 }
 
 /* The engine fetches bus master vertices as little-endian dwords */
@@ -227,14 +302,15 @@ static GLboolean savage_run_render( struct gl_context *ctx,
    TNLcontext *tnl = TNL_CONTEXT(ctx);
    struct vertex_buffer *VB = &tnl->vb;
    const GLboolean flat = ctx->Light.ShadeModel == GL_FLAT;
-   GLuint i, nidx = 0, nverts, vsize, ndw, prim;
+   GLuint i, nidx = 0, nverts, vsize, ndw, prim, nruns;
    uint16_t *idx;
-   uint32_t *pkt;
+   uint32_t *pkt, *runs;
 
    /* Don't handle clipping or vertex manipulations.
     */
    if (!imesa->enable_fastpath || imesa->RenderIndex != 0 ||
-       imesa->Fallback || (VB->ClipOrMask & ~CLIP_CULL_BIT) ||
+       imesa->Fallback ||
+       (VB->ClipOrMask & ~CLIP_CULL_BIT) ||
        (flat && ctx->Light.ProvokingVertex != GL_LAST_VERTEX_CONVENTION))
       return GL_TRUE;
 
@@ -303,17 +379,21 @@ static GLboolean savage_run_render( struct gl_context *ctx,
       }
    }
 
-   /* The kernel expands indices to vertices in the command stream, a
-    * strip sends one vertex per triangle instead of three.  Strips keep
+   /* The kernel expands indices to vertices in the command stream: fans
+    * and strips send one vertex per triangle instead of three.  They keep
     * the windings, not the last vertex of each triangle for flat shading.
     */
    prim = imesa->isS3D && flat ? SAVAGE_PRIM_TRILIST_201 : SAVAGE_PRIM_TRILIST;
    idx = NULL;
-   if (!flat) {
-      GLuint size = nidx + 1 + 2 * nidx + 3;
+   runs = NULL;
+   nruns = 0;
+   if (!flat && imesa->savageScreen->prim_runs) {
+      /* list, runs and their indices */
+      const size_t size = (nidx + 1) * 2 * sizeof(uint16_t) +
+			  (nidx / 3 + 1) * sizeof(uint32_t);
 
       if (size > imesa->strip_idx_size) {
-	 uint16_t *p = realloc( imesa->strip_idx, size * sizeof(*p) );
+	 void *p = realloc( imesa->strip_idx, size );
 
 	 if (p) {
 	    imesa->strip_idx = p;
@@ -321,20 +401,16 @@ static GLboolean savage_run_render( struct gl_context *ctx,
 	 }
       }
       if (size <= imesa->strip_idx_size) {
-	 GLuint nstrip;
+	 uint16_t *list = imesa->strip_idx;
 
-	 idx = imesa->strip_idx;
-	 savage_emit_all_indices( VB, idx, nidx );
-	 nstrip = savage_list_to_strip( idx, nidx, idx + nidx + 1 );
-	 if (nstrip) {
-	    prim = SAVAGE_PRIM_TRISTRIP;
-	    idx += nidx + 1;
-	    nidx = nstrip;
-	 }
+	 idx = list + nidx + 1;
+	 runs = (uint32_t *) (idx + nidx + 1);
+	 savage_emit_all_indices( VB, list, nidx );
+	 nidx = savage_list_to_runs( list, nidx, idx, runs, &nruns );
       }
    }
 
-   ndw = 3 + nverts * vsize + DIV_ROUND_UP(nidx, 2);
+   ndw = (runs ? 4 + nruns : 3) + nverts * vsize + DIV_ROUND_UP(nidx, 2);
    if (ndw > SAVAGE_PKT_MAX_DWORDS)
       return GL_TRUE;
 
@@ -344,21 +420,27 @@ static GLboolean savage_run_render( struct gl_context *ctx,
 
    /* An empty scissor drops the primitives */
    if (savageEmitHwState( imesa, ndw + 1 )) {
-      pkt = savage_cmdbuf_packet( &imesa->cmdbuf, SAVAGE_PKT_PRIM_IDX, ndw );
-      if (pkt) {
-	 uint16_t *dst = (uint16_t *) (pkt + 3 + nverts * vsize);
+      pkt = savage_cmdbuf_packet( &imesa->cmdbuf, runs ? SAVAGE_PKT_PRIM_RUNS :
+				  SAVAGE_PKT_PRIM_IDX, ndw );
+      if (pkt && runs) {
+	 uint16_t *dst = (uint16_t *) (pkt + 4 + nverts * vsize + nruns);
 
+	 pkt[0] = SAVAGE_PRIM(0, imesa->skip);
+	 pkt[1] = nverts;
+	 pkt[2] = nruns;
+	 pkt[3] = nidx;
+	 _tnl_emit_vertices_to_buffer( ctx, 0, nverts, pkt + 4 );
+	 memcpy( pkt + 4 + nverts * vsize, runs, nruns * sizeof(*runs) );
+	 memcpy( dst, idx, nidx * sizeof(*idx) );
+	 if (nidx & 1)
+	    dst[nidx] = 0;
+      } else if (pkt) {
 	 pkt[0] = SAVAGE_PRIM(prim, imesa->skip);
 	 pkt[1] = nverts;
 	 pkt[2] = nidx;
 	 _tnl_emit_vertices_to_buffer( ctx, 0, nverts, pkt + 3 );
-	 if (idx) {
-	    memcpy( dst, idx, nidx * sizeof(*idx) );
-	    if (nidx & 1)
-	       dst[nidx] = 0;
-	 } else {
-	    savage_emit_all_indices( VB, dst, nidx );
-	 }
+	 savage_emit_all_indices( VB, (uint16_t *) (pkt + 3 + nverts * vsize),
+				  nidx );
       }
    }
 

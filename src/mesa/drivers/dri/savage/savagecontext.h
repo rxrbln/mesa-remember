@@ -169,6 +169,7 @@ typedef struct savage_screen_private {
    uint64_t agp_size;		/* AGP memory for textures */
    unsigned aperture_swap;	/* byte swap unit of CPU VRAM accesses */
    GLboolean vertex_dma;	/* SAVAGE_PKT_VTX_IDX available */
+   GLboolean prim_runs;		/* SAVAGE_PKT_PRIM_RUNS available */
 
    __DRIscreen *sPriv;
    struct savage_bo_manager bom;
@@ -306,8 +307,8 @@ struct savage_context_t {
     GLboolean enable_fastpath;
     GLboolean vertex_dma;
     struct savage_vtx_ring vring;
-    uint16_t *strip_idx;	/* scratch of the strip conversion */
-    GLuint strip_idx_size;
+    void *strip_idx;		/* scratch of the run conversion */
+    size_t strip_idx_size;	/* bytes */
     GLboolean sync_frames;
 };
 

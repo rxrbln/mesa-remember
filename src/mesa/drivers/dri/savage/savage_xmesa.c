@@ -336,6 +336,9 @@ savageInitScreen( __DRIscreen *sPriv )
    if (savageGetParam( sPriv->fd, SAVAGE_PARAM_VERTEX_DMA, &value ) == 0)
       savageScreen->vertex_dma = value != 0;
 
+   if (savageGetParam( sPriv->fd, SAVAGE_PARAM_PRIM_RUNS, &value ) == 0)
+      savageScreen->prim_runs = value != 0;
+
    if (!savage_bo_manager_init( &savageScreen->bom, sPriv->fd ))
       goto fail;
 
