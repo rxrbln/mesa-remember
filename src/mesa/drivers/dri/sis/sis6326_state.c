@@ -152,6 +152,17 @@ sis6326UpdateHWState( struct gl_context *ctx )
 	 hw->hwCapEnable |= S6326_ENABLE_AlphaWrite;
    }
 
+   /* Raster operations reading the destination lock the engine up with
+    * alpha buffer writes, only CLEAR, COPY(_INVERTED) and SET are safe
+    */
+   FALLBACK( smesa, SIS_FALLBACK_LOGICOP,
+	     (hw->hwCapEnable & S6326_ENABLE_AlphaWrite) &&
+	     ctx->Color.ColorLogicOpEnabled &&
+	     ctx->Color._LogicOp != COLOR_LOGICOP_CLEAR &&
+	     ctx->Color._LogicOp != COLOR_LOGICOP_COPY &&
+	     ctx->Color._LogicOp != COLOR_LOGICOP_COPY_INVERTED &&
+	     ctx->Color._LogicOp != COLOR_LOGICOP_SET );
+
    /* Bit n culls triangles with (area > 0) == n; like t_dd_tritmp.h the
     * back faces are those with (area > 0) != front bit
     */

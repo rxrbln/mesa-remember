@@ -791,6 +791,7 @@ static const char * const fallbackStrings[] = {
    "blend function or equation",
    "glCullFace(GL_FRONT_AND_BACK)",
    "fog coordinate",
+   "logic op with destination alpha writes",
 };
 
 static const char *getFallbackString(GLuint bit)

@@ -66,6 +66,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #define SIS_FALLBACK_BLEND		0x0400
 #define SIS_FALLBACK_CULL		0x0800
 #define SIS_FALLBACK_FOG		0x1000
+#define SIS_FALLBACK_LOGICOP		0x2000
 
 /* State to be (re-)emitted with the next vertex packet */
 #define SIS_UPLOAD_CONTEXT		0x1
@@ -289,5 +290,6 @@ extern int SIS_DEBUG;
 #define DEBUG_FALLBACKS		0x01
 #define DEBUG_IOCTL		0x02
 #define DEBUG_DRI		0x04
+#define DEBUG_DUMP		0x08
 
 #endif /* _sis_ctx_h_ */

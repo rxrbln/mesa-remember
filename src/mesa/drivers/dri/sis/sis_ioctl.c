@@ -55,6 +55,30 @@
 /* Share of video memory referenced by one submission */
 #define SIS_BATCH_VRAM_PERCENT	70
 
+/* SIS_DEBUG=dump: buffer list and packets of a submission, the input
+ * of tools/sis-replay.c
+ */
+static void
+sisDumpCmds( const struct sis_cmdbuf *cb )
+{
+   unsigned i, pos = 0;
+
+   fprintf(stderr, "submit %u dwords %u bos\n", cb->used, cb->nr_bos);
+   for (i = 0; i < cb->nr_bos; i++)
+      fprintf(stderr, "bo %u size %llu flags %x\n", i,
+	      (unsigned long long) cb->bos[i]->size, cb->bo_list[i].flags);
+   while (pos < cb->used) {
+      const uint32_t hdr = cb->buf[pos++];
+      const unsigned ndw = SIS_PKT_NDW(hdr);
+
+      fprintf(stderr, "pkt %u ndw %u:", SIS_PKT_TYPE(hdr), ndw);
+      for (i = 0; i < ndw && pos + i < cb->used; i++)
+	 fprintf(stderr, " %08x", cb->buf[pos + i]);
+      fprintf(stderr, "\n");
+      pos += ndw;
+   }
+}
+
 static void
 sisSubmit( sisContextPtr smesa )
 {
@@ -69,6 +93,9 @@ sisSubmit( sisContextPtr smesa )
    if (SIS_DEBUG & DEBUG_IOCTL)
       fprintf(stderr, "%s: %u dwords, %u bos\n", __func__,
               smesa->cmdbuf.used, smesa->cmdbuf.nr_bos);
+
+   if (SIS_DEBUG & DEBUG_DUMP)
+      sisDumpCmds(&smesa->cmdbuf);
 
    sis_cmdbuf_submit(&smesa->cmdbuf, smesa->sisScreen->driScreen->fd);
 

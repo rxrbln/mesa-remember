@@ -75,6 +75,7 @@ static const struct debug_control debug_control[] =
     { "fall",  DEBUG_FALLBACKS },
     { "ioctl", DEBUG_IOCTL },
     { "dri",   DEBUG_DRI },
+    { "dump",  DEBUG_DUMP },
     { NULL,    0 }
 };
 
