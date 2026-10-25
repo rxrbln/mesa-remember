@@ -720,7 +720,8 @@ static GLboolean savageTargetOK( const struct savage_renderbuffer *rb,
 	glrb->Width && glrb->Height &&
 	glrb->Width <= SAVAGE_MAX_TARGET && glrb->Height <= SAVAGE_MAX_TARGET &&
 	glrb->Width * rb->cpp <= rb->pitch &&
-	(uint64_t) rb->pitch * ALIGN(glrb->Height, SAVAGE_TILE_ROWS) <=
+	rb->offset % SAVAGE_TILE_SIZE == 0 &&
+	rb->offset + (uint64_t) rb->pitch * ALIGN(glrb->Height, SAVAGE_TILE_ROWS) <=
 	rb->bo->size;
 }
 

@@ -73,8 +73,11 @@
 /* Vertex dwords collected for one primitive packet */
 #define SAVAGE_VB_DWORDS	(32 * 1024)
 
-/* DRI2 buffer flag of the X driver: the buffer object is tiled */
+/* DRI2 buffer flags of the X driver: the buffer object is tiled, the
+ * buffer starts at an offset of 2 KiB units into it (page flipping)
+ */
 #define SAVAGE_DRI2_BUFFER_TILED	0x1
+#define SAVAGE_DRI2_BUFFER_OFFSET_SHIFT	8
 
 static const driOptionDescription savage_driconf[] = {
     DRI_CONF_SECTION_QUALITY
@@ -737,6 +740,8 @@ savage_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
       rb->pitch = buffers[i].pitch;
       rb->cpp = buffers[i].cpp;
       rb->tiled = (buffers[i].flags & SAVAGE_DRI2_BUFFER_TILED) != 0;
+      rb->offset = (buffers[i].flags >> SAVAGE_DRI2_BUFFER_OFFSET_SHIFT) <<
+		   11;
 
       if (rb->bo && rb->bo->name == buffers[i].name)
 	 continue;

@@ -154,7 +154,7 @@ savageEmitHwState( savageContextPtr imesa, unsigned ndw )
 
       t->color_bo = savage_cmdbuf_add_bo( &imesa->cmdbuf, rb->bo,
 					  SAVAGE_SUBMIT_BO_WRITE, false );
-      t->color_offset = 0;
+      t->color_offset = rb->offset;
       t->color_pitch = rb->pitch;
       t->color_cpp = rb->cpp;
       t->width = rb->base.Base.Width;
@@ -364,6 +364,7 @@ savageRenderbufferSurface( const struct savage_renderbuffer *rb,
                            struct savage_surface *surf )
 {
    surf->bo = rb->bo;
+   surf->offset = rb->offset;
    surf->pitch = rb->pitch;
    surf->cpp = rb->cpp;
    surf->tiled = rb->tiled;
@@ -384,15 +385,15 @@ savageSurfaceOK( const struct savage_surface *s, GLint x, GLint y,
       return GL_FALSE;
 
    if (s->tiled) {
-      if (s->pitch % SAVAGE_TILE_PITCH)
+      if (s->pitch % SAVAGE_TILE_PITCH || s->offset % SAVAGE_TILE_SIZE)
 	 return GL_FALSE;
       size = (uint64_t) ALIGN(y + h, SAVAGE_TILE_ROWS) * s->pitch;
    } else {
-      if (s->pitch % 32)
+      if (s->pitch % 32 || s->offset % 16)
 	 return GL_FALSE;
       size = (uint64_t) (y + h - 1) * s->pitch + (uint64_t) (x + w) * s->cpp;
    }
-   return size <= s->bo->size;
+   return s->offset + size <= s->bo->size;
 }
 
 /**
@@ -426,12 +427,12 @@ savageBlitSurface( savageContextPtr imesa,
 
    blit->src_bo = savage_cmdbuf_add_bo(&imesa->cmdbuf, src->bo,
                                        SAVAGE_SUBMIT_BO_READ, false);
-   blit->src_offset = 0;
+   blit->src_offset = src->offset;
    blit->src_pitch = src->pitch;
    blit->src_tiled = src->tiled;
    blit->dst_bo = savage_cmdbuf_add_bo(&imesa->cmdbuf, dst->bo,
                                        SAVAGE_SUBMIT_BO_WRITE, false);
-   blit->dst_offset = 0;
+   blit->dst_offset = dst->offset;
    blit->dst_pitch = dst->pitch;
    blit->dst_tiled = dst->tiled;
    blit->cpp = dst->cpp;
@@ -473,7 +474,7 @@ savageFillRenderbuffer( savageContextPtr imesa, struct savage_renderbuffer *rb,
 
    fill->bo = savage_cmdbuf_add_bo(&imesa->cmdbuf, rb->bo,
                                    SAVAGE_SUBMIT_BO_WRITE, false);
-   fill->offset = 0;
+   fill->offset = surf.offset;
    fill->pitch = rb->pitch;
    fill->cpp = rb->cpp;
    fill->tiled = 1;

@@ -185,6 +185,7 @@ savage_staging( savageContextPtr imesa, struct savage_renderbuffer *srb,
    }
 
    lin->bo = srb->map_bo;
+   lin->offset = 0;
    lin->pitch = srb->map_pitch;
    lin->cpp = srb->cpp;
    lin->tiled = GL_FALSE;
@@ -285,7 +286,7 @@ savageMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
          srb->map_buffer = NULL;
          return;
       }
-      savage_copy_rows( imesa, srb, bo_map + (size_t) srb->map_y * srb->pitch +
+      savage_copy_rows( imesa, srb, bo_map + srb->offset + (size_t) srb->map_y * srb->pitch +
                         srb->map_x * srb->cpp, srb->pitch, GL_FALSE );
    }
 
@@ -320,6 +321,7 @@ savageUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
    if (srb->map_mode & GL_MAP_WRITE_BIT) {
       if (srb->tiled) {
          lin.bo = srb->map_bo;
+         lin.offset = 0;
          lin.pitch = srb->map_pitch;
          lin.cpp = srb->cpp;
          lin.tiled = GL_FALSE;
@@ -338,7 +340,7 @@ savageUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
       } else {
          bo_map = savage_bo_map( srb->bo );
          if (bo_map)
-            savage_copy_rows( imesa, srb, bo_map +
+            savage_copy_rows( imesa, srb, bo_map + srb->offset +
                               (size_t) srb->map_y * srb->pitch +
                               srb->map_x * srb->cpp, srb->pitch, GL_TRUE );
       }

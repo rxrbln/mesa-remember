@@ -35,6 +35,7 @@
 /* A 2D engine surface, see struct drm_savage_pkt_fill */
 struct savage_surface {
    struct savage_bo *bo;
+   GLuint offset;		/* bytes into bo */
    GLuint pitch;		/* bytes */
    GLuint cpp;
    GLboolean tiled;

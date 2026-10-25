@@ -181,6 +181,7 @@ struct savage_renderbuffer {
    struct savage_bo *bo;
    unsigned int cpp;
    unsigned int pitch;		/* bytes */
+   unsigned int offset;		/* bytes into bo, page flipping */
    GLboolean tiled;
    __DRIdrawable *dPriv;
 
