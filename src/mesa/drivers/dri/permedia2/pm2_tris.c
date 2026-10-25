@@ -811,6 +811,10 @@ init_rast_tab(void)
  * Clipped primitives
  */
 
+/*
+ * The clipper puts the new vertices of every clipped primitive at the same
+ * vertex buffer entries, the loaded Delta stores are no longer known
+ */
 static void
 pm2RenderClippedPoly(struct gl_context *ctx, const GLuint *elts, GLuint n)
 {
@@ -818,6 +822,7 @@ pm2RenderClippedPoly(struct gl_context *ctx, const GLuint *elts, GLuint n)
    TNLcontext *tnl = TNL_CONTEXT(ctx);
    GLuint prim = pm2->render_primitive;
 
+   pm2->slot_gen++;
    _tnl_RenderClippedPolygon(ctx, elts, n);
    if (prim != GL_POLYGON)
       tnl->Driver.Render.PrimitiveNotify(ctx, prim);
@@ -829,8 +834,21 @@ pm2FastRenderClippedPoly(struct gl_context *ctx, const GLuint *elts, GLuint n)
    pm2ContextPtr pm2 = PM2_CONTEXT(ctx);
    GLuint i;
 
+   pm2->slot_gen++;
    for (i = 2; i < n; i++)
       pm2_hw_tri(pm2, VERT(elts[0]), VERT(elts[i - 1]), VERT(elts[i]));
+}
+
+static void
+pm2RenderClippedLine(struct gl_context *ctx, GLuint ii, GLuint jj)
+{
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);
+
+   pm2->slot_gen++;
+   if (pm2->RenderIndex == 0)
+      rast_tab[0].line(ctx, ii, jj);
+   else
+      _tnl_RenderClippedLine(ctx, ii, jj);
 }
 
 
@@ -922,12 +940,12 @@ pm2ChooseRenderState(struct gl_context *ctx)
       if (index == 0) {
          tnl->Driver.Render.PrimTabVerts = pm2_render_tab_verts;
          tnl->Driver.Render.PrimTabElts = pm2_render_tab_elts;
-         tnl->Driver.Render.ClippedLine = rast_tab[index].line;
+         tnl->Driver.Render.ClippedLine = pm2RenderClippedLine;
          tnl->Driver.Render.ClippedPolygon = pm2FastRenderClippedPoly;
       } else {
          tnl->Driver.Render.PrimTabVerts = _tnl_render_tab_verts;
          tnl->Driver.Render.PrimTabElts = _tnl_render_tab_elts;
-         tnl->Driver.Render.ClippedLine = _tnl_RenderClippedLine;
+         tnl->Driver.Render.ClippedLine = pm2RenderClippedLine;
          tnl->Driver.Render.ClippedPolygon = pm2RenderClippedPoly;
       }
    }
