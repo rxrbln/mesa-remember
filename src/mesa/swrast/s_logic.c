@@ -2,6 +2,7 @@
  * Mesa 3-D graphics library
  *
  * Copyright (C) 1999-2006  Brian Paul   All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -26,7 +27,9 @@
 #include "main/glheader.h"
 #include "main/context.h"
 
+#include "main/formats.h"
 #include "main/macros.h"
+#include "util/format/format_utils.h"
 
 #include "s_context.h"
 #include "s_logic.h"
@@ -199,6 +202,29 @@ _swrast_logicop_rgba_span(struct gl_context *ctx, struct gl_renderbuffer *rb,
    rbPixels = _swrast_get_dest_rgba(ctx, rb, span);
 
    if (span->array->ChanType == GL_UNSIGNED_BYTE) {
+      static const GLenum chan[4] = {
+         GL_RED_BITS, GL_GREEN_BITS, GL_BLUE_BITS, GL_ALPHA_BITS
+      };
+      GLuint c;
+
+      /* The operation applies to the stored bits (565 ...): convert the
+       * source like a store and load would, bit replication keeps the
+       * result on the values of the buffer.
+       */
+      for (c = 0; c < 4; c++) {
+         const GLuint bits = _mesa_get_format_bits(rb->Format, chan[c]);
+         GLuint i;
+
+         if (!bits || bits >= 8)
+            continue;
+         for (i = 0; i < span->end; i++) {
+            GLubyte *v = &span->array->rgba8[i][c];
+
+            *v = _mesa_unorm_to_unorm(_mesa_unorm_to_unorm(*v, 8, bits),
+                                      bits, 8);
+         }
+      }
+
       /* treat 4*GLubyte as GLuint */
       logicop_uint1(ctx, span->end,
                     (GLuint *) span->array->rgba8,
