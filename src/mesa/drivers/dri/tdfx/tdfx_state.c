@@ -460,35 +460,41 @@ static GLfloat fogIndexToW( int i )
    return ldexpf(1.0f, 3 + (i >> 2)) / (8 - (i & 3));
 }
 
-static void tdfxBuildFogTable( struct gl_context *ctx )
+/*
+ * The table holds the fog color share at the w of each entry.  Per pixel
+ * fog by w gives the GL fog by eye distance for projections with
+ * w = -z_eye / scale; otherwise the vertices carry the fog factor f in Wb,
+ * iterated as 1/w, and the table maps it back.
+ */
+static void tdfxBuildFogTable( struct gl_context *ctx,
+                               const struct tdfx_fog_key *key )
 {
    GLubyte alpha[SST_FOG_TABLE_ENTRIES];
    GLuint i;
 
    for (i = 0; i < SST_FOG_TABLE_ENTRIES; i++) {
       const GLfloat w = fogIndexToW(i);
+      const GLfloat d = w * key->scale;
       GLfloat f;
 
-      if (ctx->Fog.FogCoordinateSource == GL_FOG_COORDINATE) {
-         /* the vertex fog factor f is iterated as 1/w */
+      if (!key->table) {
          f = 1.0f / w;
       } else {
-         switch (ctx->Fog.Mode) {
+         switch (key->mode) {
          case GL_EXP:
-            f = expf(-ctx->Fog.Density * w);
+            f = expf(-key->density * d);
             break;
          case GL_EXP2:
-            f = expf(-(ctx->Fog.Density * w) * (ctx->Fog.Density * w));
+            f = expf(-(key->density * d) * (key->density * d));
             break;
          default:
-            if (ctx->Fog.End != ctx->Fog.Start)
-               f = (ctx->Fog.End - w) / (ctx->Fog.End - ctx->Fog.Start);
+            if (key->end != key->start)
+               f = (key->end - d) / (key->end - key->start);
             else
-               f = w < ctx->Fog.End ? 1.0f : 0.0f;
+               f = d < key->end ? 1.0f : 0.0f;
             break;
          }
       }
-      /* the table holds the fog color share */
       CLAMPED_FLOAT_TO_UBYTE(alpha[i], 1.0f - CLAMP(f, 0.0f, 1.0f));
    }
    tdfx_hw_set_fog_table(&TDFX_CONTEXT(ctx)->hw, alpha);
@@ -498,6 +504,7 @@ static void tdfxUpdateFog( struct gl_context *ctx )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
    struct tdfx_fog_key *key = &fxMesa->fogKey;
+   const GLfloat *p = ctx->ProjectionMatrixStack.Top->m;
    GLubyte c[3];
 
    if ( TDFX_DEBUG & DEBUG_VERBOSE_API ) {
@@ -506,19 +513,35 @@ static void tdfxUpdateFog( struct gl_context *ctx )
 
    fxMesa->fogBits = SST_FOG_DITHER | SST_FOG_ZONES;
    if (ctx->Fog.Enabled) {
-      fxMesa->fogBits |= SST_ENFOGGING;
-      if (!key->valid || key->mode != ctx->Fog.Mode ||
-          key->source != ctx->Fog.FogCoordinateSource ||
-          key->density != ctx->Fog.Density ||
-          key->start != ctx->Fog.Start || key->end != ctx->Fog.End) {
-         tdfxBuildFogTable(ctx);
-         key->valid = GL_TRUE;
-         key->mode = ctx->Fog.Mode;
-         key->source = ctx->Fog.FogCoordinateSource;
-         key->density = ctx->Fog.Density;
-         key->start = ctx->Fog.Start;
-         key->end = ctx->Fog.End;
+      struct tdfx_fog_key k;
+
+      memset(&k, 0, sizeof(k));
+      k.valid = GL_TRUE;
+      /* w is the eye distance up to a scale for perspective projections */
+      k.table = ctx->Fog.FogCoordinateSource == GL_FRAGMENT_DEPTH_EXT &&
+                p[3] == 0.0f && p[7] == 0.0f && p[15] == 0.0f && p[11] < 0.0f;
+      if (k.table) {
+         k.mode = ctx->Fog.Mode;
+         k.density = ctx->Fog.Density;
+         k.start = ctx->Fog.Start;
+         k.end = ctx->Fog.End;
+         k.scale = -1.0f / p[11];
       }
+      fxMesa->fogBits |= SST_ENFOGGING;
+      if (memcmp(&k, key, sizeof(k))) {
+         *key = k;
+         tdfxBuildFogTable(ctx, key);
+      }
+
+      /* vertex fog needs the fog factors from tnl, swrast the same */
+      if (fxMesa->fogTable != k.table) {
+         fxMesa->fogTable = k.table;
+         fxMesa->new_gl_state |= _NEW_FOG;
+      }
+      _tnl_allow_vertex_fog(ctx, !k.table);
+      _tnl_allow_pixel_fog(ctx, k.table);
+      _swrast_allow_vertex_fog(ctx, !k.table);
+      _swrast_allow_pixel_fog(ctx, k.table);
    }
    tdfxUpdateFogModeReg(fxMesa);
 
@@ -536,25 +559,8 @@ static void tdfxDDFogfv( struct gl_context *ctx, GLenum pname, const GLfloat *pa
    FLUSH_BATCH( fxMesa );
    fxMesa->new_state |= TDFX_NEW_FOG;
 
-   switch (pname) {
-      case GL_FOG_COORDINATE_SOURCE_EXT: {
-         GLenum p = (GLenum)*param;
-         if (p == GL_FOG_COORDINATE_EXT) {
-            _swrast_allow_vertex_fog(ctx, GL_TRUE);
-            _swrast_allow_pixel_fog(ctx, GL_FALSE);
-            _tnl_allow_vertex_fog( ctx, GL_TRUE);
-            _tnl_allow_pixel_fog( ctx, GL_FALSE);
-         } else {
-            _swrast_allow_vertex_fog(ctx, GL_FALSE);
-            _swrast_allow_pixel_fog(ctx, GL_TRUE);
-            _tnl_allow_vertex_fog( ctx, GL_FALSE);
-            _tnl_allow_pixel_fog( ctx, GL_TRUE);
-         }
-         break;
-      }
-      default:
-         ;
-   }
+   (void) pname;
+   (void) param;
 }
 
 
@@ -1098,7 +1104,7 @@ static void tdfxDDInvalidateState( struct gl_context *ctx )
       fxMesa->new_state |= TDFX_NEW_ALPHA | TDFX_NEW_COLOR;
    if (new_state & (_NEW_DEPTH | _NEW_POLYGON))
       fxMesa->new_state |= TDFX_NEW_DEPTH | TDFX_NEW_ALPHA;
-   if (new_state & _NEW_FOG)
+   if (new_state & (_NEW_FOG | _NEW_PROJECTION))
       fxMesa->new_state |= TDFX_NEW_FOG;
    if (new_state & _NEW_STENCIL)
       fxMesa->new_state |= TDFX_NEW_STENCIL | TDFX_NEW_ALPHA;

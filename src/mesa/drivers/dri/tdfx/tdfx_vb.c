@@ -240,8 +240,7 @@ void tdfxChooseVertexState( struct gl_context *ctx )
       ind |= TDFX_W_BIT;
    }
 
-   if (ctx->Fog.Enabled &&
-       ctx->Fog.FogCoordinateSource == GL_FOG_COORDINATE_EXT)
+   if (ctx->Fog.Enabled && !fxMesa->fogTable)
       ind |= TDFX_W_BIT|TDFX_FOGC_BIT;
 
    fxMesa->SetupIndex = ind;

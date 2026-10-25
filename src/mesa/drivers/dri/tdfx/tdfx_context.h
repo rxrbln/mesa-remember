@@ -151,8 +151,9 @@ tdfxTexInfo;
 /* GL state the fog table was built for */
 struct tdfx_fog_key {
    GLboolean valid;
-   GLenum mode, source;
-   GLfloat density, start, end;
+   GLboolean table;			/* per pixel by w, else vertex factors */
+   GLenum mode;
+   GLfloat density, start, end, scale;
 };
 
 /*
@@ -229,6 +230,7 @@ struct tdfx_context {
    GLuint fogBits, blendEquationBits;	/* fogMode */
    struct tdfx_fog_key fogKey;
    GLboolean stippleNeeded;		/* the pattern masks pixels */
+   GLboolean fogTable;			/* fog per pixel from w, see tdfxUpdateFog */
 
    /* Fallback rasterization functions
     */
