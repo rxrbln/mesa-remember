@@ -75,6 +75,9 @@ typedef struct savage_texture_object_t *savageTextureObjectPtr;
 #define SAVAGE_ENABLE_FASTPATH(def) \
    DRI_CONF_OPT_B(enable_fastpath, def, "Use fast path for unclipped primitives")
 
+#define SAVAGE_VERTEX_DMA(def) \
+   DRI_CONF_OPT_B(vertex_dma, def, "Fetch vertices from bus master buffers")
+
 #define SAVAGE_SYNC_FRAMES(def) \
    DRI_CONF_OPT_B(sync_frames, def, \
                   "Synchronize with graphics hardware after each frame")
@@ -165,6 +168,7 @@ typedef struct savage_screen_private {
    uint64_t vram_size;		/* video memory for buffer objects */
    uint64_t agp_size;		/* AGP memory for textures */
    unsigned aperture_swap;	/* byte swap unit of CPU VRAM accesses */
+   GLboolean vertex_dma;	/* SAVAGE_PKT_VTX_IDX available */
 
    __DRIscreen *sPriv;
    struct savage_bo_manager bom;
@@ -193,6 +197,17 @@ struct savage_framebuffer {
    struct gl_framebuffer base;
    struct savage_renderbuffer *color_rb[2];
    struct savage_renderbuffer *depth_rb;
+};
+
+/* Ring of bus master vertex buffers, written once and reused when idle */
+#define SAVAGE_VTX_RING_MAX	8
+#define SAVAGE_VTX_BO_SIZE	(256 * 1024)
+
+struct savage_vtx_ring {
+   struct savage_bo *bo[SAVAGE_VTX_RING_MAX];
+   unsigned nr;			/* buffers allocated */
+   unsigned cur;		/* buffer being filled */
+   GLuint used;			/* bytes of the current buffer */
 };
 
 struct savage_context_t {
@@ -287,6 +302,8 @@ struct savage_context_t {
     GLboolean no_rast;
     GLboolean float_depth;
     GLboolean enable_fastpath;
+    GLboolean vertex_dma;
+    struct savage_vtx_ring vring;
     GLboolean sync_frames;
 };
 

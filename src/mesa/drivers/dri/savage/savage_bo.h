@@ -47,6 +47,7 @@ struct savage_bo {
    uint32_t handle;
    uint32_t name;		/* flink name, 0 for local objects */
    uint64_t size;
+   uint32_t domain;		/* SAVAGE_GEM_DOMAIN_* of created objects */
    void *map;
 };
 

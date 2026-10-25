@@ -84,6 +84,7 @@ static const driOptionDescription savage_driconf[] = {
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_PERFORMANCE
         SAVAGE_ENABLE_FASTPATH(true)
+        SAVAGE_VERTEX_DMA(true)
         SAVAGE_SYNC_FRAMES(false)
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_DEBUG
@@ -329,6 +330,9 @@ savageInitScreen( __DRIscreen *sPriv )
    if (savageGetParam( sPriv->fd, SAVAGE_PARAM_APERTURE_SWAP, &value ) == 0)
       savageScreen->aperture_swap = value;
 
+   if (savageGetParam( sPriv->fd, SAVAGE_PARAM_VERTEX_DMA, &value ) == 0)
+      savageScreen->vertex_dma = value != 0;
+
    if (!savage_bo_manager_init( &savageScreen->bom, sPriv->fd ))
       goto fail;
 
@@ -391,6 +395,8 @@ savageCreateContext( gl_api api,
    imesa->no_rast = driQueryOptionb(&imesa->optionCache, "no_rast");
    imesa->enable_fastpath = driQueryOptionb(&imesa->optionCache,
 					    "enable_fastpath");
+   imesa->vertex_dma = savageScreen->vertex_dma &&
+      driQueryOptionb(&imesa->optionCache, "vertex_dma");
    imesa->sync_frames = driQueryOptionb(&imesa->optionCache, "sync_frames");
 
    /* Init default driver functions then plug in savage-specific texture
@@ -565,6 +571,8 @@ savageDestroyContext( __DRIcontext *driContextPriv )
    savage_bo_unref( imesa->sync_bo );
    for (i = 0; i < 2; i++)
       savage_bo_unref( imesa->throttle_bo[i] );
+   for (i = 0; i < imesa->vring.nr; i++)
+      savage_bo_unref( imesa->vring.bo[i] );
    free( imesa->vb );
 
    driDestroyOptionCache( &imesa->optionCache );

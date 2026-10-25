@@ -48,6 +48,8 @@ GLboolean savageReserveBatch( savageContextPtr imesa,
                               const bool *texture, unsigned nr_bos,
                               unsigned ndw );
 GLboolean savageEmitHwState( savageContextPtr imesa, unsigned ndw );
+GLubyte *savageAllocVertexDMA( savageContextPtr imesa, GLuint size,
+                               struct savage_bo **pbo, GLuint *poffset );
 GLboolean savageBlitSurface( savageContextPtr imesa,
                              const struct savage_surface *src,
                              GLint srcx, GLint srcy,

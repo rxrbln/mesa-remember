@@ -268,6 +268,57 @@ savageFlushVertices( savageContextPtr imesa )
 }
 
 /**
+ * Room for size bytes of bus master vertices at a 32 byte aligned offset
+ * of a ring buffer.  A buffer is only reused once the engine finished with
+ * it, the ring grows instead up to SAVAGE_VTX_RING_MAX buffers.  Returns
+ * the CPU address, NULL if the vertices do not fit.
+ */
+GLubyte *
+savageAllocVertexDMA( savageContextPtr imesa, GLuint size,
+                      struct savage_bo **pbo, GLuint *poffset )
+{
+   struct savage_vtx_ring *r = &imesa->vring;
+   GLubyte *map;
+
+   size = ALIGN(size, 32);
+   if (size > SAVAGE_VTX_BO_SIZE)
+      return NULL;
+
+   if (!r->nr || r->used + size > SAVAGE_VTX_BO_SIZE) {
+      unsigned next = r->nr ? (r->cur + 1) % r->nr : 0;
+
+      if (!r->nr || ((savage_cmdbuf_references(&imesa->cmdbuf, r->bo[next]) ||
+		      savage_bo_busy(r->bo[next])) &&
+		     r->nr < SAVAGE_VTX_RING_MAX)) {
+	 struct savage_bo *bo = savage_bo_create(&imesa->savageScreen->bom,
+						 SAVAGE_VTX_BO_SIZE,
+						 SAVAGE_GEM_DOMAIN_VERTEX);
+	 if (bo) {
+	    next = r->nr;
+	    r->bo[r->nr++] = bo;
+	 } else if (!r->nr) {
+	    return NULL;
+	 }
+      }
+
+      if (savage_cmdbuf_references(&imesa->cmdbuf, r->bo[next]))
+	 savageFlushCmdBuf(imesa);
+      savage_bo_wait(r->bo[next], 0);
+      r->cur = next;
+      r->used = 0;
+   }
+
+   map = savage_bo_map(r->bo[r->cur]);
+   if (!map)
+      return NULL;
+
+   *pbo = r->bo[r->cur];
+   *poffset = r->used;
+   r->used += size;
+   return map + *poffset;
+}
+
+/**
  * Flush everything queued so far to the kernel.
  */
 void

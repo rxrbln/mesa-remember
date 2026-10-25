@@ -44,6 +44,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "main/macros.h"
 #include "main/state.h"
 #include "util/u_endian.h"
+#include "util/bitscan.h"
 
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
@@ -1089,6 +1090,23 @@ static inline GLuint savageChooseVertexFormat_s4( struct gl_context *ctx )
 	 NEED_ATTR( SAVAGE_EMIT_ST1, SAVAGE_SKIP_ST1 );
       else
 	 NEED_ATTR( SAVAGE_EMIT_S1, SAVAGE_SKIP_S1 );
+   }
+
+   /* Bus master vertices are exactly 8 dwords, fields are unskipped as
+    * padding like the DRI1 driver did for its vertex DMA buffers
+    */
+   if (imesa->vertex_dma) {
+      GLuint size = 10 - util_bitcount(skip), mask = SAVAGE_SKIP_W;
+
+      while (size < 8) {
+	 if (skip & mask) {
+	    skip &= ~mask;
+	    size++;
+	 }
+	 mask <<= 1;
+      }
+      if (!(skip & SAVAGE_SKIP_W))
+	 setupIndex |= SAVAGE_EMIT_W;
    }
 
    /* if nothing changed we can skip the rest */

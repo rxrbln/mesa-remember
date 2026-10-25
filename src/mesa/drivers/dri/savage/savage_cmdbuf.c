@@ -150,7 +150,10 @@ savage_cmdbuf_add_bo(struct savage_cmdbuf *cb, struct savage_bo *bo, uint32_t fl
    cb->bo_list[i].handle = bo->handle;
    cb->bo_list[i].flags = flags;
    cb->nr_bos++;
-   if (texture)
+   /* Vertex buffers do not occupy video or AGP memory */
+   if (bo->domain == SAVAGE_GEM_DOMAIN_VERTEX)
+      cb->bo_tex[i] = false;
+   else if (texture)
       cb->tex_size += bo->size;
    else
       cb->rt_size += bo->size;

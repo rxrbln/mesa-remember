@@ -26,7 +26,8 @@
 /*
  * Render unclipped vertex buffers as one indexed triangle list: the
  * vertices are sent once, strips, fans, quads and polygons become 16-bit
- * indices, also for indexed (Elts) vertex buffers.
+ * indices, also for indexed (Elts) vertex buffers.  8 dword vertices go
+ * to a bus master vertex buffer (VTX_IDX), others inline (PRIM_IDX).
  */
 #include <math.h>
 #include <stdlib.h>
@@ -36,6 +37,7 @@
 #include "main/macros.h"
 #include "main/mtypes.h"
 #include "main/samplerobj.h"
+#include "util/u_endian.h"
 
 #include "math/m_vector.h"
 #include "math/m_xform.h"
@@ -117,6 +119,44 @@ static uint16_t *savage_emit_prim_indices( uint16_t *idx, GLenum mode,
 }
 
 
+/* Indices of all primitives of the vertex buffer, the last dword padded */
+static void savage_emit_all_indices( const struct vertex_buffer *VB,
+				     uint16_t *idx, GLuint nidx )
+{
+   GLuint i;
+
+   for (i = 0 ; i < VB->PrimitiveCount ; i++) {
+      if (VB->Primitive[i].count)
+	 idx = savage_emit_prim_indices( idx, VB->Primitive[i].mode,
+					 VB->Primitive[i].start,
+					 VB->Primitive[i].count,
+					 VB->Elts );
+   }
+   if (nidx & 1)
+      *idx = 0;
+}
+
+/* The engine fetches bus master vertices as little-endian dwords */
+static void savage_emit_dma_vertices( struct gl_context *ctx, GLuint nverts,
+				      GLubyte *dst )
+{
+#if UTIL_ARCH_BIG_ENDIAN
+   const GLuint ndw = nverts * SAVAGE_VERTEX_DMA_DWORDS;
+   uint32_t *tmp = malloc(ndw * 4), *d = (uint32_t *) dst;
+   GLuint i;
+
+   if (!tmp)
+      return;
+   _tnl_emit_vertices_to_buffer( ctx, 0, nverts, tmp );
+   for (i = 0; i < ndw; i++)
+      d[i] = __builtin_bswap32(tmp[i]);
+   free(tmp);
+#else
+   _tnl_emit_vertices_to_buffer( ctx, 0, nverts, dst );
+#endif
+}
+
+
 /**********************************************************************/
 /*                          Render pipeline stage                     */
 /**********************************************************************/
@@ -130,7 +170,6 @@ static GLboolean savage_run_render( struct gl_context *ctx,
    const GLboolean flat = ctx->Light.ShadeModel == GL_FLAT;
    GLuint i, nidx = 0, nverts, vsize, ndw;
    uint32_t *pkt;
-   uint16_t *idx;
 
    /* Don't handle clipping or vertex manipulations.
     */
@@ -162,8 +201,50 @@ static GLboolean savage_run_render( struct gl_context *ctx,
 
    nverts = VB->Count;
    vsize = imesa->HwVertexSize;
+   if (nverts > 0xffff)
+      return GL_TRUE;
+
+   /* Bus master vertices: written once, fetched by the engine */
+   if (imesa->vertex_dma && vsize == SAVAGE_VERTEX_DMA_DWORDS &&
+       5 + DIV_ROUND_UP(nidx, 2) <= SAVAGE_PKT_MAX_DWORDS &&
+       nverts * 32 <= SAVAGE_VTX_BO_SIZE) {
+      struct savage_bo *vbo;
+      GLubyte *vmap;
+      GLuint voff;
+
+      tnl->Driver.Render.PrimitiveNotify( ctx, GL_TRIANGLES );
+      FLUSH_BATCH( imesa );
+
+      vmap = savageAllocVertexDMA( imesa, nverts * 32, &vbo, &voff );
+      if (vmap) {
+	 savage_emit_dma_vertices( ctx, nverts, vmap );
+
+	 ndw = 5 + DIV_ROUND_UP(nidx, 2);
+	 if (savageEmitHwState( imesa, ndw + 1 )) {
+	    int bo = savage_cmdbuf_add_bo( &imesa->cmdbuf, vbo,
+					   SAVAGE_SUBMIT_BO_READ, false );
+
+	    pkt = bo < 0 ? NULL :
+	       savage_cmdbuf_packet( &imesa->cmdbuf, SAVAGE_PKT_VTX_IDX, ndw );
+	    if (pkt) {
+	       pkt[0] = SAVAGE_PRIM(imesa->isS3D && flat ?
+				    SAVAGE_PRIM_TRILIST_201 :
+				    SAVAGE_PRIM_TRILIST, imesa->skip);
+	       pkt[1] = bo;
+	       pkt[2] = voff;
+	       pkt[3] = nverts;
+	       pkt[4] = nidx;
+	       savage_emit_all_indices( VB, (uint16_t *) (pkt + 5), nidx );
+	    }
+	 }
+
+	 tnl->Driver.Render.Finish( ctx );
+	 return GL_FALSE;
+      }
+   }
+
    ndw = 3 + nverts * vsize + DIV_ROUND_UP(nidx, 2);
-   if (ndw > SAVAGE_PKT_MAX_DWORDS || nverts > 0xffff)
+   if (ndw > SAVAGE_PKT_MAX_DWORDS)
       return GL_TRUE;
 
    /* setup for hardware culling */
@@ -179,17 +260,8 @@ static GLboolean savage_run_render( struct gl_context *ctx,
 	 pkt[1] = nverts;
 	 pkt[2] = nidx;
 	 _tnl_emit_vertices_to_buffer( ctx, 0, nverts, pkt + 3 );
-
-	 idx = (uint16_t *) (pkt + 3 + nverts * vsize);
-	 for (i = 0 ; i < VB->PrimitiveCount ; i++) {
-	    if (VB->Primitive[i].count)
-	       idx = savage_emit_prim_indices( idx, VB->Primitive[i].mode,
-					       VB->Primitive[i].start,
-					       VB->Primitive[i].count,
-					       VB->Elts );
-	 }
-	 if (nidx & 1)
-	    *idx = 0;
+	 savage_emit_all_indices( VB, (uint16_t *) (pkt + 3 + nverts * vsize),
+				  nidx );
       }
    }
 
