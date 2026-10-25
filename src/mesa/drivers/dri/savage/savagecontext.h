@@ -166,6 +166,7 @@ typedef struct savage_screen_private {
    unsigned chip;		/* PCI device id */
    unsigned family;		/* SAVAGE_FAMILY_* */
    uint64_t vram_size;		/* video memory for buffer objects */
+   uint64_t vram_avail;		/* of it left beside the scanout reservation */
    uint64_t agp_size;		/* AGP memory for textures */
    unsigned aperture_swap;	/* byte swap unit of CPU VRAM accesses */
    GLboolean vertex_dma;	/* SAVAGE_PKT_VTX_IDX available */

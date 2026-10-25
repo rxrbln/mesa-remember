@@ -327,6 +327,11 @@ savageInitScreen( __DRIscreen *sPriv )
 		       &savageScreen->vram_size ))
       goto fail;
 
+   if (savageGetParam( sPriv->fd, SAVAGE_PARAM_VRAM_AVAIL,
+		       &savageScreen->vram_avail ) ||
+       !savageScreen->vram_avail)
+      savageScreen->vram_avail = savageScreen->vram_size;
+
    if (savageGetParam( sPriv->fd, SAVAGE_PARAM_AGP_SIZE, &value ) == 0)
       savageScreen->agp_size = value;
 

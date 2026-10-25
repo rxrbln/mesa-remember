@@ -86,9 +86,9 @@ savageReserveBatch( savageContextPtr imesa, struct savage_bo *const *bos,
                     const bool *texture, unsigned nr_bos, unsigned ndw )
 {
    const savageScreenPrivate *screen = imesa->savageScreen;
-   const uint64_t rt_limit = screen->vram_size *
+   const uint64_t rt_limit = screen->vram_avail *
                              SAVAGE_BATCH_VRAM_PERCENT / 100;
-   const uint64_t limit = (screen->vram_size + screen->agp_size) *
+   const uint64_t limit = (screen->vram_avail + screen->agp_size) *
                           SAVAGE_BATCH_VRAM_PERCENT / 100;
    struct savage_cmdbuf *cb = &imesa->cmdbuf;
    uint64_t rt, tex;
