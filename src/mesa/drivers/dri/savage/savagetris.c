@@ -395,7 +395,7 @@ static struct {
 #define VERTEX savageVertex
 #define TAB rast_tab
 
-#define DEPTH_SCALE 1.0
+#define DEPTH_SCALE (imesa->depth_rb && imesa->depth_rb->cpp == 4 ? 2.0 : 1.0)
 #define REVERSE_DEPTH 1
 #define UNFILLED_TRI unfilled_tri
 #define UNFILLED_QUAD unfilled_quad
