@@ -1,0 +1,1188 @@
+/*
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ * All Rights Reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * on the rights to use, copy, modify, merge, publish, distribute, sub
+ * license, and/or sell copies of the Software, and to permit persons to whom
+ * the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.  IN NO EVENT SHALL
+ * THE AUTHORS AND/OR THEIR SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+/**
+ * \file pm2_tris.c
+ * Primitives: software T&L vertices are fed to the Delta setup unit, which
+ * computes the edge, color, depth, fog and texture gradients of triangles
+ * and lines (TVP4020 PRM 5.2, p.42-47).  Points and wide lines are drawn as
+ * quads.  The three Delta vertex stores are tracked so strips and fans
+ * load one vertex per triangle.
+ */
+
+#include <math.h>
+#include <string.h>
+#include <strings.h>
+
+#include "main/glheader.h"
+#include "main/mtypes.h"
+#include "main/macros.h"
+#include "main/colormac.h"
+#include "main/framebuffer.h"
+#include "main/state.h"
+#include "util/u_math.h"
+
+#include "swrast/swrast.h"
+#include "swrast_setup/swrast_setup.h"
+#include "tnl/t_context.h"
+#include "tnl/t_pipeline.h"
+#include "tnl/t_vertex.h"
+
+#include "drm-uapi/glint_drm.h"
+#include "pm2_context.h"
+#include "pm2_regs.h"
+
+static void pm2RasterPrimitive(struct gl_context *ctx, GLenum prim);
+static void pm2RenderPrimitive(struct gl_context *ctx, GLenum prim);
+
+static const GLenum reduced_prim[GL_POLYGON + 1] = {
+   GL_POINTS,
+   GL_LINES,
+   GL_LINES,
+   GL_LINES,
+   GL_TRIANGLES,
+   GL_TRIANGLES,
+   GL_TRIANGLES,
+   GL_TRIANGLES,
+   GL_TRIANGLES,
+   GL_TRIANGLES
+};
+
+static const GLuint pm2_vertex_store[3] = {
+   PM2_V0FLOAT, PM2_V1FLOAT, PM2_V2FLOAT
+};
+
+/* Dwords of one vertex: color, fog, x, y, z and s, t, q */
+#define PM2_VERTEX_DWORDS	(1 + 8 + 1 + 3)
+
+
+/* ================================================================
+ * Software rasterization of single primitives
+ */
+
+/* swrast stays started over consecutive software primitives */
+static void
+pm2SwStart(pm2ContextPtr pm2)
+{
+   if (pm2->sw_active)
+      return;
+   _swrast_render_start(&pm2->glCtx);
+   pm2->sw_active = GL_TRUE;
+}
+
+void
+pm2SwFinish(pm2ContextPtr pm2)
+{
+   if (!pm2->sw_active)
+      return;
+   pm2->sw_active = GL_FALSE;
+   _swrast_render_finish(&pm2->glCtx);
+}
+
+static void
+pm2_sw_tri(pm2ContextPtr pm2, pm2Vertex *v0, pm2Vertex *v1, pm2Vertex *v2)
+{
+   struct gl_context *ctx = &pm2->glCtx;
+   SWvertex v[3];
+
+   _swsetup_Translate(ctx, v0, &v[0]);
+   _swsetup_Translate(ctx, v1, &v[1]);
+   _swsetup_Translate(ctx, v2, &v[2]);
+   pm2SwStart(pm2);
+   _swrast_Triangle(ctx, &v[0], &v[1], &v[2]);
+}
+
+static void
+pm2_sw_line(pm2ContextPtr pm2, pm2Vertex *v0, pm2Vertex *v1)
+{
+   struct gl_context *ctx = &pm2->glCtx;
+   SWvertex v[2];
+
+   _swsetup_Translate(ctx, v0, &v[0]);
+   _swsetup_Translate(ctx, v1, &v[1]);
+   pm2SwStart(pm2);
+   _swrast_Line(ctx, &v[0], &v[1]);
+}
+
+static void
+pm2_sw_point(pm2ContextPtr pm2, pm2Vertex *v0)
+{
+   struct gl_context *ctx = &pm2->glCtx;
+   SWvertex v[1];
+
+   _swsetup_Translate(ctx, v0, &v[0]);
+   pm2SwStart(pm2);
+   _swrast_Point(ctx, &v[0]);
+}
+
+
+/* ================================================================
+ * Hardware primitives
+ */
+
+static uint32_t *
+pm2_emit_vertex(const pm2ContextPtr pm2, uint32_t *p, GLuint store,
+                const pm2Vertex *v)
+{
+   const GLfloat *f = v->f;
+
+   *p++ = GLINT_CMD_INCREMENT(store + PM2_VS_R, 8);
+   *p++ = fui(f[PM2_V_R]);
+   *p++ = fui(f[PM2_V_G]);
+   *p++ = fui(f[PM2_V_B]);
+   *p++ = fui(f[PM2_V_A]);
+   *p++ = fui(pm2->fog_enabled ? f[PM2_V_F] : 1.0f);
+   *p++ = fui(f[PM2_V_X]);
+   *p++ = fui(f[PM2_V_Y]);
+   *p++ = fui(f[PM2_V_Z]);
+
+   /* Perspective correct: s/w, t/w, q/w, normalized by the Delta unit */
+   if (pm2->tex_enabled) {
+      const GLfloat w = f[PM2_V_W];
+      const GLfloat q = pm2->tex_has_q ? f[PM2_V_Q] : 1.0f;
+
+      *p++ = GLINT_CMD_INCREMENT(store + PM2_VS_S, 3);
+      *p++ = fui((f[PM2_V_S] * pm2->tex_scale_s - pm2->tex_off_s * q) * w *
+                 PM2_DELTA_ST_UNIT);
+      *p++ = fui((f[PM2_V_T] * pm2->tex_scale_t - pm2->tex_off_t * q) * w *
+                 PM2_DELTA_ST_UNIT);
+      *p++ = fui(q * w);
+   }
+   return p;
+}
+
+/* Load the vertices into Delta stores, keeping those already loaded */
+static uint32_t *
+pm2_load_vertices(pm2ContextPtr pm2, uint32_t *p, pm2Vertex **v, GLuint n)
+{
+   GLuint used = 0, need = (1 << n) - 1;
+   GLuint i, s;
+
+   if (!pm2->slot_reuse)
+      pm2->slot_gen++;
+
+   for (i = 0; i < n; i++) {
+      for (s = 0; s < 3; s++) {
+         if (!(used & (1 << s)) && pm2->slot[s] == v[i] &&
+             pm2->slot_valid[s] == pm2->slot_gen) {
+            used |= 1 << s;
+            need &= ~(1 << i);
+            break;
+         }
+      }
+   }
+
+   for (i = 0; i < n; i++) {
+      if (!(need & (1 << i)))
+         continue;
+      for (s = 0; used & (1 << s); s++)
+         ;
+      used |= 1 << s;
+      p = pm2_emit_vertex(pm2, p, pm2_vertex_store[s], v[i]);
+      pm2->slot[s] = v[i];
+      pm2->slot_valid[s] = pm2->slot_gen;
+   }
+   return p;
+}
+
+/* Vertex coordinates are loaded into V0 and V1 for DrawLine01 */
+static uint32_t *
+pm2_load_line(pm2ContextPtr pm2, uint32_t *p, pm2Vertex *v0, pm2Vertex *v1)
+{
+   pm2Vertex *v[2] = { v0, v1 };
+   GLuint i;
+
+   for (i = 0; i < 2; i++) {
+      if (pm2->slot_reuse && pm2->slot[i] == v[i] &&
+          pm2->slot_valid[i] == pm2->slot_gen)
+         continue;
+      p = pm2_emit_vertex(pm2, p, pm2_vertex_store[i], v[i]);
+      pm2->slot[i] = v[i];
+      pm2->slot_valid[i] = pm2->slot_gen;
+   }
+   return p;
+}
+
+static GLboolean
+pm2_alpha_pass(GLenum func, GLubyte a, GLubyte ref)
+{
+   switch (func) {
+   case GL_NEVER:    return GL_FALSE;
+   case GL_LESS:     return a < ref;
+   case GL_EQUAL:    return a == ref;
+   case GL_LEQUAL:   return a <= ref;
+   case GL_GREATER:  return a > ref;
+   case GL_NOTEQUAL: return a != ref;
+   case GL_GEQUAL:   return a >= ref;
+   default:          return GL_TRUE;
+   }
+}
+
+static GLubyte
+pm2_vertex_alpha(const pm2Vertex *v)
+{
+   GLubyte a;
+
+   UNCLAMPED_FLOAT_TO_UBYTE(a, v->f[PM2_V_A]);
+   return a;
+}
+
+/* Chroma bounds of the texel alpha for fragment alpha = texel * vertex alpha */
+static void
+pm2_alpha_bounds(pm2ContextPtr pm2, GLubyte va)
+{
+   pm2->alpha_scaled = va;
+   pm2->dirty |= PM2_UPLOAD_ALPHA;
+   pm2UpdateAlphaTest(pm2);
+}
+
+/*
+ * Per primitive decisions: alpha varying across a primitive where it
+ * matters and alpha tests decided on the CPU.  Returns 0 to draw in
+ * hardware, 1 to skip, 2 for software rasterization.
+ */
+static int
+pm2_prim_alpha(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
+{
+   GLubyte a0 = 0;
+   GLuint i;
+
+   if (!pm2->alpha_varies && pm2->alpha_test == PM2_ALPHA_OFF)
+      return 0;
+
+   a0 = pm2_vertex_alpha(v[0]);
+   if (pm2->alpha_varies) {
+      for (i = 1; i < n; i++)
+         if (pm2_vertex_alpha(v[i]) != a0)
+            return 2;
+   }
+
+   switch (pm2->alpha_test) {
+   case PM2_ALPHA_CPU:
+      return pm2_alpha_pass(pm2->alpha_func, a0, pm2->alpha_ref) ? 0 : 1;
+   case PM2_ALPHA_CHROMA:
+      if (pm2->alpha_modulate) {
+         if (!a0)
+            return pm2_alpha_pass(pm2->alpha_func, 0, pm2->alpha_ref) ? 0 : 1;
+         if (a0 != pm2->alpha_scaled)
+            pm2_alpha_bounds(pm2, a0);
+      }
+      return 0;
+   default:
+      return 0;
+   }
+}
+
+/*
+ * Texture coordinates of repeated maps far from the origin are moved by
+ * whole periods, the hardware coordinate range ends at +-2048 texels.
+ */
+static void
+pm2_repeat_offset(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
+{
+   GLfloat smin = 0.0f, tmin = 0.0f, smax = 0.0f, tmax = 0.0f;
+   GLfloat off_s = 0.0f, off_t = 0.0f;
+   GLuint i;
+
+   if (!(pm2->tex_repeat_s || pm2->tex_repeat_t))
+      return;
+
+   for (i = 0; i < n; i++) {
+      const GLfloat q = pm2->tex_has_q && v[i]->f[PM2_V_Q] != 0.0f ?
+                        v[i]->f[PM2_V_Q] : 1.0f;
+      const GLfloat s = v[i]->f[PM2_V_S] * pm2->tex_scale_s / q;
+      const GLfloat t = v[i]->f[PM2_V_T] * pm2->tex_scale_t / q;
+
+      smin = i ? MIN2(smin, s) : s;
+      smax = i ? MAX2(smax, s) : s;
+      tmin = i ? MIN2(tmin, t) : t;
+      tmax = i ? MAX2(tmax, t) : t;
+   }
+
+   if (pm2->tex_repeat_s && (smin < -1024.0f || smax > 1024.0f))
+      off_s = floorf(smin / pm2->tex_scale_s) * pm2->tex_scale_s;
+   if (pm2->tex_repeat_t && (tmin < -1024.0f || tmax > 1024.0f))
+      off_t = floorf(tmin / pm2->tex_scale_t) * pm2->tex_scale_t;
+
+   if (off_s != pm2->tex_off_s || off_t != pm2->tex_off_t) {
+      pm2->tex_off_s = off_s;
+      pm2->tex_off_t = off_t;
+      pm2->slot_gen++;
+   }
+}
+
+static void
+pm2_hw_tri(pm2ContextPtr pm2, pm2Vertex *v0, pm2Vertex *v1, pm2Vertex *v2)
+{
+   pm2Vertex *v[3] = { v0, v1, v2 };
+   uint32_t *p;
+
+   /* Culling in the hardware coordinates, y grows downwards */
+   if (pm2->cull) {
+      const GLfloat cc = (v0->f[PM2_V_X] - v2->f[PM2_V_X]) *
+                         (v1->f[PM2_V_Y] - v2->f[PM2_V_Y]) -
+                         (v0->f[PM2_V_Y] - v2->f[PM2_V_Y]) *
+                         (v1->f[PM2_V_X] - v2->f[PM2_V_X]);
+      const GLboolean front = pm2->front_ccw ? cc < 0.0f : cc > 0.0f;
+
+      if (pm2->cull & (front ? 2 : 1))
+         return;
+   }
+
+   switch (pm2_prim_alpha(pm2, v, 3)) {
+   case 1:
+      return;
+   case 2:
+      pm2_sw_tri(pm2, v0, v1, v2);
+      return;
+   }
+   pm2SwFinish(pm2);
+
+   if (pm2->tex_enabled) {
+      if (pm2->tex_lod &&
+          pm2SelectTexLevel(pm2, pm2TriangleLod(pm2, v0, v1, v2)))
+         pm2->slot_gen++;
+      pm2_repeat_offset(pm2, v, 3);
+   }
+
+   p = pm2AllocRegs(pm2, 3 * PM2_VERTEX_DWORDS + 2);
+   if (!p)
+      return;
+   p = pm2_load_vertices(pm2, p, v, 3);
+   p = pm2_out(p, PM2_DRAWTRIANGLE, pm2->draw_cmd);
+   pm2CommitRegs(pm2, p);
+}
+
+static void
+pm2_hw_quad(pm2ContextPtr pm2, pm2Vertex *v0, pm2Vertex *v1, pm2Vertex *v2,
+            pm2Vertex *v3)
+{
+   pm2_hw_tri(pm2, v0, v1, v3);
+   pm2_hw_tri(pm2, v1, v2, v3);
+}
+
+/* Square of size around the vertex position as two triangles */
+static void
+pm2_hw_quad_around(pm2ContextPtr pm2, const pm2Vertex *c, GLfloat dx0,
+                   GLfloat dy0, GLfloat dx1, GLfloat dy1)
+{
+   pm2Vertex q[4];
+   GLuint i;
+
+   for (i = 0; i < 4; i++)
+      q[i] = *c;
+   q[0].f[PM2_V_X] += -dx0 - dx1;
+   q[0].f[PM2_V_Y] += -dy0 - dy1;
+   q[1].f[PM2_V_X] += dx0 - dx1;
+   q[1].f[PM2_V_Y] += dy0 - dy1;
+   q[2].f[PM2_V_X] += dx0 + dx1;
+   q[2].f[PM2_V_Y] += dy0 + dy1;
+   q[3].f[PM2_V_X] += -dx0 + dx1;
+   q[3].f[PM2_V_Y] += -dy0 + dy1;
+
+   /* the stack vertices must not be found in the stores later */
+   pm2->slot_gen++;
+   pm2_hw_tri(pm2, &q[0], &q[1], &q[3]);
+   pm2_hw_tri(pm2, &q[1], &q[2], &q[3]);
+   pm2->slot_gen++;
+}
+
+static void
+pm2_hw_point(pm2ContextPtr pm2, pm2Vertex *v0)
+{
+   const GLfloat r = 0.5f * CLAMP(pm2->glCtx.Point.Size, 1.0f,
+                                  pm2->glCtx.Const.MaxPointSize);
+   const GLuint cull = pm2->cull;
+
+   /* GL points are not culled, their texture coordinate is constant */
+   pm2->cull = 0;
+   if (pm2->tex_enabled && pm2->tex_lod)
+      pm2SelectTexLevel(pm2, -1.0f);
+   pm2_hw_quad_around(pm2, v0, r, 0.0f, 0.0f, r);
+   pm2->cull = cull;
+}
+
+static void
+pm2_hw_line(pm2ContextPtr pm2, pm2Vertex *v0, pm2Vertex *v1)
+{
+   const GLfloat width = pm2->glCtx.Line.Width;
+   pm2Vertex *v[2] = { v0, v1 };
+   uint32_t *p;
+
+   switch (pm2_prim_alpha(pm2, v, 2)) {
+   case 1:
+      return;
+   case 2:
+      pm2_sw_line(pm2, v0, v1);
+      return;
+   }
+
+   /* Wide aliased lines extend across their minor axis (GL 1.2 3.4.2) */
+   if (width > 1.5f) {
+      const GLfloat dx = v1->f[PM2_V_X] - v0->f[PM2_V_X];
+      const GLfloat dy = v1->f[PM2_V_Y] - v0->f[PM2_V_Y];
+      const GLfloat hw = 0.5f * MIN2(width, pm2->glCtx.Const.MaxLineWidth);
+      const GLboolean xmajor = fabsf(dx) >= fabsf(dy);
+      pm2Vertex q[4];
+      const GLuint cull = pm2->cull;
+      GLuint i;
+
+      for (i = 0; i < 4; i++)
+         q[i] = *v[i >> 1];
+      for (i = 0; i < 4; i++) {
+         const GLfloat side = (i == 0 || i == 3) ? -hw : hw;
+
+         if (xmajor)
+            q[i].f[PM2_V_Y] += side;
+         else
+            q[i].f[PM2_V_X] += side;
+      }
+      pm2->cull = 0;
+      pm2->slot_gen++;
+      pm2_hw_tri(pm2, &q[0], &q[1], &q[3]);
+      pm2_hw_tri(pm2, &q[1], &q[2], &q[3]);
+      pm2->slot_gen++;
+      pm2->cull = cull;
+      return;
+   }
+
+   pm2SwFinish(pm2);
+   if (pm2->tex_enabled) {
+      if (pm2->tex_lod && pm2SelectTexLevel(pm2, pm2LineLod(pm2, v0, v1)))
+         pm2->slot_gen++;
+      pm2_repeat_offset(pm2, v, 2);
+   }
+
+   p = pm2AllocRegs(pm2, 2 * PM2_VERTEX_DWORDS + 2);
+   if (!p)
+      return;
+   p = pm2_load_line(pm2, p, v0, v1);
+   p = pm2_out(p, PM2_DRAWLINE01,
+               (pm2->draw_cmd & ~PM2_RENDER_TRAPEZOID) | PM2_RENDER_LINE);
+   pm2CommitRegs(pm2, p);
+}
+
+
+/* ================================================================
+ * Macros for t_dd_tritmp.h
+ */
+
+#define TRI(a, b, c)					\
+do {							\
+   if (DO_FALLBACK)					\
+      pm2->draw_tri(pm2, a, b, c);			\
+   else							\
+      pm2_hw_tri(pm2, a, b, c);				\
+} while (0)
+
+#define QUAD(a, b, c, d)				\
+do {							\
+   if (DO_FALLBACK) {					\
+      pm2->draw_tri(pm2, a, b, d);			\
+      pm2->draw_tri(pm2, b, c, d);			\
+   } else {						\
+      pm2_hw_quad(pm2, a, b, c, d);			\
+   }							\
+} while (0)
+
+#define LINE(v0, v1)					\
+do {							\
+   if (DO_FALLBACK)					\
+      pm2->draw_line(pm2, v0, v1);			\
+   else							\
+      pm2_hw_line(pm2, v0, v1);				\
+} while (0)
+
+#define POINT(v0)					\
+do {							\
+   if (DO_FALLBACK)					\
+      pm2->draw_point(pm2, v0);				\
+   else							\
+      pm2_hw_point(pm2, v0);				\
+} while (0)
+
+#define PM2_OFFSET_BIT		0x01
+#define PM2_TWOSIDE_BIT		0x02
+#define PM2_UNFILLED_BIT	0x04
+#define PM2_FLAT_BIT		0x08
+#define PM2_FALLBACK_BIT	0x10
+#define PM2_MAX_TRIFUNC		0x20
+
+static struct {
+   tnl_points_func points;
+   tnl_line_func line;
+   tnl_triangle_func triangle;
+   tnl_quad_func quad;
+} rast_tab[PM2_MAX_TRIFUNC];
+
+#define DO_FALLBACK	(IND & PM2_FALLBACK_BIT)
+#define DO_OFFSET	(IND & PM2_OFFSET_BIT)
+#define DO_UNFILLED	(IND & PM2_UNFILLED_BIT)
+#define DO_TWOSIDE	(IND & PM2_TWOSIDE_BIT)
+#define DO_FLAT		(IND & PM2_FLAT_BIT)
+#define DO_TRI		1
+#define DO_QUAD		1
+#define DO_LINE		1
+#define DO_POINTS	1
+#define DO_FULL_QUAD	1
+
+#define HAVE_SPEC		0
+#define HAVE_HW_FLATSHADE	0
+#define HAVE_BACK_COLORS	0
+#define VERTEX pm2Vertex
+#define TAB rast_tab
+
+/* vertex z is 0 .. 1, the offset unit is the minimum resolvable depth: the
+ * 15 bit depth of a buffer with stencil resolves half the visual's 16 bits */
+#define DEPTH_SCALE (pm2->depth_rb && pm2->depth_rb->stencil ? 2.0f : 1.0f)
+#define UNFILLED_TRI unfilled_tri
+#define UNFILLED_QUAD unfilled_quad
+#define VERT_X(_v) (_v)->f[PM2_V_X]
+#define VERT_Y(_v) (_v)->f[PM2_V_Y]
+#define VERT_Z(_v) (_v)->f[PM2_V_Z]
+/* hardware y grows downwards */
+#define AREA_IS_CCW(a) (a > 0)
+#define GET_VERTEX(e) PM2_VERTEX(pm2, e)
+
+#define VERT_SET_RGBA(v, c)				\
+do {							\
+   (v)->f[PM2_V_R] = (c)[0];				\
+   (v)->f[PM2_V_G] = (c)[1];				\
+   (v)->f[PM2_V_B] = (c)[2];				\
+   (v)->f[PM2_V_A] = (c)[3];				\
+} while (0)
+
+#define VERT_COPY_RGBA(v0, v1)				\
+   memcpy(&(v0)->f[PM2_V_R], &(v1)->f[PM2_V_R], 4 * sizeof(GLfloat))
+
+#define VERT_SAVE_RGBA(idx)				\
+   memcpy(color[idx], &v[idx]->f[PM2_V_R], 4 * sizeof(GLfloat))
+
+#define VERT_RESTORE_RGBA(idx)				\
+   memcpy(&v[idx]->f[PM2_V_R], color[idx], 4 * sizeof(GLfloat))
+
+#define LOCAL_VARS(n)					\
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);		\
+   GLfloat color[n][4] = { { 0 } };			\
+   (void) color;
+
+
+/* ================================================================
+ * Unfilled primitives
+ */
+
+#define RASTERIZE(x) if (pm2->raster_primitive != reduced_prim[x])	\
+                        pm2RasterPrimitive(ctx, reduced_prim[x])
+#define RENDER_PRIMITIVE pm2->render_primitive
+#define IND PM2_FALLBACK_BIT
+#define TAG(x) x
+#include "tnl_dd/t_dd_unfilled.h"
+#undef IND
+
+
+/* ================================================================
+ * GL primitives
+ */
+
+#define IND (0)
+#define TAG(x) x
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_OFFSET_BIT)
+#define TAG(x) x##_offset
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT)
+#define TAG(x) x##_twoside
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_OFFSET_BIT)
+#define TAG(x) x##_twoside_offset
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_UNFILLED_BIT)
+#define TAG(x) x##_unfilled
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_OFFSET_BIT|PM2_UNFILLED_BIT)
+#define TAG(x) x##_offset_unfilled
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_UNFILLED_BIT)
+#define TAG(x) x##_twoside_unfilled
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_OFFSET_BIT|PM2_UNFILLED_BIT)
+#define TAG(x) x##_twoside_offset_unfilled
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_FALLBACK_BIT)
+#define TAG(x) x##_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_OFFSET_BIT|PM2_FALLBACK_BIT)
+#define TAG(x) x##_offset_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_FALLBACK_BIT)
+#define TAG(x) x##_twoside_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_OFFSET_BIT|PM2_FALLBACK_BIT)
+#define TAG(x) x##_twoside_offset_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_UNFILLED_BIT|PM2_FALLBACK_BIT)
+#define TAG(x) x##_unfilled_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_OFFSET_BIT|PM2_UNFILLED_BIT|PM2_FALLBACK_BIT)
+#define TAG(x) x##_offset_unfilled_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_UNFILLED_BIT|PM2_FALLBACK_BIT)
+#define TAG(x) x##_twoside_unfilled_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_OFFSET_BIT|PM2_UNFILLED_BIT|PM2_FALLBACK_BIT)
+#define TAG(x) x##_twoside_offset_unfilled_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_FLAT_BIT)
+#define TAG(x) x##_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_OFFSET_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_offset_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_twoside_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_OFFSET_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_twoside_offset_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_UNFILLED_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_unfilled_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_OFFSET_BIT|PM2_UNFILLED_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_offset_unfilled_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_UNFILLED_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_twoside_unfilled_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_OFFSET_BIT|PM2_UNFILLED_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_twoside_offset_unfilled_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_FALLBACK_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_OFFSET_BIT|PM2_FALLBACK_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_offset_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_FALLBACK_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_twoside_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_OFFSET_BIT|PM2_FALLBACK_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_twoside_offset_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_UNFILLED_BIT|PM2_FALLBACK_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_unfilled_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_OFFSET_BIT|PM2_UNFILLED_BIT|PM2_FALLBACK_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_offset_unfilled_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_UNFILLED_BIT|PM2_FALLBACK_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_twoside_unfilled_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (PM2_TWOSIDE_BIT|PM2_OFFSET_BIT|PM2_UNFILLED_BIT| \
+             PM2_FALLBACK_BIT|PM2_FLAT_BIT)
+#define TAG(x) x##_twoside_offset_unfilled_fallback_flat
+#include "tnl_dd/t_dd_tritmp.h"
+
+
+static void
+init_rast_tab(void)
+{
+   init();
+   init_offset();
+   init_twoside();
+   init_twoside_offset();
+   init_unfilled();
+   init_offset_unfilled();
+   init_twoside_unfilled();
+   init_twoside_offset_unfilled();
+   init_fallback();
+   init_offset_fallback();
+   init_twoside_fallback();
+   init_twoside_offset_fallback();
+   init_unfilled_fallback();
+   init_offset_unfilled_fallback();
+   init_twoside_unfilled_fallback();
+   init_twoside_offset_unfilled_fallback();
+
+   init_flat();
+   init_offset_flat();
+   init_twoside_flat();
+   init_twoside_offset_flat();
+   init_unfilled_flat();
+   init_offset_unfilled_flat();
+   init_twoside_unfilled_flat();
+   init_twoside_offset_unfilled_flat();
+   init_fallback_flat();
+   init_offset_fallback_flat();
+   init_twoside_fallback_flat();
+   init_twoside_offset_fallback_flat();
+   init_unfilled_fallback_flat();
+   init_offset_unfilled_fallback_flat();
+   init_twoside_unfilled_fallback_flat();
+   init_twoside_offset_unfilled_fallback_flat();
+}
+
+
+/* ================================================================
+ * Render unclipped begin/end objects
+ */
+
+#define VERT(x) PM2_VERTEX(pm2, x)
+#define RENDER_POINTS(start, count)		\
+   for (; start < count; start++)		\
+      pm2_hw_point(pm2, VERT(start))
+#define RENDER_LINE(v0, v1) \
+   pm2_hw_line(pm2, VERT(v0), VERT(v1))
+#define RENDER_TRI(v0, v1, v2) \
+   pm2_hw_tri(pm2, VERT(v0), VERT(v1), VERT(v2))
+#define RENDER_QUAD(v0, v1, v2, v3) \
+   pm2_hw_quad(pm2, VERT(v0), VERT(v1), VERT(v2), VERT(v3))
+#define INIT(x) pm2RenderPrimitive(ctx, x)
+#undef LOCAL_VARS
+#define LOCAL_VARS						\
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);			\
+   const GLuint * const elt = TNL_CONTEXT(ctx)->vb.Elts;	\
+   (void) elt;
+#define RESET_STIPPLE
+#define RESET_OCCLUSION
+#define PRESERVE_VB_DEFS
+#define ELT(x) (x)
+#define TAG(x) pm2_##x##_verts
+#include "tnl/t_vb_rendertmp.h"
+#undef ELT
+#undef TAG
+#define TAG(x) pm2_##x##_elts
+#define ELT(x) elt[x]
+#include "tnl/t_vb_rendertmp.h"
+
+
+/* ================================================================
+ * Clipped primitives
+ */
+
+/*
+ * The clipper puts the new vertices of every clipped primitive at the same
+ * vertex buffer entries, the loaded Delta stores are no longer known
+ */
+static void
+pm2RenderClippedPoly(struct gl_context *ctx, const GLuint *elts, GLuint n)
+{
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+   GLuint prim = pm2->render_primitive;
+
+   pm2->slot_gen++;
+   _tnl_RenderClippedPolygon(ctx, elts, n);
+   if (prim != GL_POLYGON)
+      tnl->Driver.Render.PrimitiveNotify(ctx, prim);
+}
+
+static void
+pm2FastRenderClippedPoly(struct gl_context *ctx, const GLuint *elts, GLuint n)
+{
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);
+   GLuint i;
+
+   pm2->slot_gen++;
+   for (i = 2; i < n; i++)
+      pm2_hw_tri(pm2, VERT(elts[0]), VERT(elts[i - 1]), VERT(elts[i]));
+}
+
+static void
+pm2RenderClippedLine(struct gl_context *ctx, GLuint ii, GLuint jj)
+{
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);
+
+   pm2->slot_gen++;
+   if (pm2->RenderIndex == 0)
+      rast_tab[0].line(ctx, ii, jj);
+   else
+      _tnl_RenderClippedLine(ctx, ii, jj);
+}
+
+
+/* ================================================================
+ * Render state
+ */
+
+#define DD_FLATSHADE		(1 << 0)
+#define DD_TRI_LIGHT_TWOSIDE	(1 << 1)
+#define DD_TRI_UNFILLED		(1 << 2)
+#define DD_TRI_SMOOTH		(1 << 3)
+#define DD_TRI_STIPPLE		(1 << 4)
+#define DD_TRI_OFFSET		(1 << 5)
+#define DD_LINE_SMOOTH		(1 << 6)
+#define DD_LINE_STIPPLE		(1 << 7)
+#define DD_POINT_SMOOTH		(1 << 8)
+
+/* No antialiasing, line stipple or 32x32 polygon stipple in hardware */
+#define POINT_FALLBACK	(DD_POINT_SMOOTH)
+#define LINE_FALLBACK	(DD_LINE_SMOOTH | DD_LINE_STIPPLE)
+#define TRI_FALLBACK	(DD_TRI_SMOOTH | DD_TRI_STIPPLE)
+#define ANY_FALLBACK_FLAGS (POINT_FALLBACK | LINE_FALLBACK | TRI_FALLBACK)
+#define ANY_RASTER_FLAGS (DD_FLATSHADE | DD_TRI_LIGHT_TWOSIDE | DD_TRI_OFFSET | \
+                          DD_TRI_UNFILLED)
+
+#define _PM2_NEW_RENDER_STATE (_NEW_LINE | _NEW_POINT | _NEW_POLYGON | \
+                               _NEW_LIGHT | _NEW_PROGRAM | \
+                               _NEW_POLYGONSTIPPLE)
+
+static GLuint
+pm2TriangleCaps(const struct gl_context *ctx)
+{
+   return ((ctx->Light.ShadeModel == GL_FLAT) ? DD_FLATSHADE : 0) |
+          ((ctx->Light.Enabled && ctx->Light.Model.TwoSide) ?
+           DD_TRI_LIGHT_TWOSIDE : 0) |
+          ((ctx->Polygon.FrontMode != GL_FILL ||
+            ctx->Polygon.BackMode != GL_FILL) ? DD_TRI_UNFILLED : 0) |
+          (ctx->Polygon.SmoothFlag ? DD_TRI_SMOOTH : 0) |
+          (ctx->Polygon.StippleFlag ? DD_TRI_STIPPLE : 0) |
+          ((ctx->Polygon.OffsetPoint || ctx->Polygon.OffsetLine ||
+            ctx->Polygon.OffsetFill) ? DD_TRI_OFFSET : 0) |
+          (ctx->Line.SmoothFlag ? DD_LINE_SMOOTH : 0) |
+          (ctx->Line.StippleFlag ? DD_LINE_STIPPLE : 0) |
+          (ctx->Point.SmoothFlag ? DD_POINT_SMOOTH : 0);
+}
+
+static void
+pm2ChooseRenderState(struct gl_context *ctx)
+{
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);
+   GLuint flags = pm2TriangleCaps(ctx);
+   GLuint index = 0;
+
+   pm2->draw_point = pm2_hw_point;
+   pm2->draw_line = pm2_hw_line;
+   pm2->draw_tri = pm2_hw_tri;
+
+   if (flags & (ANY_FALLBACK_FLAGS | ANY_RASTER_FLAGS)) {
+      if (flags & DD_TRI_LIGHT_TWOSIDE)
+         index |= PM2_TWOSIDE_BIT;
+      if (flags & DD_TRI_OFFSET)
+         index |= PM2_OFFSET_BIT;
+      if (flags & DD_TRI_UNFILLED)
+         index |= PM2_UNFILLED_BIT;
+      if (flags & DD_FLATSHADE)
+         index |= PM2_FLAT_BIT;
+
+      /* the unfilled functions always use draw_tri, see tdfx */
+      if (flags & (ANY_FALLBACK_FLAGS | DD_TRI_UNFILLED)) {
+         if (flags & POINT_FALLBACK)
+            pm2->draw_point = pm2_sw_point;
+         if (flags & LINE_FALLBACK)
+            pm2->draw_line = pm2_sw_line;
+         if (flags & TRI_FALLBACK)
+            pm2->draw_tri = pm2_sw_tri;
+         index |= PM2_FALLBACK_BIT;
+      }
+   }
+
+   if (pm2->RenderIndex != index) {
+      pm2->RenderIndex = index;
+
+      tnl->Driver.Render.Points = rast_tab[index].points;
+      tnl->Driver.Render.Line = rast_tab[index].line;
+      tnl->Driver.Render.Triangle = rast_tab[index].triangle;
+      tnl->Driver.Render.Quad = rast_tab[index].quad;
+
+      if (index == 0) {
+         tnl->Driver.Render.PrimTabVerts = pm2_render_tab_verts;
+         tnl->Driver.Render.PrimTabElts = pm2_render_tab_elts;
+         tnl->Driver.Render.ClippedLine = pm2RenderClippedLine;
+         tnl->Driver.Render.ClippedPolygon = pm2FastRenderClippedPoly;
+      } else {
+         tnl->Driver.Render.PrimTabVerts = _tnl_render_tab_verts;
+         tnl->Driver.Render.PrimTabElts = _tnl_render_tab_elts;
+         tnl->Driver.Render.ClippedLine = pm2RenderClippedLine;
+         tnl->Driver.Render.ClippedPolygon = pm2RenderClippedPoly;
+      }
+   }
+}
+
+
+/* ================================================================
+ * Vertex format
+ */
+
+#define EMIT_ATTR(ATTR, STYLE)						\
+do {									\
+   pm2->vertex_attrs[pm2->vertex_attr_count].attrib = (ATTR);		\
+   pm2->vertex_attrs[pm2->vertex_attr_count].format = (STYLE);		\
+   pm2->vertex_attr_count++;						\
+} while (0)
+
+#define EMIT_PAD(N)							\
+do {									\
+   pm2->vertex_attrs[pm2->vertex_attr_count].attrib = 0;		\
+   pm2->vertex_attrs[pm2->vertex_attr_count].format = EMIT_PAD;		\
+   pm2->vertex_attrs[pm2->vertex_attr_count].offset = (N);		\
+   pm2->vertex_attr_count++;						\
+} while (0)
+
+#define PM2_SETUP_FOG	0x1
+#define PM2_SETUP_TEX	0x2
+#define PM2_SETUP_TEXQ	0x4
+
+/* Fixed layout of PM2_V_SIZE floats, absent attributes are padding */
+static void
+pm2ChooseVertexFormat(struct gl_context *ctx)
+{
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+   struct vertex_buffer *VB = &tnl->vb;
+   const GLbitfield64 inputs = tnl->render_inputs_bitset;
+   GLuint index = 0;
+
+   if (inputs & BITFIELD64_BIT(_TNL_ATTRIB_FOG))
+      index |= PM2_SETUP_FOG;
+   if (inputs & BITFIELD64_BIT(_TNL_ATTRIB_TEX0)) {
+      index |= PM2_SETUP_TEX;
+      if (VB->AttribPtr[_TNL_ATTRIB_TEX0]->size == 4)
+         index |= PM2_SETUP_TEXQ;
+   }
+
+   if (index == pm2->setup_index && pm2->vertex_size)
+      return;
+
+   pm2->vertex_attr_count = 0;
+   EMIT_ATTR(_TNL_ATTRIB_POS, EMIT_4F_VIEWPORT);
+   EMIT_ATTR(_TNL_ATTRIB_COLOR0, EMIT_4F);
+   if (index & PM2_SETUP_FOG)
+      EMIT_ATTR(_TNL_ATTRIB_FOG, EMIT_1F);
+   else
+      EMIT_PAD(4);
+   if (index & PM2_SETUP_TEXQ) {
+      EMIT_ATTR(_TNL_ATTRIB_TEX0, EMIT_3F_XYW);
+   } else if (index & PM2_SETUP_TEX) {
+      EMIT_ATTR(_TNL_ATTRIB_TEX0, EMIT_2F);
+      EMIT_PAD(4);
+   } else {
+      EMIT_PAD(12);
+   }
+
+   pm2->vertex_size = _tnl_install_attrs(ctx, pm2->vertex_attrs,
+                                         pm2->vertex_attr_count,
+                                         pm2->hw_viewport, 0);
+   assert(pm2->vertex_size == PM2_V_SIZE * sizeof(GLfloat));
+   pm2->setup_index = index;
+   pm2->tex_has_q = (index & PM2_SETUP_TEXQ) != 0;
+}
+
+
+/* ================================================================
+ * Runtime render state and callbacks
+ */
+
+static void
+pm2RunPipeline(struct gl_context *ctx)
+{
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);
+
+   pm2PrepareRender(pm2);
+   pm2UpdateHwState(ctx);
+
+   /* the window system front buffer is updated on flush */
+   if (pm2->draw_rb && _mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+      pm2->front_buffer_dirty = GL_TRUE;
+
+   if (!pm2->Fallback && (pm2->new_render_state & _PM2_NEW_RENDER_STATE)) {
+      pm2ChooseRenderState(ctx);
+      pm2->new_render_state = 0;
+   }
+
+   _tnl_run_pipeline(ctx);
+}
+
+static void
+pm2RenderStart(struct gl_context *ctx)
+{
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+   struct vertex_buffer *VB = &tnl->vb;
+
+   VB->AttribPtr[VERT_ATTRIB_POS] = VB->NdcPtr;
+   pm2ChooseVertexFormat(ctx);
+   pm2->verts = (GLubyte *) tnl->clipspace.vertex_buf;
+
+   /* vertex indices are reused by each pipeline run */
+   pm2->slot_gen++;
+   pm2->slot_reuse = pm2->RenderIndex == 0;
+}
+
+static void
+pm2RenderFinish(struct gl_context *ctx)
+{
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);
+
+   pm2SwFinish(pm2);
+   if (pm2->RenderIndex & PM2_FALLBACK_BIT)
+      _swrast_flush(ctx);
+}
+
+/* Always called between RenderStart and RenderFinish */
+static void
+pm2RasterPrimitive(struct gl_context *ctx, GLenum prim)
+{
+   PM2_CONTEXT(ctx)->raster_primitive = prim;
+}
+
+static void
+pm2RenderPrimitive(struct gl_context *ctx, GLenum prim)
+{
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);
+   GLuint rprim = reduced_prim[prim];
+
+   pm2->render_primitive = prim;
+
+   if (rprim == GL_TRIANGLES && (ctx->Polygon.FrontMode != GL_FILL ||
+                                 ctx->Polygon.BackMode != GL_FILL))
+      return;
+
+   if (pm2->raster_primitive != rprim)
+      pm2RasterPrimitive(ctx, rprim);
+}
+
+
+/* ================================================================
+ * Whole software rasterization
+ */
+
+static const char *const fallbackStrings[] = {
+   "texture target, format or size",
+   "draw buffer",
+   "separate specular color",
+   "glRenderMode(selection or feedback)",
+   "blend function or equation",
+   "texture environment",
+   "alpha test",
+   "stencil",
+   "hardware rasterization disabled",
+   "mipmap levels blended at a clamped level of detail",
+};
+
+void
+pm2Fallback(pm2ContextPtr pm2, GLuint bit, GLboolean mode)
+{
+   struct gl_context *ctx = &pm2->glCtx;
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+   GLuint oldfallback = pm2->Fallback;
+   GLuint index = ffs(bit) - 1;
+
+   if (mode) {
+      pm2->Fallback |= bit;
+      if (oldfallback == 0) {
+         pm2SwFinish(pm2);
+         pm2FlushCmdBuf(pm2);
+         _swsetup_Wakeup(ctx);
+         pm2->RenderIndex = ~0;
+      }
+      if (!(oldfallback & bit) && (PM2_DEBUG & DEBUG_FALLBACKS))
+         fprintf(stderr, "permedia2: begin fallback 0x%x %s\n", bit,
+                 index < ARRAY_SIZE(fallbackStrings) ? fallbackStrings[index] : "");
+   } else {
+      pm2->Fallback &= ~bit;
+      if (oldfallback == bit) {
+         _swrast_flush(ctx);
+         tnl->Driver.Render.Start = pm2RenderStart;
+         tnl->Driver.Render.PrimitiveNotify = pm2RenderPrimitive;
+         tnl->Driver.Render.Finish = pm2RenderFinish;
+         tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
+         tnl->Driver.Render.CopyPV = _tnl_copy_pv;
+         tnl->Driver.Render.Interp = _tnl_interp;
+
+         _tnl_invalidate_vertex_state(ctx, ~0);
+         _tnl_invalidate_vertices(ctx, ~0);
+         pm2->vertex_size = 0;
+         pm2->new_render_state |= _PM2_NEW_RENDER_STATE;
+      }
+      if ((oldfallback & bit) && (PM2_DEBUG & DEBUG_FALLBACKS))
+         fprintf(stderr, "permedia2: end fallback 0x%x %s\n", bit,
+                 index < ARRAY_SIZE(fallbackStrings) ? fallbackStrings[index] : "");
+   }
+}
+
+
+/* ================================================================
+ * Initialization
+ */
+
+void
+pm2InitTriFuncs(struct gl_context *ctx)
+{
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+   static int firsttime = 1;
+
+   if (firsttime) {
+      init_rast_tab();
+      firsttime = 0;
+   }
+
+   pm2->RenderIndex = ~0;
+   pm2->new_render_state = ~0;
+
+   tnl->Driver.RunPipeline = pm2RunPipeline;
+   tnl->Driver.Render.Start = pm2RenderStart;
+   tnl->Driver.Render.Finish = pm2RenderFinish;
+   tnl->Driver.Render.PrimitiveNotify = pm2RenderPrimitive;
+   tnl->Driver.Render.ResetLineStipple = _swrast_ResetLineStipple;
+   tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
+   tnl->Driver.Render.CopyPV = _tnl_copy_pv;
+   tnl->Driver.Render.Interp = _tnl_interp;
+
+   _tnl_init_vertices(ctx, ctx->Const.MaxArrayLockSize + 12,
+                      PM2_V_SIZE * sizeof(GLfloat));
+   pm2->verts = (GLubyte *) tnl->clipspace.vertex_buf;
+}

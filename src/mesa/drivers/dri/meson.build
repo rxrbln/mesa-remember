@@ -109,6 +109,11 @@ if with_dri_i128
   _dri_drivers += libi128
   _dri_link += 'i128_dri.so'
 endif
+if with_dri_permedia2
+  subdir('permedia2')
+  _dri_drivers += libpermedia2
+  _dri_link += 'permedia2_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(
