@@ -52,8 +52,8 @@
 #define S3V_UPLOAD_CLIP			0x2
 #define S3V_UPLOAD_ALL			(S3V_UPLOAD_CONTEXT | S3V_UPLOAD_CLIP)
 
-/* The engine takes 2^n x 2^n textures, 1024x1024 at most */
-#define S3V_MAX_TEXTURE_LEVEL		10
+/* The engine takes 2^n x 2^n textures, 512x512 at most (databook 19-31) */
+#define S3V_MAX_TEXTURE_LEVEL		9
 
 /* x y z rhw, RGBA bytes, s t */
 typedef union {
