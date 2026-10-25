@@ -165,6 +165,17 @@ is_kernel_s3virge(int fd)
    return is_s3virge;
 }
 
+/* S3 Savage devices share the vendor id with the ViRGE */
+bool
+is_kernel_savage(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_savage = kernel_driver && strcmp(kernel_driver, "savage") == 0;
+
+   free(kernel_driver);
+   return is_savage;
+}
+
 #if defined(HAVE_LIBDRM)
 int
 loader_open_render_node(const char *name)
