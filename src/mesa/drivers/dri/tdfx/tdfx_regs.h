@@ -128,6 +128,9 @@
 #define SST_A_BLEND_REVERSE		SST_BIT(10)
 #define SST_A_BLEND_SUB			SST_BIT(11)
 
+/* fogTable */
+#define SST_FOG_TABLE_ENTRIES		64
+
 /* alphaMode */
 #define SST_ENALPHAFUNC			SST_BIT(0)
 #define SST_ALPHAFUNC_SHIFT		1
@@ -141,6 +144,19 @@
 #define SST_BLENDFACT_MASK		0xffff00
 #define SST_ALPHAREF_SHIFT		24
 #define SST_ALPHAREF			(0xffu << SST_ALPHAREF_SHIFT)
+
+/* alpha blending factors (spec 8.22.2) */
+#define SST_A_ZERO			0x0
+#define SST_A_SRC_ALPHA			0x1
+#define SST_A_COLOR			0x2	/* of the other side */
+#define SST_A_DST_ALPHA			0x3
+#define SST_A_ONE			0x4
+#define SST_A_OMSRC_ALPHA		0x5
+#define SST_A_OM_COLOR			0x6
+#define SST_A_OMDST_ALPHA		0x7
+#define SST_A_SAME_COLOR		0x8	/* VSA-100, own side */
+#define SST_A_OM_SAME_COLOR		0x9	/* VSA-100 */
+#define SST_A_SATURATE			0xf	/* source factor only */
 
 /* fbzMode */
 #define SST_ENRECTCLIP			SST_BIT(0)
@@ -196,6 +212,14 @@
 #define SST_STENCIL_SFAIL_OP_SHIFT	0
 #define SST_STENCIL_ZFAIL_OP_SHIFT	4
 #define SST_STENCIL_ZPASS_OP_SHIFT	8
+#define SST_STENCILOP_KEEP		0
+#define SST_STENCILOP_ZERO		1
+#define SST_STENCILOP_REPLACE		2
+#define SST_STENCILOP_INCR_CLAMP	3
+#define SST_STENCILOP_DECR_CLAMP	4
+#define SST_STENCILOP_INVERT		5
+#define SST_STENCILOP_INCR_WRAP		6
+#define SST_STENCILOP_DECR_WRAP		7
 
 /* combineMode (Napalm), FBI interpretation */
 #define SST_CM_CC_OTHERSELECT_IRGB	(0 << 0)

@@ -229,15 +229,6 @@ GLboolean tdfxCreateContext( gl_api api,
    tdfxInitVB( ctx );
    tdfxInitState( fxMesa );
 
-   fxMesa->Fog.Table = calloc( TDFX_FOG_TABLE_ENTRIES, sizeof(GrFog_t) );
-   if (!fxMesa->Fog.Table) {
-      *error = __DRI_CTX_ERROR_NO_MEMORY;
-      goto fail;
-   }
-
-   FX_grColorMaskv( ctx, true4 );
-   tdfx_grDepthBufferMode( fxMesa, ctx->Visual.depthBits > 0 ?
-                           GR_DEPTHBUFFER_ZBUFFER : GR_DEPTHBUFFER_DISABLE );
 
 #if DO_DEBUG
    TDFX_DEBUG = parse_debug_string( getenv( "TDFX_DEBUG" ), debug_control );
@@ -274,7 +265,6 @@ fail:
    tdfx_bo_unref( fxMesa->sync_bo );
    tdfx_hw_fini( fxMesa );
    tdfx_cmdbuf_fini( &fxMesa->cmdbuf );
-   free( fxMesa->Fog.Table );
    driDestroyOptionCache( &fxMesa->optionCache );
    align_free( fxMesa );
    return GL_FALSE;
@@ -321,7 +311,6 @@ tdfxDestroyContext( __DRIcontext *driContextPriv )
    tdfx_bo_unref( fxMesa->sync_bo );
    for ( i = 0 ; i < 2 ; i++ )
       tdfx_bo_unref( fxMesa->throttle_bo[i] );
-   free( fxMesa->Fog.Table );
 
    driDestroyOptionCache( &fxMesa->optionCache );
 
@@ -445,8 +434,7 @@ tdfx_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
       }
    }
 
-   fxMesa->dirty |= TDFX_UPLOAD_RENDER_BUFFER | TDFX_UPLOAD_CLIP;
-   fxMesa->new_state |= TDFX_NEW_CLIP | TDFX_NEW_VIEWPORT;
+   fxMesa->new_state |= TDFX_NEW_RENDER | TDFX_NEW_CLIP | TDFX_NEW_VIEWPORT;
    driUpdateFramebufferSize( &fxMesa->glCtx, drawable );
 }
 

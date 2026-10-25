@@ -279,7 +279,7 @@ static void tdfxFlush( struct gl_context *ctx, unsigned gallium_flush_flags )
 
 
 /* ================================================================
- * Glide state emission
+ * Combine and texture state
  */
 
 static void uploadTextureEnv( tdfxContextPtr fxMesa )
@@ -376,28 +376,6 @@ static void uploadTextureImages( tdfxContextPtr fxMesa )
 }
 
 
-/*
- * The clip window is the scissor box intersected with the draw buffer,
- * in the top to bottom coordinates of the buffer.
- */
-void tdfxUploadClipping( tdfxContextPtr fxMesa )
-{
-   tdfx_grClipWindow(fxMesa, fxMesa->Scissor.minX, fxMesa->Scissor.minY,
-                     fxMesa->Scissor.maxX, fxMesa->Scissor.maxY);
-}
-
-
-static void uploadRenderBuffer( tdfxContextPtr fxMesa )
-{
-   struct tdfx_renderbuffer *crb = fxMesa->draw_rb;
-   struct tdfx_renderbuffer *drb = fxMesa->depth_rb;
-
-   tdfx_hw_set_buffers(fxMesa, crb ? crb->bo : NULL, crb ? crb->pitch : 0,
-                       crb ? crb->cpp : 2, drb ? drb->bo : NULL,
-                       drb ? drb->pitch : 0, drb ? drb->cpp : 0);
-}
-
-
 void tdfxEmitHwStateLocked( tdfxContextPtr fxMesa )
 {
    if ( !fxMesa->dirty )
@@ -456,116 +434,9 @@ void tdfxEmitHwStateLocked( tdfxContextPtr fxMesa )
       fxMesa->dirty &= ~TDFX_UPLOAD_ALPHA_COMBINE;
    }
 
-   if ( fxMesa->dirty & TDFX_UPLOAD_RENDER_BUFFER ) {
-      uploadRenderBuffer( fxMesa );
-      fxMesa->dirty &= ~TDFX_UPLOAD_RENDER_BUFFER;
-   }
-
-   if ( fxMesa->dirty & TDFX_UPLOAD_STIPPLE) {
-      tdfx_grStipplePattern( fxMesa, fxMesa->Stipple.Pattern );
-      tdfx_grStippleMode( fxMesa, fxMesa->Stipple.Mode );
-      fxMesa->dirty &= ~TDFX_UPLOAD_STIPPLE;
-   }
-
-   if ( fxMesa->dirty & TDFX_UPLOAD_ALPHA_TEST ) {
-      tdfx_grAlphaTestFunction( fxMesa, fxMesa->Color.AlphaFunc );
-      fxMesa->dirty &= ~TDFX_UPLOAD_ALPHA_TEST;
-   }
-   if ( fxMesa->dirty & TDFX_UPLOAD_ALPHA_REF ) {
-      tdfx_grAlphaTestReferenceValue( fxMesa, fxMesa->Color.AlphaRef );
-      fxMesa->dirty &= ~TDFX_UPLOAD_ALPHA_REF;
-   }
-   if ( fxMesa->dirty & TDFX_UPLOAD_BLEND_FUNC ) {
-      if (TDFX_IS_NAPALM(fxMesa)) {
-         tdfx_grAlphaBlendFunctionExt( fxMesa, fxMesa->Color.BlendSrcRGB,
-                                       fxMesa->Color.BlendDstRGB,
-                                       fxMesa->Color.BlendEqRGB,
-                                       fxMesa->Color.BlendSrcA,
-                                       fxMesa->Color.BlendDstA,
-                                       fxMesa->Color.BlendEqA );
-      }
-      else {
-         tdfx_grAlphaBlendFunction( fxMesa, fxMesa->Color.BlendSrcRGB,
-                                    fxMesa->Color.BlendDstRGB,
-                                    fxMesa->Color.BlendSrcA,
-                                    fxMesa->Color.BlendDstA );
-      }
-      fxMesa->dirty &= ~TDFX_UPLOAD_BLEND_FUNC;
-   }
-
-   if ( fxMesa->dirty & TDFX_UPLOAD_DEPTH_MODE ) {
-      tdfx_grDepthBufferMode( fxMesa, fxMesa->Depth.Mode );
-      fxMesa->dirty &= ~TDFX_UPLOAD_DEPTH_MODE;
-   }
-   if ( fxMesa->dirty & TDFX_UPLOAD_DEPTH_BIAS ) {
-      tdfx_grDepthBiasLevel( fxMesa, fxMesa->Depth.Bias );
-      fxMesa->dirty &= ~TDFX_UPLOAD_DEPTH_BIAS;
-   }
-   if ( fxMesa->dirty & TDFX_UPLOAD_DEPTH_FUNC ) {
-      tdfx_grDepthBufferFunction( fxMesa, fxMesa->Depth.Func );
-      fxMesa->dirty &= ~TDFX_UPLOAD_DEPTH_FUNC;
-   }
-   if ( fxMesa->dirty & TDFX_UPLOAD_DEPTH_MASK ) {
-      tdfx_grDepthMask( fxMesa, fxMesa->Depth.Mask );
-      fxMesa->dirty &= ~TDFX_UPLOAD_DEPTH_MASK;
-   }
-
-   if ( fxMesa->dirty & TDFX_UPLOAD_DITHER) {
-      tdfx_grDitherMode( fxMesa, fxMesa->Color.Dither );
-      fxMesa->dirty &= ~TDFX_UPLOAD_DITHER;
-   }
-
-   if ( fxMesa->dirty & TDFX_UPLOAD_FOG_MODE ) {
-      tdfx_grFogMode( fxMesa, fxMesa->Fog.Mode );
-      fxMesa->dirty &= ~TDFX_UPLOAD_FOG_MODE;
-   }
-   if ( fxMesa->dirty & TDFX_UPLOAD_FOG_COLOR ) {
-      tdfx_grFogColorValue( fxMesa, fxMesa->Fog.Color );
-      fxMesa->dirty &= ~TDFX_UPLOAD_FOG_COLOR;
-   }
-   if ( fxMesa->dirty & TDFX_UPLOAD_FOG_TABLE ) {
-      tdfx_grFogTable( fxMesa, fxMesa->Fog.Table );
-      fxMesa->dirty &= ~TDFX_UPLOAD_FOG_TABLE;
-   }
-
-   if ( fxMesa->dirty & TDFX_UPLOAD_CULL ) {
-      tdfx_grCullMode( fxMesa, fxMesa->CullMode );
-      fxMesa->dirty &= ~TDFX_UPLOAD_CULL;
-   }
-
-   if ( fxMesa->dirty & TDFX_UPLOAD_CLIP ) {
-      tdfxUploadClipping( fxMesa );
-      fxMesa->dirty &= ~TDFX_UPLOAD_CLIP;
-   }
-
-   if ( fxMesa->dirty & TDFX_UPLOAD_COLOR_MASK ) {
-      FX_grColorMaskv_NoLock( &fxMesa->glCtx, fxMesa->Color.ColorMask );
-      fxMesa->dirty &= ~TDFX_UPLOAD_COLOR_MASK;
-   }
-
    if ( fxMesa->dirty & TDFX_UPLOAD_CONSTANT_COLOR ) {
       tdfx_grConstantColorValue( fxMesa, fxMesa->Color.MonoColor );
       fxMesa->dirty &= ~TDFX_UPLOAD_CONSTANT_COLOR;
-   }
-
-   /* antialiased lines (GR_AA_ORDERED) are not provided */
-   fxMesa->dirty &= ~TDFX_UPLOAD_LINE;
-
-   if ( fxMesa->dirty & TDFX_UPLOAD_STENCIL ) {
-      if (_mesa_stencil_is_enabled(&fxMesa->glCtx)) {
-         tdfx_grEnable(fxMesa, GR_STENCIL_MODE_EXT);
-         tdfx_grStencilOp(fxMesa, fxMesa->Stencil.FailFunc,
-                          fxMesa->Stencil.ZFailFunc,
-                          fxMesa->Stencil.ZPassFunc);
-         tdfx_grStencilFunc(fxMesa, fxMesa->Stencil.Function,
-                            fxMesa->Stencil.RefValue,
-                            fxMesa->Stencil.ValueMask);
-         tdfx_grStencilMask(fxMesa, fxMesa->Stencil.WriteMask);
-      }
-      else {
-         tdfx_grDisable(fxMesa, GR_STENCIL_MODE_EXT);
-      }
-      fxMesa->dirty &= ~TDFX_UPLOAD_STENCIL;
    }
 
    if ( fxMesa->dirty & TDFX_UPLOAD_TEXTURE_ENV ) {

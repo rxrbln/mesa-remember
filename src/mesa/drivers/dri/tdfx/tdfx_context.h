@@ -65,42 +65,22 @@
 #define TDFX_NEW_CLIP		0x0020
 #define TDFX_NEW_VIEWPORT	0x0040
 #define TDFX_NEW_CULL		0x0080
-#define TDFX_NEW_GLIDE		0x0100
 #define TDFX_NEW_TEXTURE	0x0200
 #define TDFX_NEW_CONTEXT	0x0400
-#define TDFX_NEW_LINE		0x0800
 #define TDFX_NEW_RENDER         0x1000
 #define TDFX_NEW_STIPPLE	0x2000
 #define TDFX_NEW_TEXTURE_BIND   0x4000 /* experimental */
 
 
-/* Flags for fxMesa->dirty
+/* Flags for fxMesa->dirty, texture and combine uploads
  */
 #define TDFX_UPLOAD_COLOR_COMBINE	0x00000001
 #define TDFX_UPLOAD_ALPHA_COMBINE	0x00000002
-#define TDFX_UPLOAD_RENDER_BUFFER	0x00000004
-#define TDFX_UPLOAD_ALPHA_TEST		0x00000008
-#define TDFX_UPLOAD_ALPHA_REF		0x00000010
-#define TDFX_UPLOAD_BLEND_FUNC		0x00000020
-#define TDFX_UPLOAD_DEPTH_MODE		0x00000040
-#define TDFX_UPLOAD_DEPTH_BIAS		0x00000080
-#define TDFX_UPLOAD_DEPTH_FUNC		0x00000100
-#define TDFX_UPLOAD_DEPTH_MASK		0x00000200
-#define TDFX_UPLOAD_FOG_MODE		0x00000400
-#define TDFX_UPLOAD_FOG_COLOR		0x00000800
-#define TDFX_UPLOAD_FOG_TABLE		0x00001000
-#define TDFX_UPLOAD_CLIP		0x00002000
-#define TDFX_UPLOAD_CULL		0x00004000
-#define TDFX_UPLOAD_COLOR_MASK		0x00010000
 #define TDFX_UPLOAD_CONSTANT_COLOR	0x00020000
-#define TDFX_UPLOAD_DITHER		0x00040000
-#define TDFX_UPLOAD_STENCIL		0x00080000
 #define TDFX_UPLOAD_TEXTURE_SOURCE	0x00100000
 #define TDFX_UPLOAD_TEXTURE_PARAMS	0x00200000
 #define TDFX_UPLOAD_TEXTURE_ENV		0x00800000
 #define TDFX_UPLOAD_TEXTURE_IMAGES	0x01000000
-#define TDFX_UPLOAD_LINE		0x02000000
-#define TDFX_UPLOAD_STIPPLE		0x04000000
 
 /* Flags for software fallback cases */
 /* See correponding strings in tdfx_tris.c */
@@ -157,12 +137,6 @@
       (((GLuint) (G)) <<  8) | \
       (((GLuint) (B)) << 16) | \
       (((GLuint) (A)) << 24) )
-
-/* Used in calls to grColorMaskv()...
- */
-extern const GLboolean false4[4];
-extern const GLboolean true4[4];
-
 
 typedef struct tdfx_context tdfxContextRec;
 typedef struct tdfx_context *tdfxContextPtr;
@@ -330,73 +304,16 @@ struct tdfx_texcombine_ext {
    GrColor_t EnvColor;
 };
 
-/*
- * Accumulated state values for the various Glide state calls.
- */
 struct tdfx_color {
-   GLboolean ColorMask[4];		/* Per-channel write enable flags */
-
    GrColor_t MonoColor;			/* Constant color value */
-
-   /* Alpha testing */
-   GrCmpFnc_t AlphaFunc;		/* Alpha test function */
-   GrAlpha_t AlphaRef;			/* Alpha ref value in range [0,255] */
-
-   /* Blending */
-   GrAlphaBlendFnc_t BlendSrcRGB;	/* Blend source RGB factor */
-   GrAlphaBlendFnc_t BlendDstRGB;	/* Blend destination RGB factor */
-   GrAlphaBlendOp_t BlendEqRGB;		/* Blend source RGB op */
-   GrAlphaBlendFnc_t BlendSrcA;		/* Blend source alpha factor */
-   GrAlphaBlendFnc_t BlendDstA;		/* Blend destination alpha factor */
-   GrAlphaBlendOp_t BlendEqA;		/* Blend source alpha op */
-
-   GrDitherMode_t Dither;		/* Dither enable */
 };
 
-struct tdfx_depth {
-   GrDepthBufferMode_t Mode;		/* Fixed-point Z or floating-point W */
-   FxI32 Bias;				/* Polygon offset factor */
-   GrCmpFnc_t Func;			/* Depth test function */
-   FxBool Mask;				/* Write enable flag */
+/* GL state the fog table was built for */
+struct tdfx_fog_key {
+   GLboolean valid;
+   GLenum mode, source;
+   GLfloat density, start, end;
 };
-
-struct tdfx_stipple {
-   GrStippleMode_t Mode;		/* Stipple enable/disable */
-   FxU32 Pattern;			/* 8x4 Stipple Pattern */
-};
-
-struct tdfx_fog {
-   GrFogMode_t Mode;			/* Glide fog mode */
-   GrColor_t Color;			/* Fog color value */
-   GLenum TableMode;			/* GL fog mode currently in table */
-   GrFog_t *Table;			/* Fog value table */
-   FxFloat Density;			/* Density >= 0 */
-   FxFloat Near;			/* Start distance in eye coords */
-   FxFloat Far;				/* End distance in eye coords */
-};
-
-struct tdfx_stencil {
-   GrCmpFnc_t Function;			/* Stencil function */
-   GrStencil_t RefValue;		/* Stencil reference value */
-   GrStencil_t ValueMask;		/* Value mask */
-   GrStencil_t WriteMask;		/* Write mask */
-   GrStencil_t FailFunc;		/* Stencil fail function */
-   GrStencil_t ZFailFunc;		/* Stencil pass, depth fail function */
-   GrStencil_t ZPassFunc;		/* Stencil pass, depth pass function */
-};
-
-struct tdfx_scissor {
-   FxU32 minX, minY;			/* Upper left corner */
-   FxU32 maxX, maxY;			/* Lower right corner, exclusive */
-};
-
-struct tdfx_viewport {
-   GrCoordinateSpaceMode_t Mode;	/* Coordinate space */
-   FxI32 X, Y;				/* Position */
-   FxI32 Width, Height;			/* Size */
-   FxFloat Near, Far;			/* Depth buffer range */
-};
-
 
 /*
  * Hardware vertex, the packet 3 data of one vertex (spec 12.1.6): X, Y,
@@ -480,14 +397,11 @@ struct tdfx_context {
    struct tdfx_texcombine_ext		TexCombineExt[TDFX_NUM_TMU];
 
    struct tdfx_color	Color;
-   struct tdfx_depth	Depth;
-   struct tdfx_fog	Fog;
-   struct tdfx_stencil	Stencil;
-   struct tdfx_scissor	Scissor;
-   struct tdfx_viewport	Viewport;
-   struct tdfx_stipple	Stipple;
 
-   GrCullMode_t		CullMode;
+   /* FBI state parts combined into one register */
+   GLuint fogBits, blendEquationBits;	/* fogMode */
+   struct tdfx_fog_key fogKey;
+   GLboolean stippleNeeded;		/* the pattern masks pixels */
 
    /* Fallback rasterization functions
     */
@@ -574,13 +488,6 @@ tdfx_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable );
 
 extern void
 tdfxPrepareRender( tdfxContextPtr fxMesa );
-
-extern void
-FX_grColorMaskv(struct gl_context *ctx, const GLboolean rgba[4]);
-
-extern void
-FX_grColorMaskv_NoLock(struct gl_context *ctx, const GLboolean rgba[4]);
-
 
 /* Color packing utilities
  */

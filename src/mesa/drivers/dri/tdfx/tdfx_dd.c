@@ -43,9 +43,6 @@
 #include "main/context.h"
 
 
-/* These are used in calls to FX_grColorMaskv() */
-const GLboolean false4[4] = { GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE };
-const GLboolean true4[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
 
 
 const char *
@@ -97,33 +94,4 @@ void tdfxDDInitDriverFuncs( const struct gl_config *visual,
 
    (void) visual;
    functions->GetString         = tdfxDDGetString;
-}
-
-
-/*
- * These are here for lack of a better place.
- */
-
-void
-FX_grColorMaskv_NoLock(struct gl_context *ctx, const GLboolean rgba[4])
-{
-   tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
-
-   if (ctx->Visual.redBits == 8) {
-      /* 32bpp mode */
-      tdfx_grColorMaskExt(fxMesa, rgba[RCOMP], rgba[GCOMP],
-                          rgba[BCOMP], rgba[ACOMP]);
-   }
-   else {
-      /* 16 bpp mode */
-      /* we never have an alpha buffer */
-      tdfx_grColorMask(fxMesa, rgba[RCOMP] || rgba[GCOMP] || rgba[BCOMP],
-                       GL_FALSE);
-   }
-}
-
-void
-FX_grColorMaskv(struct gl_context *ctx, const GLboolean rgba[4])
-{
-   FX_grColorMaskv_NoLock(ctx, rgba);
 }

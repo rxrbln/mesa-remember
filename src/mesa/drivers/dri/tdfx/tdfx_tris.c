@@ -915,9 +915,7 @@ static void tdfxRenderStart( struct gl_context *ctx )
 
 
 
-/* Always called between RenderStart and RenderFinish --> We already
- * hold the lock.
- */
+/* Always called between RenderStart and RenderFinish */
 static void tdfxRasterPrimitive( struct gl_context *ctx, GLenum prim )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT( ctx );
@@ -926,18 +924,9 @@ static void tdfxRasterPrimitive( struct gl_context *ctx, GLenum prim )
 
    fxMesa->raster_primitive = prim;
 
-   tdfxUpdateCull(ctx);
-   if ( fxMesa->dirty & TDFX_UPLOAD_CULL ) {
-      tdfx_grCullMode( fxMesa, fxMesa->CullMode );
-      fxMesa->dirty &= ~TDFX_UPLOAD_CULL;
-   }
-
-   tdfxUpdateStipple(ctx);
-   if ( fxMesa->dirty & TDFX_UPLOAD_STIPPLE ) {
-      tdfx_grStipplePattern( fxMesa, fxMesa->Stipple.Pattern );
-      tdfx_grStippleMode( fxMesa, fxMesa->Stipple.Mode );
-      fxMesa->dirty &= ~TDFX_UPLOAD_STIPPLE;
-   }
+   /* polygon stipple only applies to triangles */
+   if (ctx->Polygon.StippleFlag)
+      tdfxUpdateFbzMode(ctx);
 }
 
 

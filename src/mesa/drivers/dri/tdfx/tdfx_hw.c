@@ -25,13 +25,11 @@
 
 /**
  * \file tdfx_hw.c
- * Glide3 state and drawing semantics on top of the kernel command stream.
+ * Register shadows, command stream emission and primitives.
  *
- * Register values are computed the way the Glide3 h5 sources (gglide.c,
- * distate.c, gtex.c) compute them for the window coordinate, packet 3
- * triangle setup path the DRI driver used.  Only registers whose value
- * changed are written; the kernel keeps no state between submissions, so
- * everything is written again after each one.
+ * Register fields are described in the Voodoo3 specification (Avenger
+ * High Performance Graphics Engine, revision 1.0, 1999); VSA-100 additions
+ * follow the Glide3 h5 sources the DRI1 driver was built against.
  */
 
 #include <math.h>
@@ -46,11 +44,12 @@
 #include "tdfx_regs.h"
 #include "tdfx_render.h"
 
-#define TDFX_GLIDE_STATE_DW	640	/* upper bound of one state validation */
+#define TDFX_STATE_DW		128	/* upper bound of one state emission */
 #define TDFX_LIST_CHUNK		240	/* even, strip vertices per reservation */
 #define TDFX_TMU_MASK(tmu)	(1u << (tmu))
 #define TDFX_BATCH_VRAM_PERCENT	70	/* share of video memory one batch uses */
 #define TDFX_PKT3_NV_MASK	(0xfu << SSTCP_PKT3_NUMVERTEX_SHIFT)
+#define TDFX_PKT4_MAX_REGS	14
 
 static const uint32_t evenOdd_xlate[4] = {
    0, SST_LOD_TSPLIT, SST_LOD_TSPLIT | SST_LOD_ODD, 0,
@@ -66,43 +65,54 @@ static const uint32_t aspect_xlate[7] = {
    3 << SST_LOD_ASPECT_SHIFT,
 };
 
+#define R_NAPALM	0x1	/* VSA-100 only */
+#define R_RELOC		0x2	/* buffer offset, relocated by the kernel */
+#define R_TEXTURE	0x4	/* only needed while texture mapping */
+
+#define TMU_REGS(chip) \
+   { TDFX_REG_CHROMAKEY, chip, R_NAPALM | R_TEXTURE }, \
+   { TDFX_REG_CHROMARANGE, chip, R_NAPALM | R_TEXTURE }, \
+   { TDFX_REG_COMBINEMODE, chip, R_NAPALM | R_TEXTURE }, \
+   { TDFX_REG_TEXTUREMODE, chip, R_TEXTURE }, \
+   { TDFX_REG_TLOD, chip, R_TEXTURE }, \
+   { TDFX_REG_TDETAIL, chip, R_TEXTURE }, \
+   { TDFX_REG_TEXBASEADDR, chip, R_RELOC | R_TEXTURE }
+
+/*
+ * Address and chip field of the shadowed registers (spec 12.1.4).  Most
+ * FBI registers are broadcast to all chips like Glide writes them;
+ * fogMode, renderMode and the FBI combineMode only go to the FBI.
+ */
 static const struct {
-   uint8_t reg, chip;
-} tracked_reg[TDFX_HW_NREGS] = {
-   [TDFX_HW_FBZCOLORPATH] = { TDFX_REG_FBZCOLORPATH, 0 },
-   [TDFX_HW_FOGMODE] = { TDFX_REG_FOGMODE, SST_CHIP_FBI },
-   [TDFX_HW_ALPHAMODE] = { TDFX_REG_ALPHAMODE, 0 },
-   [TDFX_HW_FBZMODE] = { TDFX_REG_FBZMODE, 0 },
-   [TDFX_HW_CLIPLEFTRIGHT] = { TDFX_REG_CLIPLEFTRIGHT, 0 },
-   [TDFX_HW_CLIPBOTTOMTOP] = { TDFX_REG_CLIPBOTTOMTOP, 0 },
-   [TDFX_HW_FOGCOLOR] = { TDFX_REG_FOGCOLOR, 0 },
-   [TDFX_HW_ZACOLOR] = { TDFX_REG_ZACOLOR, 0 },
-   [TDFX_HW_STIPPLE] = { TDFX_REG_STIPPLE, 0 },
-   [TDFX_HW_COLOR0] = { TDFX_REG_COLOR0, 0 },
-   [TDFX_HW_COLOR1] = { TDFX_REG_COLOR1, 0 },
-   [TDFX_HW_RENDERMODE] = { TDFX_REG_RENDERMODE, SST_CHIP_FBI },
-   [TDFX_HW_STENCILMODE] = { TDFX_REG_STENCILMODE, 0 },
-   [TDFX_HW_STENCILOP] = { TDFX_REG_STENCILOP, 0 },
-   [TDFX_HW_COLBUFFERSTRIDE] = { TDFX_REG_COLBUFFERSTRIDE, 0 },
-   [TDFX_HW_AUXBUFFERSTRIDE] = { TDFX_REG_AUXBUFFERSTRIDE, 0 },
-   [TDFX_HW_COMBINEMODE] = { TDFX_REG_COMBINEMODE, SST_CHIP_FBI },
-   [TDFX_HW_SSETUPMODE] = { TDFX_REG_SSETUPMODE, 0 },
-   [TDFX_HW_TEXTUREMODE0] = { TDFX_REG_TEXTUREMODE, SST_CHIP_TMU0 },
-   [TDFX_HW_TLOD0] = { TDFX_REG_TLOD, SST_CHIP_TMU0 },
-   [TDFX_HW_TDETAIL0] = { TDFX_REG_TDETAIL, SST_CHIP_TMU0 },
-   [TDFX_HW_TCOMBINEMODE0] = { TDFX_REG_COMBINEMODE, SST_CHIP_TMU0 },
-   [TDFX_HW_TCHROMAKEY0] = { TDFX_REG_CHROMAKEY, SST_CHIP_TMU0 },
-   [TDFX_HW_TCHROMARANGE0] = { TDFX_REG_CHROMARANGE, SST_CHIP_TMU0 },
-   [TDFX_HW_TEXTUREMODE1] = { TDFX_REG_TEXTUREMODE, SST_CHIP_TMU1 },
-   [TDFX_HW_TLOD1] = { TDFX_REG_TLOD, SST_CHIP_TMU1 },
-   [TDFX_HW_TDETAIL1] = { TDFX_REG_TDETAIL, SST_CHIP_TMU1 },
-   [TDFX_HW_TCOMBINEMODE1] = { TDFX_REG_COMBINEMODE, SST_CHIP_TMU1 },
-   [TDFX_HW_TCHROMAKEY1] = { TDFX_REG_CHROMAKEY, SST_CHIP_TMU1 },
-   [TDFX_HW_TCHROMARANGE1] = { TDFX_REG_CHROMARANGE, SST_CHIP_TMU1 },
+   uint8_t addr, chip, flags;
+} reg_desc[TDFX_R_COUNT] = {
+   [TDFX_R_FBZCOLORPATH] = { TDFX_REG_FBZCOLORPATH, 0, 0 },
+   [TDFX_R_ALPHAMODE] = { TDFX_REG_ALPHAMODE, 0, 0 },
+   [TDFX_R_FBZMODE] = { TDFX_REG_FBZMODE, 0, 0 },
+   [TDFX_R_CLIPLEFTRIGHT] = { TDFX_REG_CLIPLEFTRIGHT, 0, 0 },
+   [TDFX_R_CLIPBOTTOMTOP] = { TDFX_REG_CLIPBOTTOMTOP, 0, 0 },
+   [TDFX_R_FOGCOLOR] = { TDFX_REG_FOGCOLOR, 0, 0 },
+   [TDFX_R_ZACOLOR] = { TDFX_REG_ZACOLOR, 0, 0 },
+   [TDFX_R_STIPPLE] = { TDFX_REG_STIPPLE, 0, 0 },
+   [TDFX_R_COLOR0] = { TDFX_REG_COLOR0, 0, 0 },
+   [TDFX_R_COLOR1] = { TDFX_REG_COLOR1, 0, 0 },
+   [TDFX_R_STENCILMODE] = { TDFX_REG_STENCILMODE, 0, R_NAPALM },
+   [TDFX_R_STENCILOP] = { TDFX_REG_STENCILOP, 0, R_NAPALM },
+   [TDFX_R_COLBUFFERADDR] = { TDFX_REG_COLBUFFERADDR, 0, R_RELOC },
+   [TDFX_R_COLBUFFERSTRIDE] = { TDFX_REG_COLBUFFERSTRIDE, 0, 0 },
+   [TDFX_R_AUXBUFFERADDR] = { TDFX_REG_AUXBUFFERADDR, 0, R_RELOC },
+   [TDFX_R_AUXBUFFERSTRIDE] = { TDFX_REG_AUXBUFFERSTRIDE, 0, 0 },
+   [TDFX_R_FOGMODE] = { TDFX_REG_FOGMODE, SST_CHIP_FBI, 0 },
+   [TDFX_R_RENDERMODE] = { TDFX_REG_RENDERMODE, SST_CHIP_FBI, R_NAPALM },
+   [TDFX_R_COMBINEMODE] = { TDFX_REG_COMBINEMODE, SST_CHIP_FBI, R_NAPALM },
+   TMU_REGS(SST_CHIP_TMU0),
+   TMU_REGS(SST_CHIP_TMU1),
 };
 
-#define TMU_REG(base, tmu) \
-   ((base) + (tmu) * (TDFX_HW_TEXTUREMODE1 - TDFX_HW_TEXTUREMODE0))
+static const uint8_t reloc_regs[] = {
+   TDFX_R_COLBUFFERADDR, TDFX_R_AUXBUFFERADDR,
+   TDFX_R_TMU(0, TDFX_T_TEXBASEADDR), TDFX_R_TMU(1, TDFX_T_TEXBASEADDR),
+};
 
 /* Colors are given in GR_COLORFORMAT_ABGR like the DRI driver opened Glide */
 uint32_t
@@ -143,30 +153,80 @@ emit_reg(tdfxContextPtr fx, unsigned chip, unsigned reg, uint32_t value)
    }
 }
 
+/*
+ * Writes the registers in mask, consecutive ones of a chip share a packet 4
+ * (spec 12.1.7) with a register mask relative to the first one.
+ */
 static void
-emit_reg_reloc(tdfxContextPtr fx, unsigned chip, unsigned reg,
-               struct tdfx_bo *bo, uint32_t offset, uint32_t flags)
+emit_regs(tdfxContextPtr fx, uint64_t mask)
 {
-   uint32_t *dw = hw_space(fx, 2);
+   struct tdfx_hw_state *hw = &fx->hw;
 
-   if (dw) {
-      dw[0] = pkt1_hdr(chip, reg, 1);
-      dw[1] = offset;
-      tdfx_cmdbuf_reloc(&fx->cmdbuf, &dw[1], bo, flags);
+   while (mask) {
+      const unsigned first = ffsll(mask) - 1;
+      const unsigned base = reg_desc[first].addr;
+      const unsigned chip = reg_desc[first].chip;
+      uint32_t regmask = 0, *dw;
+      unsigned r, n = 0, last = first;
+
+      for (r = first; r < TDFX_R_COUNT && reg_desc[r].chip == chip &&
+                      reg_desc[r].addr < base + TDFX_PKT4_MAX_REGS; r++) {
+         if (mask & TDFX_R_BIT(r)) {
+            regmask |= 1u << (reg_desc[r].addr - base);
+            last = r;
+            n++;
+         }
+      }
+
+      dw = hw_space(fx, 1 + n);
+      if (!dw)
+         return;
+      *dw++ = SSTCP_PKT4 | (base << SSTCP_REG_SHIFT) |
+              (chip << SSTCP_CHIP_SHIFT) | (regmask << SSTCP_PKT4_MASK_SHIFT);
+      for (r = first; r <= last; r++) {
+         if (!(mask & TDFX_R_BIT(r)))
+            continue;
+         *dw = hw->reg[r];
+         if (reg_desc[r].flags & R_RELOC)
+            tdfx_cmdbuf_reloc(&fx->cmdbuf, dw, hw->bo[r],
+                              reg_desc[r].chip & (SST_CHIP_TMU0 | SST_CHIP_TMU1) ?
+                              TDFX_SUBMIT_BO_READ : TDFX_SUBMIT_BO_WRITE);
+         dw++;
+         mask &= ~TDFX_R_BIT(r);
+      }
    }
 }
 
-static void
-emit_tracked(tdfxContextPtr fx, enum tdfx_hw_reg r, uint32_t value)
+void
+tdfx_hw_set_bo(struct tdfx_hw_state *hw, unsigned r, struct tdfx_bo *bo,
+               uint32_t offset)
 {
-   struct tdfx_hw_state *hw = &fx->hw;
-   const uint64_t bit = 1ull << r;
+   if (hw->bo[r] != bo) {
+      tdfx_bo_reference(&hw->bo[r], bo);
+      hw->dirty |= TDFX_R_BIT(r);
+      hw->bos_checked = false;
+   }
+   tdfx_hw_set(hw, r, offset);
+}
 
-   if ((hw->emitted_valid & bit) && hw->emitted[r] == value)
-      return;
-   emit_reg(fx, tracked_reg[r].chip, tracked_reg[r].reg, value);
-   hw->emitted[r] = value;
-   hw->emitted_valid |= bit;
+/*
+ * fogTable (spec 8.38): 64 fog alpha values with the difference to the next
+ * entry in 6.2 format, two entries per register.
+ */
+void
+tdfx_hw_set_fog_table(struct tdfx_hw_state *hw, const uint8_t *alpha)
+{
+   unsigned i;
+
+   for (i = 0; i < 32; i++) {
+      const uint32_t e0 = alpha[2 * i], e1 = alpha[2 * i + 1];
+      const uint32_t n = (i == 31) ? e1 : alpha[2 * i + 2];
+      const uint32_t d0 = ((e1 - e0) << 2) & 0xff;
+      const uint32_t d1 = ((n - e1) << 2) & 0xff;
+
+      hw->fog_table[i] = (e1 << 24) | (d1 << 16) | (e0 << 8) | d0;
+   }
+   hw->fog_table_dirty = true;
 }
 
 /* ================================================================
@@ -620,195 +680,6 @@ hw_ac_ext_combinemode(struct tdfx_hw_state *hw,
 }
 
 /* ================================================================
- * Frame buffer state (gglide.c, distate.c)
- */
-
-static void
-hw_alpha_blend(struct tdfx_hw_state *hw)
-{
-   uint32_t alphamode = hw->alphaMode;
-   GrAlphaBlendFnc_t alpha_sf = hw->alpha_sf, alpha_df = hw->alpha_df;
-
-   if (hw->pixel_size == 4) {
-      switch (alpha_sf) {
-      case GR_BLEND_ZERO:
-      case GR_BLEND_SRC_ALPHA:
-      case GR_BLEND_DST_ALPHA:
-      case GR_BLEND_ONE:
-      case GR_BLEND_ONE_MINUS_SRC_ALPHA:
-      case GR_BLEND_ONE_MINUS_DST_ALPHA:
-         break;
-      default:
-         alpha_sf = GR_BLEND_ONE;
-         break;
-      }
-      switch (alpha_df) {
-      case GR_BLEND_ZERO:
-      case GR_BLEND_SRC_ALPHA:
-      case GR_BLEND_DST_ALPHA:
-      case GR_BLEND_ONE:
-      case GR_BLEND_ONE_MINUS_SRC_ALPHA:
-      case GR_BLEND_ONE_MINUS_DST_ALPHA:
-         break;
-      default:
-         alpha_df = GR_BLEND_ZERO;
-         break;
-      }
-   } else {
-      if (alpha_sf != GR_BLEND_ONE && alpha_sf != GR_BLEND_ZERO)
-         alpha_sf = GR_BLEND_ONE;
-      if (alpha_df != GR_BLEND_ONE && alpha_df != GR_BLEND_ZERO)
-         alpha_df = GR_BLEND_ZERO;
-   }
-
-   if (hw->rgb_sf == GR_BLEND_ONE && hw->rgb_df == GR_BLEND_ZERO &&
-       alpha_sf == GR_BLEND_ONE && alpha_df == GR_BLEND_ZERO)
-      alphamode &= ~SST_ENALPHABLEND;
-   else
-      alphamode |= SST_ENALPHABLEND;
-
-   alphamode &= ~SST_BLENDFACT_MASK;
-   alphamode |= ((uint32_t) hw->rgb_sf << SST_RGBSRCFACT_SHIFT) |
-                ((uint32_t) hw->rgb_df << SST_RGBDSTFACT_SHIFT) |
-                ((uint32_t) alpha_sf << SST_ASRCFACT_SHIFT) |
-                ((uint32_t) alpha_df << SST_ADSTFACT_SHIFT);
-   hw->alphaMode = alphamode;
-}
-
-static void
-hw_alpha_test(struct tdfx_hw_state *hw)
-{
-   uint32_t alphamode = hw->alphaMode;
-
-   alphamode &= ~(SST_ALPHAFUNC | SST_ENALPHAFUNC | SST_ALPHAREF);
-   if (hw->alpha_fnc != GR_CMP_ALWAYS)
-      alphamode |= (hw->alpha_fnc << SST_ALPHAFUNC_SHIFT) | SST_ENALPHAFUNC;
-   alphamode |= (uint32_t) hw->alpha_ref << SST_ALPHAREF_SHIFT;
-   hw->alphaMode = alphamode;
-}
-
-static void
-hw_fbzmode(struct tdfx_hw_state *hw)
-{
-   uint32_t fbzMode = hw->fbzMode;
-
-   fbzMode &= ~(SST_ENCHROMAKEY | SST_ZFUNC | SST_ENDEPTHBUFFER | SST_WBUFFER |
-                SST_ENZBIAS | SST_ZCOMPARE_TO_ZACOLOR | SST_DEPTH_FLOAT_SEL |
-                SST_ENDITHER | SST_DITHER2x2 | SST_ENDITHERSUBTRACT |
-                SST_ENSTIPPLE | SST_ENSTIPPLEPATTERN |
-                SST_RGBWRMASK | SST_ZAWRMASK | SST_ENALPHABUFFER);
-   fbzMode |= SST_ENRECTCLIP;
-
-   fbzMode |= hw->depth_fnc << SST_ZFUNC_SHIFT;
-
-   switch (hw->depth_mode) {
-   case GR_DEPTHBUFFER_ZBUFFER:
-      fbzMode |= SST_ENDEPTHBUFFER | SST_ENZBIAS;
-      break;
-   case GR_DEPTHBUFFER_WBUFFER:
-      fbzMode |= SST_ENDEPTHBUFFER | SST_WBUFFER | SST_ENZBIAS;
-      break;
-   case GR_DEPTHBUFFER_ZBUFFER_COMPARE_TO_BIAS:
-      fbzMode |= SST_ENDEPTHBUFFER | SST_ZCOMPARE_TO_ZACOLOR;
-      break;
-   case GR_DEPTHBUFFER_WBUFFER_COMPARE_TO_BIAS:
-      fbzMode |= SST_ENDEPTHBUFFER | SST_WBUFFER | SST_ZCOMPARE_TO_ZACOLOR;
-      break;
-   }
-
-   if (hw->dither != GR_DITHER_DISABLE && hw->pixel_size != 4)
-      fbzMode |= SST_ENDITHER | SST_DITHER2x2 | SST_ENDITHERSUBTRACT;
-
-   if (hw->stipple_mode == GR_STIPPLE_PATTERN)
-      fbzMode |= SST_ENSTIPPLE | SST_ENSTIPPLEPATTERN;
-   else if (hw->stipple_mode == GR_STIPPLE_ROTATE)
-      fbzMode |= SST_ENSTIPPLE;
-
-   /* The alpha mask is ignored while depth writes are enabled */
-   if (hw->color_mask_rgb)
-      fbzMode |= SST_RGBWRMASK;
-   if (hw->depth_mask) {
-      if (hw->aux.bo)
-         fbzMode |= SST_ZAWRMASK;
-   } else if (hw->color_mask_a && hw->aux.bo) {
-      fbzMode |= SST_ENALPHABUFFER | SST_ZAWRMASK;
-   }
-
-   /* Without an aux buffer nothing may access it */
-   if (!hw->aux.bo)
-      fbzMode &= ~(SST_ENDEPTHBUFFER | SST_ENALPHABUFFER | SST_ZAWRMASK);
-
-   hw->fbzMode = fbzMode;
-}
-
-static void
-hw_clip(tdfxContextPtr fx)
-{
-   struct tdfx_hw_state *hw = &fx->hw;
-   uint32_t minx = hw->clip_minx, miny = hw->clip_miny;
-   uint32_t maxx = hw->clip_maxx, maxy = hw->clip_maxy;
-   uint32_t w = fx->width > 0 ? fx->width : 0;
-   uint32_t h = fx->height > 0 ? fx->height : 0;
-
-   if (minx > maxx) {
-      uint32_t t = minx;
-      minx = maxx;
-      maxx = t;
-   }
-   if (miny > maxy) {
-      uint32_t t = miny;
-      miny = maxy;
-      maxy = t;
-   }
-   /* windowed rendering clips to the buffer size */
-   maxx = MIN2(maxx, w);
-   maxy = MIN2(maxy, h);
-   minx = MIN2(minx, maxx);
-   miny = MIN2(miny, maxy);
-
-   hw->clipLeftRight = (minx << SST_CLIPLEFT_SHIFT) | maxx;
-   hw->clipBottomTop = (miny << SST_CLIPBOTTOM_SHIFT) | maxy;
-}
-
-static void
-hw_fogmode(struct tdfx_hw_state *hw)
-{
-   uint32_t fogmode = hw->fogMode;
-
-   fogmode &= ~(SST_ENFOGGING | SST_FOGADD | SST_FOGMULT | SST_FOG_Z |
-                SST_FOG_CONSTANT);
-
-   switch (hw->fog_mode & 0xff) {
-   case GR_FOG_WITH_TABLE_ON_FOGCOORD_EXT:
-   case GR_FOG_WITH_TABLE_ON_W:
-      fogmode |= SST_ENFOGGING;
-      break;
-   case GR_FOG_WITH_ITERATED_Z:
-      fogmode |= SST_ENFOGGING | SST_FOG_Z;
-      break;
-   }
-   if (hw->fog_mode & GR_FOG_MULT2)
-      fogmode |= SST_FOGMULT;
-   if (hw->fog_mode & GR_FOG_ADD2)
-      fogmode |= SST_FOGADD;
-   fogmode |= SST_FOG_DITHER | SST_FOG_ZONES;
-
-   if (hw->napalm) {
-      fogmode &= ~(SST_RGB_BLEND_REVERSE | SST_RGB_BLEND_SUB |
-                   SST_A_BLEND_REVERSE | SST_A_BLEND_SUB);
-      if (hw->rgb_op == GR_BLEND_OP_SUB)
-         fogmode |= SST_RGB_BLEND_SUB;
-      else if (hw->rgb_op == GR_BLEND_OP_REVSUB)
-         fogmode |= SST_RGB_BLEND_REVERSE | SST_RGB_BLEND_SUB;
-      if (hw->alpha_op == GR_BLEND_OP_SUB)
-         fogmode |= SST_A_BLEND_SUB;
-      else if (hw->alpha_op == GR_BLEND_OP_REVSUB)
-         fogmode |= SST_A_BLEND_REVERSE | SST_A_BLEND_SUB;
-   }
-   hw->fogMode = fogmode;
-}
-
-/* ================================================================
  * Texture units (gtex.c, distate.c)
  */
 
@@ -890,109 +761,7 @@ hw_tmu_null_source(uint32_t *mode, uint32_t *lod, int32_t *base)
  */
 
 static void
-hw_compute(tdfxContextPtr fx)
-{
-   struct tdfx_hw_state *hw = &fx->hw;
-   bool alpha_test_opt;
-   unsigned t;
-
-   /* fbzColorPath */
-   if (hw->combine_ext) {
-      hw_ac_ext_fbzcolorpath(hw, &hw->acx);
-      hw->fbzColorPath &= ~SST_LOCALSELECT_OVERRIDE_WITH_ATEX;
-      hw_cc_ext_fbzcolorpath(hw, &hw->ccx);
-   } else {
-      hw->combineMode &= ~(SST_CM_CC_MASK | SST_CM_CCA_MASK |
-                           SST_CM_USE_COMBINE_MODE);
-      hw_alpha_combine(hw, &hw->ac);
-      hw->fbzColorPath &= ~SST_LOCALSELECT_OVERRIDE_WITH_ATEX;
-      hw_color_combine(hw, &hw->cc);
-   }
-
-   /* alphaMode, with alpha test rejecting invisible blended fragments */
-   alpha_test_opt = hw->rgb_sf == GR_BLEND_SRC_ALPHA &&
-                    hw->rgb_df == GR_BLEND_ONE_MINUS_SRC_ALPHA &&
-                    hw->rgb_op == GR_BLEND_OP_ADD && !hw->depth_mask &&
-                    (hw->stencil_wmask == 0 || !hw->stencil_enable);
-   hw_alpha_blend(hw);
-   hw_alpha_test(hw);
-   if (alpha_test_opt && !(hw->alphaMode & SST_ENALPHAFUNC)) {
-      hw->alphaMode &= ~(SST_ALPHAFUNC | SST_ENALPHAFUNC | SST_ALPHAREF);
-      hw->alphaMode |= SST_ENALPHAFUNC | SST_ALPHAFUNC_GT;
-   }
-
-   hw_fbzmode(hw);
-   hw_clip(fx);
-   hw->fogColor = tdfx_swizzle_color(hw->fog_color);
-   hw->zaColor = (hw->zaColor & ~SST_ZACOLOR_DEPTH) |
-                 ((uint32_t) hw->depth_bias & SST_ZACOLOR_DEPTH);
-
-   if (hw->napalm) {
-      if (hw->stencil_enable)
-         hw->stencilMode = ((uint32_t) hw->stencil_fnc << SST_STENCIL_FUNC_SHIFT) |
-                           ((uint32_t) hw->stencil_ref << SST_STENCIL_REF_SHIFT) |
-                           ((uint32_t) hw->stencil_mask << SST_STENCIL_MASK_SHIFT) |
-                           ((uint32_t) hw->stencil_wmask << SST_STENCIL_WMASK_SHIFT) |
-                           SST_STENCIL_ENABLE;
-      else
-         hw->stencilMode = 0;
-      hw->stencilOp = (hw->stencil_fail << SST_STENCIL_SFAIL_OP_SHIFT) |
-                      (hw->stencil_zfail << SST_STENCIL_ZFAIL_OP_SHIFT) |
-                      (hw->stencil_zpass << SST_STENCIL_ZPASS_OP_SHIFT);
-
-      if (hw->combine_ext) {
-         const struct tdfx_combine_ext_args *c = &hw->ccx, *a = &hw->acx;
-
-         hw_cc_ext_combinemode(hw, c);
-         hw_ac_ext_combinemode(hw, a);
-         hw->cc_requires_it_rgb = c->a == GR_CMBX_ITRGB ||
-                                  c->b == GR_CMBX_ITRGB ||
-                                  c->c == GR_CMBX_ITRGB ||
-                                  c->d == GR_CMBX_ITRGB;
-         hw->ac_requires_it_alpha = c->a == GR_CMBX_ITALPHA ||
-                                    c->b == GR_CMBX_ITALPHA ||
-                                    c->c == GR_CMBX_ITALPHA ||
-                                    a->a == GR_CMBX_ITALPHA ||
-                                    a->b == GR_CMBX_ITALPHA ||
-                                    a->c == GR_CMBX_ITALPHA ||
-                                    a->d == GR_CMBX_ITALPHA;
-      }
-
-      hw->renderMode &= ~SST_RM_RGBA_WMASK;
-      if (hw->color_mask_ext[0])
-         hw->renderMode |= SST_RM_RED_WMASK;
-      if (hw->color_mask_ext[1])
-         hw->renderMode |= SST_RM_GREEN_WMASK;
-      if (hw->color_mask_ext[2])
-         hw->renderMode |= SST_RM_BLUE_WMASK;
-      if (hw->color_mask_ext[3])
-         hw->renderMode |= SST_RM_ALPHA_WMASK;
-   }
-
-   hw->color0 = hw->color1 = tdfx_swizzle_color(hw->constant_color);
-   hw_fogmode(hw);
-
-   hw->tmuMask = hw->tmuMaskShadow;
-   for (t = hw->num_tmus; t < 2; t++)
-      hw->tmuMask &= ~TDFX_TMU_MASK(t);
-
-}
-
-static void
-emit_buffer(tdfxContextPtr fx, unsigned reg, enum tdfx_hw_reg stride_reg,
-            const struct tdfx_hw_buffer *buf, struct tdfx_bo **emitted)
-{
-   if (!buf->bo)
-      return;
-   if (*emitted != buf->bo) {
-      emit_reg_reloc(fx, 0, reg, buf->bo, 0, TDFX_SUBMIT_BO_WRITE);
-      *emitted = buf->bo;
-   }
-   emit_tracked(fx, stride_reg, buf->pitch);
-}
-
-static void
-emit_tmu(tdfxContextPtr fx, unsigned t, bool required)
+hw_compute_tmu(tdfxContextPtr fx, unsigned t, bool required)
 {
    struct tdfx_hw_state *hw = &fx->hw;
    struct tdfx_hw_tmu *tmu = &hw->tmu[t];
@@ -1009,73 +778,52 @@ emit_tmu(tdfxContextPtr fx, unsigned t, bool required)
       bo = hw->null_tex;
    }
 
-   emit_tracked(fx, TMU_REG(TDFX_HW_TEXTUREMODE0, t), mode);
-   emit_tracked(fx, TMU_REG(TDFX_HW_TLOD0, t), lod);
-   emit_tracked(fx, TMU_REG(TDFX_HW_TDETAIL0, t), tmu->tDetail);
-   if (bo && (hw->emitted_tex[t] != bo || hw->emitted_tex_base[t] != base)) {
-      emit_reg_reloc(fx, TDFX_TMU_MASK(t) << 1, TDFX_REG_TEXBASEADDR, bo,
-                     (uint32_t) base, TDFX_SUBMIT_BO_READ);
-      hw->emitted_tex[t] = bo;
-      hw->emitted_tex_base[t] = base;
-   }
+   tdfx_hw_set(hw, TDFX_R_TMU(t, TDFX_T_TEXTUREMODE), mode);
+   tdfx_hw_set(hw, TDFX_R_TMU(t, TDFX_T_TLOD), lod);
+   tdfx_hw_set(hw, TDFX_R_TMU(t, TDFX_T_TDETAIL), tmu->tDetail);
+   tdfx_hw_set_bo(hw, TDFX_R_TMU(t, TDFX_T_TEXBASEADDR), bo, (uint32_t) base);
 
    if (hw->napalm) {
-      uint32_t key = 0, range = 0;
+      uint32_t key = 0;
 
-      emit_tracked(fx, TMU_REG(TDFX_HW_TCOMBINEMODE0, t), tmu->combineMode);
+      tdfx_hw_set(hw, TDFX_R_TMU(t, TDFX_T_COMBINEMODE), tmu->combineMode);
       if (tmu->combineMode & SST_CM_DISABLE_CHROMA_SUBSTITUTION)
-         key = range = tmu->color;
-      emit_tracked(fx, TMU_REG(TDFX_HW_TCHROMAKEY0, t), key);
-      emit_tracked(fx, TMU_REG(TDFX_HW_TCHROMARANGE0, t), range);
+         key = tmu->color;
+      tdfx_hw_set(hw, TDFX_R_TMU(t, TDFX_T_CHROMAKEY), key);
+      tdfx_hw_set(hw, TDFX_R_TMU(t, TDFX_T_CHROMARANGE), key);
    }
 }
 
 static void
-hw_emit(tdfxContextPtr fx)
+hw_compute(tdfxContextPtr fx)
 {
    struct tdfx_hw_state *hw = &fx->hw;
+   const uint32_t color = tdfx_swizzle_color(hw->constant_color);
    bool required;
-   unsigned t, i;
+   unsigned t;
 
-   /* nopCMD on transitions into and out of texturing */
-   if ((hw->emitted_valid & (1ull << TDFX_HW_FBZCOLORPATH)) &&
-       ((hw->emitted[TDFX_HW_FBZCOLORPATH] ^ hw->fbzColorPath) &
-        SST_ENTEXTUREMAP))
-      emit_reg(fx, 0, TDFX_REG_NOPCMD, 0);
-
-   emit_buffer(fx, TDFX_REG_COLBUFFERADDR, TDFX_HW_COLBUFFERSTRIDE, &hw->col,
-               &hw->emitted_col);
-   emit_buffer(fx, TDFX_REG_AUXBUFFERADDR, TDFX_HW_AUXBUFFERSTRIDE, &hw->aux,
-               &hw->emitted_aux);
-
-   emit_tracked(fx, TDFX_HW_FBZCOLORPATH, hw->fbzColorPath);
-   emit_tracked(fx, TDFX_HW_ALPHAMODE, hw->alphaMode);
-   emit_tracked(fx, TDFX_HW_FBZMODE, hw->fbzMode);
-   emit_tracked(fx, TDFX_HW_CLIPLEFTRIGHT, hw->clipLeftRight);
-   emit_tracked(fx, TDFX_HW_CLIPBOTTOMTOP, hw->clipBottomTop);
-   emit_tracked(fx, TDFX_HW_FOGCOLOR, hw->fogColor);
-   emit_tracked(fx, TDFX_HW_ZACOLOR, hw->zaColor);
-   if (hw->napalm) {
-      emit_tracked(fx, TDFX_HW_STENCILMODE, hw->stencilMode);
-      emit_tracked(fx, TDFX_HW_STENCILOP, hw->stencilOp);
-      emit_tracked(fx, TDFX_HW_COMBINEMODE, hw->combineMode);
-      emit_tracked(fx, TDFX_HW_RENDERMODE, hw->renderMode);
+   if (hw->combine_ext) {
+      hw_ac_ext_fbzcolorpath(hw, &hw->acx);
+      hw->fbzColorPath &= ~SST_LOCALSELECT_OVERRIDE_WITH_ATEX;
+      hw_cc_ext_fbzcolorpath(hw, &hw->ccx);
+      hw_cc_ext_combinemode(hw, &hw->ccx);
+      hw_ac_ext_combinemode(hw, &hw->acx);
+   } else {
+      hw->combineMode &= ~(SST_CM_CC_MASK | SST_CM_CCA_MASK |
+                           SST_CM_USE_COMBINE_MODE);
+      hw_alpha_combine(hw, &hw->ac);
+      hw->fbzColorPath &= ~SST_LOCALSELECT_OVERRIDE_WITH_ATEX;
+      hw_color_combine(hw, &hw->cc);
    }
-   emit_tracked(fx, TDFX_HW_STIPPLE, hw->stipple);
-   emit_tracked(fx, TDFX_HW_COLOR0, hw->color0);
-   emit_tracked(fx, TDFX_HW_COLOR1, hw->color1);
-   emit_tracked(fx, TDFX_HW_FOGMODE, hw->fogMode);
+   tdfx_hw_set(hw, TDFX_R_FBZCOLORPATH, hw->fbzColorPath | SST_PARMADJUST);
+   if (hw->napalm)
+      tdfx_hw_set(hw, TDFX_R_COMBINEMODE, hw->combineMode);
+   tdfx_hw_set(hw, TDFX_R_COLOR0, color);
+   tdfx_hw_set(hw, TDFX_R_COLOR1, color);
 
-   if ((hw->fogMode & SST_ENFOGGING) && !hw->fogtable_valid) {
-      uint32_t *dw = hw_space(fx, 1 + 32);
-
-      if (dw) {
-         dw[0] = pkt1_hdr(0, TDFX_REG_FOGTABLE, 32);
-         for (i = 0; i < 32; i++)
-            dw[1 + i] = hw->fog_table[i];
-         hw->fogtable_valid = true;
-      }
-   }
+   hw->tmuMask = hw->tmuMaskShadow;
+   for (t = hw->num_tmus; t < 2; t++)
+      hw->tmuMask &= ~TDFX_TMU_MASK(t);
 
    /* downstream units decide whether the upstream one is in use */
    required = hw->cc_requires_texture || hw->ac_requires_texture;
@@ -1083,7 +831,48 @@ hw_emit(tdfxContextPtr fx)
       if (t > 0)
          required = required && (hw->tmu[t - 1].tcc_requires_prev_texture ||
                                  hw->tmu[t - 1].tac_requires_prev_texture);
-      emit_tmu(fx, t, required);
+      hw_compute_tmu(fx, t, required);
+   }
+}
+
+/* Writes the changed registers before the next primitive */
+static void
+hw_emit(tdfxContextPtr fx)
+{
+   struct tdfx_hw_state *hw = &fx->hw;
+   const uint32_t fbzcp = hw->reg[TDFX_R_FBZCOLORPATH];
+   uint64_t mask = hw->dirty & hw->present;
+   unsigned i;
+
+   /* texture units are idle without texture mapping */
+   if (!(fbzcp & SST_ENTEXTUREMAP))
+      mask &= ~hw->texture_regs;
+
+   /* buffers unbound while rendering falls back to software */
+   for (i = 0; i < ARRAY_SIZE(reloc_regs); i++)
+      if (!hw->bo[reloc_regs[i]])
+         mask &= ~TDFX_R_BIT(reloc_regs[i]);
+
+   /* a nop flushes the pipeline on transitions of texture mapping */
+   if ((mask & TDFX_R_BIT(TDFX_R_FBZCOLORPATH)) && hw->fbzcp_emitted &&
+       ((hw->fbzcp_last ^ fbzcp) & SST_ENTEXTUREMAP))
+      emit_reg(fx, 0, TDFX_REG_NOPCMD, 0);
+   if (mask & TDFX_R_BIT(TDFX_R_FBZCOLORPATH)) {
+      hw->fbzcp_last = fbzcp;
+      hw->fbzcp_emitted = true;
+   }
+
+   emit_regs(fx, mask);
+   hw->dirty &= ~mask;
+
+   if ((hw->reg[TDFX_R_FOGMODE] & SST_ENFOGGING) && hw->fog_table_dirty) {
+      uint32_t *dw = hw_space(fx, 1 + 32);
+
+      if (dw) {
+         dw[0] = pkt1_hdr(0, TDFX_REG_FOGTABLE, 32);
+         memcpy(dw + 1, hw->fog_table, sizeof(hw->fog_table));
+         hw->fog_table_dirty = false;
+      }
    }
 }
 
@@ -1092,24 +881,32 @@ static void
 hw_prepare(tdfxContextPtr fx, unsigned ndw)
 {
    struct tdfx_hw_state *hw = &fx->hw;
-   struct tdfx_bo *bos[5] = {
-      hw->col.bo, hw->aux.bo, hw->tmu[0].bo, hw->tmu[1].bo, hw->null_tex
-   };
-   const uint64_t limit = fx->fxScreen->vram_size * TDFX_BATCH_VRAM_PERCENT / 100;
-
-   if (!tdfx_cmdbuf_reserve(&fx->cmdbuf, ndw + TDFX_GLIDE_STATE_DW) ||
-       fx->cmdbuf.bo_size + tdfx_cmdbuf_extra_size(&fx->cmdbuf, bos, 5) > limit)
-      tdfxFlushCmdBuf(fx);
 
    if (hw->invalid) {
       hw_compute(fx);
       hw->invalid = false;
-      hw->dirty = true;
    }
-   if (hw->dirty) {
+
+   /* a batch references at most a share of the video memory */
+   if (!hw->bos_checked) {
+      struct tdfx_bo *bos[ARRAY_SIZE(reloc_regs)];
+      const uint64_t limit = fx->fxScreen->vram_size *
+                             TDFX_BATCH_VRAM_PERCENT / 100;
+      unsigned i;
+
+      for (i = 0; i < ARRAY_SIZE(reloc_regs); i++)
+         bos[i] = hw->bo[reloc_regs[i]];
+      if (fx->cmdbuf.bo_size +
+          tdfx_cmdbuf_extra_size(&fx->cmdbuf, bos, ARRAY_SIZE(bos)) > limit)
+         tdfxFlushCmdBuf(fx);
+      hw->bos_checked = true;
+   }
+
+   if (!tdfx_cmdbuf_reserve(&fx->cmdbuf, ndw + TDFX_STATE_DW))
+      tdfxFlushCmdBuf(fx);
+
+   if (hw->dirty)
       hw_emit(fx);
-      hw->dirty = false;
-   }
 }
 
 void
@@ -1117,65 +914,43 @@ tdfx_hw_lost_context(tdfxContextPtr fx)
 {
    struct tdfx_hw_state *hw = &fx->hw;
 
-   hw->emitted_valid = 0;
-   hw->fogtable_valid = false;
-   hw->emitted_col = hw->emitted_aux = NULL;
-   hw->emitted_tex[0] = hw->emitted_tex[1] = NULL;
+   hw->dirty = hw->present;
+   hw->bos_checked = false;
+   hw->fog_table_dirty = true;
+   hw->fbzcp_emitted = false;
    hw->tri_pkt = -1;
-   hw->dirty = true;
-}
-
-void
-tdfx_hw_set_buffers(tdfxContextPtr fx, struct tdfx_bo *col, uint32_t col_pitch,
-                    uint32_t col_cpp, struct tdfx_bo *aux, uint32_t aux_pitch,
-                    uint32_t aux_cpp)
-{
-   struct tdfx_hw_state *hw = &fx->hw;
-
-   if (hw->col.bo != col)
-      hw->emitted_col = NULL;
-   if (hw->aux.bo != aux)
-      hw->emitted_aux = NULL;
-   tdfx_bo_reference(&hw->col.bo, col);
-   tdfx_bo_reference(&hw->aux.bo, aux);
-   hw->col.pitch = col_pitch;
-   hw->col.cpp = col_cpp;
-   hw->aux.pitch = aux_pitch;
-   hw->aux.cpp = aux_cpp;
-   hw->pixel_size = col_cpp == 4 ? 4 : 2;
-   hw->renderMode = (hw->renderMode & ~0x3) |
-                    (hw->pixel_size == 4 ? SST_RM_32BPP : SST_RM_16BPP);
-   hw->invalid = true;
 }
 
 void
 tdfx_hw_init(tdfxContextPtr fx, unsigned num_tmus, bool napalm)
 {
    struct tdfx_hw_state *hw = &fx->hw;
-   unsigned t;
+   unsigned t, r;
 
    memset(hw, 0, sizeof(*hw));
    hw->num_tmus = MIN2(num_tmus, 2);
    hw->napalm = napalm;
-   hw->pixel_size = 2;
+   hw->cull = TDFX_CULL_NONE;
 
-   /* grSstWinOpen and grGlideInit defaults */
-   hw->rgb_sf = hw->alpha_sf = GR_BLEND_ONE;
-   hw->rgb_df = hw->alpha_df = GR_BLEND_ZERO;
-   hw->alpha_fnc = GR_CMP_ALWAYS;
+   for (r = 0; r < TDFX_R_COUNT; r++) {
+      if ((reg_desc[r].flags & R_NAPALM) && !napalm)
+         continue;
+      if (r >= TDFX_R_TMU(hw->num_tmus, 0))
+         continue;
+      hw->present |= TDFX_R_BIT(r);
+      if (reg_desc[r].flags & R_TEXTURE)
+         hw->texture_regs |= TDFX_R_BIT(r);
+   }
+
+   hw->reg[TDFX_R_FBZMODE] = SST_ENRECTCLIP;
+   hw->reg[TDFX_R_FOGMODE] = SST_FOG_DITHER | SST_FOG_ZONES;
+
+   /* Glide initial combine state */
    hw->cc.function = GR_COMBINE_FUNCTION_SCALE_OTHER;
    hw->cc.factor = GR_COMBINE_FACTOR_ONE;
    hw->cc.local = GR_COMBINE_LOCAL_ITERATED;
    hw->cc.other = GR_COMBINE_OTHER_ITERATED;
    hw->ac = hw->cc;
-   hw->depth_fnc = GR_CMP_LESS;
-   hw->color_mask_rgb = FXTRUE;
-   for (t = 0; t < 4; t++)
-      hw->color_mask_ext[t] = FXTRUE;
-   hw->stencil_fnc = GR_CMP_ALWAYS;
-   hw->stencil_mask = hw->stencil_wmask = 0xff;
-   hw->fbzMode = SST_ENRECTCLIP;
-   hw->fogMode = SST_FOG_DITHER | SST_FOG_ZONES;
 
    for (t = 0; t < 2; t++) {
       struct tdfx_hw_tmu *tmu = &hw->tmu[t];
@@ -1196,57 +971,18 @@ void
 tdfx_hw_fini(tdfxContextPtr fx)
 {
    struct tdfx_hw_state *hw = &fx->hw;
+   unsigned r;
 
-   tdfx_bo_reference(&hw->col.bo, NULL);
-   tdfx_bo_reference(&hw->aux.bo, NULL);
+   for (r = 0; r < TDFX_R_COUNT; r++)
+      tdfx_bo_reference(&hw->bo[r], NULL);
    tdfx_bo_reference(&hw->tmu[0].bo, NULL);
    tdfx_bo_reference(&hw->tmu[1].bo, NULL);
    tdfx_bo_reference(&hw->null_tex, NULL);
 }
 
 /* ================================================================
- * State entry points
+ * Combine entry points
  */
-
-void
-tdfx_grAlphaBlendFunction(tdfxContextPtr fx, GrAlphaBlendFnc_t rgb_sf,
-                          GrAlphaBlendFnc_t rgb_df, GrAlphaBlendFnc_t alpha_sf,
-                          GrAlphaBlendFnc_t alpha_df)
-{
-   struct tdfx_hw_state *hw = &fx->hw;
-
-   hw->rgb_sf = rgb_sf;
-   hw->rgb_df = rgb_df;
-   hw->alpha_sf = alpha_sf;
-   hw->alpha_df = alpha_df;
-   hw->invalid = true;
-}
-
-void
-tdfx_grAlphaBlendFunctionExt(tdfxContextPtr fx, GrAlphaBlendFnc_t rgb_sf,
-                             GrAlphaBlendFnc_t rgb_df, GrAlphaBlendOp_t rgb_op,
-                             GrAlphaBlendFnc_t alpha_sf,
-                             GrAlphaBlendFnc_t alpha_df,
-                             GrAlphaBlendOp_t alpha_op)
-{
-   tdfx_grAlphaBlendFunction(fx, rgb_sf, rgb_df, alpha_sf, alpha_df);
-   fx->hw.rgb_op = rgb_op;
-   fx->hw.alpha_op = alpha_op;
-}
-
-void
-tdfx_grAlphaTestFunction(tdfxContextPtr fx, GrCmpFnc_t fnc)
-{
-   fx->hw.alpha_fnc = fnc;
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grAlphaTestReferenceValue(tdfxContextPtr fx, GrAlpha_t value)
-{
-   fx->hw.alpha_ref = value;
-   fx->hw.invalid = true;
-}
 
 void
 tdfx_grAlphaCombine(tdfxContextPtr fx, GrCombineFunction_t function,
@@ -1328,177 +1064,6 @@ tdfx_grConstantColorValue(tdfxContextPtr fx, GrColor_t color)
 {
    fx->hw.constant_color = color;
    fx->hw.invalid = true;
-}
-
-void
-tdfx_grDepthBufferMode(tdfxContextPtr fx, GrDepthBufferMode_t mode)
-{
-   fx->hw.depth_mode = mode;
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grDepthBufferFunction(tdfxContextPtr fx, GrCmpFnc_t fnc)
-{
-   fx->hw.depth_fnc = fnc;
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grDepthMask(tdfxContextPtr fx, FxBool mask)
-{
-   fx->hw.depth_mask = mask;
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grDepthBiasLevel(tdfxContextPtr fx, FxI32 level)
-{
-   fx->hw.depth_bias = level;
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grColorMask(tdfxContextPtr fx, FxBool rgb, FxBool a)
-{
-   fx->hw.color_mask_rgb = rgb;
-   fx->hw.color_mask_a = a;
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grColorMaskExt(tdfxContextPtr fx, FxBool r, FxBool g, FxBool b, FxBool a)
-{
-   struct tdfx_hw_state *hw = &fx->hw;
-
-   hw->color_mask_ext[0] = r;
-   hw->color_mask_ext[1] = g;
-   hw->color_mask_ext[2] = b;
-   hw->color_mask_ext[3] = a;
-   /* grColorMaskExt also sets the legacy masks */
-   hw->color_mask_rgb = r || g || b;
-   hw->color_mask_a = a;
-   hw->invalid = true;
-}
-
-void
-tdfx_grDitherMode(tdfxContextPtr fx, GrDitherMode_t mode)
-{
-   fx->hw.dither = mode;
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grStippleMode(tdfxContextPtr fx, GrStippleMode_t mode)
-{
-   fx->hw.stipple_mode = mode;
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grStipplePattern(tdfxContextPtr fx, GrStipplePattern_t stipple)
-{
-   fx->hw.stipple = stipple;
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grFogMode(tdfxContextPtr fx, GrFogMode_t mode)
-{
-   fx->hw.fog_mode = mode;
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grFogColorValue(tdfxContextPtr fx, GrColor_t color)
-{
-   fx->hw.fog_color = color;
-   fx->hw.invalid = true;
-}
-
-/* 64 entries with deltas in .2 format, two per register */
-void
-tdfx_grFogTable(tdfxContextPtr fx, const GrFog_t *table)
-{
-   struct tdfx_hw_state *hw = &fx->hw;
-   unsigned i;
-
-   for (i = 0; i < 32; i++) {
-      const uint32_t e0 = table[2 * i], e1 = table[2 * i + 1];
-      const uint32_t n = (i == 31) ? e1 : table[2 * i + 2];
-      const uint32_t d0 = ((e1 - e0) << 2) & 0xff;
-      const uint32_t d1 = ((n - e1) << 2) & 0xff;
-
-      hw->fog_table[i] = (e1 << 24) | (d1 << 16) | (e0 << 8) | d0;
-   }
-   hw->fogtable_valid = false;
-   hw->invalid = true;
-}
-
-void
-tdfx_grClipWindow(tdfxContextPtr fx, FxU32 minx, FxU32 miny, FxU32 maxx,
-                  FxU32 maxy)
-{
-   struct tdfx_hw_state *hw = &fx->hw;
-
-   hw->clip_minx = minx;
-   hw->clip_miny = miny;
-   hw->clip_maxx = maxx;
-   hw->clip_maxy = maxy;
-   hw->invalid = true;
-}
-
-void
-tdfx_grCullMode(tdfxContextPtr fx, GrCullMode_t mode)
-{
-   fx->hw.cull_mode = mode;
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grStencilFunc(tdfxContextPtr fx, GrCmpFnc_t fnc, GrStencil_t ref,
-                   GrStencil_t mask)
-{
-   fx->hw.stencil_fnc = fnc;
-   fx->hw.stencil_ref = ref;
-   fx->hw.stencil_mask = mask;
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grStencilMask(tdfxContextPtr fx, GrStencil_t mask)
-{
-   fx->hw.stencil_wmask = mask;
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grStencilOp(tdfxContextPtr fx, GrStencilOp_t fail, GrStencilOp_t zfail,
-                 GrStencilOp_t zpass)
-{
-   fx->hw.stencil_fail = fail;
-   fx->hw.stencil_zfail = zfail;
-   fx->hw.stencil_zpass = zpass;
-   fx->hw.invalid = true;
-}
-
-/* Antialiased primitives (GR_AA_ORDERED) are not provided. */
-void
-tdfx_grEnable(tdfxContextPtr fx, GrEnableMode_t mode)
-{
-   if (mode == GR_STENCIL_MODE_EXT) {
-      fx->hw.stencil_enable = true;
-      fx->hw.invalid = true;
-   }
-}
-
-void
-tdfx_grDisable(tdfxContextPtr fx, GrEnableMode_t mode)
-{
-   if (mode == GR_STENCIL_MODE_EXT) {
-      fx->hw.stencil_enable = false;
-      fx->hw.invalid = true;
-   }
 }
 
 /* ================================================================
@@ -2149,14 +1714,18 @@ pkt3_hdr(tdfxContextPtr fx, uint32_t cmd, unsigned n, uint32_t smode)
           (n << SSTCP_PKT3_NUMVERTEX_SHIFT);
 }
 
-/* Culling of strips and fans by the setup unit */
+/* Culling of strips and fans by the setup unit (spec 8.50) */
 static inline uint32_t
 cull_smode(const struct tdfx_hw_state *hw)
 {
-   if (hw->cull_mode == GR_CULL_DISABLE)
+   switch (hw->cull) {
+   case TDFX_CULL_POSITIVE:
+      return SST_SMODE_CULL_ENABLE;
+   case TDFX_CULL_NEGATIVE:
+      return SST_SMODE_CULL_ENABLE | SST_SMODE_CULL_NEGATIVE;
+   default:
       return SST_SMODE_PINGPONG_DISABLE;
-   return SST_SMODE_CULL_ENABLE |
-          (hw->cull_mode == GR_CULL_NEGATIVE ? SST_SMODE_CULL_NEGATIVE : 0);
+   }
 }
 
 static inline uint32_t *
@@ -2207,9 +1776,9 @@ tri_culled(const struct tdfx_hw_state *hw, const tdfxVertex *a,
 
    if (area == 0.0f || area != area)
       return true;
-   if (hw->cull_mode == GR_CULL_NEGATIVE)
+   if (hw->cull == TDFX_CULL_NEGATIVE)
       return area < 0.0f;
-   if (hw->cull_mode == GR_CULL_POSITIVE)
+   if (hw->cull == TDFX_CULL_POSITIVE)
       return area > 0.0f;
    return false;
 }
@@ -2429,75 +1998,39 @@ tdfx_hw_fill(tdfxContextPtr fx, struct tdfx_bo *bo, uint32_t pitch,
              uint32_t cpp, uint32_t color, uint32_t wmask)
 {
    struct tdfx_hw_state *hw = &fx->hw;
+   const unsigned ndw = hw->napalm ? 13 : 9;
+   uint32_t *dw;
+   unsigned n = 0;
 
-   hw_prepare(fx, 16);
-   emit_reg_reloc(fx, 0, TDFX_REG_COLBUFFERADDR, bo, 0, TDFX_SUBMIT_BO_WRITE);
-   hw->emitted_col = bo;
-   emit_tracked(fx, TDFX_HW_COLBUFFERSTRIDE, pitch);
-   emit_tracked(fx, TDFX_HW_FBZMODE, SST_ENRECTCLIP | SST_RGBWRMASK);
-   emit_tracked(fx, TDFX_HW_COLOR1, color);
+   hw_prepare(fx, ndw);
+   dw = hw_space(fx, ndw);
+   if (!dw)
+      return;
+
+   dw[n++] = SSTCP_PKT4 | (TDFX_REG_COLBUFFERADDR << SSTCP_REG_SHIFT) |
+             (0x3 << SSTCP_PKT4_MASK_SHIFT);
+   dw[n] = 0;
+   tdfx_cmdbuf_reloc(&fx->cmdbuf, &dw[n++], bo, TDFX_SUBMIT_BO_WRITE);
+   dw[n++] = pitch;
+   dw[n++] = pkt1_hdr(0, TDFX_REG_FBZMODE, 1);
+   dw[n++] = SST_ENRECTCLIP | SST_RGBWRMASK;
+   dw[n++] = pkt1_hdr(0, TDFX_REG_COLOR1, 1);
+   dw[n++] = color;
    if (hw->napalm) {
-      emit_tracked(fx, TDFX_HW_RENDERMODE,
-                   (hw->renderMode & ~(SST_RM_RGBA_WMASK | SST_RM_BPP)) |
-                   (cpp == 4 ? SST_RM_32BPP : SST_RM_16BPP) | wmask);
-      emit_tracked(fx, TDFX_HW_STENCILMODE, 0);
+      dw[n++] = pkt1_hdr(SST_CHIP_FBI, TDFX_REG_RENDERMODE, 1);
+      dw[n++] = (hw->reg[TDFX_R_RENDERMODE] &
+                 ~(SST_RM_RGBA_WMASK | SST_RM_BPP)) |
+                (cpp == 4 ? SST_RM_32BPP : SST_RM_16BPP) | wmask;
+      dw[n++] = pkt1_hdr(0, TDFX_REG_STENCILMODE, 1);
+      dw[n++] = 0;
    }
-   emit_reg(fx, 0, TDFX_REG_FASTFILLCMD, SST_FASTFILL_NODITHER);
+   dw[n++] = pkt1_hdr(0, TDFX_REG_FASTFILLCMD, 1);
+   dw[n] = SST_FASTFILL_NODITHER;
 
    /* the regular state is written again before the next primitive */
-   hw->dirty = true;
-}
-
-/* ================================================================
- * Fog tables (gu.c), w of table entry i is 2^(3 + i/4) / (8 - i%4)
- */
-
-static float
-fog_index_to_w(int i)
-{
-   return (float) pow(2.0, 3.0 + (double) (i >> 2)) / (8 - (i & 3));
-}
-
-static GrFog_t
-fog_value(float f)
-{
-   return (GrFog_t) (CLAMP(f, 0.0f, 1.0f) * 255.0f);
-}
-
-void
-tdfx_guFogGenerateExp(GrFog_t *fogtable, float density)
-{
-   const float scale = 1.0f / (1.0f - expf(-density *
-                                         fog_index_to_w(TDFX_FOG_TABLE_ENTRIES - 1)));
-   int i;
-
-   for (i = 0; i < TDFX_FOG_TABLE_ENTRIES; i++)
-      fogtable[i] = fog_value((1.0f - expf(-density * fog_index_to_w(i))) *
-                              scale);
-}
-
-void
-tdfx_guFogGenerateExp2(GrFog_t *fogtable, float density)
-{
-   const float dmax = density * fog_index_to_w(TDFX_FOG_TABLE_ENTRIES - 1);
-   const float scale = 1.0f / (1.0f - expf(-(dmax * dmax)));
-   int i;
-
-   for (i = 0; i < TDFX_FOG_TABLE_ENTRIES; i++) {
-      const float dp = density * fog_index_to_w(i);
-
-      fogtable[i] = fog_value((1.0f - expf(-(dp * dp))) * scale);
-   }
-}
-
-void
-tdfx_guFogGenerateLinear(GrFog_t *fogtable, float nearZ, float farZ)
-{
-   int i;
-
-   for (i = 0; i < TDFX_FOG_TABLE_ENTRIES; i++) {
-      const float w = MIN2(fog_index_to_w(i), 65535.0f);
-
-      fogtable[i] = fog_value((w - nearZ) / (farZ - nearZ));
-   }
+   hw->dirty |= (TDFX_R_BIT(TDFX_R_COLBUFFERADDR) |
+                 TDFX_R_BIT(TDFX_R_COLBUFFERSTRIDE) |
+                 TDFX_R_BIT(TDFX_R_FBZMODE) | TDFX_R_BIT(TDFX_R_COLOR1) |
+                 TDFX_R_BIT(TDFX_R_RENDERMODE) |
+                 TDFX_R_BIT(TDFX_R_STENCILMODE)) & hw->present;
 }

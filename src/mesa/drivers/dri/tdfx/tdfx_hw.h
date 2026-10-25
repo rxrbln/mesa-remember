@@ -25,12 +25,12 @@
 
 /**
  * \file tdfx_hw.h
- * Glide3 state and drawing semantics on top of the kernel command stream.
+ * Register shadows and command stream emission.
  *
- * The DRI1 driver programmed the hardware through libglide3.  The entry
- * points used by the driver are provided here with an explicit context;
- * they build the same register values Glide did and emit them as command
- * FIFO packets into the submission buffer instead of touching hardware.
+ * The GL state is translated into the values of the 3D registers kept in
+ * struct tdfx_hw_state.  Only registers whose value changed are written
+ * before the next primitive; the kernel keeps no state between
+ * submissions, so all of them are written again after each one.
  */
 
 #ifndef TDFX_HW_H
@@ -42,6 +42,55 @@
 #include "tdfx_bo.h"
 
 struct tdfx_context;
+struct tdfx_vertex;
+
+/* Per texture unit registers */
+enum tdfx_tmu_reg {
+   TDFX_T_CHROMAKEY,			/* VSA-100 constant color */
+   TDFX_T_CHROMARANGE,			/* VSA-100 constant color */
+   TDFX_T_COMBINEMODE,			/* VSA-100 */
+   TDFX_T_TEXTUREMODE,
+   TDFX_T_TLOD,
+   TDFX_T_TDETAIL,
+   TDFX_T_TEXBASEADDR,
+   TDFX_T_COUNT
+};
+
+/* Shadowed registers, ordered by chip field and address */
+enum tdfx_reg {
+   TDFX_R_FBZCOLORPATH,
+   TDFX_R_ALPHAMODE,
+   TDFX_R_FBZMODE,
+   TDFX_R_CLIPLEFTRIGHT,
+   TDFX_R_CLIPBOTTOMTOP,
+   TDFX_R_FOGCOLOR,
+   TDFX_R_ZACOLOR,
+   TDFX_R_STIPPLE,
+   TDFX_R_COLOR0,
+   TDFX_R_COLOR1,
+   TDFX_R_STENCILMODE,			/* VSA-100 */
+   TDFX_R_STENCILOP,			/* VSA-100 */
+   TDFX_R_COLBUFFERADDR,
+   TDFX_R_COLBUFFERSTRIDE,
+   TDFX_R_AUXBUFFERADDR,
+   TDFX_R_AUXBUFFERSTRIDE,
+   TDFX_R_FOGMODE,
+   TDFX_R_RENDERMODE,			/* VSA-100 */
+   TDFX_R_COMBINEMODE,			/* VSA-100 */
+   TDFX_R_TMU0,
+   TDFX_R_TMU1 = TDFX_R_TMU0 + TDFX_T_COUNT,
+   TDFX_R_COUNT = TDFX_R_TMU1 + TDFX_T_COUNT
+};
+
+#define TDFX_R_TMU(t, r)	(TDFX_R_TMU0 + (t) * TDFX_T_COUNT + (r))
+#define TDFX_R_BIT(r)		(1ull << (r))
+
+/* Host culling of independent triangles, the setup unit culls the rest */
+enum tdfx_cull {
+   TDFX_CULL_NONE,
+   TDFX_CULL_POSITIVE,			/* positive area */
+   TDFX_CULL_NEGATIVE,
+};
 
 struct tdfx_hw_tmu {
    /* register shadows, updated by the gr*Tex* calls like Glide does */
@@ -81,131 +130,56 @@ struct tdfx_combine_ext_args {
    FxBool invert;
 };
 
-struct tdfx_hw_buffer {
-   struct tdfx_bo *bo;
-   uint32_t pitch;			/* bytes */
-   uint32_t cpp;
-};
-
-/* Registers tracked for redundant write elimination */
-enum tdfx_hw_reg {
-   TDFX_HW_FBZCOLORPATH,
-   TDFX_HW_FOGMODE,
-   TDFX_HW_ALPHAMODE,
-   TDFX_HW_FBZMODE,
-   TDFX_HW_CLIPLEFTRIGHT,
-   TDFX_HW_CLIPBOTTOMTOP,
-   TDFX_HW_FOGCOLOR,
-   TDFX_HW_ZACOLOR,
-   TDFX_HW_STIPPLE,
-   TDFX_HW_COLOR0,
-   TDFX_HW_COLOR1,
-   TDFX_HW_RENDERMODE,
-   TDFX_HW_STENCILMODE,
-   TDFX_HW_STENCILOP,
-   TDFX_HW_COLBUFFERSTRIDE,
-   TDFX_HW_AUXBUFFERSTRIDE,
-   TDFX_HW_COMBINEMODE,
-   TDFX_HW_SSETUPMODE,
-   TDFX_HW_TEXTUREMODE0,
-   TDFX_HW_TLOD0,
-   TDFX_HW_TDETAIL0,
-   TDFX_HW_TCOMBINEMODE0,
-   TDFX_HW_TCHROMAKEY0,
-   TDFX_HW_TCHROMARANGE0,
-   TDFX_HW_TEXTUREMODE1,
-   TDFX_HW_TLOD1,
-   TDFX_HW_TDETAIL1,
-   TDFX_HW_TCOMBINEMODE1,
-   TDFX_HW_TCHROMAKEY1,
-   TDFX_HW_TCHROMARANGE1,
-   TDFX_HW_NREGS
-};
-
 struct tdfx_hw_state {
-   /* Glide state arguments, validated before drawing */
-   GrAlphaBlendFnc_t rgb_sf, rgb_df, alpha_sf, alpha_df;
-   GrAlphaBlendOp_t rgb_op, alpha_op;
-   GrCmpFnc_t alpha_fnc;
-   GrAlpha_t alpha_ref;
+   uint32_t reg[TDFX_R_COUNT];
+   struct tdfx_bo *bo[TDFX_R_COUNT];	/* buffers of address registers */
+   uint64_t dirty;			/* registers to be written */
+   uint64_t present;			/* registers of this chip */
+   uint64_t texture_regs;		/* registers of the texture units */
+   uint32_t fog_table[32];
+   bool fog_table_dirty;
+   bool bos_checked;			/* buffers fit into the batch */
+   bool fbzcp_emitted;			/* fbzcp_last is in the stream */
+   uint32_t fbzcp_last;
+   enum tdfx_cull cull;
+   int tri_pkt;				/* dword of an open BDDBDD packet */
+   unsigned tri_end;			/* stream end after that packet */
+   unsigned num_tmus;
+   bool napalm;
+   struct tdfx_bo *null_tex;		/* sampled by idle texture units */
+
+   /* Glide combine and texture state arguments */
    struct tdfx_combine_args cc, ac;
    struct tdfx_combine_ext_args ccx, acx;
    bool combine_ext;
-   GrCmpFnc_t depth_fnc;
-   GrDepthBufferMode_t depth_mode;
-   FxBool depth_mask;
-   FxI32 depth_bias;
-   FxBool color_mask_rgb, color_mask_a;
-   FxBool color_mask_ext[4];
-   GrDitherMode_t dither;
-   GrStippleMode_t stipple_mode;
-   GrStipplePattern_t stipple;
-   GrFogMode_t fog_mode;
-   GrColor_t fog_color;
-   uint32_t fog_table[32];
-   uint32_t clip_minx, clip_miny, clip_maxx, clip_maxy;
    GrColor_t constant_color;
-   GrCullMode_t cull_mode;
-   bool stencil_enable;
-   GrCmpFnc_t stencil_fnc;
-   GrStencil_t stencil_ref, stencil_mask, stencil_wmask;
-   GrStencilOp_t stencil_fail, stencil_zfail, stencil_zpass;
-   struct tdfx_hw_buffer col, aux;
    bool invalid;
-
-   /* register shadows */
-   uint32_t fbzColorPath, fogMode, alphaMode, fbzMode;
-   uint32_t clipLeftRight, clipBottomTop;
-   uint32_t fogColor, zaColor, color0, color1;
-   uint32_t renderMode, stencilMode, stencilOp, combineMode;
+   uint32_t fbzColorPath, combineMode;
    struct tdfx_hw_tmu tmu[2];
-   unsigned num_tmus;
-   bool napalm;
-   unsigned pixel_size;			/* bytes of the color buffer */
-
-   /* combine bookkeeping as in Glide */
    bool cc_requires_texture, ac_requires_texture;
    bool cc_requires_it_rgb, ac_requires_it_alpha;
    uint32_t tmuMask, tmuMaskShadow, tcctmuMask, tactmuMask;
-
-   /* emitted register values, invalid after each submission */
-   uint32_t emitted[TDFX_HW_NREGS];
-   uint64_t emitted_valid;
-   bool fogtable_valid;
-   struct tdfx_bo *emitted_col, *emitted_aux, *emitted_tex[2];
-   int32_t emitted_tex_base[2];
-   int tri_pkt;				/* dword of an open BDDBDD packet */
-   unsigned tri_end;			/* stream end after that packet */
-   bool dirty;				/* state needs to be emitted */
-
-   struct tdfx_bo *null_tex;		/* sampled by idle texture units */
 };
+
+static inline void
+tdfx_hw_set(struct tdfx_hw_state *hw, unsigned r, uint32_t value)
+{
+   if (hw->reg[r] != value) {
+      hw->reg[r] = value;
+      hw->dirty |= TDFX_R_BIT(r);
+   }
+}
+
+void tdfx_hw_set_bo(struct tdfx_hw_state *hw, unsigned r, struct tdfx_bo *bo,
+                    uint32_t offset);
+void tdfx_hw_set_fog_table(struct tdfx_hw_state *hw, const uint8_t *alpha);
 
 void tdfx_hw_init(struct tdfx_context *fx, unsigned num_tmus, bool napalm);
 void tdfx_hw_fini(struct tdfx_context *fx);
 void tdfx_hw_lost_context(struct tdfx_context *fx);
-void tdfx_hw_set_buffers(struct tdfx_context *fx,
-                         struct tdfx_bo *col, uint32_t col_pitch,
-                         uint32_t col_cpp,
-                         struct tdfx_bo *aux, uint32_t aux_pitch,
-                         uint32_t aux_cpp);
 uint32_t tdfx_swizzle_color(GrColor_t color);
 
-/* Glide state entry points */
-void tdfx_grAlphaBlendFunction(struct tdfx_context *fx,
-                               GrAlphaBlendFnc_t rgb_sf,
-                               GrAlphaBlendFnc_t rgb_df,
-                               GrAlphaBlendFnc_t alpha_sf,
-                               GrAlphaBlendFnc_t alpha_df);
-void tdfx_grAlphaBlendFunctionExt(struct tdfx_context *fx,
-                                  GrAlphaBlendFnc_t rgb_sf,
-                                  GrAlphaBlendFnc_t rgb_df,
-                                  GrAlphaBlendOp_t rgb_op,
-                                  GrAlphaBlendFnc_t alpha_sf,
-                                  GrAlphaBlendFnc_t alpha_df,
-                                  GrAlphaBlendOp_t alpha_op);
-void tdfx_grAlphaTestFunction(struct tdfx_context *fx, GrCmpFnc_t fnc);
-void tdfx_grAlphaTestReferenceValue(struct tdfx_context *fx, GrAlpha_t value);
+/* Glide combine entry points */
 void tdfx_grAlphaCombine(struct tdfx_context *fx, GrCombineFunction_t function,
                          GrCombineFactor_t factor, GrCombineLocal_t local,
                          GrCombineOther_t other, FxBool invert);
@@ -223,29 +197,6 @@ void tdfx_grAlphaCombineExt(struct tdfx_context *fx, GrACUColor_t a,
                             FxBool c_invert, GrACUColor_t d, FxBool d_invert,
                             FxU32 shift, FxBool invert);
 void tdfx_grConstantColorValue(struct tdfx_context *fx, GrColor_t color);
-void tdfx_grDepthBufferMode(struct tdfx_context *fx, GrDepthBufferMode_t mode);
-void tdfx_grDepthBufferFunction(struct tdfx_context *fx, GrCmpFnc_t fnc);
-void tdfx_grDepthMask(struct tdfx_context *fx, FxBool mask);
-void tdfx_grDepthBiasLevel(struct tdfx_context *fx, FxI32 level);
-void tdfx_grColorMask(struct tdfx_context *fx, FxBool rgb, FxBool a);
-void tdfx_grColorMaskExt(struct tdfx_context *fx, FxBool r, FxBool g,
-                         FxBool b, FxBool a);
-void tdfx_grDitherMode(struct tdfx_context *fx, GrDitherMode_t mode);
-void tdfx_grStippleMode(struct tdfx_context *fx, GrStippleMode_t mode);
-void tdfx_grStipplePattern(struct tdfx_context *fx, GrStipplePattern_t stipple);
-void tdfx_grFogMode(struct tdfx_context *fx, GrFogMode_t mode);
-void tdfx_grFogColorValue(struct tdfx_context *fx, GrColor_t color);
-void tdfx_grFogTable(struct tdfx_context *fx, const GrFog_t *table);
-void tdfx_grClipWindow(struct tdfx_context *fx, FxU32 minx, FxU32 miny,
-                       FxU32 maxx, FxU32 maxy);
-void tdfx_grCullMode(struct tdfx_context *fx, GrCullMode_t mode);
-void tdfx_grStencilFunc(struct tdfx_context *fx, GrCmpFnc_t fnc,
-                        GrStencil_t ref, GrStencil_t mask);
-void tdfx_grStencilMask(struct tdfx_context *fx, GrStencil_t mask);
-void tdfx_grStencilOp(struct tdfx_context *fx, GrStencilOp_t fail,
-                      GrStencilOp_t zfail, GrStencilOp_t zpass);
-void tdfx_grEnable(struct tdfx_context *fx, GrEnableMode_t mode);
-void tdfx_grDisable(struct tdfx_context *fx, GrEnableMode_t mode);
 
 /* texture units */
 void tdfx_grTexCombine(struct tdfx_context *fx, GrChipID_t tmu,
@@ -283,7 +234,6 @@ void tdfx_grTexSource(struct tdfx_context *fx, GrChipID_t tmu,
                       const GrTexInfo *info);
 
 /* drawing, vertices in the layout of fx->vtx */
-struct tdfx_vertex;
 void tdfx_hw_tri(struct tdfx_context *fx, const struct tdfx_vertex *a,
                  const struct tdfx_vertex *b, const struct tdfx_vertex *c);
 void tdfx_hw_quad(struct tdfx_context *fx, const struct tdfx_vertex *a,
@@ -292,18 +242,12 @@ void tdfx_hw_quad(struct tdfx_context *fx, const struct tdfx_vertex *a,
 void tdfx_hw_line(struct tdfx_context *fx, const struct tdfx_vertex *a,
                   const struct tdfx_vertex *b);
 void tdfx_hw_point(struct tdfx_context *fx, const struct tdfx_vertex *v);
-void tdfx_hw_strip(struct tdfx_context *fx, const uint32_t *elts, unsigned first,
-                   unsigned count);
-void tdfx_hw_fan(struct tdfx_context *fx, const uint32_t *elts, unsigned first,
-                 unsigned count);
+void tdfx_hw_strip(struct tdfx_context *fx, const uint32_t *elts,
+                   unsigned first, unsigned count);
+void tdfx_hw_fan(struct tdfx_context *fx, const uint32_t *elts,
+                 unsigned first, unsigned count);
 void tdfx_hw_fill(struct tdfx_context *fx, struct tdfx_bo *bo, uint32_t pitch,
                   uint32_t cpp, uint32_t color, uint32_t wmask);
-
-/* fog tables */
-#define TDFX_FOG_TABLE_ENTRIES	64
-void tdfx_guFogGenerateExp(GrFog_t *fogtable, float density);
-void tdfx_guFogGenerateExp2(GrFog_t *fogtable, float density);
-void tdfx_guFogGenerateLinear(GrFog_t *fogtable, float nearZ, float farZ);
 
 /* texture memory layout */
 int tdfx_tex_bytes_per_texel(GrTextureFormat_t format);
