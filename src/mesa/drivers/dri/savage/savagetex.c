@@ -724,11 +724,13 @@ GLboolean savageSetupTexture( savageContextPtr imesa,
    offset = ALIGN(offset, 2048);
 
    /* The kernel checks the whole mip map chain the texture registers may
-    * describe, the same image also serves unit 1 for GL_BLEND
+    * describe with mipmapping enabled, the base level without, the same
+    * image also serves unit 1 for GL_BLEND
     */
    wl = image->WidthLog2;
    hl = image->HeightLog2;
-   levels = MAX2(wl, hl) + 1;
+   levels = savageIsMipmapFilter(samp->Attrib.MinFilter) ?
+	    MAX2(wl, hl) + 1 : 1;
    for (l = 0; l < levels; l++)
       bound += SAVAGE_TEX_LEVEL_BOUND(textureFormat,
 				      MAX2(1u, (1u << wl) >> l),
