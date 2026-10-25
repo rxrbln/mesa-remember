@@ -286,42 +286,6 @@ static void r128TexEnv( struct gl_context *ctx, GLenum target,
       rmesa->new_state |= R128_NEW_ALPHA | R128_NEW_TEXTURE;
       break;
 
-   case GL_TEXTURE_LOD_BIAS:
-      {
-	 uint32_t t = rmesa->setup.tex_cntl_c;
-	 GLint bias;
-	 uint32_t b;
-
-	 /* GTH: This isn't exactly correct, but gives good results up to a
-	  * certain point.  It is better than completely ignoring the LOD
-	  * bias.  Unfortunately there isn't much range in the bias, the
-	  * spec mentions strides that vary between 0.5 and 2.0 but these
-	  * numbers don't seem to relate to the GL LOD bias value at all.
-	  */
-	 if ( param[0] >= 1.0 ) {
-	    bias = -128;
-	 } else if ( param[0] >= 0.5 ) {
-	    bias = -64;
-	 } else if ( param[0] >= 0.25 ) {
-	    bias = 0;
-	 } else if ( param[0] >= 0.0 ) {
-	    bias = 63;
-	 } else {
-	    bias = 127;
-	 }
-
-	 b = (uint32_t)bias & 0xff;
-	 t &= ~R128_LOD_BIAS_MASK;
-	 t |= (b << R128_LOD_BIAS_SHIFT);
-
-	 if ( rmesa->setup.tex_cntl_c != t ) {
-	    FLUSH_BATCH( rmesa );
-	    rmesa->setup.tex_cntl_c = t;
-	    rmesa->dirty |= R128_UPLOAD_CONTEXT;
-	 }
-      }
-      break;
-
    default:
       return;
    }

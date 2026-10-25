@@ -906,6 +906,57 @@ static GLboolean updateTextureUnit( struct gl_context *ctx, int unit,
 }
 
 
+/**
+ * The LOD bias of TEX_CNTL_C is shared by both units.  The DRI1 driver
+ * used 0x3f without bias, the field is taken as 1/128 mip level per step
+ * (strides of 0.5 to 2.0).  Units whose bias makes no difference (no
+ * mipmaps and one filter) are ignored, different or out of range biases
+ * need the software rasterizer.
+ */
+static GLboolean r128UpdateLodBias( struct gl_context *ctx )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   const GLfloat max = ctx->Const.MaxTextureLodBias;
+   GLboolean found = GL_FALSE;
+   GLfloat bias = 0.0F;
+   uint32_t t;
+   long field;
+   int unit;
+
+   for ( unit = 0 ; unit < 2 ; unit++ ) {
+      const int source = rmesa->tmu_source[unit];
+      const struct gl_sampler_object *samp;
+      GLfloat b;
+
+      if ( !rmesa->CurrentTexObj[unit] )
+	 continue;
+
+      samp = _mesa_get_samplerobj( ctx, source );
+      if ( !r128IsMipmapFilter( samp->Attrib.MinFilter ) &&
+	   samp->Attrib.MinFilter == samp->Attrib.MagFilter )
+	 continue;
+
+      b = CLAMP( ctx->Texture.Unit[source].LodBias + samp->Attrib.LodBias,
+		 -max, max );
+      if ( found && b != bias )
+	 return GL_FALSE;
+      bias = b;
+      found = GL_TRUE;
+   }
+
+   field = 0x3f - _mesa_lroundevenf( bias * 128.0F );
+   if ( field < -128 || field > 127 )
+      return GL_FALSE;
+
+   t = (rmesa->setup.tex_cntl_c & ~R128_LOD_BIAS_MASK) |
+       (((uint32_t) field & 0xff) << R128_LOD_BIAS_SHIFT);
+   if ( rmesa->setup.tex_cntl_c != t ) {
+      rmesa->setup.tex_cntl_c = t;
+      rmesa->dirty |= R128_UPLOAD_CONTEXT;
+   }
+   return GL_TRUE;
+}
+
 void r128UpdateTextureState( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
@@ -943,6 +994,9 @@ void r128UpdateTextureState( struct gl_context *ctx )
 	 rmesa->dirty |= R128_UPLOAD_CONTEXT;
       }
    }
+
+   if ( ok )
+      ok = r128UpdateLodBias( ctx );
 
    FALLBACK( rmesa, R128_FALLBACK_TEXTURE, !ok );
 }
