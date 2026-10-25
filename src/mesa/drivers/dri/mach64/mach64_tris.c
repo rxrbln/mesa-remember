@@ -462,8 +462,8 @@ static struct {
 #define TAB rast_tab
 
 
-/* #define DEPTH_SCALE 65536.0 */
-#define DEPTH_SCALE 1
+/* vertex Z is the depth value in 16.16 fixed point */
+#define DEPTH_SCALE (65536.0 / ctx->DrawBuffer->_MRD)
 #define UNFILLED_TRI unfilled_tri
 #define UNFILLED_QUAD unfilled_quad
 #define VERT_X(_v) ((GLfloat)(GLshort)(LE32_IN( &(_v)->ui[xyoffset] ) & 0xffff) / 4.0)
@@ -471,7 +471,7 @@ static struct {
 #define VERT_Z(_v) ((GLfloat) LE32_IN( &(_v)->ui[zoffset] ))
 #define INSANE_VERTICES
 #define VERT_SET_Z(_v,val) LE32_OUT( &(_v)->ui[zoffset], (GLuint)(val) )
-#define VERT_Z_ADD(_v,val) LE32_OUT( &(_v)->ui[zoffset], LE32_IN( &(_v)->ui[zoffset] ) + (GLuint)(val) )
+#define VERT_Z_ADD(_v,val) LE32_OUT( &(_v)->ui[zoffset], LE32_IN( &(_v)->ui[zoffset] ) + (GLint)(val) )
 #define AREA_IS_CCW( a ) ((a) < 0)
 #define GET_VERTEX(e) (mmesa->verts + ((e) * mmesa->vertex_size * sizeof(int)))
 
