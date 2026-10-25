@@ -198,6 +198,15 @@ myst_plane( struct myst_plane *p, const double a[3], const double fx[3],
    p->start = a[0] + p->dx * (cx - fx[0]) + p->dy * (cy - fy[0]);
 }
 
+/* The color registers hold 24 bit 9.15, slopes of slivers must not wrap;
+ * written sign extended like the HAL does
+ */
+static inline GLuint
+myst_color_slope( double v )
+{
+   return myst_fixed( CLAMP( v, -8388607.0, 8388607.0 ) );
+}
+
 static inline GLuint
 myst_clamp_start( double v, double max )
 {
@@ -337,7 +346,10 @@ myst_tri_hw( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
 
    area = (fx[1] - fx[0]) * (fy[2] - fy[0]) - (fx[2] - fx[0]) * (fy[1] - fy[0]);
    ia = area != 0.0 ? 1.0 / area : 0.0;
-   cx = x[0] + 0.5;
+   /* The engine starts at the left edge's top: the other top vertex of a
+    * flat top left of the first one
+    */
+   cx = (cross < 0 && y[1] == y[0] ? x[1] : x[0]) + 0.5;
    cy = y[0] + 0.5;
 
    mystReserveRegs( mmesa, MYST_TRI_REGS );
@@ -382,8 +394,8 @@ myst_tri_hw( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
 		 v[i]->v.color[c]) * 32768.0;
       myst_plane( &p, a, fx, fy, ia, cx, cy );
       mystReg( mmesa, reg[c], myst_clamp_start( p.start, 255.0 * 32768.0 + 32767.0 ) );
-      mystReg( mmesa, reg[c] + 8, myst_fixed( p.dx ) );
-      mystReg( mmesa, reg[c] + 12, myst_fixed( p.dy ) );
+      mystReg( mmesa, reg[c] + 8, myst_color_slope( p.dx ) );
+      mystReg( mmesa, reg[c] + 12, myst_color_slope( p.dy ) );
    }
 
    /* s/q, t/q, q in 8.24, s and t normalized to the stored level, q the
