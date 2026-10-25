@@ -185,6 +185,8 @@ is_kernel_i810(int fd)
 
    free(kernel_driver);
    return is_i810;
+}
+
 /* SiS 315 and later or XGI devices are not driven by sis */
 bool
 is_kernel_sis(int fd)
@@ -194,6 +196,8 @@ is_kernel_sis(int fd)
 
    free(kernel_driver);
    return is_sis;
+}
+
 /* VIA Chrome9 and the openchrome KMS driver are not handled by unichrome */
 bool
 is_kernel_via(int fd)
