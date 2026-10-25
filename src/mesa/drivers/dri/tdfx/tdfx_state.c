@@ -304,6 +304,13 @@ void tdfxUpdateFbzMode( struct gl_context *ctx )
       }
    }
 
+   /* destination alpha planes, written under the alpha mask */
+   if (fxMesa->alpha_rb) {
+      fbzMode |= SST_ENALPHABUFFER;
+      if (GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 3))
+         fbzMode |= SST_ZAWRMASK;
+   }
+
    if (ctx->Color.DitherFlag && !cpp4)
       fbzMode |= SST_ENDITHER | SST_DITHER2x2 | SST_ENDITHERSUBTRACT;
 
@@ -663,7 +670,7 @@ static void tdfxDDColorMask( struct gl_context *ctx,
    FLUSH_BATCH( fxMesa );
    fxMesa->new_state |= TDFX_NEW_COLOR | TDFX_NEW_ALPHA;
 
-   /* RGB masks are all or nothing in 16 bpp, there is no alpha */
+   /* RGB masks are all or nothing in 16 bpp, alpha planes are separate */
    if (ctx->Visual.redBits < 8)
       FALLBACK( fxMesa, TDFX_FALLBACK_COLORMASK, (r != g || g != b) );
 }
@@ -851,7 +858,7 @@ void tdfxUpdateDrawBuffer( struct gl_context *ctx )
    struct tdfx_hw_state *hw = &fxMesa->hw;
    struct gl_framebuffer *fb = ctx->DrawBuffer;
    struct tdfx_renderbuffer *rb = NULL;
-   struct tdfx_renderbuffer *drb = NULL;
+   struct tdfx_renderbuffer *drb = NULL, *arb = NULL;
    GLboolean fallback = GL_FALSE;
 
    FLUSH_BATCH( fxMesa );
@@ -884,13 +891,23 @@ void tdfxUpdateDrawBuffer( struct gl_context *ctx )
 	 fallback = GL_TRUE;
    }
 
+   if (rb && !fallback && rb->alpha_rb) {
+      arb = rb->alpha_rb;
+      if (!arb->bo || rb->cpp != 2)
+	 fallback = GL_TRUE;
+   }
+
    if (fallback) {
       rb = NULL;
       drb = NULL;
+      arb = NULL;
    }
 
    fxMesa->draw_rb = rb;
    fxMesa->depth_rb = drb;
+   fxMesa->alpha_rb = arb;
+   if (arb)
+      drb = arb;
 
    /* buffers stay unwritten while rendering falls back to swrast */
    tdfx_hw_set_bo(hw, TDFX_R_COLBUFFERADDR, rb ? rb->bo : NULL, 0);

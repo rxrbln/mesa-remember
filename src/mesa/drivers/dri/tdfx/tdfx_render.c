@@ -120,7 +120,8 @@ tdfxWaitRenderbuffer( tdfxContextPtr fxMesa, struct tdfx_renderbuffer *rb,
       return;
 
    if (tdfx_cmdbuf_references(&fxMesa->cmdbuf, rb->bo) ||
-       ((rb == fxMesa->draw_rb || rb == fxMesa->depth_rb) &&
+       ((rb == fxMesa->draw_rb || rb == fxMesa->depth_rb ||
+         rb == fxMesa->alpha_rb) &&
         fxMesa->cmdbuf.used))
       tdfxFlushCmdBuf(fxMesa);
 
@@ -139,6 +140,7 @@ static void tdfxClear( struct gl_context *ctx, GLbitfield mask )
    struct tdfx_renderbuffer *drb = fxMesa->depth_rb;
    GLbitfield softwareMask = mask & BUFFER_BIT_ACCUM;
    GLuint cmask = 0, color = 0;
+   GLboolean alpha = GL_FALSE;
    GLubyte c[4];
    GLuint i;
 
@@ -196,6 +198,12 @@ static void tdfxClear( struct gl_context *ctx, GLbitfield mask )
 
 	 if ((cmask & rgb) != rgb && (cmask & rgb))
 	    continue;
+	 /* the bound alpha planes are filled once for all buffers */
+	 if (trb->alpha_rb && (cmask & SST_RM_ALPHA_WMASK)) {
+	    if (trb->alpha_rb != fxMesa->alpha_rb)
+	       continue;
+	    alpha = GL_TRUE;
+	 }
 	 color = TDFX_PACK_ARGB(c[0], c[1], c[2], 0);
 	 if (cmask & rgb)
 	    tdfx_hw_fill(fxMesa, trb->bo, trb->pitch, 2, color,
@@ -209,6 +217,9 @@ static void tdfxClear( struct gl_context *ctx, GLbitfield mask )
       if (idx == BUFFER_FRONT_LEFT)
          fxMesa->front_buffer_dirty = GL_TRUE;
    }
+
+   if (alpha)
+      tdfx_hw_fill_alpha(fxMesa, fxMesa->width, fxMesa->height, c[3]);
 
    /* the aux buffer holds 16 bit depth or 24 bit depth and 8 bit stencil */
    if (mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL)) {

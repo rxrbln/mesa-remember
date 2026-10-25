@@ -319,6 +319,8 @@ tdfxDestroyContext( __DRIcontext *driContextPriv )
 static unsigned
 tdfx_bits_per_pixel( const struct tdfx_renderbuffer *rb )
 {
+   if (rb->alpha_rb)
+      return 16;
    return _mesa_get_format_bytes( rb->base.Base.Format ) * 8;
 }
 
@@ -427,6 +429,23 @@ tdfx_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
 	 tdfx_bo_reference( &drb->bo, bo );
 	 tdfx_bo_unref( bo );
 	 drb->pitch = pitch;
+      }
+   }
+
+   /* alpha planes: one byte per pixel, 16 byte aligned rows */
+   if (tfb->alpha_rb && drawable->w > 0 && drawable->h > 0) {
+      struct tdfx_renderbuffer *arb = tfb->alpha_rb;
+      const unsigned pitch = ALIGN(drawable->w, 16);
+      const uint64_t size = (uint64_t) pitch * drawable->h;
+
+      if (!arb->bo || arb->pitch != pitch || arb->bo->size < size) {
+	 struct tdfx_bo *bo = tdfx_bo_create( &fxScreen->bom,
+					      ALIGN(size, 4096),
+					      TDFX_GEM_DOMAIN_VRAM );
+	 tdfx_bo_reference( &arb->bo, bo );
+	 tdfx_bo_unref( bo );
+	 arb->pitch = pitch;
+	 arb->cpp = 1;
       }
    }
 

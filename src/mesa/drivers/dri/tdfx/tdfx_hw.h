@@ -144,5 +144,7 @@ void tdfx_hw_fan(struct tdfx_context *fx, const uint32_t *elts,
                  unsigned first, unsigned count);
 void tdfx_hw_fill(struct tdfx_context *fx, struct tdfx_bo *bo, uint32_t pitch,
                   uint32_t cpp, uint32_t color, uint32_t wmask);
+void tdfx_hw_fill_alpha(struct tdfx_context *fx, float width, float height,
+                        uint8_t alpha);
 
 #endif

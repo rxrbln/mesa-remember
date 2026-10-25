@@ -96,6 +96,8 @@ tdfxGetParam( int fd, uint32_t param, uint64_t *value )
 /*
  * Banshee and Avenger render 16 bpp only, Napalm also 32 bpp.  Depth
  * buffers match the color depth, stencil is in hardware with 24 bit depth.
+ * In 16 bpp the aux buffer holds either depth or 8 bit destination alpha
+ * (fbzMode bit 18, spec 8.24), the alpha configs have no depth buffer.
  */
 static const __DRIconfig **
 tdfxFillInModes( const tdfxScreenPrivate *fxScreen )
@@ -130,6 +132,23 @@ tdfxFillInModes( const tdfxScreenPrivate *fxScreen )
 				     ARRAY_SIZE(msaa_samples_array),
 				     GL_TRUE, GL_FALSE);
       configs = driConcatConfigs(configs, new_configs);
+   }
+
+   if (fxScreen->chip != TDFX_CHIP_VSA100) {
+      static const uint8_t none[] = { 0 };
+      __DRIconfig **alpha_configs;
+
+      alpha_configs = driCreateConfigs(MESA_FORMAT_B5G6R5_UNORM, none, none,
+				       1, back_buffer_modes,
+				       ARRAY_SIZE(back_buffer_modes),
+				       msaa_samples_array,
+				       ARRAY_SIZE(msaa_samples_array),
+				       GL_TRUE, GL_FALSE);
+      for (i = 0; alpha_configs && alpha_configs[i]; i++) {
+	 alpha_configs[i]->modes.alphaBits = 8;
+	 alpha_configs[i]->modes.rgbBits += 8;
+      }
+      configs = driConcatConfigs(configs, alpha_configs);
    }
 
    if (configs == NULL)
@@ -307,6 +326,20 @@ fail:
 }
 
 
+/* The alpha planes are no attachment, the framebuffer owns them */
+static void
+tdfxDeleteFramebuffer( struct gl_framebuffer *fb )
+{
+   struct tdfx_framebuffer *tfb = (struct tdfx_framebuffer *) fb;
+
+   if (tfb->alpha_rb) {
+      struct gl_renderbuffer *rb = &tfb->alpha_rb->base.Base;
+
+      _mesa_reference_renderbuffer( &rb, NULL );
+   }
+   _mesa_destroy_framebuffer( fb );
+}
+
 /**
  * Create the Mesa framebuffer and renderbuffers for a given window/drawable.
  */
@@ -330,7 +363,10 @@ tdfxCreateBuffer( __DRIscreen *driScrnPriv,
 
    _mesa_initialize_window_framebuffer( &tfb->base, mesaVis );
 
-   if (mesaVis->redBits == 5)
+   /* 565 with alpha planes is mapped as 8888, see tdfxMapRenderbuffer */
+   if (mesaVis->redBits == 5 && mesaVis->alphaBits)
+      rgbFormat = MESA_FORMAT_B8G8R8A8_UNORM;
+   else if (mesaVis->redBits == 5)
       rgbFormat = MESA_FORMAT_B5G6R5_UNORM;
    else if (mesaVis->alphaBits == 0)
       rgbFormat = MESA_FORMAT_B8G8R8X8_UNORM;
@@ -345,6 +381,15 @@ tdfxCreateBuffer( __DRIscreen *driScrnPriv,
       tfb->color_rb[1] = tdfx_create_renderbuffer( rgbFormat, driDrawPriv );
       _mesa_attach_and_own_rb( &tfb->base, BUFFER_BACK_LEFT,
 			       &tfb->color_rb[1]->base.Base );
+   }
+
+   if (mesaVis->redBits == 5 && mesaVis->alphaBits) {
+      tfb->alpha_rb = tdfx_create_renderbuffer( MESA_FORMAT_A_UNORM8,
+						driDrawPriv );
+      tfb->base.Delete = tdfxDeleteFramebuffer;
+      tfb->color_rb[0]->alpha_rb = tfb->alpha_rb;
+      if (tfb->color_rb[1])
+	 tfb->color_rb[1]->alpha_rb = tfb->alpha_rb;
    }
 
    /* The aux buffer is allocated by the driver with the color pitch */

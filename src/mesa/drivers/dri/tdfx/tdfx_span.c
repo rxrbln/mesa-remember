@@ -101,6 +101,91 @@ tdfx_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv )
    return mrb;
 }
 
+/*
+ * A 565 buffer with alpha planes is mapped as a B8G8R8A8 copy of the rows
+ * y ... y + h - 1 (top to bottom) and columns x ... x + w - 1.  Video memory
+ * is copied in whole dwords for the aperture swizzle.
+ */
+static GLubyte *
+tdfx_map_alpha( tdfxContextPtr fxMesa, struct tdfx_renderbuffer *mrb,
+		GLuint x, GLuint y, GLuint w, GLuint h )
+{
+   struct tdfx_renderbuffer *arb = mrb->alpha_rb;
+   const unsigned swizzle = fxMesa->fxScreen->swizzle;
+   const GLuint cx = x & ~1u, cw = ALIGN(x + w, 2) - cx;
+   const GLuint ax = x & ~3u, aw = ALIGN(x + w, 4) - ax;
+   GLubyte *cmap = tdfx_bo_map( mrb->bo ), *amap = tdfx_bo_map( arb->bo );
+   GLubyte *buf, *row;
+   GLuint i, j;
+
+   if (!cmap || !amap)
+      return NULL;
+   buf = malloc( (size_t) w * h * 4 + cw * 2 + aw );
+   if (!buf)
+      return NULL;
+   row = buf + (size_t) w * h * 4;
+
+   for (j = 0; j < h; j++) {
+      const uint16_t *c = (const uint16_t *) row;
+      const GLubyte *a = row + cw * 2;
+      uint32_t *d = (uint32_t *) (buf + (size_t) j * w * 4);
+
+      tdfx_copy_swapped( row, cmap + (size_t) (y + j) * mrb->pitch + cx * 2,
+			 cw * 2, 2, swizzle );
+      tdfx_copy_swapped( row + cw * 2,
+			 amap + (size_t) (y + j) * arb->pitch + ax, aw, 1,
+			 swizzle );
+      for (i = 0; i < w; i++) {
+	 const uint16_t p = c[x - cx + i];
+	 const GLuint r = p >> 11, g = (p >> 5) & 0x3f, b = p & 0x1f;
+
+	 d[i] = (uint32_t) a[x - ax + i] << 24 |
+		((r << 3) | (r >> 2)) << 16 | ((g << 2) | (g >> 4)) << 8 |
+		((b << 3) | (b >> 2));
+      }
+   }
+   return buf;
+}
+
+static void
+tdfx_unmap_alpha( tdfxContextPtr fxMesa, struct tdfx_renderbuffer *mrb )
+{
+   struct tdfx_renderbuffer *arb = mrb->alpha_rb;
+   const unsigned swizzle = fxMesa->fxScreen->swizzle;
+   const GLuint x = mrb->map_x, w = mrb->map_w, y = mrb->map_row;
+   const GLuint cx = x & ~1u, cw = ALIGN(x + w, 2) - cx;
+   const GLuint ax = x & ~3u, aw = ALIGN(x + w, 4) - ax;
+   GLubyte *cmap = tdfx_bo_map( mrb->bo ), *amap = tdfx_bo_map( arb->bo );
+   GLubyte *row = mrb->map_buffer + (size_t) w * mrb->map_rows * 4;
+   GLuint i, j;
+
+   if (!cmap || !amap)
+      return;
+
+   for (j = 0; j < mrb->map_rows; j++) {
+      GLubyte *cdst = cmap + (size_t) (y + j) * mrb->pitch + cx * 2;
+      GLubyte *adst = amap + (size_t) (y + j) * arb->pitch + ax;
+      uint16_t *c = (uint16_t *) row;
+      GLubyte *a = row + cw * 2;
+      const uint32_t *s = (const uint32_t *)
+			  (mrb->map_buffer + (size_t) j * w * 4);
+
+      /* partial dwords at the edges keep their neighbours */
+      tdfx_copy_swapped( row, cdst, cw * 2, 2, swizzle );
+      tdfx_copy_swapped( a, adst, aw, 1, swizzle );
+      for (i = 0; i < w; i++) {
+	 const uint32_t p = s[i];
+
+	 c[x - cx + i] = (((p >> 16 & 0xff) * 31 + 127) / 255) << 11 |
+			 (((p >> 8 & 0xff) * 63 + 127) / 255) << 5 |
+			 ((p & 0xff) * 31 + 127) / 255;
+	 a[x - ax + i] = p >> 24;
+      }
+      tdfx_copy_swapped( cdst, row, cw * 2, 2, swizzle );
+      tdfx_copy_swapped( adst, a, aw, 1, swizzle );
+   }
+}
+
 static void
 tdfxMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
 		    GLuint x, GLuint y, GLuint w, GLuint h,
@@ -128,6 +213,35 @@ tdfxMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
    }
 
    tdfxWaitRenderbuffer( fxMesa, mrb, mode );
+
+   if (mrb->alpha_rb) {
+      const GLuint row = (rb->Name == 0) ? rb->Height - y - h : y;
+
+      if (mrb->alpha_rb->bo)
+	 tdfxWaitRenderbuffer( fxMesa, mrb->alpha_rb, mode );
+      mrb->map_buffer = mrb->alpha_rb->bo ?
+			tdfx_map_alpha( fxMesa, mrb, x, row, w, h ) : NULL;
+      if (!mrb->map_buffer) {
+	 *out_map = NULL;
+	 *out_stride = 0;
+	 return;
+      }
+      mrb->map_mode = mode;
+      mrb->map_row = row;
+      mrb->map_rows = h;
+      mrb->map_x = x;
+      mrb->map_w = w;
+
+      stride = w * 4;
+      map = mrb->map_buffer;
+      if (rb->Name == 0) {
+	 map += stride * (h - 1);
+	 stride = -stride;
+      }
+      *out_map = map;
+      *out_stride = stride;
+      return;
+   }
 
    map = tdfx_bo_map( mrb->bo );
    if (!map) {
@@ -192,7 +306,10 @@ tdfxUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
    if (!mrb->map_buffer)
       return;
 
-   if (mrb->map_mode & GL_MAP_WRITE_BIT) {
+   if (mrb->alpha_rb) {
+      if (mrb->map_mode & GL_MAP_WRITE_BIT)
+	 tdfx_unmap_alpha( fxMesa, mrb );
+   } else if (mrb->map_mode & GL_MAP_WRITE_BIT) {
       GLubyte *map = tdfx_bo_map( mrb->bo );
 
       if (map)

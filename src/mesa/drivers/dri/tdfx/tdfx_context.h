@@ -188,16 +188,20 @@ struct tdfx_renderbuffer {
    GLuint cpp;
    __DRIdrawable *dPriv;
 
+   /* destination alpha planes of a 565 buffer, shared by front and back */
+   struct tdfx_renderbuffer *alpha_rb;
    /* converted copy while mapped, see tdfx_swap.h */
    GLubyte *map_buffer;
    GLbitfield map_mode;
    GLuint map_row, map_rows;
+   GLuint map_x, map_w;
 };
 
 struct tdfx_framebuffer {
    struct gl_framebuffer base;
    struct tdfx_renderbuffer *color_rb[2];	/* front, back */
    struct tdfx_renderbuffer *depth_rb;
+   struct tdfx_renderbuffer *alpha_rb;
 };
 
 static inline struct tdfx_renderbuffer *
@@ -265,6 +269,7 @@ struct tdfx_context {
    /* bound window system buffers */
    struct tdfx_renderbuffer *draw_rb;
    struct tdfx_renderbuffer *depth_rb;
+   struct tdfx_renderbuffer *alpha_rb;
    GLboolean front_buffer_dirty;
 
    /* command submission */

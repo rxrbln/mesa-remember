@@ -690,3 +690,59 @@ tdfx_hw_fill(tdfxContextPtr fx, struct tdfx_bo *bo, uint32_t pitch,
    if (hw->bo[TDFX_R_COLBUFFERADDR])
       hw->dirty |= TDFX_R_BIT(TDFX_R_COLBUFFERADDR);
 }
+
+/*
+ * Fills the clip rectangle of the alpha planes with a constant alpha quad,
+ * the aux part of fastfillCMD does not work with SDRAM (spec 8.18).
+ */
+void
+tdfx_hw_fill_alpha(tdfxContextPtr fx, float width, float height,
+                   uint8_t alpha)
+{
+   struct tdfx_hw_state *hw = &fx->hw;
+   const uint32_t cu = SST_CU_ZERO_OTHER | SST_CU_REVERSE_BLEND |
+                       SST_CU_ADD_CLOCAL;
+   const uint32_t fbzcp = SST_PARMADJUST | (cu << SST_CC_SHIFT) |
+                          (cu << SST_CCA_SHIFT);
+   const float v[4][2] = { { 0, 0 }, { width, 0 }, { 0, height },
+                           { width, height } };
+   uint32_t *dw;
+   unsigned i, n = 0, nop, ndw;
+
+   hw_prepare(fx, 2 + 4 + 2 + 1 + 4 * 3);
+
+   /* a nop flushes the pipeline when texture mapping ends, as in hw_emit */
+   nop = hw->fbzcp_emitted && (hw->fbzcp_last & SST_ENTEXTUREMAP);
+   ndw = (nop ? 2 : 0) + 4 + 2 + 1 + 4 * 3;
+   dw = hw_space(fx, ndw);
+   if (!dw)
+      return;
+
+   if (nop) {
+      dw[n++] = pkt1_hdr(0, TDFX_REG_NOPCMD, 1);
+      dw[n++] = 0;
+   }
+   dw[n++] = SSTCP_PKT4 | (TDFX_REG_FBZCOLORPATH << SSTCP_REG_SHIFT) |
+             (0x7 << SSTCP_PKT4_MASK_SHIFT);
+   dw[n++] = fbzcp;
+   dw[n++] = 0;					/* fogMode */
+   dw[n++] = 0;					/* alphaMode */
+   dw[n++] = pkt1_hdr(0, TDFX_REG_FBZMODE, 1);
+   dw[n++] = SST_ENRECTCLIP | SST_ENALPHABUFFER | SST_ZAWRMASK;
+   dw[n++] = SSTCP_PKT3 | ((SST_SETUP_RGB | SST_SETUP_A) <<
+                           SSTCP_PKT3_PMASK_SHIFT) |
+             SSTCP_PKT3_PACKEDCOLOR |
+             (SST_SMODE_PINGPONG_DISABLE << SSTCP_PKT3_SMODE_SHIFT) |
+             SSTCP_PKT3_BDDDDD | (4 << SSTCP_PKT3_NUMVERTEX_SHIFT);
+   for (i = 0; i < 4; i++) {
+      dw[n++] = fui(v[i][0]);
+      dw[n++] = fui(v[i][1]);
+      dw[n++] = (uint32_t) alpha << 24;
+   }
+
+   hw->fbzcp_last = fbzcp;
+   hw->fbzcp_emitted = true;
+   hw->dirty |= (TDFX_R_BIT(TDFX_R_FBZCOLORPATH) | TDFX_R_BIT(TDFX_R_FOGMODE) |
+                 TDFX_R_BIT(TDFX_R_ALPHAMODE) | TDFX_R_BIT(TDFX_R_FBZMODE)) &
+                hw->present;
+}
