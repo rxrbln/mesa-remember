@@ -79,7 +79,8 @@ static void TAG(emit)( struct gl_context *ctx,
    GLuint i;
 
    if (HAVE_T0) {
-      const GLvector4f *t = VB->AttribPtr[_TNL_ATTRIB_TEX0 + fxMesa->tmu_source[0]];
+      const GLvector4f *t =
+         VB->AttribPtr[_TNL_ATTRIB_TEX0 + fxMesa->tmu_source[0]];
 
       tc0 = t->data;
       tc0_stride = t->stride;
@@ -89,7 +90,8 @@ static void TAG(emit)( struct gl_context *ctx,
    }
 
    if (HAVE_T1) {
-      const GLvector4f *t = VB->AttribPtr[_TNL_ATTRIB_TEX0 + fxMesa->tmu_source[1]];
+      const GLvector4f *t =
+         VB->AttribPtr[_TNL_ATTRIB_TEX0 + fxMesa->tmu_source[1]];
 
       tc1 = t->data;
       tc1_stride = t->stride;

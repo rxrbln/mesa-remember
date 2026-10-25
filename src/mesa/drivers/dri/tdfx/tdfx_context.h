@@ -282,7 +282,8 @@ struct tdfx_context {
 };
 
 #define TDFX_CONTEXT(ctx)	((tdfxContextPtr)(ctx))
-#define TDFX_VERTEX(fx, e)	((tdfxVertex *) ((fx)->verts + (e) * (fx)->vtx.stride))
+#define TDFX_VERTEX(fx, e) \
+   ((tdfxVertex *) ((fx)->verts + (e) * (fx)->vtx.stride))
 
 
 extern GLboolean

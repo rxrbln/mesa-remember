@@ -270,7 +270,8 @@ static struct {
 #define VERTEX tdfxVertex
 #define TAB rast_tab
 
-#define DEPTH_SCALE 1.0
+/* vertex z is in depth buffer units, the offset unit is one of them */
+#define DEPTH_SCALE (1.0f / ctx->DrawBuffer->_MRD)
 #define UNFILLED_TRI unfilled_tri
 #define UNFILLED_QUAD unfilled_quad
 #define VERT_X(_v) _v->x
@@ -716,8 +717,8 @@ static void tdfxRenderClippedLine( struct gl_context *ctx, GLuint ii, GLuint jj 
    tnl->Driver.Render.Line( ctx, ii, jj );
 }
 
-static void tdfxFastRenderClippedPoly( struct gl_context *ctx, const GLuint *elts,
-				       GLuint n )
+static void tdfxFastRenderClippedPoly( struct gl_context *ctx,
+				       const GLuint *elts, GLuint n )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT( ctx );
 

@@ -75,6 +75,11 @@
 				 SST_CU_MSEL(m) | SST_CU_REVERSE_BLEND | \
 				 SST_CU_ADD_CLOCAL)
 
+/* the FBI alpha unit adds its local alpha with add_alocal, as Glide does */
+#define FBI_ALPHA(f)		(((f) & SST_CU_ADD_CLOCAL) ? \
+				 ((f) & ~SST_CU_ADD_CLOCAL) | SST_CU_ADD_ALOCAL : \
+				 (f))
+
 #define TEX_COMBINE(rgb, a)	(((rgb) << SST_TC_SHIFT) | ((a) << SST_TCA_SHIFT))
 
 
@@ -166,13 +171,13 @@ static const GLuint fbiFunc[2][FBI_BLEND + 1] = {
       [FBI_DECAL] = CU_MIX(SST_CU_M_TEXA),
       [FBI_BLEND] = CU_MIX(SST_CU_M_TEXRGB),
    }, {
-      [FBI_CF] = CU_LOCAL,
+      [FBI_CF] = FBI_ALPHA(CU_LOCAL),
       [FBI_TEX] = CU_OTHER,
       [FBI_MUL] = CU_OTHER_MUL_LOCAL,
-      [FBI_ADD] = CU_OTHER_ADD_LOCAL,
-      [FBI_CF_MUL_INV_TEX] = CU_LOCAL_MUL_INV(SST_CU_M_TEXA),
-      [FBI_DECAL] = CU_MIX(SST_CU_M_TEXA),
-      [FBI_BLEND] = CU_MIX(SST_CU_M_TEXA),
+      [FBI_ADD] = FBI_ALPHA(CU_OTHER_ADD_LOCAL),
+      [FBI_CF_MUL_INV_TEX] = FBI_ALPHA(CU_LOCAL_MUL_INV(SST_CU_M_TEXA)),
+      [FBI_DECAL] = FBI_ALPHA(CU_MIX(SST_CU_M_TEXA)),
+      [FBI_BLEND] = FBI_ALPHA(CU_MIX(SST_CU_M_TEXA)),
    },
 };
 
@@ -701,7 +706,7 @@ setupTMU( tdfxContextPtr fxMesa, GLuint tmu, struct gl_texture_object *tObj,
    const GLint top = tBig ? 11 : 8;
    const GLint largeLod = top - ti->largeLog2;
    const GLint smallLod = ti->mipmap ? top - ti->smallLog2 : largeLod;
-   const GLint lodBias = CLAMP((GLint) lroundf(bias * 4.0f), -32, 31);
+   const GLint lodBias = lroundf(CLAMP(bias, -8.0f, 7.75f) * 4.0f);
    GLuint lod;
 
    lod = SST_TLOD_MINMAX_INT(largeLod, smallLod) | ti->lod |
@@ -894,7 +899,8 @@ tdfxUpdateTextureState( struct gl_context *ctx )
    else {
       /* the iterated color, cube, rectangle and 3D textures by swrast */
       tdfx_hw_set(&fxMesa->hw, TDFX_R_FBZCOLORPATH,
-		  (CU_LOCAL << SST_CC_SHIFT) | (CU_LOCAL << SST_CCA_SHIFT) |
+		  (CU_LOCAL << SST_CC_SHIFT) |
+		  (FBI_ALPHA(CU_LOCAL) << SST_CCA_SHIFT) |
 		  SST_PARMADJUST);
       ok = !ctx->Texture.Unit[0]._Current && !ctx->Texture.Unit[1]._Current;
    }

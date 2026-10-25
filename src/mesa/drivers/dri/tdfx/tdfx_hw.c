@@ -164,7 +164,7 @@ emit_regs(tdfxContextPtr fx, uint64_t mask)
          *dw = hw->reg[r];
          if (reg_desc[r].flags & R_RELOC)
             tdfx_cmdbuf_reloc(&fx->cmdbuf, dw, hw->bo[r],
-                              reg_desc[r].chip & (SST_CHIP_TMU0 | SST_CHIP_TMU1) ?
+                              (reg_desc[r].flags & R_TEXTURE) ?
                               TDFX_SUBMIT_BO_READ : TDFX_SUBMIT_BO_WRITE);
          dw++;
          mask &= ~TDFX_R_BIT(r);
@@ -188,9 +188,16 @@ tdfx_hw_set_bo(struct tdfx_hw_state *hw, unsigned r, struct tdfx_bo *bo,
       hw->dirty &= ~TDFX_R_BIT(r);
 }
 
+/* Difference to the next fog entry, 6.2 format, signed with fog zones */
+static inline uint32_t
+fog_delta(int cur, int next)
+{
+   return ((uint32_t) CLAMP(next - cur, -32, 31) << 2) & 0xff;
+}
+
 /*
  * fogTable (spec 8.38): 64 fog alpha values with the difference to the next
- * entry in 6.2 format, two entries per register.
+ * entry, two entries per register.
  */
 void
 tdfx_hw_set_fog_table(struct tdfx_hw_state *hw, const uint8_t *alpha)
@@ -200,8 +207,8 @@ tdfx_hw_set_fog_table(struct tdfx_hw_state *hw, const uint8_t *alpha)
    for (i = 0; i < 32; i++) {
       const uint32_t e0 = alpha[2 * i], e1 = alpha[2 * i + 1];
       const uint32_t n = (i == 31) ? e1 : alpha[2 * i + 2];
-      const uint32_t d0 = ((e1 - e0) << 2) & 0xff;
-      const uint32_t d1 = ((n - e1) << 2) & 0xff;
+      const uint32_t d0 = fog_delta(e0, e1);
+      const uint32_t d1 = fog_delta(e1, n);
 
       hw->fog_table[i] = (e1 << 24) | (d1 << 16) | (e0 << 8) | d0;
    }
@@ -243,6 +250,24 @@ hw_emit(tdfxContextPtr fx, uint64_t mask)
    }
 }
 
+/* A batch references at most a share of the video memory */
+static void
+hw_check_budget(tdfxContextPtr fx, struct tdfx_bo *extra)
+{
+   struct tdfx_hw_state *hw = &fx->hw;
+   struct tdfx_bo *bos[ARRAY_SIZE(reloc_regs) + 1];
+   const uint64_t limit = fx->fxScreen->vram_size *
+                          TDFX_BATCH_VRAM_PERCENT / 100;
+   unsigned i;
+
+   for (i = 0; i < ARRAY_SIZE(reloc_regs); i++)
+      bos[i] = hw->bo[reloc_regs[i]];
+   bos[i] = extra;
+   if (fx->cmdbuf.bo_size +
+       tdfx_cmdbuf_extra_size(&fx->cmdbuf, bos, ARRAY_SIZE(bos)) > limit)
+      tdfxFlushCmdBuf(fx);
+}
+
 /* Room for ndw dwords of drawing after the state, flushing if needed. */
 static void
 hw_prepare(tdfxContextPtr fx, unsigned ndw)
@@ -250,18 +275,8 @@ hw_prepare(tdfxContextPtr fx, unsigned ndw)
    struct tdfx_hw_state *hw = &fx->hw;
    uint64_t mask;
 
-   /* a batch references at most a share of the video memory */
    if (!hw->bos_checked) {
-      struct tdfx_bo *bos[ARRAY_SIZE(reloc_regs)];
-      const uint64_t limit = fx->fxScreen->vram_size *
-                             TDFX_BATCH_VRAM_PERCENT / 100;
-      unsigned i;
-
-      for (i = 0; i < ARRAY_SIZE(reloc_regs); i++)
-         bos[i] = hw->bo[reloc_regs[i]];
-      if (fx->cmdbuf.bo_size +
-          tdfx_cmdbuf_extra_size(&fx->cmdbuf, bos, ARRAY_SIZE(bos)) > limit)
-         tdfxFlushCmdBuf(fx);
+      hw_check_budget(fx, NULL);
       hw->bos_checked = true;
    }
 
@@ -509,7 +524,8 @@ tdfx_hw_strip(tdfxContextPtr fx, const uint32_t *elts, unsigned first,
 
 /* Later pieces of a fan repeat the center and the last rim vertex */
 void
-tdfx_hw_fan(tdfxContextPtr fx, const uint32_t *elts, unsigned first, unsigned count)
+tdfx_hw_fan(tdfxContextPtr fx, const uint32_t *elts, unsigned first,
+            unsigned count)
 {
    const uint32_t smode = SST_SMODE_FAN | cull_smode(&fx->hw);
    unsigned rim = 1;
@@ -631,6 +647,7 @@ tdfx_hw_fill(tdfxContextPtr fx, struct tdfx_bo *bo, uint32_t pitch,
    uint32_t *dw;
    unsigned n = 0;
 
+   hw_check_budget(fx, bo);
    hw_prepare(fx, ndw);
    dw = hw_space(fx, ndw);
    if (!dw)
