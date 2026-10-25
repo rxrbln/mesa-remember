@@ -181,7 +181,9 @@ tdfx_fallback_tri( tdfxContextPtr fxMesa,
    tdfx_translate_vertex( ctx, v0, &v[0] );
    tdfx_translate_vertex( ctx, v1, &v[1] );
    tdfx_translate_vertex( ctx, v2, &v[2] );
+   _swrast_render_start( ctx );
    _swrast_Triangle( ctx, &v[0], &v[1], &v[2] );
+   _swrast_render_finish( ctx );
 }
 
 
@@ -194,7 +196,9 @@ tdfx_fallback_line( tdfxContextPtr fxMesa,
    SWvertex v[2];
    tdfx_translate_vertex( ctx, v0, &v[0] );
    tdfx_translate_vertex( ctx, v1, &v[1] );
+   _swrast_render_start( ctx );
    _swrast_Line( ctx, &v[0], &v[1] );
+   _swrast_render_finish( ctx );
 }
 
 
@@ -205,7 +209,9 @@ tdfx_fallback_point( tdfxContextPtr fxMesa,
    struct gl_context *ctx = &fxMesa->glCtx;
    SWvertex v[1];
    tdfx_translate_vertex( ctx, v0, &v[0] );
+   _swrast_render_start( ctx );
    _swrast_Point( ctx, &v[0] );
+   _swrast_render_finish( ctx );
 }
 
 /***********************************************************************
