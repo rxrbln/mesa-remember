@@ -495,6 +495,9 @@ savageCreateContext( gl_api api,
    /* The engine has no border color, such textures render in software */
    ctx->Extensions.ARB_texture_border_clamp = true;
 
+   /* The engine samples no depth textures, software renders with them */
+   ctx->Extensions.ARB_depth_texture = true;
+
    /* DXT3 and DXT5 need the Savage4 family, S3_s3tc and DXT1 share the
     * extension flag with them
     */
