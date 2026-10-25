@@ -84,16 +84,16 @@
 /* Texture pitch 8 << 0..7 texels (TEXCTL tpitch), heights to 2048 */
 #define MYST_MAX_TEXTURE_LEVEL		10
 
-/* x y z rhw, RGBA bytes, s t */
+/* x y z rhw, RGBA bytes, s t and q of projective texture coordinates */
 typedef union {
    struct {
       GLfloat x, y, z, w;
       GLubyte color[4];
-      GLfloat s, t;
+      GLfloat s, t, q;
    } v;
-   GLfloat f[7];
-   GLuint ui[7];
-   GLubyte ub4[7][4];
+   GLfloat f[8];
+   GLuint ui[8];
+   GLubyte ub4[8][4];
 } mystVertex, *mystVertexPtr;
 
 typedef struct myst_context mystContextRec;
@@ -177,6 +177,7 @@ struct myst_context {
 
    GLubyte *verts;
    GLuint vertex_size;		/* dwords */
+   GLboolean tex_has_q;		/* vertices carry q, see mystSetVertexFormat */
    struct tnl_attr_map vertex_attrs[VERT_ATTRIB_MAX];
    GLuint vertex_attr_count;
    GLmatrix ViewportMatrix;

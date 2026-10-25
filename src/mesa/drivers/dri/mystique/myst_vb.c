@@ -60,11 +60,15 @@ GLboolean mystSetVertexFormat( struct gl_context *ctx )
    EMIT_ATTR( _TNL_ATTRIB_POS, EMIT_4F_VIEWPORT );
    EMIT_ATTR( _TNL_ATTRIB_COLOR0, EMIT_4UB_4F_RGBA );
 
+   /* q joins 1/w in the perspective divide of the texture unit */
+   mmesa->tex_has_q = GL_FALSE;
    if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_TEX0)) {
-      /* Projective texture coordinates need the software rasterizer */
-      if (VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 3)
-	 return GL_FALSE;
-      EMIT_ATTR( _TNL_ATTRIB_TEX0, EMIT_2F );
+      if (VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 3) {
+	 EMIT_ATTR( _TNL_ATTRIB_TEX0, EMIT_3F_XYW );
+	 mmesa->tex_has_q = GL_TRUE;
+      } else {
+	 EMIT_ATTR( _TNL_ATTRIB_TEX0, EMIT_2F );
+      }
    }
 
    mmesa->vertex_size = _tnl_install_attrs( ctx,

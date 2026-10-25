@@ -152,7 +152,8 @@ mystUpdateTextureState( struct gl_context *ctx )
 
    t = myst_tex_obj( tObj );
    ok = ctx->Texture._EnabledCoordUnits == 0x1 && tObj &&
-	(tObj->Target == GL_TEXTURE_2D || tObj->Target == GL_TEXTURE_RECTANGLE) &&
+	(tObj->Target == GL_TEXTURE_1D || tObj->Target == GL_TEXTURE_2D ||
+	 tObj->Target == GL_TEXTURE_RECTANGLE) &&
 	tObj->Image[0][tObj->Attrib.BaseLevel] &&
 	mystTexEnv( ctx->Texture.FixedFuncUnit[0].EnvMode,
 		    tObj->Image[0][tObj->Attrib.BaseLevel]->_BaseFormat,

@@ -119,7 +119,7 @@ mystGetParam( int fd, uint32_t param, uint64_t *value )
 }
 
 /* RGB565 and XRGB8888 with an optional 16 bit depth buffer, the engine has
- * no 32 bit Z gradient registers documented
+ * no 32 bit Z gradient registers documented; stencil is done by swrast
  */
 static const __DRIconfig **
 mystFillInModes( void )
@@ -132,7 +132,7 @@ mystFillInModes( void )
    static const GLenum back_buffer_modes[] = {
       __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
    };
-   static const uint8_t depth_bits[] = { 0, 16 }, stencil_bits[] = { 0, 0 };
+   static const uint8_t depth_bits[] = { 0, 16, 16 }, stencil_bits[] = { 0, 0, 8 };
    uint8_t msaa_samples_array[1] = { 0 };
    __DRIconfig **configs = NULL;
    unsigned i;

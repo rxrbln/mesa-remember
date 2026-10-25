@@ -143,7 +143,10 @@ myst_tri_lambda( mystContextPtr mmesa, const mystVertex *v0,
    const GLfloat x1 = v1->v.x - v0->v.x, y1 = v1->v.y - v0->v.y;
    const GLfloat x2 = v2->v.x - v0->v.x, y2 = v2->v.y - v0->v.y;
    const GLfloat area = x1 * y2 - x2 * y1;
-   const GLfloat q0 = v0->v.w, q1 = v1->v.w, q2 = v2->v.w;
+   const GLboolean hq = mmesa->tex_has_q;
+   const GLfloat q0 = v0->v.w * (hq ? v0->v.q : 1.0f);
+   const GLfloat q1 = v1->v.w * (hq ? v1->v.q : 1.0f);
+   const GLfloat q2 = v2->v.w * (hq ? v2->v.q : 1.0f);
    const GLfloat qc = (q0 + q1 + q2) * (1.0f / 3.0f);
    GLfloat u0, u1, u2, t0, t1, t2, uc, tc, ia;
    GLfloat dqdx, dqdy, dudx, dudy, dtdx, dtdy, rho2;
@@ -157,12 +160,12 @@ myst_tri_lambda( mystContextPtr mmesa, const mystVertex *v0,
       return GL_TRUE;
    }
 
-   u0 = v0->v.s * q0 * sw;
-   u1 = v1->v.s * q1 * sw;
-   u2 = v2->v.s * q2 * sw;
-   t0 = v0->v.t * q0 * sh;
-   t1 = v1->v.t * q1 * sh;
-   t2 = v2->v.t * q2 * sh;
+   u0 = v0->v.s * v0->v.w * sw;
+   u1 = v1->v.s * v1->v.w * sw;
+   u2 = v2->v.s * v2->v.w * sw;
+   t0 = v0->v.t * v0->v.w * sh;
+   t1 = v1->v.t * v1->v.w * sh;
+   t2 = v2->v.t * v2->v.w * sh;
    uc = (u0 + u1 + u2) * (1.0f / 3.0f) / qc;
    tc = (t0 + t1 + t2) * (1.0f / 3.0f) / qc;
 
@@ -302,18 +305,27 @@ mystEmitTriangle( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
       mystReg( mmesa, reg[c] + 12, myst_fixed( p.dy ) );
    }
 
-   /* s/q, t/q, q in 8.24, s and t normalized to the stored level, q
-    * relative to the largest 1/w
+   /* s/q, t/q, q in 8.24, s and t normalized to the stored level, q the
+    * 1/w (times the texture q) relative to the largest one
     */
    if (tex) {
       const GLboolean has_st = mmesa->vertex_size > 5;
-      const double qmax = MAX3( v[0]->v.w, v[1]->v.w, v[2]->v.w );
-      double s[3], t[3], q[3], s0 = 0.0, t0 = 0.0;
+      double s[3], t[3], q[3], qmax = 0.0, s0 = 0.0, t0 = 0.0;
 
       for (i = 0; i < 3; i++) {
-	 s[i] = has_st ? v[i]->v.s * mmesa->tex_scale_s : 0.0;
-	 t[i] = has_st ? v[i]->v.t * mmesa->tex_scale_t : 0.0;
-	 q[i] = qmax > 0.0 ? v[i]->v.w / qmax : 1.0;
+	 q[i] = v[i]->v.w * (mmesa->tex_has_q ? v[i]->v.q : 1.0f);
+	 qmax = MAX2( qmax, fabs( q[i] ) );
+      }
+      for (i = 0; i < 3; i++) {
+	 const double tq = mmesa->tex_has_q && v[i]->v.q != 0.0f ?
+			   v[i]->v.q : 1.0;
+
+	 /* s and t divided by the texture q per vertex, the plane of
+	  * s * q / q interpolates s
+	  */
+	 s[i] = has_st ? v[i]->v.s / tq * mmesa->tex_scale_s : 0.0;
+	 t[i] = has_st ? v[i]->v.t / tq * mmesa->tex_scale_t : 0.0;
+	 q[i] = qmax > 0.0 ? q[i] / qmax : 1.0;
       }
       /* Whole periods do not change repeating textures */
       if (!(mmesa->texctl & MYST_TC_CLAMPU))
