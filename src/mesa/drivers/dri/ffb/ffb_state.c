@@ -405,14 +405,25 @@ void ffbUpdateDrawBuffer(struct gl_context *ctx)
 	FALLBACK(ctx, FFB_BADATTR_DRAWBUFFER, fallback);
 }
 
-static void ffbDDDrawBuffer(struct gl_context *ctx)
+/* The front buffer is fetched from the window system on first use */
+static void ffbDDDrawBuffer( struct gl_context *ctx )
 {
-	ffbUpdateDrawBuffer(ctx);
+	__DRIcontext *driContext = FFB_CONTEXT(ctx)->driContext;
+
+	if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+	    driContext->driDrawablePriv)
+		ffb_update_renderbuffers( driContext, driContext->driDrawablePriv );
+
+	ffbUpdateDrawBuffer( ctx );
 }
 
-static void ffbDDReadBuffer(struct gl_context *ctx, GLenum buffer)
+static void ffbDDReadBuffer( struct gl_context *ctx, GLenum buffer )
 {
-	/* no-op, reads are done by mapping the renderbuffer */
+	__DRIcontext *driContext = FFB_CONTEXT(ctx)->driContext;
+
+	if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+	    driContext->driReadablePriv)
+		ffb_update_renderbuffers( driContext, driContext->driReadablePriv );
 }
 
 /* XXX Actually, should I be using FBC controls for this? -DaveM */
