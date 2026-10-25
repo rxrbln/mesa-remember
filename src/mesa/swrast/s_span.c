@@ -1029,6 +1029,10 @@ shade_texture_span(struct gl_context *ctx, SWspan *span)
       if ((span->arrayAttribs & VARYING_BITS_TEX_ANY) == 0x0)
          interpolate_texcoords(ctx, span);
 
+      /* Texturing combines GLchan colors, glDrawPixels may give floats */
+      if ((span->arrayMask & SPAN_RGBA) && span->array->ChanType != CHAN_TYPE)
+         convert_color_type(span, span->array->ChanType, CHAN_TYPE, 0);
+
       _swrast_texture_span(ctx, span);
    }
 }
