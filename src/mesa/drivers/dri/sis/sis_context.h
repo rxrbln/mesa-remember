@@ -109,12 +109,13 @@ sis_tex_obj( struct gl_texture_object *tObj )
    return (sisTexObjPtr) tObj;
 }
 
-/* Texture unit registers, see drm_sis_pkt_texture */
+/* Texture unit registers, see drm_sis_pkt_texture(_6326) */
 struct sis_tex_unit {
    sisTexObjPtr obj;
    GLuint set;
    GLuint mip;
    GLuint border;
+   GLuint blend, size, lum;	/* 6326 */
 };
 
 /* 3D engine registers, see drm_sis_pkt_context */

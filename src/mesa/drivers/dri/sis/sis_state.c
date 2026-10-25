@@ -503,6 +503,35 @@ sisSetupContextPacket( sisContextPtr smesa, struct drm_sis_pkt_context *c )
 }
 
 static GLboolean
+sis6326EmitTexture( sisContextPtr smesa )
+{
+   const struct sis_tex_unit *tu = &smesa->tex[0];
+   const sisTexObjPtr t = tu->obj;
+   struct drm_sis_pkt_texture_6326 *pkt;
+   GLint i, n = t->lastLevel - t->firstLevel + 1;
+
+   pkt = (struct drm_sis_pkt_texture_6326 *)
+      sis_cmdbuf_packet( &smesa->cmdbuf, SIS_PKT_TEXTURE_6326,
+			 sizeof(*pkt) / 4 );
+   if (!pkt)
+      return GL_FALSE;
+
+   memset( pkt, 0, sizeof(*pkt) );
+   pkt->bo = sis_cmdbuf_add_bo( &smesa->cmdbuf, t->bo, SIS_SUBMIT_BO_READ,
+				true );
+   pkt->set = tu->set;
+   pkt->blend = tu->blend;
+   pkt->size = tu->size;
+   pkt->lum_color = tu->lum;
+   pkt->border = tu->border;
+   for (i = 0; i < n; i++) {
+      pkt->offset[i] = t->offsets[i];
+      pkt->pitch[i] = t->pitches[i];
+   }
+   return GL_TRUE;
+}
+
+static GLboolean
 sisEmitTexture( sisContextPtr smesa, int unit )
 {
    const struct sis_tex_unit *tu = &smesa->tex[unit];
@@ -591,10 +620,16 @@ sisEmitHwState( sisContextPtr smesa, unsigned ndw )
       smesa->dirty |= SIS_UPLOAD_CLIP | SIS_UPLOAD_TEX0 | SIS_UPLOAD_TEX1;
    }
 
-   for (i = 0; i < SIS_MAX_TEXTURES; i++) {
-      if ((smesa->dirty & (SIS_UPLOAD_TEX0 << i)) && smesa->tex[i].obj &&
-	  !sisEmitTexture( smesa, i ))
+   if (smesa->is6326) {
+      if ((smesa->dirty & SIS_UPLOAD_TEX0) && smesa->tex[0].obj &&
+	  !sis6326EmitTexture( smesa ))
 	 return GL_FALSE;
+   } else {
+      for (i = 0; i < SIS_MAX_TEXTURES; i++) {
+	 if ((smesa->dirty & (SIS_UPLOAD_TEX0 << i)) && smesa->tex[i].obj &&
+	     !sisEmitTexture( smesa, i ))
+	    return GL_FALSE;
+      }
    }
 
    if (smesa->dirty & SIS_UPLOAD_CLIP) {
@@ -652,7 +687,7 @@ sisValidateState( struct gl_context *ctx )
       sisCalcViewport( ctx );
    }
 
-   if ((new_state & _NEW_TEXTURE) && !smesa->is6326)
+   if (new_state & _NEW_TEXTURE)
       sisUpdateTextureState( ctx );
 
    if (smesa->NewGLState & _SIS_NEW_HWSTATE)

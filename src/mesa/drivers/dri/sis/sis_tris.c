@@ -152,6 +152,24 @@ sis6326_quad( sisContextPtr smesa, sisVertex *v0, sisVertex *v1,
    sis6326_triangle( smesa, v1, v2, v3 );
 }
 
+/* Clipped polygons as fans of sorted triangles, the provoking vertex last
+ * like fast_clipped_poly of t_dd_triemit.h
+ */
+static void
+sis6326_fast_clipped_poly( struct gl_context *ctx, const GLuint *elts,
+			   GLuint n )
+{
+   sisContextPtr smesa = SIS_CONTEXT(ctx);
+   const GLuint stride = smesa->vertex_size * sizeof(int);
+   GLubyte *verts = (GLubyte *) smesa->verts;
+   sisVertex *start = (sisVertex *) (verts + elts[0] * stride);
+   GLuint i;
+
+   for (i = 2; i < n; i++)
+      sis6326_triangle( smesa, (sisVertex *) (verts + elts[i - 1] * stride),
+			(sisVertex *) (verts + elts[i] * stride), start );
+}
+
 /* Direction dword set for Y major lines */
 static void
 sis6326_line( sisContextPtr smesa, sisVertex *v0, sisVertex *v1 )
@@ -593,7 +611,8 @@ sisChooseRenderState( struct gl_context *ctx )
       if (index == 0) {
 	 tnl->Driver.Render.PrimTabVerts = sis_render_tab_verts;
 	 tnl->Driver.Render.PrimTabElts = sis_render_tab_elts;
-	 tnl->Driver.Render.ClippedPolygon = sis_fast_clipped_poly;
+	 tnl->Driver.Render.ClippedPolygon = smesa->is6326 ?
+	    sis6326_fast_clipped_poly : sis_fast_clipped_poly;
       } else {
 	 tnl->Driver.Render.PrimTabVerts = _tnl_render_tab_verts;
 	 tnl->Driver.Render.PrimTabElts = _tnl_render_tab_elts;

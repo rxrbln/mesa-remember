@@ -100,8 +100,8 @@ sis6326_blend_src( GLenum factor )
 
 /*
  * The 6326 has no colour or stencil masks, no stencil, no culling and
- * draws fog from per vertex factors computed by TNL; texturing is not
- * brought up yet.
+ * draws fog from per vertex factors computed by TNL; one texture unit,
+ * see sisUpdateTextureState.
  */
 void
 sis6326UpdateHWState( struct gl_context *ctx )
@@ -178,10 +178,14 @@ sis6326UpdateHWState( struct gl_context *ctx )
 	       FLOAT_TO_UBYTE( ctx->Fog.Color[2] );
    if (ctx->Fog.Enabled)
       hw->hwCapEnable |= S6326_ENABLE_Fog;
-   FALLBACK( smesa, SIS_FALLBACK_TEXTURE, ctx->Texture._EnabledCoordUnits != 0 );
 
    if (_mesa_need_secondary_color(ctx))
       hw->hwCapEnable |= S6326_ENABLE_Specular;
+
+   /* The texture cache is cleared by the kernel on every texture packet */
+   if (smesa->tex[0].obj)
+      hw->hwCapEnable |= S6326_ENABLE_Texture | S6326_ENABLE_TextureCache |
+			 S6326_ENABLE_TexturePerspective;
 
    smesa->flat_shade = ctx->Light.ShadeModel == GL_FLAT;
    smesa->dirty |= SIS_UPLOAD_CONTEXT;

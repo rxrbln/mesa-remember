@@ -228,7 +228,8 @@ sisChooseTextureFormat( struct gl_context *ctx, GLenum target,
    case GL_ALPHA12:
    case GL_ALPHA16:
    case GL_COMPRESSED_ALPHA:
-      return MESA_FORMAT_A_UNORM8;
+      /* The 6326 has no alpha and intensity formats, AL88 holds them */
+      return smesa->is6326 ? MESA_FORMAT_LA_UNORM8 : MESA_FORMAT_A_UNORM8;
 
    case 1:
    case GL_LUMINANCE:
@@ -256,7 +257,7 @@ sisChooseTextureFormat( struct gl_context *ctx, GLenum target,
    case GL_INTENSITY12:
    case GL_INTENSITY16:
    case GL_COMPRESSED_INTENSITY:
-      return MESA_FORMAT_I_UNORM8;
+      return smesa->is6326 ? MESA_FORMAT_LA_UNORM8 : MESA_FORMAT_I_UNORM8;
 
    case GL_YCBCR_MESA:
       if (type == GL_UNSIGNED_SHORT_8_8_APPLE ||
