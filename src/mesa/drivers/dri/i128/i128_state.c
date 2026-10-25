@@ -369,6 +369,10 @@ void i128CalcViewport( struct gl_context *ctx )
       translate[1] = ctx->DrawBuffer->Height - translate[1];
    }
 
+   /* The rasterizer samples at the pixel corner, GL at the pixel center */
+   translate[0] -= 0.5f;
+   translate[1] -= 0.5f;
+
    /* 3D_CTRL ZS scales Z by 2^n, z = 1.0 would wrap: scale to
     * (2^n - 1) / 2^n like clears and readbacks
     */
