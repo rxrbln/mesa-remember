@@ -118,7 +118,10 @@ s3v_tri_lambda( s3vContextPtr vmesa, const s3vVertex *v0,
  * Compute the register block of one triangle, see S3VIRGE_PKT_TRI.  The
  * engine draws dy02 rows upwards from YSTART; x is 12.20 (S11.20), z 16.15
  * and the colors 8.7 fixed point.  Rows are covered when their center is
- * inside, start values are taken at the center of the first row.
+ * inside, start values are taken at the center of the first row.  In a row
+ * the engine covers the pixels whose left corner lies between the edges and
+ * evaluates attributes there, relative to the edge (measured): x is moved
+ * half a pixel left for GL's pixel centers.
  */
 static void
 s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
@@ -160,7 +163,7 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
    }
 
    for (i = 0; i < 3; i++) {
-      x[i] = s3v_fixed( v[i]->v.x * 1024.0 * 1024.0 );
+      x[i] = s3v_fixed( (v[i]->v.x - 0.5f) * 1024.0 * 1024.0 );
       fy[i] = h - v[i]->v.y;
       /* lowest row whose center lies above the vertex */
       y[i] = (int) ceilf( fy[i] - 0.5f ) - 1;
@@ -262,12 +265,12 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
       b = s3vAllocVerts( vmesa, affine ? vmesa->tri_prim - 4 : vmesa->tri_prim,
 			 S3VIRGE_TRI_TEX_DWORDS );
 
-      /* Start values at the first row center, sampled at the pixel center */
+      /* Start values on the 02 edge at the first row center */
       *b++ = tbv;
       *b++ = tbu;
       *b++ = s3v_fixed( dwx );
       *b++ = s3v_fixed( dwy );
-      *b++ = s3v_fixed( rw[0] + ydiff * dwy + 0.5 * dwx );
+      *b++ = s3v_fixed( rw[0] + ydiff * dwy );
       *b++ = 0;			/* no mip level interpolation */
       *b++ = s3v_fixed( dvx );
       *b++ = s3v_fixed( dux );
@@ -275,8 +278,8 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
       *b++ = s3v_fixed( dvy );
       *b++ = s3v_fixed( duy );
       *b++ = 0;
-      *b++ = s3v_fixed( rv[0] + ydiff * dvy + 0.5 * dvx );
-      *b++ = s3v_fixed( ru[0] + ydiff * duy + 0.5 * dux );
+      *b++ = s3v_fixed( rv[0] + ydiff * dvy );
+      *b++ = s3v_fixed( ru[0] + ydiff * duy );
    } else {
       b = s3vAllocVerts( vmesa, vmesa->tri_prim, S3VIRGE_TRI_GOURAUD_DWORDS );
    }
