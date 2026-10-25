@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -25,14 +26,21 @@
 #ifndef _SAVAGE_SPAN_H
 #define _SAVAGE_SPAN_H
 
-#include "drirenderbuffer.h"
+#include "main/formats.h"
+#include "savagecontext.h"
 
-
-extern void savageDDInitSpanFuncs( struct gl_context *ctx );
-
-extern void
-savageSetSpanFunctions(driRenderbuffer *rb, const struct gl_config *vis,
-                       GLboolean float_depth);
+struct savage_renderbuffer *
+savage_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv );
+void savageInitRenderbufferFuncs( struct dd_function_table *functions );
+void savageDDInitSpanFuncs( struct gl_context *ctx );
+void savageRenderbufferSync( savageContextPtr imesa,
+                             struct savage_renderbuffer *srb );
+void savageRenderbufferFilled( struct savage_renderbuffer *srb,
+                               GLint x, GLint y, GLint w, GLint h,
+                               GLuint value, GLuint mask );
+void savageRenderbufferRelease( savageContextPtr imesa,
+                                struct savage_renderbuffer *srb );
+void savageSyncRenderbuffers( savageContextPtr imesa );
 
 
 /*
@@ -55,7 +63,7 @@ savageSetSpanFunctions(driRenderbuffer *rb, const struct gl_config *vis,
  *
  * Note that there is no encoding for numbers < 2^-16.
  */
-static INLINE GLuint savageEncodeFloat16( GLdouble x )
+static inline GLuint savageEncodeFloat16( GLdouble x )
 {
     GLint r = (GLint)(x * 0x10000000);
     GLint exp = 0;
@@ -67,7 +75,7 @@ static INLINE GLuint savageEncodeFloat16( GLdouble x )
     }
     return exp > 0xf ? 0xffff : (r - 0x1000) | (exp << 12);
 }
-static INLINE GLdouble savageDecodeFloat16( GLuint x )
+static inline GLdouble savageDecodeFloat16( GLuint x )
 {
     static const GLdouble pow2[16] = {
 	1.0/(1<<28), 1.0/(1<<27), 1.0/(1<<26), 1.0/(1<<25),
@@ -92,7 +100,7 @@ static INLINE GLdouble savageDecodeFloat16( GLuint x )
  *
  * Details analogous to the 16-bit format.
  */
-static INLINE GLuint savageEncodeFloat24( GLdouble x )
+static inline GLuint savageEncodeFloat24( GLdouble x )
 {
     int64_t r = (int64_t)(x * ((int64_t)1 << (19+32)));
     GLint exp = 0;
@@ -105,7 +113,7 @@ static INLINE GLuint savageEncodeFloat24( GLdouble x )
     return exp > 0x1f ? 0xffffff : (r - 0x80000) | (exp << 19);
 }
 #define _1 (int64_t)1
-static INLINE GLdouble savageDecodeFloat24( GLuint x )
+static inline GLdouble savageDecodeFloat24( GLuint x )
 {
     static const GLdouble pow2[32] = {
 	1.0/(_1<<51), 1.0/(_1<<50), 1.0/(_1<<49), 1.0/(_1<<48),

@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -29,55 +30,15 @@
 #include "main/mtypes.h"
 
 #include "savagecontext.h"
-#include "texmem.h"
 
-#define SAVAGE_TEX_MAXLEVELS 12
-
-/** \brief Texture tiling information */
-typedef struct savage_tileinfo_t {
-    GLuint width, height;       /**< tile width and height */
-    GLuint wInSub, hInSub;      /**< tile width and height in subtiles */
-    GLuint subWidth, subHeight; /**< subtile width and height */
-    GLuint tinyOffset[2];       /**< internal offsets size 1 and 2 images */
-} savageTileInfo, *savageTileInfoPtr;
-
-typedef struct {
-    GLuint offset;
-    GLuint nTiles;
-    GLuint *dirtyTiles;		/* bit vector of dirty tiles (still unused) */
-} savageTexImage;
-
-typedef struct {
-    driTextureObject base;
-
-    GLubyte *bufAddr;
-
-    GLuint age;
-    savageTexImage image[SAVAGE_TEX_MAXLEVELS];
-    GLuint dirtySubImages;
-
-    struct {
-	GLuint sWrapMode, tWrapMode;
-	GLuint minFilter, magFilter;
-	GLuint physAddr;
-    } setup;
-
-    GLuint hwFormat;
-    GLuint texelBytes;
-    const savageTileInfo *tileInfo;
-} savageTexObj, *savageTexObjPtr;
-
-#define SAVAGE_NO_PALETTE        0x0
-#define SAVAGE_USE_PALETTE       0x1
-#define SAVAGE_UPDATE_PALETTE    0x2
-#define SAVAGE_FALLBACK_PALETTE  0x4
-#define __HWEnvCombineSingleUnitScale(imesa, flag0, flag1, TexBlendCtrl)
-#define __HWParseTexEnvCombine(imesa, flag0, TexCtrl, TexBlendCtrl)
-
-
+GLboolean savageSetupTexture( savageContextPtr imesa,
+                              struct gl_texture_object *tObj,
+                              const struct gl_sampler_object *samp );
+GLboolean savageTexLevels( const struct gl_texture_object *tObj,
+                           const struct gl_sampler_object *samp,
+                           GLint *first, GLint *last );
+struct savage_bo *savageTexUnitBO( savageContextPtr imesa, GLuint unit );
 void savageUpdateTextureState( struct gl_context *ctx );
 void savageDDInitTextureFuncs( struct dd_function_table *functions );
-
-void savageDestroyTexObj( savageContextPtr imesa, savageTexObjPtr t );
 
 #endif

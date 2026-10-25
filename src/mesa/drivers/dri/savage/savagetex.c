@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -23,22 +24,32 @@
  */
 
 
+/**
+ * \file savagetex.c
+ * Texture state, tiled texture layout and upload into buffer objects.
+ */
+
+#include <stdlib.h>
+#include <string.h>
+
 #include "main/context.h"
-#include "main/mm.h"
 #include "main/macros.h"
-#include "main/texstore.h"
+#include "main/mipmap.h"
+#include "main/samplerobj.h"
+#include "main/texformat.h"
 #include "main/texobj.h"
+#include "main/teximage.h"
 #include "main/colormac.h"
-#include "main/simple_list.h"
 #include "main/enums.h"
+#include "swrast/swrast.h"
+#include "util/u_memory.h"
 
 #include "savagecontext.h"
 #include "savagetex.h"
 #include "savagetris.h"
 #include "savageioctl.h"
 #include "savage_bci.h"
-
-#include "xmlpool.h"
+#include "savage_swap.h"
 
 #define TILE_INDEX_DXT1 0
 #define TILE_INDEX_8    1
@@ -46,10 +57,12 @@
 #define TILE_INDEX_DXTn 3
 #define TILE_INDEX_32   4
 
-/* On Savage4 the texure LOD-bias needs an offset of ~ 0.3 to get
- * somewhere close to software rendering.
+/* The Savage4 LOD grows faster than log2 of the scale factor: at 1:1 it
+ * is about 0.2 low at level 1 and 0.5 high at level 4 (measured with
+ * tools/savage-gl-probe.c), within the GL scale factor approximation of at
+ * most one level.  A bias of -0.125 (S4.4) selects levels 1 to 4 exactly.
  */
-#define SAVAGE4_LOD_OFFSET 10
+#define SAVAGE4_LOD_OFFSET (-2)
 
 /* Tile info for S3TC formats counts in 4x4 blocks instead of texels.
  * In DXT1 each block is encoded in 64 bits. In DXT3 and 5 each block is
@@ -92,7 +105,7 @@ static const savageTileInfo tileInfo_s3d_s4[5] = {
  * \param w   width in bytes
  */
 #define SUBTILE_FUNC(w,h)					\
-static INLINE GLubyte *savageUploadSubtile_##w##x##h		\
+static inline GLubyte *savageUploadSubtile_##w##x##h		\
 (GLubyte *dest, GLubyte *src, GLuint srcStride)			\
 {								\
     GLuint y;							\
@@ -147,7 +160,7 @@ static void savageUploadTile (const savageTileInfo *tileInfo,
     case 16: subtileFunc = tileInfo->subHeight == 8 ?
 		 savageUploadSubtile_16x8 : savageUploadSubtile_16x2; break;
     case 32: subtileFunc = savageUploadSubtile_32x8; break;
-    default: assert(0);
+    default: unreachable("bad subtile width");
     }
     for (sy = 0; sy < hInSub; ++sy) {
 	srcSTile = srcSRow;
@@ -228,24 +241,17 @@ static void savageUploadTiny (const savageTileInfo *tileInfo,
     }
 }
 
-/** \brief Upload an image from mesa's internal copy.
+/** \brief Upload an image from a packed copy of mesa's image.
  */
-static void savageUploadTexLevel( savageTexObjPtr t, int level )
+static void savageUploadTexLevel( savageContextPtr imesa, savageTexObjPtr t,
+				  int level, GLubyte *data, GLubyte *map )
 {
-    const struct gl_texture_image *image = t->base.tObj->Image[0][level];
+    const struct gl_texture_image *image = t->base.Image[0][level];
     const savageTileInfo *tileInfo = t->tileInfo;
-    GLuint pixWidth = image->Width2, pixHeight = image->Height2;
+    GLuint pixWidth = image->Width, pixHeight = image->Height;
     GLuint bpp = t->texelBytes;
     GLuint width, height;
-
-    /* FIXME: Need triangle (rather than pixel) fallbacks to simulate
-     * this using normal textured triangles.
-     *
-     * DO THIS IN DRIVER STATE MANAGMENT, not hardware state.
-     */
-    if(image->Border != 0) 
-	fprintf (stderr, "Not supported texture border %d.\n",
-		 (int) image->Border);
+    GLubyte *base = map + t->offsets[level - t->firstLevel];
 
     if (t->hwFormat == TFT_S3TC4A4Bit || t->hwFormat == TFT_S3TC4CA4Bit ||
 	t->hwFormat == TFT_S3TC4Bit) {
@@ -257,67 +263,48 @@ static void savageUploadTexLevel( savageTexObjPtr t, int level )
     }
 
     if (pixWidth >= 8 && pixHeight >= 8) {
-	GLuint *dirtyPtr = t->image[level].dirtyTiles;
-	GLuint dirtyMask = 1;
-
 	if (width >= tileInfo->width && height >= tileInfo->height) {
 	    GLuint wInTiles = width / tileInfo->width;
 	    GLuint hInTiles = height / tileInfo->height;
-	    GLubyte *srcTRow = image->Data, *src;
-	    GLubyte *dest = (GLubyte *)(t->bufAddr + t->image[level].offset);
+	    GLubyte *srcTRow = data, *src;
+	    GLubyte *dest = base;
 	    GLuint x, y;
 	    for (y = 0; y < hInTiles; ++y) {
 		src = srcTRow;
 		for (x = 0; x < wInTiles; ++x) {
-		    if (*dirtyPtr & dirtyMask) {
-			savageUploadTile (tileInfo,
-					  tileInfo->wInSub, tileInfo->hInSub,
-					  bpp, src, width * bpp, dest);
-		    }
+		    savageUploadTile (tileInfo,
+				      tileInfo->wInSub, tileInfo->hInSub,
+				      bpp, src, width * bpp, dest);
 		    src += tileInfo->width * bpp;
 		    dest += 2048; /* tile size is always 2k */
-		    if (dirtyMask == 1<<31) {
-			dirtyMask = 1;
-			dirtyPtr++;
-		    } else
-			dirtyMask <<= 1;
 		}
 		srcTRow += width * tileInfo->height * bpp;
 	    }
 	} else if (width >= tileInfo->width) {
 	    GLuint wInTiles = width / tileInfo->width;
-	    GLubyte *src = image->Data;
-	    GLubyte *dest = (GLubyte *)(t->bufAddr + t->image[level].offset);
+	    GLubyte *src = data;
+	    GLubyte *dest = base;
 	    GLuint tileStride = tileInfo->width * bpp * height;
-	    savageContextPtr imesa = (savageContextPtr)t->base.heap->driverContext;
 	    GLuint x;
 	    /* Savage3D-based chips seem so use a constant tile stride
 	     * of 2048 for vertically incomplete tiles, but only if
 	     * the color depth is 32bpp. Nobody said this was supposed
 	     * to be logical!
 	     */
-	    if (bpp == 4 && imesa->savageScreen->chipset < S3_SAVAGE4)
+	    if (bpp == 4 && imesa->isS3D)
 		tileStride = 2048;
 	    for (x = 0; x < wInTiles; ++x) {
-		if (*dirtyPtr & dirtyMask) {
-		    savageUploadTile (tileInfo,
-				      tileInfo->wInSub,
-				      height / tileInfo->subHeight,
-				      bpp, src, width * bpp, dest);
-		}
+		savageUploadTile (tileInfo,
+				  tileInfo->wInSub,
+				  height / tileInfo->subHeight,
+				  bpp, src, width * bpp, dest);
 		src += tileInfo->width * bpp;
 		dest += tileStride;
-		if (dirtyMask == 1<<31) {
-		    dirtyMask = 1;
-		    dirtyPtr++;
-		} else
-		    dirtyMask <<= 1;
 	    }
 	} else {
 	    savageUploadTile (tileInfo, width / tileInfo->subWidth,
 			      height / tileInfo->subHeight, bpp,
-			      image->Data, width * bpp,
-			      (GLubyte *)(t->bufAddr+t->image[level].offset));
+			      data, width * bpp, base);
 	}
     } else {
 	GLuint minHeight, minWidth, hRepeat, vRepeat, x, y;
@@ -336,9 +323,7 @@ static void savageUploadTexLevel( savageTexObjPtr t, int level )
 	    GLuint offset = y * tileInfo->subWidth*height * bpp;
 	    for (x = 0; x < hRepeat; ++x) {
 		savageUploadTiny (tileInfo, pixWidth, pixHeight,
-				  width, height, bpp, image->Data,
-				  (GLubyte *)(t->bufAddr +
-					      t->image[level].offset+offset));
+				  width, height, bpp, data, base + offset);
 		offset += width * bpp;
 	    }
 	}
@@ -390,274 +375,16 @@ static GLuint savageCompressedTexImageSize (GLuint width, GLuint height,
 	return 4 * bpp;
 }
 
-/** \brief Compute the number of (partial) tiles of a texture image
- */
-static GLuint savageTexImageTiles (GLuint width, GLuint height,
-				   const savageTileInfo *tileInfo)
-{
-   return (width + tileInfo->width - 1) / tileInfo->width *
-      (height + tileInfo->height - 1) / tileInfo->height;
-}
-
-/** \brief Mark dirty tiles
- *
- * Some care must be taken because tileInfo may not be set or not
- * up-to-date. So we check if tileInfo is initialized and if the number
- * of tiles in the bit vector matches the number of tiles computed from
- * the current tileInfo.
- */
-static void savageMarkDirtyTiles (savageTexObjPtr t, GLuint level,
-				  GLuint totalWidth, GLuint totalHeight,
-				  GLint xoffset, GLint yoffset,
-				  GLsizei width, GLsizei height)
-{
-   GLuint wInTiles, hInTiles;
-   GLuint x0, y0, x1, y1;
-   GLuint x, y;
-   if (!t->tileInfo)
-      return;
-   wInTiles = (totalWidth + t->tileInfo->width - 1) / t->tileInfo->width;
-   hInTiles = (totalHeight + t->tileInfo->height - 1) / t->tileInfo->height;
-   if (wInTiles * hInTiles != t->image[level].nTiles)
-      return;
-
-   x0 = xoffset / t->tileInfo->width;
-   y0 = yoffset / t->tileInfo->height;
-   x1 = (xoffset + width - 1) / t->tileInfo->width;
-   y1 = (yoffset + height - 1) / t->tileInfo->height;
-
-   for (y = y0; y <= y1; ++y) {
-      GLuint *ptr = t->image[level].dirtyTiles + (y * wInTiles + x0) / 32;
-      GLuint mask = 1 << (y * wInTiles + x0) % 32;
-      for (x = x0; x <= x1; ++x) {
-	 *ptr |= mask;
-	 if (mask == (1<<31)) {
-	    ptr++;
-	    mask = 1;
-	 } else {
-	    mask <<= 1;
-	 }
-      }
-   }
-}
-
-/** \brief Mark all tiles as dirty
- */
-static void savageMarkAllTiles (savageTexObjPtr t, GLuint level)
-{
-   GLuint words = (t->image[level].nTiles + 31) / 32;
-   if (words)
-      memset(t->image[level].dirtyTiles, ~0, words*sizeof(GLuint));
-}
-
-
-static void savageSetTexWrapping(savageTexObjPtr tex, GLenum s, GLenum t)
-{
-    tex->setup.sWrapMode = s;
-    tex->setup.tWrapMode = t;
-}
-
-static void savageSetTexFilter(savageTexObjPtr t, GLenum minf, GLenum magf)
-{
-   t->setup.minFilter = minf;
-   t->setup.magFilter = magf;
-}
-
-
-/* Need a fallback ?
- */
-static void savageSetTexBorderColor(savageTexObjPtr t, const GLfloat color[4])
-{
-/*    t->Setup[SAVAGE_TEXREG_TEXBORDERCOL] =  */
-    /*t->setup.borderColor = SAVAGEPACKCOLOR8888(color[0],color[1],color[2],color[3]); */
-}
-
-
-
-static savageTexObjPtr
-savageAllocTexObj( struct gl_texture_object *texObj ) 
-{
-   savageTexObjPtr t;
-
-   t = (savageTexObjPtr) calloc(1,sizeof(*t));
-   texObj->DriverData = t;
-   if ( t != NULL ) {
-      GLuint i;
-
-      /* Initialize non-image-dependent parts of the state:
-       */
-      t->base.tObj = texObj;
-      t->base.dirty_images[0] = 0;
-      t->dirtySubImages = 0;
-      t->tileInfo = NULL;
-
-      /* Initialize dirty tiles bit vectors
-       */
-      for (i = 0; i < SAVAGE_TEX_MAXLEVELS; ++i)
-	 t->image[i].nTiles = 0;
-
-      /* FIXME Something here to set initial values for other parts of
-       * FIXME t->setup?
-       */
-  
-      make_empty_list( &t->base );
-
-      savageSetTexWrapping(t,texObj->Sampler.WrapS,texObj->Sampler.WrapT);
-      savageSetTexFilter(t,texObj->Sampler.MinFilter,texObj->Sampler.MagFilter);
-      savageSetTexBorderColor(t,texObj->Sampler.BorderColor.f);
-   }
-
-   return t;
-}
-
-/* Mesa texture formats for alpha-images on Savage3D/IX/MX
- *
- * Promoting texture images to ARGB888 or ARGB4444 doesn't work
- * because we can't tell the hardware to ignore the color components
- * and only use the alpha component. So we define our own texture
- * formats that promote to ARGB8888 or ARGB4444 and set the color
- * components to white. This way we get the correct result.
- */
-
-#if 0
-/* Using MESA_FORMAT_RGBA8888 to store alpha-only textures should
- * work but is space inefficient.
- */
-
-static GLboolean
-_savage_texstore_a1114444(TEXSTORE_PARAMS);
-
-static GLboolean
-_savage_texstore_a1118888(TEXSTORE_PARAMS);
-
-static struct gl_texture_format _savage_texformat_a1114444 = {
-    MESA_FORMAT_ARGB4444,		/* MesaFormat */
-    GL_RGBA,				/* BaseFormat */
-    GL_UNSIGNED_NORMALIZED_ARB,		/* DataType */
-    4,					/* RedBits */
-    4,					/* GreenBits */
-    4,					/* BlueBits */
-    4,					/* AlphaBits */
-    0,					/* LuminanceBits */
-    0,					/* IntensityBits */
-    0,					/* IndexBits */
-    0,					/* DepthBits */
-    0,					/* StencilBits */
-    2,					/* TexelBytes */
-    _savage_texstore_a1114444,		/* StoreTexImageFunc */
-    NULL, NULL, NULL, NULL, NULL, NULL  /* FetchTexel* filled in by 
-					 * savageDDInitTextureFuncs */
-};
-static struct gl_texture_format _savage_texformat_a1118888 = {
-    MESA_FORMAT_ARGB8888,		/* MesaFormat */
-    GL_RGBA,				/* BaseFormat */
-    GL_UNSIGNED_NORMALIZED_ARB,		/* DataType */
-    8,					/* RedBits */
-    8,					/* GreenBits */
-    8,					/* BlueBits */
-    8,					/* AlphaBits */
-    0,					/* LuminanceBits */
-    0,					/* IntensityBits */
-    0,					/* IndexBits */
-    0,					/* DepthBits */
-    0,					/* StencilBits */
-    4,					/* TexelBytes */
-    _savage_texstore_a1118888,		/* StoreTexImageFunc */
-    NULL, NULL, NULL, NULL, NULL, NULL  /* FetchTexel* filled in by 
-					 * savageDDInitTextureFuncs */
-};
-
-
-static GLboolean
-_savage_texstore_a1114444(TEXSTORE_PARAMS)
-{
-    const GLchan *tempImage = _mesa_make_temp_chan_image(ctx, dims,
-                                                 baseInternalFormat,
-                                                 baseInternalFormat,
-                                                 srcWidth, srcHeight, srcDepth,
-                                                 srcFormat, srcType, srcAddr,
-                                                 srcPacking);
-    const GLchan *src = tempImage;
-    GLint img, row, col;
-
-    ASSERT(dstFormat == &_savage_texformat_a1114444);
-    ASSERT(baseInternalFormat == GL_ALPHA);
-
-    if (!tempImage)
-	return GL_FALSE;
-    for (img = 0; img < srcDepth; img++) {
-        GLuint texelBytes = _mesa_get_format_bytes(dstFormat);
-        GLubyte *dstRow = (GLubyte *) dstAddr
-           + dstImageOffsets[dstZoffset + img] * texelBytes
-           + dstYoffset * dstRowStride
-           + dstXoffset * texelBytes;
-	for (row = 0; row < srcHeight; row++) {
-            GLushort *dstUI = (GLushort *) dstRow;
-	    for (col = 0; col < srcWidth; col++) {
-		dstUI[col] = PACK_COLOR_4444( CHAN_TO_UBYTE(src[0]),
-					      255, 255, 255 );
-		src += 1;
-            }
-            dstRow += dstRowStride;
-	}
-    }
-    free((void *) tempImage);
-
-    return GL_TRUE;
-}
-
-
-static GLboolean
-_savage_texstore_a1118888(TEXSTORE_PARAMS)
-{
-    const GLchan *tempImage = _mesa_make_temp_chan_image(ctx, dims,
-                                                 baseInternalFormat,
-                                                 baseInternalFormat,
-                                                 srcWidth, srcHeight, srcDepth,
-                                                 srcFormat, srcType, srcAddr,
-                                                 srcPacking);
-    const GLchan *src = tempImage;
-    GLint img, row, col;
-
-    ASSERT(dstFormat == &_savage_texformat_a1118888);
-    ASSERT(baseInternalFormat == GL_ALPHA);
-
-    if (!tempImage)
-	return GL_FALSE;
-    for (img = 0; img < srcDepth; img++) {
-        GLuint texelBytes = _mesa_get_format_bytes(dstFormat);
-        GLubyte *dstRow = (GLubyte *) dstAddr
-           + dstImageOffsets[dstZoffset + img] * texelBytes
-           + dstYoffset * dstRowStride
-           + dstXoffset * texelBytes;
-	for (row = 0; row < srcHeight; row++) {
-            GLuint *dstUI = (GLuint *) dstRow;
-	    for (col = 0; col < srcWidth; col++) {
-		dstUI[col] = PACK_COLOR_8888( CHAN_TO_UBYTE(src[0]),
-					      255, 255, 255 );
-		src += 1;
-            }
-            dstRow += dstRowStride;
-	}
-    }
-    free((void *) tempImage);
-
-    return GL_TRUE;
-}
-#endif
-
-
-/* Called by the _mesa_store_teximage[123]d() functions. */
-static gl_format
-savageChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
-			   GLenum format, GLenum type )
+static mesa_format
+savageChooseTextureFormat( struct gl_context *ctx, GLenum target,
+			   GLint internalFormat, GLenum format, GLenum type )
 {
    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
    const GLboolean do32bpt =
        ( imesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_32 );
    const GLboolean force16bpt =
        ( imesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_FORCE_16 );
-   const GLboolean isSavage4 = (imesa->savageScreen->chipset >= S3_SAVAGE4);
+   const GLboolean isSavage4 = !imesa->isS3D;
    (void) format;
 
    switch ( internalFormat ) {
@@ -667,15 +394,15 @@ savageChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
       switch ( type ) {
       case GL_UNSIGNED_INT_10_10_10_2:
       case GL_UNSIGNED_INT_2_10_10_10_REV:
-	 return do32bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB1555;
+	 return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G5R5A1_UNORM;
       case GL_UNSIGNED_SHORT_4_4_4_4:
       case GL_UNSIGNED_SHORT_4_4_4_4_REV:
-	 return MESA_FORMAT_ARGB4444;
+	 return MESA_FORMAT_B4G4R4A4_UNORM;
       case GL_UNSIGNED_SHORT_5_5_5_1:
       case GL_UNSIGNED_SHORT_1_5_5_5_REV:
-	 return MESA_FORMAT_ARGB1555;
+	 return MESA_FORMAT_B5G5R5A1_UNORM;
       default:
-         return do32bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB4444;
+         return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
       }
 
    case 3:
@@ -684,133 +411,103 @@ savageChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
       switch ( type ) {
       case GL_UNSIGNED_SHORT_4_4_4_4:
       case GL_UNSIGNED_SHORT_4_4_4_4_REV:
-	 return MESA_FORMAT_ARGB4444;
+	 return MESA_FORMAT_B4G4R4A4_UNORM;
       case GL_UNSIGNED_SHORT_5_5_5_1:
       case GL_UNSIGNED_SHORT_1_5_5_5_REV:
-	 return MESA_FORMAT_ARGB1555;
+	 return MESA_FORMAT_B5G5R5A1_UNORM;
       case GL_UNSIGNED_SHORT_5_6_5:
       case GL_UNSIGNED_SHORT_5_6_5_REV:
-	 return MESA_FORMAT_RGB565;
+	 return MESA_FORMAT_B5G6R5_UNORM;
       default:
-         return do32bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_RGB565;
+         return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G6R5_UNORM;
       }
 
    case GL_RGBA8:
    case GL_RGBA12:
    case GL_RGBA16:
       return !force16bpt ?
-	  MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB4444;
+	  MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_RGB10_A2:
       return !force16bpt ?
-	  MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB1555;
+	  MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G5R5A1_UNORM;
 
    case GL_RGBA4:
    case GL_RGBA2:
-      return MESA_FORMAT_ARGB4444;
+      return MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_RGB5_A1:
-      return MESA_FORMAT_ARGB1555;
+      return MESA_FORMAT_B5G5R5A1_UNORM;
 
    case GL_RGB8:
    case GL_RGB10:
    case GL_RGB12:
    case GL_RGB16:
-      return !force16bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_RGB565;
+      return !force16bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G6R5_UNORM;
 
    case GL_RGB5:
    case GL_RGB4:
    case GL_R3_G3_B2:
-      return MESA_FORMAT_RGB565;
+      return MESA_FORMAT_B5G6R5_UNORM;
 
    case GL_ALPHA:
    case GL_COMPRESSED_ALPHA:
-#if 0
-      return isSavage4 ? MESA_FORMAT_a8 : (
-	 do32bpt ? &_savage_texformat_a1118888 : &_savage_texformat_a1114444);
-#else
       if (isSavage4)
-         return MESA_FORMAT_A8;
+         return MESA_FORMAT_A_UNORM8;
       else if (do32bpt)
-         return MESA_FORMAT_ARGB8888;
+         return MESA_FORMAT_B8G8R8A8_UNORM;
       else
-         return MESA_FORMAT_ARGB4444;
-#endif
+         return MESA_FORMAT_B4G4R4A4_UNORM;
    case GL_ALPHA4:
-#if 0
-      return isSavage4 ? MESA_FORMAT_a8 : &_savage_texformat_a1114444;
-#else
       if (isSavage4)
-         return MESA_FORMAT_A8;
+         return MESA_FORMAT_A_UNORM8;
       else
-         return MESA_FORMAT_ARGB4444;
-#endif
+         return MESA_FORMAT_B4G4R4A4_UNORM;
    case GL_ALPHA8:
    case GL_ALPHA12:
    case GL_ALPHA16:
-#if 0
-      return isSavage4 ? MESA_FORMAT_a8 : (
-	 !force16bpt ? &_savage_texformat_a1118888 : &_savage_texformat_a1114444);
-#else
       if (isSavage4)
-         return MESA_FORMAT_A8;
+         return MESA_FORMAT_A_UNORM8;
       else if (force16bpt)
-         return MESA_FORMAT_ARGB4444;
+         return MESA_FORMAT_B4G4R4A4_UNORM;
       else
-         return MESA_FORMAT_ARGB8888;
-#endif
+         return MESA_FORMAT_B8G8R8A8_UNORM;
    case 1:
    case GL_LUMINANCE:
    case GL_COMPRESSED_LUMINANCE:
       /* no alpha, but use argb1555 in 16bit case to get pure grey values */
-      return isSavage4 ? MESA_FORMAT_L8 : (
-	 do32bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB1555);
+      return isSavage4 ? MESA_FORMAT_L_UNORM8 : (
+	 do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G5R5A1_UNORM);
    case GL_LUMINANCE4:
-      return isSavage4 ? MESA_FORMAT_L8 : MESA_FORMAT_ARGB1555;
+      return isSavage4 ? MESA_FORMAT_L_UNORM8 : MESA_FORMAT_B5G5R5A1_UNORM;
    case GL_LUMINANCE8:
    case GL_LUMINANCE12:
    case GL_LUMINANCE16:
-      return isSavage4 ? MESA_FORMAT_L8 : (
-	 !force16bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB1555);
+      return isSavage4 ? MESA_FORMAT_L_UNORM8 : (
+	 !force16bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G5R5A1_UNORM);
 
    case 2:
    case GL_LUMINANCE_ALPHA:
    case GL_COMPRESSED_LUMINANCE_ALPHA:
       /* Savage4 has a al44 texture format. But it's not supported by Mesa. */
-      return do32bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB4444;
+      return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
    case GL_LUMINANCE4_ALPHA4:
    case GL_LUMINANCE6_ALPHA2:
-      return MESA_FORMAT_ARGB4444;
+      return MESA_FORMAT_B4G4R4A4_UNORM;
    case GL_LUMINANCE8_ALPHA8:
    case GL_LUMINANCE12_ALPHA4:
    case GL_LUMINANCE12_ALPHA12:
    case GL_LUMINANCE16_ALPHA16:
-      return !force16bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB4444;
-#if 0
-   /* TFT_I8 produces garbage on ProSavageDDR and subsequent texture
-    * disable keeps rendering garbage. Disabled for now. */
+      return !force16bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
    case GL_INTENSITY:
    case GL_COMPRESSED_INTENSITY:
-      return isSavage4 ? MESA_FORMAT_i8 : (
-	 do32bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB4444);
+      return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
    case GL_INTENSITY4:
-      return isSavage4 ? MESA_FORMAT_i8 : MESA_FORMAT_ARGB4444;
+      return MESA_FORMAT_B4G4R4A4_UNORM;
    case GL_INTENSITY8:
    case GL_INTENSITY12:
    case GL_INTENSITY16:
-      return isSavage4 ? MESA_FORMAT_i8 : (
-	 !force16bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB4444);
-#else
-   case GL_INTENSITY:
-   case GL_COMPRESSED_INTENSITY:
-      return do32bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB4444;
-   case GL_INTENSITY4:
-      return MESA_FORMAT_ARGB4444;
-   case GL_INTENSITY8:
-   case GL_INTENSITY12:
-   case GL_INTENSITY16:
-      return !force16bpt ? MESA_FORMAT_ARGB8888 : MESA_FORMAT_ARGB4444;
-#endif
+      return !force16bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_RGB_S3TC:
    case GL_RGB4_S3TC:
@@ -831,248 +528,299 @@ savageChooseTextureFormat( struct gl_context *ctx, GLint internalFormat,
    case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
       return MESA_FORMAT_RGBA_DXT5;
 
-/*
-   case GL_COLOR_INDEX:
-   case GL_COLOR_INDEX1_EXT:
-   case GL_COLOR_INDEX2_EXT:
-   case GL_COLOR_INDEX4_EXT:
-   case GL_COLOR_INDEX8_EXT:
-   case GL_COLOR_INDEX12_EXT:
-   case GL_COLOR_INDEX16_EXT:
-      return &_mesa_texformat_ci8;
-*/
    default:
-      _mesa_problem(ctx, "unexpected texture format in %s", __FUNCTION__);
-      return MESA_FORMAT_NONE;
+      return _mesa_choose_tex_format( ctx, target, internalFormat,
+				      format, type );
    }
 }
 
-static void savageSetTexImages( savageContextPtr imesa,
-				const struct gl_texture_object *tObj )
+static GLboolean savageIsMipmapFilter( GLenum filter )
 {
-   savageTexObjPtr t = (savageTexObjPtr) tObj->DriverData;
-   struct gl_texture_image *image = tObj->Image[0][tObj->BaseLevel];
-   GLuint offset, i, textureFormat, tileIndex, size;
-   GLint firstLevel, lastLevel;
+   return filter != GL_NEAREST && filter != GL_LINEAR;
+}
 
-   assert(t);
-   assert(image);
+/* There are no LOD clamp registers: integer LOD clamps select the stored
+ * levels, the hardware computes the LOD relative to the first one.
+ */
+GLboolean savageTexLevels( const struct gl_texture_object *tObj,
+			   const struct gl_sampler_object *samp,
+			   GLint *first, GLint *last )
+{
+   GLint firstLevel = tObj->Attrib.BaseLevel, lastLevel = firstLevel;
+
+   if (!tObj->Image[0][firstLevel])
+      return GL_FALSE;
+
+   if (savageIsMipmapFilter(samp->Attrib.MinFilter)) {
+      const GLfloat minLod = samp->Attrib.MinLod, maxLod = samp->Attrib.MaxLod;
+
+      /* Fractional clamps inside the mipmap chain need software */
+      if ((minLod > 0.0f && minLod != floorf(minLod)) ||
+	  (maxLod < (GLfloat) (tObj->_MaxLevel - firstLevel) &&
+	   maxLod >= 0.0f && maxLod != floorf(maxLod)))
+	 return GL_FALSE;
+
+      firstLevel += MAX2((GLint) samp->Attrib.MinLod, 0);
+      firstLevel = MIN2(firstLevel, tObj->Attrib.MaxLevel);
+      if (!tObj->Image[0][firstLevel])
+	 firstLevel = tObj->Attrib.BaseLevel;
+      lastLevel = tObj->Attrib.BaseLevel + (GLint) (samp->Attrib.MaxLod + 0.5f);
+      lastLevel = MIN2(lastLevel, tObj->Attrib.MaxLevel);
+      lastLevel = MIN2(lastLevel, firstLevel +
+		       tObj->Image[0][firstLevel]->MaxNumLevels - 1);
+      lastLevel = MAX2(lastLevel, firstLevel);
+   }
+
+   *first = firstLevel;
+   *last = lastLevel;
+   return GL_TRUE;
+}
+
+/* Wrap modes the hardware can not express */
+static GLboolean savageWrapOK( savageContextPtr imesa, GLenum wrap )
+{
+   switch (wrap) {
+   case GL_REPEAT:
+   case GL_CLAMP:
+   case GL_CLAMP_TO_EDGE:
+      return GL_TRUE;
+   case GL_MIRRORED_REPEAT:
+      return !imesa->isS3D;
+   default:
+      return GL_FALSE;
+   }
+}
+
+/**
+ * Lay out the mipmap levels of a texture in the tiled hardware format and
+ * make sure its buffer object is current.  A buffer object still in use by
+ * the GPU is replaced instead of waiting for it.  Returns GL_FALSE if the
+ * texture needs software rendering.
+ */
+GLboolean savageSetupTexture( savageContextPtr imesa,
+			      struct gl_texture_object *tObj,
+			      const struct gl_sampler_object *samp )
+{
+   struct gl_context *ctx = &imesa->glCtx;
+   savageTexObjPtr t = savage_tex_obj(tObj);
+   const struct gl_texture_image *image;
+   GLuint offset, size, textureFormat, tileIndex, texelBytes;
+   GLuint i, l, wl, hl, levels;
+   GLint firstLevel, lastLevel, numLevels;
+   uint64_t bound = 0;
+   GLubyte *map;
+
+   if (tObj->Target != GL_TEXTURE_1D && tObj->Target != GL_TEXTURE_2D)
+      return GL_FALSE;
+
+   if (!savageWrapOK(imesa, samp->Attrib.WrapS) ||
+       !savageWrapOK(imesa, samp->Attrib.WrapT))
+      return GL_FALSE;
+
+   if (!savageTexLevels(tObj, samp, &firstLevel, &lastLevel))
+      return GL_FALSE;
+
+   image = tObj->Image[0][firstLevel];
+   if (!image || image->Border || !image->Width || !image->Height ||
+       image->WidthLog2 > SAVAGE_TEX_MAX_LOG2 ||
+       image->HeightLog2 > SAVAGE_TEX_MAX_LOG2)
+      return GL_FALSE;
 
    switch (image->TexFormat) {
-   case MESA_FORMAT_ARGB8888:
+   case MESA_FORMAT_B8G8R8A8_UNORM:
       textureFormat = TFT_ARGB8888;
-      t->texelBytes = tileIndex = 4;
+      texelBytes = tileIndex = 4;
       break;
-   case MESA_FORMAT_ARGB1555:
+   case MESA_FORMAT_B5G5R5A1_UNORM:
       textureFormat = TFT_ARGB1555;
-      t->texelBytes = tileIndex = 2;
+      texelBytes = tileIndex = 2;
       break;
-   case MESA_FORMAT_ARGB4444:
+   case MESA_FORMAT_B4G4R4A4_UNORM:
       textureFormat = TFT_ARGB4444;
-      t->texelBytes = tileIndex = 2;
+      texelBytes = tileIndex = 2;
       break;
-   case MESA_FORMAT_RGB565:
+   case MESA_FORMAT_B5G6R5_UNORM:
       textureFormat = TFT_RGB565;
-      t->texelBytes = tileIndex = 2;
+      texelBytes = tileIndex = 2;
       break;
-   case MESA_FORMAT_L8:
+   case MESA_FORMAT_L_UNORM8:
       textureFormat = TFT_L8;
-      t->texelBytes = tileIndex = 1;
+      texelBytes = tileIndex = 1;
       break;
-   case MESA_FORMAT_I8:
+   case MESA_FORMAT_I_UNORM8:
       textureFormat = TFT_I8;
-      t->texelBytes = tileIndex = 1;
+      texelBytes = tileIndex = 1;
       break;
-   case MESA_FORMAT_A8:
+   case MESA_FORMAT_A_UNORM8:
       textureFormat = TFT_A8;
-      t->texelBytes = tileIndex = 1;
+      texelBytes = tileIndex = 1;
       break;
    case MESA_FORMAT_RGB_DXT1:
-      textureFormat = TFT_S3TC4Bit;
-      tileIndex = TILE_INDEX_DXT1;
-      t->texelBytes = 8;
-      break;
    case MESA_FORMAT_RGBA_DXT1:
       textureFormat = TFT_S3TC4Bit;
       tileIndex = TILE_INDEX_DXT1;
-      t->texelBytes = 8;
+      texelBytes = 8;
       break;
    case MESA_FORMAT_RGBA_DXT3:
       textureFormat =  TFT_S3TC4A4Bit;
       tileIndex = TILE_INDEX_DXTn;
-      t->texelBytes = 16;
+      texelBytes = 16;
       break;
    case MESA_FORMAT_RGBA_DXT5:
       textureFormat = TFT_S3TC4CA4Bit;
       tileIndex = TILE_INDEX_DXTn;
-      t->texelBytes = 16;
+      texelBytes = 16;
       break;
    default:
-      _mesa_problem(imesa->glCtx, "Bad texture format in %s", __FUNCTION__);
-      return;
+      return GL_FALSE;
    }
+
+   /* Savage3D supports only the first 8 texture formats */
+   if (imesa->isS3D && textureFormat > TFT_Pal8Bit4444)
+      return GL_FALSE;
+
+   if (t->hwFormat != textureFormat)
+      t->dirty = GL_TRUE;
    t->hwFormat = textureFormat;
+   t->texelBytes = texelBytes;
 
    /* Select tiling format depending on the chipset and texture format */
-   if (imesa->savageScreen->chipset <= S3_SAVAGE4)
+   if (imesa->savageScreen->family <= SAVAGE_FAMILY_SAVAGE4)
        t->tileInfo = &tileInfo_s3d_s4[tileIndex];
    else
        t->tileInfo = &tileInfo_pro[tileIndex];
 
-   /* Compute which mipmap levels we really want to send to the hardware.
-    */
-   driCalculateTextureFirstLastLevel( &t->base );
-   firstLevel = t->base.firstLevel;
-   lastLevel  = t->base.lastLevel;
+   numLevels = MIN2(lastLevel - firstLevel + 1, SAVAGE_TEX_MAXLEVELS);
 
-   /* Figure out the size now (and count the levels).  Upload won't be
-    * done until later. If the number of tiles changes, it means that
-    * this function is called for the first time on this tex object or
-    * the image or the destination color format changed. So all tiles
-    * are marked as dirty.
-    */ 
+   /* The hardware computes the level offsets from the base level size */
    offset = 0;
    size = 1;
-   for ( i = firstLevel ; i <= lastLevel && tObj->Image[0][i] ; i++ ) {
-      GLuint nTiles;
-      nTiles = savageTexImageTiles (image->Width2, image->Height2, t->tileInfo);
-      if (t->image[i].nTiles != nTiles) {
-	 GLuint words = (nTiles + 31) / 32;
-	 if (t->image[i].nTiles != 0) {
-	    free(t->image[i].dirtyTiles);
-	 }
-	 t->image[i].dirtyTiles = malloc(words*sizeof(GLuint));
-	 memset(t->image[i].dirtyTiles, ~0, words*sizeof(GLuint));
-      }
-      t->image[i].nTiles = nTiles;
+   for ( i = 0 ; i < (GLuint) numLevels ; i++ ) {
+      const struct gl_texture_image *img = tObj->Image[0][firstLevel + i];
 
-      t->image[i].offset = offset;
+      if (!img || img->TexFormat != image->TexFormat)
+	 break;
 
-      image = tObj->Image[0][i];
+      t->offsets[i] = offset;
       if (t->texelBytes >= 8)
-	 size = savageCompressedTexImageSize (image->Width2, image->Height2,
+	 size = savageCompressedTexImageSize (img->Width, img->Height,
 					      t->texelBytes);
       else
-	 size = savageTexImageSize (image->Width2, image->Height2,
+	 size = savageTexImageSize (img->Width, img->Height,
 				    t->texelBytes);
       offset += size;
    }
+   numLevels = i;
 
-   t->base.lastLevel = i-1;
-   t->base.totalSize = offset;
+   /* The Savage3D has no maximum level, it samples the whole chain */
+   if (imesa->isS3D && savageIsMipmapFilter(samp->Attrib.MinFilter) &&
+       (GLuint) numLevels < MAX2(image->WidthLog2, image->HeightLog2) + 1)
+      return GL_FALSE;
+
    /* the last three mipmap levels don't add to the offset. They are packed
     * into 64 pixels. */
    if (size == 0)
-       t->base.totalSize += (t->texelBytes >= 8 ? 4 : 64) * t->texelBytes;
-   /* 2k-aligned (really needed?) */
-   t->base.totalSize = (t->base.totalSize + 2047UL) & ~2047UL;
-}
+       offset += (t->texelBytes >= 8 ? 4 : 64) * t->texelBytes;
+   offset = ALIGN(offset, 2048);
 
-void savageDestroyTexObj(savageContextPtr imesa, savageTexObjPtr t)
-{
-    GLuint i;
-
-    /* Free dirty tiles bit vectors */
-    for (i = 0; i < SAVAGE_TEX_MAXLEVELS; ++i) {
-	if (t->image[i].nTiles)
-	    free (t->image[i].dirtyTiles);
-    }
-
-    /* See if it was the driver's current object.
-     */
-    if ( imesa != NULL )
-    { 
-	for ( i = 0 ; i < imesa->glCtx->Const.MaxTextureUnits ; i++ )
-	{
-	    if ( &t->base == imesa->CurrentTexObj[ i ] ) {
-		assert( t->base.bound & (1 << i) );
-		imesa->CurrentTexObj[ i ] = NULL;
-	    }
-	}
-    }
-}
-
-/* Upload a texture's images to one of the texture heaps. May have to
- * eject our own and/or other client's texture objects to make room
- * for the upload.
- */
-static void savageUploadTexImages( savageContextPtr imesa, savageTexObjPtr t )
-{
-   const GLint numLevels = t->base.lastLevel - t->base.firstLevel + 1;
-   GLuint i;
-
-   assert(t);
-
-   LOCK_HARDWARE(imesa);
-   
-   /* Do we need to eject LRU texture objects?
+   /* The kernel checks the whole mip map chain the texture registers may
+    * describe with mipmapping enabled, the base level without, the same
+    * image also serves unit 1 for GL_BLEND
     */
-   if (!t->base.memBlock) {
-      GLint heap;
-      GLuint ofs;
+   wl = image->WidthLog2;
+   hl = image->HeightLog2;
+   levels = savageIsMipmapFilter(samp->Attrib.MinFilter) ?
+	    MAX2(wl, hl) + 1 : 1;
+   for (l = 0; l < levels; l++)
+      bound += SAVAGE_TEX_LEVEL_BOUND(textureFormat,
+				      MAX2(1u, (1u << wl) >> l),
+				      MAX2(1u, (1u << hl) >> l));
+   offset = MAX2(offset, (GLuint) bound);
 
-      heap = driAllocateTexture(imesa->textureHeaps, imesa->lastTexHeap,
-				(driTextureObject *)t);
-      if (heap == -1) {
-	  UNLOCK_HARDWARE(imesa);
-	  return;
-      }
+   if (t->firstLevel != firstLevel ||
+       t->lastLevel != firstLevel + numLevels - 1 ||
+       t->totalSize != offset)
+      t->dirty = GL_TRUE;
+   t->firstLevel = firstLevel;
+   t->lastLevel = firstLevel + numLevels - 1;
+   t->totalSize = offset;
 
-      assert(t->base.memBlock);
-      ofs = t->base.memBlock->ofs;
-      t->setup.physAddr = imesa->savageScreen->textureOffset[heap] + ofs;
-      t->bufAddr = (GLubyte *)imesa->savageScreen->texVirtual[heap] + ofs;
-      imesa->dirty |= SAVAGE_UPLOAD_GLOBAL; /* FIXME: really needed? */
+   if (t->bo && !t->dirty && t->bo->size >= t->totalSize)
+      return GL_TRUE;
+
+   if (!t->bo || t->bo->size < t->totalSize ||
+       savage_cmdbuf_references(&imesa->cmdbuf, t->bo) ||
+       savage_bo_busy(t->bo)) {
+      struct savage_bo *bo = savage_bo_create(&imesa->savageScreen->bom,
+					      ALIGN(t->totalSize, 4096),
+					      SAVAGE_GEM_DOMAIN_VRAM);
+      if (!bo)
+	 return GL_FALSE;
+
+      savage_bo_reference(&t->bo, NULL);
+      t->bo = bo;
    }
 
-   /* Let the world know we've used this memory recently.
-    */
-   driUpdateTextureLRU( &t->base );
-   UNLOCK_HARDWARE(imesa);
+   map = savage_bo_map(t->bo);
+   if (!map)
+      return GL_FALSE;
 
-   if (t->base.dirty_images[0] || t->dirtySubImages) {
-      if (SAVAGE_DEBUG & DEBUG_VERBOSE_TEX)
-	 fprintf(stderr, "Texture upload: |");
+   if (SAVAGE_DEBUG & DEBUG_VERBOSE_TEX)
+      fprintf(stderr, "%s: %d levels, %u bytes\n", __func__, numLevels,
+	      t->totalSize);
 
-      /* Heap timestamps are only reliable with Savage DRM 2.3.x or
-       * later. Earlier versions had only 16 bit time stamps which
-       * would wrap too frequently. */
-      if (imesa->savageScreen->driScrnPriv->drm_version.minor >= 3) {
-	  unsigned int heap = t->base.heap->heapId;
-	  LOCK_HARDWARE(imesa);
-	  savageWaitEvent (imesa, imesa->textureHeaps[heap]->timestamp);
-      } else {
-	  savageFlushVertices (imesa);
-	  LOCK_HARDWARE(imesa);
-	  savageFlushCmdBufLocked (imesa, GL_FALSE);
-	  WAIT_IDLE_EMPTY_LOCKED(imesa);
-      }
+   for (i = 0; i < (GLuint) numLevels; i++) {
+      struct gl_texture_image *img = tObj->Image[0][firstLevel + i];
+      const GLuint rowBytes = _mesa_format_row_stride(img->TexFormat,
+						      img->Width);
+      const GLuint rows = t->texelBytes >= 8 ? (img->Height + 3) / 4 :
+					       img->Height;
+      const unsigned elem = savage_format_elem_size(img->TexFormat);
+      const unsigned swap = imesa->savageScreen->aperture_swap;
+      GLubyte *src, *tmp = NULL;
+      GLint srcStride;
+      GLuint row;
 
-      for (i = 0 ; i < numLevels ; i++) {
-         const GLint j = t->base.firstLevel + i;  /* the texObj's level */
-	 if (t->base.dirty_images[0] & (1 << j)) {
-	    savageMarkAllTiles(t, j);
-	    if (SAVAGE_DEBUG & DEBUG_VERBOSE_TEX)
-		fprintf (stderr, "*");
-	 } else if (SAVAGE_DEBUG & DEBUG_VERBOSE_TEX) {
-	    if (t->dirtySubImages & (1 << j))
-	       fprintf (stderr, ".");
-	    else
-	       fprintf (stderr, " ");
+      ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, img->Width, img->Height,
+				  GL_MAP_READ_BIT, &src, &srcStride);
+      if (!src)
+	 continue;
+
+      /* The tile upload takes packed rows in the byte order of the GPU */
+      if (srcStride != (GLint) rowBytes || savage_swap_needed(elem, swap)) {
+	 tmp = malloc((size_t) rowBytes * rows);
+	 if (!tmp) {
+	    ctx->Driver.UnmapTextureImage(ctx, img, 0);
+	    return GL_FALSE;
 	 }
-	 if ((t->base.dirty_images[0] | t->dirtySubImages) & (1 << j))
-	    savageUploadTexLevel( t, j );
+	 for (row = 0; row < rows; row++)
+	    savage_copy_swapped(tmp + (size_t) row * rowBytes,
+				src + (size_t) row * srcStride,
+				rowBytes, elem, swap);
+	 src = tmp;
       }
 
-      UNLOCK_HARDWARE(imesa);
-      t->base.dirty_images[0] = 0;
-      t->dirtySubImages = 0;
+      savageUploadTexLevel(imesa, t, firstLevel + i, src, map);
 
-      if (SAVAGE_DEBUG & DEBUG_VERBOSE_TEX)
-	 fprintf(stderr, "|\n");
+      free(tmp);
+      ctx->Driver.UnmapTextureImage(ctx, img, 0);
    }
+
+   t->dirty = GL_FALSE;
+   return GL_TRUE;
 }
 
+/* Buffer object of the image fetched by a texture unit */
+struct savage_bo *savageTexUnitBO( savageContextPtr imesa, GLuint unit )
+{
+   if (unit == 0)
+      return imesa->CurrentTexObj[0] ? imesa->CurrentTexObj[0]->bo : NULL;
+   if (imesa->isS3D)
+      return NULL;
+   if (imesa->bTexEn1)
+      return imesa->CurrentTexObj[0] ? imesa->CurrentTexObj[0]->bo : NULL;
+   return imesa->CurrentTexObj[1] ? imesa->CurrentTexObj[1]->bo : NULL;
+}
 
 static void
 savage4_set_wrap_mode( savageContextPtr imesa, unsigned unit,
@@ -1153,46 +901,36 @@ static void savageUpdateTex0State_s4( struct gl_context *ctx )
    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
    struct gl_texture_object	*tObj;
    struct gl_texture_image *image;
+   const struct gl_sampler_object *samp;
    savageTexObjPtr t;
    GLuint format;
+   GLfloat lodBias;
 
    /* disable */
    imesa->regs.s4.texDescr.ni.tex0En = GL_FALSE;
    imesa->regs.s4.texBlendCtrl[0].ui = TBC_NoTexMap;
    imesa->regs.s4.texCtrl[0].ui = 0x20f040;
-   if (ctx->Texture.Unit[0]._ReallyEnabled == 0)
+   tObj = ctx->Texture.Unit[0]._Current;
+   if (!tObj)
       return;
 
-   tObj = ctx->Texture.Unit[0]._Current;
-   if ((ctx->Texture.Unit[0]._ReallyEnabled & ~(TEXTURE_1D_BIT|TEXTURE_2D_BIT))
-       || tObj->Image[0][tObj->BaseLevel]->Border > 0) {
-      /* 3D texturing enabled, or texture border - fallback */
+   samp = _mesa_get_samplerobj(ctx, 0);
+   if (!savageSetupTexture(imesa, tObj, samp)) {
       FALLBACK (ctx, SAVAGE_FALLBACK_TEXTURE, GL_TRUE);
       return;
    }
+   t = savage_tex_obj(tObj);
+   imesa->CurrentTexObj[0] = t;
 
-   /* Do 2D texture setup */
+   format = tObj->Image[0][t->firstLevel]->_BaseFormat;
 
-   t = tObj->DriverData;
-   if (!t) {
-      t = savageAllocTexObj( tObj );
-      if (!t)
-         return;
-   }
+   /* GL_BLEND copies the descriptor into unit 1 */
+   image = tObj->Image[0][t->firstLevel];
+   imesa->regs.s4.texDescr.ni.tex0Width  = image->WidthLog2;
+   imesa->regs.s4.texDescr.ni.tex0Height = image->HeightLog2;
+   imesa->regs.s4.texDescr.ni.tex0Fmt = t->hwFormat;
 
-   imesa->CurrentTexObj[0] = &t->base;
-   t->base.bound |= 1;
-
-   if (t->base.dirty_images[0] || t->dirtySubImages) {
-       savageSetTexImages(imesa, tObj);
-       savageUploadTexImages(imesa, t); 
-   }
-   
-   driUpdateTextureLRU( &t->base );
-
-   format = tObj->Image[0][tObj->BaseLevel]->_BaseFormat;
-
-   switch (ctx->Texture.Unit[0].EnvMode) {
+   switch (ctx->Texture.FixedFuncUnit[0].EnvMode) {
    case GL_REPLACE:
       imesa->regs.s4.texCtrl[0].ni.clrArg1Invert = GL_FALSE;
       switch(format)
@@ -1212,8 +950,6 @@ static void savageUpdateTex0State_s4( struct gl_context *ctx )
                imesa->regs.s4.texBlendCtrl[0].ui = TBC_CopyAlpha;
                break;
       }
-       __HWEnvCombineSingleUnitScale(imesa, 0, 0,
-				     &imesa->regs.s4.texBlendCtrl[0]);
       break;
 
     case GL_DECAL:
@@ -1240,18 +976,30 @@ static void savageUpdateTex0State_s4( struct gl_context *ctx )
                 imesa->regs.s4.texBlendCtrl[0].ui = TBC_CopyAlpha;
                 break;
         }
-        __HWEnvCombineSingleUnitScale(imesa, 0, 0,
-				      &imesa->regs.s4.texBlendCtrl[0]);
         break;
 
     case GL_MODULATE:
         imesa->regs.s4.texCtrl[0].ni.clrArg1Invert = GL_FALSE;
         imesa->regs.s4.texBlendCtrl[0].ui = TBC_ModulAlpha;
-        __HWEnvCombineSingleUnitScale(imesa, 0, 0,
-				      &imesa->regs.s4.texBlendCtrl[0]);
         break;
 
     case GL_BLEND:
+	/* GL_BLEND needs the second unit for the image */
+	if (format != GL_ALPHA && ctx->Texture.Unit[1]._Current) {
+	    imesa->regs.s4.texBlendCtrl[0].ui = TBC_NoTexMap;
+	    imesa->CurrentTexObj[0] = NULL;
+	    FALLBACK (ctx, SAVAGE_FALLBACK_TEXTURE, GL_TRUE);
+	    return;
+	}
+	{
+	    const GLfloat *fc = ctx->Texture.FixedFuncUnit[0].EnvColor;
+	    GLubyte c[4];
+	    int i;
+
+	    for (i = 0; i < 4; i++)
+		CLAMPED_FLOAT_TO_UBYTE(c[i], fc[i]);
+	    imesa->texEnvColor = SAVAGEPACKCOLOR8888(c[0], c[1], c[2], c[3]);
+	}
 	imesa->regs.s4.texBlendColor.ui = imesa->texEnvColor;
 
         switch (format)
@@ -1318,8 +1066,6 @@ static void savageUpdateTex0State_s4( struct gl_context *ctx )
                 imesa->bTexEn1 = GL_TRUE;
                 break;
         }
-        __HWEnvCombineSingleUnitScale(imesa, 0, 0,
-				      &imesa->regs.s4.texBlendCtrl[0]);
         break;
 
     case GL_ADD:
@@ -1344,30 +1090,24 @@ static void savageUpdateTex0State_s4( struct gl_context *ctx )
 		imesa->regs.s4.texBlendCtrl[0].ui = TBC_AddAlpha;
 		break;
 	}
-        __HWEnvCombineSingleUnitScale(imesa, 0, 0,
-				      &imesa->regs.s4.texBlendCtrl[0]);
         break;
-
-#if GL_ARB_texture_env_combine
-    case GL_COMBINE_ARB:
-        __HWParseTexEnvCombine(imesa, 0, &imesa->regs.s4.texCtrl[0],
-			       &imesa->regs.s4.texBlendCtrl[0]);
-        break;
-#endif
 
    default:
-      fprintf(stderr, "unknown tex env mode");
-      exit(1);
-      break;			
+      /* GL_COMBINE and friends */
+      imesa->regs.s4.texBlendCtrl[0].ui = TBC_NoTexMap;
+      imesa->CurrentTexObj[0] = NULL;
+      FALLBACK (ctx, SAVAGE_FALLBACK_TEXTURE, GL_TRUE);
+      return;
    }
 
-    savage4_set_wrap_mode( imesa, 0, t->setup.sWrapMode, t->setup.tWrapMode );
-    savage4_set_filter_mode( imesa, 0, t->setup.minFilter, t->setup.magFilter );
+    savage4_set_wrap_mode( imesa, 0, samp->Attrib.WrapS, samp->Attrib.WrapT );
+    savage4_set_filter_mode( imesa, 0, samp->Attrib.MinFilter, samp->Attrib.MagFilter );
 
-    if((ctx->Texture.Unit[0].LodBias !=0.0F) ||
-       (imesa->regs.s4.texCtrl[0].ni.dBias != 0))
+    /* The offset applies with a zero bias too, a bias that cancels it
+     * must not stick */
+    lodBias = ctx->Texture.Unit[0].LodBias + samp->Attrib.LodBias;
     {
-	int bias = (int)(ctx->Texture.Unit[0].LodBias * 32.0) +
+	int bias = (int)(lodBias * 16.0) +
 	    SAVAGE4_LOD_OFFSET;
 	if (bias < -256)
 	    bias = -256;
@@ -1376,19 +1116,25 @@ static void savageUpdateTex0State_s4( struct gl_context *ctx )
 	imesa->regs.s4.texCtrl[0].ni.dBias = bias & 0x1ff;
     }
 
-    image = tObj->Image[0][tObj->BaseLevel];
     imesa->regs.s4.texDescr.ni.tex0En = GL_TRUE;
-    imesa->regs.s4.texDescr.ni.tex0Width  = image->WidthLog2;
-    imesa->regs.s4.texDescr.ni.tex0Height = image->HeightLog2;
-    imesa->regs.s4.texDescr.ni.tex0Fmt = t->hwFormat;
-    imesa->regs.s4.texCtrl[0].ni.dMax = t->base.lastLevel - t->base.firstLevel;
+    imesa->regs.s4.texCtrl[0].ni.dMax = t->lastLevel - t->firstLevel;
+
+    /* Unit 1 samples the same image for GL_BLEND */
+    if (imesa->bTexEn1) {
+	savageRegTexCtrl_s4 *c1 = &imesa->regs.s4.texCtrl[1];
+	const savageRegTexCtrl_s4 *c0 = &imesa->regs.s4.texCtrl[0];
+
+	c1->ui = 0x20f040;
+	c1->ni.filterMode = c0->ni.filterMode;
+	c1->ni.mipmapEnable = c0->ni.mipmapEnable;
+	c1->ni.dBias = c0->ni.dBias;
+	c1->ni.dMax = c0->ni.dMax;
+	c1->ni.uMode = c0->ni.uMode;
+	c1->ni.vMode = c0->ni.vMode;
+    }
 
     if (imesa->regs.s4.texDescr.ni.tex1En)
         imesa->regs.s4.texDescr.ni.texBLoopEn = GL_TRUE;
-
-    imesa->regs.s4.texAddr[0].ui = (uint32_t) t->setup.physAddr | 0x2;
-    if(t->base.heap->heapId == SAVAGE_AGP_HEAP)
-	imesa->regs.s4.texAddr[0].ui |= 0x1;
     
     return;
 }
@@ -1397,55 +1143,47 @@ static void savageUpdateTex1State_s4( struct gl_context *ctx )
    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
    struct gl_texture_object	*tObj;
    struct gl_texture_image *image;
+   const struct gl_sampler_object *samp;
    savageTexObjPtr t;
    GLuint format;
+   GLfloat lodBias;
 
-   /* disable */
+   /* unit 1 holds the image of unit 0 for GL_BLEND */
    if(imesa->bTexEn1)
-   {
-       imesa->bTexEn1 = GL_FALSE;
        return;
-   }
 
    imesa->regs.s4.texDescr.ni.tex1En = GL_FALSE;
    imesa->regs.s4.texBlendCtrl[1].ui = TBC_NoTexMap1;
    imesa->regs.s4.texCtrl[1].ui = 0x20f040;
    imesa->regs.s4.texDescr.ni.texBLoopEn = GL_FALSE;
-   if (ctx->Texture.Unit[1]._ReallyEnabled == 0)
+   tObj = ctx->Texture.Unit[1]._Current;
+   if (!tObj)
       return;
 
-   tObj = ctx->Texture.Unit[1]._Current;
+   samp = _mesa_get_samplerobj(ctx, 1);
 
-   if ((ctx->Texture.Unit[1]._ReallyEnabled & ~(TEXTURE_1D_BIT|TEXTURE_2D_BIT))
-       || tObj->Image[0][tObj->BaseLevel]->Border > 0) {
-      /* 3D texturing enabled, or texture border - fallback */
+   /* One texture in both units needs the same stored levels */
+   if (imesa->CurrentTexObj[0] && tObj == &imesa->CurrentTexObj[0]->base) {
+      GLint first, last;
+
+      if (!savageTexLevels(tObj, samp, &first, &last) ||
+	  first != imesa->CurrentTexObj[0]->firstLevel ||
+	  last != imesa->CurrentTexObj[0]->lastLevel) {
+	 FALLBACK (ctx, SAVAGE_FALLBACK_TEXTURE, GL_TRUE);
+	 return;
+      }
+   }
+
+   if (!savageSetupTexture(imesa, tObj, samp)) {
       FALLBACK (ctx, SAVAGE_FALLBACK_TEXTURE, GL_TRUE);
       return;
    }
+   t = savage_tex_obj(tObj);
+   imesa->CurrentTexObj[1] = t;
 
-   /* Do 2D texture setup */
+   format = tObj->Image[0][t->firstLevel]->_BaseFormat;
 
-   t = tObj->DriverData;
-   if (!t) {
-      t = savageAllocTexObj( tObj );
-      if (!t)
-         return;
-   }
-    
-   imesa->CurrentTexObj[1] = &t->base;
-
-   t->base.bound |= 2;
-
-   if (t->base.dirty_images[0] || t->dirtySubImages) {
-       savageSetTexImages(imesa, tObj);
-       savageUploadTexImages(imesa, t);
-   }
-   
-   driUpdateTextureLRU( &t->base );
-
-   format = tObj->Image[0][tObj->BaseLevel]->_BaseFormat;
-
-   switch (ctx->Texture.Unit[1].EnvMode) {
+   switch (ctx->Texture.FixedFuncUnit[1].EnvMode) {
    case GL_REPLACE:
         imesa->regs.s4.texCtrl[1].ni.clrArg1Invert = GL_FALSE;
         switch (format)
@@ -1465,12 +1203,10 @@ static void savageUpdateTex1State_s4( struct gl_context *ctx )
                 imesa->regs.s4.texBlendCtrl[1].ui = TBC_CopyAlpha1;
                 break;
         }
-        __HWEnvCombineSingleUnitScale(imesa, 0, 1, &imesa->regs.s4.texBlendCtrl);
       break;
    case GL_MODULATE:
        imesa->regs.s4.texCtrl[1].ni.clrArg1Invert = GL_FALSE;
        imesa->regs.s4.texBlendCtrl[1].ui = TBC_ModulAlpha1;
-       __HWEnvCombineSingleUnitScale(imesa, 0, 1, &imesa->regs.s4.texBlendCtrl);
        break;
 
     case GL_ADD:
@@ -1495,14 +1231,8 @@ static void savageUpdateTex1State_s4( struct gl_context *ctx )
 		imesa->regs.s4.texBlendCtrl[1].ui = TBC_AddAlpha1;
 		break;
 	}
-        __HWEnvCombineSingleUnitScale(imesa, 0, 1, &imesa->regs.s4.texBlendCtrl);
         break;
 
-#if GL_ARB_texture_env_combine
-    case GL_COMBINE_ARB:
-        __HWParseTexEnvCombine(imesa, 1, &texCtrl, &imesa->regs.s4.texBlendCtrl);
-        break;
-#endif
 
    case GL_DECAL:
         imesa->regs.s4.texCtrl[1].ni.clrArg1Invert = GL_FALSE;
@@ -1527,7 +1257,6 @@ static void savageUpdateTex1State_s4( struct gl_context *ctx )
                 imesa->regs.s4.texBlendCtrl[1].ui = TBC_CopyAlpha1;
                 break;
         }
-        __HWEnvCombineSingleUnitScale(imesa, 0, 1, &imesa->regs.s4.texBlendCtrl);
         break;
 
    case GL_BLEND:
@@ -1538,23 +1267,26 @@ static void savageUpdateTex1State_s4( struct gl_context *ctx )
             */
             imesa->regs.s4.texCtrl[1].ni.clrArg1Invert = GL_TRUE;
             imesa->regs.s4.texBlendCtrl[1].ui = 0;
+            break;
         }
-        __HWEnvCombineSingleUnitScale(imesa, 0, 1, &imesa->regs.s4.texBlendCtrl);
-      break;
+        FALLTHROUGH;
 
    default:
-      fprintf(stderr, "unknown tex 1 env mode\n");
-      exit(1);
-      break;			
+      /* GL_COMBINE and friends, GL_BLEND of other formats */
+      imesa->regs.s4.texBlendCtrl[1].ui = TBC_NoTexMap1;
+      imesa->CurrentTexObj[1] = NULL;
+      FALLBACK (ctx, SAVAGE_FALLBACK_TEXTURE, GL_TRUE);
+      return;
    }
 
-    savage4_set_wrap_mode( imesa, 1, t->setup.sWrapMode, t->setup.tWrapMode );
-    savage4_set_filter_mode( imesa, 1, t->setup.minFilter, t->setup.magFilter );
+    savage4_set_wrap_mode( imesa, 1, samp->Attrib.WrapS, samp->Attrib.WrapT );
+    savage4_set_filter_mode( imesa, 1, samp->Attrib.MinFilter, samp->Attrib.MagFilter );
 
-    if((ctx->Texture.Unit[1].LodBias !=0.0F) ||
-       (imesa->regs.s4.texCtrl[1].ni.dBias != 0))
+    /* The offset applies with a zero bias too, a bias that cancels it
+     * must not stick */
+    lodBias = ctx->Texture.Unit[1].LodBias + samp->Attrib.LodBias;
     {
-	int bias = (int)(ctx->Texture.Unit[1].LodBias * 32.0) +
+	int bias = (int)(lodBias * 16.0) +
 	    SAVAGE4_LOD_OFFSET;
 	if (bias < -256)
 	    bias = -256;
@@ -1563,64 +1295,44 @@ static void savageUpdateTex1State_s4( struct gl_context *ctx )
 	imesa->regs.s4.texCtrl[1].ni.dBias = bias & 0x1ff;
     }
 
-    image = tObj->Image[0][tObj->BaseLevel];
+    image = tObj->Image[0][t->firstLevel];
     imesa->regs.s4.texDescr.ni.tex1En = GL_TRUE;
     imesa->regs.s4.texDescr.ni.tex1Width  = image->WidthLog2;
     imesa->regs.s4.texDescr.ni.tex1Height = image->HeightLog2;
     imesa->regs.s4.texDescr.ni.tex1Fmt = t->hwFormat;
-    imesa->regs.s4.texCtrl[1].ni.dMax = t->base.lastLevel - t->base.firstLevel;
+    imesa->regs.s4.texCtrl[1].ni.dMax = t->lastLevel - t->firstLevel;
     imesa->regs.s4.texDescr.ni.texBLoopEn = GL_TRUE;
-
-    imesa->regs.s4.texAddr[1].ui = (uint32_t) t->setup.physAddr | 2;
-    if(t->base.heap->heapId == SAVAGE_AGP_HEAP)
-	imesa->regs.s4.texAddr[1].ui |= 0x1;
 }
 static void savageUpdateTexState_s3d( struct gl_context *ctx )
 {
     savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
     struct gl_texture_object *tObj;
     struct gl_texture_image *image;
+    const struct gl_sampler_object *samp;
     savageTexObjPtr t;
     GLuint format;
+    GLfloat lodBias;
 
     /* disable */
     imesa->regs.s3d.texCtrl.ui = 0;
     imesa->regs.s3d.texCtrl.ni.texEn = GL_FALSE;
     imesa->regs.s3d.texCtrl.ni.dBias = 0x08;
     imesa->regs.s3d.texCtrl.ni.texXprEn = GL_TRUE;
-    if (ctx->Texture.Unit[0]._ReallyEnabled == 0)
+    tObj = ctx->Texture.Unit[0]._Current;
+    if (!tObj)
 	return;
 
-    tObj = ctx->Texture.Unit[0]._Current;
-    if ((ctx->Texture.Unit[0]._ReallyEnabled & ~(TEXTURE_1D_BIT|TEXTURE_2D_BIT))
-	|| tObj->Image[0][tObj->BaseLevel]->Border > 0) {
-	/* 3D texturing enabled, or texture border - fallback */
+    samp = _mesa_get_samplerobj(ctx, 0);
+    if (!savageSetupTexture(imesa, tObj, samp)) {
 	FALLBACK (ctx, SAVAGE_FALLBACK_TEXTURE, GL_TRUE);
 	return;
     }
+    t = savage_tex_obj(tObj);
 
-    /* Do 2D texture setup */
-    t = tObj->DriverData;
-    if (!t) {
-	t = savageAllocTexObj( tObj );
-	if (!t)
-	    return;
-    }
-
-    imesa->CurrentTexObj[0] = &t->base;
-    t->base.bound |= 1;
-
-    if (t->base.dirty_images[0] || t->dirtySubImages) {
-	savageSetTexImages(imesa, tObj);
-	savageUploadTexImages(imesa, t);
-    }
-
-    driUpdateTextureLRU( &t->base );
-
-    format = tObj->Image[0][tObj->BaseLevel]->_BaseFormat;
+    format = tObj->Image[0][t->firstLevel]->_BaseFormat;
 
     /* FIXME: copied from utah-glx, probably needs some tuning */
-    switch (ctx->Texture.Unit[0].EnvMode) {
+    switch (ctx->Texture.FixedFuncUnit[0].EnvMode) {
     case GL_DECAL:
 	imesa->regs.s3d.drawCtrl.ni.texBlendCtrl = SAVAGETBC_DECALALPHA_S3D;
 	break;
@@ -1647,24 +1359,23 @@ static void savageUpdateTexState_s3d( struct gl_context *ctx )
     case GL_MODULATE:
 	imesa->regs.s3d.drawCtrl.ni.texBlendCtrl = SAVAGETBC_MODULATEALPHA_S3D;
 	break;
-    default:
-	fprintf(stderr, "unknown tex env mode\n");
-	/*exit(1);*/
-	break;			
+    default: /* GL_ADD, GL_COMBINE */
+	FALLBACK (ctx, SAVAGE_FALLBACK_TEXTURE, GL_TRUE);
+	return;
     }
 
     /* The Savage3D can't handle different wrapping modes in s and t.
      * If they are not the same, fall back to software. */
-    if (t->setup.sWrapMode != t->setup.tWrapMode) {
+    if (samp->Attrib.WrapS != samp->Attrib.WrapT) {
 	FALLBACK (ctx, SAVAGE_FALLBACK_TEXTURE, GL_TRUE);
 	return;
     }
     imesa->regs.s3d.texCtrl.ni.uWrapEn = 0;
     imesa->regs.s3d.texCtrl.ni.vWrapEn = 0;
     imesa->regs.s3d.texCtrl.ni.wrapMode =
-	(t->setup.sWrapMode == GL_REPEAT) ? TAM_Wrap : TAM_Clamp;
+	(samp->Attrib.WrapS == GL_REPEAT) ? TAM_Wrap : TAM_Clamp;
 
-    switch (t->setup.minFilter) {
+    switch (samp->Attrib.MinFilter) {
     case GL_NEAREST:
 	imesa->regs.s3d.texCtrl.ni.filterMode    = TFM_Point;
 	imesa->regs.s3d.texCtrl.ni.mipmapDisable = GL_TRUE;
@@ -1704,10 +1415,11 @@ static void savageUpdateTexState_s3d( struct gl_context *ctx )
     }
     */
 
-    if((ctx->Texture.Unit[0].LodBias !=0.0F) ||
+    lodBias = ctx->Texture.Unit[0].LodBias + samp->Attrib.LodBias;
+    if((lodBias !=0.0F) ||
        (imesa->regs.s3d.texCtrl.ni.dBias != 0))
     {
-	int bias = (int)(ctx->Texture.Unit[0].LodBias * 16.0);
+	int bias = (int)(lodBias * 16.0);
 	if (bias < -256)
 	    bias = -256;
 	else if (bias > 255)
@@ -1715,34 +1427,13 @@ static void savageUpdateTexState_s3d( struct gl_context *ctx )
 	imesa->regs.s3d.texCtrl.ni.dBias = bias & 0x1ff;
     }
 
-    image = tObj->Image[0][tObj->BaseLevel];
+    image = tObj->Image[0][t->firstLevel];
+    imesa->CurrentTexObj[0] = t;
     imesa->regs.s3d.texCtrl.ni.texEn = GL_TRUE;
     imesa->regs.s3d.texDescr.ni.texWidth  = image->WidthLog2;
     imesa->regs.s3d.texDescr.ni.texHeight = image->HeightLog2;
     assert (t->hwFormat <= 7);
     imesa->regs.s3d.texDescr.ni.texFmt = t->hwFormat;
-
-    imesa->regs.s3d.texAddr.ui = (uint32_t) t->setup.physAddr | 2;
-    if(t->base.heap->heapId == SAVAGE_AGP_HEAP)
-	imesa->regs.s3d.texAddr.ui |= 0x1;
-}
-
-
-static void savageTimestampTextures( savageContextPtr imesa )
-{
-   /* Timestamp current texture objects for texture heap aging.
-    * Only useful with long-lived 32-bit event tags available
-    * with Savage DRM 2.3.x or later. */
-   if ((imesa->CurrentTexObj[0] || imesa->CurrentTexObj[1]) &&
-       imesa->savageScreen->driScrnPriv->drm_version.minor >= 3) {
-       unsigned int e;
-       FLUSH_BATCH(imesa);
-       e = savageEmitEvent(imesa, SAVAGE_WAIT_3D);
-       if (imesa->CurrentTexObj[0])
-	   imesa->CurrentTexObj[0]->timestamp = e;
-       if (imesa->CurrentTexObj[1])
-	   imesa->CurrentTexObj[1]->timestamp = e;
-   }
 }
 
 
@@ -1750,41 +1441,18 @@ static void savageUpdateTextureState_s4( struct gl_context *ctx )
 {
    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
 
-   /* When a texture is about to change or be disabled, timestamp the
-    * old texture(s). We'll have to wait for this time stamp before
-    * uploading anything to the same texture heap.
-    */
-   if ((imesa->CurrentTexObj[0] && ctx->Texture.Unit[0]._ReallyEnabled &&
-	ctx->Texture.Unit[0]._Current->DriverData != imesa->CurrentTexObj[0]) ||
-       (imesa->CurrentTexObj[1] && ctx->Texture.Unit[1]._ReallyEnabled &&
-	ctx->Texture.Unit[1]._Current->DriverData != imesa->CurrentTexObj[1]) ||
-       (imesa->CurrentTexObj[0] && !ctx->Texture.Unit[0]._ReallyEnabled) ||
-       (imesa->CurrentTexObj[1] && !ctx->Texture.Unit[1]._ReallyEnabled))
-       savageTimestampTextures(imesa);
-
-   if (imesa->CurrentTexObj[0]) imesa->CurrentTexObj[0]->bound &= ~1;
-   if (imesa->CurrentTexObj[1]) imesa->CurrentTexObj[1]->bound &= ~2;
    imesa->CurrentTexObj[0] = 0;
-   imesa->CurrentTexObj[1] = 0;   
+   imesa->CurrentTexObj[1] = 0;
+   imesa->bTexEn1 = GL_FALSE;
    savageUpdateTex0State_s4( ctx );
    savageUpdateTex1State_s4( ctx );
-   imesa->dirty |= (SAVAGE_UPLOAD_TEX0 | 
+   imesa->dirty |= (SAVAGE_UPLOAD_TEX0 |
 		    SAVAGE_UPLOAD_TEX1);
 }
 static void savageUpdateTextureState_s3d( struct gl_context *ctx )
 {
     savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
 
-   /* When a texture is about to change or be disabled, timestamp the
-    * old texture(s). We'll have to wait for this time stamp before
-    * uploading anything to the same texture heap.
-    */
-    if ((imesa->CurrentTexObj[0] && ctx->Texture.Unit[0]._ReallyEnabled &&
-	 ctx->Texture.Unit[0]._Current->DriverData != imesa->CurrentTexObj[0]) ||
-	(imesa->CurrentTexObj[0] && !ctx->Texture.Unit[0]._ReallyEnabled))
-	savageTimestampTextures(imesa);
-
-    if (imesa->CurrentTexObj[0]) imesa->CurrentTexObj[0]->bound &= ~1;
     imesa->CurrentTexObj[0] = 0;
     savageUpdateTexState_s3d( ctx );
     imesa->dirty |= (SAVAGE_UPLOAD_TEX0);
@@ -1794,7 +1462,7 @@ void savageUpdateTextureState( struct gl_context *ctx)
     savageContextPtr imesa = SAVAGE_CONTEXT( ctx );
     FALLBACK (ctx, SAVAGE_FALLBACK_TEXTURE, GL_FALSE);
     FALLBACK(ctx, SAVAGE_FALLBACK_PROJ_TEXTURE, GL_FALSE);
-    if (imesa->savageScreen->chipset >= S3_SAVAGE4)
+    if (!imesa->isS3D)
 	savageUpdateTextureState_s4 (ctx);
     else
 	savageUpdateTextureState_s3d (ctx);
@@ -1806,318 +1474,75 @@ void savageUpdateTextureState( struct gl_context *ctx)
  * DRIVER functions
  *****************************************/
 
-static void savageTexEnv( struct gl_context *ctx, GLenum target, 
-			GLenum pname, const GLfloat *param )
+static struct gl_texture_object *
+savageNewTextureObject( struct gl_context *ctx, GLuint name, GLenum target )
+{
+   savageTexObjPtr t = CALLOC_STRUCT( savage_texture_object_t );
+
+   if (!t)
+      return NULL;
+
+   _mesa_initialize_texture_object( ctx, &t->base, name, target );
+   t->firstLevel = -1;
+   t->dirty = GL_TRUE;
+   return &t->base;
+}
+
+static void savageDeleteTexture( struct gl_context *ctx,
+				 struct gl_texture_object *tObj )
 {
    savageContextPtr imesa = SAVAGE_CONTEXT( ctx );
+   savageTexObjPtr t = savage_tex_obj( tObj );
+   GLuint i;
 
-   if (pname == GL_TEXTURE_ENV_MODE) {
-
-      imesa->new_state |= SAVAGE_NEW_TEXTURE;
-
-   } else if (pname == GL_TEXTURE_ENV_COLOR) {
-
-      struct gl_texture_unit *texUnit = 
-	 &ctx->Texture.Unit[ctx->Texture.CurrentUnit];
-      const GLfloat *fc = texUnit->EnvColor;
-      GLuint r, g, b, a;
-      CLAMPED_FLOAT_TO_UBYTE(r, fc[0]);
-      CLAMPED_FLOAT_TO_UBYTE(g, fc[1]);
-      CLAMPED_FLOAT_TO_UBYTE(b, fc[2]);
-      CLAMPED_FLOAT_TO_UBYTE(a, fc[3]);
-
-      imesa->texEnvColor = ((a << 24) | (r << 16) | 
-			    (g <<  8) | (b <<  0));
-    
-
-   } 
-}
-
-/* Update the heap's time stamp, so the new image is not uploaded
- * while the old one is still in use. If the texture that is going to
- * be changed is currently bound, we need to timestamp the texture
- * first. */
-static void savageTexImageChanged (savageTexObjPtr t) {
-    if (t->base.heap) {
-	if (t->base.bound)
-	    savageTimestampTextures(
-		(savageContextPtr)t->base.heap->driverContext);
-	if (t->base.timestamp > t->base.heap->timestamp)
-	    t->base.heap->timestamp = t->base.timestamp;
-    }
-}
-
-static void savageTexImage1D( struct gl_context *ctx, GLenum target, GLint level,
-			      GLint internalFormat,
-			      GLint width, GLint border,
-			      GLenum format, GLenum type, const GLvoid *pixels,
-			      const struct gl_pixelstore_attrib *packing,
-			      struct gl_texture_object *texObj,
-			      struct gl_texture_image *texImage )
-{
-   savageTexObjPtr t = (savageTexObjPtr) texObj->DriverData;
-   if (t) {
-      savageTexImageChanged (t);
-   } else {
-      t = savageAllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexImage1D");
-         return;
+   FLUSH_BATCH( imesa );
+   for (i = 0; i < 2; i++) {
+      if (imesa->CurrentTexObj[i] == t) {
+	 imesa->CurrentTexObj[i] = NULL;
+	 imesa->new_state |= SAVAGE_NEW_TEXTURE;
       }
    }
-   _mesa_store_teximage1d( ctx, target, level, internalFormat,
-			   width, border, format, type,
-			   pixels, packing, texObj, texImage );
-   t->base.dirty_images[0] |= (1 << level);
-   SAVAGE_CONTEXT(ctx)->new_state |= SAVAGE_NEW_TEXTURE;
-}
 
-static void savageTexSubImage1D( struct gl_context *ctx, 
-				 GLenum target,
-				 GLint level,	
-				 GLint xoffset,
-				 GLsizei width,
-				 GLenum format, GLenum type,
-				 const GLvoid *pixels,
-				 const struct gl_pixelstore_attrib *packing,
-				 struct gl_texture_object *texObj,
-				 struct gl_texture_image *texImage )
-{
-   savageTexObjPtr t = (savageTexObjPtr) texObj->DriverData;
-   assert( t ); /* this _should_ be true */
-   if (t) {
-      savageTexImageChanged (t);
-      savageMarkDirtyTiles(t, level, texImage->Width2, 1,
-			   xoffset, 0, width, 1);
-   } else {
-      t = savageAllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexSubImage1D");
-         return;
-      }
-      t->base.dirty_images[0] |= (1 << level);
-   }
-   _mesa_store_texsubimage1d(ctx, target, level, xoffset, width, 
-			     format, type, pixels, packing, texObj,
-			     texImage);
-   t->dirtySubImages |= (1 << level);
-   SAVAGE_CONTEXT(ctx)->new_state |= SAVAGE_NEW_TEXTURE;
-}
+   /* Pending submissions hold their own reference */
+   savage_bo_reference( &t->bo, NULL );
 
-static void savageTexImage2D( struct gl_context *ctx, GLenum target, GLint level,
-			      GLint internalFormat,
-			      GLint width, GLint height, GLint border,
-			      GLenum format, GLenum type, const GLvoid *pixels,
-			      const struct gl_pixelstore_attrib *packing,
-			      struct gl_texture_object *texObj,
-			      struct gl_texture_image *texImage )
-{
-   savageTexObjPtr t = (savageTexObjPtr) texObj->DriverData;
-   if (t) {
-      savageTexImageChanged (t);
-   } else {
-      t = savageAllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexImage2D");
-         return;
-      }
-   }
-   _mesa_store_teximage2d( ctx, target, level, internalFormat,
-			   width, height, border, format, type,
-			   pixels, packing, texObj, texImage );
-   t->base.dirty_images[0] |= (1 << level);
-   SAVAGE_CONTEXT(ctx)->new_state |= SAVAGE_NEW_TEXTURE;
-}
-
-static void savageTexSubImage2D( struct gl_context *ctx, 
-				 GLenum target,
-				 GLint level,	
-				 GLint xoffset, GLint yoffset,
-				 GLsizei width, GLsizei height,
-				 GLenum format, GLenum type,
-				 const GLvoid *pixels,
-				 const struct gl_pixelstore_attrib *packing,
-				 struct gl_texture_object *texObj,
-				 struct gl_texture_image *texImage )
-{
-   savageTexObjPtr t = (savageTexObjPtr) texObj->DriverData;
-   assert( t ); /* this _should_ be true */
-   if (t) {
-      savageTexImageChanged (t);
-      savageMarkDirtyTiles(t, level, texImage->Width2, texImage->Height2,
-			   xoffset, yoffset, width, height);
-   } else {
-      t = savageAllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexSubImage2D");
-         return;
-      }
-      t->base.dirty_images[0] |= (1 << level);
-   }
-   _mesa_store_texsubimage2d(ctx, target, level, xoffset, yoffset, width, 
-			     height, format, type, pixels, packing, texObj,
-			     texImage);
-   t->dirtySubImages |= (1 << level);
-   SAVAGE_CONTEXT(ctx)->new_state |= SAVAGE_NEW_TEXTURE;
-}
-
-static void
-savageCompressedTexImage2D( struct gl_context *ctx, GLenum target, GLint level,
-			    GLint internalFormat,
-			    GLint width, GLint height, GLint border,
-			    GLsizei imageSize, const GLvoid *data,
-			    struct gl_texture_object *texObj,
-			    struct gl_texture_image *texImage )
-{
-   savageTexObjPtr t = (savageTexObjPtr) texObj->DriverData;
-   if (t) {
-      savageTexImageChanged (t);
-   } else {
-      t = savageAllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glCompressedTexImage2D");
-         return;
-      }
-   }
-   _mesa_store_compressed_teximage2d( ctx, target, level, internalFormat,
-				      width, height, border, imageSize,
-				      data, texObj, texImage );
-   t->base.dirty_images[0] |= (1 << level);
-   SAVAGE_CONTEXT(ctx)->new_state |= SAVAGE_NEW_TEXTURE;
-}
-
-static void
-savageCompressedTexSubImage2D( struct gl_context *ctx, 
-			       GLenum target,
-			       GLint level,	
-			       GLint xoffset, GLint yoffset,
-			       GLsizei width, GLsizei height,
-			       GLenum format, GLsizei imageSize,
-			       const GLvoid *data,
-			       struct gl_texture_object *texObj,
-			       struct gl_texture_image *texImage )
-{
-   savageTexObjPtr t = (savageTexObjPtr) texObj->DriverData;
-   assert( t ); /* this _should_ be true */
-   if (t) {
-      savageTexImageChanged (t);
-      savageMarkDirtyTiles(t, level, texImage->Width2, texImage->Height2,
-			   xoffset, yoffset, width, height);
-   } else {
-      t = savageAllocTexObj(texObj);
-      if (!t) {
-         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexSubImage2D");
-         return;
-      }
-      t->base.dirty_images[0] |= (1 << level);
-   }
-   _mesa_store_compressed_texsubimage2d(ctx, target, level, xoffset, yoffset,
-					width, height, format, imageSize,
-					data, texObj, texImage);
-   t->dirtySubImages |= (1 << level);
-   SAVAGE_CONTEXT(ctx)->new_state |= SAVAGE_NEW_TEXTURE;
-}
-
-static void savageTexParameter( struct gl_context *ctx, GLenum target,
-			      struct gl_texture_object *tObj,
-			      GLenum pname, const GLfloat *params )
-{
-   savageTexObjPtr t = (savageTexObjPtr) tObj->DriverData;
-   savageContextPtr imesa = SAVAGE_CONTEXT( ctx );
-
-   if (!t || (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D))
-      return;
-
-   switch (pname) {
-   case GL_TEXTURE_MIN_FILTER:
-   case GL_TEXTURE_MAG_FILTER:
-      savageSetTexFilter(t,tObj->Sampler.MinFilter,tObj->Sampler.MagFilter);
-      break;
-
-   case GL_TEXTURE_WRAP_S:
-   case GL_TEXTURE_WRAP_T:
-      savageSetTexWrapping(t,tObj->Sampler.WrapS,tObj->Sampler.WrapT);
-      break;
-  
-   case GL_TEXTURE_BORDER_COLOR:
-      savageSetTexBorderColor(t,tObj->Sampler.BorderColor.f);
-      break;
-
-   default:
-      return;
-   }
-
-   imesa->new_state |= SAVAGE_NEW_TEXTURE;
-}
-
-static void savageBindTexture( struct gl_context *ctx, GLenum target,
-			       struct gl_texture_object *tObj )
-{
-   savageContextPtr imesa = SAVAGE_CONTEXT( ctx );
-   
-   assert( (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) ||
-	   (tObj->DriverData != NULL) );
-
-   imesa->new_state |= SAVAGE_NEW_TEXTURE;
-}
-
-static void savageDeleteTexture( struct gl_context *ctx, struct gl_texture_object *tObj )
-{
-   driTextureObject *t = (driTextureObject *)tObj->DriverData;
-   savageContextPtr imesa = SAVAGE_CONTEXT( ctx );
-
-   if (t) {
-      if (t->bound)
-	 savageTimestampTextures(imesa);
-
-      driDestroyTextureObject(t);
-   }
    /* Free mipmap images and the texture object itself */
    _mesa_delete_texture_object(ctx, tObj);
 }
 
-
-static struct gl_texture_object *
-savageNewTextureObject( struct gl_context *ctx, GLuint name, GLenum target )
+/* Every write to a texture image goes through here, the video memory
+ * copy is refreshed before the texture is used next.
+ */
+static void
+savageMapTextureImage( struct gl_context *ctx,
+		       struct gl_texture_image *texImage,
+		       GLuint slice, GLuint x, GLuint y, GLuint w, GLuint h,
+		       GLbitfield mode, GLubyte **map, GLint *stride )
 {
-    struct gl_texture_object *obj;
-    obj = _mesa_new_texture_object(ctx, name, target);
-    savageAllocTexObj( obj );
+   if (mode & GL_MAP_WRITE_BIT) {
+      savage_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+      SAVAGE_CONTEXT(ctx)->new_state |= SAVAGE_NEW_TEXTURE;
+   }
 
-    return obj;
+   _swrast_map_teximage( ctx, texImage, slice, x, y, w, h, mode, map, stride );
+}
+
+static GLboolean
+savageAllocTextureImageBuffer( struct gl_context *ctx,
+			       struct gl_texture_image *texImage )
+{
+   savage_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+   SAVAGE_CONTEXT(ctx)->new_state |= SAVAGE_NEW_TEXTURE;
+
+   return _swrast_alloc_texture_image_buffer( ctx, texImage );
 }
 
 void savageDDInitTextureFuncs( struct dd_function_table *functions )
 {
-   functions->TexEnv = savageTexEnv;
    functions->ChooseTextureFormat = savageChooseTextureFormat;
-   functions->TexImage1D = savageTexImage1D;
-   functions->TexSubImage1D = savageTexSubImage1D;
-   functions->TexImage2D = savageTexImage2D;
-   functions->TexSubImage2D = savageTexSubImage2D;
-   functions->CompressedTexImage2D = savageCompressedTexImage2D;
-   functions->CompressedTexSubImage2D = savageCompressedTexSubImage2D;
-   functions->BindTexture = savageBindTexture;
    functions->NewTextureObject = savageNewTextureObject;
    functions->DeleteTexture = savageDeleteTexture;
-   functions->IsTextureResident = driIsTextureResident;
-   functions->TexParameter = savageTexParameter;
-
-   /* Texel fetching with our custom texture formats works just like
-    * the standard argb formats. */
-#if 0
-   _savage_texformat_a1114444.FetchTexel1D = _mesa_texformat_argb4444.FetchTexel1D;
-   _savage_texformat_a1114444.FetchTexel2D = _mesa_texformat_argb4444.FetchTexel2D;
-   _savage_texformat_a1114444.FetchTexel3D = _mesa_texformat_argb4444.FetchTexel3D;
-   _savage_texformat_a1114444.FetchTexel1Df= _mesa_texformat_argb4444.FetchTexel1Df;
-   _savage_texformat_a1114444.FetchTexel2Df= _mesa_texformat_argb4444.FetchTexel2Df;
-   _savage_texformat_a1114444.FetchTexel3Df= _mesa_texformat_argb4444.FetchTexel3Df;
-
-   _savage_texformat_a1118888.FetchTexel1D = _mesa_texformat_argb8888.FetchTexel1D;
-   _savage_texformat_a1118888.FetchTexel2D = _mesa_texformat_argb8888.FetchTexel2D;
-   _savage_texformat_a1118888.FetchTexel3D = _mesa_texformat_argb8888.FetchTexel3D;
-   _savage_texformat_a1118888.FetchTexel1Df= _mesa_texformat_argb8888.FetchTexel1Df;
-   _savage_texformat_a1118888.FetchTexel2Df= _mesa_texformat_argb8888.FetchTexel2Df;
-   _savage_texformat_a1118888.FetchTexel3Df= _mesa_texformat_argb8888.FetchTexel3Df;
-#endif
+   functions->MapTextureImage = savageMapTextureImage;
+   functions->AllocTextureImageBuffer = savageAllocTextureImageBuffer;
+   functions->GenerateMipmap = _mesa_generate_mipmap;
 }

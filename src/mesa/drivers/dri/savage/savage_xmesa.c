@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -22,28 +23,42 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+/**
+ * \file savage_xmesa.c
+ * Screen and context setup of the DRI2 port on top of the savage GEM/TTM
+ * kernel interface.
+ */
 
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xf86drm.h>
 
+#include "main/api_exec.h"
 #include "main/context.h"
-#include "main/framebuffer.h"
-#include "main/renderbuffer.h"
-#include "main/simple_list.h"
-
-#include "utils.h"
-
 #include "main/extensions.h"
+#include "main/framebuffer.h"
+#include "main/fbobject.h"
+#include "main/renderbuffer.h"
+#include "main/state.h"
+#include "main/version.h"
+#include "main/vtxfmt.h"
+#include "util/u_memory.h"
+#include "util/debug.h"
+#include "util/driconf.h"
 
 #include "swrast/swrast.h"
+#include "swrast/s_renderbuffer.h"
 #include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
-#include "vbo/vbo.h"
-
 #include "tnl/t_pipeline.h"
+#include "vbo/vbo.h"
 
 #include "drivers/common/driverfuncs.h"
 #include "drivers/common/meta.h"
 
+#include "savagecontext.h"
 #include "savagedd.h"
 #include "savagestate.h"
 #include "savagetex.h"
@@ -51,59 +66,48 @@
 #include "savagetris.h"
 #include "savageioctl.h"
 
-#include "savage_dri.h"
+#include "utils.h"
 
-#include "drirenderbuffer.h"
-#include "texmem.h"
+#include "GL/internal/dri_interface.h"
 
-#define need_GL_EXT_secondary_color
-#include "main/remap_helper.h"
+/* Vertex dwords collected for one primitive packet */
+#define SAVAGE_VB_DWORDS	(32 * 1024)
 
-#include "xmlpool.h"
-
-/* Driver-specific options
+/* DRI2 buffer flags of the X driver: the buffer object is tiled, the
+ * buffer starts at an offset of 2 KiB units into it (page flipping)
  */
-#define SAVAGE_ENABLE_VDMA(def) \
-DRI_CONF_OPT_BEGIN(enable_vdma,bool,def) \
-	DRI_CONF_DESC(en,"Use DMA for vertex transfers") \
-	DRI_CONF_DESC(de,"Benutze DMA für Vertextransfers") \
-DRI_CONF_OPT_END
-#define SAVAGE_ENABLE_FASTPATH(def) \
-DRI_CONF_OPT_BEGIN(enable_fastpath,bool,def) \
-	DRI_CONF_DESC(en,"Use fast path for unclipped primitives") \
-	DRI_CONF_DESC(de,"Schneller Codepfad für ungeschnittene Polygone") \
-DRI_CONF_OPT_END
-#define SAVAGE_SYNC_FRAMES(def) \
-DRI_CONF_OPT_BEGIN(sync_frames,bool,def) \
-	DRI_CONF_DESC(en,"Synchronize with graphics hardware after each frame") \
-	DRI_CONF_DESC(de,"Synchronisiere nach jedem Frame mit Grafikhardware") \
-DRI_CONF_OPT_END
+#define SAVAGE_DRI2_BUFFER_TILED	0x1
+#define SAVAGE_DRI2_BUFFER_OFFSET_SHIFT	8
 
-/* Configuration
- */
-PUBLIC const char __driConfigOptions[] =
-DRI_CONF_BEGIN
+static const driOptionDescription savage_driconf[] = {
     DRI_CONF_SECTION_QUALITY
         DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
         DRI_CONF_COLOR_REDUCTION(DRI_CONF_COLOR_REDUCTION_DITHER)
         DRI_CONF_FLOAT_DEPTH(false)
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_PERFORMANCE
-        SAVAGE_ENABLE_VDMA(true)
         SAVAGE_ENABLE_FASTPATH(true)
+        SAVAGE_VERTEX_DMA(false)
         SAVAGE_SYNC_FRAMES(false)
-        DRI_CONF_MAX_TEXTURE_UNITS(2,1,2)
-    	DRI_CONF_TEXTURE_HEAPS(DRI_CONF_TEXTURE_HEAPS_ALL)
-        DRI_CONF_FORCE_S3TC_ENABLE(false)
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_DEBUG
         DRI_CONF_NO_RAST(false)
     DRI_CONF_SECTION_END
-DRI_CONF_END;
-static const GLuint __driNConfigOptions = 10;
+};
 
+static char *
+savage_driconf_get_xml(const char *driver_name)
+{
+   return driGetOptionsXml(savage_driconf, ARRAY_SIZE(savage_driconf));
+}
 
-static const struct dri_debug_control debug_control[] =
+static const __DRIconfigOptionsExtension savage_config_options = {
+   .base = { __DRI_CONFIG_OPTIONS, 2 },
+   .xml = NULL,
+   .getXml = savage_driconf_get_xml,
+};
+
+static const struct debug_control debug_control[] =
 {
     { "fall",  DEBUG_FALLBACKS },
     { "api",   DEBUG_VERBOSE_API },
@@ -116,30 +120,6 @@ static const struct dri_debug_control debug_control[] =
 #ifndef SAVAGE_DEBUG
 int SAVAGE_DEBUG = 0;
 #endif
-
-
-/*For time caculating test*/
-#if defined(DEBUG_TIME) && DEBUG_TIME
-struct timeval tv_s,tv_f;
-unsigned long time_sum=0;
-struct timeval tv_s1,tv_f1;
-#endif
-
-static const struct dri_extension card_extensions[] =
-{
-    { "GL_ARB_multitexture",               NULL },
-    { "GL_EXT_stencil_wrap",               NULL },
-    { "GL_EXT_texture_lod_bias",           NULL },
-    { "GL_EXT_secondary_color",            GL_EXT_secondary_color_functions },
-    { NULL,                                NULL }
-};
-
-static const struct dri_extension s4_extensions[] =
-{
-    { "GL_ARB_texture_env_add",            NULL },
-    { "GL_ARB_texture_mirrored_repeat",    NULL },
-    { NULL,                                NULL }
-};
 
 extern struct tnl_pipeline_stage _savage_texnorm_stage;
 extern struct tnl_pipeline_stage _savage_render_stage;
@@ -159,352 +139,358 @@ static const struct tnl_pipeline_stage *savage_pipeline[] = {
 };
 
 
-PUBLIC const __DRIextension *savageScreenExtensions[] = {
-    &driCoreExtension.base,
-    &driLegacyExtension.base,
-    &driReadDrawableExtension,
+static int
+savageGetParam( int fd, uint32_t param, uint64_t *value )
+{
+   struct drm_savage_getparam gp;
+   int ret;
+
+   memset( &gp, 0, sizeof(gp) );
+   gp.param = param;
+   ret = drmCommandWriteRead( fd, DRM_SAVAGE_GETPARAM, &gp, sizeof(gp) );
+   if (ret == 0)
+      *value = gp.value;
+   return ret;
+}
+
+/* RGB565 with 16 bit depth, (A)RGB8888 with 16 or 24 bit depth, 8 bit stencil */
+static const __DRIconfig **
+savageFillInModes( void )
+{
+   static const mesa_format formats[3] = {
+      MESA_FORMAT_B5G6R5_UNORM,
+      MESA_FORMAT_B8G8R8X8_UNORM,
+      MESA_FORMAT_B8G8R8A8_UNORM
+   };
+   /* GLX_SWAP_COPY_OML is not supported, the window system may flip. */
+   static const GLenum back_buffer_modes[] = {
+      __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
+   };
+   static const uint8_t depth16[] = { 0, 16 }, stencil16[] = { 0, 0 };
+   static const uint8_t depth32[] = { 0, 16, 24, 24 };
+   static const uint8_t stencil32[] = { 0, 0, 0, 8 };
+   uint8_t msaa_samples_array[1] = { 0 };
+   __DRIconfig **configs = NULL;
+   unsigned i;
+
+   for (i = 0; i < ARRAY_SIZE(formats); i++) {
+      const GLboolean is16 = formats[i] == MESA_FORMAT_B5G6R5_UNORM;
+      __DRIconfig **new_configs;
+
+      new_configs = driCreateConfigs(formats[i],
+				     is16 ? depth16 : depth32,
+				     is16 ? stencil16 : stencil32,
+				     is16 ? ARRAY_SIZE(depth16) : ARRAY_SIZE(depth32),
+				     back_buffer_modes,
+				     ARRAY_SIZE(back_buffer_modes),
+				     msaa_samples_array,
+				     ARRAY_SIZE(msaa_samples_array),
+				     GL_TRUE, GL_FALSE);
+      configs = driConcatConfigs(configs, new_configs);
+   }
+
+   if (configs == NULL)
+      fprintf( stderr, "[%s:%u] Error creating FBConfig!\n",
+	       __func__, __LINE__ );
+
+   return (const __DRIconfig **) configs;
+}
+
+
+static void
+savageDRI2Flush( __DRIdrawable *drawable )
+{
+   savageContextPtr imesa;
+
+   if (!drawable->driContextPriv || !drawable->driContextPriv->driverPrivate)
+      return;
+
+   imesa = (savageContextPtr) drawable->driContextPriv->driverPrivate;
+   savageFlushFrame( imesa );
+   imesa->glCtx.Driver.Flush( &imesa->glCtx, 0 );
+}
+
+static const struct __DRI2flushExtensionRec savageFlushExtension = {
+   .base = { __DRI2_FLUSH, 3 },
+
+   .flush               = savageDRI2Flush,
+   .invalidate          = dri2InvalidateDrawable,
 };
 
-static GLboolean
-savageInitDriver(__DRIscreen *sPriv)
+
+static int
+savageQueryRendererInteger( __DRIscreen *psp, int param, unsigned int *value )
 {
-  savageScreenPrivate *savageScreen;
-  SAVAGEDRIPtr         gDRIPriv = (SAVAGEDRIPtr)sPriv->pDevPriv;
+   savageScreenPrivate *screen = (savageScreenPrivate *) psp->driverPrivate;
 
-   if (sPriv->devPrivSize != sizeof(SAVAGEDRIRec)) {
-      fprintf(stderr,"\nERROR!  sizeof(SAVAGEDRIRec) does not match passed size from device driver\n");
-      return GL_FALSE;
+   switch (param) {
+   case __DRI2_RENDERER_VENDOR_ID:
+      value[0] = 0x5333;
+      return 0;
+   case __DRI2_RENDERER_DEVICE_ID:
+      value[0] = screen->chip;
+      return 0;
+   case __DRI2_RENDERER_ACCELERATED:
+      value[0] = 1;
+      return 0;
+   case __DRI2_RENDERER_VIDEO_MEMORY:
+      value[0] = screen->vram_size >> 20;
+      return 0;
+   case __DRI2_RENDERER_UNIFIED_MEMORY_ARCHITECTURE:
+      value[0] = 0;
+      return 0;
+   default:
+      return driQueryRendererIntegerCommon( psp, param, value );
    }
+}
 
-   /* Allocate the private area */
-   savageScreen = (savageScreenPrivate *)malloc(sizeof(savageScreenPrivate));
+static int
+savageQueryRendererString( __DRIscreen *psp, int param, const char **value )
+{
+   savageScreenPrivate *screen = (savageScreenPrivate *) psp->driverPrivate;
+
+   switch (param) {
+   case __DRI2_RENDERER_VENDOR_ID:
+      value[0] = "S3 Graphics Inc.";
+      return 0;
+   case __DRI2_RENDERER_DEVICE_ID:
+      value[0] = savageGetRendererString( screen );
+      return 0;
+   default:
+      return -1;
+   }
+}
+
+static const __DRI2rendererQueryExtension savageRendererQueryExtension = {
+   .base = { __DRI2_RENDERER_QUERY, 1 },
+
+   .queryInteger        = savageQueryRendererInteger,
+   .queryString         = savageQueryRendererString
+};
+
+
+static const __DRIextension *savageScreenExtensions[] = {
+    &dri2ConfigQueryExtension.base,
+    &savageFlushExtension.base,
+    &savageRendererQueryExtension.base,
+    &dri2NoErrorExtension.base,
+    NULL
+};
+
+
+static void
+savageDestroyScreen( __DRIscreen *sPriv )
+{
+   savageScreenPrivate *savageScreen = (savageScreenPrivate *) sPriv->driverPrivate;
+
    if (!savageScreen)
-      return GL_FALSE;
+      return;
 
-   savageScreen->driScrnPriv = sPriv;
-   sPriv->private = (void *)savageScreen;
+   savage_bo_manager_fini( &savageScreen->bom );
+   driDestroyOptionInfo( &savageScreen->optionCache );
 
-   savageScreen->chipset=gDRIPriv->chipset; 
-   savageScreen->width=gDRIPriv->width;
-   savageScreen->height=gDRIPriv->height;
-   savageScreen->mem=gDRIPriv->mem;
-   savageScreen->cpp=gDRIPriv->cpp;
-   savageScreen->zpp=gDRIPriv->zpp;
+   free( savageScreen );
+   sPriv->driverPrivate = NULL;
+}
 
-   savageScreen->agpMode=gDRIPriv->agpMode;
 
-   savageScreen->bufferSize=gDRIPriv->bufferSize;
+static const __DRIconfig **
+savageInitScreen( __DRIscreen *sPriv )
+{
+   savageScreenPrivate *savageScreen;
+   uint64_t value;
 
-   if (gDRIPriv->cpp == 4) 
-       savageScreen->frontFormat = DV_PF_8888;
-   else
-       savageScreen->frontFormat = DV_PF_565;
-   savageScreen->frontOffset=gDRIPriv->frontOffset;
-   savageScreen->backOffset = gDRIPriv->backOffset; 
-   savageScreen->depthOffset=gDRIPriv->depthOffset;
+#ifndef SAVAGE_DEBUG
+   SAVAGE_DEBUG = parse_debug_string( getenv( "SAVAGE_DEBUG" ),
+				      debug_control );
+#endif
 
-   savageScreen->textureOffset[SAVAGE_CARD_HEAP] = 
-                                   gDRIPriv->textureOffset;
-   savageScreen->textureSize[SAVAGE_CARD_HEAP] = 
-                                   gDRIPriv->textureSize;
-   savageScreen->logTextureGranularity[SAVAGE_CARD_HEAP] = 
-                                   gDRIPriv->logTextureGranularity;
+   savageScreen = calloc( 1, sizeof(*savageScreen) );
+   if (!savageScreen)
+      return NULL;
 
-   savageScreen->textureOffset[SAVAGE_AGP_HEAP] = 
-                                   gDRIPriv->agpTextureHandle;
-   savageScreen->textureSize[SAVAGE_AGP_HEAP] = 
-                                   gDRIPriv->agpTextureSize;
-   savageScreen->logTextureGranularity[SAVAGE_AGP_HEAP] =
-                                   gDRIPriv->logAgpTextureGranularity;
+   savageScreen->sPriv = sPriv;
+   sPriv->driverPrivate = savageScreen;
 
-   savageScreen->agpTextures.handle = gDRIPriv->agpTextureHandle;
-   savageScreen->agpTextures.size   = gDRIPriv->agpTextureSize;
-   if (gDRIPriv->agpTextureSize) {
-       if (drmMap(sPriv->fd, 
-		  savageScreen->agpTextures.handle,
-		  savageScreen->agpTextures.size,
-		  (drmAddress *)&(savageScreen->agpTextures.map)) != 0) {
-	   free(savageScreen);
-	   sPriv->private = NULL;
-	   return GL_FALSE;
-       }
-   } else
-       savageScreen->agpTextures.map = NULL;
-
-   savageScreen->texVirtual[SAVAGE_CARD_HEAP] = 
-             (drmAddress)(((GLubyte *)sPriv->pFB)+gDRIPriv->textureOffset);
-   savageScreen->texVirtual[SAVAGE_AGP_HEAP] = 
-                        (drmAddress)(savageScreen->agpTextures.map);
-
-   savageScreen->aperture.handle = gDRIPriv->apertureHandle;
-   savageScreen->aperture.size   = gDRIPriv->apertureSize;
-   savageScreen->aperturePitch   = gDRIPriv->aperturePitch;
-   if (drmMap(sPriv->fd, 
-	      savageScreen->aperture.handle, 
-	      savageScreen->aperture.size, 
-	      (drmAddress *)&savageScreen->aperture.map) != 0) 
-   {
-      free(savageScreen);
-      sPriv->private = NULL;
-      return GL_FALSE;
+   if (savageGetParam( sPriv->fd, SAVAGE_PARAM_CHIP_ID, &value )) {
+      fprintf( stderr, "savage: kernel driver without DRI2 support\n" );
+      goto fail;
    }
+   savageScreen->chip = value;
 
-   savageScreen->bufs = drmMapBufs(sPriv->fd);
+   if (savageGetParam( sPriv->fd, SAVAGE_PARAM_FAMILY, &value ) ||
+       value < SAVAGE_FAMILY_SAVAGE3D || value > SAVAGE_FAMILY_SUPERSAVAGE)
+      goto fail;
+   savageScreen->family = value;
 
-   savageScreen->sarea_priv_offset = gDRIPriv->sarea_priv_offset;
+   if (savageGetParam( sPriv->fd, SAVAGE_PARAM_VRAM_SIZE,
+		       &savageScreen->vram_size ))
+      goto fail;
 
-   /* parse information in __driConfigOptions */
-   driParseOptionInfo (&savageScreen->optionCache,
-		       __driConfigOptions, __driNConfigOptions);
+   if (savageGetParam( sPriv->fd, SAVAGE_PARAM_VRAM_AVAIL,
+		       &savageScreen->vram_avail ) ||
+       !savageScreen->vram_avail)
+      savageScreen->vram_avail = savageScreen->vram_size;
+
+   if (savageGetParam( sPriv->fd, SAVAGE_PARAM_AGP_SIZE, &value ) == 0)
+      savageScreen->agp_size = value;
+
+   if (savageGetParam( sPriv->fd, SAVAGE_PARAM_APERTURE_SWAP, &value ) == 0)
+      savageScreen->aperture_swap = value;
+
+   if (savageGetParam( sPriv->fd, SAVAGE_PARAM_VERTEX_DMA, &value ) == 0)
+      savageScreen->vertex_dma = value != 0;
+
+   if (savageGetParam( sPriv->fd, SAVAGE_PARAM_PRIM_RUNS, &value ) == 0)
+      savageScreen->prim_runs = value != 0;
+
+   if (!savage_bo_manager_init( &savageScreen->bom, sPriv->fd ))
+      goto fail;
+
+   driParseOptionInfo( &savageScreen->optionCache, savage_driconf,
+		       ARRAY_SIZE(savage_driconf) );
 
    sPriv->extensions = savageScreenExtensions;
+   sPriv->max_gl_compat_version = 13;
 
-#if 0
-   savageDDFastPathInit();
-   savageDDTrifuncInit();
-   savageDDSetupInit();
-#endif
-   return GL_TRUE;
+   return savageFillInModes();
+
+fail:
+   free( savageScreen );
+   sPriv->driverPrivate = NULL;
+   return NULL;
 }
 
-/* Accessed by dlsym from dri_mesa_init.c
- */
-static void
-savageDestroyScreen(__DRIscreen *sPriv)
-{
-   savageScreenPrivate *savageScreen = (savageScreenPrivate *)sPriv->private;
-
-   if (savageScreen->bufs)
-       drmUnmapBufs(savageScreen->bufs);
-
-   /* free all option information */
-   driDestroyOptionInfo (&savageScreen->optionCache);
-
-   free(savageScreen);
-   sPriv->private = NULL;
-}
 
 static GLboolean
 savageCreateContext( gl_api api,
 		     const struct gl_config *mesaVis,
 		     __DRIcontext *driContextPriv,
+		     const struct __DriverContextConfig *ctx_config,
+		     unsigned *error,
 		     void *sharedContextPrivate )
 {
    struct gl_context *ctx, *shareCtx;
    savageContextPtr imesa;
    __DRIscreen *sPriv = driContextPriv->driScreenPriv;
    struct dd_function_table functions;
-   savageScreenPrivate *savageScreen = (savageScreenPrivate *)sPriv->private;
-   drm_savage_sarea_t *saPriv=(drm_savage_sarea_t *)(((char*)sPriv->pSAREA)+
-						 savageScreen->sarea_priv_offset);
-   int textureSize[SAVAGE_NR_TEX_HEAPS];
-   int i;
-   imesa = (savageContextPtr)calloc(1, sizeof(savageContext));
-   if (!imesa) {
+   savageScreenPrivate *savageScreen = (savageScreenPrivate *)sPriv->driverPrivate;
+   const GLboolean isS3D = SAVAGE_FAMILY_IS_S3D(savageScreen->family);
+
+   if (ctx_config->flags & ~(__DRI_CTX_FLAG_DEBUG | __DRI_CTX_FLAG_NO_ERROR)) {
+      *error = __DRI_CTX_ERROR_UNKNOWN_FLAG;
       return GL_FALSE;
    }
+
+   if (ctx_config->attribute_mask) {
+      *error = __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE;
+      return GL_FALSE;
+   }
+
+   imesa = align_calloc( sizeof(*imesa), 16 );
+   if (!imesa) {
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
+      return GL_FALSE;
+   }
+
+   imesa->savageScreen = savageScreen;
+   imesa->driContext = driContextPriv;
+   imesa->isS3D = isS3D;
+
+   /* Parse configuration files */
+   driParseConfigFiles( &imesa->optionCache, &savageScreen->optionCache,
+			sPriv->myNum, "savage", NULL, NULL, NULL, 0, NULL, 0 );
+
+   imesa->float_depth = driQueryOptionb(&imesa->optionCache, "float_depth") &&
+       !isS3D;
+   imesa->no_rast = driQueryOptionb(&imesa->optionCache, "no_rast");
+   imesa->enable_fastpath = driQueryOptionb(&imesa->optionCache,
+					    "enable_fastpath");
+   imesa->vertex_dma = savageScreen->vertex_dma &&
+      driQueryOptionb(&imesa->optionCache, "vertex_dma");
+   imesa->sync_frames = driQueryOptionb(&imesa->optionCache, "sync_frames");
 
    /* Init default driver functions then plug in savage-specific texture
     * functions that are needed as early as during context creation. */
    _mesa_init_driver_functions( &functions );
+   _tnl_init_driver_draw_function( &functions );
+   savageDDInitDriverFuncs( &functions );
    savageDDInitTextureFuncs( &functions );
+   savageDDInitIoctlFuncs( &functions );
+   savageInitRenderbufferFuncs( &functions );
 
-   /* Allocate the Mesa context */
    if (sharedContextPrivate)
-      shareCtx = ((savageContextPtr) sharedContextPrivate)->glCtx;
-   else 
+      shareCtx = &((savageContextPtr) sharedContextPrivate)->glCtx;
+   else
       shareCtx = NULL;
-   ctx = _mesa_create_context(api, mesaVis, shareCtx, &functions, imesa);
-   if (!ctx) {
-      free(imesa);
+
+   if (!_mesa_initialize_context( &imesa->glCtx, api, mesaVis, shareCtx,
+				  &functions )) {
+      driDestroyOptionCache( &imesa->optionCache );
+      align_free( imesa );
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
       return GL_FALSE;
    }
+
+   ctx = &imesa->glCtx;
    driContextPriv->driverPrivate = imesa;
+   driContextSetFlags( ctx, ctx_config->flags );
 
-   imesa->cmdBuf.size = SAVAGE_CMDBUF_SIZE;
-   imesa->cmdBuf.base = imesa->cmdBuf.write =
-       malloc(SAVAGE_CMDBUF_SIZE * sizeof(drm_savage_cmd_header_t));
-   if (!imesa->cmdBuf.base)
-       return GL_FALSE;
+   _mesa_meta_init( ctx );
 
-   /* Parse configuration files */
-   driParseConfigFiles (&imesa->optionCache, &savageScreen->optionCache,
-                        sPriv->myNum, "savage");
+   ctx->Const.MaxTextureUnits = isS3D ? 1 : 2;
+   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits =
+      ctx->Const.MaxTextureUnits;
+   ctx->Const.MaxTextureCoordUnits = ctx->Const.MaxTextureUnits;
+   ctx->Const.MaxCombinedTextureImageUnits = ctx->Const.MaxTextureUnits;
 
-   imesa->float_depth = driQueryOptionb(&imesa->optionCache, "float_depth") &&
-       savageScreen->chipset >= S3_SAVAGE4;
-   imesa->no_rast = driQueryOptionb(&imesa->optionCache, "no_rast");
-
-#if 0
-   ctx->Const.MinLineWidth = 1.0;
-   ctx->Const.MinLineWidthAA = 1.0;
-   ctx->Const.MaxLineWidth = 3.0;
-   ctx->Const.MaxLineWidthAA = 3.0;
-   ctx->Const.LineWidthGranularity = 1.0;
-#endif
-
-   ctx->Const.MaxDrawBuffers = 1;
-
-   /* Dri stuff
+   /* 2D textures up to 2048x2048 in hardware, GL 1.2 3D textures up to
+    * 256x256x256 through swrast, no cube or rectangle textures
     */
-   imesa->hHWContext = driContextPriv->hHWContext;
-   imesa->driFd = sPriv->fd;
-   imesa->driHwLock = &sPriv->pSAREA->lock;
-   
-   imesa->savageScreen = savageScreen;
-   imesa->driScreen = sPriv;
-   imesa->sarea = saPriv;
-   imesa->glBuffer = NULL;
-   
-   /* DMA buffer */
+   ctx->Const.MaxTextureSize = 1 << SAVAGE_TEX_MAX_LOG2;
+   ctx->Const.Max3DTextureLevels = 9;
+   ctx->Const.MaxCubeTextureLevels = 1;
+   ctx->Const.StripTextureBorder = GL_TRUE;
 
-   for(i=0;i<5;i++)
-   {
-       imesa->apertureBase[i] = (GLubyte *)savageScreen->aperture.map + 
-	   0x01000000 * i;
-   }
-   
-   imesa->aperturePitch = savageScreen->aperturePitch;
+   /* Framebuffer objects are drawn by swrast, which handles several
+    * color attachment points; one draw buffer */
+   ctx->Const.MaxDrawBuffers = 1;
+   ctx->Const.MaxColorAttachments = 4;
+   ctx->Const.MaxRenderbufferSize = SAVAGE_MAX_TARGET;
 
-   /* change texHeap initialize to support two kind of texture heap*/
-   /* here is some parts of initialization, others in InitDriver() */
-    
-   (void) memset( imesa->textureHeaps, 0, sizeof( imesa->textureHeaps ) );
-   make_empty_list( & imesa->swapped );
-
-   textureSize[SAVAGE_CARD_HEAP] = savageScreen->textureSize[SAVAGE_CARD_HEAP];
-   textureSize[SAVAGE_AGP_HEAP] = savageScreen->textureSize[SAVAGE_AGP_HEAP];
-   imesa->lastTexHeap = savageScreen->texVirtual[SAVAGE_AGP_HEAP] ? 2 : 1;
-   switch(driQueryOptioni (&imesa->optionCache, "texture_heaps")) {
-   case DRI_CONF_TEXTURE_HEAPS_CARD: /* only use card memory, if available */
-       if (textureSize[SAVAGE_CARD_HEAP])
-	   imesa->lastTexHeap = 1;
-       break;
-   case DRI_CONF_TEXTURE_HEAPS_GART: /* only use gart memory, if available */
-       if (imesa->lastTexHeap == 2 && textureSize[SAVAGE_AGP_HEAP])
-	   textureSize[SAVAGE_CARD_HEAP] = 0;
-       break;
-   /*default: Nothing to do, use all available memory. */
-   }
-   
-   for (i = 0; i < imesa->lastTexHeap; i++) {
-       imesa->textureHeaps[i] = driCreateTextureHeap(
-	   i, imesa,
-	   textureSize[i],
-	   11,					/* 2^11 = 2k alignment */
-	   SAVAGE_NR_TEX_REGIONS,
-	   (drmTextureRegionPtr)imesa->sarea->texList[i],
-	    &imesa->sarea->texAge[i],
-	    &imesa->swapped,
-	    sizeof( savageTexObj ),
-	    (destroy_texture_object_t *) savageDestroyTexObj );
-       /* If textureSize[i] == 0 textureHeaps[i] is NULL. This can happen
-	* if there is not enough card memory for a card texture heap. */
-       if (imesa->textureHeaps[i])
-	   driSetTextureSwapCounterLocation( imesa->textureHeaps[i],
-					     & imesa->c_textureSwaps );
-   }
    imesa->texture_depth = driQueryOptioni (&imesa->optionCache,
 					   "texture_depth");
    if (imesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_FB)
-       imesa->texture_depth = ( savageScreen->cpp == 4 ) ?
-	   DRI_CONF_TEXTURE_DEPTH_32 : DRI_CONF_TEXTURE_DEPTH_16;
+      imesa->texture_depth = ( mesaVis->rgbBits >= 24 ) ?
+	 DRI_CONF_TEXTURE_DEPTH_32 : DRI_CONF_TEXTURE_DEPTH_16;
 
-   if (savageScreen->chipset >= S3_SAVAGE4)
-       ctx->Const.MaxTextureUnits = 2;
-   else
-       ctx->Const.MaxTextureUnits = 1;
-   if (driQueryOptioni(&imesa->optionCache, "texture_units") <
-       ctx->Const.MaxTextureUnits)
-       ctx->Const.MaxTextureUnits =
-	   driQueryOptioni(&imesa->optionCache, "texture_units");
-   ctx->Const.MaxTextureImageUnits = ctx->Const.MaxTextureUnits;
-   ctx->Const.MaxTextureCoordUnits = ctx->Const.MaxTextureUnits;
-
-   driCalculateMaxTextureLevels( imesa->textureHeaps,
-				 imesa->lastTexHeap,
-				 & ctx->Const,
-				 4,
-				 11, /* max 2D texture size is 2048x2048 */
-				 0,  /* 3D textures unsupported. */
-				 0,  /* cube textures unsupported. */
-				 0,  /* texture rectangles unsupported. */
-				 12,
-				 GL_FALSE,
-				 0 );
-   if (ctx->Const.MaxTextureLevels <= 6) { /*spec requires at least 64x64*/
-       __driUtilMessage("Not enough texture memory. "
-			"Falling back to indirect rendering.");
-       free(imesa);
-       return GL_FALSE;
-   }
-
-   imesa->hw_stencil = mesaVis->stencilBits && mesaVis->depthBits == 24;
-   imesa->depth_scale = (imesa->savageScreen->zpp == 2) ?
-       (1.0F/0xffff):(1.0F/0xffffff);
-
-   imesa->bufferSize = savageScreen->bufferSize;
-   imesa->dmaVtxBuf.total = 0;
-   imesa->dmaVtxBuf.used = 0;
-   imesa->dmaVtxBuf.flushed = 0;
-
-   imesa->clientVtxBuf.total = imesa->bufferSize / 4;
-   imesa->clientVtxBuf.used = 0;
-   imesa->clientVtxBuf.flushed = 0;
-   imesa->clientVtxBuf.buf = (uint32_t *)malloc(imesa->bufferSize);
-
-   imesa->vtxBuf = &imesa->clientVtxBuf;
-
-   imesa->firstElt = -1;
+   imesa->hw_stencil = mesaVis->stencilBits && mesaVis->depthBits == 24 &&
+      !isS3D;
 
    /* Uninitialized vertex format. Force setting the vertex state in
     * savageRenderStart.
     */
    imesa->vertex_size = 0;
-
-   /* Utah stuff
-    */
    imesa->new_state = ~0;
-   imesa->new_gl_state = ~0;
+   imesa->NewRenderState = ~0;
    imesa->RenderIndex = ~0;
-   imesa->dirty = ~0;
-   imesa->lostContext = GL_TRUE;
+   imesa->dirty = SAVAGE_UPLOAD_ALL;
    imesa->CurrentTexObj[0] = 0;
    imesa->CurrentTexObj[1] = 0;
 
-   _mesa_meta_init( ctx );
+   _math_matrix_ctr( &imesa->ViewportMatrix );
 
    /* Initialize the software rasterizer and helper modules.
     */
    _swrast_CreateContext( ctx );
-   _vbo_CreateContext( ctx );
+   _vbo_CreateContext( ctx, false );
    _tnl_CreateContext( ctx );
-   
    _swsetup_CreateContext( ctx );
 
    /* Install the customized pipeline:
     */
    _tnl_destroy_pipeline( ctx );
    _tnl_install_pipeline( ctx, savage_pipeline );
-
-   imesa->enable_fastpath = driQueryOptionb(&imesa->optionCache,
-					    "enable_fastpath");
-   /* DRM versions before 2.1.3 would only render triangle lists. ELTS
-    * support was added in 2.2.0. */
-   if (imesa->enable_fastpath && sPriv->drm_version.minor < 2) {
-      fprintf (stderr,
-	       "*** Disabling fast path because your DRM version is buggy "
-	       "or doesn't\n*** support ELTS. You need at least Savage DRM "
-	       "version 2.2.\n");
-      imesa->enable_fastpath = GL_FALSE;
-   }
-
-   if (!savageScreen->bufs || savageScreen->chipset == S3_SUPERSAVAGE)
-       imesa->enable_vdma = GL_FALSE;
-   else
-       imesa->enable_vdma = driQueryOptionb(&imesa->optionCache, "enable_vdma");
-
-   imesa->sync_frames = driQueryOptionb(&imesa->optionCache, "sync_frames");
 
    /* Configure swrast to match hardware characteristics:
     */
@@ -513,72 +499,106 @@ savageCreateContext( gl_api api,
    _swrast_allow_pixel_fog( ctx, GL_FALSE );
    _swrast_allow_vertex_fog( ctx, GL_TRUE );
 
-   ctx->DriverCtx = (void *) imesa;
-   imesa->glCtx = ctx;
+   /* The engine has no border color, such textures render in software */
+   ctx->Extensions.ARB_texture_border_clamp = true;
 
-#ifndef SAVAGE_DEBUG
-   SAVAGE_DEBUG = driParseDebugString( getenv( "SAVAGE_DEBUG" ),
-				       debug_control );
-#endif
+   /* The engine samples no depth textures, software renders with them */
+   ctx->Extensions.ARB_depth_texture = true;
 
-   driInitExtensions( ctx, card_extensions, GL_TRUE );
-   if (savageScreen->chipset >= S3_SAVAGE4)
-       driInitExtensions( ctx, s4_extensions, GL_FALSE );
-   if (ctx->Mesa_DXTn ||
-       driQueryOptionb (&imesa->optionCache, "force_s3tc_enable")) {
-       _mesa_enable_extension( ctx, "GL_S3_s3tc" );
-       if (savageScreen->chipset >= S3_SAVAGE4)
-	   /* This extension needs DXT3 and DTX5 support in hardware.
-	    * Not available on Savage3D/MX/IX. */
-	   _mesa_enable_extension( ctx, "GL_EXT_texture_compression_s3tc" );
+   /* DXT3 and DXT5 need the Savage4 family, S3_s3tc and DXT1 share the
+    * extension flag with them
+    */
+   if (!isS3D) {
+      ctx->Extensions.ANGLE_texture_compression_dxt = true;
+      ctx->Extensions.EXT_texture_compression_s3tc = true;
    }
 
    savageDDInitStateFuncs( ctx );
    savageDDInitSpanFuncs( ctx );
-   savageDDInitDriverFuncs( ctx );
-   savageDDInitIoctlFuncs( ctx );
    savageInitTriFuncs( ctx );
 
    savageDDInitState( imesa );
 
-   driContextPriv->driverPrivate = (void *) imesa;
+   savage_cmdbuf_init( &imesa->cmdbuf );
+   imesa->vb_size = SAVAGE_VB_DWORDS;
+   imesa->vb = malloc( imesa->vb_size * sizeof(GLuint) );
+   imesa->sync_bo = savage_bo_create( &savageScreen->bom, 4096,
+				      SAVAGE_GEM_DOMAIN_VRAM );
+   if (!imesa->vb || !imesa->sync_bo) {
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
+      goto fail;
+   }
 
+   _mesa_override_extensions( ctx );
+   _mesa_compute_version( ctx );
+   if (ctx->Version < ctx_config->major_version * 10 +
+		      ctx_config->minor_version) {
+      *error = __DRI_CTX_ERROR_BAD_VERSION;
+      goto fail;
+   }
+
+   _mesa_initialize_dispatch_tables( ctx );
+   _mesa_initialize_vbo_vtxfmt( ctx );
+
+   *error = __DRI_CTX_ERROR_SUCCESS;
    return GL_TRUE;
+
+fail:
+   driContextPriv->driverPrivate = NULL;
+   _swsetup_DestroyContext( ctx );
+   _tnl_DestroyContext( ctx );
+   _vbo_DestroyContext( ctx );
+   _swrast_DestroyContext( ctx );
+   _mesa_meta_free( ctx );
+   _mesa_free_context_data( ctx, true );
+   savage_bo_unref( imesa->sync_bo );
+   savage_cmdbuf_fini( &imesa->cmdbuf );
+   free( imesa->vb );
+   driDestroyOptionCache( &imesa->optionCache );
+   align_free( imesa );
+   return GL_FALSE;
 }
 
 static void
-savageDestroyContext(__DRIcontext *driContextPriv)
+savageDestroyContext( __DRIcontext *driContextPriv )
 {
    savageContextPtr imesa = (savageContextPtr) driContextPriv->driverPrivate;
-   GLuint i;
+   GET_CURRENT_CONTEXT(cur);
+   struct gl_context *ctx;
+   unsigned i;
 
-   assert (imesa); /* should never be NULL */
-   if (imesa) {
-      savageFlushVertices(imesa);
-      savageReleaseIndexedVerts(imesa);
-      savageFlushCmdBuf(imesa, GL_TRUE); /* release DMA buffer */
-      WAIT_IDLE_EMPTY(imesa);
+   if (!imesa)
+      return;
 
-      for (i = 0; i < imesa->lastTexHeap; i++)
-	 driDestroyTextureHeap(imesa->textureHeaps[i]);
+   ctx = &imesa->glCtx;
 
-      free(imesa->cmdBuf.base);
-      free(imesa->clientVtxBuf.buf);
+   savageFlushCmdBuf( imesa );
 
-      _mesa_meta_free( imesa->glCtx );
+   _mesa_meta_free( ctx );
 
-      _swsetup_DestroyContext(imesa->glCtx );
-      _tnl_DestroyContext( imesa->glCtx );
-      _vbo_DestroyContext( imesa->glCtx );
-      _swrast_DestroyContext( imesa->glCtx );
+   if (cur == ctx)
+      _mesa_make_current( NULL, NULL, NULL );
 
-      /* free the Mesa context */
-      imesa->glCtx->DriverCtx = NULL;
-      _mesa_destroy_context(imesa->glCtx);
+   _swsetup_DestroyContext( ctx );
+   _tnl_DestroyContext( ctx );
+   _vbo_DestroyContext( ctx );
+   _swrast_DestroyContext( ctx );
 
-      /* no longer use vertex_dma_buf*/
-      free(imesa);
-   }
+   _mesa_free_context_data( ctx, true );
+
+   savage_cmdbuf_fini( &imesa->cmdbuf );
+   savage_bo_unref( imesa->sync_bo );
+   for (i = 0; i < 2; i++)
+      savage_bo_unref( imesa->throttle_bo[i] );
+   for (i = 0; i < imesa->vring.nr; i++)
+      savage_bo_unref( imesa->vring.bo[i] );
+   free( imesa->strip_idx );
+   free( imesa->vb );
+
+   driDestroyOptionCache( &imesa->optionCache );
+
+   align_free( imesa );
+   driContextPriv->driverPrivate = NULL;
 }
 
 
@@ -586,428 +606,321 @@ static GLboolean
 savageCreateBuffer( __DRIscreen *driScrnPriv,
 		    __DRIdrawable *driDrawPriv,
 		    const struct gl_config *mesaVis,
-		    GLboolean isPixmap)
+		    GLboolean isPixmap )
 {
-   savageScreenPrivate *screen = (savageScreenPrivate *) driScrnPriv->private;
+   savageScreenPrivate *screen = (savageScreenPrivate *) driScrnPriv->driverPrivate;
+   const GLboolean hwStencil = mesaVis->stencilBits > 0 &&
+      mesaVis->depthBits == 24 && !SAVAGE_FAMILY_IS_S3D(screen->family);
+   struct savage_framebuffer *sfb;
+   mesa_format rgbFormat;
 
-   if (isPixmap) {
+   if (isPixmap)
       return GL_FALSE; /* not implemented */
+
+   sfb = CALLOC_STRUCT( savage_framebuffer );
+   if (!sfb)
+      return GL_FALSE;
+
+   _mesa_initialize_window_framebuffer( &sfb->base, mesaVis );
+
+   if (mesaVis->redBits == 5)
+      rgbFormat = MESA_FORMAT_B5G6R5_UNORM;
+   else if (mesaVis->alphaBits == 0)
+      rgbFormat = MESA_FORMAT_B8G8R8X8_UNORM;
+   else
+      rgbFormat = MESA_FORMAT_B8G8R8A8_UNORM;
+
+   sfb->color_rb[0] = savage_create_renderbuffer( rgbFormat, driDrawPriv );
+   _mesa_attach_and_own_rb( &sfb->base, BUFFER_FRONT_LEFT,
+			    &sfb->color_rb[0]->base.Base );
+
+   if (mesaVis->doubleBufferMode) {
+      sfb->color_rb[1] = savage_create_renderbuffer( rgbFormat, driDrawPriv );
+      _mesa_attach_and_own_rb( &sfb->base, BUFFER_BACK_LEFT,
+			       &sfb->color_rb[1]->base.Base );
    }
-   else {
-      GLboolean swStencil = mesaVis->stencilBits > 0 && mesaVis->depthBits != 24;
-      struct gl_framebuffer *fb = _mesa_create_framebuffer(mesaVis);
-      /*
-       * XXX: this value needs to be set according to the config file
-       * setting.  But we don't get that until we create a rendering
-       * context!!!!
-       */
-      GLboolean float_depth = GL_FALSE;
 
-      {
-         driRenderbuffer *frontRb
-            = driNewRenderbuffer(MESA_FORMAT_ARGB8888,
-                                 (GLubyte *) screen->aperture.map
-                                 + 0x01000000 * TARGET_FRONT,
-                                 screen->cpp,
-                                 screen->frontOffset, screen->aperturePitch,
-                                 driDrawPriv);
-         savageSetSpanFunctions(frontRb, mesaVis, float_depth);
-         assert(frontRb->Base.Data);
-         _mesa_add_renderbuffer(fb, BUFFER_FRONT_LEFT, &frontRb->Base);
-      }
-
-      if (mesaVis->doubleBufferMode) {
-         driRenderbuffer *backRb
-            = driNewRenderbuffer(MESA_FORMAT_ARGB8888,
-                                 (GLubyte *) screen->aperture.map
-                                 + 0x01000000 * TARGET_BACK,
-                                 screen->cpp,
-                                 screen->backOffset, screen->aperturePitch,
-                                 driDrawPriv);
-         savageSetSpanFunctions(backRb, mesaVis, float_depth);
-         assert(backRb->Base.Data);
-         _mesa_add_renderbuffer(fb, BUFFER_BACK_LEFT, &backRb->Base);
-      }
-
-      if (mesaVis->depthBits == 16) {
-         driRenderbuffer *depthRb
-            = driNewRenderbuffer(MESA_FORMAT_Z16,
-                                 (GLubyte *) screen->aperture.map
-                                 + 0x01000000 * TARGET_DEPTH,
-                                 screen->zpp,
-                                 screen->depthOffset, screen->aperturePitch,
-                                 driDrawPriv);
-         savageSetSpanFunctions(depthRb, mesaVis, float_depth);
-         _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-      }
-      else if (mesaVis->depthBits == 24) {
-         driRenderbuffer *depthRb
-            = driNewRenderbuffer(MESA_FORMAT_S8_Z24,
-                                 (GLubyte *) screen->aperture.map
-                                 + 0x01000000 * TARGET_DEPTH,
-                                 screen->zpp,
-                                 screen->depthOffset, screen->aperturePitch,
-                                 driDrawPriv);
-         savageSetSpanFunctions(depthRb, mesaVis, float_depth);
-         _mesa_add_renderbuffer(fb, BUFFER_DEPTH, &depthRb->Base);
-      }
-
-      if (mesaVis->stencilBits > 0 && !swStencil) {
-         driRenderbuffer *stencilRb
-            = driNewRenderbuffer(MESA_FORMAT_S8,
-                                 (GLubyte *) screen->aperture.map
-                                 + 0x01000000 * TARGET_DEPTH,
-                                 screen->zpp,
-                                 screen->depthOffset, screen->aperturePitch,
-                                 driDrawPriv);
-         savageSetSpanFunctions(stencilRb, mesaVis, float_depth);
-         _mesa_add_renderbuffer(fb, BUFFER_STENCIL, &stencilRb->Base);
-      }
-
-      _mesa_add_soft_renderbuffers(fb,
-                                   GL_FALSE, /* color */
-                                   GL_FALSE, /* depth */
-                                   swStencil,
-                                   mesaVis->accumRedBits > 0,
-                                   GL_FALSE, /* alpha */
-                                   GL_FALSE /* aux */);
-      driDrawPriv->driverPrivate = (void *) fb;
-
-      return (driDrawPriv->driverPrivate != NULL);
+   /* The depth buffer is allocated by the driver, depth in the low 24 bits */
+   if (mesaVis->depthBits == 24 && hwStencil) {
+      sfb->depth_rb = savage_create_renderbuffer( MESA_FORMAT_Z24_UNORM_S8_UINT,
+						  driDrawPriv );
+      _mesa_attach_and_own_rb( &sfb->base, BUFFER_DEPTH,
+			       &sfb->depth_rb->base.Base );
+      _mesa_attach_and_reference_rb( &sfb->base, BUFFER_STENCIL,
+				     &sfb->depth_rb->base.Base );
+   } else if (mesaVis->depthBits == 24) {
+      sfb->depth_rb = savage_create_renderbuffer( MESA_FORMAT_Z24_UNORM_X8_UINT,
+						  driDrawPriv );
+      _mesa_attach_and_own_rb( &sfb->base, BUFFER_DEPTH,
+			       &sfb->depth_rb->base.Base );
+   } else if (mesaVis->depthBits == 16) {
+      sfb->depth_rb = savage_create_renderbuffer( MESA_FORMAT_Z_UNORM16,
+						  driDrawPriv );
+      _mesa_attach_and_own_rb( &sfb->base, BUFFER_DEPTH,
+			       &sfb->depth_rb->base.Base );
    }
+
+   _swrast_add_soft_renderbuffers( &sfb->base,
+				   GL_FALSE, /* color */
+				   GL_FALSE, /* depth */
+				   mesaVis->stencilBits > 0 && !hwStencil,
+				   mesaVis->accumRedBits > 0,
+				   GL_FALSE /* alpha */ );
+
+   driDrawPriv->driverPrivate = sfb;
+   return GL_TRUE;
 }
 
 static void
-savageDestroyBuffer(__DRIdrawable *driDrawPriv)
+savageDestroyBuffer( __DRIdrawable *driDrawPriv )
 {
    _mesa_reference_framebuffer((struct gl_framebuffer **)(&(driDrawPriv->driverPrivate)), NULL);
 }
 
-#if 0
-void XMesaSwapBuffers(__DRIdrawable *driDrawPriv)
-{
-   /* XXX should do swap according to the buffer, not the context! */
-   savageContextPtr imesa = savageCtx; 
-
-   FLUSH_VB( imesa->glCtx, "swap buffers" );
-   savageSwapBuffers(imesa);
-}
-#endif
-
-
-void savageXMesaSetClipRects(savageContextPtr imesa)
-{
-   __DRIdrawable *dPriv = imesa->driDrawable;
-
-   if ((dPriv->numBackClipRects == 0)
-       || (imesa->glCtx->DrawBuffer->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)) {
-      imesa->numClipRects = dPriv->numClipRects;
-      imesa->pClipRects = dPriv->pClipRects;
-      imesa->drawX = dPriv->x;
-      imesa->drawY = dPriv->y;
-   } else {
-      imesa->numClipRects = dPriv->numBackClipRects;
-      imesa->pClipRects = dPriv->pBackClipRects;
-      imesa->drawX = dPriv->backX;
-      imesa->drawY = dPriv->backY;
-   }
-
-   savageCalcViewport( imesa->glCtx );
-}
-
-
-static void savageXMesaWindowMoved( savageContextPtr imesa ) 
-{
-   __DRIdrawable *const drawable = imesa->driDrawable;
-   __DRIdrawable *const readable = imesa->driReadable;
-
-   if (0)
-      fprintf(stderr, "savageXMesaWindowMoved\n\n");
-
-   savageXMesaSetClipRects(imesa);
-
-   driUpdateFramebufferSize(imesa->glCtx, drawable);
-   if (drawable != readable) {
-      driUpdateFramebufferSize(imesa->glCtx, readable);
-   }
-}
-
-
-static GLboolean
-savageUnbindContext(__DRIcontext *driContextPriv)
-{
-   savageContextPtr savage = (savageContextPtr) driContextPriv->driverPrivate;
-   if (savage)
-      savage->dirty = ~0;
-
-   return GL_TRUE;
-}
-
-#if 0
-static GLboolean
-savageOpenFullScreen(__DRIcontext *driContextPriv)
-{
-    
-  
-    
-    if (driContextPriv) {
-      savageContextPtr imesa = (savageContextPtr) driContextPriv->driverPrivate;
-      imesa->IsFullScreen = GL_TRUE;
-      imesa->backup_frontOffset = imesa->savageScreen->frontOffset;
-      imesa->backup_backOffset = imesa->savageScreen->backOffset;
-      imesa->backup_frontBitmapDesc = imesa->savageScreen->frontBitmapDesc;
-      imesa->savageScreen->frontBitmapDesc = imesa->savageScreen->backBitmapDesc;      
-      imesa->toggle = TARGET_BACK;
-   }
-
-    return GL_TRUE;
-}
-
-static GLboolean
-savageCloseFullScreen(__DRIcontext *driContextPriv)
-{
-    
-    if (driContextPriv) {
-      savageContextPtr imesa = (savageContextPtr) driContextPriv->driverPrivate;
-      WAIT_IDLE_EMPTY(imesa);
-      imesa->IsFullScreen = GL_FALSE;   
-      imesa->savageScreen->frontOffset = imesa->backup_frontOffset;
-      imesa->savageScreen->backOffset = imesa->backup_backOffset;
-      imesa->savageScreen->frontBitmapDesc = imesa->backup_frontBitmapDesc;
-   }
-    return GL_TRUE;
-}
-#endif
-
-static GLboolean
-savageMakeCurrent(__DRIcontext *driContextPriv,
-		  __DRIdrawable *driDrawPriv,
-		  __DRIdrawable *driReadPriv)
-{
-   if (driContextPriv) {
-      savageContextPtr imesa
-         = (savageContextPtr) driContextPriv->driverPrivate;
-      struct gl_framebuffer *drawBuffer
-         = (struct gl_framebuffer *) driDrawPriv->driverPrivate;
-      struct gl_framebuffer *readBuffer
-         = (struct gl_framebuffer *) driReadPriv->driverPrivate;
-      driRenderbuffer *frontRb = (driRenderbuffer *)
-         drawBuffer->Attachment[BUFFER_FRONT_LEFT].Renderbuffer;
-      driRenderbuffer *backRb = (driRenderbuffer *)
-         drawBuffer->Attachment[BUFFER_BACK_LEFT].Renderbuffer;
-
-      assert(frontRb->Base.Data);
-      if (imesa->glCtx->Visual.doubleBufferMode) {
-         assert(backRb->Base.Data);
-      }
-
-      imesa->driReadable = driReadPriv;
-      imesa->driDrawable = driDrawPriv;
-      imesa->dirty = ~0;
-      
-      _mesa_make_current(imesa->glCtx, drawBuffer, readBuffer);
-      
-      savageXMesaWindowMoved( imesa );
-   }
-   else 
-   {
-      _mesa_make_current(NULL, NULL, NULL);
-   }
-   return GL_TRUE;
-}
-
-
-void savageGetLock( savageContextPtr imesa, GLuint flags ) 
-{
-   __DRIdrawable *const drawable = imesa->driDrawable;
-   __DRIdrawable *const readable = imesa->driReadable;
-   __DRIscreen *sPriv = imesa->driScreen;
-   drm_savage_sarea_t *sarea = imesa->sarea;
-   int me = imesa->hHWContext;
-   int stamp = drawable->lastStamp; 
-   int heap;
-   unsigned int timestamp = 0;
-
-  
-
-   /* We know there has been contention.
-    */
-   drmGetLock(imesa->driFd, imesa->hHWContext, flags);	
-
-
-   /* Note contention for throttling hint
-    */
-   imesa->any_contend = 1;
-
-   /* If the window moved, may need to set a new cliprect now.
-    *
-    * NOTE: This releases and regains the hw lock, so all state
-    * checking must be done *after* this call:
-    */
-   DRI_VALIDATE_DRAWABLE_INFO(sPriv, drawable);
-   if (drawable != readable) {
-      DRI_VALIDATE_DRAWABLE_INFO(sPriv, readable);
-   }
-
-
-   /* If we lost context, need to dump all registers to hardware.
-    * Note that we don't care about 2d contexts, even if they perform
-    * accelerated commands, so the DRI locking in the X server is even
-    * more broken than usual.
-    */
-   if (sarea->ctxOwner != me) {
-      imesa->dirty |= (SAVAGE_UPLOAD_LOCAL |
-		       SAVAGE_UPLOAD_GLOBAL |
-		       SAVAGE_UPLOAD_FOGTBL |
-		       SAVAGE_UPLOAD_TEX0 |
-		       SAVAGE_UPLOAD_TEX1 |
-		       SAVAGE_UPLOAD_TEXGLOBAL);
-      imesa->lostContext = GL_TRUE;
-      sarea->ctxOwner = me;
-   }
-
-   for (heap = 0; heap < imesa->lastTexHeap; ++heap) {
-      /* If a heap was changed, update its timestamp. Do this before
-       * DRI_AGE_TEXTURES updates the local_age. */
-      if (imesa->textureHeaps[heap] &&
-	  imesa->textureHeaps[heap]->global_age[0] >
-	  imesa->textureHeaps[heap]->local_age) {
-	 if (timestamp == 0)
-	    timestamp = savageEmitEventLocked(imesa, 0);
-	 imesa->textureHeaps[heap]->timestamp = timestamp;
-      }
-      DRI_AGE_TEXTURES( imesa->textureHeaps[heap] );
-   }
-
-   if (drawable->lastStamp != stamp) {
-      driUpdateFramebufferSize(imesa->glCtx, drawable);
-      savageXMesaWindowMoved( imesa );
-   }
-}
-
-static const  __DRIconfig **
-savageFillInModes( __DRIscreen *psp,
-		   unsigned pixel_bits, unsigned depth_bits,
-		   unsigned stencil_bits, GLboolean have_back_buffer )
-{
-    __DRIconfig **configs;
-    struct gl_config * m;
-    unsigned depth_buffer_factor;
-    unsigned back_buffer_factor;
-    GLenum fb_format;
-    GLenum fb_type;
-    int i;
-
-    /* Right now GLX_SWAP_COPY_OML isn't supported, but it would be easy
-     * enough to add support.  Basically, if a context is created with an
-     * fbconfig where the swap method is GLX_SWAP_COPY_OML, pageflipping
-     * will never be used.
-     *
-     * FK: What about drivers that don't use page flipping? Could they
-     * just expose GLX_SWAP_COPY_OML?
-     */
-    static const GLenum back_buffer_modes[] = {
-	GLX_NONE, GLX_SWAP_UNDEFINED_OML /*, GLX_SWAP_COPY_OML */
-    };
-
-    uint8_t depth_bits_array[2];
-    uint8_t stencil_bits_array[2];
-    uint8_t msaa_samples_array[1];
-
-    depth_bits_array[0] = depth_bits;
-    depth_bits_array[1] = depth_bits;
-    
-    /* Just like with the accumulation buffer, always provide some modes
-     * with a stencil buffer.  It will be a sw fallback, but some apps won't
-     * care about that.
-     */
-    stencil_bits_array[0] = 0;
-    stencil_bits_array[1] = (stencil_bits == 0) ? 8 : stencil_bits;
-
-    msaa_samples_array[0] = 0;
-
-    depth_buffer_factor = ((depth_bits != 0) || (stencil_bits != 0)) ? 2 : 1;
-    back_buffer_factor  = (have_back_buffer) ? 2 : 1;
-
-    if ( pixel_bits == 16 ) {
-        fb_format = GL_RGB;
-        fb_type = GL_UNSIGNED_SHORT_5_6_5;
-    }
-    else {
-        fb_format = GL_BGR;
-        fb_type = GL_UNSIGNED_INT_8_8_8_8_REV;
-    }
-
-    configs = driCreateConfigs(fb_format, fb_type,
-			       depth_bits_array, stencil_bits_array,
-			       depth_buffer_factor,
-			       back_buffer_modes, back_buffer_factor,
-                               msaa_samples_array, 1, GL_TRUE);
-    if (configs == NULL) {
-	fprintf( stderr, "[%s:%u] Error creating FBConfig!\n",
-		 __func__, __LINE__ );
-	return NULL;
-    }
-
-    /* Mark the visual as slow if there are "fake" stencil bits.
-     */
-    for (i = 0; configs[i]; i++) {
-	m = &configs[i]->modes;
-	if ((m->stencilBits != 0) && (m->stencilBits != stencil_bits)) {
-	    m->visualRating = GLX_SLOW_CONFIG;
-	}
-    }
-
-    return (const __DRIconfig **) configs;
-}
-
 
 /**
- * This is the driver specific part of the createNewScreen entry point.
- * 
- * \todo maybe fold this into intelInitDriver
- *
- * \return the struct gl_config supported by this driver
+ * Fetch the color buffers from the window system and allocate a tiled
+ * depth buffer of the drawable size.
  */
-static const __DRIconfig **
-savageInitScreen(__DRIscreen *psp)
+void
+savage_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
 {
-   static const __DRIversion ddx_expected = { 2, 0, 0 };
-   static const __DRIversion dri_expected = { 4, 0, 0 };
-   static const __DRIversion drm_expected = { 2, 1, 0 };
-   SAVAGEDRIPtr dri_priv = (SAVAGEDRIPtr)psp->pDevPriv;
+   __DRIscreen *screen = context->driScreenPriv;
+   savageContextPtr imesa = (savageContextPtr) context->driverPrivate;
+   savageScreenPrivate *savageScreen = imesa->savageScreen;
+   struct savage_framebuffer *sfb = drawable->driverPrivate;
+   struct savage_renderbuffer *drb = sfb->depth_rb;
+   unsigned int attachments[2 * 2];
+   __DRIbuffer *buffers;
+   int i = 0, count;
 
-   if ( ! driCheckDriDdxDrmVersions2( "Savage",
-				      &psp->dri_version, & dri_expected,
-				      &psp->ddx_version, & ddx_expected,
-				      &psp->drm_version, & drm_expected ) )
-      return NULL;
+   /* Set this up front, so that in case our buffers get invalidated
+    * while we're getting new buffers, we don't clobber the stamp and
+    * thus ignore the invalidate.
+    */
+   drawable->lastStamp = drawable->dri2.stamp;
 
-   if (!savageInitDriver(psp))
-       return NULL;
+   if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
+       !screen->dri2.loader->getBuffersWithFormat)
+      return;
 
-   return savageFillInModes( psp,
-			     dri_priv->cpp*8,
-			     (dri_priv->cpp == 2) ? 16 : 24,
-			     (dri_priv->cpp == 2) ? 0  : 8,
-			     (dri_priv->backOffset != dri_priv->depthOffset) );
+   /* The server fills a fake front from the real front, pending front
+    * rendering has to reach the real front first
+    */
+   if (imesa->front_buffer_dirty)
+      imesa->glCtx.Driver.Flush( &imesa->glCtx, 0 );
+
+   FLUSH_BATCH( imesa );
+
+   /* Buffers may be replaced or resized, CPU copies are written back */
+   for (i = 0; i < 2; i++) {
+      savageRenderbufferRelease( imesa, sfb->color_rb[i] );
+      if (sfb->color_rb[i])
+	 sfb->color_rb[i]->fill_known = GL_FALSE;
+   }
+   savageRenderbufferRelease( imesa, drb );
+   if (drb)
+      drb->fill_known = GL_FALSE;
+   i = 0;
+
+   if (sfb->color_rb[0] &&
+       (_mesa_is_front_buffer_drawing(&sfb->base) ||
+	_mesa_is_front_buffer_reading(&sfb->base) || !sfb->color_rb[1])) {
+      attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
+      attachments[i++] = sfb->color_rb[0]->cpp * 8;
+   }
+
+   if (sfb->color_rb[1]) {
+      attachments[i++] = __DRI_BUFFER_BACK_LEFT;
+      attachments[i++] = sfb->color_rb[1]->cpp * 8;
+   }
+
+   buffers = screen->dri2.loader->getBuffersWithFormat(drawable,
+						       &drawable->w,
+						       &drawable->h,
+						       attachments, i / 2,
+						       &count,
+						       drawable->loaderPrivate);
+   if (buffers == NULL)
+      return;
+
+   for (i = 0; i < count; i++) {
+      struct savage_renderbuffer *rb;
+      struct savage_bo *bo;
+
+      switch (buffers[i].attachment) {
+      case __DRI_BUFFER_FRONT_LEFT:
+      case __DRI_BUFFER_FAKE_FRONT_LEFT:
+	 rb = sfb->color_rb[0];
+	 break;
+      case __DRI_BUFFER_BACK_LEFT:
+	 rb = sfb->color_rb[1];
+	 break;
+      default:
+	 fprintf(stderr, "savage: unhandled buffer attachment %d\n",
+		 buffers[i].attachment);
+	 continue;
+      }
+
+      if (rb == NULL)
+	 continue;
+
+      rb->pitch = buffers[i].pitch;
+      rb->cpp = buffers[i].cpp;
+      rb->tiled = (buffers[i].flags & SAVAGE_DRI2_BUFFER_TILED) != 0;
+      rb->offset = (buffers[i].flags >> SAVAGE_DRI2_BUFFER_OFFSET_SHIFT) <<
+		   11;
+
+      if (rb->bo && rb->bo->name == buffers[i].name)
+	 continue;
+
+      if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG)
+	 fprintf(stderr, "attaching buffer %d, at %d, cpp %d, pitch %d%s\n",
+		 buffers[i].name, buffers[i].attachment,
+		 buffers[i].cpp, buffers[i].pitch,
+		 rb->tiled ? ", tiled" : "");
+
+      bo = savage_bo_open_name( &savageScreen->bom, buffers[i].name );
+      savage_bo_reference( &rb->bo, bo );
+      savage_bo_unref( bo );
+   }
+
+   if (drb && drawable->w > 0 && drawable->h > 0) {
+      const unsigned pitch = ALIGN(drawable->w * drb->cpp, SAVAGE_TILE_PITCH);
+      const uint64_t size = ALIGN((uint64_t) pitch *
+				  ALIGN(drawable->h, SAVAGE_TILE_ROWS), 4096);
+
+      /* Beyond the 3D engine limits only software renders to it */
+      if (!drb->bo || drb->pitch != pitch || drb->bo->size < size) {
+	 struct savage_bo *bo = savage_bo_create( &savageScreen->bom, size,
+						  SAVAGE_GEM_DOMAIN_VRAM );
+	 savage_bo_reference( &drb->bo, bo );
+	 savage_bo_unref( bo );
+	 drb->pitch = pitch;
+	 drb->tiled = GL_TRUE;
+      }
+   }
+
+   imesa->dirty |= SAVAGE_UPLOAD_TARGET | SAVAGE_UPLOAD_CLIP;
+   driUpdateFramebufferSize( &imesa->glCtx, drawable );
 }
 
-const struct __DriverAPIRec driDriverAPI = {
-   savageInitScreen, 
-   savageDestroyScreen,
-   savageCreateContext,
-   savageDestroyContext,
-   savageCreateBuffer,
-   savageDestroyBuffer,
-   savageSwapBuffers,
-   savageMakeCurrent,
-   savageUnbindContext
+/*
+ * Check if drawable has been invalidated by dri2InvalidateDrawable().
+ * Update renderbuffers if so. This prevents a client from accessing
+ * a backbuffer that has a swap pending but not yet completed.
+ */
+void
+savagePrepareRender( savageContextPtr imesa )
+{
+   __DRIcontext *driContext = imesa->driContext;
+   __DRIdrawable *drawable;
+   __DRIscreen *screen = driContext->driScreenPriv;
+
+   if (!screen->dri2.loader)
+      return;
+
+   drawable = driContext->driDrawablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.draw_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+	 savage_update_renderbuffers( driContext, drawable );
+
+      savageUpdateDrawBuffer( &imesa->glCtx );
+      driContext->dri2.draw_stamp = drawable->dri2.stamp;
+   }
+
+   drawable = driContext->driReadablePriv;
+   if (drawable && drawable->dri2.stamp != driContext->dri2.read_stamp) {
+      if (drawable->lastStamp != drawable->dri2.stamp)
+	 savage_update_renderbuffers( driContext, drawable );
+      driContext->dri2.read_stamp = drawable->dri2.stamp;
+   }
+}
+
+
+static GLboolean
+savageUnbindContext( __DRIcontext *driContextPriv )
+{
+   _mesa_make_current( NULL, NULL, NULL );
+   return GL_TRUE;
+}
+
+static GLboolean
+savageMakeCurrent( __DRIcontext *driContextPriv,
+		   __DRIdrawable *driDrawPriv,
+		   __DRIdrawable *driReadPriv )
+{
+   GET_CURRENT_CONTEXT(curCtx);
+   struct gl_framebuffer *drfb, *readfb;
+   savageContextPtr imesa;
+
+   imesa = driContextPriv ? (savageContextPtr) driContextPriv->driverPrivate
+			  : NULL;
+
+   /* Pending commands to the previous context are flushed before it is
+    * released.
+    */
+   if (curCtx && (savageContextPtr) curCtx != imesa)
+      _mesa_flush( curCtx );
+
+   if (!imesa) {
+      _mesa_make_current( NULL, NULL, NULL );
+      return GL_TRUE;
+   }
+
+   if (driDrawPriv == NULL && driReadPriv == NULL) {
+      drfb = _mesa_get_incomplete_framebuffer();
+      readfb = drfb;
+   } else {
+      drfb = driDrawPriv->driverPrivate;
+      readfb = driReadPriv->driverPrivate;
+   }
+
+   if (driDrawPriv) {
+      savage_update_renderbuffers( driContextPriv, driDrawPriv );
+      driContextPriv->dri2.draw_stamp = driDrawPriv->dri2.stamp;
+   }
+   if (driReadPriv && driDrawPriv != driReadPriv) {
+      savage_update_renderbuffers( driContextPriv, driReadPriv );
+      driContextPriv->dri2.read_stamp = driReadPriv->dri2.stamp;
+   }
+
+   _mesa_make_current( &imesa->glCtx, drfb, readfb );
+   _mesa_update_state( &imesa->glCtx );
+   savageUpdateDrawBuffer( &imesa->glCtx );
+
+   return GL_TRUE;
+}
+
+
+static const struct __DriverAPIRec savage_driver_api = {
+   .InitScreen      = savageInitScreen,
+   .DestroyScreen   = savageDestroyScreen,
+   .CreateContext   = savageCreateContext,
+   .DestroyContext  = savageDestroyContext,
+   .CreateBuffer    = savageCreateBuffer,
+   .DestroyBuffer   = savageDestroyBuffer,
+   .MakeCurrent     = savageMakeCurrent,
+   .UnbindContext   = savageUnbindContext,
+};
+
+static const struct __DRIDriverVtableExtensionRec savage_vtable = {
+   .base = { __DRI_DRIVER_VTABLE, 1 },
+   .vtable = &savage_driver_api,
 };
 
 /* This is the table of extensions that the loader will dlsym() for. */
-PUBLIC const __DRIextension *__driDriverExtensions[] = {
+static const __DRIextension *savage_driver_extensions[] = {
     &driCoreExtension.base,
-    &driLegacyExtension.base,
+    &driDRI2Extension.base,
+    &savage_config_options.base,
+    &savage_vtable.base,
     NULL
 };
+
+PUBLIC const __DRIextension **__driDriverGetExtensions_savage(void)
+{
+   globalDriverAPI = &savage_driver_api;
+
+   return savage_driver_extensions;
+}

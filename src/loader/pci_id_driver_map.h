@@ -89,6 +89,7 @@ bool is_kernel_s3virge(int fd);
 bool is_kernel_i810(int fd);
 bool is_kernel_sis(int fd);
 bool is_kernel_via(int fd);
+bool is_kernel_savage(int fd);
 
 static const struct {
    int vendor_id;
@@ -119,6 +120,7 @@ static const struct {
    { 0x5333, "s3virge", NULL, -1, is_kernel_s3virge },
    { 0x1039, "sis", NULL, -1, is_kernel_sis },
    { 0x1106, "unichrome", NULL, -1, is_kernel_via },
+   { 0x5333, "savage", NULL, -1, is_kernel_savage },
 };
 
 #endif /* _PCI_ID_DRIVER_MAP_H_ */

@@ -3,6 +3,7 @@
  *
  * Copyright (C) 1999-2008  Brian Paul   All Rights Reserved.
  * Copyright (C) 2009  VMware, Inc.  All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -183,6 +184,17 @@ do {						\
 } while (0)
 
 
+
+/* Window depth of a buffer deeper than 16 bits as integer, a float
+ * scaled by 0xffffffff rounds up to 2^32 for depth 1.0
+ */
+static inline GLuint
+_swrast_float_to_depth(GLfloat z)
+{
+   if (z <= 0.0f)
+      return 0;
+   return z < 4294967295.0 ? (GLuint) z : 0xffffffffu;
+}
 
 extern void
 _swrast_span_default_attribs(struct gl_context *ctx, SWspan *span);

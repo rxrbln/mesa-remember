@@ -3,6 +3,7 @@
  *
  * Copyright (C) 1999-2008  Brian Paul   All Rights Reserved.
  * Copyright (C) 2009  VMware, Inc.   All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -906,6 +907,10 @@ _mesa_PopAttrib(void)
       memcpy(&ctx->Current, &attr->Current,
              sizeof(struct gl_current_attrib));
       ctx->NewState |= _NEW_CURRENT_ATTRIB;
+      /* Materials tracking the color follow the restored color */
+      if (ctx->Light.ColorMaterialEnabled)
+         _mesa_update_color_material(ctx,
+                                     ctx->Current.Attrib[VERT_ATTRIB_COLOR0]);
    }
 
    if (mask & GL_DEPTH_BUFFER_BIT) {

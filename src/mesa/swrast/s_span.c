@@ -75,9 +75,8 @@ _swrast_span_default_attribs(struct gl_context *ctx, SWspan *span)
       if (ctx->DrawBuffer->Visual.depthBits <= 16)
          span->z = FloatToFixed(ctx->Current.RasterPos[2] * depthMax + 0.5F);
       else {
-         GLfloat tmpf = ctx->Current.RasterPos[2] * depthMax;
-         tmpf = MIN2(tmpf, depthMax);
-         span->z = (GLint)tmpf;
+         span->z = _swrast_float_to_depth(ctx->Current.RasterPos[2] *
+                                          depthMax);
       }
       span->zStep = 0;
       span->interpMask |= SPAN_Z;
@@ -1029,6 +1028,10 @@ shade_texture_span(struct gl_context *ctx, SWspan *span)
 #endif
       if ((span->arrayAttribs & VARYING_BITS_TEX_ANY) == 0x0)
          interpolate_texcoords(ctx, span);
+
+      /* Texturing combines GLchan colors, glDrawPixels may give floats */
+      if ((span->arrayMask & SPAN_RGBA) && span->array->ChanType != CHAN_TYPE)
+         convert_color_type(span, span->array->ChanType, CHAN_TYPE, 0);
 
       _swrast_texture_span(ctx, span);
    }

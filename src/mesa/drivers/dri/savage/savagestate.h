@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -28,14 +29,20 @@
 
 #include "savagecontext.h"
 
+/* Upper bound of the STATE packet dwords of one emission */
+#define SAVAGE_STATE_MAX_DWORDS	(2 * (SAVAGE_NR_REGS + 2))
+
+/* Registers changed, compare the shadow with the emitted values */
+#define SAVAGE_UPLOAD_STATE	0x20
+
 void savageCalcViewport( struct gl_context *ctx );
-void savageEmitOldState( savageContextPtr imesa );
-void savageEmitChangedState( savageContextPtr imesa );
+void savageUpdateClipping( struct gl_context *ctx );
+void savageUpdateDrawBuffer( struct gl_context *ctx );
+void savageValidateState( struct gl_context *ctx );
+GLboolean savageEmitChangedState( savageContextPtr imesa );
 
 extern void savageDDUpdateHwState( struct gl_context *ctx );
 extern void savageDDInitState( savageContextPtr imesa );
 extern void savageDDInitStateFuncs( struct gl_context *ctx );
-extern void savageDDRenderStart(struct gl_context *ctx);
-extern void savageDDRenderEnd(struct gl_context *ctx);
 
 #endif

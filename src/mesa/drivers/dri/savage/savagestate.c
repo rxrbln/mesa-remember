@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -23,14 +24,20 @@
  */
 
 
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "main/mtypes.h"
 #include "main/enums.h"
 #include "main/macros.h"
 #include "main/dd.h"
-#include "main/mm.h"
+#include "main/framebuffer.h"
+#include "main/fbobject.h"
 #include "main/state.h"
+#include "main/stencil.h"
+#include "main/viewport.h"
 
 #include "savagedd.h"
 #include "savagecontext.h"
@@ -45,8 +52,7 @@
 #include "vbo/vbo.h"
 #include "tnl/tnl.h"
 #include "swrast_setup/swrast_setup.h"
-
-#include "xmlpool.h"
+#include "tnl/t_context.h"
 
 /* Savage4, ProSavage[DDR], SuperSavage watermarks */
 #define S4_ZRLO 24
@@ -77,21 +83,6 @@
 static void savageBlendFunc_s4(struct gl_context *);
 static void savageBlendFunc_s3d(struct gl_context *);
 
-static INLINE GLuint savagePackColor(GLuint format, 
-                                         GLubyte r, GLubyte g, 
-                                         GLubyte b, GLubyte a)
-{
-    switch (format) {
-        case DV_PF_8888:
-            return SAVAGEPACKCOLOR8888(r,g,b,a);
-        case DV_PF_565:
-            return SAVAGEPACKCOLOR565(r,g,b);
-        default:
-            
-            return 0;
-    }
-}
-
 
 static void savageDDAlphaFunc_s4(struct gl_context *ctx, GLenum func, GLfloat ref)
 {
@@ -102,11 +93,55 @@ static void savageDDAlphaFunc_s3d(struct gl_context *ctx, GLenum func, GLfloat r
     savageBlendFunc_s3d(ctx);
 }
 
+static GLboolean savageSrcFactorOK( GLenum f )
+{
+    switch (f) {
+    case GL_ZERO: case GL_ONE:
+    case GL_DST_COLOR: case GL_ONE_MINUS_DST_COLOR:
+    case GL_SRC_ALPHA: case GL_ONE_MINUS_SRC_ALPHA:
+    case GL_DST_ALPHA: case GL_ONE_MINUS_DST_ALPHA:
+	return GL_TRUE;
+    default:
+	return GL_FALSE;
+    }
+}
+
+static GLboolean savageDstFactorOK( GLenum f )
+{
+    switch (f) {
+    case GL_ZERO: case GL_ONE:
+    case GL_SRC_COLOR: case GL_ONE_MINUS_SRC_COLOR:
+    case GL_SRC_ALPHA: case GL_ONE_MINUS_SRC_ALPHA:
+    case GL_DST_ALPHA: case GL_ONE_MINUS_DST_ALPHA:
+	return GL_TRUE;
+    default:
+	return GL_FALSE;
+    }
+}
+
+/* The blend unit adds, one factor for color and alpha, no source color
+ * source factor, destination color destination factor or constant color.
+ */
+static void savageUpdateBlendFallback( struct gl_context *ctx )
+{
+    const GLenum16 srcRGB = ctx->Color.Blend[0].SrcRGB;
+    const GLenum16 srcA = ctx->Color.Blend[0].SrcA;
+    const GLenum16 dstRGB = ctx->Color.Blend[0].DstRGB;
+    const GLenum16 dstA = ctx->Color.Blend[0].DstA;
+
+    FALLBACK( ctx, SAVAGE_FALLBACK_BLEND_EQ,
+	      ctx->Color.BlendEnabled &&
+	      (ctx->Color.Blend[0].EquationRGB != GL_FUNC_ADD ||
+	       ctx->Color.Blend[0].EquationA != GL_FUNC_ADD));
+    FALLBACK( ctx, SAVAGE_FALLBACK_BLEND_FUNC,
+	      ctx->Color.BlendEnabled &&
+	      (srcRGB != srcA || dstRGB != dstA ||
+	       !savageSrcFactorOK(srcRGB) || !savageDstFactorOK(dstRGB)));
+}
+
 static void savageDDBlendEquationSeparate(struct gl_context *ctx,
 					  GLenum modeRGB, GLenum modeA)
 {
-    assert( modeRGB == modeA );
-
     /* BlendEquation sets ColorLogicOpEnabled in an unexpected 
      * manner.  
      */
@@ -114,9 +149,7 @@ static void savageDDBlendEquationSeparate(struct gl_context *ctx,
 	      (ctx->Color.ColorLogicOpEnabled && 
 	       ctx->Color.LogicOp != GL_COPY));
 
-   /* Can only do blend addition, not min, max, subtract, etc. */
-   FALLBACK( ctx, SAVAGE_FALLBACK_BLEND_EQ,
-	     modeRGB != GL_FUNC_ADD);
+    savageUpdateBlendFallback( ctx );
 }
 
 
@@ -126,6 +159,8 @@ static void savageBlendFunc_s4(struct gl_context *ctx)
     uint32_t drawLocalCtrl = imesa->regs.s4.drawLocalCtrl.ui;
     uint32_t drawCtrl0 = imesa->regs.s4.drawCtrl0.ui;
     uint32_t drawCtrl1 = imesa->regs.s4.drawCtrl1.ui;
+
+    savageUpdateBlendFallback(ctx);
 
     /* set up draw control register (including blending, alpha
      * test, and shading model)
@@ -169,7 +204,7 @@ static void savageBlendFunc_s4(struct gl_context *ctx)
                 break;
 
             case GL_DST_ALPHA:
-                if (imesa->glCtx->Visual.alphaBits == 0)
+                if (imesa->glCtx.Visual.alphaBits == 0)
                 {
                     imesa->regs.s4.drawLocalCtrl.ni.dstAlphaMode = DAM_One;
                 }
@@ -181,7 +216,7 @@ static void savageBlendFunc_s4(struct gl_context *ctx)
                 break;
 
             case GL_ONE_MINUS_DST_ALPHA:
-                if (imesa->glCtx->Visual.alphaBits == 0)
+                if (imesa->glCtx.Visual.alphaBits == 0)
                 {
                     imesa->regs.s4.drawLocalCtrl.ni.dstAlphaMode = DAM_Zero;
                 }
@@ -222,7 +257,7 @@ static void savageBlendFunc_s4(struct gl_context *ctx)
                 break;
 
             case GL_DST_ALPHA:
-                if (imesa->glCtx->Visual.alphaBits == 0)
+                if (imesa->glCtx.Visual.alphaBits == 0)
                 {
                     imesa->regs.s4.drawLocalCtrl.ni.srcAlphaMode = SAM_One;
                 }
@@ -234,7 +269,7 @@ static void savageBlendFunc_s4(struct gl_context *ctx)
                 break;
 
             case GL_ONE_MINUS_DST_ALPHA:
-                if (imesa->glCtx->Visual.alphaBits == 0)          
+                if (imesa->glCtx.Visual.alphaBits == 0)          
                 {
                     imesa->regs.s4.drawLocalCtrl.ni.srcAlphaMode = SAM_Zero;
                 }
@@ -290,16 +325,18 @@ static void savageBlendFunc_s4(struct gl_context *ctx)
         ~drawLocalCtrl.ni.wrZafterAlphaTst;*/
 
     if (drawLocalCtrl != imesa->regs.s4.drawLocalCtrl.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_LOCAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
     if (drawCtrl0 != imesa->regs.s4.drawCtrl0.ui ||
 	drawCtrl1 != imesa->regs.s4.drawCtrl1.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_GLOBAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
 }
 static void savageBlendFunc_s3d(struct gl_context *ctx)
 {
     savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
     uint32_t drawCtrl = imesa->regs.s3d.drawCtrl.ui;
     uint32_t zBufCtrl = imesa->regs.s3d.zBufCtrl.ui;
+
+    savageUpdateBlendFallback(ctx);
 
     /* set up draw control register (including blending, alpha
      * test, dithering, and shading model)
@@ -343,7 +380,7 @@ static void savageBlendFunc_s3d(struct gl_context *ctx)
                 break;
 
             case GL_DST_ALPHA:
-                if (imesa->glCtx->Visual.alphaBits == 0)
+                if (imesa->glCtx.Visual.alphaBits == 0)
                 {
                     imesa->regs.s3d.drawCtrl.ni.dstAlphaMode = DAM_One;
                 }
@@ -355,7 +392,7 @@ static void savageBlendFunc_s3d(struct gl_context *ctx)
                 break;
 
             case GL_ONE_MINUS_DST_ALPHA:
-                if (imesa->glCtx->Visual.alphaBits == 0)
+                if (imesa->glCtx.Visual.alphaBits == 0)
                 {
                     imesa->regs.s3d.drawCtrl.ni.dstAlphaMode = DAM_Zero;
                 }
@@ -396,7 +433,7 @@ static void savageBlendFunc_s3d(struct gl_context *ctx)
                 break;
 
             case GL_DST_ALPHA:
-                if (imesa->glCtx->Visual.alphaBits == 0)
+                if (imesa->glCtx.Visual.alphaBits == 0)
                 {
                     imesa->regs.s3d.drawCtrl.ni.srcAlphaMode = SAM_One;
                 }
@@ -408,7 +445,7 @@ static void savageBlendFunc_s3d(struct gl_context *ctx)
                 break;
 
             case GL_ONE_MINUS_DST_ALPHA:
-                if (imesa->glCtx->Visual.alphaBits == 0)          
+                if (imesa->glCtx.Visual.alphaBits == 0)          
                 {
                     imesa->regs.s3d.drawCtrl.ni.srcAlphaMode = SAM_Zero;
                 }
@@ -463,21 +500,19 @@ static void savageBlendFunc_s3d(struct gl_context *ctx)
 
     if (drawCtrl != imesa->regs.s3d.drawCtrl.ui ||
 	zBufCtrl != imesa->regs.s3d.zBufCtrl.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_LOCAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
 }
 
 static void savageDDBlendFuncSeparate_s4( struct gl_context *ctx, GLenum sfactorRGB, 
 					  GLenum dfactorRGB, GLenum sfactorA,
 					  GLenum dfactorA )
 {
-    assert (dfactorRGB == dfactorA && sfactorRGB == sfactorA);
     savageBlendFunc_s4( ctx );
 }
 static void savageDDBlendFuncSeparate_s3d( struct gl_context *ctx, GLenum sfactorRGB, 
 					   GLenum dfactorRGB, GLenum sfactorA,
 					   GLenum dfactorA )
 {
-    assert (dfactorRGB == dfactorA && sfactorRGB == sfactorA);
     savageBlendFunc_s3d( ctx );
 }
 
@@ -507,7 +542,7 @@ static void savageDDDepthFunc_s4(struct gl_context *ctx, GLenum func)
     case GL_NOTEQUAL: zmode = CF_NotEqual; break;
     default:return;
     } 
-    if (ctx->Depth.Test)
+    if (ctx->Depth.Test && imesa->depth_rb)
     {
 
 	imesa->regs.s4.zBufCtrl.ni.zCmpFunc = zmode;
@@ -515,7 +550,8 @@ static void savageDDDepthFunc_s4(struct gl_context *ctx, GLenum func)
 	imesa->regs.s4.drawLocalCtrl.ni.flushPdZbufWrites = GL_TRUE;
 	imesa->regs.s4.zBufCtrl.ni.zBufEn = GL_TRUE;
     }
-    else if (imesa->glCtx->Stencil._Enabled && imesa->hw_stencil)
+    else if (_mesa_stencil_is_enabled(&imesa->glCtx) && imesa->hw_stencil &&
+	     imesa->depth_rb)
     {
         /* Need to keep Z on for Stencil. */
 	imesa->regs.s4.zBufCtrl.ni.zCmpFunc = CF_Always;
@@ -542,10 +578,10 @@ static void savageDDDepthFunc_s4(struct gl_context *ctx, GLenum func)
     }
 
     if (drawLocalCtrl != imesa->regs.s4.drawLocalCtrl.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_LOCAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
     if (zBufCtrl != imesa->regs.s4.zBufCtrl.ui ||
 	zWatermarks != imesa->regs.s4.zWatermarks.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_GLOBAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
 }
 static void savageDDDepthFunc_s3d(struct gl_context *ctx, GLenum func)
 {
@@ -570,7 +606,7 @@ static void savageDDDepthFunc_s3d(struct gl_context *ctx, GLenum func)
     case GL_NOTEQUAL: zmode = CF_NotEqual; break;
     default:return;
     } 
-    if (ctx->Depth.Test)
+    if (ctx->Depth.Test && imesa->depth_rb)
     {
 	imesa->regs.s3d.zBufCtrl.ni.zBufEn = GL_TRUE;
 	imesa->regs.s3d.zBufCtrl.ni.zCmpFunc = zmode;
@@ -596,9 +632,9 @@ static void savageDDDepthFunc_s3d(struct gl_context *ctx, GLenum func)
   
     if (drawCtrl != imesa->regs.s3d.drawCtrl.ui ||
 	zBufCtrl != imesa->regs.s3d.zBufCtrl.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_LOCAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
     if (zWatermarks != imesa->regs.s3d.zWatermarks.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_GLOBAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
 }
 
 static void savageDDDepthMask_s4(struct gl_context *ctx, GLboolean flag)
@@ -618,132 +654,221 @@ static void savageDDDepthMask_s3d(struct gl_context *ctx, GLboolean flag)
  */
 
 
-static void savageDDScissor( struct gl_context *ctx, GLint x, GLint y, 
-                             GLsizei w, GLsizei h )
+/* Dithering only matters for 16 bit render targets, at 32 bits per pixel
+ * it would lower the color precision.
+ */
+static void savageUpdateDither( struct gl_context *ctx )
+{
+    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+    const GLboolean dither = ctx->Color.DitherFlag &&
+	imesa->draw_rb && imesa->draw_rb->cpp == 2 &&
+	driQueryOptioni(&imesa->optionCache, "color_reduction") ==
+	DRI_CONF_COLOR_REDUCTION_DITHER;
+
+    if (imesa->isS3D)
+	imesa->regs.s3d.drawCtrl.ni.ditherEn = dither;
+    else
+	imesa->regs.s4.drawCtrl1.ni.ditherEn = dither;
+    imesa->dirty |= SAVAGE_UPLOAD_STATE;
+}
+
+
+/* Clip rectangle in top-down buffer coordinates: the drawable intersected
+ * with the scissor rectangle.
+ */
+void savageUpdateClipping( struct gl_context *ctx )
+{
+    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+    const struct gl_framebuffer *fb = ctx->DrawBuffer;
+    int x1 = fb->_Xmin;
+    int x2 = fb->_Xmax;
+    int y1 = fb->_Ymin;
+    int y2 = fb->_Ymax;
+
+    if (_mesa_is_winsys_fbo(fb)) {
+	y1 = fb->Height - fb->_Ymax;
+	y2 = fb->Height - fb->_Ymin;
+    }
+
+    imesa->clip.x1 = MAX2(x1, 0);
+    imesa->clip.y1 = MAX2(y1, 0);
+    imesa->clip.x2 = MAX2(x2, 0);
+    imesa->clip.y2 = MAX2(y2, 0);
+
+    imesa->dirty |= SAVAGE_UPLOAD_CLIP;
+}
+
+
+static void savageDDScissor( struct gl_context *ctx )
 {
     savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
 
     /* Emit buffered commands with old scissor state. */
     FLUSH_BATCH(imesa);
-
-    /* Mirror scissors in private context. */
-    imesa->scissor.enabled = ctx->Scissor.Enabled;
-    imesa->scissor.x = x;
-    imesa->scissor.y = y;
-    imesa->scissor.w = w;
-    imesa->scissor.h = h;
+    _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
+    savageUpdateClipping(ctx);
 }
 
 
+/* Check a renderbuffer against the 3D engine limits of the kernel */
+static GLboolean savageTargetOK( const struct savage_renderbuffer *rb,
+				 GLuint max_tiles )
+{
+    const struct gl_renderbuffer *glrb = &rb->base.Base;
 
-static void savageDDDrawBuffer(struct gl_context *ctx, GLenum mode )
+    return rb->bo && rb->tiled && (rb->cpp == 2 || rb->cpp == 4) &&
+	rb->pitch && rb->pitch % SAVAGE_TILE_PITCH == 0 &&
+	rb->pitch / SAVAGE_TILE_PITCH <= max_tiles &&
+	glrb->Width && glrb->Height &&
+	glrb->Width <= SAVAGE_MAX_TARGET && glrb->Height <= SAVAGE_MAX_TARGET &&
+	glrb->Width * rb->cpp <= rb->pitch &&
+	rb->offset % SAVAGE_TILE_SIZE == 0 &&
+	rb->offset + (uint64_t) rb->pitch * ALIGN(glrb->Height, SAVAGE_TILE_ROWS) <=
+	rb->bo->size;
+}
+
+/* Select the render target, falling back to software for buffers the
+ * hardware can not render to.
+ */
+void savageUpdateDrawBuffer( struct gl_context *ctx )
 {
     savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
-    uint32_t destCtrl = imesa->regs.s4.destCtrl.ui;
+    struct gl_framebuffer *fb = ctx->DrawBuffer;
+    struct savage_renderbuffer *rb = NULL, *drb = NULL;
+    GLboolean fallback = GL_FALSE;
 
-    if (ctx->DrawBuffer->_NumColorDrawBuffers != 1) {
-	FALLBACK( ctx, SAVAGE_FALLBACK_DRAW_BUFFER, GL_TRUE );
-        return;
+    FLUSH_BATCH(imesa);
+
+    if (!_mesa_is_winsys_fbo(fb) || fb->_NumColorDrawBuffers != 1) {
+	/* GL_NONE or GL_FRONT_AND_BACK or user framebuffer objects */
+	fallback = GL_TRUE;
+    } else {
+	switch (fb->_ColorDrawBufferIndexes[0]) {
+	case BUFFER_FRONT_LEFT:
+	case BUFFER_BACK_LEFT:
+	    rb = savage_renderbuffer(fb->_ColorDrawBuffers[0]);
+	    break;
+	default:
+	    fallback = GL_TRUE;
+	    break;
+	}
     }
 
-    switch ( ctx->DrawBuffer->_ColorDrawBufferIndexes[0] ) {
-    case BUFFER_FRONT_LEFT:
-        imesa->IsDouble = GL_FALSE;
-	imesa->regs.s4.destCtrl.ni.offset = imesa->savageScreen->frontOffset>>11;
-	break;
-    case BUFFER_BACK_LEFT:
-        imesa->IsDouble = GL_TRUE;
-	imesa->regs.s4.destCtrl.ni.offset = imesa->savageScreen->backOffset>>11;
-	break;
-    default:
-	FALLBACK( ctx, SAVAGE_FALLBACK_DRAW_BUFFER, GL_TRUE );
-	return;
+    if (rb && fb->Visual.depthBits) {
+	drb = ((struct savage_framebuffer *) fb)->depth_rb;
+	if (!drb || !savageTargetOK(drb, SAVAGE_MAX_DEPTH_TILES) ||
+	    drb->base.Base.Width != rb->base.Base.Width ||
+	    drb->base.Base.Height != rb->base.Base.Height)
+	    fallback = GL_TRUE;
     }
-    
-    imesa->NotFirstFrame = GL_FALSE;
-    savageXMesaSetClipRects(imesa);
-    FALLBACK(ctx, SAVAGE_FALLBACK_DRAW_BUFFER, GL_FALSE);
 
-    if (destCtrl != imesa->regs.s4.destCtrl.ui)
-        imesa->dirty |= SAVAGE_UPLOAD_GLOBAL;
+    /* Without depth buffer depth reads stay inside the color buffer */
+    if (rb && !savageTargetOK(rb, drb ? SAVAGE_MAX_COLOR_TILES :
+			      SAVAGE_MAX_DEPTH_TILES))
+	fallback = GL_TRUE;
+
+    if (fallback) {
+	rb = NULL;
+	drb = NULL;
+    }
+
+    if (rb != imesa->draw_rb || drb != imesa->depth_rb)
+	imesa->dirty |= SAVAGE_UPLOAD_TARGET | SAVAGE_UPLOAD_CLIP;
+
+    imesa->draw_rb = rb;
+    imesa->depth_rb = drb;
+
+    /* Depth and stencil tests depend on the depth buffer */
+    if (imesa->isS3D)
+	savageDDDepthFunc_s3d(ctx, ctx->Depth.Func);
+    else
+	savageDDDepthFunc_s4(ctx, ctx->Depth.Func);
+
+    savageUpdateDither(ctx);
+    savageUpdateClipping(ctx);
+    savageCalcViewport(ctx);
+
+    FALLBACK(ctx, SAVAGE_FALLBACK_DRAW_BUFFER, fallback);
 }
 
-static void savageDDReadBuffer(struct gl_context *ctx, GLenum mode )
-{
-   /* nothing, until we implement h/w glRead/CopyPixels or CopyTexImage */
-}
-
-#if 0
-static void savageDDSetColor(struct gl_context *ctx, 
-                             GLubyte r, GLubyte g,
-                             GLubyte b, GLubyte a )
+/* Window front buffers are only requested from the loader while used */
+static void savageDDDrawBuffer( struct gl_context *ctx )
 {
     savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
-    imesa->MonoColor = savagePackColor( imesa->savageScreen->frontFormat, r, g, b, a );
+    __DRIcontext *driContext = imesa->driContext;
+
+    if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+	driContext->driDrawablePriv)
+	savage_update_renderbuffers(driContext, driContext->driDrawablePriv);
+
+    savageUpdateDrawBuffer(ctx);
 }
-#endif
+
+static void savageDDReadBuffer( struct gl_context *ctx, GLenum mode )
+{
+    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+    __DRIcontext *driContext = imesa->driContext;
+
+    if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+	driContext->driReadablePriv)
+	savage_update_renderbuffers(driContext, driContext->driReadablePriv);
+}
 
 /* =============================================================
- * Window position and viewport transformation
+ * Viewport transformation
  */
 
 void savageCalcViewport( struct gl_context *ctx )
 {
-   savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
-   const GLfloat *v = ctx->Viewport._WindowMap.m;
-   GLfloat *m = imesa->hw_viewport;
+    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+    float scale[3], translate[3];
+    float depth = 1.0f;
 
-   m[MAT_SX] =   v[MAT_SX];
-   m[MAT_TX] =   v[MAT_TX] + imesa->drawX + SUBPIXEL_X;
-   m[MAT_SY] = - v[MAT_SY];
-   m[MAT_TY] = - v[MAT_TY] + imesa->driDrawable->h + imesa->drawY + SUBPIXEL_Y;
-   /* Depth range is reversed (far: 0, near: 1) so that float depth
-    * compensates for loss of accuracy of far coordinates. */
-   if (imesa->float_depth && imesa->savageScreen->zpp == 2) {
-       /* The Savage 16-bit floating point depth format can't encode
-	* numbers < 2^-16. Make sure all depth values stay greater
-	* than that. */
-       m[MAT_SZ] = - v[MAT_SZ] * imesa->depth_scale * (65535.0/65536.0);
-       m[MAT_TZ] = 1.0 - v[MAT_TZ] * imesa->depth_scale * (65535.0/65536.0);
-   } else {
-       m[MAT_SZ] = - v[MAT_SZ] * imesa->depth_scale;
-       m[MAT_TZ] = 1.0 - v[MAT_TZ] * imesa->depth_scale;
-   }
+    _mesa_get_viewport_xform(ctx, 0, scale, translate);
 
-   imesa->SetupNewInputs = ~0;
+    if (_mesa_is_winsys_fbo(ctx->DrawBuffer)) {
+	scale[1] = -scale[1];
+	translate[1] = ctx->DrawBuffer->Height - translate[1];
+    }
+    translate[0] += SUBPIXEL_X;
+    translate[1] += SUBPIXEL_Y;
+
+    /* Depth range is reversed (far: 0, near: 1) so that float depth
+     * compensates for loss of accuracy of far coordinates. */
+    scale[2] = -scale[2];
+    translate[2] = 1.0f - translate[2];
+
+    /* The Savage 16-bit floating point depth format can't encode
+     * numbers < 2^-16. Make sure all depth values stay greater
+     * than that. */
+    if (imesa->float_depth && imesa->depth_rb && imesa->depth_rb->cpp == 2) {
+	scale[2] *= 65535.0f / 65536.0f;
+	translate[2] *= 65535.0f / 65536.0f;
+    } else if (!imesa->float_depth && ctx->DrawBuffer->_DepthMaxF > 0.0f) {
+	/* The engine stores z * 2^n: scale to z * (2^n - 1) like clears and
+	 * readbacks, so equal depths compare equal and 1.0 does not overflow
+	 */
+	depth = ctx->DrawBuffer->_DepthMaxF /
+	    (ctx->DrawBuffer->_DepthMaxF + 1.0f);
+    }
+
+    _math_matrix_viewport(&imesa->ViewportMatrix, scale, translate, depth);
 }
 
-static void savageViewport( struct gl_context *ctx, 
-			    GLint x, GLint y, 
-			    GLsizei width, GLsizei height )
+static void savageViewport( struct gl_context *ctx )
 {
-   savageCalcViewport( ctx );
+    savageCalcViewport( ctx );
 }
 
-static void savageDepthRange( struct gl_context *ctx, 
-			      GLclampd nearval, GLclampd farval )
+static void savageDepthRange( struct gl_context *ctx )
 {
-   savageCalcViewport( ctx );
+    savageCalcViewport( ctx );
 }
 
 
 /* =============================================================
  * Miscellaneous
  */
-
-static void savageDDClearColor(struct gl_context *ctx, 
-			       const GLfloat color[4] )
-{
-    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
-    GLubyte c[4];
-    CLAMPED_FLOAT_TO_UBYTE(c[0], color[0]);
-    CLAMPED_FLOAT_TO_UBYTE(c[1], color[1]);
-    CLAMPED_FLOAT_TO_UBYTE(c[2], color[2]);
-    CLAMPED_FLOAT_TO_UBYTE(c[3], color[3]);
-
-    imesa->ClearColor = savagePackColor( imesa->savageScreen->frontFormat,
-					 c[0], c[1], c[2], c[3] );
-}
 
 /* Fallback to swrast for select and feedback.
  */
@@ -791,6 +916,11 @@ static void savageDDCullFaceFrontFace(struct gl_context *ctx, GLenum unused)
     }
     imesa->LcsCullMode = cullMode;    
     imesa->new_state |= SAVAGE_NEW_CULL;
+
+    /* Culling all polygons still draws points and lines */
+    FALLBACK (ctx, SAVAGE_FALLBACK_CULL,
+	      ctx->Polygon.CullFlag &&
+	      ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK);
 }
 #endif /* end #if HW_CULL */
 
@@ -805,15 +935,15 @@ static void savageUpdateCull( struct gl_context *ctx )
 	cullMode = imesa->LcsCullMode;
     else
 	cullMode = BCM_None;
-    if (imesa->savageScreen->chipset >= S3_SAVAGE4) {
+    if (!imesa->isS3D) {
 	if (imesa->regs.s4.drawCtrl1.ni.cullMode != cullMode) {
 	    imesa->regs.s4.drawCtrl1.ni.cullMode = cullMode;
-	    imesa->dirty |= SAVAGE_UPLOAD_GLOBAL;
+	    imesa->dirty |= SAVAGE_UPLOAD_STATE;
 	}
     } else {
 	if (imesa->regs.s3d.drawCtrl.ni.cullMode != cullMode) {
 	    imesa->regs.s3d.drawCtrl.ni.cullMode = cullMode;
-	    imesa->dirty |= SAVAGE_UPLOAD_LOCAL;
+	    imesa->dirty |= SAVAGE_UPLOAD_STATE;
 	}
     }
 #endif /* end  #if HW_CULL */
@@ -848,12 +978,12 @@ static void savageDDColorMask_s4(struct gl_context *ctx,
     if (passAny) {
 	if (!imesa->regs.s4.drawLocalCtrl.ni.drawUpdateEn) {
 	    imesa->regs.s4.drawLocalCtrl.ni.drawUpdateEn = GL_TRUE;
-	    imesa->dirty |= SAVAGE_UPLOAD_LOCAL;
+	    imesa->dirty |= SAVAGE_UPLOAD_STATE;
 	}
 	FALLBACK (ctx, SAVAGE_FALLBACK_COLORMASK, !passAll);
     } else if (imesa->regs.s4.drawLocalCtrl.ni.drawUpdateEn) {
 	imesa->regs.s4.drawLocalCtrl.ni.drawUpdateEn = GL_FALSE;
-	imesa->dirty |= SAVAGE_UPLOAD_LOCAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
     }
 }
 static void savageDDColorMask_s3d(struct gl_context *ctx, 
@@ -877,7 +1007,7 @@ static void savageUpdateSpecular_s4(struct gl_context *ctx) {
     }
 
     if (drawLocalCtrl != imesa->regs.s4.drawLocalCtrl.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_LOCAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
 }
 
 static void savageUpdateSpecular_s3d(struct gl_context *ctx) {
@@ -891,7 +1021,7 @@ static void savageUpdateSpecular_s3d(struct gl_context *ctx) {
     }
 
     if (drawCtrl != imesa->regs.s3d.drawCtrl.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_LOCAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
 }
 
 static void savageDDLightModelfv_s4(struct gl_context *ctx, GLenum pname, 
@@ -920,7 +1050,7 @@ static void savageDDShadeModel_s4(struct gl_context *ctx, GLuint mod)
     }
 
     if (drawLocalCtrl != imesa->regs.s4.drawLocalCtrl.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_LOCAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
 }
 static void savageDDShadeModel_s3d(struct gl_context *ctx, GLuint mod)
 {
@@ -937,7 +1067,7 @@ static void savageDDShadeModel_s3d(struct gl_context *ctx, GLuint mod)
     }
 
     if (drawCtrl != imesa->regs.s3d.drawCtrl.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_LOCAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
 }
 
 
@@ -947,11 +1077,88 @@ static void savageDDShadeModel_s3d(struct gl_context *ctx, GLuint mod)
  * on savage3d and savage4. No need for two separate functions.
  */
 
+/* GL fog factor at eye distance w */
+static GLfloat savageFogFactor( const struct gl_context *ctx, GLfloat w )
+{
+    const GLfloat d = ctx->Fog.Density;
+    GLfloat f;
+
+    switch (ctx->Fog.Mode) {
+    case GL_LINEAR:
+	f = ctx->Fog.End == ctx->Fog.Start ? 1.0f :
+	    (ctx->Fog.End - w) / (ctx->Fog.End - ctx->Fog.Start);
+	break;
+    case GL_EXP:
+	f = expf(-d * w);
+	break;
+    default:
+	f = expf(-(d * w) * (d * w));
+	break;
+    }
+    return CLAMP(f, 0.0f, 1.0f);
+}
+
+/*
+ * Savage4 table fog: 32 factors indexed by 2^(5+e) / w of the pixel and
+ * interpolated between neighbors, w the eye distance for a perspective
+ * projection; total and end shift both e (measured, tools/savage-gl-probe.c
+ * fogtable, other shift pairs saturate).  Indices beyond 31 clamp: e is the
+ * largest scale keeping that range where the factor is still 1.
+ */
+static GLboolean savageFogTable( struct gl_context *ctx )
+{
+    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+    const GLfloat *p = ctx->ProjectionMatrixStack.Top->m;
+    const GLfloat d = ctx->Fog.Density;
+    GLfloat wok, scale;
+    int e, i;
+
+    if (imesa->isS3D ||
+	ctx->Fog.FogCoordinateSource != GL_FRAGMENT_DEPTH_EXT ||
+	p[3] != 0.0f || p[7] != 0.0f || p[11] != -1.0f || p[15] != 0.0f)
+	return GL_FALSE;
+
+    switch (ctx->Fog.Mode) {
+    case GL_LINEAR:
+	wok = ctx->Fog.Start;
+	break;
+    case GL_EXP:
+	wok = d > 0.0f ? logf(255.0f / 254.0f) / d : FLT_MAX;
+	break;
+    default:
+	wok = d > 0.0f ? sqrtf(logf(255.0f / 254.0f)) / d : FLT_MAX;
+	break;
+    }
+    for (e = 3; e > 0 && (GLfloat) (32 << e) / 31.0f > wok; e--)
+	;
+    scale = 32 << e;
+
+    for (i = 0; i < 8; i++) {
+	uint32_t v = 0;
+	int j;
+
+	for (j = 0; j < 4; j++) {
+	    const int k = 4 * i + j;
+	    const GLfloat f = savageFogFactor(ctx, k ? scale / k : FLT_MAX);
+
+	    v |= (uint32_t) (f * 255.0f + 0.5f) << (8 * j);
+	}
+	imesa->regs.ui[SAVAGE_FOGTABLE_S4 - SAVAGE_FIRST_REG + i] = v;
+    }
+    imesa->regs.s4.fogCtrl.ni.expShift = e;
+    imesa->regs.s4.fogCtrl.ni.fogEndShift = e;
+    return GL_TRUE;
+}
+
 static void savageDDFogfv(struct gl_context *ctx, GLenum pname, const GLfloat *param)
 {
     savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
     GLuint  fogClr;
     uint32_t fogCtrl = imesa->regs.s4.fogCtrl.ui;
+    uint32_t fogTable[8];
+
+    memcpy(fogTable, &imesa->regs.ui[SAVAGE_FOGTABLE_S4 - SAVAGE_FIRST_REG],
+	   sizeof(fogTable));
 
     /*if ((ctx->Fog.Enabled) &&(pname == GL_FOG_COLOR))*/
     if (ctx->Fog.Enabled)
@@ -960,20 +1167,25 @@ static void savageDDFogfv(struct gl_context *ctx, GLenum pname, const GLfloat *p
                   ((GLubyte)(ctx->Fog.Color[1]*255.0F) << 8) |
                   ((GLubyte)(ctx->Fog.Color[2]*255.0F) << 0));
 	imesa->regs.s4.fogCtrl.ni.fogEn  = GL_TRUE;
-        /*cheap fog*/
-	imesa->regs.s4.fogCtrl.ni.fogMode  = GL_TRUE;
-	imesa->regs.s4.fogCtrl.ni.fogClr = fogClr;    
-    }    
+	imesa->fog_table = savageFogTable(ctx);
+	if (!imesa->fog_table) {
+	    imesa->regs.s4.fogCtrl.ni.expShift = 0;
+	    imesa->regs.s4.fogCtrl.ni.fogEndShift = 0;
+	}
+	imesa->regs.s4.fogCtrl.ni.fogMode = !imesa->fog_table;
+	imesa->regs.s4.fogCtrl.ni.fogClr = fogClr;
+    }
     else
     {
-        /*No fog*/
-        
+	imesa->fog_table = GL_FALSE;
 	imesa->regs.s4.fogCtrl.ni.fogEn     = 0;
 	imesa->regs.s4.fogCtrl.ni.fogMode   = 0;
     }
 
-    if (fogCtrl != imesa->regs.s4.fogCtrl.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_GLOBAL;
+    if (fogCtrl != imesa->regs.s4.fogCtrl.ui ||
+	memcmp(fogTable, &imesa->regs.ui[SAVAGE_FOGTABLE_S4 - SAVAGE_FIRST_REG],
+	       sizeof(fogTable)))
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
 }
 
 
@@ -1007,7 +1219,7 @@ savageDDStencilFuncSeparate(struct gl_context *ctx, GLenum face, GLenum func,
 
     if (zBufCtrl != imesa->regs.s4.zBufCtrl.ui ||
 	stencilCtrl != imesa->regs.s4.stencilCtrl.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_GLOBAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
 }
 
 static void
@@ -1017,7 +1229,7 @@ savageDDStencilMaskSeparate(struct gl_context *ctx, GLenum face, GLuint mask)
 
     if (imesa->regs.s4.stencilCtrl.ni.writeMask != (ctx->Stencil.WriteMask[0] & 0xff)) {
 	imesa->regs.s4.stencilCtrl.ni.writeMask = (ctx->Stencil.WriteMask[0] & 0xff);
-	imesa->dirty |= SAVAGE_UPLOAD_GLOBAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
     }
 }
 
@@ -1051,7 +1263,7 @@ savageDDStencilOpSeparate(struct gl_context *ctx, GLenum face, GLenum fail,
     imesa->regs.s4.stencilCtrl.ni.passZpassOp = get_stencil_op_value( ctx->Stencil.ZPassFunc[0] );
 
     if (stencilCtrl != imesa->regs.s4.stencilCtrl.ui)
-	imesa->dirty |= SAVAGE_UPLOAD_GLOBAL;
+	imesa->dirty |= SAVAGE_UPLOAD_STATE;
 }
 
 
@@ -1073,6 +1285,7 @@ static void savageDDEnable_s4(struct gl_context *ctx, GLenum cap, GLboolean stat
              *our chip has no disable bit
              */ 
             savageBlendFunc_s4(ctx);
+            FALLTHROUGH;
         case GL_COLOR_LOGIC_OP:
             /* Fall through: 
 	     * For some reason enable(GL_BLEND) affects ColorLogicOpEnabled.
@@ -1085,15 +1298,14 @@ static void savageDDEnable_s4(struct gl_context *ctx, GLenum cap, GLboolean stat
             savageDDDepthFunc_s4(ctx,ctx->Depth.Func);
             break;
         case GL_SCISSOR_TEST:
-	    savageDDScissor(ctx, ctx->Scissor.X, ctx->Scissor.Y,
-			    ctx->Scissor.Width, ctx->Scissor.Height);
+	    savageDDScissor(ctx);
             break;
         case GL_STENCIL_TEST:
 	    if (!imesa->hw_stencil)
 		FALLBACK (ctx, SAVAGE_FALLBACK_STENCIL, state);
 	    else {
 		imesa->regs.s4.stencilCtrl.ni.stencilEn = state;
-		if (ctx->Stencil._Enabled &&
+		if (_mesa_stencil_is_enabled(ctx) &&
 		    imesa->regs.s4.zBufCtrl.ni.zBufEn != GL_TRUE)
 		{
 		    /* Stencil buffer requires Z enabled. */
@@ -1101,7 +1313,7 @@ static void savageDDEnable_s4(struct gl_context *ctx, GLenum cap, GLboolean stat
 		    imesa->regs.s4.zBufCtrl.ni.zBufEn         = GL_TRUE;
 		    imesa->regs.s4.drawLocalCtrl.ni.zUpdateEn = GL_FALSE;
 		}
-		imesa->dirty |= SAVAGE_UPLOAD_GLOBAL | SAVAGE_UPLOAD_LOCAL;
+		imesa->dirty |= SAVAGE_UPLOAD_STATE;
 	    }
             break;
         case GL_FOG:
@@ -1117,22 +1329,12 @@ static void savageDDEnable_s4(struct gl_context *ctx, GLenum cap, GLboolean stat
             {
 		imesa->LcsCullMode = BCM_None;
 		imesa->new_state |= SAVAGE_NEW_CULL;
+		FALLBACK (ctx, SAVAGE_FALLBACK_CULL, GL_FALSE);
             }
 #endif
             break;
         case GL_DITHER:
-            if (state)
-            {
-                if ( ctx->Color.DitherFlag )
-                {
-                    imesa->regs.s4.drawCtrl1.ni.ditherEn=GL_TRUE;
-                }
-            }   
-            if (!ctx->Color.DitherFlag )
-            {
-                imesa->regs.s4.drawCtrl1.ni.ditherEn=GL_FALSE;
-            }
-            imesa->dirty |= SAVAGE_UPLOAD_GLOBAL;
+            savageUpdateDither(ctx);
             break;
  
         case GL_LIGHTING:
@@ -1164,6 +1366,7 @@ static void savageDDEnable_s3d(struct gl_context *ctx, GLenum cap, GLboolean sta
              *our chip has no disable bit
              */ 
             savageBlendFunc_s3d(ctx);
+            FALLTHROUGH;
         case GL_COLOR_LOGIC_OP:
             /* Fall through: 
 	     * For some reason enable(GL_BLEND) affects ColorLogicOpEnabled.
@@ -1176,8 +1379,7 @@ static void savageDDEnable_s3d(struct gl_context *ctx, GLenum cap, GLboolean sta
             savageDDDepthFunc_s3d(ctx,ctx->Depth.Func);
             break;
         case GL_SCISSOR_TEST:
-	    savageDDScissor(ctx, ctx->Scissor.X, ctx->Scissor.Y,
-			    ctx->Scissor.Width, ctx->Scissor.Height);
+	    savageDDScissor(ctx);
             break;
         case GL_STENCIL_TEST:
 	    FALLBACK (ctx, SAVAGE_FALLBACK_STENCIL, state);
@@ -1195,22 +1397,12 @@ static void savageDDEnable_s3d(struct gl_context *ctx, GLenum cap, GLboolean sta
             {
                 imesa->LcsCullMode = BCM_None;
 		imesa->new_state |= SAVAGE_NEW_CULL;
+		FALLBACK (ctx, SAVAGE_FALLBACK_CULL, GL_FALSE);
             }
 #endif
             break;
         case GL_DITHER:
-            if (state)
-            {
-                if ( ctx->Color.DitherFlag )
-                {
-                    imesa->regs.s3d.drawCtrl.ni.ditherEn=GL_TRUE;
-                }
-            }
-            if (!ctx->Color.DitherFlag )
-            {
-                imesa->regs.s3d.drawCtrl.ni.ditherEn=GL_FALSE;
-            }
-            imesa->dirty |= SAVAGE_UPLOAD_LOCAL;
+            savageUpdateDither(ctx);
             break;
  
         case GL_LIGHTING:
@@ -1233,7 +1425,7 @@ void savageDDUpdateHwState( struct gl_context *ctx )
     savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
 
     if (imesa->new_state) {
-	savageFlushVertices(imesa);
+	FLUSH_BATCH(imesa);
 	if (imesa->new_state & SAVAGE_NEW_TEXTURE) {
 	    savageUpdateTextureState( ctx );
 	}
@@ -1245,65 +1437,25 @@ void savageDDUpdateHwState( struct gl_context *ctx )
 }
 
 
-static void savageDDPrintDirty( const char *msg, GLuint state )
-{
-    fprintf(stderr, "%s (0x%x): %s%s%s%s%s%s\n",	   
-            msg,
-            (unsigned int) state,
-            (state & SAVAGE_UPLOAD_LOCAL)      ? "upload-local, " : "",
-            (state & SAVAGE_UPLOAD_TEX0)       ? "upload-tex0, " : "",
-            (state & SAVAGE_UPLOAD_TEX1)       ? "upload-tex1, " : "",
-            (state & SAVAGE_UPLOAD_FOGTBL)     ? "upload-fogtbl, " : "",
-            (state & SAVAGE_UPLOAD_GLOBAL)     ? "upload-global, " : "",
-            (state & SAVAGE_UPLOAD_TEXGLOBAL)  ? "upload-texglobal, " : ""
-            );
-}
-
-
-/**
- * Check if global registers were changed
- */
-static GLboolean savageGlobalRegChanged (savageContextPtr imesa,
-					 GLuint first, GLuint last) {
-    GLuint i;
-    for (i = first - SAVAGE_FIRST_REG; i <= last - SAVAGE_FIRST_REG; ++i) {
-	if (((imesa->oldRegs.ui[i] ^ imesa->regs.ui[i]) &
-	     imesa->globalRegMask.ui[i]) != 0)
-	    return GL_TRUE;
-    }
-    return GL_FALSE;
-}
-static void savageEmitOldRegs (savageContextPtr imesa,
-			       GLuint first, GLuint last, GLboolean global) {
-    GLuint n = last-first+1;
-    drm_savage_cmd_header_t *cmd = savageAllocCmdBuf(imesa, n*4);
-    cmd->state.cmd = SAVAGE_CMD_STATE;
-    cmd->state.global = global;
-    cmd->state.count = n;
-    cmd->state.start = first;
-    memcpy(cmd+1, &imesa->oldRegs.ui[first-SAVAGE_FIRST_REG], n*4);
-}
-static void savageEmitContiguousRegs (savageContextPtr imesa,
-				      GLuint first, GLuint last) {
+/* Append a STATE packet with the shadow values of registers first..last */
+static GLboolean savageEmitContiguousRegs (savageContextPtr imesa,
+					   GLuint first, GLuint last) {
     GLuint i;
     GLuint n = last-first+1;
-    drm_savage_cmd_header_t *cmd = savageAllocCmdBuf(imesa, n*4);
-    cmd->state.cmd = SAVAGE_CMD_STATE;
-    cmd->state.global = savageGlobalRegChanged(imesa, first, last);
-    cmd->state.count = n;
-    cmd->state.start = first;
-    memcpy(cmd+1, &imesa->regs.ui[first-SAVAGE_FIRST_REG], n*4);
-    /* savageAllocCmdBuf may need to flush the cmd buffer and backup
-     * the current hardware state. It should see the "old" (current)
-     * state that has actually been emitted to the hardware. Therefore
-     * this update is done *after* savageAllocCmdBuf. */
+    uint32_t *pkt = savage_cmdbuf_packet(&imesa->cmdbuf, SAVAGE_PKT_STATE,
+					 1 + n);
+    if (!pkt)
+	return GL_FALSE;
+    pkt[0] = first;
+    memcpy(pkt+1, &imesa->regs.ui[first-SAVAGE_FIRST_REG], n*4);
     for (i = first - SAVAGE_FIRST_REG; i <= last - SAVAGE_FIRST_REG; ++i)
 	imesa->oldRegs.ui[i] = imesa->regs.ui[i];
     if (SAVAGE_DEBUG & DEBUG_STATE)
 	fprintf (stderr, "Emitting regs 0x%02x-0x%02x\n", first, last);
+    return GL_TRUE;
 }
-static void savageEmitChangedRegs (savageContextPtr imesa,
-				   GLuint first, GLuint last) {
+static GLboolean savageEmitChangedRegs (savageContextPtr imesa,
+					GLuint first, GLuint last) {
     GLuint i, firstChanged;
     firstChanged = SAVAGE_NR_REGS;
     for (i = first - SAVAGE_FIRST_REG; i <= last - SAVAGE_FIRST_REG; ++i) {
@@ -1312,129 +1464,99 @@ static void savageEmitChangedRegs (savageContextPtr imesa,
 		firstChanged = i;
 	} else {
 	    if (firstChanged != SAVAGE_NR_REGS) {
-		savageEmitContiguousRegs (imesa, firstChanged+SAVAGE_FIRST_REG,
-					  i-1+SAVAGE_FIRST_REG);
+		if (!savageEmitContiguousRegs (imesa,
+					       firstChanged+SAVAGE_FIRST_REG,
+					       i-1+SAVAGE_FIRST_REG))
+		    return GL_FALSE;
 		firstChanged = SAVAGE_NR_REGS;
 	    }
 	}
     }
     if (firstChanged != SAVAGE_NR_REGS)
-	savageEmitContiguousRegs (imesa, firstChanged+SAVAGE_FIRST_REG,
-				  last);
+	return savageEmitContiguousRegs (imesa, firstChanged+SAVAGE_FIRST_REG,
+					 last);
+    return GL_TRUE;
 }
-static void savageEmitChangedRegChunk (savageContextPtr imesa,
-				       GLuint first, GLuint last) {
+static GLboolean savageEmitChangedRegChunk (savageContextPtr imesa,
+					    GLuint first, GLuint last) {
     GLuint i;
     for (i = first - SAVAGE_FIRST_REG; i <= last - SAVAGE_FIRST_REG; ++i) {
-	if (imesa->oldRegs.ui[i] != imesa->regs.ui[i]) {
-	    savageEmitContiguousRegs (imesa, first, last);
-	    break;
-	}
+	if (imesa->oldRegs.ui[i] != imesa->regs.ui[i])
+	    return savageEmitContiguousRegs (imesa, first, last);
     }
+    return GL_TRUE;
 }
-static void savageUpdateRegister_s4(savageContextPtr imesa)
+static GLboolean savageUpdateRegister_s4(savageContextPtr imesa)
 {
-    /* In case the texture image was changed without changing the
-     * texture address as well, we need to force emitting the texture
-     * address in order to flush texture cashes. */
-    if ((imesa->dirty & SAVAGE_UPLOAD_TEX0) &&
-	imesa->oldRegs.s4.texAddr[0].ui == imesa->regs.s4.texAddr[0].ui)
-	imesa->oldRegs.s4.texAddr[0].ui = 0xffffffff;
-    if ((imesa->dirty & SAVAGE_UPLOAD_TEX1) &&
-	imesa->oldRegs.s4.texAddr[1].ui == imesa->regs.s4.texAddr[1].ui)
-	imesa->oldRegs.s4.texAddr[1].ui = 0xffffffff;
-
-    /* Fix up watermarks */
-    if (imesa->regs.s4.drawLocalCtrl.ni.flushPdDestWrites) {
-	imesa->regs.s4.destTexWatermarks.ni.destWriteLow = 0;
+    /* The watermarks are global, once a pending write flush was used they
+     * keep the values it needs instead of toggling with the blend state */
+    if (imesa->regs.s4.drawLocalCtrl.ni.flushPdDestWrites)
+	imesa->destWriteLow = 0;
+    imesa->regs.s4.destTexWatermarks.ni.destWriteLow = imesa->destWriteLow;
+    if (!imesa->destWriteLow)
 	imesa->regs.s4.destTexWatermarks.ni.destFlush = 1;
-    } else
-	imesa->regs.s4.destTexWatermarks.ni.destWriteLow = S4_DWLO;
     if (imesa->regs.s4.drawLocalCtrl.ni.flushPdZbufWrites)
-	imesa->regs.s4.zWatermarks.ni.wLow = 0;
-    else
-	imesa->regs.s4.zWatermarks.ni.wLow = S4_ZWLO;
+	imesa->zWriteLow = 0;
+    imesa->regs.s4.zWatermarks.ni.wLow = imesa->zWriteLow;
 
-    savageEmitChangedRegs (imesa, 0x1e, 0x39);
-
-    imesa->dirty=0;
+    if (imesa->dirty & SAVAGE_UPLOAD_REGS)
+	return savageEmitContiguousRegs (imesa, 0x1e, 0x39);
+    return savageEmitChangedRegs (imesa, 0x1e, 0x39);
 }
-static void savageUpdateRegister_s3d(savageContextPtr imesa)
+static GLboolean savageUpdateRegister_s3d(savageContextPtr imesa)
 {
-    /* In case the texture image was changed without changing the
-     * texture address as well, we need to force emitting the texture
-     * address in order to flush texture cashes. */
-    if ((imesa->dirty & SAVAGE_UPLOAD_TEX0) &&
-	imesa->oldRegs.s3d.texAddr.ui == imesa->regs.s3d.texAddr.ui)
-	imesa->oldRegs.s3d.texAddr.ui = 0xffffffff;
-
-    /* Fix up watermarks */
-    if (imesa->regs.s3d.drawCtrl.ni.flushPdDestWrites) {
-	imesa->regs.s3d.destTexWatermarks.ni.destWriteLow = 0;
+    /* The watermarks are global, once a pending write flush was used they
+     * keep the values it needs instead of toggling with the blend state */
+    if (imesa->regs.s3d.drawCtrl.ni.flushPdDestWrites)
+	imesa->destWriteLow = 0;
+    imesa->regs.s3d.destTexWatermarks.ni.destWriteLow = imesa->destWriteLow;
+    if (!imesa->destWriteLow)
 	imesa->regs.s3d.destTexWatermarks.ni.destFlush = 1;
-    } else
-	imesa->regs.s3d.destTexWatermarks.ni.destWriteLow = S3D_DWLO;
     if (imesa->regs.s3d.drawCtrl.ni.flushPdZbufWrites)
-	imesa->regs.s3d.zWatermarks.ni.wLow = 0;
-    else
-	imesa->regs.s3d.zWatermarks.ni.wLow = S3D_ZWLO;
+	imesa->zWriteLow = 0;
+    imesa->regs.s3d.zWatermarks.ni.wLow = imesa->zWriteLow;
 
+    if (imesa->dirty & SAVAGE_UPLOAD_REGS)
+	return savageEmitContiguousRegs (imesa, 0x18, 0x1c) &&
+	    savageEmitContiguousRegs (imesa, 0x20, 0x38);
 
     /* the savage3d uses two contiguous ranges of BCI registers:
      * 0x18-0x1c and 0x20-0x38. Some texture registers need to be
      * emitted in one chunk or we get some funky rendering errors. */
-    savageEmitChangedRegs (imesa, 0x18, 0x19);
-    savageEmitChangedRegChunk (imesa, 0x1a, 0x1c);
-    savageEmitChangedRegs (imesa, 0x20, 0x38);
-
-    imesa->dirty=0;
+    return savageEmitChangedRegs (imesa, 0x18, 0x19) &&
+	savageEmitChangedRegChunk (imesa, 0x1a, 0x1c) &&
+	savageEmitChangedRegs (imesa, 0x20, 0x38);
 }
 
 
-void savageEmitOldState( savageContextPtr imesa )
-{
-    assert(imesa->cmdBuf.write == imesa->cmdBuf.base);
-    if (imesa->savageScreen->chipset >= S3_SAVAGE4) {
-	savageEmitOldRegs (imesa, 0x1e, 0x39, GL_TRUE);
-    } else {
-	savageEmitOldRegs (imesa, 0x18, 0x1c, GL_TRUE);
-	savageEmitOldRegs (imesa, 0x20, 0x38, GL_FALSE);
-    }
-}
-
-
-/* Push the state into the sarea and/or texture memory.
+/* Emit the registers into the batch: all of them at the start of a batch,
+ * the changed ones afterwards.  The kernel owns the address and scissor
+ * fields, their shadow values are ignored.
  */
-void savageEmitChangedState( savageContextPtr imesa )
+GLboolean savageEmitChangedState( savageContextPtr imesa )
 {
+    GLboolean ret;
+
     if (SAVAGE_DEBUG & DEBUG_VERBOSE_API)
-        savageDDPrintDirty( "\n\n\nsavageEmitHwStateLocked", imesa->dirty );
+	fprintf(stderr, "%s: dirty 0x%x\n", __func__, imesa->dirty);
 
-    if (imesa->dirty)
-    {
-	if (SAVAGE_DEBUG & DEBUG_VERBOSE_MSG)
-	    fprintf (stderr, "... emitting state\n");
-	if (imesa->savageScreen->chipset >= S3_SAVAGE4)
-	    savageUpdateRegister_s4(imesa);
-	else
-	    savageUpdateRegister_s3d(imesa);
-     }
+    if (imesa->isS3D)
+	ret = savageUpdateRegister_s3d(imesa);
+    else
+	ret = savageUpdateRegister_s4(imesa);
 
-    imesa->dirty = 0;
+    imesa->dirty &= ~(SAVAGE_UPLOAD_REGS | SAVAGE_UPLOAD_STATE);
+    return ret;
 }
 
 
 static void savageDDInitState_s4( savageContextPtr imesa )
 {
-#if 1
-    imesa->regs.s4.destCtrl.ui          = 1<<7;
-#endif
-
     imesa->regs.s4.zBufCtrl.ni.zCmpFunc = CF_Less;
     imesa->regs.s4.zBufCtrl.ni.wToZEn               = GL_TRUE;
     if (imesa->float_depth) {
 	imesa->regs.s4.zBufCtrl.ni.zExpOffset =
-	    imesa->savageScreen->zpp == 2 ? 16 : 32;
+	    imesa->glCtx.Visual.depthBits == 16 ? 16 : 32;
 	imesa->regs.s4.zBufCtrl.ni.floatZEn = GL_TRUE;
     } else {
 	imesa->regs.s4.zBufCtrl.ni.zExpOffset = 0;
@@ -1443,30 +1565,20 @@ static void savageDDInitState_s4( savageContextPtr imesa )
     imesa->regs.s4.texBlendCtrl[0].ui            = TBC_NoTexMap;
     imesa->regs.s4.texBlendCtrl[1].ui            = TBC_NoTexMap1;
     imesa->regs.s4.drawCtrl0.ui         = 0;
-#if 0
-    imesa->regs.s4.drawCtrl1.ni.xyOffsetEn = 1;
-#endif
 
     /* Set DestTexWatermarks_31,30 to 01 always.
      *Has no effect if dest. flush is disabled.
      */
-#if 0
-    imesa->regs.s4.zWatermarks.ui       = 0x12000C04;
-    imesa->regs.s4.destTexWatermarks.ui = 0x40200400;
-#else
-    /*imesa->regs.s4.zWatermarks.ui       = 0x16001808;*/
     imesa->regs.s4.zWatermarks.ni.rLow  = S4_ZRLO;
     imesa->regs.s4.zWatermarks.ni.rHigh = S4_ZRHI;
     imesa->regs.s4.zWatermarks.ni.wLow  = S4_ZWLO;
     imesa->regs.s4.zWatermarks.ni.wHigh = S4_ZWHI;
-    /*imesa->regs.s4.destTexWatermarks.ui = 0x4f000000;*/
     imesa->regs.s4.destTexWatermarks.ni.destReadLow   = S4_DRLO;
     imesa->regs.s4.destTexWatermarks.ni.destReadHigh  = S4_DRHI;
     imesa->regs.s4.destTexWatermarks.ni.destWriteLow  = S4_DWLO;
     imesa->regs.s4.destTexWatermarks.ni.destWriteHigh = S4_DWHI;
     imesa->regs.s4.destTexWatermarks.ni.texRead       = S4_TR;
     imesa->regs.s4.destTexWatermarks.ni.destFlush     = 1;
-#endif
     imesa->regs.s4.drawCtrl0.ni.dPerfAccelEn = GL_TRUE;
 
     /* clrCmpAlphaBlendCtrl is needed to get alphatest and
@@ -1479,17 +1591,6 @@ static void savageDDInitState_s4( savageContextPtr imesa )
     imesa->regs.s4.texCtrl[1].ni.texXprEn              = GL_TRUE;
     imesa->regs.s4.texCtrl[0].ni.dMax                  = 0x0f;
     imesa->regs.s4.texCtrl[1].ni.dMax                  = 0x0f;
-    /* programm a valid tex address, in case texture state is emitted
-     * in wrong order. */
-    if (imesa->lastTexHeap == 2 && imesa->savageScreen->textureSize[1]) {
-	/* AGP textures available */
-	imesa->regs.s4.texAddr[0].ui = imesa->savageScreen->textureOffset[1]|3;
-	imesa->regs.s4.texAddr[1].ui = imesa->savageScreen->textureOffset[1]|3;
-    } else {
-	/* no AGP textures available, use local */
-	imesa->regs.s4.texAddr[0].ui = imesa->savageScreen->textureOffset[0]|2;
-	imesa->regs.s4.texAddr[1].ui = imesa->savageScreen->textureOffset[0]|2;
-    }
     imesa->regs.s4.drawLocalCtrl.ni.drawUpdateEn     = GL_TRUE;
     imesa->regs.s4.drawLocalCtrl.ni.srcAlphaMode    = SAM_One;
     imesa->regs.s4.drawLocalCtrl.ni.wrZafterAlphaTst = GL_FALSE;
@@ -1514,50 +1615,24 @@ static void savageDDInitState_s4( savageContextPtr imesa )
 
     imesa->LcsCullMode=BCM_None;
     imesa->regs.s4.texDescr.ni.palSize               = TPS_256;
-
-    /* clear the local registers in the global reg mask */
-    imesa->globalRegMask.s4.drawLocalCtrl.ui   = 0;
-    imesa->globalRegMask.s4.texPalAddr.ui      = 0;
-    imesa->globalRegMask.s4.texCtrl[0].ui      = 0;
-    imesa->globalRegMask.s4.texCtrl[1].ui      = 0;
-    imesa->globalRegMask.s4.texAddr[0].ui      = 0;
-    imesa->globalRegMask.s4.texAddr[1].ui      = 0;
-    imesa->globalRegMask.s4.texBlendCtrl[0].ui = 0;
-    imesa->globalRegMask.s4.texBlendCtrl[1].ui = 0;
-    imesa->globalRegMask.s4.texXprClr.ui       = 0;
-    imesa->globalRegMask.s4.texDescr.ui        = 0;
 }
 static void savageDDInitState_s3d( savageContextPtr imesa )
 {
-#if 1
-    imesa->regs.s3d.destCtrl.ui           = 1<<7;
-#endif
-
     imesa->regs.s3d.zBufCtrl.ni.zCmpFunc  = CF_Less;
-#if 0
-    imesa->regs.s3d.drawCtrl.ni.xyOffsetEn = 1;
-#endif
 
     /* Set DestTexWatermarks_31,30 to 01 always.
      *Has no effect if dest. flush is disabled.
      */
-#if 0
-    imesa->regs.s3d.zWatermarks.ui       = 0x12000C04;
-    imesa->regs.s3d.destTexWatermarks.ui = 0x40200400;
-#else
-    /*imesa->regs.s3d.zWatermarks.ui       = 0x16001808;*/
     imesa->regs.s3d.zWatermarks.ni.rLow  = S3D_ZRLO;
     imesa->regs.s3d.zWatermarks.ni.rHigh = S3D_ZRHI;
     imesa->regs.s3d.zWatermarks.ni.wLow  = S3D_ZWLO;
     imesa->regs.s3d.zWatermarks.ni.wHigh = S3D_ZWHI;
-    /*imesa->regs.s3d.destTexWatermarks.ui = 0x4f000000;*/
     imesa->regs.s3d.destTexWatermarks.ni.destReadLow   = S3D_DRLO;
     imesa->regs.s3d.destTexWatermarks.ni.destReadHigh  = S3D_DRHI;
     imesa->regs.s3d.destTexWatermarks.ni.destWriteLow  = S3D_DWLO;
     imesa->regs.s3d.destTexWatermarks.ni.destWriteHigh = S3D_DWHI;
     imesa->regs.s3d.destTexWatermarks.ni.texRead       = S3D_TR;
     imesa->regs.s3d.destTexWatermarks.ni.destFlush     = 1;
-#endif
 
     imesa->regs.s3d.texCtrl.ni.dBias          = 0x08;
     imesa->regs.s3d.texCtrl.ni.texXprEn       = GL_TRUE;
@@ -1568,15 +1643,6 @@ static void savageDDInitState_s3d( savageContextPtr imesa )
      * improbable color. (0 is a bad choice, makes all black texels
      * transparent.) */
     imesa->regs.s3d.texXprClr.ui              = 0x26ae26ae;
-    /* programm a valid tex address, in case texture state is emitted
-     * in wrong order. */
-    if (imesa->lastTexHeap == 2 && imesa->savageScreen->textureSize[1]) {
-	/* AGP textures available */
-	imesa->regs.s3d.texAddr.ui = imesa->savageScreen->textureOffset[1]|3;
-    } else {
-	/* no AGP textures available, use local */
-	imesa->regs.s3d.texAddr.ui = imesa->savageScreen->textureOffset[0]|2;
-    }
 
     imesa->regs.s3d.zBufCtrl.ni.drawUpdateEn     = GL_TRUE;
     imesa->regs.s3d.zBufCtrl.ni.wrZafterAlphaTst = GL_FALSE;
@@ -1593,92 +1659,115 @@ static void savageDDInitState_s3d( savageContextPtr imesa )
 
     imesa->LcsCullMode = BCM_None;
     imesa->regs.s3d.texDescr.ni.palSize          = TPS_256;
-
-    /* clear the local registers in the global reg mask */
-    imesa->globalRegMask.s3d.texPalAddr.ui = 0;
-    imesa->globalRegMask.s3d.texXprClr.ui  = 0;
-    imesa->globalRegMask.s3d.texAddr.ui    = 0;
-    imesa->globalRegMask.s3d.texDescr.ui   = 0;
-    imesa->globalRegMask.s3d.texCtrl.ui    = 0;
-
-    imesa->globalRegMask.s3d.fogCtrl.ui = 0;
-
-    /* drawCtrl is local with some exceptions */
-    imesa->globalRegMask.s3d.drawCtrl.ui = 0;
-    imesa->globalRegMask.s3d.drawCtrl.ni.cullMode = 0x3;
-    imesa->globalRegMask.s3d.drawCtrl.ni.alphaTestCmpFunc = 0x7;
-    imesa->globalRegMask.s3d.drawCtrl.ni.alphaTestEn = 0x1;
-    imesa->globalRegMask.s3d.drawCtrl.ni.alphaRefVal = 0xff;
-
-    /* zBufCtrl is local with some exceptions */
-    imesa->globalRegMask.s3d.zBufCtrl.ui = 0;
-    imesa->globalRegMask.s3d.zBufCtrl.ni.zCmpFunc = 0x7;
-    imesa->globalRegMask.s3d.zBufCtrl.ni.zBufEn = 0x1;
 }
 void savageDDInitState( savageContextPtr imesa ) {
     memset (imesa->regs.ui, 0, SAVAGE_NR_REGS*sizeof(uint32_t));
-    memset (imesa->globalRegMask.ui, 0xff, SAVAGE_NR_REGS*sizeof(uint32_t));
-    if (imesa->savageScreen->chipset >= S3_SAVAGE4)
-	savageDDInitState_s4 (imesa);
-    else
+    if (imesa->isS3D)
 	savageDDInitState_s3d (imesa);
+    else
+	savageDDInitState_s4 (imesa);
 
-    /*fprintf(stderr,"DBflag:%d\n",imesa->glCtx->Visual->DBflag);*/
     /* zbufoffset and destctrl have the same position and layout on
-     * savage4 and savage3d. */
-    if (imesa->glCtx->Visual.doubleBufferMode) {
-	imesa->IsDouble = GL_TRUE;
-	imesa->toggle = TARGET_BACK;
-	imesa->regs.s4.destCtrl.ni.offset =
-	    imesa->savageScreen->backOffset>>11;
-    } else {
-	imesa->IsDouble = GL_FALSE;
-	imesa->toggle = TARGET_FRONT;
-	imesa->regs.s4.destCtrl.ni.offset =
-	    imesa->savageScreen->frontOffset>>11;
-    }
-    if(imesa->savageScreen->cpp == 2) {
-        imesa->regs.s4.destCtrl.ni.dstPixFmt = 0;
-        imesa->regs.s4.destCtrl.ni.dstWidthInTile =
-            (imesa->savageScreen->width+63)>>6;
-    } else {
-        imesa->regs.s4.destCtrl.ni.dstPixFmt = 1;
-        imesa->regs.s4.destCtrl.ni.dstWidthInTile =
-            (imesa->savageScreen->width+31)>>5;
-    }
-    imesa->NotFirstFrame = GL_FALSE;
+     * savage4 and savage3d. The kernel fills in the offsets and pitches
+     * from the TARGET packet, the shadow keeps the formats. */
+    imesa->regs.s4.destCtrl.ui = 1<<7;
+    imesa->regs.s4.destCtrl.ni.dstPixFmt =
+	imesa->glCtx.Visual.rgbBits > 16 ? 1 : 0;
+    imesa->regs.s4.zBufOffset.ni.zDepthSelect =
+	imesa->glCtx.Visual.depthBits == 24 ? 1 : 0;
 
-    imesa->regs.s4.zBufOffset.ni.offset=imesa->savageScreen->depthOffset>>11;
-    if(imesa->savageScreen->zpp == 2) {
-        imesa->regs.s4.zBufOffset.ni.zBufWidthInTiles = 
-            (imesa->savageScreen->width+63)>>6;
-        imesa->regs.s4.zBufOffset.ni.zDepthSelect = 0;
-    } else {   
-        imesa->regs.s4.zBufOffset.ni.zBufWidthInTiles = 
-            (imesa->savageScreen->width+31)>>5;
-        imesa->regs.s4.zBufOffset.ni.zDepthSelect = 1;      
+    /* Z and destination/texture watermarks (BCI 37h, 38h) for measurements,
+     * same position and layout on both families */
+    {
+	const char *wm = getenv("SAVAGE_WATERMARKS");
+	unsigned long z, dest;
+	char *end;
+
+	if (wm) {
+	    z = strtoul(wm, &end, 0);
+	    if (*end == ',' && (dest = strtoul(end + 1, &end, 0), !*end)) {
+		imesa->regs.s4.zWatermarks.ui = z;
+		imesa->regs.s4.destTexWatermarks.ui = dest;
+	    } else
+		fprintf(stderr, "savage: SAVAGE_WATERMARKS needs "
+			"<z watermarks>,<dest/tex watermarks>\n");
+	}
+	imesa->zWriteLow = imesa->regs.s4.zWatermarks.ni.wLow;
+	imesa->destWriteLow = imesa->regs.s4.destTexWatermarks.ni.destWriteLow;
     }
+
+    /* Destination write flushes only where blending reads the target */
+    if (imesa->isS3D)
+	savageBlendFunc_s3d(&imesa->glCtx);
+    else
+	savageBlendFunc_s4(&imesa->glCtx);
 
     memcpy (imesa->oldRegs.ui, imesa->regs.ui, SAVAGE_NR_REGS*sizeof(uint32_t));
-
-    /* Emit the initial state to the (empty) command buffer. */
-    assert (imesa->cmdBuf.write == imesa->cmdBuf.base);
-    savageEmitOldState(imesa);
-    imesa->cmdBuf.start = imesa->cmdBuf.write;
+    imesa->dirty |= SAVAGE_UPLOAD_ALL;
 }
 
 
-#define INTERESTED (~(NEW_MODELVIEW|NEW_PROJECTION|\
-                      NEW_TEXTURE_MATRIX|\
-                      NEW_USER_CLIP|NEW_CLIENT_STATE))
-
-static void savageDDInvalidateState( struct gl_context *ctx, GLuint new_state )
+/* Bring the driver state up to date before rendering */
+void savageValidateState( struct gl_context *ctx )
 {
+    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+    const GLuint new_state = imesa->NewGLState;
+
+    if (!new_state)
+	return;
+
+    FLUSH_BATCH(imesa);
+
+    if (new_state & _NEW_BUFFERS)
+	savageUpdateDrawBuffer(ctx);
+
+    if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT)) {
+	savageUpdateClipping(ctx);
+	savageCalcViewport(ctx);
+    }
+
+    if (new_state & (_NEW_TEXTURE_OBJECT | _NEW_TEXTURE_STATE |
+		     _NEW_FF_FRAG_PROGRAM))
+	imesa->new_state |= SAVAGE_NEW_TEXTURE;
+
+    /* the table fog decision depends on the projection */
+    if (new_state & (_NEW_FOG | _NEW_PROJECTION))
+	savageDDFogfv(ctx, 0, NULL);
+
+    if (new_state & (_NEW_LIGHT_STATE | _NEW_FOG | _NEW_PROGRAM)) {
+	if (imesa->isS3D)
+	    savageUpdateSpecular_s3d(ctx);
+	else
+	    savageUpdateSpecular_s4(ctx);
+    }
+
+    if (new_state & _NEW_POLYGON)
+	imesa->new_state |= SAVAGE_NEW_CULL;
+
+    imesa->NewGLState = 0;
+}
+
+
+static void savageDDInvalidateState( struct gl_context *ctx )
+{
+   GLuint new_state = ctx->NewState;
+
+   if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
+      _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
+
    _swrast_InvalidateState( ctx, new_state );
    _swsetup_InvalidateState( ctx, new_state );
-   _vbo_InvalidateState( ctx, new_state );
    _tnl_InvalidateState( ctx, new_state );
-   SAVAGE_CONTEXT(ctx)->new_gl_state |= new_state;
+   SAVAGE_CONTEXT(ctx)->NewGLState |= new_state;
+   SAVAGE_CONTEXT(ctx)->NewRenderState |= new_state;
+}
+
+
+static void savageDDLogicOpcode( struct gl_context *ctx,
+				 enum gl_logicop_mode opcode )
+{
+    FALLBACK (ctx, SAVAGE_FALLBACK_LOGICOP,
+	      (ctx->Color.ColorLogicOpEnabled && opcode != COLOR_LOGICOP_COPY));
 }
 
 
@@ -1697,13 +1786,13 @@ void savageDDInitStateFuncs(struct gl_context *ctx)
 #endif /* end #if HW_CULL */
     ctx->Driver.DrawBuffer = savageDDDrawBuffer;
     ctx->Driver.ReadBuffer = savageDDReadBuffer;
-    ctx->Driver.ClearColor = savageDDClearColor;
+    ctx->Driver.LogicOpcode = savageDDLogicOpcode;
 
     ctx->Driver.DepthRange = savageDepthRange;
     ctx->Driver.Viewport = savageViewport;
     ctx->Driver.RenderMode = savageRenderMode;
 
-    if (SAVAGE_CONTEXT( ctx )->savageScreen->chipset >= S3_SAVAGE4) {
+    if (!SAVAGE_CONTEXT( ctx )->isS3D) {
 	ctx->Driver.Enable = savageDDEnable_s4;
 	ctx->Driver.AlphaFunc = savageDDAlphaFunc_s4;
 	ctx->Driver.DepthFunc = savageDDDepthFunc_s4;

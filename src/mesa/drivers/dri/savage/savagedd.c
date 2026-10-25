@@ -1,6 +1,7 @@
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -23,16 +24,12 @@
  */
 
 
-#include "main/mtypes.h"
-#include "main/framebuffer.h"
-
 #include <stdio.h>
+#include <string.h>
 
-#include "main/mm.h"
+#include "main/mtypes.h"
 
 #include "savagedd.h"
-#include "savagestate.h"
-#include "savagetex.h"
 #include "savagecontext.h"
 
 #include "utils.h"
@@ -42,10 +39,9 @@
  * Mesa's Driver Functions
  ***************************************/
 
-
-static const GLubyte *savageDDGetString( struct gl_context *ctx, GLenum name )
+const char *savageGetRendererString( const savageScreenPrivate *screen )
 {
-   static char *cardNames[S3_LAST] = {
+   static const char *const cardNames[] = {
        "Unknown",
        "Savage3D",
        "Savage/MX/IX",
@@ -54,42 +50,33 @@ static const GLubyte *savageDDGetString( struct gl_context *ctx, GLenum name )
        "Twister",
        "ProSavageDDR",
        "SuperSavage",
-       "Savage2000"
    };
    static char buffer[128];
-   savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
-   savageScreenPrivate *screen = imesa->savageScreen;
-   enum S3CHIPTAGS chipset = screen->chipset;
-   unsigned offset;
+   unsigned family = screen->family;
 
-   if (chipset < S3_SAVAGE3D || chipset >= S3_LAST)
-      chipset = S3_UNKNOWN; /* should not happen */
+   if (family >= ARRAY_SIZE(cardNames))
+      family = 0; /* should not happen */
 
+   driGetRendererString( buffer, cardNames[family], 0 );
+   strcat( buffer, " DRI2" );
+   return buffer;
+}
+
+static const GLubyte *savageDDGetString( struct gl_context *ctx, GLenum name )
+{
    switch (name) {
    case GL_VENDOR:
-      return (GLubyte *)"S3 Graphics Inc.";
+      return (const GLubyte *)"S3 Graphics Inc.";
    case GL_RENDERER:
-      offset = driGetRendererString( buffer, cardNames[chipset],
-				     screen->agpMode );
-      return (GLubyte *)buffer;
+      return (const GLubyte *)
+	 savageGetRendererString( SAVAGE_CONTEXT(ctx)->savageScreen );
    default:
       return 0;
    }
 }
-#if 0
-static GLint savageGetParameteri(const struct gl_context *ctx, GLint param)
-{
-   switch (param) {
-   case DD_HAVE_HARDWARE_FOG:
-      return 1;
-   default:
-      return 0;
-   }
-}
-#endif
 
 
-void savageDDInitDriverFuncs( struct gl_context *ctx )
+void savageDDInitDriverFuncs( struct dd_function_table *functions )
 {
-   ctx->Driver.GetString = savageDDGetString;
+   functions->GetString = savageDDGetString;
 }

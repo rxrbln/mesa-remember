@@ -2,6 +2,7 @@
  * Mesa 3-D graphics library
  *
  * Copyright (C) 1999-2007  Brian Paul   All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -94,7 +95,7 @@ sprite_point(struct gl_context *ctx, const SWvertex *vert)
    if (ctx->DrawBuffer->Visual.depthBits <= 16)
       span.z = FloatToFixed(vert->attrib[VARYING_SLOT_POS][2] + 0.5F);
    else
-      span.z = (GLuint) (vert->attrib[VARYING_SLOT_POS][2] + 0.5F);
+      span.z = _swrast_float_to_depth(vert->attrib[VARYING_SLOT_POS][2] + 0.5F);
    span.zStep = 0;
 
    size = get_size(ctx, vert, GL_FALSE);
@@ -244,7 +245,7 @@ smooth_point(struct gl_context *ctx, const SWvertex *vert)
    if (ctx->DrawBuffer->Visual.depthBits <= 16)
       span.z = FloatToFixed(vert->attrib[VARYING_SLOT_POS][2] + 0.5F);
    else
-      span.z = (GLuint) (vert->attrib[VARYING_SLOT_POS][2] + 0.5F);
+      span.z = _swrast_float_to_depth(vert->attrib[VARYING_SLOT_POS][2] + 0.5F);
    span.zStep = 0;
 
    size = get_size(ctx, vert, GL_TRUE);
@@ -364,7 +365,7 @@ large_point(struct gl_context *ctx, const SWvertex *vert)
    if (ctx->DrawBuffer->Visual.depthBits <= 16)
       span.z = FloatToFixed(vert->attrib[VARYING_SLOT_POS][2] + 0.5F);
    else
-      span.z = (GLuint) (vert->attrib[VARYING_SLOT_POS][2] + 0.5F);
+      span.z = _swrast_float_to_depth(vert->attrib[VARYING_SLOT_POS][2] + 0.5F);
    span.zStep = 0;
 
    size = get_size(ctx, vert, GL_FALSE);
