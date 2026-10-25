@@ -52,6 +52,7 @@ typedef struct r128_screen {
    int fog_table;		/* kernel loads table fog */
    int indexed;			/* vertex buffer and index packets */
    uint64_t vertex_bo;		/* GART bytes for vertex buffer objects */
+   int depth_tile;		/* kernel tiles R128_GEM_TILED depth buffers */
 
    __DRIscreen *driScreen;
    struct r128_bo_manager bom;

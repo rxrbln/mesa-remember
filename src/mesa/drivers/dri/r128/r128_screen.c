@@ -58,6 +58,10 @@ static const driOptionDescription r128_driconf[] = {
     DRI_CONF_SECTION_QUALITY
         DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
     DRI_CONF_SECTION_END
+    DRI_CONF_SECTION_PERFORMANCE
+        DRI_CONF_OPT_B(depth_tiling, false,
+                       "Tiled depth buffers, read and written by the CPU through blits")
+    DRI_CONF_SECTION_END
     DRI_CONF_SECTION_DEBUG
         DRI_CONF_OPT_B(no_rast, false, "Disable 3D acceleration")
     DRI_CONF_SECTION_END
@@ -285,6 +289,9 @@ r128InitScreen( __DRIscreen *sPriv )
 
    if ( r128GetParam( sPriv->fd, R128_PARAM_VERTEX_BO, &value ) == 0 )
       r128Screen->vertex_bo = value;
+
+   if ( r128GetParam( sPriv->fd, R128_PARAM_DEPTH_TILE, &value ) == 0 )
+      r128Screen->depth_tile = value;
 
    if ( !r128_bo_manager_init( &r128Screen->bom, sPriv->fd ) )
       goto fail;

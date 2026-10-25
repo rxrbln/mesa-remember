@@ -35,8 +35,10 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "main/mtypes.h"
+#include "main/errors.h"
 #include "main/formats.h"
 #include "main/renderbuffer.h"
 #include "main/fbobject.h"
@@ -97,6 +99,66 @@ r128_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv )
    return rrb;
 }
 
+/* Copy between the rows of a tiled buffer and the linear map_bo */
+static GLboolean
+r128TiledCopy( r128ContextPtr rmesa, struct r128_renderbuffer *rrb,
+	       GLboolean to_linear )
+{
+   struct r128_renderbuffer lin;
+
+   if (!rrb->map_w || !rrb->map_rows)
+      return GL_TRUE;
+
+   memset( &lin, 0, sizeof(lin) );
+   lin.bo = rrb->map_bo;
+   lin.cpp = rrb->cpp;
+   lin.pitch = rrb->pitch;
+
+   if (to_linear)
+      return r128Blit( rmesa, rrb, rrb->map_x, rrb->map_row,
+		       &lin, rrb->map_x, 0, rrb->map_w, rrb->map_rows );
+   return r128Blit( rmesa, &lin, rrb->map_x, 0,
+		    rrb, rrb->map_x, rrb->map_row, rrb->map_w, rrb->map_rows );
+}
+
+/*
+ * The tile layout is not documented, the engine copies the mapped rows of
+ * a tiled buffer into a linear buffer object, like the DRI1 driver read
+ * depth spans, and back after CPU writes.
+ */
+static GLubyte *
+r128MapTiled( r128ContextPtr rmesa, struct r128_renderbuffer *rrb,
+	      GLuint x, GLuint row, GLuint w, GLuint h, GLbitfield mode )
+{
+   GLubyte *map;
+
+   rrb->map_bo = r128_bo_create( &rmesa->r128Screen->bom,
+				 ALIGN((uint64_t) rrb->pitch * MAX2(h, 1), 4096),
+				 R128_GEM_DOMAIN_VRAM );
+   if (!rrb->map_bo)
+      return NULL;
+   rrb->map_x = x;
+   rrb->map_w = w;
+   rrb->map_row = row;
+   rrb->map_rows = h;
+   rrb->map_mode = mode;
+
+   /* Queued behind the pending rendering */
+   if (!r128TiledCopy( rmesa, rrb, GL_TRUE ))
+      goto fail;
+   r128FlushCmdBuf( rmesa );
+   if (r128_bo_wait( rrb->map_bo, R128_GEM_WAIT_READ ))
+      goto fail;
+
+   map = r128_bo_map( rrb->map_bo );
+   if (map)
+      return map;
+fail:
+   r128_bo_unref( rrb->map_bo );
+   rrb->map_bo = NULL;
+   return NULL;
+}
+
 static void
 r128MapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
 		    GLuint x, GLuint y, GLuint w, GLuint h,
@@ -107,6 +169,7 @@ r128MapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
    struct r128_renderbuffer *rrb = r128_renderbuffer(rb);
    GLubyte *map;
    GLint stride;
+   GLuint row;
 
    if (rb->ClassID != R128_RB_CLASS) {
       _swrast_map_soft_renderbuffer( ctx, rb, x, y, w, h, mode,
@@ -124,60 +187,50 @@ r128MapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
       return;
    }
 
-   if (!rrb->bo) {
-      *out_map = NULL;
-      *out_stride = 0;
+   *out_map = NULL;
+   *out_stride = 0;
+   if (!rrb->bo)
       return;
-   }
 
-   r128WaitRenderbuffer( rmesa, rrb, mode );
-
-   map = r128_bo_map( rrb->bo );
-   if (!map) {
-      *out_map = NULL;
-      *out_stride = 0;
-      return;
-   }
-
+   /* Window system buffers are stored top to bottom */
+   row = (rb->Name == 0) ? rb->Height - y - h : y;
    stride = rrb->pitch;
+
+   if (rrb->tiled) {
+      map = r128MapTiled( rmesa, rrb, x, row, w, h, mode );
+      if (!map)
+	 return;
+   } else {
+      r128WaitRenderbuffer( rmesa, rrb, mode );
+      map = r128_bo_map( rrb->bo );
+      if (!map)
+	 return;
+      map += (size_t) row * stride;
+   }
 
    /* Map a converted copy of the rows if the byte order differs */
    if (r128_swap_needed( rrb->cpp, rmesa->r128Screen->aperture_swap )) {
-      const GLuint row = (rb->Name == 0) ? rb->Height - y - h : y;
-
       rrb->map_buffer = malloc( (size_t) h * stride );
       if (!rrb->map_buffer) {
-	 *out_map = NULL;
-	 *out_stride = 0;
+	 if (rrb->tiled) {
+	    r128_bo_unref( rrb->map_bo );
+	    rrb->map_bo = NULL;
+	 }
 	 return;
       }
-      r128_copy_swapped( rrb->map_buffer, map + (size_t) row * stride,
-			(size_t) h * stride, rrb->cpp,
-			rmesa->r128Screen->aperture_swap );
+      r128_copy_swapped( rrb->map_buffer, map, (size_t) h * stride,
+			rrb->cpp, rmesa->r128Screen->aperture_swap );
       rrb->map_mode = mode;
       rrb->map_row = row;
       rrb->map_rows = h;
-
       map = rrb->map_buffer;
-      if (rb->Name == 0) {
-	 map += stride * (h - 1);
-	 stride = -stride;
-      }
-      *out_map = map + x * rrb->cpp;
-      *out_stride = stride;
-      return;
    }
 
-   /* Window system buffers are stored top to bottom */
    if (rb->Name == 0) {
-      map += stride * (rb->Height - 1);
+      map += stride * (h - 1);
       stride = -stride;
    }
-
-   map += x * rrb->cpp;
-   map += (GLint) y * stride;
-
-   *out_map = map;
+   *out_map = map + x * rrb->cpp;
    *out_stride = stride;
 }
 
@@ -197,20 +250,28 @@ r128UnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
       return;
    }
 
-   if (!rrb->map_buffer)
-      return;
+   if (rrb->map_buffer) {
+      if (rrb->map_mode & GL_MAP_WRITE_BIT) {
+	 GLubyte *map = r128_bo_map( rrb->tiled ? rrb->map_bo : rrb->bo );
 
-   if (rrb->map_mode & GL_MAP_WRITE_BIT) {
-      GLubyte *map = r128_bo_map( rrb->bo );
-
-      if (map)
-	 r128_copy_swapped( map + (size_t) rrb->map_row * rrb->pitch,
-			   rrb->map_buffer, (size_t) rrb->map_rows * rrb->pitch,
-			   rrb->cpp, rmesa->r128Screen->aperture_swap );
+	 if (map && !rrb->tiled)
+	    map += (size_t) rrb->map_row * rrb->pitch;
+	 if (map)
+	    r128_copy_swapped( map, rrb->map_buffer,
+			      (size_t) rrb->map_rows * rrb->pitch,
+			      rrb->cpp, rmesa->r128Screen->aperture_swap );
+      }
+      free( rrb->map_buffer );
+      rrb->map_buffer = NULL;
    }
 
-   free( rrb->map_buffer );
-   rrb->map_buffer = NULL;
+   if (rrb->map_bo) {
+      if ((rrb->map_mode & GL_MAP_WRITE_BIT) &&
+	  !r128TiledCopy( rmesa, rrb, GL_FALSE ))
+	 _mesa_error( ctx, GL_OUT_OF_MEMORY, "depth buffer write back" );
+      r128_bo_unref( rrb->map_bo );
+      rrb->map_bo = NULL;
+   }
 }
 
 

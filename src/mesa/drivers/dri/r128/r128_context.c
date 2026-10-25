@@ -179,6 +179,8 @@ GLboolean r128CreateContext( gl_api api,
 
    rmesa->texture_depth = driQueryOptioni( &rmesa->optionCache,
 					   "texture_depth" );
+   rmesa->depth_tile = r128Screen->depth_tile &&
+		       driQueryOptionb( &rmesa->optionCache, "depth_tiling" );
    if (rmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_FB)
       rmesa->texture_depth = ( glVisual->rgbBits > 16 ) ?
 	 DRI_CONF_TEXTURE_DEPTH_32 : DRI_CONF_TEXTURE_DEPTH_16;
@@ -432,18 +434,27 @@ r128_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
       r128_bo_unref( bo );
    }
 
-   /* The depth buffer has its own pitch, a multiple of 8 pixels */
+   /* The depth buffer has its own pitch, a multiple of 8 pixels; a tiled
+    * one is accessed in whole tile rows
+    */
    if (drb && drawable->w > 0 && drawable->h > 0) {
-      const unsigned pitch = ALIGN(drawable->w, 32) * drb->cpp;
-      const uint64_t size = (uint64_t) pitch * drawable->h;
+      const bool tiled = rmesa->depth_tile;
+      const unsigned pitch = ALIGN(drawable->w, tiled ? R128_TILE_PITCH : 32) *
+			     drb->cpp;
+      const uint64_t size = (uint64_t) pitch *
+			    (tiled ? ALIGN(drawable->h, R128_TILE_LINES) :
+				     drawable->h);
 
-      if (!drb->bo || drb->pitch != pitch || drb->bo->size < size) {
+      if (!drb->bo || drb->pitch != pitch || drb->bo->size < size ||
+	  drb->tiled != tiled) {
 	 struct r128_bo *bo = r128_bo_create( &r128Screen->bom,
 						  ALIGN(size, 4096),
-						  R128_GEM_DOMAIN_VRAM );
+						  R128_GEM_DOMAIN_VRAM |
+						  (tiled ? R128_GEM_TILED : 0) );
 	 r128_bo_reference( &drb->bo, bo );
 	 r128_bo_unref( bo );
 	 drb->pitch = pitch;
+	 drb->tiled = tiled;
       }
    }
 

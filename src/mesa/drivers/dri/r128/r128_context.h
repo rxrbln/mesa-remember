@@ -202,12 +202,17 @@ struct r128_renderbuffer {
    unsigned int pitch;		/* bytes */
    unsigned int offset;		/* bytes, of a texture level */
    unsigned int layer;		/* slice of a texture image */
+   bool tiled;			/* R128_GEM_TILED depth buffer */
    __DRIdrawable *dPriv;
 
    /* Byte order conversion staging of a mapping, see r128_swap.h */
    GLubyte *map_buffer;
    GLbitfield map_mode;
    GLuint map_row, map_rows;
+
+   /* Linear copy of the mapped rows of a tiled buffer */
+   struct r128_bo *map_bo;
+   GLuint map_x, map_w;
 };
 
 struct r128_framebuffer {
@@ -270,6 +275,7 @@ struct r128_context {
    GLuint env_color[2];			/* of the units, packed ARGB */
    GLuint const_units;			/* units reading the constant color */
    int texture_depth;
+   GLboolean depth_tile;		/* allocate tiled depth buffers */
 
    /* Texture object bookkeeping
     */
