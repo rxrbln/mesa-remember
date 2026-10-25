@@ -626,7 +626,7 @@ static void r128UpdateCull( struct gl_context *ctx )
       }
    }
 
-   if ( 1 || rmesa->setup.pm4_vc_fpu_setup != f ) {
+   if ( rmesa->setup.pm4_vc_fpu_setup != f ) {
       rmesa->setup.pm4_vc_fpu_setup = f;
       rmesa->dirty |= R128_UPLOAD_CONTEXT | R128_UPLOAD_SETUP;
    }
@@ -1097,9 +1097,8 @@ static void r128EmitTexture( r128ContextPtr rmesa, unsigned unit )
 
 /*
  * Emit the dirty state ahead of ndw dwords of a vertex packet.  A context
- * packet disables the texture units in the kernel until their texture
- * packets follow and resets the clip rectangle, so they are emitted with
- * it.
+ * packet resets the clip rectangle, so it is emitted with it; the texture
+ * units stay set up within a submission.
  */
 GLboolean r128EmitHwState( r128ContextPtr rmesa, unsigned ndw )
 {
@@ -1142,8 +1141,7 @@ GLboolean r128EmitHwState( r128ContextPtr rmesa, unsigned ndw )
    }
 
    if (rmesa->dirty & R128_UPLOAD_CONTEXT)
-      rmesa->dirty |= R128_UPLOAD_TEX0 | R128_UPLOAD_TEX1 |
-		      R128_UPLOAD_CLIPRECTS;
+      rmesa->dirty |= R128_UPLOAD_CLIPRECTS;
 
    if ( R128_DEBUG & DEBUG_VERBOSE_MSG ) {
       r128DDPrintDirty( __func__, rmesa->dirty );
