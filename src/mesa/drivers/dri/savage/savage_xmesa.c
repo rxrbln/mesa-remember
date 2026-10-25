@@ -450,6 +450,7 @@ savageCreateContext( gl_api api,
     */
    imesa->vertex_size = 0;
    imesa->new_state = ~0;
+   imesa->NewRenderState = ~0;
    imesa->RenderIndex = ~0;
    imesa->dirty = SAVAGE_UPLOAD_ALL;
    imesa->CurrentTexObj[0] = 0;

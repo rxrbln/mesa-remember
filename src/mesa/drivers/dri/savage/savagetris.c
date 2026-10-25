@@ -791,11 +791,8 @@ static void savageChooseRenderState(struct gl_context *ctx)
 static void savageRunPipeline( struct gl_context *ctx )
 {
    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
-   GLuint new_gl_state;
 
    savagePrepareRender(imesa);
-
-   new_gl_state = imesa->NewGLState;
    savageValidateState(ctx);
 
    if (imesa->no_rast)
@@ -805,8 +802,11 @@ static void savageRunPipeline( struct gl_context *ctx )
       savageDDUpdateHwState( ctx );
 
    if (!imesa->Fallback) {
-      if (new_gl_state & _SAVAGE_NEW_RENDER_STATE)
+      /* Validation outside the pipeline (clears) leaves this pending */
+      if (imesa->NewRenderState & _SAVAGE_NEW_RENDER_STATE) {
 	 savageChooseRenderState( ctx );
+	 imesa->NewRenderState = 0;
+      }
 
       /* choose the correct primitive type for tnl rendering */
       if (imesa->isS3D && ctx->Light.ShadeModel == GL_FLAT) {
@@ -1265,7 +1265,7 @@ void savageFallback( struct gl_context *ctx, GLuint bit, GLboolean mode )
 	 _tnl_invalidate_vertices( ctx, ~0 );
 	 imesa->vertex_size = 0;
 
-	 imesa->NewGLState |= _SAVAGE_NEW_RENDER_STATE;
+	 imesa->NewRenderState |= _SAVAGE_NEW_RENDER_STATE;
       }
       if ((oldfallback & bit) && (SAVAGE_DEBUG & DEBUG_FALLBACKS))
 	 fprintf (stderr, "Savage end fallback: 0x%x %s\n",

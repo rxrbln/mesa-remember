@@ -1596,6 +1596,7 @@ static void savageDDInvalidateState( struct gl_context *ctx )
    _swsetup_InvalidateState( ctx, new_state );
    _tnl_InvalidateState( ctx, new_state );
    SAVAGE_CONTEXT(ctx)->NewGLState |= new_state;
+   SAVAGE_CONTEXT(ctx)->NewRenderState |= new_state;
 }
 
 

@@ -210,6 +210,7 @@ struct savage_context_t {
     /* Manage our own state */
     GLuint new_state;
     GLuint NewGLState;
+    GLuint NewRenderState;	/* GL state since the last render state choice */
     GLboolean ptexHack;
 
     /* Manage hardware state */
