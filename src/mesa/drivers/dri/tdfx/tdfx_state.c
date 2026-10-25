@@ -614,7 +614,7 @@ void tdfxUpdateCull( struct gl_context *ctx )
 						   TDFX_CULL_NEGATIVE;
 	 break;
       default:
-	 /* GL_FRONT_AND_BACK is handled as a fallback on triangles */
+	 cull = TDFX_CULL_ALL;
 	 break;
       }
    }

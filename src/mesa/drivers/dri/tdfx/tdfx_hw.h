@@ -89,6 +89,7 @@ enum tdfx_cull {
    TDFX_CULL_NONE,
    TDFX_CULL_POSITIVE,			/* positive area */
    TDFX_CULL_NEGATIVE,
+   TDFX_CULL_ALL,			/* GL_FRONT_AND_BACK */
 };
 
 struct tdfx_hw_state {

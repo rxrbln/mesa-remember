@@ -38,6 +38,7 @@
 #include "main/mtypes.h"
 #include "main/macros.h"
 #include "main/colormac.h"
+#include "main/framebuffer.h"
 #include "main/state.h"
 
 #include "swrast/swrast.h"
@@ -140,14 +141,19 @@ tdfx_translate_vertex( struct gl_context *ctx, const tdfxVertex *src, SWvertex *
       w = 1.0f / src->data[fmt->rhw];
    }
 
-   if (fmt->fog >= 0)
-      dst->attrib[VARYING_SLOT_FOGC][0] = src->data[fmt->fog];
+   /* vertex fog factor, or the eye distance approximated by w */
+   dst->attrib[VARYING_SLOT_FOGC][0] = fmt->fog >= 0 ? src->data[fmt->fog] :
+                                       fmt->rhw >= 0 ? w : 0.0f;
+   dst->attrib[VARYING_SLOT_FOGC][1] = 0.0f;
+   dst->attrib[VARYING_SLOT_FOGC][2] = 0.0f;
+   dst->attrib[VARYING_SLOT_FOGC][3] = 1.0f;
 
    if (fmt->st0 >= 0) {
       GLfloat *tc = dst->attrib[VARYING_SLOT_TEX0 + fxMesa->tmu_source[0]];
 
       tc[0] = src->data[fmt->st0] * w / fxMesa->sScale0;
       tc[1] = src->data[fmt->st0 + 1] * w / fxMesa->tScale0;
+      tc[2] = 0.0f;
       tc[3] = fmt->w0 >= 0 ? src->data[fmt->w0] * w : 1.0f;
    }
 
@@ -156,6 +162,7 @@ tdfx_translate_vertex( struct gl_context *ctx, const tdfxVertex *src, SWvertex *
 
       tc[0] = src->data[fmt->st1] * w / fxMesa->sScale1;
       tc[1] = src->data[fmt->st1 + 1] * w / fxMesa->tScale1;
+      tc[2] = 0.0f;
       tc[3] = fmt->w1 >= 0 ? src->data[fmt->w1] * w : 1.0f;
    }
 
@@ -882,6 +889,10 @@ static void tdfxRunPipeline( struct gl_context *ctx )
    if (fxMesa->new_state) {
       tdfxDDUpdateHwState( ctx );
    }
+
+   /* the window system front buffer is updated on flush */
+   if (fxMesa->draw_rb && _mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+      fxMesa->front_buffer_dirty = GL_TRUE;
 
    if (!fxMesa->Fallback && fxMesa->new_gl_state) {
       if (fxMesa->new_gl_state & _TDFX_NEW_RASTERSETUP)

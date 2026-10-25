@@ -178,18 +178,18 @@ static GLboolean TAG(check_tex_sizes)( struct gl_context *ctx )
    if (HAVE_PTEX)
       return GL_TRUE;
 
+   /* the units providing ST0 and ST1, see tdfxChooseVertexState */
    if (HAVE_T0) {
+      tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
       struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+      const GLvector4f *t0 =
+         VB->AttribPtr[_TNL_ATTRIB_TEX0 + fxMesa->tmu_source[0]];
+      const GLvector4f *t1 =
+         VB->AttribPtr[_TNL_ATTRIB_TEX0 + fxMesa->tmu_source[1]];
 
-      if (HAVE_T1) {
-	 if (VB->AttribPtr[_TNL_ATTRIB_TEX0] == 0)
-	    VB->AttribPtr[_TNL_ATTRIB_TEX0] = VB->AttribPtr[_TNL_ATTRIB_TEX1];
-
-	 if (VB->AttribPtr[_TNL_ATTRIB_TEX1]->size == 4)
-	    return GL_FALSE;
-      }
-
-      if (VB->AttribPtr[_TNL_ATTRIB_TEX0]->size == 4)
+      if (t0 && t0->size == 4)
+	 return GL_FALSE;
+      if (HAVE_T1 && t1 && t1->size == 4)
 	 return GL_FALSE;
    }
 

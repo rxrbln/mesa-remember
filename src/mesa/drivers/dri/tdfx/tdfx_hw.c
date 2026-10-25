@@ -418,7 +418,7 @@ tri_culled(const struct tdfx_hw_state *hw, const tdfxVertex *a,
    const float dyAB = a->y - b->y, dyBC = b->y - c->y;
    const float area = dxAB * dyBC - dxBC * dyAB;
 
-   if (area == 0.0f || area != area)
+   if (area == 0.0f || area != area || hw->cull == TDFX_CULL_ALL)
       return true;
    if (hw->cull == TDFX_CULL_NEGATIVE)
       return area < 0.0f;
@@ -511,6 +511,9 @@ tdfx_hw_strip(tdfxContextPtr fx, const uint32_t *elts, unsigned first,
    const uint32_t smode = cull_smode(&fx->hw);
    unsigned i = 0;
 
+   if (fx->hw.cull == TDFX_CULL_ALL)
+      return;
+
    while (i + 2 < count) {
       const unsigned n = MIN2(count - i, TDFX_LIST_CHUNK);
 
@@ -530,6 +533,9 @@ tdfx_hw_fan(tdfxContextPtr fx, const uint32_t *elts, unsigned first,
    const uint32_t smode = SST_SMODE_FAN | cull_smode(&fx->hw);
    unsigned rim = 1;
 
+   if (fx->hw.cull == TDFX_CULL_ALL)
+      return;
+
    while (rim + 1 < count) {
       const unsigned n = MIN2(count - rim, TDFX_LIST_CHUNK - 1);
 
@@ -548,6 +554,9 @@ tdfx_hw_quad(tdfxContextPtr fx, const tdfxVertex *a, const tdfxVertex *b,
 {
    const unsigned vdw = fx->vtx.size;
    uint32_t *dw;
+
+   if (fx->hw.cull == TDFX_CULL_ALL)
+      return;
 
    hw_prepare(fx, 1 + 4 * vdw);
    dw = hw_space(fx, 1 + 4 * vdw);
