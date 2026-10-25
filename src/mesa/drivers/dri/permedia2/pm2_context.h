@@ -32,6 +32,19 @@
 #ifndef PM2_CONTEXT_H
 #define PM2_CONTEXT_H
 
+/* driconf texture_depth */
+#define DRI_CONF_TEXTURE_DEPTH_FB	0
+#define DRI_CONF_TEXTURE_DEPTH_32	1
+#define DRI_CONF_TEXTURE_DEPTH_16	2
+#define DRI_CONF_TEXTURE_DEPTH_FORCE_16	3
+#define DRI_CONF_TEXTURE_DEPTH(def) \
+   DRI_CONF_OPT_E(texture_depth, def, 0, 3, \
+                  "Texture color depth", \
+                  DRI_CONF_ENUM(0, "Prefer frame buffer color depth") \
+                  DRI_CONF_ENUM(1, "Prefer 32 bits per texel") \
+                  DRI_CONF_ENUM(2, "Prefer 16 bits per texel") \
+                  DRI_CONF_ENUM(3, "Force 16 bits per texel"))
+
 #include <stdbool.h>
 #include "dri_util.h"
 #include "main/mtypes.h"
@@ -254,6 +267,7 @@ struct pm2_context {
    GLuint tex_wrap;		/* TextureReadMode wrap bits */
    GLboolean tex_repeat_s, tex_repeat_t;
    GLfloat tex_scale_s, tex_scale_t;	/* texcoord to texels */
+   GLint texture_depth;		/* DRI_CONF_TEXTURE_DEPTH_*, FB resolved */
    GLfloat tex_off_s, tex_off_t;	/* repeat offset in hardware units */
    GLfloat tex_level0_w, tex_level0_h;
 

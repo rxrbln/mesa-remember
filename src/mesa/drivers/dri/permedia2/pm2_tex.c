@@ -89,6 +89,8 @@ static mesa_format
 pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
                        GLint internalFormat, GLenum srcFormat, GLenum srcType)
 {
+   const GLint depth = PM2_CONTEXT(ctx)->texture_depth;
+
    switch (internalFormat) {
    case GL_ALPHA:
    case GL_ALPHA4:
@@ -133,14 +135,17 @@ pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
    case GL_RGB10:
    case GL_RGB12:
    case GL_RGB16:
-      return MESA_FORMAT_B8G8R8X8_UNORM;
+      return depth == DRI_CONF_TEXTURE_DEPTH_FORCE_16 ?
+             MESA_FORMAT_B5G6R5_UNORM : MESA_FORMAT_B8G8R8X8_UNORM;
    case 4:
    case GL_RGBA:
    case GL_COMPRESSED_RGBA:
+      /* unsized RGBA in 16 bits at 16 bpp: half the memory and texel reads */
       if (srcFormat == GL_BGRA && srcType == GL_UNSIGNED_SHORT_1_5_5_5_REV)
          return MESA_FORMAT_B5G5R5A1_UNORM;
-      if ((srcFormat == GL_BGRA && srcType == GL_UNSIGNED_INT_8_8_8_8_REV) ||
-          srcType == GL_UNSIGNED_BYTE)
+      if (depth == DRI_CONF_TEXTURE_DEPTH_32 &&
+          ((srcFormat == GL_BGRA && srcType == GL_UNSIGNED_INT_8_8_8_8_REV) ||
+           srcType == GL_UNSIGNED_BYTE))
          return MESA_FORMAT_B8G8R8A8_UNORM;
       return MESA_FORMAT_B4G4R4A4_UNORM;
    case GL_RGBA2:
@@ -152,7 +157,8 @@ pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
    case GL_RGB10_A2:
    case GL_RGBA12:
    case GL_RGBA16:
-      return MESA_FORMAT_B8G8R8A8_UNORM;
+      return depth == DRI_CONF_TEXTURE_DEPTH_FORCE_16 ?
+             MESA_FORMAT_B4G4R4A4_UNORM : MESA_FORMAT_B8G8R8A8_UNORM;
    default:
       /* sampled by swrast */
       return _mesa_choose_tex_format(ctx, target, internalFormat,

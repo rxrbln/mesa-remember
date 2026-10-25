@@ -50,6 +50,9 @@
 #include "GL/internal/dri_interface.h"
 
 static const driOptionDescription pm2_driconf[] = {
+   DRI_CONF_SECTION_QUALITY
+      DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
+   DRI_CONF_SECTION_END
    DRI_CONF_SECTION_DEBUG
       DRI_CONF_OPT_B(no_rast, false, "Disable 3D acceleration")
    DRI_CONF_SECTION_END
