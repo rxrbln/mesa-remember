@@ -7,6 +7,8 @@
  * from the tnl_dd templates.
  */
 
+#include <float.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -25,6 +27,7 @@
 
 #include "s3v_context.h"
 #include "s3v_ioctl.h"
+#include "s3v_tex.h"
 #include "s3v_tris.h"
 #include "s3v_vb.h"
 
@@ -50,6 +53,55 @@ static inline GLuint
 s3v_pack_delta( int hi, int lo )
 {
    return ((hi << 16) & 0xffff0000) | (lo & 0xffff);
+}
+
+/**
+ * GL's lambda (GL 1.2 3.8.5) at the centroid, from the plane equations of
+ * u/w, v/w and 1/w in window coordinates, u and v in texels of the base
+ * level.  Returns GL_FALSE for degenerate triangles.
+ */
+static GLboolean
+s3v_tri_lambda( s3vContextPtr vmesa, const s3vVertex *v0,
+		const s3vVertex *v1, const s3vVertex *v2, GLfloat *lambda )
+{
+   const struct s3v_tex_level *base = &vmesa->CurrentTexObj->levels[0];
+   const GLfloat x1 = v1->v.x - v0->v.x, y1 = v1->v.y - v0->v.y;
+   const GLfloat x2 = v2->v.x - v0->v.x, y2 = v2->v.y - v0->v.y;
+   const GLfloat area = x1 * y2 - x2 * y1;
+   const GLfloat q0 = v0->v.w, q1 = v1->v.w, q2 = v2->v.w;
+   const GLfloat qc = (q0 + q1 + q2) * (1.0f / 3.0f);
+   GLfloat u0, u1, u2, t0, t1, t2, uc, tc, ia;
+   GLfloat dqdx, dqdy, dudx, dudy, dtdx, dtdy, rho2;
+
+   if (area == 0.0f || !(qc > 0.0f))
+      return GL_FALSE;
+
+   /* No texture coordinates in the vertices, they are constant */
+   if (vmesa->vertex_size <= 5) {
+      *lambda = -FLT_MAX;
+      return GL_TRUE;
+   }
+
+   u0 = v0->v.s * q0 * base->width;
+   u1 = v1->v.s * q1 * base->width;
+   u2 = v2->v.s * q2 * base->width;
+   t0 = v0->v.t * q0 * base->height;
+   t1 = v1->v.t * q1 * base->height;
+   t2 = v2->v.t * q2 * base->height;
+   uc = (u0 + u1 + u2) * (1.0f / 3.0f) / qc;
+   tc = (t0 + t1 + t2) * (1.0f / 3.0f) / qc;
+
+   ia = 1.0f / area;
+   dqdx = ((q1 - q0) * y2 - (q2 - q0) * y1) * ia;
+   dqdy = ((q2 - q0) * x1 - (q1 - q0) * x2) * ia;
+   dudx = (((u1 - u0) * y2 - (u2 - u0) * y1) * ia - uc * dqdx) / qc;
+   dudy = (((u2 - u0) * x1 - (u1 - u0) * x2) * ia - uc * dqdy) / qc;
+   dtdx = (((t1 - t0) * y2 - (t2 - t0) * y1) * ia - tc * dqdx) / qc;
+   dtdy = (((t2 - t0) * x1 - (t1 - t0) * x2) * ia - tc * dqdy) / qc;
+
+   rho2 = MAX2( dudx * dudx + dtdx * dtdx, dudy * dudy + dtdy * dtdy );
+   *lambda = rho2 > 0.0f ? 0.5f * log2f( rho2 ) : -FLT_MAX;
+   return GL_TRUE;
 }
 
 /**
@@ -131,6 +183,13 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
       lr = 0;
    }
    wpx = tmp / (1024.0f * 1024.0f);
+
+   if (vmesa->tex_lod) {
+      GLfloat lambda;
+
+      if (s3v_tri_lambda( vmesa, v0, v1, v2, &lambda ))
+	 s3vSelectTexLevel( vmesa, lambda );
+   }
 
    b = s3vAllocVerts( vmesa, vmesa->tri_prim,
 		      tex ? S3VIRGE_TRI_TEX_DWORDS : S3VIRGE_TRI_GOURAUD_DWORDS );

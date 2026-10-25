@@ -168,6 +168,13 @@ struct s3v_context {
    GLuint tex_pitch;
    GLfloat tex_scale_s, tex_scale_t;	/* texels of the stored level */
    GLuint tex_level;
+   GLuint tex_cur;			/* index of the bound stored level */
+
+   /* Level and filter selection per primitive with mipmap filters */
+   GLboolean tex_lod;
+   GLfloat tex_lod_bias, tex_min_lod, tex_max_lod;
+   GLfloat tex_lod_thresh;		/* lambda above it minifies */
+   GLuint tex_min_filter, tex_mag_filter;	/* S3VIRGE_CMD_FILTER_* */
 
    struct s3v_renderbuffer *draw_rb;
    struct s3v_renderbuffer *depth_rb;

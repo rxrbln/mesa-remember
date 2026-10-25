@@ -22,5 +22,6 @@ void s3vDestroyTexObj( s3vContextPtr vmesa, s3vTextureObjectPtr t );
 GLboolean s3vSetupTexture( s3vContextPtr vmesa, s3vTextureObjectPtr t,
 			   const struct gl_sampler_object *samp );
 GLuint s3vUpdateTextureState( struct gl_context *ctx );
+void s3vSelectTexLevel( s3vContextPtr vmesa, GLfloat lambda );
 
 #endif
