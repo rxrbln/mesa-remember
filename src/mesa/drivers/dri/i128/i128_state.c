@@ -243,15 +243,15 @@ static void i128UpdateCtrl3D( struct gl_context *ctx )
    if ( ctx->Color.DitherFlag && mmesa->cpp == 2 )
       c |= I128_TC_DOP;
 
-   /* Clockwise in window coordinates (y down) is drawn without CW; window
-    * y runs opposite to GL, which turns the front face around
+   /* BCE alone culls clockwise triangles in window coordinates (y down),
+    * with CW the counter-clockwise ones; window y runs opposite to GL
     */
    mmesa->cull_all = mode == GL_FRONT_AND_BACK;
    if ( mode == GL_FRONT || mode == GL_BACK ) {
       GLboolean draw_cw = (ctx->Polygon.FrontFace == GL_CCW) ^ (mode == GL_FRONT);
 
       c |= I128_TC_BCE;
-      if ( !draw_cw )
+      if ( draw_cw )
 	 c |= I128_TC_CW;
    }
 

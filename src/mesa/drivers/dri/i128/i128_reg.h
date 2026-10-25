@@ -53,7 +53,7 @@
 #define I128_TC_DOP		(1 << 16)	/* 8x8 dither */
 #define I128_TC_RSL		(1 << 19)	/* vertex RGB instead of texel RGB */
 #define I128_TC_SSC		(1 << 21)
-#define I128_TC_CW		(1 << 22)	/* with BCE: cull clockwise */
+#define I128_TC_CW		(1 << 22)	/* with BCE: cull counter-clockwise (y down) */
 #define I128_TC_BCE		(1 << 23)	/* back face culling */
 #define I128_TC_SH		(1 << 24)	/* vertex colours, else FORE */
 #define I128_TC_SPE		(1 << 25)	/* add the specular colour */
