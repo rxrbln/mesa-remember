@@ -211,6 +211,7 @@ savageMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
    struct savage_surface surf, lin;
    GLubyte *map, *bo_map;
    GLint stride;
+   GLuint ty;
 
    if (rb->ClassID != SAVAGE_RB_CLASS) {
       _swrast_map_soft_renderbuffer( ctx, rb, x, y, w, h, mode,
@@ -227,14 +228,31 @@ savageMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
       return;
 
    /* Window system buffers are stored top to bottom */
+   ty = (rb->Name == 0) ? rb->Height - y - h : y;
+
+   /* swrast maps a buffer read and drawn at once a second time */
+   if (srb->map_buffer) {
+      if (x < srb->map_x || ty < srb->map_y ||
+	  x + w > srb->map_x + srb->map_w || ty + h > srb->map_y + srb->map_h) {
+	 fprintf(stderr, "savage: nested renderbuffer mapping outside the first\n");
+	 return;
+      }
+      srb->map_count++;
+      srb->map_mode |= mode;
+      map = srb->map_buffer + (size_t) (ty - srb->map_y) * srb->map_pitch +
+	    (x - srb->map_x) * srb->cpp;
+      stride = srb->map_pitch;
+      goto out;
+   }
+
    srb->map_x = x;
-   srb->map_y = (rb->Name == 0) ? rb->Height - y - h : y;
+   srb->map_y = ty;
    srb->map_w = w;
    srb->map_h = h;
    srb->map_pitch = ALIGN(w * srb->cpp, 32);
    srb->map_mode = mode;
+   srb->map_count = 1;
 
-   free( srb->map_buffer );
    srb->map_buffer = malloc( (size_t) srb->map_pitch * h );
    if (!srb->map_buffer)
       return;
@@ -258,7 +276,7 @@ savageMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
             savage_copy_rows( imesa, srb, bo_map, lin.pitch, GL_FALSE );
       }
    } else {
-      /* Linear buffers are accessed in place through the aperture */
+      /* Linear buffers are copied directly through the aperture */
       savage_wait_bo( imesa, srb->bo,
                       (mode & GL_MAP_WRITE_BIT) ? 0 : SAVAGE_GEM_WAIT_READ );
       bo_map = savage_bo_map( srb->bo );
@@ -273,6 +291,7 @@ savageMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
 
    map = srb->map_buffer;
    stride = srb->map_pitch;
+out:
    if (rb->Name == 0) {
       map += (size_t) stride * (h - 1);
       stride = -stride;
@@ -295,7 +314,7 @@ savageUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
       return;
    }
 
-   if (!srb->map_buffer)
+   if (!srb->map_buffer || --srb->map_count)
       return;
 
    if (srb->map_mode & GL_MAP_WRITE_BIT) {
