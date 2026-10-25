@@ -50,6 +50,7 @@ typedef struct {
    unsigned num_chips;		/* only the first one is driven */
    unsigned swizzle;		/* TDFX_SWIZZLE_* of CPU video memory access */
    uint64_t vram_size;
+   uint64_t vram_avail;		/* of it left beside pinned buffers */
    unsigned max_submit;		/* bytes of one command stream */
    uint32_t aux_domain;		/* GEM flags of depth and alpha buffers */
 
