@@ -75,7 +75,8 @@ s3vTexBorderColor( mesa_format format, const GLfloat color[4] )
 
    switch (format) {
    case MESA_FORMAT_B8G8R8A8_UNORM:
-      return PACK_COLOR_8888( c[3], c[0], c[1], c[2] );
+      /* bits 31-24 are reserved (databook 19-27) */
+      return PACK_COLOR_8888( 0, c[0], c[1], c[2] );
    case MESA_FORMAT_B4G4R4A4_UNORM:
       return ((c[3] & 0xf0) << 8) | ((c[0] & 0xf0) << 4) | (c[1] & 0xf0) |
 	     (c[2] >> 4);
