@@ -231,6 +231,17 @@ is_kernel_tdfx(int fd)
    return is_tdfx;
 }
 
+/* Number Nine Revolution IV with the DRI2 i128 kernel driver */
+bool
+is_kernel_i128(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_i128 = kernel_driver && strcmp(kernel_driver, "i128") == 0;
+
+   free(kernel_driver);
+   return is_i128;
+}
+
 #if defined(HAVE_LIBDRM)
 int
 loader_open_render_node(const char *name)

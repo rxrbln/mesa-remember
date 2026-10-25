@@ -104,6 +104,11 @@ if with_dri_tdfx
   _dri_drivers += libtdfx
   _dri_link += 'tdfx_dri.so'
 endif
+if with_dri_i128
+  subdir('i128')
+  _dri_drivers += libi128
+  _dri_link += 'i128_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

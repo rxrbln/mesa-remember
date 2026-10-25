@@ -91,6 +91,7 @@ bool is_kernel_sis(int fd);
 bool is_kernel_via(int fd);
 bool is_kernel_savage(int fd);
 bool is_kernel_tdfx(int fd);
+bool is_kernel_i128(int fd);
 
 static const struct {
    int vendor_id;
@@ -123,6 +124,7 @@ static const struct {
    { 0x1106, "unichrome", NULL, -1, is_kernel_via },
    { 0x5333, "savage", NULL, -1, is_kernel_savage },
    { 0x121a, "tdfx", NULL, -1, is_kernel_tdfx },
+   { 0x105d, "i128", NULL, -1, is_kernel_i128 },
 };
 
 #endif /* _PCI_ID_DRIVER_MAP_H_ */
