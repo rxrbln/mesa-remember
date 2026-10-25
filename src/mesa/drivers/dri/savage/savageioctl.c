@@ -40,7 +40,6 @@
 #include "main/state.h"
 #include "main/stencil.h"
 #include "main/fbobject.h"
-#include "util/bitscan.h"
 #include "swrast/swrast.h"
 
 #include "savagecontext.h"
@@ -50,21 +49,7 @@
 #include "savagespan.h"
 
 #define DEPTH_SCALE_16 ((1<<16)-1)
-
-/* The engine converts depth to 24 bits keeping 16 significant bits
- * (truncated), clear like a primitive at the same depth so GL_EQUAL holds.
- * The float math follows savageCalcViewport.
- */
-static GLuint
-savageDepthValue24( GLfloat depth_max, GLclampd depth )
-{
-   const GLfloat z = (1.0f - (GLfloat) depth) * (depth_max / (depth_max + 1.0f));
-   GLuint v = (GLuint) (z * 16777216.0f);
-
-   if (v >= 1u << 16)
-      v &= ~0u << (util_last_bit(v) - 16);
-   return MIN2(v, 0xffffffu);
-}
+#define DEPTH_SCALE_24 ((1<<24)-1)
 
 /* Share of video (plus AGP) memory referenced by one submission */
 #define SAVAGE_BATCH_VRAM_PERCENT	70
@@ -589,8 +574,7 @@ savageDDClear( struct gl_context *ctx, GLbitfield mask )
                wmask = 0xffffffff;
             } else {
                value = imesa->float_depth ? savageEncodeFloat24(z) :
-                  savageDepthValue24(ctx->DrawBuffer->_DepthMaxF,
-                                     ctx->Depth.Clear);
+                  (GLuint) (z * DEPTH_SCALE_24);
                wmask = 0x00ffffff;
             }
          }
