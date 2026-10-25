@@ -892,6 +892,12 @@ static void savageUpdateTex0State_s4( struct gl_context *ctx )
 
    format = tObj->Image[0][t->firstLevel]->_BaseFormat;
 
+   /* GL_BLEND copies the descriptor into unit 1 */
+   image = tObj->Image[0][t->firstLevel];
+   imesa->regs.s4.texDescr.ni.tex0Width  = image->WidthLog2;
+   imesa->regs.s4.texDescr.ni.tex0Height = image->HeightLog2;
+   imesa->regs.s4.texDescr.ni.tex0Fmt = t->hwFormat;
+
    switch (ctx->Texture.FixedFuncUnit[0].EnvMode) {
    case GL_REPLACE:
       imesa->regs.s4.texCtrl[0].ni.clrArg1Invert = GL_FALSE;
@@ -1078,12 +1084,22 @@ static void savageUpdateTex0State_s4( struct gl_context *ctx )
 	imesa->regs.s4.texCtrl[0].ni.dBias = bias & 0x1ff;
     }
 
-    image = tObj->Image[0][t->firstLevel];
     imesa->regs.s4.texDescr.ni.tex0En = GL_TRUE;
-    imesa->regs.s4.texDescr.ni.tex0Width  = image->WidthLog2;
-    imesa->regs.s4.texDescr.ni.tex0Height = image->HeightLog2;
-    imesa->regs.s4.texDescr.ni.tex0Fmt = t->hwFormat;
     imesa->regs.s4.texCtrl[0].ni.dMax = t->lastLevel - t->firstLevel;
+
+    /* Unit 1 samples the same image for GL_BLEND */
+    if (imesa->bTexEn1) {
+	savageRegTexCtrl_s4 *c1 = &imesa->regs.s4.texCtrl[1];
+	const savageRegTexCtrl_s4 *c0 = &imesa->regs.s4.texCtrl[0];
+
+	c1->ui = 0x20f040;
+	c1->ni.filterMode = c0->ni.filterMode;
+	c1->ni.mipmapEnable = c0->ni.mipmapEnable;
+	c1->ni.dBias = c0->ni.dBias;
+	c1->ni.dMax = c0->ni.dMax;
+	c1->ni.uMode = c0->ni.uMode;
+	c1->ni.vMode = c0->ni.vMode;
+    }
 
     if (imesa->regs.s4.texDescr.ni.tex1En)
         imesa->regs.s4.texDescr.ni.texBLoopEn = GL_TRUE;
