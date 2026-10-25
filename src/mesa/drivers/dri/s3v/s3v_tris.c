@@ -505,7 +505,8 @@ static struct {
 #define VERT_X(_v) _v->v.x
 #define VERT_Y(_v) _v->v.y
 #define VERT_Z(_v) _v->v.z
-#define AREA_IS_CCW( a ) (a > 0)
+/* Window coordinates are not flipped, y points up as in swrast */
+#define AREA_IS_CCW( a ) (a < 0)
 #define GET_VERTEX(e) ((s3vVertex *) (vmesa->verts + \
 				      (e * vmesa->vertex_size * sizeof(int))))
 
