@@ -99,6 +99,11 @@ if with_dri_savage
   _dri_drivers += libsavage
   _dri_link += 'savage_dri.so'
 endif
+if with_dri_tdfx
+  subdir('tdfx')
+  _dri_drivers += libtdfx
+  _dri_link += 'tdfx_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

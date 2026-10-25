@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*-
  *
  * Copyright 2000 VA Linux Systems Inc., Fremont, California.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -37,47 +38,15 @@
 #ifndef __TDFX_TEXMAN_H__
 #define __TDFX_TEXMAN_H__
 
+#include "tdfx_context.h"
 
-#include "tdfx_lock.h"
+uint64_t tdfx_tex_level_texels(int log2size, int aspect);
+int64_t tdfx_tex_level_offset(int log2size, int aspect);
 
-
-extern void tdfxTMInit( tdfxContextPtr fxMesa );
-
-extern void tdfxTMClose( tdfxContextPtr fxMesa );
-
-extern void tdfxTMDownloadTexture(tdfxContextPtr fxMesa,
-                                  struct gl_texture_object *tObj);
-
-extern void tdfxTMReloadMipMapLevel( struct gl_context *ctx,
-				     struct gl_texture_object *tObj,
-				     GLint level );
-
-extern void tdfxTMMoveInTM_NoLock( tdfxContextPtr fxMesa,
-                                   struct gl_texture_object *tObj,
-                                   FxU32 targetTMU );
-
-extern void tdfxTMMoveOutTM_NoLock( tdfxContextPtr fxMesa,
-                                    struct gl_texture_object *tObj );
+extern int tdfxTMUploadTexture( tdfxContextPtr fxMesa,
+                                struct gl_texture_object *tObj );
 
 extern void tdfxTMFreeTexture( tdfxContextPtr fxMesa,
 			       struct gl_texture_object *tObj );
-
-extern void tdfxTMRestoreTextures_NoLock( tdfxContextPtr fxMesa );
-
-
-#define tdfxTMMoveInTM( fxMesa, tObj, targetTMU )		\
-   do {								\
-      LOCK_HARDWARE( fxMesa );					\
-      tdfxTMMoveInTM_NoLock( fxMesa, tObj, targetTMU );		\
-      UNLOCK_HARDWARE( fxMesa );				\
-   } while (0)
-
-#define tdfxTMMoveOutTM( fxMesa, tObj )				\
-   do {								\
-      LOCK_HARDWARE( fxMesa );					\
-      tdfxTMMoveOutTM_NoLock( fxMesa, tObj );			\
-      UNLOCK_HARDWARE( fxMesa );				\
-   } while (0)
-
 
 #endif

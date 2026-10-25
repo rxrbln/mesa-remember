@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*-
  *
  * Copyright 2000 VA Linux Systems Inc., Fremont, California.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -38,11 +39,11 @@
 #define __TDFX_SPAN_H__
 
 #include "main/context.h"
-#include "drirenderbuffer.h"
+#include "tdfx_context.h"
 
 extern void tdfxDDInitSpanFuncs( struct gl_context *ctx );
-
-extern void
-tdfxSetSpanFunctions(driRenderbuffer *rb, const struct gl_config *vis);
+extern void tdfxInitRenderbufferFuncs( struct dd_function_table *functions );
+extern struct tdfx_renderbuffer *
+tdfx_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv );
 
 #endif

@@ -1,6 +1,7 @@
 /*
  * GLX Hardware Device Driver for Intel i810
  * Copyright (C) 1999 Keith Whitwell
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -23,22 +24,26 @@
  *
  */
  
+#include <string.h>
+
 #include "main/glheader.h"
 #include "main/mtypes.h"
-#include "main/imports.h"
+#include "tnl/t_context.h"
+#include "util/u_memory.h"
 #include "main/macros.h"
 #include "main/colormac.h"
 
 #include "tdfx_context.h"
+#include "tdfx_regs.h"
 #include "tdfx_vb.h"
 #include "tdfx_render.h"
+#include "tdfx_tris.h"
 
 static void copy_pv( struct gl_context *ctx, GLuint edst, GLuint esrc )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT( ctx );
-   tdfxVertex *dst = fxMesa->verts + edst;
-   tdfxVertex *src = fxMesa->verts + esrc;
-   *(GLuint *)&dst->color = *(GLuint *)&src->color;
+
+   TDFX_VERTEX(fxMesa, edst)->argb = TDFX_VERTEX(fxMesa, esrc)->argb;
 }
 
 static struct {
@@ -46,13 +51,13 @@ static struct {
    tnl_interp_func		interp;
    tnl_copy_pv_func	        copy_pv;
    GLboolean           (*check_tex_sizes)( struct gl_context *ctx );
-   GLuint               vertex_format;
+   struct tdfx_vertex_format fmt;
 } setup_tab[TDFX_MAX_SETUP];
 
 
-
-
 #define GET_COLOR(ptr, idx) ((ptr)->data[idx])
+
+#define INTERP_F( t, dst, out, in ) dst = LINTERP( t, out, in )
 
 
 static void interp_extras( struct gl_context *ctx,
@@ -61,8 +66,6 @@ static void interp_extras( struct gl_context *ctx,
 			   GLboolean force_boundary )
 {
    struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
-
-   /*fprintf(stderr, "%s\n", __FUNCTION__);*/
 
    if (VB->BackfaceColorPtr) {
       INTERP_4F( t,
@@ -92,15 +95,13 @@ static void copy_pv_extras( struct gl_context *ctx, GLuint dst, GLuint src )
 }
 
 
-
 #define IND (TDFX_XYZ_BIT|TDFX_RGBA_BIT)
-#define TAG(x) x##_wg
+#define TAG(x) x##_g
 #include "tdfx_vbtmp.h"
 
-/* Special for tdfx: fog requires w
- */
+/* fog needs w */
 #define IND (TDFX_XYZ_BIT|TDFX_RGBA_BIT|TDFX_W_BIT)
-#define TAG(x) x##_wg_fog
+#define TAG(x) x##_wg
 #include "tdfx_vbtmp.h"
 
 #define IND (TDFX_XYZ_BIT|TDFX_RGBA_BIT|TDFX_W_BIT|TDFX_TEX0_BIT)
@@ -120,28 +121,6 @@ static void copy_pv_extras( struct gl_context *ctx, GLuint dst, GLuint src )
 #define TAG(x) x##_wgpt0t1
 #include "tdfx_vbtmp.h"
 
-#define IND (TDFX_RGBA_BIT)
-#define TAG(x) x##_g
-#include "tdfx_vbtmp.h"
-
-#define IND (TDFX_TEX0_BIT)
-#define TAG(x) x##_t0
-#include "tdfx_vbtmp.h"
-
-#define IND (TDFX_TEX0_BIT|TDFX_TEX1_BIT)
-#define TAG(x) x##_t0t1
-#include "tdfx_vbtmp.h"
-
-#define IND (TDFX_RGBA_BIT|TDFX_TEX0_BIT)
-#define TAG(x) x##_gt0
-#include "tdfx_vbtmp.h"
-
-#define IND (TDFX_RGBA_BIT|TDFX_TEX0_BIT|TDFX_TEX1_BIT)
-#define TAG(x) x##_gt0t1
-#include "tdfx_vbtmp.h"
-
-
-/* fogc { */
 #define IND (TDFX_XYZ_BIT|TDFX_RGBA_BIT|TDFX_W_BIT|TDFX_FOGC_BIT)
 #define TAG(x) x##_wgf
 #include "tdfx_vbtmp.h"
@@ -162,25 +141,17 @@ static void copy_pv_extras( struct gl_context *ctx, GLuint dst, GLuint src )
              TDFX_PTEX_BIT|TDFX_FOGC_BIT)
 #define TAG(x) x##_wgpt0t1f
 #include "tdfx_vbtmp.h"
-/* fogc } */
 
 
 static void init_setup_tab( void )
 {
+   init_g();
    init_wg();
-   init_wg_fog();
    init_wgt0();
    init_wgt0t1();
    init_wgpt0();
    init_wgpt0t1();
 
-   init_g();
-   init_t0();
-   init_t0t1();
-   init_gt0();
-   init_gt0t1();
-
-   /* fogcoord */
    init_wgf();
    init_wgt0f();
    init_wgt0t1f();
@@ -191,17 +162,27 @@ static void init_setup_tab( void )
 
 void tdfxPrintSetupFlags(char *msg, GLuint flags )
 {
-   fprintf(stderr, "%s(%x): %s%s%s%s%s%s\n",
+   fprintf(stderr, "%s(%x): %s%s%s%s%s%s%s\n",
 	   msg,
 	   (int)flags,
-	   (flags & TDFX_XYZ_BIT)     ? " xyz," : "", 
-	   (flags & TDFX_W_BIT)     ? " w," : "", 
+	   (flags & TDFX_XYZ_BIT)     ? " xyz," : "",
+	   (flags & TDFX_W_BIT)     ? " w," : "",
 	   (flags & TDFX_RGBA_BIT)     ? " rgba," : "",
 	   (flags & TDFX_TEX0_BIT)     ? " tex-0," : "",
 	   (flags & TDFX_TEX1_BIT)     ? " tex-1," : "",
+	   (flags & TDFX_PTEX_BIT)     ? " ptex," : "",
 	   (flags & TDFX_FOGC_BIT)     ? " fogc," : "");
 }
 
+
+/* Rebuilds the vertices on a change of the vertex format */
+static void tdfxSetVertexFormat( tdfxContextPtr fxMesa, GLuint ind )
+{
+   if (memcmp(&fxMesa->vtx, &setup_tab[ind].fmt, sizeof(fxMesa->vtx))) {
+      fxMesa->vtx = setup_tab[ind].fmt;
+      fxMesa->SetupNewInputs = ~0;
+   }
+}
 
 
 void tdfxCheckTexSizes( struct gl_context *ctx )
@@ -210,25 +191,14 @@ void tdfxCheckTexSizes( struct gl_context *ctx )
    tdfxContextPtr fxMesa = TDFX_CONTEXT( ctx );
 
    if (!setup_tab[fxMesa->SetupIndex].check_tex_sizes(ctx)) {
-      GLuint ind = fxMesa->SetupIndex |= (TDFX_PTEX_BIT|TDFX_RGBA_BIT);
+      /* projective texture coordinates need the q parameters */
+      fxMesa->SetupIndex |= TDFX_PTEX_BIT;
+      tdfxSetVertexFormat(fxMesa, fxMesa->SetupIndex);
 
-      /* Tdfx handles projective textures nicely; just have to change
-       * up to the new vertex format.
-       */
-      if (setup_tab[ind].vertex_format != fxMesa->vertexFormat) {
-	 FLUSH_BATCH(fxMesa);
-	 fxMesa->dirty |= TDFX_UPLOAD_VERTEX_LAYOUT;      
-	 fxMesa->vertexFormat = setup_tab[ind].vertex_format;
-
-	 /* This is required as we have just changed the vertex
-	  * format, so the interp and copy routines must also change.
-	  * In the unfilled and twosided cases we are using the
-	  * swrast_setup ones anyway, so leave them in place.
-	  */
-	 if (!(ctx->_TriangleCaps & (DD_TRI_LIGHT_TWOSIDE|DD_TRI_UNFILLED))) {
-	    tnl->Driver.Render.Interp = setup_tab[fxMesa->SetupIndex].interp;
-	    tnl->Driver.Render.CopyPV = setup_tab[fxMesa->SetupIndex].copy_pv;
-	 }
+      /* The unfilled and twosided cases keep the swrast_setup ones */
+      if (!tdfxNeedExtraVertexState(ctx)) {
+	 tnl->Driver.Render.Interp = setup_tab[fxMesa->SetupIndex].interp;
+	 tnl->Driver.Render.CopyPV = setup_tab[fxMesa->SetupIndex].copy_pv;
       }
    }
 }
@@ -238,40 +208,13 @@ void tdfxBuildVertices( struct gl_context *ctx, GLuint start, GLuint end,
 			GLuint newinputs )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT( ctx );
-   tdfxVertex *v = fxMesa->verts + start;
 
    newinputs |= fxMesa->SetupNewInputs;
    fxMesa->SetupNewInputs = 0;
 
-   if (!newinputs)
-      return;
-
-   if (newinputs & VERT_BIT_POS) {
-      setup_tab[fxMesa->SetupIndex].emit( ctx, start, end, v );
-   } else {
-      GLuint ind = 0;
-
-      if (newinputs & VERT_BIT_COLOR0)
-	 ind |= TDFX_RGBA_BIT;
-
-      if (newinputs & VERT_BIT_FOG)
-	 ind |= TDFX_FOGC_BIT;
-      
-      if (newinputs & VERT_BIT_TEX0)
-	 ind |= TDFX_TEX0_BIT;
-
-      if (newinputs & VERT_BIT_TEX1)
-	 ind |= TDFX_TEX0_BIT|TDFX_TEX1_BIT;
-
-      if (fxMesa->SetupIndex & TDFX_PTEX_BIT)
-	 ind = ~0;
-
-      ind &= fxMesa->SetupIndex;
-
-      if (ind) {
-	 setup_tab[ind].emit( ctx, start, end, v );
-      }
-   }
+   if (newinputs)
+      setup_tab[fxMesa->SetupIndex].emit( ctx, start, end,
+					  TDFX_VERTEX(fxMesa, start) );
 }
 
 
@@ -284,27 +227,26 @@ void tdfxChooseVertexState( struct gl_context *ctx )
    fxMesa->tmu_source[0] = 0;
    fxMesa->tmu_source[1] = 1;
 
-   if (ctx->Texture._EnabledUnits & 0x2) {
-      if (ctx->Texture._EnabledUnits & 0x1) {
+   if (ctx->Texture._EnabledCoordUnits & 0x2) {
+      if (ctx->Texture._EnabledCoordUnits & 0x1) {
          ind |= TDFX_TEX1_BIT;
       }
       ind |= TDFX_W_BIT|TDFX_TEX0_BIT;
       fxMesa->tmu_source[0] = 1;
       fxMesa->tmu_source[1] = 0;
-   } else if (ctx->Texture._EnabledUnits & 0x1) {
-      /* unit 0 enabled */
+   } else if (ctx->Texture._EnabledCoordUnits & 0x1) {
       ind |= TDFX_W_BIT|TDFX_TEX0_BIT;
-   } else if (fxMesa->Fog.Mode != GR_FOG_DISABLE) {
+   } else if (ctx->Fog.Enabled) {
       ind |= TDFX_W_BIT;
    }
 
-   if (fxMesa->Fog.Mode == GR_FOG_WITH_TABLE_ON_FOGCOORD_EXT) {
-      ind |= TDFX_FOGC_BIT;
-   }
+   if (ctx->Fog.Enabled &&
+       ctx->Fog.FogCoordinateSource == GL_FOG_COORDINATE_EXT)
+      ind |= TDFX_W_BIT|TDFX_FOGC_BIT;
 
    fxMesa->SetupIndex = ind;
 
-   if (ctx->_TriangleCaps & (DD_TRI_LIGHT_TWOSIDE|DD_TRI_UNFILLED)) {
+   if (tdfxNeedExtraVertexState(ctx)) {
       tnl->Driver.Render.Interp = interp_extras;
       tnl->Driver.Render.CopyPV = copy_pv_extras;
    } else {
@@ -312,11 +254,7 @@ void tdfxChooseVertexState( struct gl_context *ctx )
       tnl->Driver.Render.CopyPV = setup_tab[ind].copy_pv;
    }
 
-   if (setup_tab[ind].vertex_format != fxMesa->vertexFormat) {
-      FLUSH_BATCH(fxMesa);
-      fxMesa->dirty |= TDFX_UPLOAD_VERTEX_LAYOUT;      
-      fxMesa->vertexFormat = setup_tab[ind].vertex_format;
-   }
+   tdfxSetVertexFormat(fxMesa, ind);
 }
 
 
@@ -331,9 +269,9 @@ void tdfxInitVB( struct gl_context *ctx )
       firsttime = 0;
    }
 
-   fxMesa->verts = _mesa_align_malloc(size * sizeof(tdfxVertex), 32);
-   fxMesa->vertexFormat = TDFX_LAYOUT_TINY;
+   fxMesa->verts = align_malloc(size * TDFX_VTX_MAX_DW * sizeof(GLuint), 32);
    fxMesa->SetupIndex = TDFX_XYZ_BIT|TDFX_RGBA_BIT;
+   fxMesa->vtx = setup_tab[fxMesa->SetupIndex].fmt;
 }
 
 
@@ -341,7 +279,7 @@ void tdfxFreeVB( struct gl_context *ctx )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
    if (fxMesa->verts) {
-      _mesa_align_free(fxMesa->verts);
+      align_free(fxMesa->verts);
       fxMesa->verts = 0;
    }
 }

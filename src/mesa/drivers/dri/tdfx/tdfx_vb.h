@@ -1,6 +1,7 @@
 /*
  * GLX Hardware Device Driver for Intel tdfx
  * Copyright (C) 1999 Keith Whitwell
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -42,15 +43,11 @@
 #define TDFX_MAX_SETUP      0x80
 
 #define _TDFX_NEW_RASTERSETUP (_NEW_TEXTURE |			\
-			       _DD_NEW_SEPARATE_SPECULAR |	\
-			       _DD_NEW_TRI_UNFILLED |		\
-			       _DD_NEW_TRI_LIGHT_TWOSIDE |	\
+			       _NEW_LIGHT |			\
+			       _NEW_POLYGON |			\
 			       _NEW_FOG)
 
 
-extern void tdfxValidateBuildProjVerts(struct gl_context *ctx,
-				       GLuint start, GLuint count,
-				       GLuint newinputs );
 
 extern void tdfxPrintSetupFlags(char *msg, GLuint flags );
 

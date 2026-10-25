@@ -184,7 +184,7 @@ if dri_drivers.contains('auto')
   if system_has_kms_drm
     # TODO: PPC, Sparc
     if ['x86', 'x86_64'].contains(host_machine.cpu_family())
-      dri_drivers = ['i915', 'i965', 'r100', 'r200', 'nouveau', 'mga', 'glint', 'mach64', 's3virge', 'i810', 'r128', 'sis', 'unichrome', 'savage']
+      dri_drivers = ['i915', 'i965', 'r100', 'r200', 'nouveau', 'mga', 'glint', 'mach64', 's3virge', 'i810', 'r128', 'sis', 'unichrome', 'savage', 'tdfx']
     elif ['arm', 'aarch64'].contains(host_machine.cpu_family())
       dri_drivers = []
     elif ['mips', 'mips64', 'riscv32', 'riscv64'].contains(host_machine.cpu_family())
@@ -217,6 +217,7 @@ with_dri_r128 = dri_drivers.contains('r128')
 with_dri_sis = dri_drivers.contains('sis')
 with_dri_unichrome = dri_drivers.contains('unichrome')
 with_dri_savage = dri_drivers.contains('savage')
+with_dri_tdfx = dri_drivers.contains('tdfx')
 
 with_dri = dri_drivers.length() != 0
 

@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*-
  *
  * Copyright 2000 VA Linux Systems Inc., Fremont, California.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -50,11 +51,13 @@ extern void tdfxUpdateClipping( struct gl_context *ctx );
 
 
 extern void tdfxFallback( struct gl_context *ctx, GLuint bit, GLboolean mode );
-#define FALLBACK( rmesa, bit, mode ) tdfxFallback( rmesa->glCtx, bit, mode )
+#define FALLBACK( rmesa, bit, mode ) tdfxFallback( &(rmesa)->glCtx, bit, mode )
 
 extern void tdfxUpdateCull( struct gl_context *ctx );
 extern void tdfxUpdateStipple( struct gl_context *ctx );
 extern void tdfxUpdateViewport( struct gl_context *ctx );
+extern void tdfxUpdateDrawBuffer( struct gl_context *ctx );
+extern void tdfxUpdateFbzMode( struct gl_context *ctx );
 
 
 #endif

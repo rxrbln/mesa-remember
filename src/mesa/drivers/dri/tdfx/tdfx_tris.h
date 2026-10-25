@@ -1,6 +1,7 @@
 /* -*- mode: c; c-basic-offset: 3 -*-
  *
  * Copyright 2000 VA Linux Systems Inc., Fremont, California.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -36,6 +37,8 @@
 #include "main/mtypes.h"
 
 extern void tdfxDDInitTriFuncs( struct gl_context *ctx );
+extern GLuint tdfxTriangleCaps( const struct gl_context *ctx );
+extern GLboolean tdfxNeedExtraVertexState( const struct gl_context *ctx );
 
 
 #endif

@@ -220,6 +220,17 @@ is_kernel_savage(int fd)
    return is_savage;
 }
 
+/* 3dfx Voodoo3/Banshee/VSA-100 with the DRI2 tdfx kernel driver */
+bool
+is_kernel_tdfx(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_tdfx = kernel_driver && strcmp(kernel_driver, "tdfx") == 0;
+
+   free(kernel_driver);
+   return is_tdfx;
+}
+
 #if defined(HAVE_LIBDRM)
 int
 loader_open_render_node(const char *name)
