@@ -343,6 +343,12 @@ r128_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
        !screen->dri2.loader->getBuffersWithFormat)
       return;
 
+   /* The server fills a fake front from the real front, pending front
+    * rendering has to reach the real front first
+    */
+   if (rmesa->front_buffer_dirty)
+      rmesa->glCtx.Driver.Flush( &rmesa->glCtx, 0 );
+
    FLUSH_BATCH( rmesa );
 
    if (rfb->color_rb[0] &&
