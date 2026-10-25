@@ -349,14 +349,14 @@ tdfxCreateBuffer( __DRIscreen *driScrnPriv,
 
    /* The aux buffer is allocated by the driver with the color pitch */
    if (mesaVis->depthBits == 24 && mesaVis->stencilBits == 8) {
-      tfb->depth_rb = tdfx_create_renderbuffer( MESA_FORMAT_S8_UINT_Z24_UNORM,
+      tfb->depth_rb = tdfx_create_renderbuffer( MESA_FORMAT_Z24_UNORM_S8_UINT,
 						driDrawPriv );
       _mesa_attach_and_own_rb( &tfb->base, BUFFER_DEPTH,
 			       &tfb->depth_rb->base.Base );
       _mesa_attach_and_reference_rb( &tfb->base, BUFFER_STENCIL,
 				     &tfb->depth_rb->base.Base );
    } else if (mesaVis->depthBits == 24) {
-      tfb->depth_rb = tdfx_create_renderbuffer( MESA_FORMAT_X8_UINT_Z24_UNORM,
+      tfb->depth_rb = tdfx_create_renderbuffer( MESA_FORMAT_Z24_UNORM_X8_UINT,
 						driDrawPriv );
       _mesa_attach_and_own_rb( &tfb->base, BUFFER_DEPTH,
 			       &tfb->depth_rb->base.Base );
