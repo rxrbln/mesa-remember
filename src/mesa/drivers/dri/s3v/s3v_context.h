@@ -100,6 +100,7 @@ typedef struct s3v_texture_object {
    GLuint width, height;	/* of the stored level, for the coordinates */
    GLuint cmd;			/* S3VIRGE_CMD_TEX_* | FILTER | TEX_WRAP */
    GLuint border_color;
+   GLboolean repeat;		/* the padding repeats the image */
    GLboolean fallback;		/* sampler state not expressible */
    GLboolean dirty;		/* system images changed */
 } s3vTextureObject, *s3vTextureObjectPtr;

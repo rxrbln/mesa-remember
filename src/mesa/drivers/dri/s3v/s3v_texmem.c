@@ -19,33 +19,58 @@
 #include "s3v_swap.h"
 #include "s3v_tex.h"
 
-/* Copy the stored level from the system memory image into the buffer */
-static void
-s3vUploadLevel( s3vContextPtr vmesa, s3vTextureObjectPtr t, GLubyte *map )
+/**
+ * Copy a level image into its 2^level square of pitch bytes per row.  The
+ * padding repeats the image when wrapping and the edge texels otherwise.
+ */
+static GLboolean
+s3vUploadLevel( s3vContextPtr vmesa, struct gl_texture_image *texImage,
+		GLubyte *dst, GLuint level, GLuint pitch, GLboolean repeat )
 {
    struct gl_context *ctx = &vmesa->glCtx;
-   struct gl_texture_image *texImage = t->base.Image[0][t->firstLevel];
    const unsigned swap = vmesa->s3vScreen->aperture_swap;
-   GLint srcStride, row, rowBytes;
-   unsigned elem;
-   GLubyte *src;
+   const GLuint w = texImage->Width, h = texImage->Height;
+   const GLuint size = 1u << level;
+   GLuint bytes, elem, x, y, sy, staged = ~0u;
+   GLubyte *src, *row = NULL, *buf = NULL;
+   GLint srcStride;
 
-   rowBytes = _mesa_format_row_stride( texImage->TexFormat, texImage->Width );
+   bytes = _mesa_get_format_bytes( texImage->TexFormat );
    elem = s3v_format_elem_size( texImage->TexFormat );
 
-   ctx->Driver.MapTextureImage( ctx, texImage, 0, 0, 0,
-				texImage->Width, texImage->Height,
-				GL_MAP_READ_BIT, &src, &srcStride );
-   if (!src)
-      return;
+   if (w < size) {
+      buf = malloc( pitch );
+      if (!buf)
+	 return GL_FALSE;
+   }
 
-   /* Rows start at multiples of 8 bytes, the swap units stay inside */
-   for ( row = 0 ; row < (GLint) texImage->Height ; row++ ) {
-      s3v_copy_swapped( map + row * t->pitch, src, rowBytes, elem, swap );
-      src += srcStride;
+   ctx->Driver.MapTextureImage( ctx, texImage, 0, 0, 0, w, h,
+				GL_MAP_READ_BIT, &src, &srcStride );
+   if (!src) {
+      free( buf );
+      return GL_FALSE;
+   }
+
+   /* Whole rows of multiples of 8 bytes, the swap units stay inside */
+   for ( y = 0 ; y < size ; y++ ) {
+      sy = repeat ? y % h : MIN2( y, h - 1 );
+      if (sy != staged) {
+	 row = src + sy * srcStride;
+	 if (buf) {
+	    memcpy( buf, row, w * bytes );
+	    for ( x = w ; x < size ; x++ )
+	       memcpy( buf + x * bytes, buf + (repeat ? x % w : w - 1) * bytes,
+		       bytes );
+	    row = buf;
+	 }
+	 staged = sy;
+      }
+      s3v_copy_swapped( dst + y * pitch, row, pitch, elem, swap );
    }
 
    ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
+   free( buf );
+   return GL_TRUE;
 }
 
 static GLuint
@@ -95,8 +120,9 @@ s3vSetupTexture( s3vContextPtr vmesa, s3vTextureObjectPtr t,
 		 const struct gl_sampler_object *samp )
 {
    struct gl_texture_object *tObj = &t->base;
-   const struct gl_texture_image *img = tObj->Image[0][tObj->Attrib.BaseLevel];
+   struct gl_texture_image *img = tObj->Image[0][tObj->Attrib.BaseLevel];
    GLuint bytes, colbits, level, pitch;
+   GLboolean repeat, padded;
    GLubyte *map;
 
    if (!img || !img->Width || !img->Height || img->Border)
@@ -117,13 +143,16 @@ s3vSetupTexture( s3vContextPtr vmesa, s3vTextureObjectPtr t,
 
    s3vSetTexSampler( t, samp );
 
-   /* Repeating a padded image would show the padding */
-   if (t->fallback || ((t->cmd & S3VIRGE_CMD_TEX_WRAP) &&
-		       (img->Width != 1u << level || img->Height != 1u << level)))
+   /* The hardware wraps at the square, the padding repeats the image */
+   repeat = !!(t->cmd & S3VIRGE_CMD_TEX_WRAP);
+   if (t->fallback || (repeat && (!util_is_power_of_two_nonzero( img->Width ) ||
+				  !util_is_power_of_two_nonzero( img->Height ))))
       return GL_FALSE;
 
+   padded = img->Width != 1u << level || img->Height != 1u << level;
    if (t->firstLevel != tObj->Attrib.BaseLevel || t->level != level ||
-       t->pitch != pitch || t->width != img->Width || t->height != img->Height)
+       t->pitch != pitch || t->width != img->Width ||
+       t->height != img->Height || (padded && t->repeat != repeat))
       t->dirty = GL_TRUE;
 
    t->firstLevel = tObj->Attrib.BaseLevel;
@@ -131,6 +160,7 @@ s3vSetupTexture( s3vContextPtr vmesa, s3vTextureObjectPtr t,
    t->pitch = pitch;
    t->width = img->Width;
    t->height = img->Height;
+   t->repeat = repeat;
    t->totalSize = pitch << level;
    t->cmd = (t->cmd & (S3VIRGE_CMD_FILTER_MASK | S3VIRGE_CMD_TEX_WRAP)) |
 	    colbits | (level << S3VIRGE_CMD_MIP_LEVEL_SHIFT);
@@ -161,7 +191,8 @@ s3vSetupTexture( s3vContextPtr vmesa, s3vTextureObjectPtr t,
       fprintf(stderr, "%s: %ux%u in 2^%u square, %u bytes\n", __func__,
 	      img->Width, img->Height, level, t->totalSize);
 
-   s3vUploadLevel( vmesa, t, map );
+   if (!s3vUploadLevel( vmesa, img, map, level, pitch, repeat ))
+      return GL_FALSE;
    t->dirty = GL_FALSE;
    return GL_TRUE;
 }
