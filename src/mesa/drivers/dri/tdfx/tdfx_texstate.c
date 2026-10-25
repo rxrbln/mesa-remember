@@ -709,18 +709,34 @@ unitLodBias( struct gl_context *ctx, GLuint unit )
  */
 static void
 setupTMU( tdfxContextPtr fxMesa, GLuint tmu, struct gl_texture_object *tObj,
-	  GLfloat bias, GLuint combine, GLuint cm )
+	  GLuint unit, GLuint combine, GLuint cm )
 {
+   struct gl_context *ctx = &fxMesa->glCtx;
+   const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, unit);
    struct tdfx_hw_state *hw = &fxMesa->hw;
    const tdfxTexInfo *ti = TDFX_TEXTURE_DATA(tObj);
    const GLboolean tBig = ti->largeLog2 > 8;
    const GLint top = tBig ? 11 : 8;
    const GLint largeLod = top - ti->largeLog2;
    const GLint smallLod = ti->mipmap ? top - ti->smallLog2 : largeLod;
-   const GLint lodBias = lroundf(CLAMP(bias, -8.0f, 7.75f) * 4.0f);
+   const GLint lodBias = lroundf(CLAMP(unitLodBias(ctx, unit), -8.0f, 7.75f) *
+				 4.0f);
+   GLint lodMin = largeLod << SST_LOD_FRACBITS;
+   GLint lodMax = smallLod << SST_LOD_FRACBITS;
    GLuint lod;
 
-   lod = SST_TLOD_MINMAX_INT(largeLod, smallLod) | ti->lod |
+   /* GL_TEXTURE_MIN/MAX_LOD clamp lambda inside the uploaded levels */
+   if (ti->mipmap) {
+      const GLint lo = lodMin, hi = lodMax;
+
+      lodMin = CLAMP(lo + lroundf(CLAMP(samp->Attrib.MinLod, 0.0f, 16.0f) * 4.0f),
+		     lo, hi);
+      lodMax = CLAMP(lo + lroundf(CLAMP(samp->Attrib.MaxLod, 0.0f, 16.0f) * 4.0f),
+		     lodMin, hi);
+   }
+
+   lod = ((GLuint) lodMin << SST_LODMIN_SHIFT) |
+	 ((GLuint) lodMax << SST_LODMAX_SHIFT) | ti->lod |
 	 (((GLuint) lodBias & 0x3f) << SST_LODBIAS_SHIFT) |
 	 ((GLuint) abs(ti->aspect) << SST_LOD_ASPECT_SHIFT) |
 	 (ti->aspect > 0 ? SST_LOD_S_IS_WIDER : 0) |
@@ -818,7 +834,7 @@ static GLboolean setupTextureSingleTMU( struct gl_context *ctx, GLuint unit )
 	 tdfx_hw_set(&fxMesa->hw, TDFX_R_COLOR1, envColor(texUnit));
    }
 
-   setupTMU(fxMesa, 0, tObj, unitLodBias(ctx, unit), combine, cm);
+   setupTMU(fxMesa, 0, tObj, unit, combine, cm);
    if (fxMesa->hw.num_tmus > 1)
       idleTMU(fxMesa, 1);
    tdfx_hw_set(&fxMesa->hw, TDFX_R_FBZCOLORPATH,
@@ -867,8 +883,8 @@ static GLboolean setupTextureDoubleTMU( struct gl_context *ctx )
 	 return GL_FALSE;
    }
 
-   setupTMU(fxMesa, 0, tObj1, unitLodBias(ctx, 1), combine0, cm0);
-   setupTMU(fxMesa, 1, tObj0, unitLodBias(ctx, 0), combine1, cm1);
+   setupTMU(fxMesa, 0, tObj1, 1, combine0, cm0);
+   setupTMU(fxMesa, 1, tObj0, 0, combine1, cm1);
    tdfx_hw_set(&fxMesa->hw, TDFX_R_FBZCOLORPATH,
 	       fbzColorPath | SST_PARMADJUST);
 
