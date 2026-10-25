@@ -170,40 +170,47 @@ static inline void savage_draw_line (savageContextPtr imesa,
    const GLfloat width = CLAMP(imesa->glCtx.Line.Width,
                                imesa->glCtx.Const.MinLineWidth,
                                imesa->glCtx.Const.MaxLineWidth);
+   savageVertexPtr a = v0, b = v1;
    GLfloat dx, dy, ix, iy;
    GLuint j;
 
-   dx = v0->v.x - v1->v.x;
-   dy = v0->v.y - v1->v.y;
+   /* Both triangles end with the provoking vertex b for flat shading */
+   if (imesa->glCtx.Light.ProvokingVertex == GL_FIRST_VERTEX_CONVENTION) {
+      a = v1;
+      b = v0;
+   }
+
+   dx = a->v.x - b->v.x;
+   dy = a->v.y - b->v.y;
 
    ix = width * .5; iy = 0;
    if (dx * dx > dy * dy) {
       iy = ix; ix = 0;
    }
 
-   *(float *)&vb[0] = v0->v.x - ix;
-   *(float *)&vb[1] = v0->v.y - iy;
-   EMIT_VERT (j, vb, vertsize, 2, v0);
+   *(float *)&vb[0] = a->v.x - ix;
+   *(float *)&vb[1] = a->v.y - iy;
+   EMIT_VERT (j, vb, vertsize, 2, a);
 
-   *(float *)&vb[0] = v1->v.x + ix;
-   *(float *)&vb[1] = v1->v.y + iy;
-   EMIT_VERT (j, vb, vertsize, 2, v1);
+   *(float *)&vb[0] = a->v.x + ix;
+   *(float *)&vb[1] = a->v.y + iy;
+   EMIT_VERT (j, vb, vertsize, 2, a);
 
-   *(float *)&vb[0] = v0->v.x + ix;
-   *(float *)&vb[1] = v0->v.y + iy;
-   EMIT_VERT (j, vb, vertsize, 2, v0);
+   *(float *)&vb[0] = b->v.x + ix;
+   *(float *)&vb[1] = b->v.y + iy;
+   EMIT_VERT (j, vb, vertsize, 2, b);
 
-   *(float *)&vb[0] = v0->v.x - ix;
-   *(float *)&vb[1] = v0->v.y - iy;
-   EMIT_VERT (j, vb, vertsize, 2, v0);
+   *(float *)&vb[0] = a->v.x - ix;
+   *(float *)&vb[1] = a->v.y - iy;
+   EMIT_VERT (j, vb, vertsize, 2, a);
 
-   *(float *)&vb[0] = v1->v.x - ix;
-   *(float *)&vb[1] = v1->v.y - iy;
-   EMIT_VERT (j, vb, vertsize, 2, v1);
+   *(float *)&vb[0] = b->v.x + ix;
+   *(float *)&vb[1] = b->v.y + iy;
+   EMIT_VERT (j, vb, vertsize, 2, b);
 
-   *(float *)&vb[0] = v1->v.x + ix;
-   *(float *)&vb[1] = v1->v.y + iy;
-   EMIT_VERT (j, vb, vertsize, 2, v1);
+   *(float *)&vb[0] = b->v.x - ix;
+   *(float *)&vb[1] = b->v.y - iy;
+   EMIT_VERT (j, vb, vertsize, 2, b);
 } 
 
 /* Fallback drawing functions for the ptex hack. Code duplication
@@ -242,43 +249,50 @@ static inline void savage_ptex_line (savageContextPtr imesa,
    const GLfloat width = CLAMP(imesa->glCtx.Line.Width,
                                imesa->glCtx.Const.MinLineWidth,
                                imesa->glCtx.Const.MaxLineWidth);
+   savageVertexPtr a = v0, b = v1;
    GLfloat dx, dy, ix, iy;
    savageVertex tmp0 = { 0 }, tmp1 = { 0 };
    GLuint j;
 
-   PTEX_VERTEX (j, tmp0, vertsize, 2, v0);
-   PTEX_VERTEX (j, tmp1, vertsize, 2, v1);
+   /* Both triangles end with the provoking vertex b for flat shading */
+   if (imesa->glCtx.Light.ProvokingVertex == GL_FIRST_VERTEX_CONVENTION) {
+      a = v1;
+      b = v0;
+   }
 
-   dx = v0->v.x - v1->v.x;
-   dy = v0->v.y - v1->v.y;
+   PTEX_VERTEX (j, tmp0, vertsize, 2, a);
+   PTEX_VERTEX (j, tmp1, vertsize, 2, b);
+
+   dx = a->v.x - b->v.x;
+   dy = a->v.y - b->v.y;
 
    ix = width * .5; iy = 0;
    if (dx * dx > dy * dy) {
       iy = ix; ix = 0;
    }
 
-   *(float *)&vb[0] = v0->v.x - ix;
-   *(float *)&vb[1] = v0->v.y - iy;
+   *(float *)&vb[0] = a->v.x - ix;
+   *(float *)&vb[1] = a->v.y - iy;
    EMIT_VERT (j, vb, vertsize, 2, &tmp0);
 
-   *(float *)&vb[0] = v1->v.x + ix;
-   *(float *)&vb[1] = v1->v.y + iy;
+   *(float *)&vb[0] = a->v.x + ix;
+   *(float *)&vb[1] = a->v.y + iy;
+   EMIT_VERT (j, vb, vertsize, 2, &tmp0);
+
+   *(float *)&vb[0] = b->v.x + ix;
+   *(float *)&vb[1] = b->v.y + iy;
    EMIT_VERT (j, vb, vertsize, 2, &tmp1);
 
-   *(float *)&vb[0] = v0->v.x + ix;
-   *(float *)&vb[1] = v0->v.y + iy;
+   *(float *)&vb[0] = a->v.x - ix;
+   *(float *)&vb[1] = a->v.y - iy;
    EMIT_VERT (j, vb, vertsize, 2, &tmp0);
 
-   *(float *)&vb[0] = v0->v.x - ix;
-   *(float *)&vb[1] = v0->v.y - iy;
-   EMIT_VERT (j, vb, vertsize, 2, &tmp0);
-
-   *(float *)&vb[0] = v1->v.x - ix;
-   *(float *)&vb[1] = v1->v.y - iy;
+   *(float *)&vb[0] = b->v.x + ix;
+   *(float *)&vb[1] = b->v.y + iy;
    EMIT_VERT (j, vb, vertsize, 2, &tmp1);
 
-   *(float *)&vb[0] = v1->v.x + ix;
-   *(float *)&vb[1] = v1->v.y + iy;
+   *(float *)&vb[0] = b->v.x - ix;
+   *(float *)&vb[1] = b->v.y - iy;
    EMIT_VERT (j, vb, vertsize, 2, &tmp1);
 } 
 
