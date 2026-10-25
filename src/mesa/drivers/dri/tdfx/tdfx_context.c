@@ -165,6 +165,8 @@ GLboolean tdfxCreateContext( gl_api api,
                          !getenv("FX_EMULATE_SINGLE_TMU");
 
    ctx->Const.MaxTextureSize = TDFX_IS_NAPALM( fxMesa ) ? 2048 : 256;
+   /* 3D textures are rendered by swrast from system memory */
+   ctx->Const.Max3DTextureLevels = 9;
    ctx->Const.MaxTextureUnits = fxMesa->haveTwoTMUs ? 2 : 1;
    ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits =
       ctx->Const.MaxTextureUnits;
