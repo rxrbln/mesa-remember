@@ -532,6 +532,40 @@ savageChooseTextureFormat( struct gl_context *ctx, GLenum target,
    }
 }
 
+static GLboolean savageIsMipmapFilter( GLenum filter )
+{
+   return filter != GL_NEAREST && filter != GL_LINEAR;
+}
+
+/* There are no LOD clamp registers: integer LOD clamps select the stored
+ * levels, the hardware computes the LOD relative to the first one.
+ */
+GLboolean savageTexLevels( const struct gl_texture_object *tObj,
+			   const struct gl_sampler_object *samp,
+			   GLint *first, GLint *last )
+{
+   GLint firstLevel = tObj->Attrib.BaseLevel, lastLevel = firstLevel;
+
+   if (!tObj->Image[0][firstLevel])
+      return GL_FALSE;
+
+   if (savageIsMipmapFilter(samp->Attrib.MinFilter)) {
+      firstLevel += MAX2((GLint) samp->Attrib.MinLod, 0);
+      firstLevel = MIN2(firstLevel, tObj->Attrib.MaxLevel);
+      if (!tObj->Image[0][firstLevel])
+	 firstLevel = tObj->Attrib.BaseLevel;
+      lastLevel = tObj->Attrib.BaseLevel + (GLint) (samp->Attrib.MaxLod + 0.5f);
+      lastLevel = MIN2(lastLevel, tObj->Attrib.MaxLevel);
+      lastLevel = MIN2(lastLevel, firstLevel +
+		       tObj->Image[0][firstLevel]->MaxNumLevels - 1);
+      lastLevel = MAX2(lastLevel, firstLevel);
+   }
+
+   *first = firstLevel;
+   *last = lastLevel;
+   return GL_TRUE;
+}
+
 /* Wrap modes the hardware can not express */
 static GLboolean savageWrapOK( savageContextPtr imesa, GLenum wrap )
 {
@@ -573,15 +607,8 @@ GLboolean savageSetupTexture( savageContextPtr imesa,
        !savageWrapOK(imesa, samp->Attrib.WrapT))
       return GL_FALSE;
 
-   /* All levels from the base level are stored, the layout does not
-    * depend on the sampler, which may differ between units
-    */
-   firstLevel = tObj->Attrib.BaseLevel;
-   if (!tObj->Image[0][firstLevel])
+   if (!savageTexLevels(tObj, samp, &firstLevel, &lastLevel))
       return GL_FALSE;
-   lastLevel = MIN2(tObj->Attrib.MaxLevel,
-		    firstLevel + tObj->Image[0][firstLevel]->MaxNumLevels - 1);
-   lastLevel = MAX2(lastLevel, firstLevel);
 
    image = tObj->Image[0][firstLevel];
    if (!image || image->Border || !image->Width || !image->Height ||
@@ -674,6 +701,11 @@ GLboolean savageSetupTexture( savageContextPtr imesa,
       offset += size;
    }
    numLevels = i;
+
+   /* The Savage3D has no maximum level, it samples the whole chain */
+   if (imesa->isS3D && savageIsMipmapFilter(samp->Attrib.MinFilter) &&
+       (GLuint) numLevels < MAX2(image->WidthLog2, image->HeightLog2) + 1)
+      return GL_FALSE;
 
    /* the last three mipmap levels don't add to the offset. They are packed
     * into 64 pixels. */
@@ -1117,6 +1149,19 @@ static void savageUpdateTex1State_s4( struct gl_context *ctx )
       return;
 
    samp = _mesa_get_samplerobj(ctx, 1);
+
+   /* One texture in both units needs the same stored levels */
+   if (imesa->CurrentTexObj[0] && tObj == &imesa->CurrentTexObj[0]->base) {
+      GLint first, last;
+
+      if (!savageTexLevels(tObj, samp, &first, &last) ||
+	  first != imesa->CurrentTexObj[0]->firstLevel ||
+	  last != imesa->CurrentTexObj[0]->lastLevel) {
+	 FALLBACK (ctx, SAVAGE_FALLBACK_TEXTURE, GL_TRUE);
+	 return;
+      }
+   }
+
    if (!savageSetupTexture(imesa, tObj, samp)) {
       FALLBACK (ctx, SAVAGE_FALLBACK_TEXTURE, GL_TRUE);
       return;

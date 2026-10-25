@@ -34,6 +34,9 @@
 GLboolean savageSetupTexture( savageContextPtr imesa,
                               struct gl_texture_object *tObj,
                               const struct gl_sampler_object *samp );
+GLboolean savageTexLevels( const struct gl_texture_object *tObj,
+                           const struct gl_sampler_object *samp,
+                           GLint *first, GLint *last );
 struct savage_bo *savageTexUnitBO( savageContextPtr imesa, GLuint unit );
 void savageUpdateTextureState( struct gl_context *ctx );
 void savageDDInitTextureFuncs( struct dd_function_table *functions );
