@@ -88,6 +88,8 @@ static void i128SetTexFilter( i128TexObjPtr t, GLenum minf, GLenum magf )
    if (magf == GL_NEAREST)
       t->filter |= I128_TX_NMG;
    t->MipMin = minf != GL_NEAREST && minf != GL_LINEAR;
+   t->MipLinear = minf == GL_NEAREST_MIPMAP_LINEAR ||
+		  minf == GL_LINEAR_MIPMAP_LINEAR;
 }
 
 /**

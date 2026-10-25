@@ -632,6 +632,13 @@ GLboolean i128EmitHwState( i128ContextPtr mmesa, unsigned ndw )
 	 p->pitch = t->pitch;
 	 p->levels = t->levels;
 	 p->tex_cntl = mmesa->tex_cntl;
+	 /* The kernel's second trilinear pass adds with blending and takes
+	  * FEN as the composite mode, else the nearest level is used
+	  */
+	 if (t->MipLinear && t->levels > 1 &&
+	     !(mmesa->setup.acntrl & (I128_AC_BE | I128_AC_AEN)) &&
+	     !(mmesa->setup.ctrl_3d & I128_TC_FEN))
+	    p->tex_cntl |= I128_TX_MLM;
 	 p->border = t->border;
 	 for (i = 0; i < t->levels; i++)
 	    p->level_offset[i] = t->levelOffset[i];

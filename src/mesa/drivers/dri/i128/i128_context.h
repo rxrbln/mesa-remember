@@ -153,6 +153,7 @@ struct i128_texture_object {
    GLuint clamp;		/* TEX_CNTRL TCU, TCV and CCS */
    GLuint border;		/* TEX_BORDER, packed ARGB */
    GLboolean MipMin;		/* minification selects mipmap levels */
+   GLboolean MipLinear;		/* and blends two of them */
    GLboolean mixedClamp;	/* edge and border clamps, one CCS bit */
 };
 
