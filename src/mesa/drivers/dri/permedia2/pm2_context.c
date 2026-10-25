@@ -192,8 +192,6 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
    PM2_DEBUG = parse_debug_string(getenv("PERMEDIA2_DEBUG"), debug_control);
 #endif
 
-   pm2->blend_undocumented = driQueryOptionb(&pm2->optionCache,
-                                             "blend_undocumented");
 
    if (driQueryOptionb(&pm2->optionCache, "no_rast")) {
       fprintf(stderr, "permedia2: disabling 3D acceleration\n");

@@ -52,8 +52,6 @@
 static const driOptionDescription pm2_driconf[] = {
    DRI_CONF_SECTION_DEBUG
       DRI_CONF_OPT_B(no_rast, false, "Disable 3D acceleration")
-      DRI_CONF_OPT_B(blend_undocumented, false,
-                     "Blend factors the TVP4020 manual does not document in hardware")
    DRI_CONF_SECTION_END
 };
 

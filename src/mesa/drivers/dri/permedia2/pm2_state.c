@@ -132,65 +132,26 @@ pm2UpdateDrawBuffer(struct gl_context *ctx)
  * Frame buffer units: blend, logic op, dither, write masks
  */
 
-static GLint
-pm2_blend_src(GLenum f)
-{
-   switch (f) {
-   case GL_ZERO:			return PM2_BLEND_SRC_ZERO;
-   case GL_ONE:				return PM2_BLEND_SRC_ONE;
-   case GL_DST_COLOR:			return PM2_BLEND_SRC_DST_COLOR;
-   case GL_ONE_MINUS_DST_COLOR:		return PM2_BLEND_SRC_ONE_MINUS_DST_COLOR;
-   case GL_SRC_ALPHA:			return PM2_BLEND_SRC_SRC_ALPHA;
-   case GL_ONE_MINUS_SRC_ALPHA:		return PM2_BLEND_SRC_ONE_MINUS_SRC_ALPHA;
-   case GL_DST_ALPHA:			return PM2_BLEND_SRC_DST_ALPHA;
-   case GL_ONE_MINUS_DST_ALPHA:		return PM2_BLEND_SRC_ONE_MINUS_DST_ALPHA;
-   case GL_SRC_ALPHA_SATURATE:		return PM2_BLEND_SRC_SRC_ALPHA_SATURATE;
-   default:				return -1;
-   }
-}
-
-static GLint
-pm2_blend_dst(GLenum f)
-{
-   switch (f) {
-   case GL_ZERO:			return PM2_BLEND_DST_ZERO;
-   case GL_ONE:				return PM2_BLEND_DST_ONE;
-   case GL_SRC_COLOR:			return PM2_BLEND_DST_SRC_COLOR;
-   case GL_ONE_MINUS_SRC_COLOR:		return PM2_BLEND_DST_ONE_MINUS_SRC_COLOR;
-   case GL_SRC_ALPHA:			return PM2_BLEND_DST_SRC_ALPHA;
-   case GL_ONE_MINUS_SRC_ALPHA:		return PM2_BLEND_DST_ONE_MINUS_SRC_ALPHA;
-   case GL_DST_ALPHA:			return PM2_BLEND_DST_DST_ALPHA;
-   case GL_ONE_MINUS_DST_ALPHA:		return PM2_BLEND_DST_ONE_MINUS_DST_ALPHA;
-   default:				return -1;
-   }
-}
-
 /*
  * AlphaBlendMode operation of a blend function, -1 if not available.  The
- * PRM documents Blend, PreMult and Format only (p.172); the other GLINT
- * factor combinations need the blend_undocumented option.
+ * PRM documents Blend, PreMult and Format only (p.172); a TVP4020 ignores
+ * the other GLINT factor combinations and writes the source (measured with
+ * tools/gl-blend-probe).
  */
 static GLint
-pm2_blend_op(const pm2ContextRec *pm2, GLenum src, GLenum dst, GLuint *ramp)
+pm2_blend_op(GLenum src, GLenum dst, GLuint *ramp)
 {
-   GLint s, d;
-
    *ramp = 0;
    if (src == GL_SRC_ALPHA && dst == GL_ONE_MINUS_SRC_ALPHA)
       return 84;
    if (src == GL_ONE && dst == GL_ONE_MINUS_SRC_ALPHA) {
-      /* needs hw test: PreMult with BlendType Ramp (PRM p.172) */
+      /* PreMult needs BlendType Ramp (PRM p.172), measured */
       *ramp = PM2_ABM_RAMP;
       return 81;
    }
    if (src == GL_ZERO && dst == GL_ONE)
       return 16;
-   if (!pm2->blend_undocumented)
-      return -1;
-
-   s = pm2_blend_src(src);
-   d = pm2_blend_dst(dst);
-   return s < 0 || d < 0 ? -1 : s | d;
+   return -1;
 }
 
 static GLboolean
@@ -225,7 +186,7 @@ pm2_update_fb(pm2ContextPtr pm2, GLboolean *src_alpha)
           ctx->Color.Blend[0].EquationA == GL_FUNC_ADD &&
           srcRGB == ctx->Color.Blend[0].SrcA &&
           dstRGB == ctx->Color.Blend[0].DstA)
-         op = pm2_blend_op(pm2, srcRGB, dstRGB, &ramp);
+         op = pm2_blend_op(srcRGB, dstRGB, &ramp);
 
       if (op < 0)
          fallback = GL_TRUE;

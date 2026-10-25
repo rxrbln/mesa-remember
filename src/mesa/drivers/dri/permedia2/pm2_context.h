@@ -276,7 +276,6 @@ struct pm2_context {
    struct pm2_bo *throttle_bo[2];
    unsigned frame;
 
-   GLboolean blend_undocumented;	/* blend factors not in the PRM */
    driOptionCache optionCache;
 };
 

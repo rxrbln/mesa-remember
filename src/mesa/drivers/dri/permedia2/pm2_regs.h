@@ -127,23 +127,6 @@
 #	define PM2_ABM_RGB			(1 << 13)
 #	define PM2_ABM_RAMP			(1 << 14)
 /* GLINT factor encoding: source factor bits 1-4, destination bits 5-7 */
-#	define PM2_BLEND_SRC_ZERO		0
-#	define PM2_BLEND_SRC_ONE		1
-#	define PM2_BLEND_SRC_DST_COLOR		2
-#	define PM2_BLEND_SRC_ONE_MINUS_DST_COLOR 3
-#	define PM2_BLEND_SRC_SRC_ALPHA		4
-#	define PM2_BLEND_SRC_ONE_MINUS_SRC_ALPHA 5
-#	define PM2_BLEND_SRC_DST_ALPHA		6
-#	define PM2_BLEND_SRC_ONE_MINUS_DST_ALPHA 7
-#	define PM2_BLEND_SRC_SRC_ALPHA_SATURATE 8
-#	define PM2_BLEND_DST_ZERO		(0 << 4)
-#	define PM2_BLEND_DST_ONE		(1 << 4)
-#	define PM2_BLEND_DST_SRC_COLOR		(2 << 4)
-#	define PM2_BLEND_DST_ONE_MINUS_SRC_COLOR (3 << 4)
-#	define PM2_BLEND_DST_SRC_ALPHA		(4 << 4)
-#	define PM2_BLEND_DST_ONE_MINUS_SRC_ALPHA (5 << 4)
-#	define PM2_BLEND_DST_DST_ALPHA		(6 << 4)
-#	define PM2_BLEND_DST_ONE_MINUS_DST_ALPHA (7 << 4)
 #define PM2_DITHERMODE			0x103
 #	define PM2_DITHER_UNIT			(1 << 0)
 #	define PM2_DITHER_ENABLE		(1 << 1)
