@@ -1057,14 +1057,8 @@ void tdfxDDUpdateHwState( struct gl_context *ctx )
       if ( new_state & TDFX_NEW_STENCIL )
          tdfxUpdateStencil( ctx );
 
-      if ( new_state & (TDFX_NEW_TEXTURE | TDFX_NEW_TEXTURE_BIND) ) {
+      if ( new_state & TDFX_NEW_TEXTURE )
 	 tdfxUpdateTextureState( ctx );
-	 fxMesa->dirty |= TDFX_UPLOAD_TEXTURE_IMAGES;
-      }
-   }
-
-   if ( fxMesa->dirty ) {
-      tdfxEmitHwStateLocked( fxMesa );
    }
 }
 
@@ -1105,76 +1099,11 @@ static void tdfxDDInvalidateState( struct gl_context *ctx )
 
 
 
-/* Initialize the combine and texture state mirror */
 void tdfxInitState( tdfxContextPtr fxMesa )
 {
-   GLint i;
-
-   fxMesa->ColorCombine.Function	= GR_COMBINE_FUNCTION_LOCAL;
-   fxMesa->ColorCombine.Factor		= GR_COMBINE_FACTOR_NONE;
-   fxMesa->ColorCombine.Local		= GR_COMBINE_LOCAL_ITERATED;
-   fxMesa->ColorCombine.Other		= GR_COMBINE_OTHER_NONE;
-   fxMesa->ColorCombine.Invert		= FXFALSE;
-   fxMesa->AlphaCombine.Function	= GR_COMBINE_FUNCTION_LOCAL;
-   fxMesa->AlphaCombine.Factor		= GR_COMBINE_FACTOR_NONE;
-   fxMesa->AlphaCombine.Local		= GR_COMBINE_LOCAL_ITERATED;
-   fxMesa->AlphaCombine.Other		= GR_COMBINE_OTHER_NONE;
-   fxMesa->AlphaCombine.Invert		= FXFALSE;
-
-   fxMesa->ColorCombineExt.SourceA	= GR_CMBX_ITRGB;
-   fxMesa->ColorCombineExt.ModeA	= GR_FUNC_MODE_X;
-   fxMesa->ColorCombineExt.SourceB	= GR_CMBX_ZERO;
-   fxMesa->ColorCombineExt.ModeB	= GR_FUNC_MODE_ZERO;
-   fxMesa->ColorCombineExt.SourceC	= GR_CMBX_ZERO;
-   fxMesa->ColorCombineExt.InvertC	= FXTRUE;
-   fxMesa->ColorCombineExt.SourceD	= GR_CMBX_ZERO;
-   fxMesa->ColorCombineExt.InvertD	= FXFALSE;
-   fxMesa->ColorCombineExt.Shift	= 0;
-   fxMesa->ColorCombineExt.Invert	= FXFALSE;
-   fxMesa->AlphaCombineExt.SourceA	= GR_CMBX_ITALPHA;
-   fxMesa->AlphaCombineExt.ModeA	= GR_FUNC_MODE_X;
-   fxMesa->AlphaCombineExt.SourceB	= GR_CMBX_ZERO;
-   fxMesa->AlphaCombineExt.ModeB	= GR_FUNC_MODE_ZERO;
-   fxMesa->AlphaCombineExt.SourceC	= GR_CMBX_ZERO;
-   fxMesa->AlphaCombineExt.InvertC	= FXTRUE;
-   fxMesa->AlphaCombineExt.SourceD	= GR_CMBX_ZERO;
-   fxMesa->AlphaCombineExt.InvertD	= FXFALSE;
-   fxMesa->AlphaCombineExt.Shift	= 0;
-   fxMesa->AlphaCombineExt.Invert	= FXFALSE;
-
    fxMesa->sScale0 = fxMesa->tScale0 = 1.0;
    fxMesa->sScale1 = fxMesa->tScale1 = 1.0;
-
-   for ( i = 0 ; i < TDFX_NUM_TMU ; i++ ) {
-      fxMesa->TexSource[i].bo		= NULL;
-      fxMesa->TexSource[i].Base		= 0;
-      fxMesa->TexSource[i].EvenOdd	= GR_MIPMAPLEVELMASK_EVEN;
-      fxMesa->TexSource[i].Info		= NULL;
-
-      fxMesa->TexCombine[i].FunctionRGB		= 0;
-      fxMesa->TexCombine[i].FactorRGB		= 0;
-      fxMesa->TexCombine[i].FunctionAlpha	= 0;
-      fxMesa->TexCombine[i].FactorAlpha		= 0;
-      fxMesa->TexCombine[i].InvertRGB		= FXFALSE;
-      fxMesa->TexCombine[i].InvertAlpha		= FXFALSE;
-
-      fxMesa->TexCombineExt[i].Alpha.SourceA	= 0;
-      /* XXX more state to init here */
-      fxMesa->TexCombineExt[i].Color.SourceA	= 0;
-      fxMesa->TexCombineExt[i].EnvColor        = 0x0;
-
-      fxMesa->TexParams[i].sClamp 	= GR_TEXTURECLAMP_WRAP;
-      fxMesa->TexParams[i].tClamp	= GR_TEXTURECLAMP_WRAP;
-      fxMesa->TexParams[i].minFilt	= GR_TEXTUREFILTER_POINT_SAMPLED;
-      fxMesa->TexParams[i].magFilt	= GR_TEXTUREFILTER_BILINEAR;
-      fxMesa->TexParams[i].mmMode	= GR_MIPMAP_DISABLE;
-      fxMesa->TexParams[i].LODblend	= FXFALSE;
-      fxMesa->TexParams[i].LodBias	= 0.0;
-
-   }
-
-   fxMesa->Color.MonoColor		= 0xffffffff;
-   fxMesa->raster_primitive		= GL_TRIANGLES;
+   fxMesa->raster_primitive = GL_TRIANGLES;
 }
 
 

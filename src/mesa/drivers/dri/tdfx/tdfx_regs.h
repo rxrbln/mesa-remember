@@ -71,47 +71,43 @@
 #define SST_SETUP_W1			SST_BIT(6)
 #define SST_SETUP_ST1			SST_BIT(7)
 
+/*
+ * Combine units (spec 8.20, 8.67): ((other or zero) - (local or zero)) *
+ * factor + (zero, c_local or a_local), optionally inverted.  The factor
+ * is the mselect input with reverse_blend set, one minus it otherwise.
+ * The controls have the same layout in the color and alpha units of
+ * fbzColorPath and textureMode.
+ */
+#define SST_CU_ZERO_OTHER		SST_BIT(0)
+#define SST_CU_SUB_CLOCAL		SST_BIT(1)
+#define SST_CU_MSELECT_SHIFT		2
+#define SST_CU_MSEL(m)			((m) << SST_CU_MSELECT_SHIFT)
+#define SST_CU_REVERSE_BLEND		SST_BIT(5)
+#define SST_CU_ADD_CLOCAL		SST_BIT(6)
+#define SST_CU_ADD_ALOCAL		SST_BIT(7)
+#define SST_CU_INVERT_OUTPUT		SST_BIT(8)
+#define SST_CU_MASK			0x1ff
+#define SST_CU_M_ZERO			0
+#define SST_CU_M_CLOCAL			1
+#define SST_CU_M_AOTHER			2
+#define SST_CU_M_ALOCAL			3
+#define SST_CU_M_TEXA			4	/* FBI: texture alpha */
+#define SST_CU_M_TEXRGB			5	/* FBI color: texture RGB */
+#define SST_CU_M_DETAIL			4	/* TMU: detail factor */
+#define SST_CU_M_LODFRAC		5	/* TMU: LOD fraction */
+#define SST_CU_M_ITERA			6	/* VSA-100 alpha units */
+#define SST_CU_M_EXT			7	/* VSA-100: combineMode selects */
+
 /* fbzColorPath */
 #define SST_RGBSELECT_SHIFT		0
-#define SST_RGBSELECT			(0x3 << SST_RGBSELECT_SHIFT)
 #define SST_ASELECT_SHIFT		2
-#define SST_ASELECT			(0x3 << SST_ASELECT_SHIFT)
-#define SST_LOCALSELECT_SHIFT		4
-#define SST_LOCALSELECT			SST_BIT(4)
+#define SST_SELECT_ITER			0
+#define SST_SELECT_TREX			1
+#define SST_SELECT_COLOR1		2
+#define SST_LOCALSELECT			SST_BIT(4)	/* color0, else iterated */
 #define SST_ALOCALSELECT_SHIFT		5
-#define SST_ALOCALSELECT		(0x3 << SST_ALOCALSELECT_SHIFT)
-#define SST_ALOCAL_Z			(2 << SST_ALOCALSELECT_SHIFT)
-#define SST_LOCALSELECT_OVERRIDE_WITH_ATEX SST_BIT(7)
-#define SST_CC_ZERO_OTHER		SST_BIT(8)
-#define SST_CC_SUB_CLOCAL		SST_BIT(9)
-#define SST_CC_MSELECT_SHIFT		10
-#define SST_CC_MSELECT			(0x7 << SST_CC_MSELECT_SHIFT)
-#define SST_CC_MONE			(0 << SST_CC_MSELECT_SHIFT)
-#define SST_CC_MCLOCAL			(1 << SST_CC_MSELECT_SHIFT)
-#define SST_CC_MAOTHER			(2 << SST_CC_MSELECT_SHIFT)
-#define SST_CC_MALOCAL			(3 << SST_CC_MSELECT_SHIFT)
-#define SST_CC_MATMU			(4 << SST_CC_MSELECT_SHIFT)
-#define SST_CC_MRGBTMU			(5 << SST_CC_MSELECT_SHIFT)
-#define SST_CC_MCMSELECT7		(7 << SST_CC_MSELECT_SHIFT)
-#define SST_CC_REVERSE_BLEND		SST_BIT(13)
-#define SST_CC_ADD_CLOCAL		SST_BIT(14)
-#define SST_CC_ADD_ALOCAL		SST_BIT(15)
-#define SST_CC_INVERT_OUTPUT		SST_BIT(16)
-#define SST_CCA_ZERO_OTHER		SST_BIT(17)
-#define SST_CCA_SUB_CLOCAL		SST_BIT(18)
-#define SST_CCA_MSELECT_SHIFT		19
-#define SST_CCA_MSELECT			(0x7 << SST_CCA_MSELECT_SHIFT)
-#define SST_CCA_MONE			(0 << SST_CCA_MSELECT_SHIFT)
-#define SST_CCA_MCLOCAL			(1 << SST_CCA_MSELECT_SHIFT)
-#define SST_CCA_MAOTHER			(2 << SST_CCA_MSELECT_SHIFT)
-#define SST_CCA_MALOCAL			(3 << SST_CCA_MSELECT_SHIFT)
-#define SST_CCA_MATMU			(4 << SST_CCA_MSELECT_SHIFT)
-#define SST_CCA_MAITER			(5 << SST_CCA_MSELECT_SHIFT)
-#define SST_CCA_MAC1			(6 << SST_CCA_MSELECT_SHIFT)
-#define SST_CCA_REVERSE_BLEND		SST_BIT(22)
-#define SST_CCA_ADD_CLOCAL		SST_BIT(23)
-#define SST_CCA_ADD_ALOCAL		SST_BIT(24)
-#define SST_CCA_INVERT_OUTPUT		SST_BIT(25)
+#define SST_CC_SHIFT			8
+#define SST_CCA_SHIFT			17
 #define SST_PARMADJUST			SST_BIT(26)
 #define SST_ENTEXTUREMAP		SST_BIT(27)
 
@@ -314,42 +310,19 @@
 #define SST_TCLAMPT			SST_BIT(7)
 #define SST_TFORMAT_SHIFT		8
 #define SST_TFORMAT			(0xf << SST_TFORMAT_SHIFT)
-#define SST_TC_ZERO_OTHER		SST_BIT(12)
-#define SST_TC_SUB_CLOCAL		SST_BIT(13)
-#define SST_TC_MSELECT_SHIFT		14
-#define SST_TC_MSELECT			(0x7 << SST_TC_MSELECT_SHIFT)
-#define SST_TC_MONE			(0 << SST_TC_MSELECT_SHIFT)
-#define SST_TC_MCLOCAL			(1 << SST_TC_MSELECT_SHIFT)
-#define SST_TC_MAOTHER			(2 << SST_TC_MSELECT_SHIFT)
-#define SST_TC_MALOCAL			(3 << SST_TC_MSELECT_SHIFT)
-#define SST_TC_MLOD			(4 << SST_TC_MSELECT_SHIFT)
-#define SST_TC_MLODFRAC			(5 << SST_TC_MSELECT_SHIFT)
-#define SST_TC_MCMSELECT7		(7 << SST_TC_MSELECT_SHIFT)
-#define SST_TC_REVERSE_BLEND		SST_BIT(17)
-#define SST_TC_ADD_CLOCAL		SST_BIT(18)
-#define SST_TC_ADD_ALOCAL		SST_BIT(19)
-#define SST_TC_INVERT_OUTPUT		SST_BIT(20)
-#define SST_TCA_ZERO_OTHER		SST_BIT(21)
-#define SST_TCA_SUB_CLOCAL		SST_BIT(22)
-#define SST_TCA_MSELECT_SHIFT		23
-#define SST_TCA_MSELECT			(0x7 << SST_TCA_MSELECT_SHIFT)
-#define SST_TCA_MONE			(0 << SST_TCA_MSELECT_SHIFT)
-#define SST_TCA_MCLOCAL			(1 << SST_TCA_MSELECT_SHIFT)
-#define SST_TCA_MAOTHER			(2 << SST_TCA_MSELECT_SHIFT)
-#define SST_TCA_MALOCAL			(3 << SST_TCA_MSELECT_SHIFT)
-#define SST_TCA_MLOD			(4 << SST_TCA_MSELECT_SHIFT)
-#define SST_TCA_MLODFRAC		(5 << SST_TCA_MSELECT_SHIFT)
-#define SST_TCA_MAITER			(6 << SST_TCA_MSELECT_SHIFT)
-#define SST_TCA_MCR			(7 << SST_TCA_MSELECT_SHIFT)
-#define SST_TCA_REVERSE_BLEND		SST_BIT(26)
-#define SST_TCA_ADD_CLOCAL		SST_BIT(27)
-#define SST_TCA_ADD_ALOCAL		SST_BIT(28)
-#define SST_TCA_INVERT_OUTPUT		SST_BIT(29)
+#define SST_TC_SHIFT			12
+#define SST_TCA_SHIFT			21
 #define SST_TRILINEAR			SST_BIT(30)
-#define SST_TCOMBINE			(0x1ff << 12)
-#define SST_TACOMBINE			(0x1ffu << 21)
-#define SST_TC_BLEND_LODFRAC		(SST_TC_SUB_CLOCAL | SST_TC_ADD_CLOCAL | \
-					 SST_TC_MLODFRAC)
+
+/* texture formats (spec 8.67) */
+#define SST_TEXFMT_ALPHA_8		2
+#define SST_TEXFMT_INTENSITY_8		3
+#define SST_TEXFMT_RGB_565		10
+#define SST_TEXFMT_ARGB_1555		11
+#define SST_TEXFMT_ARGB_4444		12
+#define SST_TEXFMT_ALPHA_INTENSITY_88	13
+#define SST_TEXFMT_ARGB_8888		15	/* VSA-100 */
+#define SST_TEXFMT_BPP(f)		((f) < 8 ? 1 : (f) == 15 ? 4 : 2)
 
 /* tLOD */
 #define SST_LOD_FRACBITS		2
@@ -370,8 +343,5 @@
 #define SST_TLOD_MINMAX_INT(lodmin, lodmax) \
 	(((lodmin) << (SST_LOD_FRACBITS + SST_LODMIN_SHIFT)) | \
 	 ((lodmax) << (SST_LOD_FRACBITS + SST_LODMAX_SHIFT)))
-
-/* hardware texture formats */
-#define SST_TEXFMT_ARGB8888		15
 
 #endif

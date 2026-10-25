@@ -43,18 +43,46 @@
 #include "main/teximage.h"
 
 #include "tdfx_context.h"
+#include "tdfx_regs.h"
 #include "tdfx_render.h"
 #include "tdfx_swap.h"
 #include "tdfx_tex.h"
 #include "tdfx_texman.h"
 
 /*
- * Texture images live in buffer objects in the layout Glide downloaded
- * them to texture memory: the largest level first, each level directly
- * after the larger one.  The texture unit computes level addresses from
- * texBaseAddr, the address the 256 level would have, which is 16 byte
- * aligned; the levels start at the sub alignment remainder.
+ * Texture images live in buffer objects in the layout the texture units
+ * address: the largest level first, each level directly after the larger
+ * one.  The texture unit computes level addresses from texBaseAddr, the
+ * address the 256 level would have, which is 16 byte aligned; the levels
+ * start at the sub alignment remainder.
  */
+
+/* Texels of a mip level, log2 size of its wider side l */
+uint64_t
+tdfx_tex_level_texels(int l, int aspect)
+{
+   return (1ull << l) << (l > aspect ? l - aspect : 0);
+}
+
+/*
+ * Offset in texels of a mip level from the start of the 256 level
+ * texBaseAddr points at; larger levels (VSA-100 tBig) precede it.
+ */
+int64_t
+tdfx_tex_level_offset(int l, int aspect)
+{
+   int64_t off = 0;
+   int i;
+
+   if (l <= 8) {
+      for (i = l + 1; i <= 8; i++)
+         off += tdfx_tex_level_texels(i, aspect);
+   } else {
+      for (i = 9; i <= l; i++)
+         off -= tdfx_tex_level_texels(i, aspect);
+   }
+   return off;
+}
 
 /* Copy one level into the staging buffer, stretching the narrow side
  * where the image aspect exceeds the 8:1 the hardware supports.
@@ -101,13 +129,12 @@ tdfxTMUploadTexture( tdfxContextPtr fxMesa, struct gl_texture_object *tObj )
 {
    struct gl_context *ctx = &fxMesa->glCtx;
    tdfxTexInfo *ti = TDFX_TEXTURE_DATA(tObj);
-   const GrTexInfo *info = &ti->info;
-   const int aspect = abs(info->aspectRatioLog2);
-   const int bpp = tdfx_tex_bytes_per_texel(info->format);
-   const int64_t first = tdfx_tex_level_offset(info->largeLodLog2, aspect) * bpp;
+   const int aspect = abs(ti->aspect);
+   const int bpp = SST_TEXFMT_BPP(ti->format);
+   const int64_t first = tdfx_tex_level_offset(ti->largeLog2, aspect) * bpp;
    const int64_t base = -(first & ~(int64_t) 15);
-   const int64_t end = base + (tdfx_tex_level_offset(info->smallLodLog2, aspect) +
-                               (int64_t) tdfx_tex_level_texels(info->smallLodLog2,
+   const int64_t end = base + (tdfx_tex_level_offset(ti->smallLog2, aspect) +
+                               (int64_t) tdfx_tex_level_texels(ti->smallLog2,
                                                                aspect)) * bpp;
    const GLuint size = ALIGN((GLuint) end, 16);
    GLubyte *map, *stage;
@@ -142,13 +169,13 @@ tdfxTMUploadTexture( tdfxContextPtr fxMesa, struct gl_texture_object *tObj )
 
    for (l = ti->minLevel; l <= ti->maxLevel; l++) {
       struct gl_texture_image *texImage = tObj->Image[0][l];
-      const int lod = info->largeLodLog2 - (l - ti->minLevel);
+      const int lod = ti->largeLog2 - (l - ti->minLevel);
       const int narrow = lod > aspect ? lod - aspect : 0;
-      const GLuint hw_w = 1u << (info->aspectRatioLog2 >= 0 ? lod : narrow);
-      const GLuint hw_h = 1u << (info->aspectRatioLog2 >= 0 ? narrow : lod);
+      const GLuint hw_w = 1u << (ti->aspect >= 0 ? lod : narrow);
+      const GLuint hw_h = 1u << (ti->aspect >= 0 ? narrow : lod);
       const int64_t off = base + tdfx_tex_level_offset(lod, aspect) * bpp;
 
-      if (!texImage || lod < info->smallLodLog2)
+      if (!texImage || lod < ti->smallLog2)
          break;
       tdfxTMStageLevel(ctx, texImage, stage + off, hw_w, hw_h, bpp);
    }
@@ -173,15 +200,6 @@ tdfxTMUploadTexture( tdfxContextPtr fxMesa, struct gl_texture_object *tObj )
 void
 tdfxTMFreeTexture( tdfxContextPtr fxMesa, struct gl_texture_object *tObj )
 {
-   tdfxTexInfo *ti = TDFX_TEXTURE_DATA(tObj);
-   unsigned i;
-
-   /* Pending submissions hold their own reference */
-   for (i = 0; i < TDFX_NUM_TMU; i++) {
-      if (ti->bo && fxMesa->TexSource[i].bo == ti->bo) {
-         tdfx_bo_reference(&fxMesa->TexSource[i].bo, NULL);
-         fxMesa->TexSource[i].Info = NULL;
-      }
-   }
-   tdfx_bo_reference(&ti->bo, NULL);
+   /* pending submissions and the register shadows hold their own reference */
+   tdfx_bo_reference(&TDFX_TEXTURE_DATA(tObj)->bo, NULL);
 }

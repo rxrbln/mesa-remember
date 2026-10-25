@@ -40,7 +40,6 @@
 #include "tdfx_context.h"
 
 extern void tdfxInitRenderFuncs( struct dd_function_table *functions );
-extern void tdfxEmitHwStateLocked( tdfxContextPtr fxMesa );
 extern void tdfxFlushCmdBuf( tdfxContextPtr fxMesa );
 extern void tdfxFlushFrame( tdfxContextPtr fxMesa );
 extern void tdfxWaitRenderbuffer( tdfxContextPtr fxMesa,

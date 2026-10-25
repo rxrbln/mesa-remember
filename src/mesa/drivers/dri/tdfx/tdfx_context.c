@@ -160,11 +160,9 @@ GLboolean tdfxCreateContext( gl_api api,
 
    fxMesa->new_gl_state = ~0;
    fxMesa->new_state = ~0;
-   fxMesa->dirty = ~0;
 
    fxMesa->haveTwoTMUs = fxScreen->num_tmus > 1 &&
                          !getenv("FX_EMULATE_SINGLE_TMU");
-   fxMesa->tmuSrc = TDFX_TMU_NONE;
 
    ctx->Const.MaxTextureSize = TDFX_IS_NAPALM( fxMesa ) ? 2048 : 256;
    ctx->Const.MaxTextureUnits = fxMesa->haveTwoTMUs ? 2 : 1;
@@ -304,8 +302,6 @@ tdfxDestroyContext( __DRIcontext *driContextPriv )
    /* Free Mesa context */
    _mesa_free_context_data( ctx, true );
 
-   for ( i = 0 ; i < TDFX_NUM_TMU ; i++ )
-      tdfx_bo_reference( &fxMesa->TexSource[i].bo, NULL );
    tdfx_hw_fini( fxMesa );
    tdfx_cmdbuf_fini( &fxMesa->cmdbuf );
    tdfx_bo_unref( fxMesa->sync_bo );
@@ -526,7 +522,8 @@ tdfxMakeCurrent( __DRIcontext *driContextPriv,
    }
 
    _mesa_make_current( &fxMesa->glCtx, drfb, readfb );
-   fxMesa->dirty = ~0;
+   /* shared textures may have changed in another context */
+   fxMesa->new_state |= TDFX_NEW_TEXTURE;
    _mesa_update_state( &fxMesa->glCtx );
    tdfxUpdateDrawBuffer( &fxMesa->glCtx );
 

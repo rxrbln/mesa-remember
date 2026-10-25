@@ -899,16 +899,8 @@ static void tdfxRunPipeline( struct gl_context *ctx )
 static void tdfxRenderStart( struct gl_context *ctx )
 {
    TNLcontext *tnl = TNL_CONTEXT(ctx);
-   tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
 
    tdfxCheckTexSizes( ctx );
-
-   /* Make sure vertex format changes get uploaded before we start
-    * sending triangles.  
-    */
-   if (fxMesa->dirty) {
-      tdfxEmitHwStateLocked( fxMesa );
-   }
 
    tnl->Driver.Render.Multipass = NULL;
 }

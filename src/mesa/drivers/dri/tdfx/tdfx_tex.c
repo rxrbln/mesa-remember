@@ -51,6 +51,7 @@
 #include "swrast/swrast.h"
 
 #include "tdfx_context.h"
+#include "tdfx_regs.h"
 #include "tdfx_tex.h"
 #include "tdfx_texman.h"
 
@@ -81,24 +82,22 @@ logbase2(int n)
 /*
  * Compute various texture image parameters.
  * Input:  w, h - source texture width and height
- * Output:  lodlevel - Glide lod level token for the larger texture dimension
- *          aspectratio - Glide aspect ratio token
+ * Output:  lodlevel - log2 of the larger texture dimension
+ *          aspectratio - log2 of width / height, limited to 8:1
  *          sscale - S scale factor used during triangle setup
  *          tscale - T scale factor used during triangle setup
- *          wscale - OpenGL -> Glide image width scale factor
- *          hscale - OpenGL -> Glide image height scale factor
+ *          wscale - OpenGL -> hardware image width scale factor
+ *          hscale - OpenGL -> hardware image height scale factor
  *
  * Sample results:
- *      w    h       lodlevel               aspectRatio
- *     128  128  GR_LOD_LOG2_128 (=7)  GR_ASPECT_LOG2_1x1 (=0)
- *      64   64  GR_LOD_LOG2_64 (=6)   GR_ASPECT_LOG2_1x1 (=0)
- *      64   32  GR_LOD_LOG2_64 (=6)   GR_ASPECT_LOG2_2x1 (=1)
- *      32   64  GR_LOD_LOG2_64 (=6)   GR_ASPECT_LOG2_1x2 (=-1)
- *      32   32  GR_LOD_LOG2_32 (=5)   GR_ASPECT_LOG2_1x1 (=0)
+ *      w    h       lodlevel   aspectRatio
+ *     128  128      7           0
+ *      64   32      6           1
+ *      32   64      6          -1
  */
 void
 tdfxTexGetInfo(const struct gl_context *ctx, int w, int h,
-               GrLOD_t *lodlevel, GrAspectRatio_t *aspectratio,
+               int *lodlevel, int *aspectratio,
                float *sscale, float *tscale,
                int *wscale, int *hscale)
 {
@@ -119,34 +118,34 @@ tdfxTexGetInfo(const struct gl_context *ctx, int w, int h,
     if (ar >= 0) {
         assert(w >= h);
         lod = logw;
-        if (ar <= GR_ASPECT_LOG2_8x1) {
+        if (ar <= 3) {
             t = 256 >> ar;
         }
         else {
             /* have to stretch image height */
             t = 32.0;
             hs = 1 << (ar - 3);
-            ar = GR_ASPECT_LOG2_8x1;
+            ar = 3;
         }
     }
     else {
         assert(w < h);
         lod = logh;
-        if (ar >= GR_ASPECT_LOG2_1x8) {
+        if (ar >= -3) {
             s = 256 >> -ar;
         }
         else {
             /* have to stretch image width */
             s = 32.0;
             ws = 1 << (-ar - 3);
-            ar = GR_ASPECT_LOG2_1x8;
+            ar = -3;
         }
     }
 
     if (lodlevel)
-        *lodlevel = (GrLOD_t) lod;
+        *lodlevel = lod;
     if (aspectratio)
-        *aspectratio = (GrAspectRatio_t) ar;
+        *aspectratio = ar;
     if (sscale)
         *sscale = s;
     if (tscale)
@@ -159,144 +158,95 @@ tdfxTexGetInfo(const struct gl_context *ctx, int w, int h,
 
 
 /*
- * Return the Glide format for the given mesa texture format, the 8 bit
- * alpha format expands to all channels like GL intensity.
+ * Return the textureMode format for the given mesa texture format, the
+ * 8 bit alpha format expands to all channels like GL intensity.
  */
-GrTextureFormat_t
-tdfxGlideFormat(mesa_format mesaFormat)
+int
+tdfxTexHwFormat(mesa_format mesaFormat)
 {
    switch (mesaFormat) {
    case MESA_FORMAT_I_UNORM8:
-      return GR_TEXFMT_ALPHA_8;
    case MESA_FORMAT_A_UNORM8:
-      return GR_TEXFMT_ALPHA_8;
+      return SST_TEXFMT_ALPHA_8;
    case MESA_FORMAT_L_UNORM8:
-      return GR_TEXFMT_INTENSITY_8;
+      return SST_TEXFMT_INTENSITY_8;
    case MESA_FORMAT_LA_UNORM8:
-      return GR_TEXFMT_ALPHA_INTENSITY_88;
+      return SST_TEXFMT_ALPHA_INTENSITY_88;
    case MESA_FORMAT_B5G6R5_UNORM:
-      return GR_TEXFMT_RGB_565;
+      return SST_TEXFMT_RGB_565;
    case MESA_FORMAT_B4G4R4A4_UNORM:
-      return GR_TEXFMT_ARGB_4444;
+      return SST_TEXFMT_ARGB_4444;
    case MESA_FORMAT_B5G5R5A1_UNORM:
-      return GR_TEXFMT_ARGB_1555;
+      return SST_TEXFMT_ARGB_1555;
    case MESA_FORMAT_B8G8R8A8_UNORM:
-      return GR_TEXFMT_ARGB_8888;
+      return SST_TEXFMT_ARGB_8888;
    default:
       return -1;
    }
 }
 
 
+static GLuint
+wrapBits( GLenum wrap, GLuint clamp, GLuint mirror, GLuint *lod )
+{
+   switch (wrap) {
+   case GL_REPEAT:
+      return 0;
+   case GL_MIRRORED_REPEAT:
+      *lod |= mirror;
+      return 0;
+   default:
+      return clamp;
+   }
+}
+
 /*
- * Update the filter and wrap modes from the sampler in effect.
+ * Filter and wrap bits of textureMode and tLOD from the sampler in effect.
+ * Mipmap levels are not blended, the LOD selects the nearest one.
  */
 static void
-tdfxTexSetSampler(tdfxContextPtr fxMesa, tdfxTexInfo *ti,
-                  const struct gl_sampler_object *samp)
+tdfxTexSetSampler(tdfxTexInfo *ti, const struct gl_sampler_object *samp)
 {
-    /* Voodoo3/Banshee mipmap blending produces incorrectly filtered
-     * colors for the smallest levels, Napalm uses the plain filters.
-     */
-    const GLboolean blend = !TDFX_IS_NAPALM(fxMesa);
+    ti->mode = 0;
+    ti->lod = 0;
 
     switch (samp->Attrib.MinFilter) {
     case GL_NEAREST:
-        ti->mmMode = GR_MIPMAP_DISABLE;
-        ti->minFilt = GR_TEXTUREFILTER_POINT_SAMPLED;
-        ti->LODblend = FXFALSE;
-        break;
     case GL_LINEAR:
-        ti->mmMode = GR_MIPMAP_DISABLE;
-        ti->minFilt = GR_TEXTUREFILTER_BILINEAR;
-        ti->LODblend = FXFALSE;
-        break;
-    case GL_NEAREST_MIPMAP_LINEAR:
-        if (blend) {
-            if (fxMesa->haveTwoTMUs) {
-                ti->mmMode = GR_MIPMAP_NEAREST;
-                ti->LODblend = FXTRUE;
-            }
-            else {
-                ti->mmMode = GR_MIPMAP_NEAREST_DITHER;
-                ti->LODblend = FXFALSE;
-            }
-            ti->minFilt = GR_TEXTUREFILTER_POINT_SAMPLED;
-            break;
-        }
-        FALLTHROUGH;
-    case GL_NEAREST_MIPMAP_NEAREST:
-        ti->mmMode = GR_MIPMAP_NEAREST;
-        ti->minFilt = GR_TEXTUREFILTER_POINT_SAMPLED;
-        ti->LODblend = FXFALSE;
-        break;
-    case GL_LINEAR_MIPMAP_LINEAR:
-        if (blend) {
-            if (fxMesa->haveTwoTMUs) {
-                ti->mmMode = GR_MIPMAP_NEAREST;
-                ti->LODblend = FXTRUE;
-            }
-            else {
-                ti->mmMode = GR_MIPMAP_NEAREST_DITHER;
-                ti->LODblend = FXFALSE;
-            }
-            ti->minFilt = GR_TEXTUREFILTER_BILINEAR;
-            break;
-        }
-        FALLTHROUGH;
-    case GL_LINEAR_MIPMAP_NEAREST:
-        ti->mmMode = GR_MIPMAP_NEAREST;
-        ti->minFilt = GR_TEXTUREFILTER_BILINEAR;
-        ti->LODblend = FXFALSE;
+        ti->mipmap = GL_FALSE;
         break;
     default:
+        ti->mipmap = GL_TRUE;
         break;
     }
+    if (samp->Attrib.MinFilter == GL_LINEAR ||
+        samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_NEAREST ||
+        samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_LINEAR)
+        ti->mode |= SST_TMINFILTER;
+    if (samp->Attrib.MagFilter != GL_NEAREST)
+        ti->mode |= SST_TMAGFILTER;
 
-    ti->magFilt = samp->Attrib.MagFilter == GL_NEAREST ?
-                  GR_TEXTUREFILTER_POINT_SAMPLED : GR_TEXTUREFILTER_BILINEAR;
-
-    switch (samp->Attrib.WrapS) {
-    case GL_REPEAT:
-        ti->sClamp = GR_TEXTURECLAMP_WRAP;
-        break;
-    case GL_MIRRORED_REPEAT:
-        ti->sClamp = GR_TEXTURECLAMP_MIRROR_EXT;
-        break;
-    default:
-        ti->sClamp = GR_TEXTURECLAMP_CLAMP;
-        break;
-    }
-    switch (samp->Attrib.WrapT) {
-    case GL_REPEAT:
-        ti->tClamp = GR_TEXTURECLAMP_WRAP;
-        break;
-    case GL_MIRRORED_REPEAT:
-        ti->tClamp = GR_TEXTURECLAMP_MIRROR_EXT;
-        break;
-    default:
-        ti->tClamp = GR_TEXTURECLAMP_CLAMP;
-        break;
-    }
+    ti->mode |= wrapBits(samp->Attrib.WrapS, SST_TCLAMPS, SST_TMIRRORS,
+                         &ti->lod);
+    ti->mode |= wrapBits(samp->Attrib.WrapT, SST_TCLAMPT, SST_TMIRRORT,
+                         &ti->lod);
 }
 
 
 /*
- * Compute the Glide texture description of the levels in use for a
- * texture unit.  Returns GL_FALSE if the hardware can not sample it.
+ * Compute the hardware description of the levels in use for a texture
+ * unit.  Returns GL_FALSE if the hardware can not sample it.
  */
 GLboolean
 tdfxTexValidate(struct gl_context *ctx, struct gl_texture_object *tObj,
                 GLuint unit)
 {
-    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
     tdfxTexInfo *ti = TDFX_TEXTURE_DATA(tObj);
     const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, unit);
     struct gl_texture_image *baseImage;
-    GrTextureFormat_t format;
-    GLint minl, maxl;
+    GLint minl, maxl, format;
 
-    tdfxTexSetSampler(fxMesa, ti, samp);
+    tdfxTexSetSampler(ti, samp);
 
     minl = maxl = tObj->Attrib.BaseLevel;
     baseImage = tObj->Image[0][minl];
@@ -304,17 +254,16 @@ tdfxTexValidate(struct gl_context *ctx, struct gl_texture_object *tObj,
         logbase2(baseImage->Width) < 0 || logbase2(baseImage->Height) < 0)
        return GL_FALSE;
 
-    format = tdfxGlideFormat(baseImage->TexFormat);
-    if ((int) format < 0)
+    format = tdfxTexHwFormat(baseImage->TexFormat);
+    if (format < 0)
        return GL_FALSE;
 
-    /* compute largeLodLog2, aspect ratio and texcoord scale factors */
+    /* largest level, aspect ratio and texcoord scale factors */
     tdfxTexGetInfo(ctx, baseImage->Width, baseImage->Height,
-                   &ti->info.largeLodLog2, &ti->info.aspectRatioLog2,
+                   &ti->largeLog2, &ti->aspect,
                    &ti->sScale, &ti->tScale, NULL, NULL);
 
-    if (ti->mmMode != GR_MIPMAP_DISABLE) {
-        /* mipmapping: need to compute smallLodLog2 */
+    if (ti->mipmap) {
         maxl = MIN2(tObj->Attrib.MaxLevel,
                     minl + (GLint) baseImage->MaxNumLevels - 1);
         maxl = MIN2(maxl, minl + (GLint) (samp->Attrib.MaxLod + 0.5f));
@@ -323,21 +272,17 @@ tdfxTexValidate(struct gl_context *ctx, struct gl_texture_object *tObj,
         maxl = MAX2(maxl, minl);
         tdfxTexGetInfo(ctx, tObj->Image[0][maxl]->Width,
                        tObj->Image[0][maxl]->Height,
-                       &ti->info.smallLodLog2, NULL,
-                       NULL, NULL, NULL, NULL);
+                       &ti->smallLog2, NULL, NULL, NULL, NULL, NULL);
     }
     else {
-        /* not mipmapping: smallLodLog2 = largeLodLog2 */
-        ti->info.smallLodLog2 = ti->info.largeLodLog2;
+        ti->smallLog2 = ti->largeLog2;
     }
 
-    if (ti->minLevel != minl || ti->maxLevel != maxl ||
-        ti->info.format != format)
+    if (ti->minLevel != minl || ti->maxLevel != maxl || ti->format != format)
        ti->dirty = GL_TRUE;
     ti->minLevel = minl;
     ti->maxLevel = maxl;
-    ti->info.format = format;
-    ti->info.data = NULL;
+    ti->format = format;
     return GL_TRUE;
 }
 
@@ -442,12 +387,6 @@ tdfxNewTextureObject( struct gl_context *ctx, GLuint name, GLenum target )
 
    _mesa_initialize_texture_object( ctx, &ti->base, name, target );
 
-   ti->minFilt = GR_TEXTUREFILTER_POINT_SAMPLED;
-   ti->magFilt = GR_TEXTUREFILTER_BILINEAR;
-   ti->sClamp = GR_TEXTURECLAMP_WRAP;
-   ti->tClamp = GR_TEXTURECLAMP_WRAP;
-   ti->mmMode = GR_MIPMAP_NEAREST;
-   ti->LODblend = FXFALSE;
    ti->minLevel = ti->maxLevel = -1;
    ti->dirty = GL_TRUE;
 

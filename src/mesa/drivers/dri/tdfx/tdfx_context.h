@@ -49,7 +49,6 @@
 #include "util/xmlconfig.h"
 #include "util/driconf.h"
 
-#include "tdfx_glide.h"
 #include "tdfx_bo.h"
 #include "tdfx_cmdbuf.h"
 #include "tdfx_hw.h"
@@ -69,18 +68,7 @@
 #define TDFX_NEW_CONTEXT	0x0400
 #define TDFX_NEW_RENDER         0x1000
 #define TDFX_NEW_STIPPLE	0x2000
-#define TDFX_NEW_TEXTURE_BIND   0x4000 /* experimental */
 
-
-/* Flags for fxMesa->dirty, texture and combine uploads
- */
-#define TDFX_UPLOAD_COLOR_COMBINE	0x00000001
-#define TDFX_UPLOAD_ALPHA_COMBINE	0x00000002
-#define TDFX_UPLOAD_CONSTANT_COLOR	0x00020000
-#define TDFX_UPLOAD_TEXTURE_SOURCE	0x00100000
-#define TDFX_UPLOAD_TEXTURE_PARAMS	0x00200000
-#define TDFX_UPLOAD_TEXTURE_ENV		0x00800000
-#define TDFX_UPLOAD_TEXTURE_IMAGES	0x01000000
 
 /* Flags for software fallback cases */
 /* See correponding strings in tdfx_tris.c */
@@ -126,18 +114,6 @@
 		( fxMesa->fxScreen->chip == TDFX_CHIP_VSA100 )
 
 
-#define PACK_BGRA32(R, G, B, A)  \
-    ( (((GLuint) (R)) << 16) | \
-      (((GLuint) (G)) <<  8) | \
-      (((GLuint) (B))      ) | \
-      (((GLuint) (A)) << 24) )
-
-#define PACK_RGBA32(R, G, B, A)  \
-    ( (((GLuint) (R))      ) | \
-      (((GLuint) (G)) <<  8) | \
-      (((GLuint) (B)) << 16) | \
-      (((GLuint) (A)) << 24) )
-
 typedef struct tdfx_context tdfxContextRec;
 typedef struct tdfx_context *tdfxContextPtr;
 
@@ -153,14 +129,6 @@ typedef struct {
 
 #define TDFX_NUM_TMU		2
 
-/* texture units of a texture, Glide numbering */
-#define TDFX_TMU0		GR_TMU0
-#define TDFX_TMU1		GR_TMU1
-#define TDFX_TMU_SPLIT		98
-#define TDFX_TMU_BOTH		99
-#define TDFX_TMU_NONE		100
-
-
 /*
  * Texture object, all mipmap levels are stored in one buffer object in
  * the layout the texture units address relative to the 256 level.
@@ -173,140 +141,21 @@ typedef struct tdfxTexInfo_t
    int32_t tex_base;		/* texBaseAddr offset into bo */
    GLuint size;			/* bytes of all levels */
    GLboolean dirty;		/* images changed since the upload */
-   GrTextureFormat_t layoutFormat; /* format the buffer was laid out for */
 
-   GrTexInfo info;
+   /* hardware description of the levels in use */
+   GLint format;		/* SST_TEXFMT_* */
+   GLint largeLog2, smallLog2;	/* log2 of the wider side */
+   GLint aspect;		/* log2 of width / height, -3 ... 3 */
    GLint minLevel, maxLevel;
-   GrTextureFilterMode_t minFilt;
-   GrTextureFilterMode_t magFilt;
-   GrTextureClampMode_t sClamp;
-   GrTextureClampMode_t tClamp;
-   FxBool LODblend;
-   GrMipMapMode_t mmMode;
-   GLfloat sScale, tScale;  /* texcoord scale factor */
-   GLboolean border;
+   GLboolean mipmap;
+   GLuint mode;			/* textureMode filter and clamp bits */
+   GLuint lod;			/* tLOD mirror bits */
+   GLfloat sScale, tScale;	/* texcoord scale factor */
 }
 tdfxTexInfo;
 
 #define TDFX_TEXTURE_DATA(mesaObj) ((tdfxTexInfo *)(mesaObj))
 
-
-/* ================================================================
- *
- * We want to keep a mirror of the Glide function call parameters so we
- * can avoid updating our state too often.
- *
- * Each of these broad groups will typically have a new state flag
- * associated with it, and will be updated together.  The individual
- * Glide function calls each have a dirty flag and will only be called
- * when absolutely necessary.
- */
-
-/* for grTexSource() */
-struct tdfx_texsource {
-   struct tdfx_bo *bo;
-   int32_t Base;
-   FxU32 EvenOdd;
-   GrTexInfo *Info;
-};
-
-/* Texture object params */
-struct tdfx_texparams {
-   GrTextureClampMode_t sClamp;
-   GrTextureClampMode_t tClamp;
-   GrTextureFilterMode_t minFilt;
-   GrTextureFilterMode_t magFilt;
-   GrMipMapMode_t mmMode;
-   FxBool LODblend;
-   GLfloat LodBias;
-};
-
-/* for Voodoo3/Banshee's grColorCombine() and grAlphaCombine() */
-struct tdfx_combine {
-   GrCombineFunction_t Function;	/* Combine function */
-   GrCombineFactor_t Factor;		/* Combine scale factor */
-   GrCombineLocal_t Local;		/* Local combine source */
-   GrCombineOther_t Other;		/* Other combine source */
-   FxBool Invert;			/* Combine result inversion flag */
-};
-
-/* for Voodoo3's grTexCombine() */
-struct tdfx_texcombine {
-   GrCombineFunction_t FunctionRGB;
-   GrCombineFactor_t FactorRGB;
-   GrCombineFunction_t FunctionAlpha;
-   GrCombineFactor_t FactorAlpha;
-   FxBool InvertRGB;
-   FxBool InvertAlpha;
-};
-
-
-/* for Voodoo5's grColorCombineExt() */
-struct tdfx_combine_color_ext {
-   GrCCUColor_t SourceA;
-   GrCombineMode_t ModeA;
-   GrCCUColor_t SourceB;
-   GrCombineMode_t ModeB;
-   GrCCUColor_t SourceC;
-   FxBool InvertC;
-   GrCCUColor_t SourceD;
-   FxBool InvertD;
-   FxU32 Shift;
-   FxBool Invert;
-};
-
-/* for Voodoo5's grAlphaCombineExt() */
-struct tdfx_combine_alpha_ext {
-   GrACUColor_t SourceA;
-   GrCombineMode_t ModeA;
-   GrACUColor_t SourceB;
-   GrCombineMode_t ModeB;
-   GrACUColor_t SourceC;
-   FxBool InvertC;
-   GrACUColor_t SourceD;
-   FxBool InvertD;
-   FxU32 Shift;
-   FxBool Invert;
-};
-
-/* for Voodoo5's grTexColorCombineExt() */
-struct tdfx_color_texenv {
-   GrTCCUColor_t SourceA;
-   GrCombineMode_t ModeA;
-   GrTCCUColor_t SourceB;
-   GrCombineMode_t ModeB;
-   GrTCCUColor_t SourceC;
-   FxBool InvertC;
-   GrTCCUColor_t SourceD;
-   FxBool InvertD;
-   FxU32 Shift;
-   FxBool Invert;
-};
-
-/* for Voodoo5's grTexAlphaCombineExt() */
-struct tdfx_alpha_texenv {
-   GrTACUColor_t SourceA;
-   GrCombineMode_t ModeA;
-   GrTACUColor_t SourceB;
-   GrCombineMode_t ModeB;
-   GrTACUColor_t SourceC;
-   FxBool InvertC;
-   GrTCCUColor_t SourceD;
-   FxBool InvertD;
-   FxU32 Shift;
-   FxBool Invert;
-};
-
-/* Voodoo5's texture combine environment */
-struct tdfx_texcombine_ext {
-   struct tdfx_alpha_texenv Alpha;
-   struct tdfx_color_texenv Color;
-   GrColor_t EnvColor;
-};
-
-struct tdfx_color {
-   GrColor_t MonoColor;			/* Constant color value */
-};
 
 /* GL state the fog table was built for */
 struct tdfx_fog_key {
@@ -378,26 +227,9 @@ struct tdfx_context {
 
    GLuint new_gl_state;
    GLuint new_state;
-   GLuint dirty;
 
-   /* Mirror of hardware state, Glide parameters
-    */
+   /* GL texture unit providing the coordinates of ST0 and ST1 */
    GLuint tmu_source[TDFX_NUM_TMU];
-   struct tdfx_texsource	TexSource[TDFX_NUM_TMU];
-   struct tdfx_texparams	TexParams[TDFX_NUM_TMU];
-
-   /* Voodoo3 texture/color combine state */
-   struct tdfx_combine		ColorCombine;
-   struct tdfx_combine		AlphaCombine;
-   struct tdfx_texcombine	TexCombine[TDFX_NUM_TMU];
-
-   /* Voodoo5 texture/color combine state */
-   struct tdfx_combine_color_ext	ColorCombineExt;
-   struct tdfx_combine_alpha_ext	AlphaCombineExt;
-   struct tdfx_texcombine_ext		TexCombineExt[TDFX_NUM_TMU];
-
-   struct tdfx_color	Color;
-
    /* FBI state parts combined into one register */
    GLuint fogBits, blendEquationBits;	/* fogMode */
    struct tdfx_fog_key fogKey;
@@ -425,8 +257,6 @@ struct tdfx_context {
    GLfloat sScale0, tScale0;
    GLfloat sScale1, tScale1;
 
-   GLuint texBindNumber;
-   GLint tmuSrc;
 
    GLboolean haveTwoTMUs;      /* True if we have 2 tmu's  */
    GLboolean haveHwAlpha;
@@ -488,41 +318,6 @@ tdfx_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable );
 
 extern void
 tdfxPrepareRender( tdfxContextPtr fxMesa );
-
-/* Color packing utilities
- */
-#define TDFXPACKCOLOR332( r, g, b )					   \
-   (((b) & 0xe0) | (((g) & 0xe0) >> 3) | (((r) & 0xc0) >> 6))
-
-#define TDFXPACKCOLOR1555( r, g, b, a )					   \
-   ((((r) & 0xf8) << 7) | (((g) & 0xf8) << 2) | (((b) & 0xf8) >> 3) |	   \
-    ((a) ? 0x8000 : 0))
-
-#define TDFXPACKCOLOR565( r, g, b )					   \
-   ((((r) & 0xf8) << 8) | (((g) & 0xfc) << 3) | (((b) & 0xf8) >> 3))
-
-#define TDFXPACKCOLOR888( r, g, b )					   \
-   (((b) << 16) | ((g) << 8) | (r))
-
-#define TDFXPACKCOLOR8888( r, g, b, a )					   \
-   (((a) << 24) | ((r) << 16) | ((g) << 8) | (b))
-
-#define TDFXPACKCOLOR4444( r, g, b, a )					   \
-   ((((a) & 0xf0) << 8) | (((b) & 0xf0) << 4) | ((g) & 0xf0) | ((r) >> 4))
-
-static inline GrColor_t tdfxPackColor( GLuint cpp,
-                                       GLubyte r, GLubyte g,
-                                       GLubyte b, GLubyte a )
-{
-   switch ( cpp ) {
-   case 2:
-      return TDFXPACKCOLOR565( r, g, b );
-   case 4:
-      return TDFXPACKCOLOR8888( r, g, b, a );
-   default:
-      return 0;
-  }
-}
 
 #define DO_DEBUG		1
 #if DO_DEBUG

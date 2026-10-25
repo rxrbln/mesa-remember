@@ -40,6 +40,9 @@
 
 #include "tdfx_context.h"
 
+uint64_t tdfx_tex_level_texels(int log2size, int aspect);
+int64_t tdfx_tex_level_offset(int log2size, int aspect);
+
 extern int tdfxTMUploadTexture( tdfxContextPtr fxMesa,
                                 struct gl_texture_object *tObj );
 

@@ -42,12 +42,12 @@
 
 extern void
 tdfxTexGetInfo(const struct gl_context *ctx, int w, int h,
-               GrLOD_t *lodlevel, GrAspectRatio_t *aspectratio,
+               int *lodlevel, int *aspectratio,
                float *sscale, float *tscale,
                int *wscale, int *hscale);
 
-extern GrTextureFormat_t
-tdfxGlideFormat(mesa_format mesaFormat);
+extern int
+tdfxTexHwFormat(mesa_format mesaFormat);
 
 extern GLboolean
 tdfxTexValidate(struct gl_context *ctx, struct gl_texture_object *tObj,
