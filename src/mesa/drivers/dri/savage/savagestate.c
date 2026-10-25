@@ -1403,16 +1403,16 @@ static GLboolean savageEmitChangedRegChunk (savageContextPtr imesa,
 }
 static GLboolean savageUpdateRegister_s4(savageContextPtr imesa)
 {
-    /* Fix up watermarks */
-    if (imesa->regs.s4.drawLocalCtrl.ni.flushPdDestWrites) {
-	imesa->regs.s4.destTexWatermarks.ni.destWriteLow = 0;
+    /* The watermarks are global, once a pending write flush was used they
+     * keep the values it needs instead of toggling with the blend state */
+    if (imesa->regs.s4.drawLocalCtrl.ni.flushPdDestWrites)
+	imesa->destWriteLow = 0;
+    imesa->regs.s4.destTexWatermarks.ni.destWriteLow = imesa->destWriteLow;
+    if (!imesa->destWriteLow)
 	imesa->regs.s4.destTexWatermarks.ni.destFlush = 1;
-    } else
-	imesa->regs.s4.destTexWatermarks.ni.destWriteLow = imesa->destWriteLow;
     if (imesa->regs.s4.drawLocalCtrl.ni.flushPdZbufWrites)
-	imesa->regs.s4.zWatermarks.ni.wLow = 0;
-    else
-	imesa->regs.s4.zWatermarks.ni.wLow = imesa->zWriteLow;
+	imesa->zWriteLow = 0;
+    imesa->regs.s4.zWatermarks.ni.wLow = imesa->zWriteLow;
 
     if (imesa->dirty & SAVAGE_UPLOAD_REGS)
 	return savageEmitContiguousRegs (imesa, 0x1e, 0x39);
@@ -1420,16 +1420,16 @@ static GLboolean savageUpdateRegister_s4(savageContextPtr imesa)
 }
 static GLboolean savageUpdateRegister_s3d(savageContextPtr imesa)
 {
-    /* Fix up watermarks */
-    if (imesa->regs.s3d.drawCtrl.ni.flushPdDestWrites) {
-	imesa->regs.s3d.destTexWatermarks.ni.destWriteLow = 0;
+    /* The watermarks are global, once a pending write flush was used they
+     * keep the values it needs instead of toggling with the blend state */
+    if (imesa->regs.s3d.drawCtrl.ni.flushPdDestWrites)
+	imesa->destWriteLow = 0;
+    imesa->regs.s3d.destTexWatermarks.ni.destWriteLow = imesa->destWriteLow;
+    if (!imesa->destWriteLow)
 	imesa->regs.s3d.destTexWatermarks.ni.destFlush = 1;
-    } else
-	imesa->regs.s3d.destTexWatermarks.ni.destWriteLow = imesa->destWriteLow;
     if (imesa->regs.s3d.drawCtrl.ni.flushPdZbufWrites)
-	imesa->regs.s3d.zWatermarks.ni.wLow = 0;
-    else
-	imesa->regs.s3d.zWatermarks.ni.wLow = imesa->zWriteLow;
+	imesa->zWriteLow = 0;
+    imesa->regs.s3d.zWatermarks.ni.wLow = imesa->zWriteLow;
 
     if (imesa->dirty & SAVAGE_UPLOAD_REGS)
 	return savageEmitContiguousRegs (imesa, 0x18, 0x1c) &&
