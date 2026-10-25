@@ -49,7 +49,8 @@
 #include "GL/internal/dri_interface.h"
 
 /* Triangle register blocks of one packet, see s3vAllocVerts */
-#define S3V_VB_DWORDS	(4096 * S3VIRGE_TRI_TEX_DWORDS)
+/* The packet length field holds 16 bits, the primitive dword included */
+#define S3V_VB_DWORDS	(2048 * S3VIRGE_TRI_TEX_DWORDS)
 
 static const driOptionDescription s3v_driconf[] = {
     DRI_CONF_SECTION_QUALITY
