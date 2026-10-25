@@ -1444,18 +1444,24 @@ void r128DDInitState( r128ContextPtr rmesa )
 
    rmesa->ClearColor = 0x00000000;
 
-   /* The 3D engine takes the depth as a float in [0,1] */
+   /* The 3D engine takes the depth as a float in [0,1], its 24 bit
+    * mantissa limits the resolvable steps of the 32-bit depth buffer
+    */
+   rmesa->depth_scale = 1.0;
    switch ( rmesa->glCtx.Visual.depthBits ) {
+   case 32:
+      rmesa->ClearDepth = 0xffffffff;
+      depth_bpp = R128_Z_PIX_WIDTH_32;
+      rmesa->depth_scale = (GLfloat)0xffffffff / (GLfloat)0xffffff;
+      break;
    case 24:
       rmesa->ClearDepth = 0x00ffffff;
       depth_bpp = R128_Z_PIX_WIDTH_24;
-      rmesa->depth_scale = 1.0 / (GLfloat)0xffffff;
       break;
    case 16:
    default:
       rmesa->ClearDepth = 0x0000ffff;
       depth_bpp = R128_Z_PIX_WIDTH_16;
-      rmesa->depth_scale = 1.0 / (GLfloat)0xffff;
       break;
    }
 

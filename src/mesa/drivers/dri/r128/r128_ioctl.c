@@ -360,6 +360,10 @@ static void r128DDClear( struct gl_context *ctx, GLbitfield mask )
          value = (GLuint) (ctx->Depth.Clear * 0xffff);
          if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask)
             wmask = 0xffff;
+      } else if (drb->base.Base.Format == MESA_FORMAT_Z_UNORM32) {
+         value = (GLuint) (ctx->Depth.Clear * 0xffffffff);
+         if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask)
+            wmask = 0xffffffff;
       } else {
          value = ((GLuint) (ctx->Depth.Clear * 0xffffff) & 0xffffff) |
                  ((ctx->Stencil.Clear & 0xff) << 24);

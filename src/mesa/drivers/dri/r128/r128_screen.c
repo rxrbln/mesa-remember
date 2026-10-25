@@ -99,12 +99,13 @@ r128FillInModes( void )
       __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
    };
    /* Stencil is in hardware with the 24-bit depth buffer only, like the
-    * DRI1 driver offered 16-bit depth at 16 bpp and 24/8 at 32 bpp
+    * DRI1 driver offered 16-bit depth at 16 bpp and 24/8 at 32 bpp; 32-bit
+    * depth without stencil at 32 bpp
     */
    static const uint8_t depth_16[] = { 0, 16, 16 };
    static const uint8_t stencil_16[] = { 0, 0, 8 };
-   static const uint8_t depth_32[] = { 0, 16, 24, 16 };
-   static const uint8_t stencil_32[] = { 0, 0, 8, 8 };
+   static const uint8_t depth_32[] = { 0, 16, 24, 16, 32 };
+   static const uint8_t stencil_32[] = { 0, 0, 8, 8, 0 };
    uint8_t msaa_samples_array[1] = { 0 };
    __DRIconfig **configs, **new_configs;
 
@@ -343,8 +344,10 @@ r128CreateBuffer( __DRIscreen *driScrnPriv,
       if (mesaVis->stencilBits)
 	 _mesa_attach_and_reference_rb( &rfb->base, BUFFER_STENCIL,
 					&rfb->depth_rb->base.Base );
-   } else if (mesaVis->depthBits == 16) {
-      rfb->depth_rb = r128_create_renderbuffer( MESA_FORMAT_Z_UNORM16,
+   } else if (mesaVis->depthBits == 16 || mesaVis->depthBits == 32) {
+      rfb->depth_rb = r128_create_renderbuffer( mesaVis->depthBits == 16 ?
+						MESA_FORMAT_Z_UNORM16 :
+						MESA_FORMAT_Z_UNORM32,
 						driDrawPriv );
       _mesa_attach_and_own_rb( &rfb->base, BUFFER_DEPTH,
 			       &rfb->depth_rb->base.Base );

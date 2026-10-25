@@ -255,7 +255,7 @@ struct r128_context {
    GLuint Fallback;
    GLuint RenderIndex;
    GLfloat hw_viewport[16];
-   GLfloat depth_scale;
+   GLfloat depth_scale;			/* polygon offset unit in _MRD */
 
    uint32_t ClearColor;			/* Color used to clear color buffer */
    uint32_t ClearDepth;			/* Value used to clear depth buffer */
