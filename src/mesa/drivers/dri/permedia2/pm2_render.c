@@ -244,11 +244,11 @@ pm2Clear(struct gl_context *ctx, GLbitfield mask)
    /*
     * Depth and stencil from the Depth register and the stencil reference
     * through the normal test path; the plane not cleared is read and kept.
-    * needs hw test: Depth register holds the depth in the LB format
     */
    if (depth || stencil) {
+      /* as the Delta unit converts depth: trunc(z * 2^bits) (measured) */
       const GLuint max = drb->stencil ? 0x7fff : 0xffff;
-      const GLuint z = (GLuint) (ctx->Depth.Clear * max + 0.5f);
+      const GLuint z = MIN2((GLuint) (ctx->Depth.Clear * (max + 1)), max);
 
       ds = PM2_DM_ENABLE | PM2_DM_SOURCE_REG | (7 << PM2_DM_FUNC_SHIFT);
       if (depth)
