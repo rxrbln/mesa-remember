@@ -231,11 +231,11 @@ i128Blit( i128ContextPtr mmesa,
 
    blit->src_bo = i128_cmdbuf_add_bo(&mmesa->cmdbuf, src->bo,
                                        I128_SUBMIT_BO_READ, false);
-   blit->src_offset = 0;
+   blit->src_offset = src->offset;
    blit->src_pitch = src->pitch;
    blit->dst_bo = i128_cmdbuf_add_bo(&mmesa->cmdbuf, dst->bo,
                                        I128_SUBMIT_BO_WRITE, false);
-   blit->dst_offset = 0;
+   blit->dst_offset = dst->offset;
    blit->dst_pitch = dst->pitch;
    blit->format = i128RenderFormat(dst->cpp);
    blit->src_x = srcx;
@@ -271,7 +271,7 @@ i128ClearBuffer( i128ContextPtr mmesa, struct i128_renderbuffer *rb,
 
    clear->bo = i128_cmdbuf_add_bo(&mmesa->cmdbuf, rb->bo,
                                     I128_SUBMIT_BO_WRITE, false);
-   clear->offset = 0;
+   clear->offset = rb->offset;
    clear->pitch = rb->pitch;
    clear->format = i128RenderFormat(rb->cpp);
    clear->x = x;

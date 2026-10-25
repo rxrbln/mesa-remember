@@ -128,6 +128,7 @@ i128MapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
       *out_stride = 0;
       return;
    }
+   map += mrb->offset;
 
    stride = mrb->pitch;
 
@@ -189,7 +190,8 @@ i128UnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
       GLubyte *map = i128_bo_map( mrb->bo );
 
       if (map)
-	 i128_copy_swapped( map + (size_t) mrb->map_row * mrb->pitch,
+	 i128_copy_swapped( map + mrb->offset +
+			   (size_t) mrb->map_row * mrb->pitch,
 			   mrb->map_buffer, (size_t) mrb->map_rows * mrb->pitch,
 			   mrb->cpp, mmesa->i128Screen->aperture_swap );
    }

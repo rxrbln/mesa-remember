@@ -595,12 +595,14 @@ GLboolean i128EmitHwState( i128ContextPtr mmesa, unsigned ndw )
       c->color_bo = i128_cmdbuf_add_bo( &mmesa->cmdbuf, rb->bo,
 					I128_SUBMIT_BO_READ |
 					I128_SUBMIT_BO_WRITE, false );
+      c->color_offset = rb->offset;
       c->color_pitch = rb->pitch;
       c->color_format = i128RenderFormat( rb->cpp );
       if (drb) {
 	 c->depth_bo = i128_cmdbuf_add_bo( &mmesa->cmdbuf, drb->bo,
 					   I128_SUBMIT_BO_READ |
 					   I128_SUBMIT_BO_WRITE, false );
+	 c->depth_offset = drb->offset;
 	 c->depth_pitch = drb->pitch;
       } else {
 	 c->depth_bo = I128_NO_BO;

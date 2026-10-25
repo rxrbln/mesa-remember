@@ -66,6 +66,13 @@
 
 #include "utils.h"
 
+/* DRI2 buffer flags of the X driver: the buffer object is the pinned
+ * screen reservation, the buffer starts at an offset of 16 byte units into
+ * it (page flip images)
+ */
+#define I128_DRI2_BUFFER_PINNED		0x1
+#define I128_DRI2_BUFFER_OFFSET_SHIFT	8
+
 #ifndef I128_DEBUG
 int I128_DEBUG = (0);
 #endif
@@ -367,6 +374,7 @@ i128_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
 
       rb->pitch = buffers[i].pitch;
       rb->cpp = buffers[i].cpp;
+      rb->offset = (buffers[i].flags >> I128_DRI2_BUFFER_OFFSET_SHIFT) << 4;
 
       if (rb->bo && rb->bo->name == buffers[i].name)
 	 continue;
@@ -377,6 +385,8 @@ i128_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
 		 buffers[i].cpp, buffers[i].pitch);
 
       bo = i128_bo_open_name( &i128Screen->bom, buffers[i].name );
+      if (bo && (buffers[i].flags & I128_DRI2_BUFFER_PINNED))
+	 bo->pinned = true;
       i128_bo_reference( &rb->bo, bo );
       i128_bo_unref( bo );
    }

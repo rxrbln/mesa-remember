@@ -48,6 +48,7 @@ struct i128_bo {
    uint32_t name;		/* flink name, 0 for local objects */
    uint64_t size;
    void *map;
+   bool pinned;		/* the screen reservation, always in video memory */
 };
 
 bool i128_bo_manager_init(struct i128_bo_manager *bom, int fd);

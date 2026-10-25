@@ -171,6 +171,7 @@ struct i128_renderbuffer {
    struct i128_bo *bo;
    unsigned int cpp;
    unsigned int pitch;		/* bytes */
+   unsigned int offset;		/* into the buffer object, page flip images */
    __DRIdrawable *dPriv;
 
    /* Byte order conversion staging of a mapping, see i128_swap.h */
