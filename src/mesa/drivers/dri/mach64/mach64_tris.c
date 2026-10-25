@@ -306,16 +306,15 @@ static inline void mach64_draw_line( mach64ContextPtr mmesa,
    vb = (CARD32 *)mach64AllocDmaLow( mmesa, vbsiz * sizeof(CARD32) );
    vbchk = vb + vbsiz;
 
+   /* v1 is the provoking vertex: slot 3 of both triangles for flat shading */
    LE32_OUT( pxy0, (( x0 - ix ) << 16) | (( y0 - iy ) & 0xffff) );
    COPY_VERTEX( vb, vertsize, v0, 1 );
-   LE32_OUT( pxy1, (( x1 - ix ) << 16) | (( y1 - iy ) & 0xffff) );
-   COPY_VERTEX( vb, vertsize, v1, 2 );
    LE32_OUT( pxy0, (( x0 + ix ) << 16) | (( y0 + iy ) & 0xffff) );
-   COPY_VERTEX_OOA( vb, vertsize, v0, 3 );
-   LE32_OUT( vb++, fui( ooa ) );
+   COPY_VERTEX( vb, vertsize, v0, 2 );
+   LE32_OUT( pxy1, (( x1 - ix ) << 16) | (( y1 - iy ) & 0xffff) );
+   COPY_VERTEX_OOA( vb, vertsize, v1, 3 );
+   LE32_OUT( vb++, fui( -ooa ) );
 
-   ooa = -ooa;
-   
    LE32_OUT( pxy1, (( x1 + ix ) << 16) | (( y1 + iy ) & 0xffff) );
    COPY_VERTEX_OOA( vb, vertsize, v1, 1 );
    LE32_OUT( vb++, fui( ooa ) );
