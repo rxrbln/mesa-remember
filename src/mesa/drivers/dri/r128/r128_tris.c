@@ -1237,14 +1237,17 @@ static void r128ChooseEltMode( struct gl_context *ctx )
    rmesa->elts_mode = GL_FALSE;
    rmesa->vb_count = count;
    rmesa->vb_sent = GL_FALSE;
+   rmesa->vb_bo = NULL;
    if (rmesa->Fallback || rmesa->RenderIndex != 0)
       return;
 
+   /* Copied by the kernel or stored in a vertex buffer object */
    rmesa->elts_mode = rmesa->r128Screen->indexed &&
 		      !(R128_DEBUG & DEBUG_NO_ELTS) &&
 		      count && count <= 0xffff &&
-		      count * rmesa->vertex_size * 4 <=
-		      rmesa->r128Screen->vertex_max;
+		      (count * rmesa->vertex_size * 4 <=
+		       rmesa->r128Screen->vertex_max ||
+		       count * rmesa->vertex_size * 4 <= rmesa->vbo_size);
 
    if (rmesa->elts_mode) {
       tnl->Driver.Render.PrimTabVerts = r128_render_tab_idx_verts;

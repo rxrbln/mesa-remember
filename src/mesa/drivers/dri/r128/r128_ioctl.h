@@ -59,6 +59,8 @@ GLboolean r128Blit( r128ContextPtr rmesa,
                     GLsizei width, GLsizei height );
 GLuint r128RenderFormat( GLuint cpp );
 GLboolean r128GrowElts( r128ContextPtr rmesa, unsigned n );
+void r128InitVertexBos( r128ContextPtr rmesa );
+void r128FreeVertexBos( r128ContextPtr rmesa );
 
 extern void r128InitIoctlFuncs( struct dd_function_table *functions );
 

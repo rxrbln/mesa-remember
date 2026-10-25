@@ -299,6 +299,15 @@ struct r128_context {
    unsigned elt_total;
    unsigned elt_used;
 
+   /* Ring of GART buffer objects the vertex buffers are stored in, little
+    * endian, and the one holding the vertices of the pipeline run
+    */
+   struct r128_bo **vbo;
+   unsigned vbo_nr, vbo_max, vbo_cur;
+   unsigned vbo_size, vbo_used;		/* bytes */
+   struct r128_bo *vb_bo;
+   unsigned vb_offset;
+
    /* Current render target and scissor
     */
    struct r128_renderbuffer *draw_rb;
@@ -367,5 +376,6 @@ extern int R128_DEBUG;
 #define DEBUG_VERBOSE_FALL	0x80
 #define DEBUG_NOWAIT		0x100
 #define DEBUG_NO_ELTS		0x200
+#define DEBUG_NO_VBO		0x400
 
 #endif /* __R128_CONTEXT_H__ */

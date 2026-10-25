@@ -283,6 +283,9 @@ r128InitScreen( __DRIscreen *sPriv )
    if ( r128GetParam( sPriv->fd, R128_PARAM_INDEXED, &value ) == 0 )
       r128Screen->indexed = value;
 
+   if ( r128GetParam( sPriv->fd, R128_PARAM_VERTEX_BO, &value ) == 0 )
+      r128Screen->vertex_bo = value;
+
    if ( !r128_bo_manager_init( &r128Screen->bom, sPriv->fd ) )
       goto fail;
 

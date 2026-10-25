@@ -35,6 +35,8 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include <errno.h>
 #include <string.h>
 
+#include "util/u_math.h"
+
 #include "main/macros.h"
 #include "main/framebuffer.h"
 #include "main/image.h"
@@ -50,6 +52,10 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 /* Share of video memory referenced by one submission */
 #define R128_BATCH_VRAM_PERCENT	70
+
+/* Vertex buffer objects of a context, at most a quarter of the GART */
+#define R128_VBO_SIZE		(256 * 1024)
+#define R128_VBO_MIN_SIZE	(16 * 1024)
 
 static void
 r128Submit( r128ContextPtr rmesa )
@@ -115,12 +121,151 @@ r128GrowElts( r128ContextPtr rmesa, unsigned n )
    return GL_TRUE;
 }
 
+static struct r128_bo *
+r128NewVertexBo( r128ContextPtr rmesa )
+{
+   struct r128_bo *bo = r128_bo_create(&rmesa->r128Screen->bom,
+                                       rmesa->vbo_size, R128_GEM_DOMAIN_GART);
+
+   if (bo && !r128_bo_map(bo)) {
+      r128_bo_unref(bo);
+      bo = NULL;
+   }
+   return bo;
+}
+
+/**
+ * Size the vertex buffer object ring by the GART beside the ring.  One
+ * buffer is created up front, so storing vertices never fails later.
+ */
+void
+r128InitVertexBos( r128ContextPtr rmesa )
+{
+   const uint64_t gart = rmesa->r128Screen->vertex_bo;
+   unsigned size = MIN2(R128_VBO_SIZE, gart / 8) & ~4095;
+
+   if (size < R128_VBO_MIN_SIZE || (R128_DEBUG & DEBUG_NO_VBO))
+      return;
+
+   rmesa->vbo_size = size;
+   rmesa->vbo_max = MAX2(2, gart / 4 / size);
+   rmesa->vbo = calloc(rmesa->vbo_max, sizeof(*rmesa->vbo));
+   if (rmesa->vbo)
+      rmesa->vbo[0] = r128NewVertexBo(rmesa);
+   if (!rmesa->vbo || !rmesa->vbo[0]) {
+      free(rmesa->vbo);
+      rmesa->vbo = NULL;
+      rmesa->vbo_size = 0;
+      return;
+   }
+   rmesa->vbo_nr = 1;
+   rmesa->vbo_cur = 0;
+   rmesa->vbo_used = 0;
+}
+
+void
+r128FreeVertexBos( r128ContextPtr rmesa )
+{
+   unsigned i;
+
+   for (i = 0; i < rmesa->vbo_nr; i++)
+      r128_bo_unref(rmesa->vbo[i]);
+   free(rmesa->vbo);
+   rmesa->vbo = NULL;
+   rmesa->vbo_nr = 0;
+   rmesa->vbo_size = 0;
+}
+
+/* Move on to the next buffer of the ring.  While the engine still reads it
+ * a new buffer is inserted, at the maximum the engine is waited for.
+ */
+static void
+r128NextVertexBo( r128ContextPtr rmesa )
+{
+   struct r128_cmdbuf *cb = &rmesa->cmdbuf;
+   unsigned next = (rmesa->vbo_cur + 1) % rmesa->vbo_nr;
+   struct r128_bo *bo = rmesa->vbo[next];
+
+   if (rmesa->vbo_nr < rmesa->vbo_max &&
+       (r128_cmdbuf_references(cb, bo) || r128_bo_busy(bo))) {
+      struct r128_bo *nbo = r128NewVertexBo(rmesa);
+
+      if (nbo) {
+         memmove(&rmesa->vbo[next + 1], &rmesa->vbo[next],
+                 (rmesa->vbo_nr - next) * sizeof(*rmesa->vbo));
+         rmesa->vbo[next] = nbo;
+         rmesa->vbo_nr++;
+         bo = nbo;
+      }
+   }
+
+   if (r128_cmdbuf_references(cb, bo))
+      r128Submit(rmesa);
+   r128_bo_wait(bo, 0);
+
+   rmesa->vbo_cur = next;
+   rmesa->vbo_used = 0;
+}
+
+/* Store the vertices of the pipeline run in a vertex buffer object once,
+ * the engine reads them in place
+ */
+static void
+r128StoreVertexBo( r128ContextPtr rmesa )
+{
+   const GLuint ndw = rmesa->vb_count * rmesa->vertex_size;
+   const uint32_t *src = (const uint32_t *) rmesa->verts;
+   uint32_t *dst;
+   GLuint i;
+
+   if (rmesa->vb_bo || ndw * 4 > rmesa->vbo_size)
+      return;
+
+   if (rmesa->vbo_used + ndw * 4 > rmesa->vbo_size)
+      r128NextVertexBo(rmesa);
+
+   rmesa->vb_bo = rmesa->vbo[rmesa->vbo_cur];
+   rmesa->vb_offset = rmesa->vbo_used;
+   rmesa->vbo_used = ALIGN_POT(rmesa->vbo_used + ndw * 4, 32);
+
+   /* Byte reversing stores on big-endian hosts */
+   dst = (uint32_t *) ((char *) rmesa->vb_bo->map + rmesa->vb_offset);
+#if UTIL_ARCH_BIG_ENDIAN
+   for (i = 0; i < ndw; i++)
+      dst[i] = util_cpu_to_le32(src[i]);
+#else
+   (void) i;
+   memcpy(dst, src, ndw * 4);
+#endif
+}
+
 /* The vertices of the pipeline run become the vertex buffer */
 static GLboolean
 r128EmitVertexBuffer( r128ContextPtr rmesa )
 {
    struct drm_r128_pkt_vertex_buffer *pkt;
    GLuint ndw = rmesa->vb_count * rmesa->vertex_size;
+
+   if (rmesa->vb_bo) {
+      struct drm_r128_pkt_vertex_bo *vbo;
+      /* In the GART like texture only buffers */
+      int index = r128_cmdbuf_add_bo(&rmesa->cmdbuf, rmesa->vb_bo,
+                                     R128_SUBMIT_BO_READ, true);
+
+      if (index < 0)
+         return GL_FALSE;
+      vbo = (struct drm_r128_pkt_vertex_bo *)
+         r128_cmdbuf_packet(&rmesa->cmdbuf, R128_PKT_VERTEX_BO,
+                            sizeof(*vbo) / 4);
+      if (!vbo)
+         return GL_FALSE;
+      vbo->bo = index;
+      vbo->offset = rmesa->vb_offset;
+      vbo->format = rmesa->vertex_format;
+      vbo->count = rmesa->vb_count;
+      rmesa->vb_sent = GL_TRUE;
+      return GL_TRUE;
+   }
 
    pkt = (struct drm_r128_pkt_vertex_buffer *)
       r128_cmdbuf_packet(&rmesa->cmdbuf, R128_PKT_VERTEX_BUFFER,
@@ -144,14 +289,22 @@ r128FlushElts( r128ContextPtr rmesa )
    struct drm_r128_pkt_indices *pkt;
    GLuint count = rmesa->elt_used;
    GLuint ndw = (count + 1) / 2;
-   GLuint i;
-   GLuint vb_ndw = 1 + sizeof(struct drm_r128_pkt_vertex_buffer) / 4 +
-                   rmesa->vb_count * rmesa->vertex_size;
+   GLuint i, vb_ndw;
 
    rmesa->elt_used = 0;
 
    if (!rmesa->draw_rb || !rmesa->draw_rb->bo)
       return;
+
+   /* May submit, ahead of the state of this packet */
+   if (rmesa->vbo_size)
+      r128StoreVertexBo(rmesa);
+
+   if (rmesa->vb_bo)
+      vb_ndw = 1 + sizeof(struct drm_r128_pkt_vertex_bo) / 4;
+   else
+      vb_ndw = 1 + sizeof(struct drm_r128_pkt_vertex_buffer) / 4 +
+               rmesa->vb_count * rmesa->vertex_size;
 
    if (!r128EmitHwState(rmesa, vb_ndw + 1 + sizeof(*pkt) / 4 + ndw))
       return;
