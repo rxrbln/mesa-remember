@@ -250,7 +250,7 @@ myst_alpha_passes( GLenum func, GLubyte a, GLubyte ref )
  * needs swrast.  Logic ops take one color per primitive.
  */
 static enum myst_alpha_result
-myst_alpha_check( const mystContextPtr mmesa, mystVertex *const *v, int n )
+myst_alpha_check( mystContextPtr mmesa, mystVertex *const *v, int n )
 {
    GLboolean equal = GL_TRUE, opaque = GL_TRUE;
    const GLubyte a = v[0]->v.color[3];
@@ -262,8 +262,28 @@ myst_alpha_check( const mystContextPtr mmesa, mystVertex *const *v, int n )
 	    return MYST_SOFTWARE;
       return MYST_DRAW;
    }
+   mmesa->trans = 0;
    if (mmesa->alpha_mode == MYST_ALPHA_OFF)
       return MYST_DRAW;
+
+   /* Coverage nearest to the mean alpha: 1/2, 1/4, 1/8 or none of the
+    * pixels of the 4x4 patterns, the HAL's thresholds; texel alpha by the
+    * key, unless it replaces the fragment alpha
+    */
+   if (mmesa->alpha_mode == MYST_ALPHA_STIPPLE) {
+      GLuint sum = 0;
+
+      if (mmesa->alpha_tex && !mmesa->alpha_modulate)
+	 return MYST_DRAW;
+      for (i = 0; i < n; i++)
+	 sum += v[i]->v.color[3];
+      sum /= n;
+      if (sum < 16)
+	 return MYST_SKIP;
+      mmesa->trans = (sum < 48 ? 0x7 : sum < 96 ? 0x3 : sum < 192 ? 0x1 : 0) <<
+		     MYST_TRANS_SHIFT;
+      return MYST_DRAW;
+   }
 
    for (i = 0; i < n; i++) {
       equal &= v[i]->v.color[3] == a;
@@ -355,8 +375,8 @@ myst_tri_hw( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
    mystReserveRegs( mmesa, MYST_TRI_REGS );
 
    dwgctl = mmesa->logic_dwgctl ? mmesa->logic_dwgctl :
-	    tex ? (mmesa->dwgctl & ~0xf) | MYST_OPCOD_TEXTURE_TRAP :
-		  mmesa->dwgctl;
+	    (tex ? (mmesa->dwgctl & ~0xf) | MYST_OPCOD_TEXTURE_TRAP :
+		   mmesa->dwgctl) | mmesa->trans;
    if (dwgctl != mmesa->cur_dwgctl) {
       mystReg( mmesa, MYST_DWGCTL, dwgctl );
       mmesa->cur_dwgctl = dwgctl;

@@ -50,6 +50,8 @@
 #	define MYST_SOLID			(1 << 11)
 #	define MYST_SHFTZERO			(1 << 14)
 #	define MYST_BOP_COPY			(0xc << 16)
+#	define MYST_TRANS_SHIFT			20	/* 4x4 pattern, 0 opaque */
+#	define MYST_TRANS_MASK			(0xf << 20)
 #	define MYST_TRANSC			(1 << 30)	/* 2164W solid fills */
 #define MYST_MACCESS		0x1c04
 #	define MYST_MA_PW16			(1 << 0)

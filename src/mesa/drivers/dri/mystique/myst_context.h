@@ -59,6 +59,10 @@
                   DRI_CONF_ENUM(2, "Prefer 16 bits per texel") \
                   DRI_CONF_ENUM(3, "Force 16 bits per texel"))
 
+#define DRI_CONF_ALPHA_STIPPLE(def) \
+   DRI_CONF_OPT_B(alpha_stipple, def, \
+                  "Alpha blending as screen door transparency (approximate, fast)")
+
 #define DRI_CONF_NO_RAST(def) \
    DRI_CONF_OPT_B(no_rast, def, "Disable 3D acceleration")
 
@@ -85,6 +89,7 @@
 #define MYST_ALPHA_OFF			0
 #define MYST_ALPHA_TEST			1	/* GL alpha test */
 #define MYST_ALPHA_BLEND		2	/* SRC_ALPHA, ONE_MINUS_SRC_ALPHA */
+#define MYST_ALPHA_STIPPLE		3	/* the same as transparency pattern */
 
 /* Texture pitch 8 << 0..7 texels (TEXCTL tpitch), heights to 2048 */
 #define MYST_MAX_TEXTURE_LEVEL		10
@@ -227,6 +232,8 @@ struct myst_context {
    GLubyte alpha_ref;
    GLboolean alpha_tex;		/* fragment alpha from the texture */
    GLboolean alpha_modulate;	/* times the vertex alpha */
+   GLboolean alpha_stipple;	/* driconf alpha_stipple */
+   GLuint trans;		/* DWGCTL transparency of the primitive */
 
    GLuint logic_dwgctl;		/* constant colored logic op trapezoids, 0 off */
    GLboolean spec_add;		/* secondary color summed into the vertex */

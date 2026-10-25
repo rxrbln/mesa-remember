@@ -199,6 +199,9 @@ mystUpdateTextureState( struct gl_context *ctx )
       if (mmesa->alpha_mode == MYST_ALPHA_TEST)
 	 ok = mystSetupKeyTexture( mmesa, t, ctx->Color.AlphaFunc,
 				   ctx->Color.AlphaRef );
+      else if (mmesa->alpha_mode == MYST_ALPHA_STIPPLE)
+	 ok = mystSetupKeyTexture( mmesa, t, t->alpha_binary ? GL_GREATER : GL_GEQUAL,
+				   t->alpha_binary ? 0.0f : 0.5f );
       else
 	 ok = t->alpha_binary && mystSetupKeyTexture( mmesa, t, GL_GREATER, 0.0f );
    }

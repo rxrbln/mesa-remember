@@ -262,9 +262,15 @@ static GLboolean mystUpdateAlpha( struct gl_context *ctx )
    if (test)
       mmesa->alpha_mode = MYST_ALPHA_TEST;
    else if (blend) {
-      if (!mystBlendIsSrcAlpha( ctx ) || zwrite)
+      if (!mystBlendIsSrcAlpha( ctx ))
 	 return GL_FALSE;
-      mmesa->alpha_mode = MYST_ALPHA_BLEND;
+      /* The HAL blends with transparency patterns, depth writes included */
+      if (mmesa->alpha_stipple)
+	 mmesa->alpha_mode = MYST_ALPHA_STIPPLE;
+      else if (zwrite)
+	 return GL_FALSE;
+      else
+	 mmesa->alpha_mode = MYST_ALPHA_BLEND;
    }
    return GL_TRUE;
 }
