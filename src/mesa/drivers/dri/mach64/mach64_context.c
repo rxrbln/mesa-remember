@@ -327,6 +327,12 @@ mach64_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
        !screen->dri2.loader->getBuffersWithFormat)
       return;
 
+   /* The server fills a fake front from the real front, pending front
+    * rendering has to reach the real front first
+    */
+   if (mmesa->front_buffer_dirty)
+      mmesa->glCtx.Driver.Flush( &mmesa->glCtx, 0 );
+
    FLUSH_BATCH( mmesa );
 
    if (mfb->color_rb[0] &&
