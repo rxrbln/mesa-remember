@@ -1103,9 +1103,9 @@ static void savageUpdateTex0State_s4( struct gl_context *ctx )
     savage4_set_wrap_mode( imesa, 0, samp->Attrib.WrapS, samp->Attrib.WrapT );
     savage4_set_filter_mode( imesa, 0, samp->Attrib.MinFilter, samp->Attrib.MagFilter );
 
+    /* The offset applies with a zero bias too, a bias that cancels it
+     * must not stick */
     lodBias = ctx->Texture.Unit[0].LodBias + samp->Attrib.LodBias;
-    if((lodBias !=0.0F) ||
-       (imesa->regs.s4.texCtrl[0].ni.dBias != 0))
     {
 	int bias = (int)(lodBias * 16.0) +
 	    SAVAGE4_LOD_OFFSET;
@@ -1282,9 +1282,9 @@ static void savageUpdateTex1State_s4( struct gl_context *ctx )
     savage4_set_wrap_mode( imesa, 1, samp->Attrib.WrapS, samp->Attrib.WrapT );
     savage4_set_filter_mode( imesa, 1, samp->Attrib.MinFilter, samp->Attrib.MagFilter );
 
+    /* The offset applies with a zero bias too, a bias that cancels it
+     * must not stick */
     lodBias = ctx->Texture.Unit[1].LodBias + samp->Attrib.LodBias;
-    if((lodBias !=0.0F) ||
-       (imesa->regs.s4.texCtrl[1].ni.dBias != 0))
     {
 	int bias = (int)(lodBias * 16.0) +
 	    SAVAGE4_LOD_OFFSET;
