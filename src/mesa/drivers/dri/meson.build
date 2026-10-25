@@ -104,6 +104,11 @@ if with_dri_tdfx
   _dri_drivers += libtdfx
   _dri_link += 'tdfx_dri.so'
 endif
+if with_dri_permedia2
+  subdir('permedia2')
+  _dri_drivers += libpermedia2
+  _dri_link += 'permedia2_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(
