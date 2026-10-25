@@ -143,6 +143,9 @@ static GLint
 pm2_blend_op(GLenum src, GLenum dst, GLuint *ramp)
 {
    *ramp = 0;
+   /* replacing the destination needs no blend unit */
+   if (src == GL_ONE && dst == GL_ZERO)
+      return 0;
    if (src == GL_SRC_ALPHA && dst == GL_ONE_MINUS_SRC_ALPHA)
       return 84;
    if (src == GL_ONE && dst == GL_ONE_MINUS_SRC_ALPHA) {
