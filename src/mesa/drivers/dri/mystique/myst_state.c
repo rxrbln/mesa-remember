@@ -1,0 +1,370 @@
+/*
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ * All Rights Reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * on the rights to use, copy, modify, merge, publish, distribute, sub
+ * license, and/or sell copies of the Software, and to permit persons to whom
+ * the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.  IN NO EVENT SHALL
+ * THE AUTHORS AND/OR THEIR SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+/**
+ * \file myst_state.c
+ * GL state to drawing engine state of the Mystique driver.  The engine has
+ * Gouraud shading, a 16 bit depth buffer with all compare functions, a
+ * plane mask, dithering and one nearest sampled texture, modulated or not;
+ * blending, alpha test, fog, logic ops with shading and stencil are done by
+ * swrast.
+ */
+
+#include "main/glheader.h"
+#include "main/macros.h"
+#include "main/colormac.h"
+#include "main/framebuffer.h"
+#include "main/fbobject.h"
+#include "main/stencil.h"
+#include "main/state.h"
+#include "main/viewport.h"
+#include "swrast/swrast.h"
+#include "swrast_setup/swrast_setup.h"
+#include "tnl/tnl.h"
+#include "tnl/t_context.h"
+#include "tnl/t_pipeline.h"
+
+#include "myst_context.h"
+#include "myst_ioctl.h"
+#include "myst_state.h"
+#include "myst_tex.h"
+#include "myst_tris.h"
+#include "myst_vb.h"
+
+/* =============================================================
+ * Window position and viewport transformation
+ */
+
+/* Window coordinates with y up and depth in [0, 1], the triangle setup
+ * flips y and scales the depth for the engine.
+ */
+void mystCalcViewport( struct gl_context *ctx )
+{
+   mystContextPtr mmesa = MYST_CONTEXT(ctx);
+   float scale[3], translate[3];
+
+   _mesa_get_viewport_xform(ctx, 0, scale, translate);
+   _math_matrix_viewport(&mmesa->ViewportMatrix, scale, translate, 1.0);
+}
+
+/* Clip rectangle in buffer coordinates: the drawable intersected with
+ * the scissor rectangle.
+ */
+static void mystUpdateClipping( struct gl_context *ctx )
+{
+   mystContextPtr mmesa = MYST_CONTEXT(ctx);
+   const struct gl_framebuffer *fb = ctx->DrawBuffer;
+   int y1 = fb->_Ymin;
+   int y2 = fb->_Ymax;
+
+   if (_mesa_is_winsys_fbo(fb)) {
+      y1 = fb->Height - fb->_Ymax;
+      y2 = fb->Height - fb->_Ymin;
+   }
+
+   mmesa->clip.x1 = MAX2(fb->_Xmin, 0);
+   mmesa->clip.y1 = MAX2(y1, 0);
+   mmesa->clip.x2 = MAX2(fb->_Xmax, 0);
+   mmesa->clip.y2 = MAX2(y2, 0);
+   mmesa->dirty |= MYST_UPLOAD_CLIP;
+}
+
+/* Render target limits of the kernel interface: linearized pitches and
+ * buffers at offset 0 of their buffer objects
+ */
+static GLboolean
+mystRenderTarget( const struct myst_renderbuffer *rb )
+{
+   return rb->bo && (rb->cpp == 2 || rb->cpp == 4) &&
+	  mystPitchOk( rb->pitch / rb->cpp ) &&
+	  rb->base.Base.Width * rb->cpp <= rb->pitch &&
+	  rb->base.Base.Height <= 4096;
+}
+
+/* Select the render target, falling back to software for buffers the
+ * hardware can not render to.
+ */
+void mystUpdateDrawBuffer( struct gl_context *ctx )
+{
+   mystContextPtr mmesa = MYST_CONTEXT(ctx);
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct myst_renderbuffer *rb = NULL;
+   struct myst_renderbuffer *drb = NULL;
+   GLboolean fallback = GL_FALSE;
+
+   FLUSH_BATCH( mmesa );
+
+   if (!_mesa_is_winsys_fbo(fb) || fb->_NumColorDrawBuffers != 1) {
+      /* GL_NONE or GL_FRONT_AND_BACK or user framebuffer objects */
+      fallback = GL_TRUE;
+   } else {
+      switch ( fb->_ColorDrawBufferIndexes[0] ) {
+      case BUFFER_FRONT_LEFT:
+      case BUFFER_BACK_LEFT:
+	 rb = myst_renderbuffer(fb->_ColorDrawBuffers[0]);
+	 break;
+      default:
+	 fallback = GL_TRUE;
+	 break;
+      }
+   }
+
+   if (rb && !mystRenderTarget(rb))
+      fallback = GL_TRUE;
+
+   /* The depth buffer shares PITCH with the color buffer */
+   if (rb && !fallback && fb->Visual.depthBits) {
+      drb = ((struct myst_framebuffer *) fb)->depth_rb;
+      if (!drb || !drb->bo || drb->cpp != 2 ||
+	  drb->pitch / drb->cpp != rb->pitch / rb->cpp ||
+	  drb->base.Base.Width < rb->base.Base.Width ||
+	  drb->base.Base.Height < rb->base.Base.Height)
+	 fallback = GL_TRUE;
+   }
+
+   if (fallback) {
+      rb = NULL;
+      drb = NULL;
+   }
+
+   if (rb != mmesa->draw_rb || drb != mmesa->depth_rb) {
+      mmesa->dirty |= MYST_UPLOAD_ALL;
+      mmesa->NewGLState |= _NEW_DEPTH | _NEW_COLOR;
+   }
+
+   mmesa->draw_rb = rb;
+   mmesa->depth_rb = drb;
+
+   mystUpdateClipping( ctx );
+   mystCalcViewport( ctx );
+
+   FALLBACK( ctx, MYST_FALLBACK_DRAW_BUFFER, fallback );
+}
+
+/* =============================================================
+ * Drawing engine state
+ */
+
+static GLuint
+mystDepthCompare( GLenum func )
+{
+   switch (func) {
+   case GL_LESS:
+      return MYST_ZMODE_ZLT;
+   case GL_EQUAL:
+      return MYST_ZMODE_ZE;
+   case GL_LEQUAL:
+      return MYST_ZMODE_ZLTE;
+   case GL_GREATER:
+      return MYST_ZMODE_ZGT;
+   case GL_NOTEQUAL:
+      return MYST_ZMODE_ZNE;
+   case GL_GEQUAL:
+      return MYST_ZMODE_ZGTE;
+   default:
+      return MYST_ZMODE_NOZCMP;
+   }
+}
+
+/* Plane mask of the color mask, the cpp 2 value replicated */
+static GLuint
+mystPlaneMask( const struct gl_context *ctx, GLuint cpp )
+{
+   GLubyte m[4];
+   GLuint mask;
+   int i;
+
+   for (i = 0; i < 4; i++)
+      m[i] = GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, i) ? 0xff : 0;
+   mask = mystPackColor( cpp, m[0], m[1], m[2], m[3] );
+   return cpp == 2 ? (mask & 0xffff) | (mask << 16) : mask;
+}
+
+/* Blending that leaves the destination untouched by the source factors */
+static GLboolean
+mystBlendIsReplace( const struct gl_context *ctx )
+{
+   return ctx->Color.Blend[0].EquationRGB == GL_FUNC_ADD &&
+	  ctx->Color.Blend[0].EquationA == GL_FUNC_ADD &&
+	  ctx->Color.Blend[0].SrcRGB == GL_ONE &&
+	  ctx->Color.Blend[0].DstRGB == GL_ZERO &&
+	  ctx->Color.Blend[0].SrcA == GL_ONE &&
+	  ctx->Color.Blend[0].DstA == GL_ZERO;
+}
+
+/**
+ * Recompute the engine state from the GL state, called with no trapezoids
+ * pending.
+ */
+static void mystUpdateHwState( struct gl_context *ctx )
+{
+   mystContextPtr mmesa = MYST_CONTEXT(ctx);
+   struct myst_renderbuffer *rb = mmesa->draw_rb;
+   GLuint maccess, plnwt, dwgctl;
+
+   mystUpdateTextureState( ctx );
+
+   /* Gouraud shading needs the ZI or I access type, I compares without
+    * updating; I with NOZCMP draws without depth buffer
+    */
+   dwgctl = MYST_OPCOD_TRAP | MYST_SHFTZERO | MYST_BOP_COPY;
+   mmesa->draw_nothing = GL_FALSE;
+   if (ctx->Depth.Test && mmesa->depth_rb) {
+      dwgctl |= mystDepthCompare( ctx->Depth.Func );
+      dwgctl |= ctx->Depth.Mask ? MYST_ATYPE_ZI : MYST_ATYPE_I;
+      mmesa->draw_nothing = ctx->Depth.Func == GL_NEVER;
+   } else {
+      dwgctl |= MYST_ATYPE_I | MYST_ZMODE_NOZCMP;
+   }
+
+   maccess = 0;
+   if (rb) {
+      maccess = rb->cpp == 4 ? MYST_MA_PW32 : MYST_MA_PW16;
+      if (!ctx->Color.DitherFlag)
+	 maccess |= MYST_MA_NODITHER;
+   }
+   plnwt = rb ? mystPlaneMask( ctx, rb->cpp ) : ~0u;
+
+   FALLBACK( ctx, MYST_FALLBACK_BLEND,
+	     ctx->Color.BlendEnabled && !mystBlendIsReplace( ctx ) );
+   FALLBACK( ctx, MYST_FALLBACK_ALPHA_TEST, ctx->Color.AlphaEnabled &&
+	     ctx->Color.AlphaFunc != GL_ALWAYS );
+   FALLBACK( ctx, MYST_FALLBACK_LOGICOP, ctx->Color.ColorLogicOpEnabled &&
+	     ctx->Color.LogicOp != GL_COPY );
+   FALLBACK( ctx, MYST_FALLBACK_FOG, ctx->Fog.Enabled );
+   FALLBACK( ctx, MYST_FALLBACK_STENCIL, _mesa_stencil_is_enabled( ctx ) );
+   FALLBACK( ctx, MYST_FALLBACK_SPECULAR, _mesa_need_secondary_color( ctx ) );
+
+   if (maccess != mmesa->maccess || plnwt != mmesa->plnwt ||
+       dwgctl != mmesa->dwgctl) {
+      mmesa->maccess = maccess;
+      mmesa->plnwt = plnwt;
+      mmesa->dwgctl = dwgctl;
+      mmesa->dirty |= MYST_UPLOAD_CONTEXT;
+   }
+}
+
+/* =============================================================
+ * Driver hooks
+ */
+
+static void mystRenderMode( struct gl_context *ctx, GLenum mode )
+{
+   FALLBACK( ctx, MYST_FALLBACK_RENDERMODE, (mode != GL_RENDER) );
+}
+
+/* The front buffer is fetched from the window system on first use */
+static void mystDDDrawBuffer( struct gl_context *ctx )
+{
+   __DRIcontext *driContext = MYST_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+       driContext->driDrawablePriv)
+      myst_update_renderbuffers( driContext, driContext->driDrawablePriv );
+
+   mystUpdateDrawBuffer( ctx );
+}
+
+static void mystDDReadBuffer( struct gl_context *ctx, GLenum mode )
+{
+   __DRIcontext *driContext = MYST_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+       driContext->driReadablePriv)
+      myst_update_renderbuffers( driContext, driContext->driReadablePriv );
+}
+
+static void mystViewport( struct gl_context *ctx )
+{
+   mystCalcViewport( ctx );
+}
+
+static void mystDDValidateState( struct gl_context *ctx )
+{
+   mystContextPtr mmesa = MYST_CONTEXT( ctx );
+
+   FLUSH_BATCH( mmesa );
+
+   if (mmesa->NewGLState & _NEW_BUFFERS)
+      mystUpdateDrawBuffer( ctx );
+
+   if (mmesa->NewGLState & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT)) {
+      mystUpdateClipping( ctx );
+      mystCalcViewport( ctx );
+   }
+
+   mystUpdateHwState( ctx );
+
+   if (!mmesa->Fallback)
+      mystChooseRenderState( ctx );
+
+   mmesa->NewGLState = 0;
+}
+
+static void mystDDInvalidateState( struct gl_context *ctx )
+{
+   GLuint new_state = ctx->NewState;
+
+   if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
+      _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
+
+   _swrast_InvalidateState( ctx, new_state );
+   _swsetup_InvalidateState( ctx, new_state );
+   _tnl_InvalidateState( ctx, new_state );
+   MYST_CONTEXT(ctx)->NewGLState |= new_state;
+}
+
+static void mystRunPipeline( struct gl_context *ctx )
+{
+   mystContextPtr mmesa = MYST_CONTEXT(ctx);
+
+   mystPrepareRender( mmesa );
+
+   if (mmesa->NewGLState)
+      mystDDValidateState( ctx );
+
+   _tnl_run_pipeline( ctx );
+}
+
+void mystInitState( mystContextPtr mmesa )
+{
+   mmesa->dwgctl = MYST_OPCOD_TRAP | MYST_ATYPE_I | MYST_ZMODE_NOZCMP |
+		   MYST_SHFTZERO | MYST_BOP_COPY;
+   mmesa->plnwt = ~0u;
+   mmesa->cur_dwgctl = ~0u;
+   mmesa->dirty = MYST_UPLOAD_ALL;
+   mmesa->NewGLState = ~0;
+}
+
+void mystInitStateFuncs( struct gl_context *ctx )
+{
+   ctx->Driver.UpdateState = mystDDInvalidateState;
+   ctx->Driver.DrawBuffer = mystDDDrawBuffer;
+   ctx->Driver.ReadBuffer = mystDDReadBuffer;
+   ctx->Driver.DepthRange = mystViewport;
+   ctx->Driver.Viewport = mystViewport;
+   ctx->Driver.RenderMode = mystRenderMode;
+
+   TNL_CONTEXT(ctx)->Driver.RunPipeline = mystRunPipeline;
+}

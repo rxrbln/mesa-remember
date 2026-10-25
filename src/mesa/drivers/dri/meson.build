@@ -114,6 +114,11 @@ if with_dri_permedia2
   _dri_drivers += libpermedia2
   _dri_link += 'permedia2_dri.so'
 endif
+if with_dri_mystique
+  subdir('mystique')
+  _dri_drivers += libmystique
+  _dri_link += 'mystique_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

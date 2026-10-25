@@ -1,0 +1,252 @@
+/*
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ * All Rights Reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * on the rights to use, copy, modify, merge, publish, distribute, sub
+ * license, and/or sell copies of the Software, and to permit persons to whom
+ * the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.  IN NO EVENT SHALL
+ * THE AUTHORS AND/OR THEIR SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+/**
+ * \file myst_texmem.c
+ * Texture layout and upload into buffer objects of the Mystique driver.
+ */
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "main/glheader.h"
+#include "main/formats.h"
+#include "main/macros.h"
+#include "main/mtypes.h"
+#include "util/u_math.h"
+
+#include "myst_context.h"
+#include "myst_ioctl.h"
+#include "myst_swap.h"
+#include "myst_tex.h"
+
+/* TEXORG takes 32 byte aligned addresses */
+#define MYST_TEX_ALIGN	64
+
+/**
+ * Copy a level image into its 2^log2w x 2^log2h texels with a pitch of
+ * 2^pitch_log2 texels.  The padding of images not a power of two repeats
+ * the image when wrapping and the edge texels otherwise.
+ */
+static GLboolean
+mystUploadLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
+		 GLubyte *dst, const struct myst_tex_level *l, GLboolean repeat )
+{
+   struct gl_context *ctx = &mmesa->glCtx;
+   const unsigned swap = mmesa->mystScreen->aperture_swap;
+   const GLuint w = texImage->Width, h = texImage->Height;
+   const GLuint pw = 1u << l->log2w, ph = 1u << l->log2h;
+   GLuint bytes, elem, pitch, x, y, sy, staged = ~0u;
+   GLubyte *src, *row = NULL, *buf = NULL;
+   GLint srcStride;
+
+   bytes = _mesa_get_format_bytes( texImage->TexFormat );
+   elem = myst_format_elem_size( texImage->TexFormat );
+   pitch = bytes << l->pitch_log2;
+
+   if (w < pw) {
+      buf = calloc( 1, pitch );
+      if (!buf)
+	 return GL_FALSE;
+   }
+
+   ctx->Driver.MapTextureImage( ctx, texImage, 0, 0, 0, w, h,
+				GL_MAP_READ_BIT, &src, &srcStride );
+   if (!src) {
+      free( buf );
+      return GL_FALSE;
+   }
+
+   /* Rows of at least 8 texels, the swap units stay inside */
+   for ( y = 0 ; y < ph ; y++ ) {
+      sy = repeat ? y % h : MIN2( y, h - 1 );
+      if (sy != staged) {
+	 row = src + sy * srcStride;
+	 if (buf) {
+	    memcpy( buf, row, w * bytes );
+	    for ( x = w ; x < pw ; x++ )
+	       memcpy( buf + x * bytes, buf + (repeat ? x % w : w - 1) * bytes,
+		       bytes );
+	    row = buf;
+	 }
+	 staged = sy;
+      }
+      myst_copy_swapped( dst + y * pitch, row, MIN2( pitch, pw * bytes ),
+			 elem, swap );
+   }
+
+   ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
+   free( buf );
+   return GL_TRUE;
+}
+
+static GLuint
+mystTexFormat( mesa_format format )
+{
+   switch (format) {
+   case MESA_FORMAT_B5G6R5_UNORM:
+      return MYST_TC_TW16;
+   case MESA_FORMAT_B5G5R5A1_UNORM:
+      return MYST_TC_TW15;
+   case MESA_FORMAT_B4G4R4A4_UNORM:
+      return MYST_TC_TW12;
+   case MESA_FORMAT_B8G8R8A8_UNORM:
+      return MYST_TC_TW32;
+   default:
+      return ~0u;
+   }
+}
+
+/* Room for nr level entries */
+static GLboolean
+mystAllocLevels( mystTextureObjectPtr t, GLuint nr )
+{
+   struct myst_tex_level *levels;
+
+   if (nr <= t->allocLevels)
+      return GL_TRUE;
+
+   levels = realloc( t->levels, nr * sizeof(*levels) );
+   if (!levels)
+      return GL_FALSE;
+   memset( levels + t->allocLevels, 0,
+	   (nr - t->allocLevels) * sizeof(*levels) );
+   t->levels = levels;
+   t->allocLevels = nr;
+   return GL_TRUE;
+}
+
+/**
+ * Lay out the levels the filter samples one after the other and make sure
+ * the buffer object holds them.  A buffer object still in use by the GPU
+ * is replaced instead of waiting for it.  Returns GL_FALSE if the texture
+ * needs software.
+ */
+GLboolean
+mystSetupTexture( mystContextPtr mmesa, mystTextureObjectPtr t,
+		  const struct gl_sampler_object *samp )
+{
+   struct gl_texture_object *tObj = &t->base;
+   const GLint first = tObj->Attrib.BaseLevel;
+   struct gl_texture_image *img = tObj->Image[0][first];
+   GLuint bytes, fmt, nr, i, offset = 0;
+   GLboolean repeat;
+   GLubyte *map;
+
+   if (!img)
+      return GL_FALSE;
+
+   fmt = mystTexFormat( img->TexFormat );
+   if (fmt == ~0u)
+      return GL_FALSE;
+
+   mystSetTexSampler( t, samp );
+   if (t->fallback)
+      return GL_FALSE;
+   repeat = (t->texctl & (MYST_TC_CLAMPU | MYST_TC_CLAMPV)) !=
+	    (MYST_TC_CLAMPU | MYST_TC_CLAMPV);
+
+   /* Mesa only binds textures complete for the filter */
+   nr = mystMipmapFilter( samp->Attrib.MinFilter ) ?
+	MAX2( tObj->_MaxLevel - first, 0 ) + 1 : 1;
+   if (!mystAllocLevels( t, nr ))
+      return GL_FALSE;
+
+   if (t->firstLevel != first || nr > t->validLevels)
+      t->dirty = GL_TRUE;
+
+   bytes = _mesa_get_format_bytes( img->TexFormat );
+   for (i = 0; i < nr; i++) {
+      const struct gl_texture_image *li = tObj->Image[0][first + i];
+      struct myst_tex_level *l = &t->levels[i];
+      GLuint log2w, log2h, pitch_log2;
+
+      if (!li || !li->Width || !li->Height || li->Border ||
+	  li->TexFormat != img->TexFormat)
+	 return GL_FALSE;
+
+      log2w = util_logbase2_ceil( li->Width );
+      log2h = util_logbase2_ceil( li->Height );
+      pitch_log2 = MAX2( log2w, 3 );
+      if (pitch_log2 > MYST_MAX_TEXTURE_LEVEL || log2h > 11)
+	 return GL_FALSE;
+
+      /* The engine wraps at the power of two size */
+      if (repeat && (!util_is_power_of_two_nonzero( li->Width ) ||
+		     !util_is_power_of_two_nonzero( li->Height )))
+	 return GL_FALSE;
+
+      if (l->offset != offset || l->log2w != log2w || l->log2h != log2h ||
+	  l->width != li->Width || l->height != li->Height)
+	 t->dirty = GL_TRUE;
+
+      l->offset = offset;
+      l->log2w = log2w;
+      l->log2h = log2h;
+      l->pitch_log2 = pitch_log2;
+      l->width = li->Width;
+      l->height = li->Height;
+      offset += ALIGN( (bytes << pitch_log2) << log2h, MYST_TEX_ALIGN );
+   }
+
+   t->firstLevel = first;
+   t->numLevels = nr;
+   t->totalSize = offset;
+   t->texctl = (t->texctl & (MYST_TC_CLAMPU | MYST_TC_CLAMPV)) | fmt |
+	       MYST_TC_TAKEY;
+
+   if ( t->bo && !t->dirty && t->bo->size >= t->totalSize )
+      return GL_TRUE;
+
+   if ( !t->bo || t->bo->size < t->totalSize ||
+	myst_cmdbuf_references( &mmesa->cmdbuf, t->bo ) ||
+	myst_bo_busy( t->bo ) ) {
+      struct myst_bo *bo = myst_bo_create( &mmesa->mystScreen->bom,
+					   ALIGN( t->totalSize, 4096 ),
+					   MGA_GEM_DOMAIN_VRAM );
+      if ( !bo )
+	 return GL_FALSE;
+
+      myst_bo_reference( &t->bo, NULL );
+      t->bo = bo;
+   }
+
+   map = myst_bo_map( t->bo );
+   if ( !map )
+      return GL_FALSE;
+
+   if (MYST_DEBUG & DEBUG_VERBOSE_TEXTURE)
+      fprintf(stderr, "%s: %ux%u, %u levels, %u bytes\n", __func__,
+	      img->Width, img->Height, nr, t->totalSize);
+
+   t->validLevels = 0;
+   for (i = 0; i < nr; i++) {
+      if (!mystUploadLevel( mmesa, tObj->Image[0][first + i],
+			    map + t->levels[i].offset, &t->levels[i], repeat ))
+	 return GL_FALSE;
+   }
+   t->validLevels = nr;
+   t->dirty = GL_FALSE;
+   return GL_TRUE;
+}
