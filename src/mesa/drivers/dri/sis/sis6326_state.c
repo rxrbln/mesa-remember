@@ -196,6 +196,7 @@ sis6326UpdateHWState( struct gl_context *ctx )
    /* The texture cache is cleared by the kernel on every texture packet */
    if (smesa->tex[0].obj)
       hw->hwCapEnable |= S6326_ENABLE_Texture | S6326_ENABLE_TextureCache |
+			 S6326_ENABLE_LargeCache |
 			 S6326_ENABLE_TexturePerspective;
 
    smesa->flat_shade = ctx->Light.ShadeModel == GL_FLAT;
