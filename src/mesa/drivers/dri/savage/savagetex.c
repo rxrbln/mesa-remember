@@ -58,9 +58,11 @@
 #define TILE_INDEX_32   4
 
 /* On Savage4 the texure LOD-bias needs an offset of ~ 0.3 to get
- * somewhere close to software rendering.
+ * somewhere close to software rendering.  The bias is S4.4 fixed point
+ * (register reference), 10 was 0.625 and selected the next smaller
+ * level at integer LODs.
  */
-#define SAVAGE4_LOD_OFFSET 10
+#define SAVAGE4_LOD_OFFSET 5
 
 /* Tile info for S3TC formats counts in 4x4 blocks instead of texels.
  * In DXT1 each block is encoded in 64 bits. In DXT3 and 5 each block is
@@ -1095,7 +1097,7 @@ static void savageUpdateTex0State_s4( struct gl_context *ctx )
     if((lodBias !=0.0F) ||
        (imesa->regs.s4.texCtrl[0].ni.dBias != 0))
     {
-	int bias = (int)(lodBias * 32.0) +
+	int bias = (int)(lodBias * 16.0) +
 	    SAVAGE4_LOD_OFFSET;
 	if (bias < -256)
 	    bias = -256;
@@ -1274,7 +1276,7 @@ static void savageUpdateTex1State_s4( struct gl_context *ctx )
     if((lodBias !=0.0F) ||
        (imesa->regs.s4.texCtrl[1].ni.dBias != 0))
     {
-	int bias = (int)(lodBias * 32.0) +
+	int bias = (int)(lodBias * 16.0) +
 	    SAVAGE4_LOD_OFFSET;
 	if (bias < -256)
 	    bias = -256;
