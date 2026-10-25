@@ -351,7 +351,9 @@ r128_fallback_tri( r128ContextPtr rmesa,
    _swsetup_Translate( ctx, v0, &v[0] );
    _swsetup_Translate( ctx, v1, &v[1] );
    _swsetup_Translate( ctx, v2, &v[2] );
+   _swrast_render_start( ctx );
    _swrast_Triangle( ctx, &v[0], &v[1], &v[2] );
+   _swrast_render_finish( ctx );
 }
 
 
@@ -364,7 +366,9 @@ r128_fallback_line( r128ContextPtr rmesa,
    SWvertex v[2];
    _swsetup_Translate( ctx, v0, &v[0] );
    _swsetup_Translate( ctx, v1, &v[1] );
+   _swrast_render_start( ctx );
    _swrast_Line( ctx, &v[0], &v[1] );
+   _swrast_render_finish( ctx );
 }
 
 
@@ -375,7 +379,9 @@ r128_fallback_point( r128ContextPtr rmesa,
    struct gl_context *ctx = &rmesa->glCtx;
    SWvertex v[1];
    _swsetup_Translate( ctx, v0, &v[0] );
+   _swrast_render_start( ctx );
    _swrast_Point( ctx, &v[0] );
+   _swrast_render_finish( ctx );
 }
 
 
