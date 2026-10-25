@@ -797,6 +797,12 @@ void savageCalcViewport( struct gl_context *ctx )
     if (imesa->float_depth && imesa->depth_rb && imesa->depth_rb->cpp == 2) {
 	scale[2] *= 65535.0f / 65536.0f;
 	translate[2] *= 65535.0f / 65536.0f;
+    } else if (!imesa->float_depth && ctx->DrawBuffer->_DepthMaxF > 0.0f) {
+	/* The engine stores z * 2^n: scale to z * (2^n - 1) like clears and
+	 * readbacks, so equal depths compare equal and 1.0 does not overflow
+	 */
+	depth = ctx->DrawBuffer->_DepthMaxF /
+	    (ctx->DrawBuffer->_DepthMaxF + 1.0f);
     }
 
     _math_matrix_viewport(&imesa->ViewportMatrix, scale, translate, depth);
