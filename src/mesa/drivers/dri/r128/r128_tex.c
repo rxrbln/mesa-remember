@@ -232,9 +232,12 @@ r128ChooseTextureFormat( struct gl_context *ctx, GLenum target,
       else
          return MESA_FORMAT_B5G6R5_UNORM;
 
+   /* 8-bit format */
+   case GL_R3_G3_B2:
+      return MESA_FORMAT_B2G3R3_UNORM;
+
    /* 16-bit formats without alpha */
    case GL_LUMINANCE4:
-   case GL_R3_G3_B2:
    case GL_RGB4:
    case GL_RGB5:
       return MESA_FORMAT_B5G6R5_UNORM;
