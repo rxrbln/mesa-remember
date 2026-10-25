@@ -121,6 +121,9 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
       pm2->texture_depth = mesaVis->rgbBits > 16 ? DRI_CONF_TEXTURE_DEPTH_32 :
                                                    DRI_CONF_TEXTURE_DEPTH_16;
 
+   pm2->subpatch = screen->subpatch &&
+                   driQueryOptionb(&pm2->optionCache, "texture_subpatch");
+
    _mesa_init_driver_functions(&functions);
    functions.GetString = pm2GetString;
    _tnl_init_driver_draw_function(&functions);

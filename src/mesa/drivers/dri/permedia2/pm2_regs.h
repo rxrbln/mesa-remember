@@ -85,6 +85,7 @@
 #	define PM2_TRM_WIDTH_SHIFT		9
 #	define PM2_TRM_HEIGHT_SHIFT		13
 #	define PM2_TRM_BILINEAR			(1 << 17)
+#	define PM2_TMF_SUBPATCH			(1 << 17)
 #	define PM2_TMF_TEXEL_SIZE_SHIFT		19
 #	define PM2_TEXEL_8			0
 #	define PM2_TEXEL_16			1

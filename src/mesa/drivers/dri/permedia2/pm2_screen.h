@@ -42,6 +42,7 @@ typedef struct pm2_screen {
    uint32_t device_id;		/* PCI vendor << 16 | device */
    uint64_t vram_size;		/* bytes of unified video memory */
    unsigned max_cmd;		/* data dwords of one GLINT command */
+   GLboolean subpatch;		/* kernel accepts subpatched textures */
 
    driOptionCache optionCache;
 } pm2ScreenRec, *pm2ScreenPtr;

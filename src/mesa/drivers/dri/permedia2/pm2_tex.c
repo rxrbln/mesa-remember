@@ -310,6 +310,8 @@ pm2_tex_layout(struct gl_context *ctx, pm2TexObj *t)
       l->width_log2 = util_logbase2(w);
       l->height_log2 = util_logbase2(h);
       l->pitch = pm2_pp_width(w);
+      /* whole patches only: smaller levels would pad to 32x32 texels */
+      l->subpatch = PM2_CONTEXT(ctx)->subpatch && w >= 32 && h >= 32;
       l->offset = offset;
       offset = ALIGN(offset + l->pitch * h * t->cpp, PM2_TEX_ALIGN);
    }
@@ -321,11 +323,36 @@ pm2_tex_layout(struct gl_context *ctx, pm2TexObj *t)
    return n > 0;
 }
 
+/* Index bits of a coordinate inside a patch: s in the even, t in the odd bits */
+static GLuint
+pm2_morton5(GLuint v)
+{
+   return (v & 1) | (v & 2) << 1 | (v & 4) << 2 | (v & 8) << 3 | (v & 16) << 4;
+}
+
+/*
+ * Scatter a converted row into a subpatched level (measured layout, see
+ * glint_drm.h): 32x32 texel patches row by row, Morton order inside.
+ */
+static void
+pm2_tex_subpatch_row(GLubyte *level, const GLubyte *row, GLuint y, GLuint w,
+                     GLuint pitch, GLuint cpp)
+{
+   const GLubyte *src = row;
+   GLubyte *rowbase = level + ((size_t) (y >> 5) * 32 * pitch +
+                               (pm2_morton5(y & 31) << 1)) * cpp;
+   GLuint x;
+
+   for (x = 0; x < w; x++, src += cpp)
+      memcpy(rowbase + ((size_t) (x >> 5) * 1024 + pm2_morton5(x & 31)) * cpp,
+             src, cpp);
+}
+
 static GLboolean
 pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
 {
    struct gl_context *ctx = &pm2->glCtx;
-   GLubyte *map;
+   GLubyte *map, *row = NULL;
    GLuint n, y;
 
    if (!t->bo || t->bo->size < t->size ||
@@ -351,18 +378,41 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
 
       ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, img->Width, img->Height,
                                   GL_MAP_READ_BIT, &src, &stride);
-      if (!src)
+      if (!src) {
+         free(row);
          return GL_FALSE;
-      for (y = 0; y < img->Height; y++)
-         pm2_tex_convert_row(map + l->offset + (size_t) y * l->pitch * t->cpp,
-                             src + (size_t) y * stride, img->Width,
-                             img->TexFormat);
+      }
+      if (l->subpatch && !row) {
+         row = malloc((size_t) img->Width * t->cpp);
+         if (!row) {
+            ctx->Driver.UnmapTextureImage(ctx, img, 0);
+            return GL_FALSE;
+         }
+      }
+      for (y = 0; y < img->Height; y++) {
+         if (l->subpatch) {
+            pm2_tex_convert_row(row, src + (size_t) y * stride, img->Width,
+                                img->TexFormat);
+            pm2_tex_subpatch_row(map + l->offset, row, y, img->Width,
+                                 l->pitch, t->cpp);
+         } else {
+            pm2_tex_convert_row(map + l->offset + (size_t) y * l->pitch * t->cpp,
+                                src + (size_t) y * stride, img->Width,
+                                img->TexFormat);
+         }
+      }
       ctx->Driver.UnmapTextureImage(ctx, img, 0);
    }
+   free(row);
 
-   if (PM2_DEBUG & DEBUG_TEX)
-      fprintf(stderr, "permedia2: uploaded %u levels, %u bytes\n",
-              t->num_levels, t->size);
+   if (PM2_DEBUG & DEBUG_TEX) {
+      GLuint sp = 0;
+
+      for (n = 0; n < t->num_levels; n++)
+         sp += t->level[n].subpatch;
+      fprintf(stderr, "permedia2: uploaded %u levels (%u subpatched), %u bytes\n",
+              t->num_levels, sp, t->size);
+   }
    t->dirty = GL_FALSE;
    return GL_TRUE;
 }
@@ -528,7 +578,8 @@ pm2EmitTexture(pm2ContextPtr pm2)
                     (l->width_log2 << PM2_TRM_WIDTH_SHIFT) |
                     (l->height_log2 << PM2_TRM_HEIGHT_SHIFT) |
                     (pm2->tex_want_bilinear ? PM2_TRM_BILINEAR : 0);
-   pkt->map_format = t->texel_size << PM2_TMF_TEXEL_SIZE_SHIFT;
+   pkt->map_format = t->texel_size << PM2_TMF_TEXEL_SIZE_SHIFT |
+                     (l->subpatch ? PM2_TMF_SUBPATCH : 0);
    pkt->pitch = l->pitch;
 
    pm2->tex_level = pm2->tex_want_level;

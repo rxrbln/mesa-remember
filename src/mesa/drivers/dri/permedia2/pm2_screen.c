@@ -52,6 +52,8 @@
 static const driOptionDescription pm2_driconf[] = {
    DRI_CONF_SECTION_QUALITY
       DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
+      DRI_CONF_OPT_B(texture_subpatch, true,
+                     "Store textures of 32x32 texels and more in subpatch layout")
    DRI_CONF_SECTION_END
    DRI_CONF_SECTION_DEBUG
       DRI_CONF_OPT_B(no_rast, false, "Disable 3D acceleration")
@@ -241,6 +243,8 @@ pm2InitScreen(__DRIscreen *sPriv)
        pm2GetParam(sPriv->fd, GLINT_PARAM_MAX_CMD, &value))
       goto fail;
    screen->max_cmd = value;
+   if (pm2GetParam(sPriv->fd, GLINT_PARAM_PM2_SUBPATCH, &value) == 0)
+      screen->subpatch = value != 0;
    if (pm2GetParam(sPriv->fd, GLINT_PARAM_DEVICE_ID, &value) == 0)
       screen->device_id = value;
 

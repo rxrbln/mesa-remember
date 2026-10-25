@@ -136,6 +136,7 @@ struct pm2_tex_level {
    GLuint offset;		/* bytes into the buffer object */
    GLuint pitch;		/* texels, a partial product width */
    GLuint width_log2, height_log2;
+   GLboolean subpatch;		/* stored in 32x32 texel patches */
 };
 
 typedef struct pm2_texture {
@@ -268,6 +269,7 @@ struct pm2_context {
    GLboolean tex_repeat_s, tex_repeat_t;
    GLfloat tex_scale_s, tex_scale_t;	/* texcoord to texels */
    GLint texture_depth;		/* DRI_CONF_TEXTURE_DEPTH_*, FB resolved */
+   GLboolean subpatch;		/* subpatched textures: kernel and driconf */
    GLfloat tex_off_s, tex_off_t;	/* repeat offset in hardware units */
    GLfloat tex_level0_w, tex_level0_h;
 
