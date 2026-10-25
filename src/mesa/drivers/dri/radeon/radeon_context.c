@@ -213,6 +213,15 @@ r100CreateContext( gl_api api,
 
    driContextSetFlags(ctx, ctx_config->flags);
 
+   /* Set maxlocksize (and hence vb size) small enough to avoid
+    * fallbacks in radeon_tcl.c.  ie. guarentee that all vertices can
+    * fit in a single dma buffer for indexed rendering of quad strips,
+    * etc.  TNL sizes its vertex buffer from it at creation.
+    */
+   ctx->Const.MaxArrayLockSize =
+      MIN2( ctx->Const.MaxArrayLockSize,
+ 	    RADEON_BUFFER_SIZE / RADEON_MAX_TCL_VERTSIZE );
+
    /* Initialize the software rasterizer and helper modules.
     */
    _swrast_CreateContext( ctx );
@@ -249,15 +258,6 @@ r100CreateContext( gl_api api,
    ctx->Const.MaxLineWidth = 10.0;
    ctx->Const.MaxLineWidthAA = 10.0;
    ctx->Const.LineWidthGranularity = 0.0625;
-
-   /* Set maxlocksize (and hence vb size) small enough to avoid
-    * fallbacks in radeon_tcl.c.  ie. guarentee that all vertices can
-    * fit in a single dma buffer for indexed rendering of quad strips,
-    * etc.
-    */
-   ctx->Const.MaxArrayLockSize =
-      MIN2( ctx->Const.MaxArrayLockSize,
- 	    RADEON_BUFFER_SIZE / RADEON_MAX_TCL_VERTSIZE );
 
    rmesa->boxes = 0;
 
