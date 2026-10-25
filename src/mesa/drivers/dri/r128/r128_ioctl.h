@@ -39,6 +39,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include <stdlib.h>
 #include <stdbool.h>
 
+#include "util/u_endian.h"
 #include "r128_context.h"
 #include "r128_reg.h"
 
@@ -57,6 +58,7 @@ GLboolean r128Blit( r128ContextPtr rmesa,
                     struct r128_renderbuffer *dst, GLint dstx, GLint dsty,
                     GLsizei width, GLsizei height );
 GLuint r128RenderFormat( GLuint cpp );
+GLboolean r128GrowElts( r128ContextPtr rmesa, unsigned n );
 
 extern void r128InitIoctlFuncs( struct dd_function_table *functions );
 
@@ -69,7 +71,7 @@ extern void r128InitIoctlFuncs( struct dd_function_table *functions );
 do {									\
    if ( R128_DEBUG & DEBUG_VERBOSE_IOCTL )				\
       fprintf( stderr, "FLUSH_BATCH in %s\n", __func__ );		\
-   if ( (rmesa)->vert_used ) {						\
+   if ( (rmesa)->vert_used || (rmesa)->elt_used ) {			\
       r128FlushVertices( rmesa );					\
    }									\
 } while (0)
@@ -83,7 +85,8 @@ static inline void *r128AllocDmaLow( r128ContextPtr rmesa, int count,
 
    assert( bytes <= (int) rmesa->vert_total );
 
-   if ( rmesa->vert_used + bytes > rmesa->vert_total )
+   if ( rmesa->elt_used ||
+	rmesa->vert_used + bytes > rmesa->vert_total )
       r128FlushVertices( rmesa );
 
    head = (GLuint *)((char *)rmesa->vert_buf + rmesa->vert_used);
@@ -92,5 +95,27 @@ static inline void *r128AllocDmaLow( r128ContextPtr rmesa, int count,
 
    return head;
 }
+
+/* Index n of a packet is stored at elt_buf[n ^ R128_ELT_XOR], two indices
+ * form a host endian dword with the first one in the low half
+ */
+#if UTIL_ARCH_BIG_ENDIAN
+#define R128_ELT_XOR	1
+#else
+#define R128_ELT_XOR	0
+#endif
+
+/* Room for n more indices of one primitive type, n <= R128_MAX_INDICES */
+static inline GLboolean r128ReserveElts( r128ContextPtr rmesa, unsigned n )
+{
+   if ( rmesa->vert_used || rmesa->elt_used + n > R128_MAX_INDICES )
+      r128FlushVertices( rmesa );
+   if ( rmesa->elt_used + n + 1 > rmesa->elt_total )
+      return r128GrowElts( rmesa, n );
+   return GL_TRUE;
+}
+
+#define R128_EMIT_ELT( rmesa, e )					\
+   ((rmesa)->elt_buf[(rmesa)->elt_used++ ^ R128_ELT_XOR] = (e))
 
 #endif /* __R128_IOCTL_H__ */

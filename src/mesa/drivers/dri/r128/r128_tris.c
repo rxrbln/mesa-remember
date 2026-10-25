@@ -67,6 +67,7 @@ static const GLuint hw_prim[GL_POLYGON+1] = {
 
 static void r128RasterPrimitive( struct gl_context *ctx, GLuint hwprim );
 static void r128RenderPrimitive( struct gl_context *ctx, GLenum prim );
+static void r128ChooseEltMode( struct gl_context *ctx );
 
 
 /***********************************************************************
@@ -393,7 +394,7 @@ r128_fallback_point( r128ContextPtr rmesa,
 
 #define RENDER_POINTS( start, count )		\
    for ( ; start < count ; start++)		\
-      r128_point( rmesa, VERT(start) )
+      r128_point( rmesa, VERT(ELT(start)) )
 #define RENDER_LINE( v0, v1 ) \
    r128_line( rmesa, VERT(v0), VERT(v1) )
 #define RENDER_TRI( v0, v1, v2 )  \
@@ -421,6 +422,163 @@ r128_fallback_point( r128ContextPtr rmesa,
 #define TAG(x) r128_##x##_elts
 #define ELT(x) elt[x]
 #include "tnl/t_vb_rendertmp.h"
+
+
+/**********************************************************************/
+/*        Render as indices into the vertices of the pipeline run     */
+/**********************************************************************/
+
+/* Unclipped points, also called for clipped vertex buffers */
+static void r128_elt_points( struct gl_context *ctx, GLuint first,
+			     GLuint last )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+   GLuint i;
+
+   for (i = first; i < last; i++) {
+      GLuint e = VB->Elts ? VB->Elts[i] : i;
+
+      if (VB->ClipMask[e] == 0 && r128ReserveElts(rmesa, 1))
+	 R128_EMIT_ELT(rmesa, e);
+   }
+}
+
+static void r128_elt_line( struct gl_context *ctx, GLuint e0, GLuint e1 )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+
+   if (r128ReserveElts(rmesa, 2)) {
+      R128_EMIT_ELT(rmesa, e0);
+      R128_EMIT_ELT(rmesa, e1);
+   }
+}
+
+static void r128_elt_triangle( struct gl_context *ctx, GLuint e0, GLuint e1,
+			       GLuint e2 )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+
+   if (r128ReserveElts(rmesa, 3)) {
+      R128_EMIT_ELT(rmesa, e0);
+      R128_EMIT_ELT(rmesa, e1);
+      R128_EMIT_ELT(rmesa, e2);
+   }
+}
+
+/* Split like r128_quad() */
+static void r128_elt_quad( struct gl_context *ctx, GLuint e0, GLuint e1,
+			   GLuint e2, GLuint e3 )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+
+   if (r128ReserveElts(rmesa, 6)) {
+      R128_EMIT_ELT(rmesa, e0);
+      R128_EMIT_ELT(rmesa, e1);
+      R128_EMIT_ELT(rmesa, e3);
+      R128_EMIT_ELT(rmesa, e1);
+      R128_EMIT_ELT(rmesa, e2);
+      R128_EMIT_ELT(rmesa, e3);
+   }
+}
+
+#define RENDER_POINTS( start, count ) r128_elt_points( ctx, start, count )
+#define RENDER_LINE( v0, v1 ) r128_elt_line( ctx, v0, v1 )
+#define RENDER_TRI( v0, v1, v2 ) r128_elt_triangle( ctx, v0, v1, v2 )
+#define RENDER_QUAD( v0, v1, v2, v3 ) r128_elt_quad( ctx, v0, v1, v2, v3 )
+#define INIT(x) r128RenderPrimitive( ctx, x )
+#undef LOCAL_VARS
+#define LOCAL_VARS						\
+    const GLuint * const elt = TNL_CONTEXT(ctx)->vb.Elts;	\
+    (void) elt;
+#define RESET_STIPPLE
+#define PRESERVE_VB_DEFS
+#define ELT(x) (x)
+#define TAG(x) r128_##x##_idx_verts
+#include "tnl/t_vb_rendertmp.h"
+#undef ELT
+#undef TAG
+#define TAG(x) r128_##x##_idx_elts
+#define ELT(x) elt[x]
+#include "tnl/t_vb_rendertmp.h"
+
+/* The templates order the vertices for the provoking vertex convention,
+ * runs of indices only match the last vertex one
+ */
+#define R128_LAST_PV( ctx ) \
+   ((ctx)->Light.ProvokingVertex == GL_LAST_VERTEX_CONVENTION_EXT)
+
+/* Indices start..count of unclipped vertices, flushed in whole primitives
+ * of unit indices
+ */
+static void r128_elt_run( r128ContextPtr rmesa, const GLuint *elts,
+			  GLuint start, GLuint count, GLuint unit )
+{
+   const GLuint max = R128_MAX_INDICES / unit * unit;
+   GLuint i, j, k, nr;
+   uint16_t *buf;
+
+   for (j = start; j < count; j += nr) {
+      nr = MIN2(max, count - j);
+      if (!r128ReserveElts(rmesa, nr))
+	 return;
+
+      buf = rmesa->elt_buf;
+      k = rmesa->elt_used;
+      if (elts) {
+	 for (i = j; i < j + nr; i++)
+	    buf[k++ ^ R128_ELT_XOR] = elts[i];
+      } else {
+	 for (i = j; i < j + nr; i++)
+	    buf[k++ ^ R128_ELT_XOR] = i;
+      }
+      rmesa->elt_used = k;
+   }
+}
+
+static void r128_elt_list( struct gl_context *ctx, const GLuint *elts,
+			   GLuint start, GLuint count, GLenum prim,
+			   GLuint unit )
+{
+   r128RenderPrimitive( ctx, prim );
+   r128_elt_run( R128_CONTEXT(ctx), elts, start,
+		 count - (count - start) % unit, unit );
+}
+
+#define R128_ELT_LIST( name, prim, unit )				\
+static void r128_list_##name##_verts( struct gl_context *ctx,		\
+				      GLuint start, GLuint count,	\
+				      GLuint flags )			\
+{									\
+   if (R128_LAST_PV(ctx))						\
+      r128_elt_list( ctx, NULL, start, count, prim, unit );		\
+   else									\
+      r128_render_##name##_idx_verts( ctx, start, count, flags );	\
+}									\
+static void r128_list_##name##_elts( struct gl_context *ctx,		\
+				     GLuint start, GLuint count,	\
+				     GLuint flags )			\
+{									\
+   if (R128_LAST_PV(ctx))						\
+      r128_elt_list( ctx, TNL_CONTEXT(ctx)->vb.Elts, start, count,	\
+		     prim, unit );					\
+   else									\
+      r128_render_##name##_idx_elts( ctx, start, count, flags );	\
+}
+
+R128_ELT_LIST( points, GL_POINTS, 1 )
+R128_ELT_LIST( lines, GL_LINES, 2 )
+R128_ELT_LIST( triangles, GL_TRIANGLES, 3 )
+
+static void r128_init_idx_tabs( void )
+{
+   r128_render_tab_idx_verts[GL_POINTS] = r128_list_points_verts;
+   r128_render_tab_idx_verts[GL_LINES] = r128_list_lines_verts;
+   r128_render_tab_idx_verts[GL_TRIANGLES] = r128_list_triangles_verts;
+   r128_render_tab_idx_elts[GL_POINTS] = r128_list_points_elts;
+   r128_render_tab_idx_elts[GL_LINES] = r128_list_lines_elts;
+   r128_render_tab_idx_elts[GL_TRIANGLES] = r128_list_triangles_elts;
+}
 
 
 /**********************************************************************/
@@ -873,11 +1031,58 @@ static void r128RenderStart( struct gl_context *ctx )
       rmesa->vertex_format = vc_frmt;
       rmesa->tnl_state_bitset = index_bitset;
    }
+
+   r128ChooseEltMode( ctx );
+}
+
+/* Without raster fallbacks the primitives become indices into the vertices
+ * of the pipeline run, clipped primitives are still sent as vertices
+ */
+static void r128ChooseEltMode( struct gl_context *ctx )
+{
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+   const GLuint count = tnl->vb.Count;
+
+   rmesa->elts_mode = GL_FALSE;
+   rmesa->vb_count = count;
+   rmesa->vb_sent = GL_FALSE;
+   if (rmesa->Fallback || rmesa->RenderIndex != 0)
+      return;
+
+   rmesa->elts_mode = rmesa->r128Screen->indexed &&
+		      !(R128_DEBUG & DEBUG_NO_ELTS) &&
+		      count && count <= 0xffff &&
+		      count * rmesa->vertex_size * 4 <=
+		      rmesa->r128Screen->vertex_max;
+
+   if (rmesa->elts_mode) {
+      tnl->Driver.Render.PrimTabVerts = r128_render_tab_idx_verts;
+      tnl->Driver.Render.PrimTabElts = r128_render_tab_idx_elts;
+      tnl->Driver.Render.Points = r128_elt_points;
+      tnl->Driver.Render.Line = r128_elt_line;
+      tnl->Driver.Render.Triangle = r128_elt_triangle;
+      tnl->Driver.Render.Quad = r128_elt_quad;
+   } else {
+      tnl->Driver.Render.PrimTabVerts = r128_render_tab_verts;
+      tnl->Driver.Render.PrimTabElts = r128_render_tab_elts;
+      tnl->Driver.Render.Points = rast_tab[0].points;
+      tnl->Driver.Render.Line = rast_tab[0].line;
+      tnl->Driver.Render.Triangle = rast_tab[0].triangle;
+      tnl->Driver.Render.Quad = rast_tab[0].quad;
+   }
 }
 
 static void r128RenderFinish( struct gl_context *ctx )
 {
-   if (R128_CONTEXT(ctx)->RenderIndex & R128_FALLBACK_BIT)
+   r128ContextPtr rmesa = R128_CONTEXT(ctx);
+
+   /* The vertices of the run are not kept */
+   if (rmesa->elt_used)
+      r128FlushVertices( rmesa );
+   rmesa->elts_mode = GL_FALSE;
+
+   if (rmesa->RenderIndex & R128_FALLBACK_BIT)
       _swrast_flush( ctx );
 }
 
@@ -971,6 +1176,7 @@ void r128InitTriFuncs( struct gl_context *ctx )
 
    if (firsttime) {
       init_rast_tab();
+      r128_init_idx_tabs();
       firsttime = 0;
    }
 

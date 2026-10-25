@@ -50,6 +50,7 @@ typedef struct r128_screen {
    unsigned int aperture_swap;	/* byte swap unit of CPU VRAM accesses */
    int is_agp;
    int fog_table;		/* kernel loads table fog */
+   int indexed;			/* vertex buffer and index packets */
 
    __DRIscreen *driScreen;
    struct r128_bo_manager bom;

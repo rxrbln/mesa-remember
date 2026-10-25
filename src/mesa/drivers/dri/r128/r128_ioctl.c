@@ -70,6 +70,7 @@ r128Submit( r128ContextPtr rmesa )
 
    /* The kernel does not preserve hardware state across submissions. */
    rmesa->dirty |= R128_UPLOAD_ALL;
+   rmesa->vb_sent = GL_FALSE;
 }
 
 /**
@@ -99,9 +100,91 @@ r128ReserveBatch( r128ContextPtr rmesa, struct r128_bo *const *bos,
    return rt <= rt_limit && rt + tex <= limit;
 }
 
+GLboolean
+r128GrowElts( r128ContextPtr rmesa, unsigned n )
+{
+   unsigned total = MAX3(rmesa->elt_total * 2, rmesa->elt_used + n + 1, 256);
+   uint16_t *buf;
+
+   total = MIN2(ALIGN_POT(total, 2), R128_MAX_INDICES + 2);
+   buf = realloc(rmesa->elt_buf, total * sizeof(*buf));
+   if (!buf)
+      return GL_FALSE;
+   rmesa->elt_buf = buf;
+   rmesa->elt_total = total;
+   return GL_TRUE;
+}
+
+/* The vertices of the pipeline run become the vertex buffer */
+static GLboolean
+r128EmitVertexBuffer( r128ContextPtr rmesa )
+{
+   struct drm_r128_pkt_vertex_buffer *pkt;
+   GLuint ndw = rmesa->vb_count * rmesa->vertex_size;
+
+   pkt = (struct drm_r128_pkt_vertex_buffer *)
+      r128_cmdbuf_packet(&rmesa->cmdbuf, R128_PKT_VERTEX_BUFFER,
+                         sizeof(*pkt) / 4 + ndw);
+   if (!pkt)
+      return GL_FALSE;
+
+   pkt->format = rmesa->vertex_format;
+   pkt->count = rmesa->vb_count;
+   memcpy(pkt + 1, rmesa->verts, ndw * 4);
+   rmesa->vb_sent = GL_TRUE;
+   return GL_TRUE;
+}
+
+/* Turn the pending indices into an index packet, preceded by any state
+ * changes and the vertex buffer if the submission does not hold it yet.
+ */
+static void
+r128FlushElts( r128ContextPtr rmesa )
+{
+   struct drm_r128_pkt_indices *pkt;
+   GLuint count = rmesa->elt_used;
+   GLuint ndw = (count + 1) / 2;
+   GLuint i;
+   GLuint vb_ndw = 1 + sizeof(struct drm_r128_pkt_vertex_buffer) / 4 +
+                   rmesa->vb_count * rmesa->vertex_size;
+
+   rmesa->elt_used = 0;
+
+   if (!rmesa->draw_rb || !rmesa->draw_rb->bo)
+      return;
+
+   if (!r128EmitHwState(rmesa, vb_ndw + 1 + sizeof(*pkt) / 4 + ndw))
+      return;
+
+   if (!rmesa->vb_sent && !r128EmitVertexBuffer(rmesa))
+      return;
+
+   if (count & 1)
+      rmesa->elt_buf[count ^ R128_ELT_XOR] = 0;
+
+   /* Elements beyond the vertices are undefined in GL, the kernel would
+    * reject the submission
+    */
+   for (i = 0; i < 2 * ndw; i++)
+      if (rmesa->elt_buf[i] >= rmesa->vb_count)
+         rmesa->elt_buf[i] = 0;
+
+   pkt = (struct drm_r128_pkt_indices *)
+      r128_cmdbuf_packet(&rmesa->cmdbuf, R128_PKT_INDICES,
+                         sizeof(*pkt) / 4 + ndw);
+   if (pkt) {
+      pkt->prim = rmesa->hw_primitive;
+      pkt->count = count;
+      memcpy(pkt + 1, rmesa->elt_buf, ndw * 4);
+   }
+
+   if (R128_DEBUG & DEBUG_ALWAYS_SYNC)
+      r128FlushCmdBuf(rmesa);
+}
+
 /**
- * Turn the pending vertices into a vertex packet, preceded by any
- * state changes.
+ * Turn the pending vertices into a vertex packet, or the pending indices
+ * into an index packet, preceded by any state changes.
  */
 void
 r128FlushVertices( r128ContextPtr rmesa )
@@ -109,6 +192,9 @@ r128FlushVertices( r128ContextPtr rmesa )
    struct drm_r128_pkt_vertex *pkt;
    GLuint ndw = rmesa->vert_used / 4;
    GLuint count = rmesa->num_verts;
+
+   if (rmesa->elt_used)
+      r128FlushElts(rmesa);
 
    rmesa->num_verts = 0;
    if (!ndw)
@@ -185,7 +271,8 @@ r128WaitRenderbuffer( r128ContextPtr rmesa, struct r128_renderbuffer *rb,
       return;
 
    if (r128_cmdbuf_references(&rmesa->cmdbuf, rb->bo) ||
-       (rmesa->vert_used && (rb == rmesa->draw_rb || rb == rmesa->depth_rb)))
+       ((rmesa->vert_used || rmesa->elt_used) &&
+        (rb == rmesa->draw_rb || rb == rmesa->depth_rb)))
       r128FlushCmdBuf(rmesa);
 
    r128_bo_wait(rb->bo, (mode & GL_MAP_WRITE_BIT) ? 0 : R128_GEM_WAIT_READ);

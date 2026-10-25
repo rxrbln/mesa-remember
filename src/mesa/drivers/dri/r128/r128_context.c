@@ -82,6 +82,7 @@ static const struct debug_control debug_control[] =
     { "api",   DEBUG_VERBOSE_API },
     { "fall",  DEBUG_VERBOSE_FALL },
     { "nowait", DEBUG_NOWAIT },
+    { "noelts", DEBUG_NO_ELTS },
     { NULL,    0 }
 };
 
@@ -270,6 +271,7 @@ fail:
    r128_bo_unref( rmesa->sync_bo );
    r128_cmdbuf_fini( &rmesa->cmdbuf );
    free( rmesa->vert_buf );
+   free( rmesa->elt_buf );
    driDestroyOptionCache( &rmesa->optionCache );
    align_free( rmesa );
    return GL_FALSE;
@@ -312,6 +314,7 @@ void r128DestroyContext( __DRIcontext *driContextPriv  )
       r128_bo_unref( rmesa->throttle_bo[i] );
    free( rmesa->vert_buf );
    free( rmesa->ptex_q );
+   free( rmesa->elt_buf );
 
    driDestroyOptionCache( &rmesa->optionCache );
 

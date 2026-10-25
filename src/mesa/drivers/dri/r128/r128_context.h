@@ -289,6 +289,16 @@ struct r128_context {
    GLuint hw_primitive;
    GLenum render_primitive;
 
+   /* Indices of the next index packet into the vertices of the pipeline
+    * run, sent once per submission as vertex buffer, see R128_ELT_XOR
+    */
+   GLboolean elts_mode;
+   GLuint vb_count;
+   GLboolean vb_sent;			/* in the current submission */
+   uint16_t *elt_buf;
+   unsigned elt_total;
+   unsigned elt_used;
+
    /* Current render target and scissor
     */
    struct r128_renderbuffer *draw_rb;
@@ -356,5 +366,6 @@ extern int R128_DEBUG;
 #define DEBUG_VERBOSE_2D	0x40
 #define DEBUG_VERBOSE_FALL	0x80
 #define DEBUG_NOWAIT		0x100
+#define DEBUG_NO_ELTS		0x200
 
 #endif /* __R128_CONTEXT_H__ */

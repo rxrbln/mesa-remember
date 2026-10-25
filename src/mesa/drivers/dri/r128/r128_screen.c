@@ -280,6 +280,9 @@ r128InitScreen( __DRIscreen *sPriv )
    if ( r128GetParam( sPriv->fd, R128_PARAM_IS_AGP, &value ) == 0 )
       r128Screen->is_agp = value;
 
+   if ( r128GetParam( sPriv->fd, R128_PARAM_INDEXED, &value ) == 0 )
+      r128Screen->indexed = value;
+
    if ( !r128_bo_manager_init( &r128Screen->bom, sPriv->fd ) )
       goto fail;
 
