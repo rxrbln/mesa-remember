@@ -193,6 +193,14 @@ mystUpdateTextureState( struct gl_context *ctx )
       if (base == GL_ALPHA)
 	 modulate = GL_TRUE;
    }
+   /* A fractional LOD clamp blends two levels (*_MIPMAP_LINEAR), the
+    * engine samples one
+    */
+   if (ok && (samp->Attrib.MinFilter == GL_NEAREST_MIPMAP_LINEAR ||
+	      samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_LINEAR) &&
+       (samp->Attrib.MinLod != floorf( samp->Attrib.MinLod ) ||
+	samp->Attrib.MaxLod != floorf( samp->Attrib.MaxLod )))
+      ok = GL_FALSE;
    if (ok && textured)
       ok = mystSetupTexture( mmesa, t, samp );
    if (ok && mmesa->alpha_tex) {
@@ -204,6 +212,20 @@ mystUpdateTextureState( struct gl_context *ctx )
 				   t->alpha_binary ? 0.0f : 0.5f );
       else
 	 ok = t->alpha_binary && mystSetupKeyTexture( mmesa, t, GL_GREATER, 0.0f );
+   }
+
+   /* Software for a texture that can never share video memory with the
+    * render targets
+    */
+   if (ok && textured) {
+      const struct myst_bo *tb = mmesa->alpha_tex ? t->key_bo : t->bo;
+      uint64_t bytes = tb ? tb->size : 0;
+
+      if (mmesa->draw_rb && mmesa->draw_rb->bo)
+	 bytes += mmesa->draw_rb->bo->size;
+      if (mmesa->depth_rb && mmesa->depth_rb->bo)
+	 bytes += mmesa->depth_rb->bo->size;
+      ok = mystBuffersFit( mmesa, bytes );
    }
 
    FALLBACK( ctx, MYST_FALLBACK_TEXTURE, !ok );

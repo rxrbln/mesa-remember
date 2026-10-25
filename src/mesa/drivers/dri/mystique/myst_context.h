@@ -248,6 +248,7 @@ struct myst_context {
    struct drm_mga_pkt_clip clip;
    GLboolean front_buffer_dirty;
    int texture_depth;
+   GLuint max_tex_level;	/* log2 of the largest texture */
 
    /* Register blocks of the next draw packet */
    GLuint *vb;

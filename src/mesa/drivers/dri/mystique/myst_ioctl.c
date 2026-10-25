@@ -48,6 +48,13 @@
 /* Share of video memory referenced by one submission */
 #define MYST_BATCH_VRAM_PERCENT	70
 
+/* Buffers drawn together fit into the share of one submission */
+GLboolean
+mystBuffersFit( const mystContextPtr mmesa, uint64_t bytes )
+{
+   return bytes <= mmesa->mystScreen->vram_avail * MYST_BATCH_VRAM_PERCENT / 100;
+}
+
 /* The engine linearizes y addresses for these pitches only (2164W 3-74) */
 GLboolean
 mystPitchOk( GLuint pitch )

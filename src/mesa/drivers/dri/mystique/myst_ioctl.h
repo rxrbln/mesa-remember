@@ -34,6 +34,7 @@ void mystFlushFrame( mystContextPtr mmesa );
 void mystWaitRenderbuffer( mystContextPtr mmesa, struct myst_renderbuffer *rb,
                            GLbitfield mode );
 GLboolean mystPitchOk( GLuint pitch );
+GLboolean mystBuffersFit( const mystContextPtr mmesa, uint64_t bytes );
 void mystInitIoctlFuncs( struct dd_function_table *functions );
 
 #define FLUSH_BATCH(mmesa) do {						\

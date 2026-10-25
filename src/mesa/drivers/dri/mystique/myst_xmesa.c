@@ -345,6 +345,7 @@ mystCreateContext( gl_api api,
 
    mmesa->mystScreen = mystScreen;
    mmesa->driContext = driContextPriv;
+   mmesa->max_tex_level = MYST_MAX_TEXTURE_LEVEL;
 
    driParseConfigFiles( &mmesa->optionCache, &mystScreen->optionCache,
 			sPriv->myNum, "mystique", NULL, NULL, NULL, 0, NULL, 0 );
@@ -375,13 +376,18 @@ mystCreateContext( gl_api api,
 
    _mesa_meta_init( ctx );
 
-   /* One texture unit, pitches up to 1024 texels */
+   /* One texture unit, pitches up to 1024 texels; a maximal RGB565
+    * texture fits into half of the video memory beside the scanout
+    */
+   while (mmesa->max_tex_level > 6 &&
+	  (2ull << (2 * mmesa->max_tex_level)) > mystScreen->vram_avail / 2)
+      mmesa->max_tex_level--;
    ctx->Const.MaxTextureUnits = 1;
    ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 1;
    ctx->Const.MaxTextureCoordUnits = 1;
    ctx->Const.MaxCombinedTextureImageUnits = 1;
-   ctx->Const.MaxTextureSize = 1 << MYST_MAX_TEXTURE_LEVEL;
-   ctx->Const.MaxTextureRectSize = 1 << MYST_MAX_TEXTURE_LEVEL;
+   ctx->Const.MaxTextureSize = 1 << mmesa->max_tex_level;
+   ctx->Const.MaxTextureRectSize = 1 << mmesa->max_tex_level;
    ctx->Const.Max3DTextureLevels = 9;
    ctx->Const.StripTextureBorder = GL_TRUE;
 
