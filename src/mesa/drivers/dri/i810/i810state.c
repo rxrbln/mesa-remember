@@ -343,14 +343,25 @@ void i810UpdateDrawBuffer( struct gl_context *ctx )
    FALLBACK( imesa, I810_FALLBACK_DRAW_BUFFER, fallback );
 }
 
+/* The front buffer is fetched from the window system on first use */
 static void i810DrawBuffer( struct gl_context *ctx )
 {
+   __DRIcontext *driContext = I810_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+       driContext->driDrawablePriv)
+      i810_update_renderbuffers( driContext, driContext->driDrawablePriv );
+
    i810UpdateDrawBuffer( ctx );
 }
 
 static void i810ReadBuffer( struct gl_context *ctx, GLenum mode )
 {
-   /* nothing, reads are done by mapping the renderbuffer */
+   __DRIcontext *driContext = I810_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+       driContext->driReadablePriv)
+      i810_update_renderbuffers( driContext, driContext->driReadablePriv );
 }
 
 
