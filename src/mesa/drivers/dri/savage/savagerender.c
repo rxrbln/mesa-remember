@@ -31,6 +31,7 @@
  */
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "main/glheader.h"
 #include "main/context.h"
@@ -136,6 +137,64 @@ static void savage_emit_all_indices( const struct vertex_buffer *VB,
       *idx = 0;
 }
 
+/* The vertex completing triangle t on a strip of len indices, -1 if the
+ * strip's last edge in its alternating orientation is not an edge of t
+ */
+static int savage_strip_third( const uint16_t *s, GLuint len,
+			       const uint16_t *t )
+{
+   const GLuint p = len & 1 ? s[len - 1] : s[len - 2];
+   const GLuint q = len & 1 ? s[len - 2] : s[len - 1];
+   int i;
+
+   for (i = 0; i < 3; i++) {
+      if (t[i] == p && t[(i + 1) % 3] == q)
+	 return t[(i + 2) % 3];
+   }
+   return -1;
+}
+
+/* One strip of the list's triangles with their windings, runs joined by
+ * zero area triangles.  Returns the strip length, 0 if not shorter.
+ */
+static GLuint savage_list_to_strip( const uint16_t *tri, GLuint n,
+				    uint16_t *s )
+{
+   GLuint i, j, rot, len = 0;
+
+   for (i = 0; i < n; i += 3) {
+      const uint16_t *t = tri + i;
+      int r = len ? savage_strip_third( s, len, t ) : -1;
+
+      if (r >= 0) {
+	 s[len++] = r;
+	 continue;
+      }
+
+      /* A new run starts rotated so the next triangle continues it */
+      rot = 0;
+      for (j = 0; i + 3 < n && j < 3; j++) {
+	 const uint16_t u[3] = { t[j], t[(j + 1) % 3], t[(j + 2) % 3] };
+
+	 if (savage_strip_third( u, 3, t + 3 ) >= 0) {
+	    rot = j;
+	    break;
+	 }
+      }
+      if (len) {
+	 s[len] = s[len - 1];
+	 len++;
+	 s[len++] = t[rot];
+	 if (len & 1)
+	    s[len++] = t[rot];
+      }
+      s[len++] = t[rot];
+      s[len++] = t[(rot + 1) % 3];
+      s[len++] = t[(rot + 2) % 3];
+   }
+   return len < n ? len : 0;
+}
+
 /* The engine fetches bus master vertices as little-endian dwords */
 static void savage_emit_dma_vertices( struct gl_context *ctx, GLuint nverts,
 				      GLubyte *dst )
@@ -168,7 +227,8 @@ static GLboolean savage_run_render( struct gl_context *ctx,
    TNLcontext *tnl = TNL_CONTEXT(ctx);
    struct vertex_buffer *VB = &tnl->vb;
    const GLboolean flat = ctx->Light.ShadeModel == GL_FLAT;
-   GLuint i, nidx = 0, nverts, vsize, ndw;
+   GLuint i, nidx = 0, nverts, vsize, ndw, prim;
+   uint16_t *idx;
    uint32_t *pkt;
 
    /* Don't handle clipping or vertex manipulations.
@@ -243,6 +303,37 @@ static GLboolean savage_run_render( struct gl_context *ctx,
       }
    }
 
+   /* The kernel expands indices to vertices in the command stream, a
+    * strip sends one vertex per triangle instead of three.  Strips keep
+    * the windings, not the last vertex of each triangle for flat shading.
+    */
+   prim = imesa->isS3D && flat ? SAVAGE_PRIM_TRILIST_201 : SAVAGE_PRIM_TRILIST;
+   idx = NULL;
+   if (!flat) {
+      GLuint size = nidx + 1 + 2 * nidx + 3;
+
+      if (size > imesa->strip_idx_size) {
+	 uint16_t *p = realloc( imesa->strip_idx, size * sizeof(*p) );
+
+	 if (p) {
+	    imesa->strip_idx = p;
+	    imesa->strip_idx_size = size;
+	 }
+      }
+      if (size <= imesa->strip_idx_size) {
+	 GLuint nstrip;
+
+	 idx = imesa->strip_idx;
+	 savage_emit_all_indices( VB, idx, nidx );
+	 nstrip = savage_list_to_strip( idx, nidx, idx + nidx + 1 );
+	 if (nstrip) {
+	    prim = SAVAGE_PRIM_TRISTRIP;
+	    idx += nidx + 1;
+	    nidx = nstrip;
+	 }
+      }
+   }
+
    ndw = 3 + nverts * vsize + DIV_ROUND_UP(nidx, 2);
    if (ndw > SAVAGE_PKT_MAX_DWORDS)
       return GL_TRUE;
@@ -255,13 +346,19 @@ static GLboolean savage_run_render( struct gl_context *ctx,
    if (savageEmitHwState( imesa, ndw + 1 )) {
       pkt = savage_cmdbuf_packet( &imesa->cmdbuf, SAVAGE_PKT_PRIM_IDX, ndw );
       if (pkt) {
-	 pkt[0] = SAVAGE_PRIM(imesa->isS3D && flat ? SAVAGE_PRIM_TRILIST_201 :
-			      SAVAGE_PRIM_TRILIST, imesa->skip);
+	 uint16_t *dst = (uint16_t *) (pkt + 3 + nverts * vsize);
+
+	 pkt[0] = SAVAGE_PRIM(prim, imesa->skip);
 	 pkt[1] = nverts;
 	 pkt[2] = nidx;
 	 _tnl_emit_vertices_to_buffer( ctx, 0, nverts, pkt + 3 );
-	 savage_emit_all_indices( VB, (uint16_t *) (pkt + 3 + nverts * vsize),
-				  nidx );
+	 if (idx) {
+	    memcpy( dst, idx, nidx * sizeof(*idx) );
+	    if (nidx & 1)
+	       dst[nidx] = 0;
+	 } else {
+	    savage_emit_all_indices( VB, dst, nidx );
+	 }
       }
    }
 

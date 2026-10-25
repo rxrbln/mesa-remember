@@ -306,6 +306,8 @@ struct savage_context_t {
     GLboolean enable_fastpath;
     GLboolean vertex_dma;
     struct savage_vtx_ring vring;
+    uint16_t *strip_idx;	/* scratch of the strip conversion */
+    GLuint strip_idx_size;
     GLboolean sync_frames;
 };
 

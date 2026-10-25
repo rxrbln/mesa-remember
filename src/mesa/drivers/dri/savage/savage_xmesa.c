@@ -576,6 +576,7 @@ savageDestroyContext( __DRIcontext *driContextPriv )
       savage_bo_unref( imesa->throttle_bo[i] );
    for (i = 0; i < imesa->vring.nr; i++)
       savage_bo_unref( imesa->vring.bo[i] );
+   free( imesa->strip_idx );
    free( imesa->vb );
 
    driDestroyOptionCache( &imesa->optionCache );
