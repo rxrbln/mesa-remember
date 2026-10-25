@@ -85,6 +85,20 @@ static const struct debug_control debug_control[] =
     { NULL,    0 }
 };
 
+
+/* glGetString(): the renderer names the chipset */
+static const GLubyte *i810GetString( struct gl_context *ctx, GLenum name )
+{
+   switch (name) {
+   case GL_VENDOR:
+      return (const GLubyte *) "Keith Whitwell";
+   case GL_RENDERER:
+      return (const GLubyte *) i810GetRendererString( I810_CONTEXT(ctx)->i810Screen );
+   default:
+      return NULL;
+   }
+}
+
 GLboolean
 i810CreateContext( gl_api api,
 		   const struct gl_config *mesaVis,
@@ -129,6 +143,7 @@ i810CreateContext( gl_api api,
     * (the texture functions are especially important)
     */
    _mesa_init_driver_functions( &functions );
+   functions.GetString = i810GetString;
    _tnl_init_driver_draw_function( &functions );
    i810InitIoctlFuncs( &functions );
    i810InitTextureFuncs( &functions );
