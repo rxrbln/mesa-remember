@@ -1421,7 +1421,6 @@ static void savageDDInitState_s4( savageContextPtr imesa )
     imesa->regs.s4.zBufCtrl.ni.zCmpFunc = CF_Less;
     imesa->regs.s4.zBufCtrl.ni.wToZEn               = GL_TRUE;
     if (imesa->float_depth) {
-	/* 16 bit depth buffers are only used with 16 bit color */
 	imesa->regs.s4.zBufCtrl.ni.zExpOffset =
 	    imesa->glCtx.Visual.depthBits == 16 ? 16 : 32;
 	imesa->regs.s4.zBufCtrl.ni.floatZEn = GL_TRUE;

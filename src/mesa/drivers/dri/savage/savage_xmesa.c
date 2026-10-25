@@ -149,7 +149,7 @@ savageGetParam( int fd, uint32_t param, uint64_t *value )
    return ret;
 }
 
-/* RGB565 with 16 bit depth, (A)RGB8888 with 24 bit depth and 8 bit stencil */
+/* RGB565 with 16 bit depth, (A)RGB8888 with 16 or 24 bit depth, 8 bit stencil */
 static const __DRIconfig **
 savageFillInModes( void )
 {
@@ -163,7 +163,8 @@ savageFillInModes( void )
       __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
    };
    static const uint8_t depth16[] = { 0, 16 }, stencil16[] = { 0, 0 };
-   static const uint8_t depth32[] = { 0, 24, 24 }, stencil32[] = { 0, 0, 8 };
+   static const uint8_t depth32[] = { 0, 16, 24, 24 };
+   static const uint8_t stencil32[] = { 0, 0, 0, 8 };
    uint8_t msaa_samples_array[1] = { 0 };
    __DRIconfig **configs = NULL;
    unsigned i;
