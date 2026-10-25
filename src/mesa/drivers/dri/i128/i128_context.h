@@ -221,6 +221,9 @@ struct i128_context {
     */
    i128TexObjPtr CurrentTexObj;
    GLfloat uv_bias[2];		/* half a texel of the base level, U and V */
+   GLint uv_log2[2];		/* base level size, U and V */
+   GLint uv_max_level;		/* last level the engine may select, 0 without mipmaps */
+   GLboolean uv_mip_linear;	/* level from floor instead of round of the LOD */
 
    /* Fallback rasterization functions
     */

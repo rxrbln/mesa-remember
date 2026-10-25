@@ -131,6 +131,42 @@ static GLuint i128VertexDwords( GLuint fmt )
 	  2 * !!(fmt & I128_TRI_UV);
 }
 
+/* Half a texel of the level the engine picks per pixel, estimated from the
+ * triangle's texel to pixel ratio as GL's lambda (exact for constant scale)
+ */
+static void i128MipBias( const i128ContextPtr mmesa, const i128Vertex *v0,
+			 const i128Vertex *v1, const i128Vertex *v2,
+			 GLfloat *bias )
+{
+   const GLfloat w = 1 << mmesa->uv_log2[0], h = 1 << mmesa->uv_log2[1];
+   const GLfloat dx1 = v1->f[I128_VTX_X] - v0->f[I128_VTX_X];
+   const GLfloat dy1 = v1->f[I128_VTX_Y] - v0->f[I128_VTX_Y];
+   const GLfloat dx2 = v2->f[I128_VTX_X] - v0->f[I128_VTX_X];
+   const GLfloat dy2 = v2->f[I128_VTX_Y] - v0->f[I128_VTX_Y];
+   const GLfloat ds1 = (v1->f[I128_VTX_U] - v0->f[I128_VTX_U]) * w;
+   const GLfloat ds2 = (v2->f[I128_VTX_U] - v0->f[I128_VTX_U]) * w;
+   const GLfloat dt1 = (v1->f[I128_VTX_V] - v0->f[I128_VTX_V]) * h;
+   const GLfloat dt2 = (v2->f[I128_VTX_V] - v0->f[I128_VTX_V]) * h;
+   const GLfloat det = dx1 * dy2 - dx2 * dy1;
+   const GLfloat sx = ds1 * dy2 - ds2 * dy1, tx = dt1 * dy2 - dt2 * dy1;
+   const GLfloat sy = ds2 * dx1 - ds1 * dx2, ty = dt2 * dx1 - dt1 * dx2;
+   GLfloat rho2;
+   int level;
+
+   bias[0] = mmesa->uv_bias[0];
+   bias[1] = mmesa->uv_bias[1];
+   if ( det == 0.0f )
+      return;
+   rho2 = MAX2( sx * sx + tx * tx, sy * sy + ty * ty ) / (det * det);
+   /* floor(2 lambda), halved after rounding for the nearest level */
+   level = ilogbf( mmesa->uv_mip_linear ? rho2 : 2.0f * rho2 );
+   if ( level <= 0 || level == FP_ILOGBNAN )
+      return;
+   level = MIN2( level / 2, mmesa->uv_max_level );
+   bias[0] = 0.5f / (1 << MAX2( mmesa->uv_log2[0] - level, 0 ));
+   bias[1] = 0.5f / (1 << MAX2( mmesa->uv_log2[1] - level, 0 ));
+}
+
 static void i128_fallback_tri( i128ContextPtr mmesa, i128Vertex *v0,
 			       i128Vertex *v1, i128Vertex *v2 );
 
@@ -138,6 +174,8 @@ static void i128_draw_triangle( i128ContextPtr mmesa,
 				i128Vertex *v0, i128Vertex *v1, i128Vertex *v2 )
 {
    const GLuint fmt = mmesa->tri_fmt;
+   const GLfloat *uv_bias = mmesa->uv_bias;
+   GLfloat mip_bias[2];
    GLuint *vb;
 
    if ( mmesa->cull_all )
@@ -152,9 +190,13 @@ static void i128_draw_triangle( i128ContextPtr mmesa,
    vb = i128AllocTriangles( mmesa, 3 * i128VertexDwords( fmt ) );
    if ( !vb )
       return;
-   vb = i128EmitVertex( vb, v0, fmt, mmesa->uv_bias );
-   vb = i128EmitVertex( vb, v1, fmt, mmesa->uv_bias );
-   i128EmitVertex( vb, v2, fmt, mmesa->uv_bias );
+   if ( mmesa->uv_max_level && (fmt & I128_TRI_UV) ) {
+      i128MipBias( mmesa, v0, v1, v2, mip_bias );
+      uv_bias = mip_bias;
+   }
+   vb = i128EmitVertex( vb, v0, fmt, uv_bias );
+   vb = i128EmitVertex( vb, v1, fmt, uv_bias );
+   i128EmitVertex( vb, v2, fmt, uv_bias );
 }
 
 static void i128_draw_quad( i128ContextPtr mmesa,
