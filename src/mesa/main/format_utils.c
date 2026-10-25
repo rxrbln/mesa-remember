@@ -193,7 +193,8 @@ _mesa_compute_rgba2base2rgba_component_mapping(GLenum baseFormat, uint8_t *map)
 
 /**
  * Special case conversion function to swap r/b channels from the source
- * image to the dest image.
+ * image to the dest image.  It swaps bytes 0 and 2 of little-endian words,
+ * on big-endian hosts the packed 8888 formats are other byte orders.
  */
 static void
 convert_ubyte_rgba_to_bgra(size_t width, size_t height,
@@ -356,7 +357,8 @@ _mesa_format_convert(void *void_dst, uint32_t dst_format, size_t dst_stride,
                dst += dst_stride;
             }
             return;
-         } else if (dst_array_format == BGRA8_UBYTE &&
+         } else if (UTIL_ARCH_LITTLE_ENDIAN &&
+                    dst_array_format == BGRA8_UBYTE &&
                     src_format == MESA_FORMAT_R8G8B8A8_UNORM) {
              convert_ubyte_rgba_to_bgra(width, height, src, src_stride,
                                         dst, dst_stride);
@@ -387,7 +389,8 @@ _mesa_format_convert(void *void_dst, uint32_t dst_format, size_t dst_stride,
          } else if (src_array_format == RGBA8_UBYTE) {
             assert(!_mesa_is_format_integer_color(dst_format));
 
-            if (dst_format == MESA_FORMAT_B8G8R8A8_UNORM) {
+            if (UTIL_ARCH_LITTLE_ENDIAN &&
+                dst_format == MESA_FORMAT_B8G8R8A8_UNORM) {
                convert_ubyte_rgba_to_bgra(width, height, src, src_stride,
                                           dst, dst_stride);
             }
