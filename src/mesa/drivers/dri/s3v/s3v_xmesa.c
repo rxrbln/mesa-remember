@@ -247,6 +247,9 @@ s3vInitScreen( __DRIscreen *sPriv )
    if (s3vGetParam( sPriv->fd, S3VIRGE_PARAM_APERTURE_SWAP, &value ) == 0)
       s3vScreen->aperture_swap = value;
 
+   if (s3vGetParam( sPriv->fd, S3VIRGE_PARAM_TRI_AFFINE, &value ) == 0)
+      s3vScreen->tri_affine = value;
+
    if (!s3v_bo_manager_init( &s3vScreen->bom, sPriv->fd ))
       goto fail;
 

@@ -48,6 +48,16 @@ s3v_fixed( double f )
    return (int32_t) f;
 }
 
+/* TBU/TBV: texel offset inside the wrap period, (4 + s).(16 - s) */
+static inline GLuint
+s3v_tex_base( double base, int lvl )
+{
+   const int size = 1 << lvl;
+   const int t = ((int) fmod( base, size ) + size) % size;
+
+   return t << (16 - lvl);
+}
+
 /* Colors are 8.7 fixed point, two components per register */
 static inline GLuint
 s3v_pack_delta( int hi, int lo )
@@ -191,72 +201,84 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
 	 s3vSelectTexLevel( vmesa, lambda );
    }
 
-   b = s3vAllocVerts( vmesa, vmesa->tri_prim,
-		      tex ? S3VIRGE_TRI_TEX_DWORDS : S3VIRGE_TRI_GOURAUD_DWORDS );
-
    if (tex) {
       const GLboolean has_st = vmesa->vertex_size > 5;
-      const int size = 1 << vmesa->tex_level;
-      GLfloat ru[3], rv[3], rw[3];
-      int u[3], tv[3], baseu, basev;
-      int64_t deltuy, deltvy, deltwy, deltux = 0, deltvx = 0, deltwx = 0;
+      const int lvl = vmesa->tex_level;
+      const GLboolean affine = vmesa->s3vScreen->tri_affine &&
+	 v[0]->v.w == v[1]->v.w && v[0]->v.w == v[2]->v.w;
+      const GLboolean wrap = (vmesa->cmd & S3VIRGE_CMD_TEX_WRAP) != 0;
+      const double size = 1 << lvl;
+      double su[3], sv[3], ru[3], rv[3], rw[3], scale, baseu, basev;
+      double duy, dvy, dwy, dux = 0, dvx = 0, dwx = 0;
+      GLuint tbu, tbv;
 
       for (i = 0; i < 3; i++) {
-	 u[i] = has_st ? s3v_fixed( v[i]->v.s * vmesa->tex_scale_s * 256.0 ) : 0;
-	 tv[i] = has_st ? s3v_fixed( v[i]->v.t * vmesa->tex_scale_t * 256.0 ) : 0;
-	 rw[i] = 512.0f * v[i]->v.w;
+	 su[i] = has_st ? v[i]->v.s * vmesa->tex_scale_s : 0.0;
+	 sv[i] = has_st ? v[i]->v.t * vmesa->tex_scale_t : 0.0;
       }
 
-      baseu = MIN3( u[0], u[1], u[2] );
-      basev = MIN3( tv[0], tv[1], tv[2] );
+      /* Without wrapping the engine samples the texture at 8 to 9 texture
+       * widths (measured): bias the coordinates, beyond is border color.
+       * Linear mode ignores TBU/TBV, U and V carry the offsets.
+       */
+      if (affine) {
+	 baseu = wrap ? floor( MIN3( su[0], su[1], su[2] ) / size ) * size :
+			-8.0 * size;
+	 basev = wrap ? floor( MIN3( sv[0], sv[1], sv[2] ) / size ) * size :
+			-8.0 * size;
+	 tbu = tbv = 0;
+	 /* U = texel * 2^(27 - s), measured */
+	 scale = ldexp( 1.0, 27 - lvl );
+	 for (i = 0; i < 3; i++)
+	    rw[i] = 1.0;
+      } else {
+	 const double wmax = MAX3( v[0]->v.w, v[1]->v.w, v[2]->v.w );
 
+	 baseu = wrap ? floor( MIN3( su[0], su[1], su[2] ) ) : 0.0;
+	 basev = wrap ? floor( MIN3( sv[0], sv[1], sv[2] ) ) : 0.0;
+	 tbu = wrap ? s3v_tex_base( baseu, lvl ) : 8 << 16;
+	 tbv = wrap ? s3v_tex_base( basev, lvl ) : 8 << 16;
+	 /* U*W / W = texel / 128, levels below 8x8 count as 8x8 (measured);
+	  * W relative to the nearest vertex in S12.19 */
+	 scale = ldexp( 1.0, 20 + MAX2( lvl, 3 ) - lvl );
+	 for (i = 0; i < 3; i++)
+	    rw[i] = v[i]->v.w / wmax;
+      }
       for (i = 0; i < 3; i++) {
-	 ru[i] = (u[i] - baseu) * rw[i];
-	 rv[i] = (tv[i] - basev) * rw[i];
+	 ru[i] = (su[i] - baseu) * rw[i] * scale;
+	 rv[i] = (sv[i] - basev) * rw[i] * scale;
+	 rw[i] *= ldexp( 1.0, 27 );
       }
 
-      /* Texel offset of the triangle inside the wrap period */
-      while (baseu < 0)
-	 baseu += size << 8;
-      while (basev < 0)
-	 basev += size << 8;
-
-      if (!(baseu & 0xff))
-	 baseu >>= 8;
-      else
-	 baseu = (baseu >> 8) + 1;
-
-      if ((basev & 0x80) || !(basev & 0xff))
-	 basev >>= 8;
-      else
-	 basev = (basev >> 8) - 1;
-
-      deltuy = s3v_fixed( (ru[2] - ru[0]) / fd02 );
-      deltvy = s3v_fixed( (rv[2] - rv[0]) / fd02 );
-      for (i = 0; i < 3; i++)
-	 rw[i] *= 1024.0f * 512.0f;
-      deltwy = s3v_fixed( (rw[2] - rw[0]) / fd02 );
+      duy = (ru[2] - ru[0]) / fd02;
+      dvy = (rv[2] - rv[0]) / fd02;
+      dwy = (rw[2] - rw[0]) / fd02;
       if (wpx >= 1.0f) {
-	 deltux = s3v_fixed( (ru[1] - (fd01 * deltuy + ru[0])) / wpx );
-	 deltvx = s3v_fixed( (rv[1] - (fd01 * deltvy + rv[0])) / wpx );
-	 deltwx = s3v_fixed( (rw[1] - (fd01 * deltwy + rw[0])) / wpx );
+	 dux = (ru[1] - (fd01 * duy + ru[0])) / wpx;
+	 dvx = (rv[1] - (fd01 * dvy + rv[0])) / wpx;
+	 dwx = (rw[1] - (fd01 * dwy + rw[0])) / wpx;
       }
 
-      /* BASEU high bits as set by the experimental driver */
-      *b++ = (basev << (16 - vmesa->tex_level)) & 0xffff;
-      *b++ = 0xa0000000 | ((baseu << (16 - vmesa->tex_level)) & 0xffff);
-      *b++ = deltwx;
-      *b++ = deltwy;
-      *b++ = s3v_fixed( deltwy * ydiff + rw[0] );
-      *b++ = 0;			/* no mip level selection */
-      *b++ = deltvx;
-      *b++ = deltux;
+      b = s3vAllocVerts( vmesa, affine ? vmesa->tri_prim - 4 : vmesa->tri_prim,
+			 S3VIRGE_TRI_TEX_DWORDS );
+
+      /* Start values at the first row center, sampled at the pixel center */
+      *b++ = tbv;
+      *b++ = tbu;
+      *b++ = s3v_fixed( dwx );
+      *b++ = s3v_fixed( dwy );
+      *b++ = s3v_fixed( rw[0] + ydiff * dwy + 0.5 * dwx );
+      *b++ = 0;			/* no mip level interpolation */
+      *b++ = s3v_fixed( dvx );
+      *b++ = s3v_fixed( dux );
       *b++ = 0;
-      *b++ = deltvy;
-      *b++ = deltuy;
+      *b++ = s3v_fixed( dvy );
+      *b++ = s3v_fixed( duy );
       *b++ = 0;
-      *b++ = s3v_fixed( deltvy * ydiff + rv[0] );
-      *b++ = s3v_fixed( deltuy * ydiff + ru[0] );
+      *b++ = s3v_fixed( rv[0] + ydiff * dvy + 0.5 * dvx );
+      *b++ = s3v_fixed( ru[0] + ydiff * duy + 0.5 * dux );
+   } else {
+      b = s3vAllocVerts( vmesa, vmesa->tri_prim, S3VIRGE_TRI_GOURAUD_DWORDS );
    }
 
    /* Colors in A R G B order of the register pairs */

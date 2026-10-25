@@ -80,6 +80,7 @@ typedef struct s3v_screen_private {
    unsigned chip;		/* PCI device id */
    uint64_t vram_size;		/* video memory for buffer objects */
    unsigned aperture_swap;	/* byte swap unit of CPU VRAM accesses */
+   GLboolean tri_affine;	/* kernel takes S3VIRGE_TRI_TEX_*_AFFINE */
 
    __DRIscreen *sPriv;
    struct s3v_bo_manager bom;
