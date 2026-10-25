@@ -492,6 +492,9 @@ savageCreateContext( gl_api api,
    _swrast_allow_pixel_fog( ctx, GL_FALSE );
    _swrast_allow_vertex_fog( ctx, GL_TRUE );
 
+   /* The engine has no border color, such textures render in software */
+   ctx->Extensions.ARB_texture_border_clamp = true;
+
    /* DXT3 and DXT5 need the Savage4 family, S3_s3tc and DXT1 share the
     * extension flag with them
     */
