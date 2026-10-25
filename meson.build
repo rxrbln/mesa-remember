@@ -212,6 +212,7 @@ with_dri_glint = dri_drivers.contains('glint')
 with_dri_mach64 = dri_drivers.contains('mach64')
 with_dri_s3virge = dri_drivers.contains('s3virge')
 with_dri_ffb = dri_drivers.contains('ffb')
+with_dri_tdfx = dri_drivers.contains('tdfx')
 
 with_dri = dri_drivers.length() != 0
 
