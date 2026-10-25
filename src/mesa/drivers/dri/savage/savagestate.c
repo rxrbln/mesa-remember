@@ -608,6 +608,25 @@ static void savageDDDepthMask_s3d(struct gl_context *ctx, GLboolean flag)
  */
 
 
+/* Dithering only matters for 16 bit render targets, at 32 bits per pixel
+ * it would lower the color precision.
+ */
+static void savageUpdateDither( struct gl_context *ctx )
+{
+    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+    const GLboolean dither = ctx->Color.DitherFlag &&
+	imesa->draw_rb && imesa->draw_rb->cpp == 2 &&
+	driQueryOptioni(&imesa->optionCache, "color_reduction") ==
+	DRI_CONF_COLOR_REDUCTION_DITHER;
+
+    if (imesa->isS3D)
+	imesa->regs.s3d.drawCtrl.ni.ditherEn = dither;
+    else
+	imesa->regs.s4.drawCtrl1.ni.ditherEn = dither;
+    imesa->dirty |= SAVAGE_UPLOAD_STATE;
+}
+
+
 /* Clip rectangle in top-down buffer coordinates: the drawable intersected
  * with the scissor rectangle.
  */
@@ -718,6 +737,7 @@ void savageUpdateDrawBuffer( struct gl_context *ctx )
     else
 	savageDDDepthFunc_s4(ctx, ctx->Depth.Func);
 
+    savageUpdateDither(ctx);
     savageUpdateClipping(ctx);
     savageCalcViewport(ctx);
 
@@ -1179,18 +1199,7 @@ static void savageDDEnable_s4(struct gl_context *ctx, GLenum cap, GLboolean stat
 #endif
             break;
         case GL_DITHER:
-            if (state)
-            {
-                if ( ctx->Color.DitherFlag )
-                {
-                    imesa->regs.s4.drawCtrl1.ni.ditherEn=GL_TRUE;
-                }
-            }   
-            if (!ctx->Color.DitherFlag )
-            {
-                imesa->regs.s4.drawCtrl1.ni.ditherEn=GL_FALSE;
-            }
-            imesa->dirty |= SAVAGE_UPLOAD_STATE;
+            savageUpdateDither(ctx);
             break;
  
         case GL_LIGHTING:
@@ -1258,18 +1267,7 @@ static void savageDDEnable_s3d(struct gl_context *ctx, GLenum cap, GLboolean sta
 #endif
             break;
         case GL_DITHER:
-            if (state)
-            {
-                if ( ctx->Color.DitherFlag )
-                {
-                    imesa->regs.s3d.drawCtrl.ni.ditherEn=GL_TRUE;
-                }
-            }
-            if (!ctx->Color.DitherFlag )
-            {
-                imesa->regs.s3d.drawCtrl.ni.ditherEn=GL_FALSE;
-            }
-            imesa->dirty |= SAVAGE_UPLOAD_STATE;
+            savageUpdateDither(ctx);
             break;
  
         case GL_LIGHTING:
