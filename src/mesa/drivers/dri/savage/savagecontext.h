@@ -310,6 +310,7 @@ struct savage_context_t {
     GLboolean enable_fastpath;
     GLboolean vertex_dma;
     struct savage_vtx_ring vring;
+    GLboolean fog_table;	/* per pixel table fog, vertices carry rhw */
     void *strip_idx;		/* scratch of the run conversion */
     size_t strip_idx_size;	/* bytes */
     GLboolean sync_frames;

@@ -24,6 +24,8 @@
  */
 
 
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -1075,11 +1077,88 @@ static void savageDDShadeModel_s3d(struct gl_context *ctx, GLuint mod)
  * on savage3d and savage4. No need for two separate functions.
  */
 
+/* GL fog factor at eye distance w */
+static GLfloat savageFogFactor( const struct gl_context *ctx, GLfloat w )
+{
+    const GLfloat d = ctx->Fog.Density;
+    GLfloat f;
+
+    switch (ctx->Fog.Mode) {
+    case GL_LINEAR:
+	f = ctx->Fog.End == ctx->Fog.Start ? 1.0f :
+	    (ctx->Fog.End - w) / (ctx->Fog.End - ctx->Fog.Start);
+	break;
+    case GL_EXP:
+	f = expf(-d * w);
+	break;
+    default:
+	f = expf(-(d * w) * (d * w));
+	break;
+    }
+    return CLAMP(f, 0.0f, 1.0f);
+}
+
+/*
+ * Savage4 table fog: 32 factors indexed by 2^(5+e) / w of the pixel and
+ * interpolated between neighbors, w the eye distance for a perspective
+ * projection; total and end shift both e (measured, tools/savage-gl-probe.c
+ * fogtable, other shift pairs saturate).  Indices beyond 31 clamp: e is the
+ * largest scale keeping that range where the factor is still 1.
+ */
+static GLboolean savageFogTable( struct gl_context *ctx )
+{
+    savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
+    const GLfloat *p = ctx->ProjectionMatrixStack.Top->m;
+    const GLfloat d = ctx->Fog.Density;
+    GLfloat wok, scale;
+    int e, i;
+
+    if (imesa->isS3D ||
+	ctx->Fog.FogCoordinateSource != GL_FRAGMENT_DEPTH_EXT ||
+	p[3] != 0.0f || p[7] != 0.0f || p[11] != -1.0f || p[15] != 0.0f)
+	return GL_FALSE;
+
+    switch (ctx->Fog.Mode) {
+    case GL_LINEAR:
+	wok = ctx->Fog.Start;
+	break;
+    case GL_EXP:
+	wok = d > 0.0f ? logf(255.0f / 254.0f) / d : FLT_MAX;
+	break;
+    default:
+	wok = d > 0.0f ? sqrtf(logf(255.0f / 254.0f)) / d : FLT_MAX;
+	break;
+    }
+    for (e = 3; e > 0 && (GLfloat) (32 << e) / 31.0f > wok; e--)
+	;
+    scale = 32 << e;
+
+    for (i = 0; i < 8; i++) {
+	uint32_t v = 0;
+	int j;
+
+	for (j = 0; j < 4; j++) {
+	    const int k = 4 * i + j;
+	    const GLfloat f = savageFogFactor(ctx, k ? scale / k : FLT_MAX);
+
+	    v |= (uint32_t) (f * 255.0f + 0.5f) << (8 * j);
+	}
+	imesa->regs.ui[SAVAGE_FOGTABLE_S4 - SAVAGE_FIRST_REG + i] = v;
+    }
+    imesa->regs.s4.fogCtrl.ni.expShift = e;
+    imesa->regs.s4.fogCtrl.ni.fogEndShift = e;
+    return GL_TRUE;
+}
+
 static void savageDDFogfv(struct gl_context *ctx, GLenum pname, const GLfloat *param)
 {
     savageContextPtr imesa = SAVAGE_CONTEXT(ctx);
     GLuint  fogClr;
     uint32_t fogCtrl = imesa->regs.s4.fogCtrl.ui;
+    uint32_t fogTable[8];
+
+    memcpy(fogTable, &imesa->regs.ui[SAVAGE_FOGTABLE_S4 - SAVAGE_FIRST_REG],
+	   sizeof(fogTable));
 
     /*if ((ctx->Fog.Enabled) &&(pname == GL_FOG_COLOR))*/
     if (ctx->Fog.Enabled)
@@ -1088,19 +1167,24 @@ static void savageDDFogfv(struct gl_context *ctx, GLenum pname, const GLfloat *p
                   ((GLubyte)(ctx->Fog.Color[1]*255.0F) << 8) |
                   ((GLubyte)(ctx->Fog.Color[2]*255.0F) << 0));
 	imesa->regs.s4.fogCtrl.ni.fogEn  = GL_TRUE;
-        /*cheap fog*/
-	imesa->regs.s4.fogCtrl.ni.fogMode  = GL_TRUE;
-	imesa->regs.s4.fogCtrl.ni.fogClr = fogClr;    
-    }    
+	imesa->fog_table = savageFogTable(ctx);
+	if (!imesa->fog_table) {
+	    imesa->regs.s4.fogCtrl.ni.expShift = 0;
+	    imesa->regs.s4.fogCtrl.ni.fogEndShift = 0;
+	}
+	imesa->regs.s4.fogCtrl.ni.fogMode = !imesa->fog_table;
+	imesa->regs.s4.fogCtrl.ni.fogClr = fogClr;
+    }
     else
     {
-        /*No fog*/
-        
+	imesa->fog_table = GL_FALSE;
 	imesa->regs.s4.fogCtrl.ni.fogEn     = 0;
 	imesa->regs.s4.fogCtrl.ni.fogMode   = 0;
     }
 
-    if (fogCtrl != imesa->regs.s4.fogCtrl.ui)
+    if (fogCtrl != imesa->regs.s4.fogCtrl.ui ||
+	memcmp(fogTable, &imesa->regs.ui[SAVAGE_FOGTABLE_S4 - SAVAGE_FIRST_REG],
+	       sizeof(fogTable)))
 	imesa->dirty |= SAVAGE_UPLOAD_STATE;
 }
 
@@ -1645,6 +1729,10 @@ void savageValidateState( struct gl_context *ctx )
     if (new_state & (_NEW_TEXTURE_OBJECT | _NEW_TEXTURE_STATE |
 		     _NEW_FF_FRAG_PROGRAM))
 	imesa->new_state |= SAVAGE_NEW_TEXTURE;
+
+    /* the table fog decision depends on the projection */
+    if (new_state & (_NEW_FOG | _NEW_PROJECTION))
+	savageDDFogfv(ctx, 0, NULL);
 
     if (new_state & (_NEW_LIGHT_STATE | _NEW_FOG | _NEW_PROGRAM)) {
 	if (imesa->isS3D)

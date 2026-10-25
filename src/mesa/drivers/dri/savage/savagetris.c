@@ -1061,8 +1061,9 @@ static inline GLuint savageChooseVertexFormat_s4( struct gl_context *ctx )
    skip = SAVAGE_SKIP_ALL_S4;
    skip &= ~SAVAGE_SKIP_Z; /* all mesa vertices have a z coordinate */
 
+   /* table fog is indexed by rhw */
    if ((index_bitset & BITFIELD64_RANGE(_TNL_FIRST_TEX, _TNL_NUM_TEX)) ||
-       ctx->Light.ShadeModel != GL_FLAT)
+       ctx->Light.ShadeModel != GL_FLAT || imesa->fog_table)
       NEED_ATTR( SAVAGE_EMIT_W, SAVAGE_SKIP_W );
 
    /* t_context.c always includes a diffuse color */
@@ -1070,7 +1071,7 @@ static inline GLuint savageChooseVertexFormat_s4( struct gl_context *ctx )
 
    if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1))
       NEED_ATTR( SAVAGE_EMIT_C1, SAVAGE_SKIP_C1 );
-   if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))
+   if ((index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG)) && !imesa->fog_table)
       NEED_ATTR( SAVAGE_EMIT_FOG, SAVAGE_SKIP_C1 );
 
    if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_TEX0)) {
