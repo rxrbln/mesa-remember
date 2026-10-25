@@ -347,14 +347,16 @@ GLuint _tnl_install_attrs( struct gl_context *ctx, const struct tnl_attr_map *ma
 
 	    vtx->attr[j].attrib = map[i].attrib;
 	    vtx->attr[j].format = format;
-	    vtx->attr[j].vp = vp;
 	    vtx->attr[j].insert = _tnl_format_info[format].insert;
 	    vtx->attr[j].extract = _tnl_format_info[format].extract;
 	    vtx->attr[j].vertattrsize = _tnl_format_info[format].attrsize;
 	    vtx->attr[j].vertoffset = tmpoffset;
 	 }
 
-	 
+	 /* Same layout, other viewport: swsetup and the driver share POS */
+	 vtx->attr[j].vp = vp;
+
+
 	 if (DBG)
 	    printf("%d: %s, vp %p, offset %d\n", i,  
 		   _tnl_format_info[format].name, (void *)vp,
