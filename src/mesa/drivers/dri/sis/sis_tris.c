@@ -170,14 +170,24 @@ sis6326_fast_clipped_poly( struct gl_context *ctx, const GLuint *elts,
 			(sisVertex *) (verts + elts[i] * stride), start );
 }
 
-/* Direction dword set for Y major lines */
+/*
+ * Direction dword set for Y major lines; the engine draws only a few
+ * pixels of lines running against X (X major) or Y (Y major)
+ */
 static void
 sis6326_line( sisContextPtr smesa, sisVertex *v0, sisVertex *v1 )
 {
    const sisVertex *pv = smesa->flat_shade ? v1 : NULL;
+   const GLboolean ymajor = fabsf(v1->v.y - v0->v.y) > fabsf(v1->v.x - v0->v.x);
    GLuint *vb = sisAllocDmaLow( smesa, (1 + 2 * smesa->vertex_size) * 4 );
 
-   *vb++ = fabsf(v1->v.y - v0->v.y) > fabsf(v1->v.x - v0->v.x);
+   if (ymajor ? v1->v.y < v0->v.y : v1->v.x < v0->v.x) {
+      sisVertex *t = v0;
+
+      v0 = v1;
+      v1 = t;
+   }
+   *vb++ = ymajor;
    vb = sis6326_copy_vertex( smesa, vb, v0, pv );
    sis6326_copy_vertex( smesa, vb, v1, pv );
 }
