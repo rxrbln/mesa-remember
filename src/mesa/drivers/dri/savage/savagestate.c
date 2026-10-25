@@ -842,6 +842,11 @@ static void savageDDCullFaceFrontFace(struct gl_context *ctx, GLenum unused)
     }
     imesa->LcsCullMode = cullMode;    
     imesa->new_state |= SAVAGE_NEW_CULL;
+
+    /* Culling all polygons still draws points and lines */
+    FALLBACK (ctx, SAVAGE_FALLBACK_CULL,
+	      ctx->Polygon.CullFlag &&
+	      ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK);
 }
 #endif /* end #if HW_CULL */
 
@@ -1168,6 +1173,7 @@ static void savageDDEnable_s4(struct gl_context *ctx, GLenum cap, GLboolean stat
             {
 		imesa->LcsCullMode = BCM_None;
 		imesa->new_state |= SAVAGE_NEW_CULL;
+		FALLBACK (ctx, SAVAGE_FALLBACK_CULL, GL_FALSE);
             }
 #endif
             break;
@@ -1246,6 +1252,7 @@ static void savageDDEnable_s3d(struct gl_context *ctx, GLenum cap, GLboolean sta
             {
                 imesa->LcsCullMode = BCM_None;
 		imesa->new_state |= SAVAGE_NEW_CULL;
+		FALLBACK (ctx, SAVAGE_FALLBACK_CULL, GL_FALSE);
             }
 #endif
             break;

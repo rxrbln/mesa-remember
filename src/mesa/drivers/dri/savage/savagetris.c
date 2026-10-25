@@ -1225,6 +1225,7 @@ static const char * const fallbackStrings[] = {
    "glBlendEquation",
    "Hardware rasterization disabled",
    "Projective texture",
+   "glCullFace(GL_FRONT_AND_BACK)",
 };
 
 void savageFallback( struct gl_context *ctx, GLuint bit, GLboolean mode )
