@@ -87,7 +87,7 @@ static const driOptionDescription savage_driconf[] = {
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_PERFORMANCE
         SAVAGE_ENABLE_FASTPATH(true)
-        SAVAGE_VERTEX_DMA(true)
+        SAVAGE_VERTEX_DMA(false)
         SAVAGE_SYNC_FRAMES(false)
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_DEBUG
