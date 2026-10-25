@@ -274,6 +274,8 @@ r128InitScreen( __DRIscreen *sPriv )
    if ( r128GetParam( sPriv->fd, R128_PARAM_APERTURE_SWAP, &value ) == 0 )
       r128Screen->aperture_swap = value;
 
+   if ( r128GetParam( sPriv->fd, R128_PARAM_FOG_TABLE, &value ) == 0 )
+      r128Screen->fog_table = value;
    if ( r128GetParam( sPriv->fd, R128_PARAM_IS_AGP, &value ) == 0 )
       r128Screen->is_agp = value;
 

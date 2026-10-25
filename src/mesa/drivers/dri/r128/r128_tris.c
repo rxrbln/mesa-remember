@@ -638,6 +638,10 @@ static void r128RenderStart( struct gl_context *ctx )
    GLuint offset = 0;
    GLuint i;
 
+   /* Table fog needs no fog factor in the vertices */
+   if (rmesa->table_fog)
+      index_bitset &= ~BITFIELD64_BIT(_TNL_ATTRIB_FOG);
+
    /* Important: */
    VB->AttribPtr[VERT_ATTRIB_POS] = VB->NdcPtr;
    rmesa->vertex_attr_count = 0;

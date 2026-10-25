@@ -49,6 +49,7 @@ typedef struct r128_screen {
    unsigned int vertex_max;	/* max vertex data bytes of one vertex packet */
    unsigned int aperture_swap;	/* byte swap unit of CPU VRAM accesses */
    int is_agp;
+   int fog_table;		/* kernel loads table fog */
 
    __DRIscreen *driScreen;
    struct r128_bo_manager bom;

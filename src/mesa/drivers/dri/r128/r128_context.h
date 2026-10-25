@@ -99,7 +99,8 @@ typedef struct r128_context *r128ContextPtr;
 #define R128_UPLOAD_TEX1		0x0004
 #define R128_UPLOAD_CLIPRECTS		0x0008
 #define R128_UPLOAD_STIPPLE		0x0010
-#define R128_UPLOAD_ALL			0x001f
+#define R128_UPLOAD_FOG			0x0020
+#define R128_UPLOAD_ALL			0x003f
 
 #define DRI_CONF_TEXTURE_DEPTH_FB       0
 #define DRI_CONF_TEXTURE_DEPTH_32       1
@@ -232,6 +233,8 @@ struct r128_context {
    GLuint dirty;			/* Hardware state to be updated */
    r128_context_regs_t setup;
    GLuint stipple[32];
+   GLboolean table_fog;			/* per pixel fog from window Z */
+   GLubyte fog_table[256];
 
    /* Vertex state */
    GLuint vertex_size;

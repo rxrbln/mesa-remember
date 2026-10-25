@@ -34,6 +34,9 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
  *
  */
 
+#include <float.h>
+#include <math.h>
+
 #include "r128_context.h"
 #include "r128_state.h"
 #include "r128_ioctl.h"
@@ -51,6 +54,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "swrast/swrast.h"
 #include "vbo/vbo.h"
 #include "tnl/tnl.h"
+#include "tnl/t_context.h"
 #include "swrast_setup/swrast_setup.h"
 
 
@@ -518,17 +522,82 @@ static void r128DDDepthMask( struct gl_context *ctx, GLboolean flag )
  * Fog
  */
 
+/*
+ * Table fog: the hardware looks up the fog factor by window Z * 255.  The
+ * eye distance of window Z follows from the depth range and the Z and W
+ * rows of the projection, which must not depend on eye X and Y.
+ */
+static GLboolean r128ComputeFogTable( struct gl_context *ctx, GLubyte *table )
+{
+   const GLfloat *m = ctx->ProjectionMatrixStack.Top->m;
+   const GLfloat n = ctx->ViewportArray[0].Near, f = ctx->ViewportArray[0].Far;
+   const GLfloat start = ctx->Fog.Start, end = ctx->Fog.End;
+   GLuint k;
+
+   if (m[2] != 0.0F || m[6] != 0.0F || m[3] != 0.0F || m[7] != 0.0F ||
+       n == f)
+      return GL_FALSE;
+
+   for (k = 0; k < 256; k++) {
+      const GLfloat ndc = (2.0F * k / 255.0F - (n + f)) / (f - n);
+      const GLfloat den = ndc * m[11] - m[10];
+      GLfloat d, fog;
+
+      /* eye Z from ndc = (m10 ze + m14) / (m11 ze + m15) */
+      d = den != 0.0F ? fabsf((m[14] - ndc * m[15]) / den) : FLT_MAX;
+      switch (ctx->Fog.Mode) {
+      case GL_LINEAR:
+	 fog = end != start ? (end - d) / (end - start) : 1.0F;
+	 break;
+      case GL_EXP:
+	 fog = expf(-ctx->Fog.Density * d);
+	 break;
+      default:
+	 fog = expf(-(ctx->Fog.Density * d) * (ctx->Fog.Density * d));
+	 break;
+      }
+      table[k] = FLOAT_TO_UBYTE(CLAMP(fog, 0.0F, 1.0F));
+   }
+   return GL_TRUE;
+}
+
 static void r128UpdateFogAttrib( struct gl_context *ctx )
 {
    r128ContextPtr rmesa = R128_CONTEXT(ctx);
    GLuint t = rmesa->setup.tex_cntl_c;
+   GLuint scale = rmesa->setup.scale_3d_cntl & ~R128_FOG_TABLE;
+   GLuint misc = rmesa->setup.misc_3d_state_cntl_reg & ~R128_FOG_TABLE;
+   GLboolean table_fog = GL_FALSE;
+   GLubyte table[256];
    GLubyte c[4];
    GLuint col;
 
    if ( ctx->Fog.Enabled ) {
       t |=  R128_FOG_ENABLE;
+      /* Fog coordinates from glFogCoord need the vertex fog */
+      table_fog = rmesa->r128Screen->fog_table &&
+		  ctx->Fog.FogCoordinateSource == GL_FRAGMENT_DEPTH_EXT &&
+		  r128ComputeFogTable( ctx, table );
    } else {
       t &= ~R128_FOG_ENABLE;
+   }
+
+   if ( table_fog ) {
+      scale |= R128_FOG_TABLE;
+      misc |= R128_FOG_TABLE;
+      if ( !rmesa->table_fog || memcmp( rmesa->fog_table, table, 256 ) ) {
+	 memcpy( rmesa->fog_table, table, 256 );
+	 rmesa->dirty |= R128_UPLOAD_FOG;
+      }
+   }
+   rmesa->table_fog = table_fog;
+   TNL_CONTEXT(ctx)->_DoVertexFog = !table_fog;
+
+   if ( rmesa->setup.scale_3d_cntl != scale ||
+	rmesa->setup.misc_3d_state_cntl_reg != misc ) {
+      rmesa->setup.scale_3d_cntl = scale;
+      rmesa->setup.misc_3d_state_cntl_reg = misc;
+      rmesa->dirty |= R128_UPLOAD_CONTEXT;
    }
 
    c[0] = FLOAT_TO_UBYTE( ctx->Fog.Color[0] );
@@ -1133,7 +1202,8 @@ GLboolean r128EmitHwState( r128ContextPtr rmesa, unsigned ndw )
    extra = (1 + sizeof(struct drm_r128_pkt_context) / 4) +
 	   2 * (1 + sizeof(struct drm_r128_pkt_texture) / 4) +
 	   (1 + sizeof(struct drm_r128_pkt_clip) / 4) +
-	   (1 + sizeof(struct drm_r128_pkt_stipple) / 4);
+	   (1 + sizeof(struct drm_r128_pkt_stipple) / 4) +
+	   (1 + sizeof(struct drm_r128_pkt_fog_table) / 4);
 
    if (!r128ReserveBatch( rmesa, bos, tex, nr_bos, extra + ndw )) {
       fprintf(stderr, "r128: render target and textures exceed video memory\n");
@@ -1204,7 +1274,8 @@ GLboolean r128EmitHwState( r128ContextPtr rmesa, unsigned ndw )
 
       /* An empty scissor draws nothing, the vertices are dropped */
       if (x1 >= x2 || y1 >= y2) {
-	 rmesa->dirty &= R128_UPLOAD_CLIPRECTS | R128_UPLOAD_STIPPLE;
+	 rmesa->dirty &= R128_UPLOAD_CLIPRECTS | R128_UPLOAD_STIPPLE |
+			 R128_UPLOAD_FOG;
 	 return GL_FALSE;
       }
 
@@ -1217,6 +1288,17 @@ GLboolean r128EmitHwState( r128ContextPtr rmesa, unsigned ndw )
       clip->y1 = y1;
       clip->x2 = x2;
       clip->y2 = y2;
+   }
+
+   if ((rmesa->dirty & R128_UPLOAD_FOG) && rmesa->table_fog) {
+      struct drm_r128_pkt_fog_table *f;
+
+      f = (struct drm_r128_pkt_fog_table *)
+	 r128_cmdbuf_packet( &rmesa->cmdbuf, R128_PKT_FOG_TABLE,
+			     sizeof(*f) / 4 );
+      if (!f)
+	 return GL_FALSE;
+      memcpy( f->factor, rmesa->fog_table, sizeof(f->factor) );
    }
 
    if (rmesa->dirty & R128_UPLOAD_STIPPLE) {
@@ -1324,7 +1406,8 @@ static void r128DDInvalidateState( struct gl_context *ctx )
       rmesa->new_state |= R128_NEW_ALPHA | R128_NEW_MASKS;
    if (new_state & _NEW_DEPTH)
       rmesa->new_state |= R128_NEW_DEPTH;
-   if (new_state & _NEW_FOG)
+   if (new_state & (_NEW_FOG | _NEW_HINT) ||
+       (ctx->Fog.Enabled && (new_state & (_NEW_PROJECTION | _NEW_VIEWPORT))))
       rmesa->new_state |= R128_NEW_FOG;
    if (new_state & _NEW_POLYGON)
       rmesa->new_state |= R128_NEW_CULL;
