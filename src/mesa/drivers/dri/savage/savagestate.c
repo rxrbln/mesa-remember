@@ -1543,6 +1543,12 @@ void savageDDInitState( savageContextPtr imesa ) {
     imesa->regs.s4.zBufOffset.ni.zDepthSelect =
 	imesa->glCtx.Visual.depthBits == 24 ? 1 : 0;
 
+    /* Destination write flushes only where blending reads the target */
+    if (imesa->isS3D)
+	savageBlendFunc_s3d(&imesa->glCtx);
+    else
+	savageBlendFunc_s4(&imesa->glCtx);
+
     memcpy (imesa->oldRegs.ui, imesa->regs.ui, SAVAGE_NR_REGS*sizeof(uint32_t));
     imesa->dirty |= SAVAGE_UPLOAD_ALL;
 }
