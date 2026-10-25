@@ -72,6 +72,8 @@ extern "C" {
 #define SAVAGE_PARAM_APERTURE_SWAP	5	/* aperture byte swap unit: 0, 2 or 4 bytes */
 #define SAVAGE_PARAM_CMD_DMA		6	/* 1 with command DMA, 0 with BCI writes */
 #define SAVAGE_PARAM_PRIM_MAX		7	/* max dwords of one packet */
+#define SAVAGE_PARAM_VERTEX_DMA		8	/* 1 with SAVAGE_PKT_VTX_IDX support */
+#define SAVAGE_PARAM_PAGE_FLIP		9	/* 1 with SAVAGE_PKT_FLIP support */
 
 struct drm_savage_getparam {
 	__u32 param;
@@ -82,6 +84,10 @@ struct drm_savage_getparam {
 /* Placement domain of a buffer object */
 #define SAVAGE_GEM_DOMAIN_VRAM		0x0	/* GPU usable, evicted to system memory */
 #define SAVAGE_GEM_DOMAIN_SYSTEM	0x1	/* CPU only staging memory */
+#define SAVAGE_GEM_DOMAIN_VERTEX	0x2	/* bus master vertex buffer, see VTX_IDX */
+
+/* Vertex buffers are contiguous DMA memory, write-combined CPU mappings */
+#define SAVAGE_VERTEX_BO_MAX		(512 * 1024)
 
 struct drm_savage_gem_create {
 	__u64 size;
@@ -161,6 +167,8 @@ struct drm_savage_gem_wait {
 #define SAVAGE_PKT_PRIM_IDX	0x6	/* prim, vertex count, index count, vertices, indices */
 #define SAVAGE_PKT_FILL		0x7	/* struct drm_savage_pkt_fill */
 #define SAVAGE_PKT_BLIT		0x8	/* struct drm_savage_pkt_blit */
+#define SAVAGE_PKT_VTX_IDX	0x9	/* prim, vertex bo, offset, vertex count, index count, indices */
+#define SAVAGE_PKT_FLIP		0xa	/* struct drm_savage_pkt_flip */
 
 #define SAVAGE_NO_BO		0xffffffff
 
@@ -323,6 +331,18 @@ struct drm_savage_pkt_texture {
 
 #define SAVAGE_PRIM(prim, skip)	((prim) | ((skip) << 8))
 
+/*
+ * Indexed primitives from a vertex buffer the engine fetches by bus
+ * mastering (SAVAGE_GEM_DOMAIN_VERTEX, SAVAGE_PARAM_VERTEX_DMA): the first
+ * payload dword holds the primitive type and skip flags, followed by the
+ * vertex bo index, the byte offset of vertex 0 (a multiple of 32), the
+ * number of vertices from there and the number of indices, then the 16-bit
+ * indices packed two per dword.  Vertices are always 8 dwords: all fields
+ * on the Savage3D (skip 0), on the Savage4 family exactly two fields
+ * skipped.
+ */
+#define SAVAGE_VERTEX_DMA_DWORDS	8
+
 #define SAVAGE_SKIP_Z		0x01
 #define SAVAGE_SKIP_W		0x02
 #define SAVAGE_SKIP_C0		0x04
@@ -368,6 +388,18 @@ struct drm_savage_pkt_blit {
 	__u32 src_x, src_y;
 	__u32 dst_x, dst_y;
 	__u32 width, height;
+};
+
+/* DRM master only, holding the scanout reservation (FB_RESERVE): show the
+ * tiled screen image at offset of the reservation once the engine finished
+ * the preceding commands.  The switch is immediate (no vertical retrace
+ * synchronization).  Savage4, ProSavage, Twister and ProSavageDDR.
+ */
+struct drm_savage_pkt_flip {
+	__u32 bo;		/* the reservation */
+	__u32 offset;		/* 2048 byte aligned */
+	__u32 pitch;		/* bytes, multiple of 128 */
+	__u32 height;
 };
 
 #define SAVAGE_SUBMIT_BO_READ		0x1
