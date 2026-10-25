@@ -543,6 +543,12 @@ s3v_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
        !screen->dri2.loader->getBuffersWithFormat)
       return;
 
+   /* The server fills a fake front from the real front, pending front
+    * rendering has to reach the real front first
+    */
+   if (vmesa->front_buffer_dirty)
+      vmesa->glCtx.Driver.Flush( &vmesa->glCtx, 0 );
+
    FLUSH_BATCH( vmesa );
 
    /* ZRGB1555 has 16 bits per pixel */
