@@ -48,9 +48,6 @@
 			       _NEW_FOG)
 
 
-extern void tdfxValidateBuildProjVerts(struct gl_context *ctx,
-				       GLuint start, GLuint count,
-				       GLuint newinputs );
 
 extern void tdfxPrintSetupFlags(char *msg, GLuint flags );
 

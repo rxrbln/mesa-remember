@@ -584,14 +584,6 @@ void tdfxEmitHwStateLocked( tdfxContextPtr fxMesa )
       fxMesa->dirty &= ~TDFX_UPLOAD_STENCIL;
    }
 
-   if ( fxMesa->dirty & TDFX_UPLOAD_VERTEX_LAYOUT ) {
-      tdfx_grGlideSetVertexLayout( fxMesa, &fxMesa->layout[fxMesa->vertexFormat] );
-      /* [dborca] enable fogcoord */
-      tdfx_grVertexLayout(fxMesa, GR_PARAM_FOG_EXT, TDFX_FOG_OFFSET,
-	 fxMesa->Fog.Mode == GR_FOG_WITH_TABLE_ON_FOGCOORD_EXT);
-      fxMesa->dirty &= ~TDFX_UPLOAD_VERTEX_LAYOUT;
-   }
-
    if ( fxMesa->dirty & TDFX_UPLOAD_TEXTURE_ENV ) {
       uploadTextureEnv(fxMesa);
       fxMesa->dirty &= ~TDFX_UPLOAD_TEXTURE_ENV;

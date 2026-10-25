@@ -91,7 +91,6 @@
 #define TDFX_UPLOAD_FOG_TABLE		0x00001000
 #define TDFX_UPLOAD_CLIP		0x00002000
 #define TDFX_UPLOAD_CULL		0x00004000
-#define TDFX_UPLOAD_VERTEX_LAYOUT	0x00008000
 #define TDFX_UPLOAD_COLOR_MASK		0x00010000
 #define TDFX_UPLOAD_CONSTANT_COLOR	0x00020000
 #define TDFX_UPLOAD_DITHER		0x00040000
@@ -117,27 +116,6 @@
 #define TDFX_FALLBACK_BLEND		0x0200
 #define TDFX_FALLBACK_LINE_STIPPLE	0x0400
 #define TDFX_FALLBACK_DISABLE		0x0800
-
-/* Different Glide vertex layouts
- */
-#define TDFX_LAYOUT_TINY	0
-#define TDFX_LAYOUT_NOTEX	1
-#define TDFX_LAYOUT_SINGLE	2
-#define TDFX_LAYOUT_MULTI	3
-#define TDFX_LAYOUT_PROJ1	4
-#define TDFX_LAYOUT_PROJ2	5
-#define TDFX_NUM_LAYOUTS	6
-
-#define TDFX_XY_OFFSET		0
-#define TDFX_Z_OFFSET		8
-#define TDFX_Q_OFFSET		12
-#define TDFX_ARGB_OFFSET	16
-#define TDFX_FOG_OFFSET         20
-#define TDFX_ST0_OFFSET		24
-#define TDFX_ST1_OFFSET		32
-#define TDFX_Q0_OFFSET		40
-#define TDFX_Q1_OFFSET		44
-
 
 /* Flags for buffer clears
  */
@@ -424,20 +402,30 @@ struct tdfx_viewport {
 };
 
 
-/* Vertex format, 64 bytes */
-typedef struct tdfx_vertex_t {
-   GLfloat x, y, z;			/* Coordinates in screen space */
-   GLfloat rhw;				/* Reciprocal homogeneous w */
-   GLubyte color[4];		/* Diffuse color, B G R A */
-   GLfloat fog;
-   GLfloat tu0, tv0;		/* Texture 0 coordinates */
-   GLfloat tu1, tv1;		/* Texture 1 coordinates */
-   GLfloat tq0, tq1;		/* Texture 0/1 q coords */
-   unsigned char pspec[4];	/* B, G, R, A [0..255] */
-   float psize;		/* point size */
-   int pad[16 - 14];	/* ensure 64b structure */
+/*
+ * Hardware vertex, the packet 3 data of one vertex (spec 12.1.6): X, Y,
+ * packed color and Z, followed by the parameters of the vertex format.
+ */
+typedef struct tdfx_vertex {
+   GLfloat x, y;
+   GLuint argb;				/* A8R8G8B8 */
+   GLfloat z;
+   GLfloat data[];			/* Wb, W0, S0, T0, W1, S1, T1 */
 } tdfxVertex, *tdfxVertexPtr;
 
+#define TDFX_VTX_MAX_DW		12	/* 11 hardware dwords and 1/w */
+
+#define TDFX_PACK_ARGB(r, g, b, a) \
+   (((GLuint) (a) << 24) | ((GLuint) (r) << 16) | ((GLuint) (g) << 8) | \
+    (GLuint) (b))
+
+/* Layout of the vertices in the vertex buffer, offsets into data[] */
+struct tdfx_vertex_format {
+   GLuint size;				/* hardware dwords */
+   GLuint stride;			/* dwords per vertex, size or size + 1 */
+   GLuint pmask;			/* packet 3 parameter mask */
+   GLbyte rhw, fog, w0, st0, w1, st1;	/* -1 if absent */
+};
 
 /* Window system buffer, color or depth */
 struct tdfx_renderbuffer {
@@ -511,11 +499,9 @@ struct tdfx_context {
    tdfx_line_func draw_line;
    tdfx_tri_func draw_triangle;
 
-   /* Variable-size Glide vertex formats
-    */
-   GLuint vertexFormat;		/* the current format */
-   struct tdfx_vertex_layout layout[TDFX_NUM_LAYOUTS];
-   tdfxVertex *verts;
+   /* Hardware vertices, vtx.stride dwords each */
+   struct tdfx_vertex_format vtx;
+   GLuint *verts;
 
    GLfloat hw_viewport[16];
 
@@ -565,6 +551,7 @@ struct tdfx_context {
 };
 
 #define TDFX_CONTEXT(ctx)	((tdfxContextPtr)(ctx))
+#define TDFX_VERTEX(fx, e)	((tdfxVertex *) ((fx)->verts + (e) * (fx)->vtx.stride))
 
 
 extern GLboolean

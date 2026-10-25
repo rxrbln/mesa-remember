@@ -83,49 +83,6 @@ static const struct debug_control debug_control[] =
 };
 
 
-static void tdfxInitVertexFormats( tdfxContextPtr fxMesa )
-{
-   static const struct {
-      FxU32 param;
-      FxI32 offset;
-   } params[] = {
-      { GR_PARAM_XY, TDFX_XY_OFFSET },
-      { GR_PARAM_Z, TDFX_Z_OFFSET },
-      { GR_PARAM_Q, TDFX_Q_OFFSET },
-      { GR_PARAM_PARGB, TDFX_ARGB_OFFSET },
-      { GR_PARAM_ST0, TDFX_ST0_OFFSET },
-      { GR_PARAM_ST1, TDFX_ST1_OFFSET },
-      { GR_PARAM_Q0, TDFX_Q0_OFFSET },
-      { GR_PARAM_Q1, TDFX_Q1_OFFSET },
-   };
-#define P(x) (1 << (x))
-   /* parameters per layout, as indices into params[] */
-   static const unsigned layouts[TDFX_NUM_LAYOUTS] = {
-      [TDFX_LAYOUT_TINY] = P(0) | P(1) | P(3),
-      [TDFX_LAYOUT_NOTEX] = P(0) | P(1) | P(2) | P(3),
-      [TDFX_LAYOUT_SINGLE] = P(0) | P(1) | P(2) | P(3) | P(4),
-      [TDFX_LAYOUT_MULTI] = P(0) | P(1) | P(2) | P(3) | P(4) | P(5),
-      [TDFX_LAYOUT_PROJ1] = P(0) | P(1) | P(2) | P(3) | P(4) | P(6),
-      [TDFX_LAYOUT_PROJ2] = P(0) | P(1) | P(2) | P(3) | P(4) | P(5) |
-                            P(6) | P(7),
-   };
-#undef P
-   unsigned i, j;
-
-   for ( i = 0 ; i < TDFX_NUM_LAYOUTS ; i++ ) {
-      struct tdfx_vertex_layout empty;
-
-      memset(&empty, 0, sizeof(empty));
-      tdfx_grGlideSetVertexLayout( fxMesa, &empty );
-      for ( j = 0 ; j < ARRAY_SIZE(params) ; j++ )
-         if ( layouts[i] & (1 << j) )
-            tdfx_grVertexLayout( fxMesa, params[j].param, params[j].offset,
-                                 GR_PARAM_ENABLE );
-      tdfx_grGlideGetVertexLayout( fxMesa, &fxMesa->layout[i] );
-   }
-}
-
-
 GLboolean tdfxCreateContext( gl_api api,
 			     const struct gl_config *mesaVis,
 			     __DRIcontext *driContextPriv,
@@ -278,7 +235,6 @@ GLboolean tdfxCreateContext( gl_api api,
       goto fail;
    }
 
-   tdfxInitVertexFormats( fxMesa );
    FX_grColorMaskv( ctx, true4 );
    tdfx_grDepthBufferMode( fxMesa, ctx->Visual.depthBits > 0 ?
                            GR_DEPTHBUFFER_ZBUFFER : GR_DEPTHBUFFER_DISABLE );

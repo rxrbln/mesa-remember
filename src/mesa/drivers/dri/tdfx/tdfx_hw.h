@@ -43,30 +43,6 @@
 
 struct tdfx_context;
 
-/* Vertex parameters of grVertexLayout */
-enum tdfx_param {
-   TDFX_P_XY,
-   TDFX_P_Z,
-   TDFX_P_Q,
-   TDFX_P_FOG,
-   TDFX_P_A,
-   TDFX_P_RGB,
-   TDFX_P_PARGB,
-   TDFX_P_ST0,
-   TDFX_P_ST1,
-   TDFX_P_Q0,
-   TDFX_P_Q1,
-   TDFX_P_COUNT
-};
-
-struct tdfx_vertex_layout {
-   uint16_t offset[TDFX_P_COUNT];	/* bytes */
-   uint16_t enable;			/* bit per tdfx_param */
-};
-
-/* Data dwords of a packet 3 vertex: XY, packed color, Z, Wfbi, W0, ST0, W1, ST1 */
-#define TDFX_HW_MAX_VERTEX_DW	11
-
 struct tdfx_hw_tmu {
    /* register shadows, updated by the gr*Tex* calls like Glide does */
    uint32_t textureMode;
@@ -174,7 +150,6 @@ struct tdfx_hw_state {
    GrCmpFnc_t stencil_fnc;
    GrStencil_t stencil_ref, stencil_mask, stencil_wmask;
    GrStencilOp_t stencil_fail, stencil_zfail, stencil_zpass;
-   struct tdfx_vertex_layout layout;
    struct tdfx_hw_buffer col, aux;
    bool invalid;
 
@@ -192,13 +167,6 @@ struct tdfx_hw_state {
    bool cc_requires_texture, ac_requires_texture;
    bool cc_requires_it_rgb, ac_requires_it_alpha;
    uint32_t tmuMask, tmuMaskShadow, tcctmuMask, tactmuMask;
-
-   /* triangle setup */
-   uint32_t paramIndex;
-   uint32_t pkt3_hdr;			/* mask, packed color and cull mode */
-   uint16_t data_list[TDFX_HW_MAX_VERTEX_DW];
-   unsigned data_count;
-   bool data_packed;
 
    /* emitted register values, invalid after each submission */
    uint32_t emitted[TDFX_HW_NREGS];
@@ -278,12 +246,6 @@ void tdfx_grStencilOp(struct tdfx_context *fx, GrStencilOp_t fail,
                       GrStencilOp_t zfail, GrStencilOp_t zpass);
 void tdfx_grEnable(struct tdfx_context *fx, GrEnableMode_t mode);
 void tdfx_grDisable(struct tdfx_context *fx, GrEnableMode_t mode);
-void tdfx_grVertexLayout(struct tdfx_context *fx, FxU32 param, FxI32 offset,
-                         FxU32 mode);
-void tdfx_grGlideGetVertexLayout(struct tdfx_context *fx,
-                                 struct tdfx_vertex_layout *layout);
-void tdfx_grGlideSetVertexLayout(struct tdfx_context *fx,
-                                 const struct tdfx_vertex_layout *layout);
 
 /* texture units */
 void tdfx_grTexCombine(struct tdfx_context *fx, GrChipID_t tmu,
@@ -320,16 +282,20 @@ void tdfx_grTexSource(struct tdfx_context *fx, GrChipID_t tmu,
                       struct tdfx_bo *bo, int32_t base, FxU32 evenOdd,
                       const GrTexInfo *info);
 
-/* drawing */
-void tdfx_grDrawTriangle(struct tdfx_context *fx, const void *a,
-                         const void *b, const void *c);
-void tdfx_grDrawLine(struct tdfx_context *fx, const void *a, const void *b);
-void tdfx_grDrawPoint(struct tdfx_context *fx, const void *a);
-void tdfx_grDrawVertexArray(struct tdfx_context *fx, FxU32 mode, FxU32 count,
-                            void *pointers);
-void tdfx_grDrawVertexArrayContiguous(struct tdfx_context *fx, FxU32 mode,
-                                      FxU32 count, void *vertices,
-                                      FxU32 stride);
+/* drawing, vertices in the layout of fx->vtx */
+struct tdfx_vertex;
+void tdfx_hw_tri(struct tdfx_context *fx, const struct tdfx_vertex *a,
+                 const struct tdfx_vertex *b, const struct tdfx_vertex *c);
+void tdfx_hw_quad(struct tdfx_context *fx, const struct tdfx_vertex *a,
+                  const struct tdfx_vertex *b, const struct tdfx_vertex *c,
+                  const struct tdfx_vertex *d);
+void tdfx_hw_line(struct tdfx_context *fx, const struct tdfx_vertex *a,
+                  const struct tdfx_vertex *b);
+void tdfx_hw_point(struct tdfx_context *fx, const struct tdfx_vertex *v);
+void tdfx_hw_strip(struct tdfx_context *fx, const uint32_t *elts, unsigned first,
+                   unsigned count);
+void tdfx_hw_fan(struct tdfx_context *fx, const uint32_t *elts, unsigned first,
+                 unsigned count);
 bool tdfx_grBufferClearExt(struct tdfx_context *fx, GrColor_t color,
                            GrAlpha_t alpha, FxU32 depth, GrStencil_t stencil);
 

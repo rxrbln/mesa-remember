@@ -47,7 +47,7 @@
 #include "tdfx_render.h"
 
 #define TDFX_GLIDE_STATE_DW	640	/* upper bound of one state validation */
-#define TDFX_STRIP_CHUNK	60	/* even, vertices per strip piece */
+#define TDFX_LIST_CHUNK		240	/* even, strip vertices per reservation */
 #define TDFX_TMU_MASK(tmu)	(1u << (tmu))
 #define TDFX_BATCH_VRAM_PERCENT	70	/* share of video memory one batch uses */
 #define TDFX_PKT3_NV_MASK	(0xfu << SSTCP_PKT3_NUMVERTEX_SHIFT)
@@ -691,7 +691,6 @@ static void
 hw_fbzmode(struct tdfx_hw_state *hw)
 {
    uint32_t fbzMode = hw->fbzMode;
-   const bool fog_param = hw->layout.enable & (1 << TDFX_P_FOG);
 
    fbzMode &= ~(SST_ENCHROMAKEY | SST_ZFUNC | SST_ENDEPTHBUFFER | SST_WBUFFER |
                 SST_ENZBIAS | SST_ZCOMPARE_TO_ZACOLOR | SST_DEPTH_FLOAT_SEL |
@@ -708,16 +707,12 @@ hw_fbzmode(struct tdfx_hw_state *hw)
       break;
    case GR_DEPTHBUFFER_WBUFFER:
       fbzMode |= SST_ENDEPTHBUFFER | SST_WBUFFER | SST_ENZBIAS;
-      if (fog_param)
-         fbzMode = (fbzMode | SST_DEPTH_FLOAT_SEL) & ~SST_WBUFFER;
       break;
    case GR_DEPTHBUFFER_ZBUFFER_COMPARE_TO_BIAS:
       fbzMode |= SST_ENDEPTHBUFFER | SST_ZCOMPARE_TO_ZACOLOR;
       break;
    case GR_DEPTHBUFFER_WBUFFER_COMPARE_TO_BIAS:
       fbzMode |= SST_ENDEPTHBUFFER | SST_WBUFFER | SST_ZCOMPARE_TO_ZACOLOR;
-      if (fog_param)
-         fbzMode = (fbzMode | SST_DEPTH_FLOAT_SEL) & ~SST_WBUFFER;
       break;
    }
 
@@ -811,132 +806,6 @@ hw_fogmode(struct tdfx_hw_state *hw)
          fogmode |= SST_A_BLEND_REVERSE | SST_A_BLEND_SUB;
    }
    hw->fogMode = fogmode;
-}
-
-/* _grUpdateParamIndex and _grRebuildDataList for window coordinates */
-static void
-hw_param_index(struct tdfx_hw_state *hw)
-{
-   static const uint32_t tmu_params[4] = {
-      SST_SETUP_Wfbi,
-      SST_SETUP_Wfbi | SST_SETUP_W0 | SST_SETUP_ST0,
-      SST_SETUP_Wfbi | SST_SETUP_W1 | SST_SETUP_ST1,
-      SST_SETUP_Wfbi | SST_SETUP_W0 | SST_SETUP_ST0 | SST_SETUP_W1 |
-      SST_SETUP_ST1,
-   };
-   const struct tdfx_vertex_layout *l = &hw->layout;
-   const unsigned en = l->enable;
-   const bool fog = en & (1 << TDFX_P_FOG);
-   const bool packed = en & (1 << TDFX_P_PARGB);
-   uint32_t p = 0, smode;
-   unsigned n = 0;
-
-#define EN(x) (en & (1 << TDFX_P_##x))
-
-   if (hw->fbzColorPath & SST_ENTEXTUREMAP)
-      p |= tmu_params[hw->tmuMask & 3];
-   if (hw->cc_requires_it_rgb || hw->tmu[0].tcc_requires_it_rgb ||
-       hw->tmu[1].tcc_requires_it_rgb)
-      p |= SST_SETUP_RGB;
-   if (hw->ac_requires_it_alpha || hw->tmu[0].tac_requires_it_alpha ||
-       hw->tmu[1].tac_requires_it_alpha)
-      p |= SST_SETUP_A;
-   if ((hw->fbzColorPath & SST_ALOCALSELECT) == SST_ALOCAL_Z)
-      p |= SST_SETUP_Z;
-   if (hw->fbzMode & SST_ENDEPTHBUFFER) {
-      if (hw->fbzMode & SST_WBUFFER) {
-         p |= SST_SETUP_Wfbi;
-         if ((hw->fogMode & SST_ENFOGGING) && fog)
-            p |= SST_SETUP_Z;
-      } else {
-         p |= SST_SETUP_Z;
-      }
-   }
-   if (hw->fogMode & SST_ENFOGGING)
-      p |= (hw->fogMode & SST_FOG_Z) ? SST_SETUP_Z : SST_SETUP_Wfbi;
-
-   /* prune what the vertex layout does not provide */
-   if ((p & SST_SETUP_W0) && !EN(Q0) && (!fog || !EN(Q)))
-      p &= ~SST_SETUP_W0;
-   if ((p & (SST_SETUP_ST0 | SST_SETUP_ST1)) ==
-       (SST_SETUP_ST0 | SST_SETUP_ST1) && !EN(ST1))
-      p &= ~SST_SETUP_ST1;
-   if ((p & SST_SETUP_W1) && !EN(Q1) && (!fog || !EN(Q)))
-      p &= ~SST_SETUP_W1;
-
-   if (packed) {
-      if (!EN(PARGB))
-         p &= ~(SST_SETUP_A | SST_SETUP_RGB);
-   } else {
-      if (!EN(A))
-         p &= ~SST_SETUP_A;
-      if (!EN(RGB))
-         p &= ~SST_SETUP_RGB;
-   }
-   if (!fog) {
-      if (!EN(Z))
-         p &= ~SST_SETUP_Z;
-      if (!EN(Q))
-         p &= ~SST_SETUP_Wfbi;
-   } else if (!EN(Q)) {
-      p &= ~SST_SETUP_Z;
-   }
-   if (!EN(ST0))
-      p &= ~SST_SETUP_ST0;
-   if (!EN(ST1))
-      p &= ~SST_SETUP_ST1;
-   if (!fog) {
-      if (!EN(Q0))
-         p &= ~SST_SETUP_W0;
-      if (!EN(Q1))
-         p &= ~SST_SETUP_W1;
-   }
-
-   /* parameter data following XY */
-   hw->data_packed = packed;
-   if (packed) {
-      if (p & (SST_SETUP_RGB | SST_SETUP_A))
-         hw->data_list[n++] = l->offset[TDFX_P_PARGB];
-   } else {
-      if (p & SST_SETUP_RGB) {
-         hw->data_list[n++] = l->offset[TDFX_P_RGB];
-         hw->data_list[n++] = l->offset[TDFX_P_RGB] + 4;
-         hw->data_list[n++] = l->offset[TDFX_P_RGB] + 8;
-      }
-      if (p & SST_SETUP_A)
-         hw->data_list[n++] = l->offset[TDFX_P_A];
-   }
-   if (p & SST_SETUP_Z)
-      hw->data_list[n++] = (hw->fbzMode & SST_DEPTH_FLOAT_SEL) ?
-                           l->offset[TDFX_P_Q] : l->offset[TDFX_P_Z];
-   if (p & SST_SETUP_Wfbi)
-      hw->data_list[n++] = fog ? l->offset[TDFX_P_FOG] : l->offset[TDFX_P_Q];
-   if (p & SST_SETUP_W0)
-      hw->data_list[n++] = EN(Q0) ? l->offset[TDFX_P_Q0] : l->offset[TDFX_P_Q];
-   if (p & SST_SETUP_ST0) {
-      hw->data_list[n++] = l->offset[TDFX_P_ST0];
-      hw->data_list[n++] = l->offset[TDFX_P_ST0] + 4;
-   }
-   if (p & SST_SETUP_W1)
-      hw->data_list[n++] = EN(Q1) ? l->offset[TDFX_P_Q1] : l->offset[TDFX_P_Q];
-   if (p & SST_SETUP_ST1) {
-      hw->data_list[n++] = l->offset[TDFX_P_ST1];
-      hw->data_list[n++] = l->offset[TDFX_P_ST1] + 4;
-   }
-#undef EN
-
-   hw->paramIndex = p;
-   hw->data_count = n;
-
-   /* _grUpdateTriPacketHdr */
-   if (hw->cull_mode != GR_CULL_DISABLE)
-      smode = SST_SMODE_CULL_ENABLE |
-              (hw->cull_mode == GR_CULL_NEGATIVE ? SST_SMODE_CULL_NEGATIVE : 0);
-   else
-      smode = SST_SMODE_PINGPONG_DISABLE;
-   hw->pkt3_hdr = SSTCP_PKT3 | (p << SSTCP_PKT3_PMASK_SHIFT) |
-                  (smode << SSTCP_PKT3_SMODE_SHIFT) |
-                  (packed ? SSTCP_PKT3_PACKEDCOLOR : 0);
 }
 
 /* ================================================================
@@ -1107,7 +976,6 @@ hw_compute(tdfxContextPtr fx)
    for (t = hw->num_tmus; t < 2; t++)
       hw->tmuMask &= ~TDFX_TMU_MASK(t);
 
-   hw_param_index(hw);
 }
 
 static void
@@ -1631,51 +1499,6 @@ tdfx_grDisable(tdfxContextPtr fx, GrEnableMode_t mode)
       fx->hw.stencil_enable = false;
       fx->hw.invalid = true;
    }
-}
-
-void
-tdfx_grVertexLayout(tdfxContextPtr fx, FxU32 param, FxI32 offset, FxU32 mode)
-{
-   struct tdfx_vertex_layout *l = &fx->hw.layout;
-   int p;
-
-   switch (param) {
-   case GR_PARAM_XY:	p = TDFX_P_XY; break;
-   case GR_PARAM_Z:	p = TDFX_P_Z; break;
-   case GR_PARAM_Q:	p = TDFX_P_Q; break;
-   case GR_PARAM_FOG_EXT: p = TDFX_P_FOG; break;
-   case GR_PARAM_A:	p = TDFX_P_A; break;
-   case GR_PARAM_RGB:	p = TDFX_P_RGB; break;
-   case GR_PARAM_PARGB:	p = TDFX_P_PARGB; break;
-   case GR_PARAM_ST0:	p = TDFX_P_ST0; break;
-   case GR_PARAM_ST1:	p = TDFX_P_ST1; break;
-   case GR_PARAM_Q0:	p = TDFX_P_Q0; break;
-   case GR_PARAM_Q1:	p = TDFX_P_Q1; break;
-   default:
-      return;
-   }
-
-   l->offset[p] = offset;
-   if (mode == GR_PARAM_ENABLE)
-      l->enable |= 1 << p;
-   else
-      l->enable &= ~(1 << p);
-   fx->hw.invalid = true;
-}
-
-void
-tdfx_grGlideGetVertexLayout(tdfxContextPtr fx,
-                            struct tdfx_vertex_layout *layout)
-{
-   *layout = fx->hw.layout;
-}
-
-void
-tdfx_grGlideSetVertexLayout(tdfxContextPtr fx,
-                            const struct tdfx_vertex_layout *layout)
-{
-   fx->hw.layout = *layout;
-   fx->hw.invalid = true;
 }
 
 /* ================================================================
@@ -2315,100 +2138,71 @@ tdfx_grTexSource(tdfxContextPtr fx, GrChipID_t t, struct tdfx_bo *bo,
 }
 
 /* ================================================================
- * Drawing
+ * Drawing, packet 3 (spec 12.1.6) with vertices in the hardware layout
  */
 
 static inline uint32_t
-vtx_dword(const uint8_t *v, unsigned off)
+pkt3_hdr(tdfxContextPtr fx, uint32_t cmd, unsigned n, uint32_t smode)
 {
-   uint32_t d;
-
-   memcpy(&d, v + off, 4);
-   return d;
-}
-
-/* Packed colors are stored as B, G, R, A bytes */
-static inline uint32_t
-vtx_argb(const uint8_t *v, unsigned off)
-{
-   return ((uint32_t) v[off + 3] << 24) | ((uint32_t) v[off + 2] << 16) |
-          ((uint32_t) v[off + 1] << 8) | v[off];
-}
-
-static inline unsigned
-vertex_dw(const struct tdfx_hw_state *hw)
-{
-   return 2 + hw->data_count;
-}
-
-static uint32_t *
-put_params(const struct tdfx_hw_state *hw, uint32_t *dw, const uint8_t *v)
-{
-   unsigned i = 0;
-
-   if (hw->data_packed && (hw->paramIndex & (SST_SETUP_RGB | SST_SETUP_A)))
-      *dw++ = vtx_argb(v, hw->data_list[i++]);
-   for (; i < hw->data_count; i++)
-      *dw++ = vtx_dword(v, hw->data_list[i]);
-   return dw;
-}
-
-static uint32_t *
-put_vertex(const struct tdfx_hw_state *hw, uint32_t *dw, const uint8_t *v)
-{
-   const unsigned xy = hw->layout.offset[TDFX_P_XY];
-
-   *dw++ = vtx_dword(v, xy);
-   *dw++ = vtx_dword(v, xy + 4);
-   return put_params(hw, dw, v);
-}
-
-static uint32_t *
-put_vertex_xy(const struct tdfx_hw_state *hw, uint32_t *dw, const uint8_t *v,
-              float x, float y)
-{
-   *dw++ = fui(x);
-   *dw++ = fui(y);
-   return put_params(hw, dw, v);
-}
-
-static inline float
-vtx_x(const struct tdfx_hw_state *hw, const uint8_t *v)
-{
-   float f;
-
-   memcpy(&f, v + hw->layout.offset[TDFX_P_XY], 4);
-   return f;
-}
-
-static inline float
-vtx_y(const struct tdfx_hw_state *hw, const uint8_t *v)
-{
-   float f;
-
-   memcpy(&f, v + hw->layout.offset[TDFX_P_XY] + 4, 4);
-   return f;
-}
-
-static inline uint32_t
-pkt3_hdr(const struct tdfx_hw_state *hw, uint32_t cmd, unsigned n,
-         uint32_t smode_mask, uint32_t smode_set)
-{
-   uint32_t hdr = hw->pkt3_hdr & ~(smode_mask << SSTCP_PKT3_SMODE_SHIFT);
-
-   return hdr | (smode_set << SSTCP_PKT3_SMODE_SHIFT) | cmd |
+   return SSTCP_PKT3 | (fx->vtx.pmask << SSTCP_PKT3_PMASK_SHIFT) |
+          SSTCP_PKT3_PACKEDCOLOR | (smode << SSTCP_PKT3_SMODE_SHIFT) | cmd |
           (n << SSTCP_PKT3_NUMVERTEX_SHIFT);
 }
 
-/* Glide culls independent triangles on the host, zero area ones always */
-static bool
-tri_culled(const struct tdfx_hw_state *hw, const uint8_t *a, const uint8_t *b,
-           const uint8_t *c)
+/* Culling of strips and fans by the setup unit */
+static inline uint32_t
+cull_smode(const struct tdfx_hw_state *hw)
 {
-   const float dxAB = vtx_x(hw, a) - vtx_x(hw, b);
-   const float dxBC = vtx_x(hw, b) - vtx_x(hw, c);
-   const float dyAB = vtx_y(hw, a) - vtx_y(hw, b);
-   const float dyBC = vtx_y(hw, b) - vtx_y(hw, c);
+   if (hw->cull_mode == GR_CULL_DISABLE)
+      return SST_SMODE_PINGPONG_DISABLE;
+   return SST_SMODE_CULL_ENABLE |
+          (hw->cull_mode == GR_CULL_NEGATIVE ? SST_SMODE_CULL_NEGATIVE : 0);
+}
+
+static inline uint32_t *
+put_vertex(tdfxContextPtr fx, uint32_t *dw, const tdfxVertex *v)
+{
+   memcpy(dw, v, fx->vtx.size * sizeof(uint32_t));
+   return dw + fx->vtx.size;
+}
+
+/* Copies vertices i ... i + n - 1 of a list, elts NULL for consecutive ones */
+static uint32_t *
+put_run(tdfxContextPtr fx, uint32_t *dw, const uint32_t *elts, unsigned i,
+        unsigned n)
+{
+   const unsigned size = fx->vtx.size;
+
+   if (elts) {
+      while (n--)
+         dw = put_vertex(fx, dw, TDFX_VERTEX(fx, elts[i++]));
+   } else if (fx->vtx.stride == size) {
+      memcpy(dw, TDFX_VERTEX(fx, i), (size_t) n * size * sizeof(uint32_t));
+      dw += n * size;
+   } else {
+      while (n--)
+         dw = put_vertex(fx, dw, TDFX_VERTEX(fx, i++));
+   }
+   return dw;
+}
+
+static inline uint32_t *
+put_vertex_xy(tdfxContextPtr fx, uint32_t *dw, const tdfxVertex *v, float x,
+              float y)
+{
+   dw[0] = fui(x);
+   dw[1] = fui(y);
+   memcpy(dw + 2, &v->argb, (fx->vtx.size - 2) * sizeof(uint32_t));
+   return dw + fx->vtx.size;
+}
+
+/* Rejects culled and zero area triangles on the host like Glide did */
+static bool
+tri_culled(const struct tdfx_hw_state *hw, const tdfxVertex *a,
+           const tdfxVertex *b, const tdfxVertex *c)
+{
+   const float dxAB = a->x - b->x, dxBC = b->x - c->x;
+   const float dyAB = a->y - b->y, dyBC = b->y - c->y;
    const float area = dxAB * dyBC - dxBC * dyAB;
 
    if (area == 0.0f || area != area)
@@ -2421,22 +2215,19 @@ tri_culled(const struct tdfx_hw_state *hw, const uint8_t *a, const uint8_t *b,
 }
 
 void
-tdfx_grDrawTriangle(tdfxContextPtr fx, const void *a, const void *b,
-                    const void *c)
+tdfx_hw_tri(tdfxContextPtr fx, const tdfxVertex *a, const tdfxVertex *b,
+            const tdfxVertex *c)
 {
    struct tdfx_hw_state *hw = &fx->hw;
    struct tdfx_cmdbuf *cb = &fx->cmdbuf;
-   unsigned vdw;
+   const unsigned vdw = fx->vtx.size;
    uint32_t *dw, hdr;
 
-   hw_prepare(fx, 1 + 3 * TDFX_HW_MAX_VERTEX_DW);
+   hw_prepare(fx, 1 + 3 * vdw);
    if (tri_culled(hw, a, b, c))
       return;
 
-   vdw = vertex_dw(hw);
-   hdr = pkt3_hdr(hw, SSTCP_PKT3_BDDBDD, 0, SST_SMODE_CULL_ENABLE |
-                  SST_SMODE_CULL_NEGATIVE | SST_SMODE_PINGPONG_DISABLE,
-                  SST_SMODE_PINGPONG_DISABLE);
+   hdr = pkt3_hdr(fx, SSTCP_PKT3_BDDBDD, 0, SST_SMODE_PINGPONG_DISABLE);
 
    /* append to the previous independent triangle packet when possible */
    if (hw->tri_pkt >= 0 && cb->hw_pkt >= 0 && hw->tri_pkt > cb->hw_pkt &&
@@ -2457,237 +2248,170 @@ tdfx_grDrawTriangle(tdfxContextPtr fx, const void *a, const void *b,
       hw->tri_pkt = dw - cb->buf;
       *dw++ = hdr | (3 << SSTCP_PKT3_NUMVERTEX_SHIFT);
    }
-   dw = put_vertex(hw, dw, a);
-   dw = put_vertex(hw, dw, b);
-   put_vertex(hw, dw, c);
+   dw = put_vertex(fx, dw, a);
+   dw = put_vertex(fx, dw, b);
+   put_vertex(fx, dw, c);
    hw->tri_end = cb->used;
 }
 
-/* Vertices of a strip or fan piece, split into packets of 15 vertices. */
+/* Strip or fan packets of n vertices, the first one starts the primitive */
 static void
-emit_list(tdfxContextPtr fx, uint32_t smode, unsigned n,
-          const uint8_t *(*get)(void *, unsigned), void *data,
-          unsigned first, unsigned fan_center)
+emit_list(tdfxContextPtr fx, uint32_t smode, const tdfxVertex *center,
+          const uint32_t *elts, unsigned first, unsigned n)
 {
-   struct tdfx_hw_state *hw = &fx->hw;
-   const unsigned vdw = vertex_dw(hw);
+   const unsigned vdw = fx->vtx.size;
+   bool begin = true;
+
+   while (n) {
+      const unsigned m = MIN2(n + (center ? 1 : 0), SSTCP_PKT3_MAXVERTEX);
+      const unsigned run = m - (center ? 1 : 0);
+      uint32_t *dw = hw_space(fx, 1 + m * vdw);
+
+      if (!dw)
+         return;
+      *dw++ = pkt3_hdr(fx, begin ? SSTCP_PKT3_BDDDDD : SSTCP_PKT3_DDDDDD, m,
+                       smode);
+      if (center)
+         dw = put_vertex(fx, dw, center);
+      put_run(fx, dw, elts, first, run);
+      first += run;
+      n -= run;
+      center = NULL;
+      begin = false;
+   }
+}
+
+static inline unsigned
+list_dw(tdfxContextPtr fx, unsigned n)
+{
+   return n * fx->vtx.size + DIV_ROUND_UP(n, SSTCP_PKT3_MAXVERTEX);
+}
+
+/*
+ * Vertices first ... first + count - 1, or their elts, as a triangle strip.
+ * A strip is restarted at an even vertex when the command stream is full.
+ */
+void
+tdfx_hw_strip(tdfxContextPtr fx, const uint32_t *elts, unsigned first,
+              unsigned count)
+{
+   const uint32_t smode = cull_smode(&fx->hw);
    unsigned i = 0;
 
-   while (i < n) {
-      const unsigned m = MIN2(n - i, SSTCP_PKT3_MAXVERTEX);
-      uint32_t *dw = hw_space(fx, 1 + m * vdw);
-      unsigned k;
+   while (i + 2 < count) {
+      const unsigned n = MIN2(count - i, TDFX_LIST_CHUNK);
 
-      if (!dw)
-         return;
-      dw[0] = pkt3_hdr(hw, i ? SSTCP_PKT3_DDDDDD : SSTCP_PKT3_BDDDDD, m,
-                       SST_SMODE_FAN, smode);
-      dw++;
-      for (k = i; k < i + m; k++) {
-         /* fan pieces start with the center vertex */
-         const unsigned idx = (fan_center && k == 0) ? 0 :
-                              first + k - (fan_center ? 1 : 0);
-
-         dw = put_vertex(hw, dw, get(data, idx));
-      }
-      i += m;
-   }
-}
-
-static void
-draw_strip(tdfxContextPtr fx, unsigned count,
-           const uint8_t *(*get)(void *, unsigned), void *data)
-{
-   unsigned start = 0;
-
-   while (start + 2 < count) {
-      const unsigned n = MIN2(count - start, TDFX_STRIP_CHUNK);
-
-      hw_prepare(fx, n * TDFX_HW_MAX_VERTEX_DW + n);
-      emit_list(fx, 0, n, get, data, start, 0);
-      if (start + n >= count)
+      hw_prepare(fx, list_dw(fx, n));
+      emit_list(fx, smode, NULL, elts, first + i, n);
+      if (i + n >= count)
          break;
-      /* pieces overlap by two vertices and start even to keep the winding */
-      start += n - 2;
+      i += n - 2;
    }
 }
 
-static void
-draw_fan(tdfxContextPtr fx, unsigned count,
-         const uint8_t *(*get)(void *, unsigned), void *data)
+/* Later pieces of a fan repeat the center and the last rim vertex */
+void
+tdfx_hw_fan(tdfxContextPtr fx, const uint32_t *elts, unsigned first, unsigned count)
 {
-   unsigned next = 1;
+   const uint32_t smode = SST_SMODE_FAN | cull_smode(&fx->hw);
+   unsigned rim = 1;
 
-   while (next + 1 < count) {
-      /* later pieces repeat the last rim vertex of the previous one */
-      const unsigned rim = next == 1 ? 1 : next - 1;
-      const unsigned n = MIN2(count - rim, TDFX_STRIP_CHUNK - 1);
+   while (rim + 1 < count) {
+      const unsigned n = MIN2(count - rim, TDFX_LIST_CHUNK - 1);
 
-      hw_prepare(fx, (n + 1) * TDFX_HW_MAX_VERTEX_DW + n + 1);
-      emit_list(fx, SST_SMODE_FAN, n + 1, get, data, rim, 1);
-      next = rim + n;
-   }
-}
-
-static void
-draw_lines(tdfxContextPtr fx, bool strip, unsigned count,
-           const uint8_t *(*get)(void *, unsigned), void *data)
-{
-   struct tdfx_hw_state *hw = &fx->hw;
-   const unsigned segs = strip ? (count ? count - 1 : 0) : count / 2;
-   unsigned s;
-
-   for (s = 0; s < segs; s++) {
-      const uint8_t *a = get(data, strip ? s : 2 * s);
-      const uint8_t *b = get(data, strip ? s + 1 : 2 * s + 1);
-      float ax, ay, bx, by, dx, ady;
-      uint32_t *dw;
-
-      hw_prepare(fx, 1 + 4 * TDFX_HW_MAX_VERTEX_DW);
-
-      /* draw from low to high y as a strip of two triangles */
-      ady = vtx_y(hw, b) - vtx_y(hw, a);
-      if (ady < 0.0f) {
-         const uint8_t *t = a;
-         a = b;
-         b = t;
-         ady = -ady;
-      }
-      ax = vtx_x(hw, a);
-      ay = vtx_y(hw, a);
-      bx = vtx_x(hw, b);
-      by = vtx_y(hw, b);
-      dx = fabsf(bx - ax);
-      if (dx >= ady && dx == 0.0f)
-         continue;
-
-      dw = hw_space(fx, 1 + 4 * vertex_dw(hw));
-      if (!dw)
-         return;
-      dw[0] = pkt3_hdr(hw, SSTCP_PKT3_BDDDDD, 4, 0xf, 0);
-      dw++;
-      if (dx >= ady) {
-         dw = put_vertex_xy(hw, dw, b, bx, by - 0.5f);
-         dw = put_vertex_xy(hw, dw, a, ax, ay - 0.5f);
-         dw = put_vertex_xy(hw, dw, b, bx, by + 0.5f);
-         put_vertex_xy(hw, dw, a, ax, ay + 0.5f);
-      } else {
-         dw = put_vertex_xy(hw, dw, b, bx - 0.5f, by);
-         dw = put_vertex_xy(hw, dw, a, ax - 0.5f, ay);
-         dw = put_vertex_xy(hw, dw, b, bx + 0.5f, by);
-         put_vertex_xy(hw, dw, a, ax + 0.5f, ay);
-      }
-   }
-}
-
-/* A point is a small triangle covering the pixel center */
-static void
-draw_points(tdfxContextPtr fx, unsigned count,
-            const uint8_t *(*get)(void *, unsigned), void *data)
-{
-   struct tdfx_hw_state *hw = &fx->hw;
-   unsigned i;
-
-   for (i = 0; i < count; i++) {
-      const uint8_t *v = get(data, i);
-      const float x = floorf(vtx_x(hw, v)), y = floorf(vtx_y(hw, v));
-      uint32_t *dw;
-
-      hw_prepare(fx, 6 + TDFX_HW_MAX_VERTEX_DW);
-      dw = hw_space(fx, 5 + 1 + vertex_dw(hw));
-      if (!dw)
-         return;
-
-      /* coordinates of the lower right and upper right corners only */
-      dw[0] = (pkt3_hdr(hw, SSTCP_PKT3_BDDDDD, 2, 0xf, 0) &
-               ~(0xfffu << SSTCP_PKT3_PMASK_SHIFT)) & ~SSTCP_PKT3_PACKEDCOLOR;
-      dw[1] = fui(x + 1.0f);
-      dw[2] = fui(y + 1.0f);
-      dw[3] = fui(x + 1.0f);
-      dw[4] = fui(y + 0.5f);
-      dw[5] = pkt3_hdr(hw, SSTCP_PKT3_DDDDDD, 1, 0xf, 0);
-      put_vertex_xy(hw, dw + 6, v, x + 0.5f, y + 0.5f);
-   }
-}
-
-static const uint8_t *
-get_ptr(void *data, unsigned i)
-{
-   return ((const uint8_t **) data)[i];
-}
-
-struct contig {
-   const uint8_t *base;
-   unsigned stride;
-};
-
-static const uint8_t *
-get_contig(void *data, unsigned i)
-{
-   const struct contig *c = data;
-
-   return c->base + (size_t) i * c->stride;
-}
-
-static void
-draw_array(tdfxContextPtr fx, FxU32 mode, FxU32 count,
-           const uint8_t *(*get)(void *, unsigned), void *data)
-{
-   unsigned i;
-
-   switch (mode) {
-   case GR_POINTS:
-      draw_points(fx, count, get, data);
-      break;
-   case GR_LINE_STRIP:
-      draw_lines(fx, true, count, get, data);
-      break;
-   case GR_LINES:
-      draw_lines(fx, false, count, get, data);
-      break;
-   case GR_POLYGON:
-   case GR_TRIANGLE_FAN:
-      draw_fan(fx, count, get, data);
-      break;
-   case GR_TRIANGLE_STRIP:
-      draw_strip(fx, count, get, data);
-      break;
-   case GR_TRIANGLES:
-      for (i = 0; i + 2 < count; i += 3)
-         tdfx_grDrawTriangle(fx, get(data, i), get(data, i + 1),
-                             get(data, i + 2));
-      break;
+      hw_prepare(fx, list_dw(fx, n + 1));
+      emit_list(fx, smode, TDFX_VERTEX(fx, elts ? elts[first] : first),
+                elts, first + rim, n);
+      if (rim + n >= count)
+         break;
+      rim += n - 1;
    }
 }
 
 void
-tdfx_grDrawVertexArray(tdfxContextPtr fx, FxU32 mode, FxU32 count,
-                       void *pointers)
+tdfx_hw_quad(tdfxContextPtr fx, const tdfxVertex *a, const tdfxVertex *b,
+             const tdfxVertex *c, const tdfxVertex *d)
 {
-   draw_array(fx, mode, count, get_ptr, pointers);
+   const unsigned vdw = fx->vtx.size;
+   uint32_t *dw;
+
+   hw_prepare(fx, 1 + 4 * vdw);
+   dw = hw_space(fx, 1 + 4 * vdw);
+   if (!dw)
+      return;
+   *dw++ = pkt3_hdr(fx, SSTCP_PKT3_BDDDDD, 4,
+                    SST_SMODE_FAN | cull_smode(&fx->hw));
+   dw = put_vertex(fx, dw, d);
+   dw = put_vertex(fx, dw, a);
+   dw = put_vertex(fx, dw, b);
+   put_vertex(fx, dw, c);
 }
 
+/* A line is a strip of two triangles one pixel wide, from low to high y */
 void
-tdfx_grDrawVertexArrayContiguous(tdfxContextPtr fx, FxU32 mode, FxU32 count,
-                                 void *vertices, FxU32 stride)
+tdfx_hw_line(tdfxContextPtr fx, const tdfxVertex *a, const tdfxVertex *b)
 {
-   struct contig c = { vertices, stride };
+   const unsigned vdw = fx->vtx.size;
+   float ax, ay, bx, by, dx, ady;
+   uint32_t *dw;
 
-   draw_array(fx, mode, count, get_contig, &c);
+   hw_prepare(fx, 1 + 4 * vdw);
+
+   if (b->y < a->y) {
+      const tdfxVertex *t = a;
+      a = b;
+      b = t;
+   }
+   ax = a->x + (LINE_X_OFFSET - TRI_X_OFFSET);
+   ay = a->y + (LINE_Y_OFFSET - TRI_Y_OFFSET);
+   bx = b->x + (LINE_X_OFFSET - TRI_X_OFFSET);
+   by = b->y + (LINE_Y_OFFSET - TRI_Y_OFFSET);
+   ady = by - ay;
+   dx = fabsf(bx - ax);
+   if (dx >= ady && dx == 0.0f)
+      return;
+
+   dw = hw_space(fx, 1 + 4 * vdw);
+   if (!dw)
+      return;
+   *dw++ = pkt3_hdr(fx, SSTCP_PKT3_BDDDDD, 4, 0);
+   if (dx >= ady) {
+      dw = put_vertex_xy(fx, dw, b, bx, by - 0.5f);
+      dw = put_vertex_xy(fx, dw, a, ax, ay - 0.5f);
+      dw = put_vertex_xy(fx, dw, b, bx, by + 0.5f);
+      put_vertex_xy(fx, dw, a, ax, ay + 0.5f);
+   } else {
+      dw = put_vertex_xy(fx, dw, b, bx - 0.5f, by);
+      dw = put_vertex_xy(fx, dw, a, ax - 0.5f, ay);
+      dw = put_vertex_xy(fx, dw, b, bx + 0.5f, by);
+      put_vertex_xy(fx, dw, a, ax + 0.5f, ay);
+   }
 }
 
+/*
+ * A point is a small triangle covering the pixel center.  The first two
+ * vertices carry no parameters, the setup unit evaluates them at the
+ * third one, which lies on the pixel center.
+ */
 void
-tdfx_grDrawLine(tdfxContextPtr fx, const void *a, const void *b)
+tdfx_hw_point(tdfxContextPtr fx, const tdfxVertex *v)
 {
-   const void *v[2] = { a, b };
+   const float x = floorf(v->x + (PNT_X_OFFSET - TRI_X_OFFSET));
+   const float y = floorf(v->y + (PNT_Y_OFFSET - TRI_Y_OFFSET));
+   uint32_t *dw;
 
-   draw_lines(fx, false, 2, get_ptr, (void *) v);
-}
+   hw_prepare(fx, 6 + fx->vtx.size);
+   dw = hw_space(fx, 6 + fx->vtx.size);
+   if (!dw)
+      return;
 
-void
-tdfx_grDrawPoint(tdfxContextPtr fx, const void *a)
-{
-   draw_points(fx, 1, get_ptr, (void *) &a);
+   dw[0] = SSTCP_PKT3 | SSTCP_PKT3_BDDDDD | (2 << SSTCP_PKT3_NUMVERTEX_SHIFT);
+   dw[1] = fui(x + 1.0f);
+   dw[2] = fui(y + 1.0f);
+   dw[3] = fui(x + 1.0f);
+   dw[4] = fui(y + 0.5f);
+   dw[5] = pkt3_hdr(fx, SSTCP_PKT3_DDDDDD, 1, 0);
+   put_vertex_xy(fx, dw + 6, v, x + 0.5f, y + 0.5f);
 }
 
 /* ================================================================
