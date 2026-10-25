@@ -296,8 +296,8 @@ void tdfx_hw_strip(struct tdfx_context *fx, const uint32_t *elts, unsigned first
                    unsigned count);
 void tdfx_hw_fan(struct tdfx_context *fx, const uint32_t *elts, unsigned first,
                  unsigned count);
-bool tdfx_grBufferClearExt(struct tdfx_context *fx, GrColor_t color,
-                           GrAlpha_t alpha, FxU32 depth, GrStencil_t stencil);
+void tdfx_hw_fill(struct tdfx_context *fx, struct tdfx_bo *bo, uint32_t pitch,
+                  uint32_t cpp, uint32_t color, uint32_t wmask);
 
 /* fog tables */
 #define TDFX_FOG_TABLE_ENTRIES	64

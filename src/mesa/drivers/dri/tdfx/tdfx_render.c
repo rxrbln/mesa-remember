@@ -49,6 +49,7 @@
 #include "swrast/swrast.h"
 
 #include "tdfx_context.h"
+#include "tdfx_regs.h"
 #include "tdfx_render.h"
 #include "tdfx_state.h"
 #include "tdfx_texman.h"
@@ -137,9 +138,8 @@ static void tdfxClear( struct gl_context *ctx, GLbitfield mask )
    struct gl_framebuffer *fb = ctx->DrawBuffer;
    struct tdfx_renderbuffer *drb = fxMesa->depth_rb;
    GLbitfield softwareMask = mask & BUFFER_BIT_ACCUM;
-   GLbitfield aux = 0;
-   GLboolean aux_done = GL_FALSE;
-   const GLboolean hwStencil = fxMesa->haveHwStencil;
+   GLuint cmask = 0, color = 0;
+   GLubyte c[4];
    GLuint i;
 
    if ( TDFX_DEBUG & DEBUG_VERBOSE_API ) {
@@ -153,53 +153,31 @@ static void tdfxClear( struct gl_context *ctx, GLbitfield mask )
       return;
    }
 
-   /* Need this check to respond to glScissor and clipping updates */
+   /* the fill covers the clip rectangle of the current state */
    tdfxDDUpdateHwState(ctx);
-   tdfxUpdateClearValues(ctx);
-
-   /* we can't clear accum buffers */
    mask &= ~BUFFER_BIT_ACCUM;
 
-   if (mask & BUFFER_BIT_STENCIL) {
-      if (!hwStencil || (ctx->Stencil.WriteMask[0] & 0xff) != 0xff) {
-         /* Napalm seems to have trouble with stencil write masks != 0xff */
-         mask &= ~BUFFER_BIT_STENCIL;
-         softwareMask |= BUFFER_BIT_STENCIL;
-      }
+   /* only whole stencil bytes are filled */
+   if ((mask & BUFFER_BIT_STENCIL) &&
+       (!fxMesa->haveHwStencil || (ctx->Stencil.WriteMask[0] & 0xff) != 0xff)) {
+      mask &= ~BUFFER_BIT_STENCIL;
+      softwareMask |= BUFFER_BIT_STENCIL;
    }
-
-   if (ctx->Visual.redBits != 8) {
-      /* can only do color masking if running in 24/32bpp on Napalm */
-      if (GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 0) !=
-          GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 1) ||
-          GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 1) !=
-          GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 2)) {
-         softwareMask |= mask & (BUFFER_BIT_FRONT_LEFT | BUFFER_BIT_BACK_LEFT);
-         mask &= ~(BUFFER_BIT_FRONT_LEFT | BUFFER_BIT_BACK_LEFT);
-      }
-   }
-
-   /* depth writes disabled leave the depth buffer alone */
    if (!ctx->Depth.Mask)
       mask &= ~BUFFER_BIT_DEPTH;
-   if (drb && drb->bo)
-      aux = mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
-
-   /* If we want to clear stencil, it must be enabled in the hardware */
-   if (hwStencil) {
-      if (aux & BUFFER_BIT_STENCIL) {
-         tdfx_grStencilMask(fxMesa, 0xff);
-         tdfx_grStencilFunc(fxMesa, GR_CMP_ALWAYS,
-                            (fxMesa->Stencil.Clear & 0xff), 0xff);
-         tdfx_grStencilOp(fxMesa, GR_STENCILOP_REPLACE,
-                          GR_STENCILOP_REPLACE, GR_STENCILOP_REPLACE);
-         tdfx_grEnable(fxMesa, GR_STENCIL_MODE_EXT);
-      } else {
-         tdfx_grDisable(fxMesa, GR_STENCIL_MODE_EXT);
-      }
+   if (!drb || !drb->bo) {
+      softwareMask |= mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
+      mask &= ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
    }
 
-   /* color buffers, the aux buffer with the first one */
+   CLAMPED_FLOAT_TO_UBYTE(c[0], ctx->Color.ClearColor.f[0]);
+   CLAMPED_FLOAT_TO_UBYTE(c[1], ctx->Color.ClearColor.f[1]);
+   CLAMPED_FLOAT_TO_UBYTE(c[2], ctx->Color.ClearColor.f[2]);
+   CLAMPED_FLOAT_TO_UBYTE(c[3], ctx->Color.ClearColor.f[3]);
+   for (i = 0; i < 4; i++)
+      if (GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, i))
+	 cmask |= SST_RM_RED_WMASK << i;
+
    for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
       gl_buffer_index idx = fb->_ColorDrawBufferIndexes[i];
       struct gl_renderbuffer *rb = fb->_ColorDrawBuffers[i];
@@ -208,47 +186,53 @@ static void tdfxClear( struct gl_context *ctx, GLbitfield mask )
       if (idx == BUFFER_NONE || !rb || !(mask & BITFIELD_BIT(idx)))
          continue;
       trb = tdfx_renderbuffer(rb);
-      if (!trb->bo)
+      if (!trb->bo || (trb->cpp != 2 && trb->cpp != 4))
          continue;
 
-      tdfx_hw_set_buffers(fxMesa, trb->bo, trb->pitch, trb->cpp,
-                          drb ? drb->bo : NULL, drb ? drb->pitch : 0,
-                          drb ? drb->cpp : 0);
-      FX_grColorMaskv_NoLock(ctx, fxMesa->Color.ColorMask);
-      tdfx_grDepthMask(fxMesa, !aux_done && (aux & BUFFER_BIT_DEPTH));
-      if (aux_done)
-         tdfx_grDisable(fxMesa, GR_STENCIL_MODE_EXT);
-      if (tdfx_grBufferClearExt(fxMesa, fxMesa->Color.ClearColor,
-                                fxMesa->Color.ClearAlpha,
-                                fxMesa->Depth.Clear,
-                                (FxU32) (ctx->Stencil.Clear & 0xff))) {
-         mask &= ~BITFIELD_BIT(idx);
-         aux_done = GL_TRUE;
-         if (idx == BUFFER_FRONT_LEFT)
-            fxMesa->front_buffer_dirty = GL_TRUE;
+      if (trb->cpp == 2) {
+	 /* color1 is truncated to 565, the color mask is all or nothing */
+	 const GLuint rgb = SST_RM_RED_WMASK | SST_RM_GREEN_WMASK |
+			    SST_RM_BLUE_WMASK;
+
+	 if ((cmask & rgb) != rgb && (cmask & rgb))
+	    continue;
+	 color = TDFX_PACK_ARGB(c[0], c[1], c[2], 0);
+	 if (cmask & rgb)
+	    tdfx_hw_fill(fxMesa, trb->bo, trb->pitch, 2, color,
+			 SST_RM_RGBA_WMASK);
+      } else {
+	 color = TDFX_PACK_ARGB(c[0], c[1], c[2], c[3]);
+	 if (cmask)
+	    tdfx_hw_fill(fxMesa, trb->bo, trb->pitch, 4, color, cmask);
       }
+      mask &= ~BITFIELD_BIT(idx);
+      if (idx == BUFFER_FRONT_LEFT)
+         fxMesa->front_buffer_dirty = GL_TRUE;
    }
 
-   /* aux buffer without a color buffer to clear */
-   if (aux && !aux_done && fxMesa->draw_rb && fxMesa->draw_rb->bo) {
-      struct tdfx_renderbuffer *crb = fxMesa->draw_rb;
+   /* the aux buffer holds 16 bit depth or 24 bit depth and 8 bit stencil */
+   if (mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL)) {
+      const GLuint depth = (GLuint) (fb->_DepthMaxF * ctx->Depth.Clear);
 
-      tdfx_hw_set_buffers(fxMesa, crb->bo, crb->pitch, crb->cpp,
-                          drb->bo, drb->pitch, drb->cpp);
-      FX_grColorMaskv_NoLock(ctx, false4);
-      tdfx_grDepthMask(fxMesa, (aux & BUFFER_BIT_DEPTH) != 0);
-      if (tdfx_grBufferClearExt(fxMesa, fxMesa->Color.ClearColor,
-                                fxMesa->Color.ClearAlpha,
-                                fxMesa->Depth.Clear,
-                                (FxU32) (ctx->Stencil.Clear & 0xff)))
-         aux_done = GL_TRUE;
+      if (drb->cpp == 2) {
+	 /* expanded so the truncation to 565 keeps every bit */
+	 color = TDFX_PACK_ARGB(((depth >> 11) & 0x1f) << 3,
+				((depth >> 5) & 0x3f) << 2,
+				(depth & 0x1f) << 3, 0);
+	 tdfx_hw_fill(fxMesa, drb->bo, drb->pitch, 2, color,
+		      SST_RM_RGBA_WMASK);
+      } else {
+	 GLuint wmask = 0;
+
+	 if (mask & BUFFER_BIT_DEPTH)
+	    wmask |= SST_RM_RED_WMASK | SST_RM_GREEN_WMASK | SST_RM_BLUE_WMASK;
+	 if (mask & BUFFER_BIT_STENCIL)
+	    wmask |= SST_RM_ALPHA_WMASK;
+	 color = (depth & 0xffffff) | ((GLuint) (ctx->Stencil.Clear & 0xff) << 24);
+	 tdfx_hw_fill(fxMesa, drb->bo, drb->pitch, 4, color, wmask);
+      }
+      mask &= ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
    }
-   if (aux_done)
-      mask &= ~aux;
-
-   /* restore the GL state before the next primitive */
-   fxMesa->dirty |= TDFX_UPLOAD_RENDER_BUFFER | TDFX_UPLOAD_COLOR_MASK |
-                    TDFX_UPLOAD_DEPTH_MASK | TDFX_UPLOAD_STENCIL;
 
    softwareMask |= mask;
 

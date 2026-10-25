@@ -161,6 +161,9 @@
 #define SST_ZCOMPARE_TO_ZACOLOR		SST_BIT(20)
 #define SST_DEPTH_FLOAT_SEL		SST_BIT(21)
 
+/* fastfillCMD */
+#define SST_FASTFILL_NODITHER		SST_BIT(0)
+
 /* zaColor */
 #define SST_ZACOLOR_DEPTH		0xffffff
 #define SST_ZACOLOR_ALPHA_SHIFT		24
@@ -173,6 +176,7 @@
 #define SST_CLIPBOTTOM_SHIFT		16
 
 /* renderMode (Napalm) */
+#define SST_RM_BPP			(0x3 << 0)
 #define SST_RM_16BPP			0
 #define SST_RM_32BPP			2
 #define SST_RM_RED_WMASK		SST_BIT(17)

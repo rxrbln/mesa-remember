@@ -2415,98 +2415,37 @@ tdfx_hw_point(tdfxContextPtr fx, const tdfxVertex *v)
 }
 
 /* ================================================================
- * Buffer clears, the windowed path of grBufferClearExt
+ * Buffer clears
  */
 
-bool
-tdfx_grBufferClearExt(tdfxContextPtr fx, GrColor_t color, GrAlpha_t alpha,
-                      FxU32 depth, GrStencil_t stencil)
+/*
+ * Fills the clip rectangle of a buffer with color1 by the FASTFILL command
+ * (spec 8.18, 8.74.3), dithering off.  The aux buffer is filled as color
+ * buffer since the aux plane part of FASTFILL does not work with SDRAM.
+ * wmask holds the renderMode channel write enables of VSA-100.
+ */
+void
+tdfx_hw_fill(tdfxContextPtr fx, struct tdfx_bo *bo, uint32_t pitch,
+             uint32_t cpp, uint32_t color, uint32_t wmask)
 {
    struct tdfx_hw_state *hw = &fx->hw;
-   uint32_t fbzMode, colorBufMode, renderMode;
-   bool doColor, doAux = false, doStencil = false;
 
-   hw_prepare(fx, 64);
-   fbzMode = hw->fbzMode;
-   renderMode = hw->renderMode;
-
-   if (hw->pixel_size == 4) {
-      doColor = hw->renderMode & SST_RM_RGBA_WMASK;
-      doStencil = (hw->stencilMode & SST_STENCIL_WMASK) &&
-                  (hw->stencilMode & SST_STENCIL_ENABLE);
-   } else {
-      doColor = fbzMode & SST_RGBWRMASK;
+   hw_prepare(fx, 16);
+   emit_reg_reloc(fx, 0, TDFX_REG_COLBUFFERADDR, bo, 0, TDFX_SUBMIT_BO_WRITE);
+   hw->emitted_col = bo;
+   emit_tracked(fx, TDFX_HW_COLBUFFERSTRIDE, pitch);
+   emit_tracked(fx, TDFX_HW_FBZMODE, SST_ENRECTCLIP | SST_RGBWRMASK);
+   emit_tracked(fx, TDFX_HW_COLOR1, color);
+   if (hw->napalm) {
+      emit_tracked(fx, TDFX_HW_RENDERMODE,
+                   (hw->renderMode & ~(SST_RM_RGBA_WMASK | SST_RM_BPP)) |
+                   (cpp == 4 ? SST_RM_32BPP : SST_RM_16BPP) | wmask);
+      emit_tracked(fx, TDFX_HW_STENCILMODE, 0);
    }
-
-   if (fbzMode & SST_ZAWRMASK) {
-      if (fbzMode & SST_ENALPHABUFFER) {
-         doAux = true;
-         depth = alpha;
-      } else if (fbzMode & SST_ENDEPTHBUFFER) {
-         doAux = true;
-      }
-   }
-
-   if (!doColor && !doAux && !doStencil)
-      return true;
-
-   /* the fast fill applies whole stencil bytes only */
-   if (doStencil && (hw->stencilMode & SST_STENCIL_WMASK) != SST_STENCIL_WMASK)
-      return false;
-
-   if (doColor) {
-      color = tdfx_swizzle_color(color);
-      if (hw->pixel_size == 4)
-         color = (color & 0x00ffffff) | ((uint32_t) alpha << 24);
-   }
-
-   colorBufMode = (fbzMode & ~(SST_ZAWRMASK | SST_ENDEPTHBUFFER)) |
-                  SST_RGBWRMASK | SST_ENRECTCLIP;
-   emit_tracked(fx, TDFX_HW_FBZMODE, colorBufMode);
-
-   if (doColor) {
-      emit_tracked(fx, TDFX_HW_COLOR1, color);
-      emit_reg(fx, 0, TDFX_REG_FASTFILLCMD, 1);
-   }
-
-   if ((doAux || doStencil) && hw->aux.bo) {
-      uint32_t converted;
-
-      if (hw->pixel_size == 2) {
-         /* 16 bit depth expanded so the 565 truncation keeps all bits */
-         const uint32_t red = ((depth >> 11) & 0x1f) << 3;
-         const uint32_t green = ((depth >> 5) & 0x3f) << 2;
-         const uint32_t blue = (depth & 0x1f) << 3;
-
-         converted = (red << 16) | (green << 8) | blue;
-      } else {
-         uint32_t rm = renderMode & ~SST_RM_RGBA_WMASK;
-
-         converted = depth;
-         if (doAux)
-            rm |= SST_RM_RED_WMASK | SST_RM_GREEN_WMASK | SST_RM_BLUE_WMASK;
-         if (doStencil) {
-            rm |= SST_RM_ALPHA_WMASK;
-            converted = (depth & 0xffffff) | ((uint32_t) stencil << 24);
-         }
-         emit_tracked(fx, TDFX_HW_RENDERMODE, rm);
-         emit_tracked(fx, TDFX_HW_STENCILMODE,
-                      hw->stencilMode & ~(SST_STENCIL_WMASK | SST_STENCIL_ENABLE));
-      }
-
-      emit_tracked(fx, TDFX_HW_COLOR1, converted);
-      emit_reg_reloc(fx, 0, TDFX_REG_COLBUFFERADDR, hw->aux.bo, 0,
-                     TDFX_SUBMIT_BO_WRITE);
-      hw->emitted_col = hw->aux.bo;
-      emit_tracked(fx, TDFX_HW_COLBUFFERSTRIDE, hw->aux.pitch);
-      emit_tracked(fx, TDFX_HW_FBZMODE, colorBufMode &
-                   ~(SST_ENCHROMAKEY | SST_ENSTIPPLE | SST_ENDITHER));
-      emit_reg(fx, 0, TDFX_REG_FASTFILLCMD, 1);
-   }
+   emit_reg(fx, 0, TDFX_REG_FASTFILLCMD, SST_FASTFILL_NODITHER);
 
    /* the regular state is written again before the next primitive */
    hw->dirty = true;
-   return true;
 }
 
 /* ================================================================

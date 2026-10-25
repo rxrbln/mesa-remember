@@ -381,8 +381,6 @@ static void tdfxUpdateZMode( struct gl_context *ctx )
       mask = FXFALSE;        /* zbuffer is not touched */
    }
 
-   fxMesa->Depth.Clear = (FxU32) (ctx->DrawBuffer->_DepthMaxF * ctx->Depth.Clear);
-
    if ( fxMesa->Depth.Bias != bias ) {
       fxMesa->Depth.Bias = bias;
       fxMesa->dirty |= TDFX_UPLOAD_DEPTH_BIAS;
@@ -466,7 +464,6 @@ static void tdfxUpdateStencil( struct gl_context *ctx )
          fxMesa->Stencil.FailFunc = convertGLStencilOp(ctx->Stencil.FailFunc[0]);
          fxMesa->Stencil.ZFailFunc = convertGLStencilOp(ctx->Stencil.ZFailFunc[0]);
          fxMesa->Stencil.ZPassFunc = convertGLStencilOp(ctx->Stencil.ZPassFunc[0]);
-         fxMesa->Stencil.Clear = ctx->Stencil.Clear & 0xff;
       }
       fxMesa->dirty |= TDFX_UPLOAD_STENCIL;
    }
@@ -755,24 +752,6 @@ static void tdfxDDColorMask( struct gl_context *ctx,
 	 FALLBACK( fxMesa, TDFX_FALLBACK_COLORMASK, (r != g || g != b) );
       }
    }
-}
-
-
-/* Clear values in the Glide formats, the GL state has no driver hooks */
-void tdfxUpdateClearValues( struct gl_context *ctx )
-{
-   tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
-   const GLfloat *color = ctx->Color.ClearColor.f;
-   GLubyte c[4];
-
-   fxMesa->Depth.Clear = (FxU32) (ctx->DrawBuffer->_DepthMaxF * ctx->Depth.Clear);
-   fxMesa->Stencil.Clear = ctx->Stencil.Clear & 0xff;
-   CLAMPED_FLOAT_TO_UBYTE(c[0], color[0]);
-   CLAMPED_FLOAT_TO_UBYTE(c[1], color[1]);
-   CLAMPED_FLOAT_TO_UBYTE(c[2], color[2]);
-   CLAMPED_FLOAT_TO_UBYTE(c[3], color[3]);
-   fxMesa->Color.ClearColor = TDFXPACKCOLOR888( c[0], c[1], c[2] );
-   fxMesa->Color.ClearAlpha = c[3];
 }
 
 
@@ -1321,8 +1300,6 @@ void tdfxInitState( tdfxContextPtr fxMesa )
 
    }
 
-   fxMesa->Color.ClearColor		= 0x00000000;
-   fxMesa->Color.ClearAlpha		= 0x00;
    fxMesa->Color.ColorMask[RCOMP]	= FXTRUE;
    fxMesa->Color.ColorMask[BCOMP]	= FXTRUE;
    fxMesa->Color.ColorMask[GCOMP]	= FXTRUE;
@@ -1345,7 +1322,6 @@ void tdfxInitState( tdfxContextPtr fxMesa )
    }
    fxMesa->Depth.Bias			= 0;
    fxMesa->Depth.Func			= GR_CMP_LESS;
-   fxMesa->Depth.Clear			= 0; /* computed later */
    fxMesa->Depth.Mask			= FXTRUE;
 
 
@@ -1362,7 +1338,6 @@ void tdfxInitState( tdfxContextPtr fxMesa )
    fxMesa->Stencil.FailFunc		= 0;
    fxMesa->Stencil.ZFailFunc		= 0;
    fxMesa->Stencil.ZPassFunc		= 0;
-   fxMesa->Stencil.Clear		= 0;
 
    fxMesa->Stipple.Mode                 = GR_STIPPLE_DISABLE;
    fxMesa->Stipple.Pattern              = 0xffffffff;

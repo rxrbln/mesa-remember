@@ -334,8 +334,6 @@ struct tdfx_texcombine_ext {
  * Accumulated state values for the various Glide state calls.
  */
 struct tdfx_color {
-   GrColor_t ClearColor;		/* Buffer clear color value */
-   GrAlpha_t ClearAlpha;		/* Buffer clear alpha value */
    GLboolean ColorMask[4];		/* Per-channel write enable flags */
 
    GrColor_t MonoColor;			/* Constant color value */
@@ -359,7 +357,6 @@ struct tdfx_depth {
    GrDepthBufferMode_t Mode;		/* Fixed-point Z or floating-point W */
    FxI32 Bias;				/* Polygon offset factor */
    GrCmpFnc_t Func;			/* Depth test function */
-   FxU32 Clear;				/* Buffer clear value */
    FxBool Mask;				/* Write enable flag */
 };
 
@@ -386,7 +383,6 @@ struct tdfx_stencil {
    GrStencil_t FailFunc;		/* Stencil fail function */
    GrStencil_t ZFailFunc;		/* Stencil pass, depth fail function */
    GrStencil_t ZPassFunc;		/* Stencil pass, depth pass function */
-   GrStencil_t Clear;			/* Buffer clear value */
 };
 
 struct tdfx_scissor {
