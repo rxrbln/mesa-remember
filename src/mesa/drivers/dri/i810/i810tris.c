@@ -210,7 +210,8 @@ static struct {
 #define TAB               rast_tab
 
 /* Depth is in [0, 1] for a 16 bit depth buffer */
-#define DEPTH_SCALE (1.0/0xffff)
+/* vertex Z is in [0,1], the template scales the units by _MRD */
+#define DEPTH_SCALE 1.0
 #define UNFILLED_TRI unfilled_tri
 #define UNFILLED_QUAD unfilled_quad
 #define VERT_X(_v) _v->v.x
