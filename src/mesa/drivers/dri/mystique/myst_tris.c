@@ -204,6 +204,72 @@ myst_clamp_start( double v, double max )
    return myst_fixed( CLAMP( v, 0.0, max ) );
 }
 
+/* What the alpha test, blending and logic op leave of a primitive */
+enum myst_alpha_result {
+   MYST_DRAW,
+   MYST_SKIP,
+   MYST_SOFTWARE,
+};
+
+static GLboolean
+myst_alpha_passes( GLenum func, GLubyte a, GLubyte ref )
+{
+   switch (func) {
+   case GL_NEVER:
+      return GL_FALSE;
+   case GL_LESS:
+      return a < ref;
+   case GL_EQUAL:
+      return a == ref;
+   case GL_LEQUAL:
+      return a <= ref;
+   case GL_GREATER:
+      return a > ref;
+   case GL_NOTEQUAL:
+      return a != ref;
+   case GL_GEQUAL:
+      return a >= ref;
+   default:
+      return GL_TRUE;
+   }
+}
+
+/**
+ * Texel alpha is keyed by the engine, fragment alpha times a vertex alpha
+ * other than 1 needs swrast.  A vertex alpha alone decides for the whole
+ * primitive when it is constant (flat shading included), varying alpha
+ * needs swrast.  Logic ops take one color per primitive.
+ */
+static enum myst_alpha_result
+myst_alpha_check( const mystContextPtr mmesa, mystVertex *const *v, int n )
+{
+   GLboolean equal = GL_TRUE, opaque = GL_TRUE;
+   const GLubyte a = v[0]->v.color[3];
+   int i;
+
+   if (mmesa->logic_dwgctl) {
+      for (i = 1; i < n; i++)
+	 if ((v[i]->ui[4] ^ v[0]->ui[4]) & 0x00ffffff)
+	    return MYST_SOFTWARE;
+      return MYST_DRAW;
+   }
+   if (mmesa->alpha_mode == MYST_ALPHA_OFF)
+      return MYST_DRAW;
+
+   for (i = 0; i < n; i++) {
+      equal &= v[i]->v.color[3] == a;
+      opaque &= v[i]->v.color[3] == 255;
+   }
+   if (mmesa->alpha_tex)
+      return !mmesa->alpha_modulate || opaque ? MYST_DRAW : MYST_SOFTWARE;
+   if (!equal)
+      return MYST_SOFTWARE;
+   if (mmesa->alpha_mode == MYST_ALPHA_TEST)
+      return myst_alpha_passes( mmesa->alpha_func, a, mmesa->alpha_ref ) ?
+	     MYST_DRAW : MYST_SKIP;
+   return a == 255 ? MYST_DRAW : a == 0 ? MYST_SKIP : MYST_SOFTWARE;
+}
+
 /**
  * Draw one triangle.  Vertices are rounded to the pixel whose center
  * covers them by GL's rules, rows below the top vertex down to the bottom
@@ -212,8 +278,8 @@ myst_clamp_start( double v, double max )
  * pixel and row; start values are taken at that pixel's center.
  */
 static void
-mystEmitTriangle( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
-		  mystVertex *v2 )
+myst_tri_hw( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
+	     mystVertex *v2 )
 {
    const GLfloat h = mmesa->draw_rb->base.Base.Height;
    const mystVertex *vv[3] = { v0, v1, v2 }, *v[3], *tmp;
@@ -276,11 +342,24 @@ mystEmitTriangle( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
 
    mystReserveRegs( mmesa, MYST_TRI_REGS );
 
-   dwgctl = tex ? (mmesa->dwgctl & ~0xf) | MYST_OPCOD_TEXTURE_TRAP :
+   dwgctl = mmesa->logic_dwgctl ? mmesa->logic_dwgctl :
+	    tex ? (mmesa->dwgctl & ~0xf) | MYST_OPCOD_TEXTURE_TRAP :
 		  mmesa->dwgctl;
    if (dwgctl != mmesa->cur_dwgctl) {
       mystReg( mmesa, MYST_DWGCTL, dwgctl );
       mmesa->cur_dwgctl = dwgctl;
+   }
+
+   /* Logic ops draw the constant foreground color, no Z (RSTR) */
+   if (mmesa->logic_dwgctl) {
+      const GLuint cpp = mmesa->draw_rb->cpp;
+      GLuint fcol = mystPackColor( cpp, v[0]->v.color[0], v[0]->v.color[1],
+				   v[0]->v.color[2], v[0]->v.color[3] );
+
+      if (cpp == 2)
+	 fcol = (fcol & 0xffff) | (fcol << 16);
+      mystReg( mmesa, MYST_FCOL, fcol );
+      goto edges;
    }
 
    /* depth 16.15 of the 16 bit Z */
@@ -298,7 +377,9 @@ mystEmitTriangle( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
       static const GLuint reg[3] = { MYST_DR4, MYST_DR8, MYST_DR12 };
 
       for (i = 0; i < 3; i++)
-	 a[i] = v[i]->v.color[c] * 32768.0;
+	 a[i] = (mmesa->spec_add ?
+		 MIN2( v[i]->v.color[c] + v[i]->ub4[5][c], 255 ) :
+		 v[i]->v.color[c]) * 32768.0;
       myst_plane( &p, a, fx, fy, ia, cx, cy );
       mystReg( mmesa, reg[c], myst_clamp_start( p.start, 255.0 * 32768.0 + 32767.0 ) );
       mystReg( mmesa, reg[c] + 8, myst_fixed( p.dx ) );
@@ -353,6 +434,7 @@ mystEmitTriangle( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
    }
 
    /* Edges and the one or two trapezoids */
+edges:
    myst_edge( &e02, x[0], y[0], x[2], y[2] );
    myst_edge( &e01, x[0], y[0], x[1], y[1] );
    myst_edge( &e12, x[1], y[1], x[2], y[2] );
@@ -381,6 +463,30 @@ mystEmitTriangle( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
    }
 }
 
+static void myst_fallback_tri( mystContextPtr mmesa, mystVertex *v0,
+			       mystVertex *v1, mystVertex *v2 );
+static void myst_fallback_line( mystContextPtr mmesa, mystVertex *v0,
+				mystVertex *v1 );
+static void myst_fallback_point( mystContextPtr mmesa, mystVertex *v0 );
+
+static void
+mystEmitTriangle( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
+		  mystVertex *v2 )
+{
+   mystVertex *const v[3] = { v0, v1, v2 };
+
+   switch (myst_alpha_check( mmesa, v, 3 )) {
+   case MYST_DRAW:
+      myst_tri_hw( mmesa, v0, v1, v2 );
+      break;
+   case MYST_SOFTWARE:
+      myst_fallback_tri( mmesa, v0, v1, v2 );
+      break;
+   default:
+      break;
+   }
+}
+
 static void
 myst_draw_triangle( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
 		    mystVertex *v2 )
@@ -394,6 +500,15 @@ myst_draw_quad( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
 {
    mystEmitTriangle( mmesa, v0, v1, v3 );
    mystEmitTriangle( mmesa, v1, v2, v3 );
+}
+
+/* Lines and points as quads, decided as a whole */
+static inline void
+myst_quad_hw( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
+	      mystVertex *v2, mystVertex *v3 )
+{
+   myst_tri_hw( mmesa, v0, v1, v3 );
+   myst_tri_hw( mmesa, v1, v2, v3 );
 }
 
 static inline void
@@ -414,11 +529,21 @@ myst_draw_point( mystContextPtr mmesa, mystVertex *tmp )
 				  mmesa->glCtx.Const.MaxPointSize);
    mystVertex q[4];
 
+   switch (myst_alpha_check( mmesa, &tmp, 1 )) {
+   case MYST_SOFTWARE:
+      myst_fallback_point( mmesa, tmp );
+      return;
+   case MYST_SKIP:
+      return;
+   default:
+      break;
+   }
+
    myst_offset_vertex( &q[0], tmp, -sz, -sz );
    myst_offset_vertex( &q[1], tmp, sz, -sz );
    myst_offset_vertex( &q[2], tmp, sz, sz );
    myst_offset_vertex( &q[3], tmp, -sz, sz );
-   myst_draw_quad( mmesa, &q[0], &q[1], &q[2], &q[3] );
+   myst_quad_hw( mmesa, &q[0], &q[1], &q[2], &q[3] );
 }
 
 static void
@@ -429,7 +554,18 @@ myst_draw_line( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1 )
 			       mmesa->glCtx.Const.MaxLineWidth);
    GLfloat dx = v0->v.x - v1->v.x, dy = v0->v.y - v1->v.y;
    GLfloat ix = width * 0.5f, iy = 0;
+   mystVertex *const v[2] = { v0, v1 };
    mystVertex q[4];
+
+   switch (myst_alpha_check( mmesa, v, 2 )) {
+   case MYST_SOFTWARE:
+      myst_fallback_line( mmesa, v0, v1 );
+      return;
+   case MYST_SKIP:
+      return;
+   default:
+      break;
+   }
 
    if (dx * dx > dy * dy) {
       iy = ix;
@@ -440,7 +576,7 @@ myst_draw_line( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1 )
    myst_offset_vertex( &q[1], v1, -ix, -iy );
    myst_offset_vertex( &q[2], v1, ix, iy );
    myst_offset_vertex( &q[3], v0, ix, iy );
-   myst_draw_quad( mmesa, &q[0], &q[1], &q[2], &q[3] );
+   myst_quad_hw( mmesa, &q[0], &q[1], &q[2], &q[3] );
 }
 
 /***********************************************************************
@@ -559,7 +695,7 @@ static struct {
 #define DO_FULL_QUAD 1
 
 #define HAVE_BACK_COLORS  0
-#define HAVE_SPEC         0
+#define HAVE_SPEC         1
 #define HAVE_HW_FLATSHADE 0
 #define VERTEX mystVertex
 #define TAB rast_tab
@@ -587,10 +723,35 @@ do {								\
 #define VERT_SAVE_RGBA( idx )    color[idx] = v[idx]->ui[4]
 #define VERT_RESTORE_RGBA( idx ) v[idx]->ui[4] = color[idx]
 
+/* The secondary color is in the vertex (in place of s) with spec_add only */
+#define VERT_SET_SPEC( vtx, c )					\
+do {								\
+   if (mmesa->spec_add) {					\
+      UNCLAMPED_FLOAT_TO_UBYTE((vtx)->ub4[5][0], (c)[0]);	\
+      UNCLAMPED_FLOAT_TO_UBYTE((vtx)->ub4[5][1], (c)[1]);	\
+      UNCLAMPED_FLOAT_TO_UBYTE((vtx)->ub4[5][2], (c)[2]);	\
+   }								\
+} while (0)
+#define VERT_COPY_SPEC( v0, v1 )				\
+do {								\
+   if (mmesa->spec_add)						\
+      v0->ui[5] = v1->ui[5];					\
+} while (0)
+#define VERT_SAVE_SPEC( idx )					\
+do {								\
+   if (mmesa->spec_add)						\
+      spec[idx] = v[idx]->ui[5];				\
+} while (0)
+#define VERT_RESTORE_SPEC( idx )				\
+do {								\
+   if (mmesa->spec_add)						\
+      v[idx]->ui[5] = spec[idx];				\
+} while (0)
+
 #define LOCAL_VARS(n)					\
    mystContextPtr mmesa = MYST_CONTEXT(ctx);		\
-   GLuint color[n] = { 0 };				\
-   (void) color;
+   GLuint color[n] = { 0 }, spec[n] = { 0 };		\
+   (void) color; (void) spec;
 
 /***********************************************************************
  *            Functions to draw basic unfilled primitives              *

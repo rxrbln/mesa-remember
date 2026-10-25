@@ -76,9 +76,17 @@ mystBindTexLevel( mystContextPtr mmesa, GLuint i )
    const GLuint hrfw = ((10 - l->log2h - 8) & 63) << MYST_TW_RFW_SHIFT;
 
    mmesa->tex_cur = i;
-   mmesa->tex_offset = l->offset;
-   mmesa->texctl = (mmesa->texctl & MYST_TC_TMODULATE) | t->texctl |
+   mmesa->texctl = (mmesa->texctl & MYST_TC_TMODULATE) |
 		   ((l->pitch_log2 - 3) << MYST_TC_TPITCH_SHIFT);
+   if (mmesa->tex_key) {
+      /* ARGB1555 copy sampled with the alpha key, as the HAL blends */
+      mmesa->tex_offset = l->key_offset;
+      mmesa->texctl |= (t->texctl & (MYST_TC_CLAMPU | MYST_TC_CLAMPV)) |
+		       MYST_TC_TW15 | MYST_TC_STRANS | MYST_TC_TAMASK;
+   } else {
+      mmesa->tex_offset = l->offset;
+      mmesa->texctl |= t->texctl;
+   }
    /* traced from the Win9x HAL: one low byte at setup, another one
     * rewritten before every trapezoid
     */
@@ -125,9 +133,21 @@ mystSelectTexLevel( mystContextPtr mmesa, GLfloat lambda )
    mmesa->dirty |= MYST_UPLOAD_TEX;
 }
 
+/* Base formats whose texels carry alpha */
+static GLboolean
+mystBaseHasAlpha( GLenum base )
+{
+   return base == GL_ALPHA || base == GL_LUMINANCE_ALPHA ||
+	  base == GL_INTENSITY || base == GL_RGBA;
+}
+
 /**
  * Validate texture unit 0, the only one of the hardware, called after the
- * pending trapezoids were flushed.
+ * pending trapezoids were flushed and the alpha mode was chosen.  With an
+ * alpha mode and texel alpha the alpha keyed copy is bound, its predicate
+ * the alpha test or for blending alpha > 0 of a texture with only 0 and 1
+ * alpha (the key drops the texel, blending would keep its depth: callers
+ * blend this way only without depth writes).
  */
 void
 mystUpdateTextureState( struct gl_context *ctx )
@@ -137,12 +157,15 @@ mystUpdateTextureState( struct gl_context *ctx )
    const struct gl_sampler_object *samp = _mesa_get_samplerobj( ctx, 0 );
    mystTextureObjectPtr t;
    GLboolean ok, modulate = GL_FALSE, textured = GL_FALSE;
-   GLenum minf, magf;
+   GLenum minf, magf, env, base = GL_RGBA;
 
    mmesa->CurrentTexObj = NULL;
    mmesa->tex_bo = NULL;
    mmesa->tex_lod = GL_FALSE;
    mmesa->tex_enabled = GL_FALSE;
+   mmesa->tex_key = GL_FALSE;
+   mmesa->alpha_tex = GL_FALSE;
+   mmesa->alpha_modulate = GL_FALSE;
    mmesa->dirty |= MYST_UPLOAD_TEX;
 
    if (!ctx->Texture._EnabledCoordUnits) {
@@ -151,22 +174,42 @@ mystUpdateTextureState( struct gl_context *ctx )
    }
 
    t = myst_tex_obj( tObj );
+   env = ctx->Texture.FixedFuncUnit[0].EnvMode;
+   if (tObj && tObj->Image[0][tObj->Attrib.BaseLevel])
+      base = tObj->Image[0][tObj->Attrib.BaseLevel]->_BaseFormat;
    ok = ctx->Texture._EnabledCoordUnits == 0x1 && tObj &&
 	(tObj->Target == GL_TEXTURE_1D || tObj->Target == GL_TEXTURE_2D ||
 	 tObj->Target == GL_TEXTURE_RECTANGLE) &&
 	tObj->Image[0][tObj->Attrib.BaseLevel] &&
-	mystTexEnv( ctx->Texture.FixedFuncUnit[0].EnvMode,
-		    tObj->Image[0][tObj->Attrib.BaseLevel]->_BaseFormat,
-		    &modulate, &textured );
+	mystTexEnv( env, base, &modulate, &textured );
+
+   /* Fragment alpha from the texel for REPLACE and MODULATE */
+   if (ok && mmesa->alpha_mode != MYST_ALPHA_OFF && mystBaseHasAlpha( base ) &&
+       (env == GL_REPLACE || env == GL_MODULATE)) {
+      mmesa->alpha_tex = GL_TRUE;
+      mmesa->alpha_modulate = env == GL_MODULATE;
+      textured = GL_TRUE;
+      /* The keyed copy of an alpha texture is white */
+      if (base == GL_ALPHA)
+	 modulate = GL_TRUE;
+   }
    if (ok && textured)
       ok = mystSetupTexture( mmesa, t, samp );
+   if (ok && mmesa->alpha_tex) {
+      if (mmesa->alpha_mode == MYST_ALPHA_TEST)
+	 ok = mystSetupKeyTexture( mmesa, t, ctx->Color.AlphaFunc,
+				   ctx->Color.AlphaRef );
+      else
+	 ok = t->alpha_binary && mystSetupKeyTexture( mmesa, t, GL_GREATER, 0.0f );
+   }
 
    FALLBACK( ctx, MYST_FALLBACK_TEXTURE, !ok );
    if (!ok || !textured)
       return;
 
    mmesa->CurrentTexObj = t;
-   mmesa->tex_bo = t->bo;
+   mmesa->tex_key = mmesa->alpha_tex;
+   mmesa->tex_bo = mmesa->tex_key ? t->key_bo : t->bo;
    mmesa->tex_enabled = GL_TRUE;
    mmesa->texctl = modulate ? MYST_TC_TMODULATE : 0;
    mystBindTexLevel( mmesa, 0 );

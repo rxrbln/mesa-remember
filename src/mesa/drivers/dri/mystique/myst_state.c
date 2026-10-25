@@ -213,6 +213,62 @@ mystBlendIsReplace( const struct gl_context *ctx )
 	  ctx->Color.Blend[0].DstA == GL_ZERO;
 }
 
+/* The one blend of the HAL, source alpha against its inverse; the alpha
+ * channel factors do not matter without destination alpha
+ */
+static GLboolean
+mystBlendIsSrcAlpha( const struct gl_context *ctx )
+{
+   return ctx->Color.Blend[0].EquationRGB == GL_FUNC_ADD &&
+	  ctx->Color.Blend[0].SrcRGB == GL_SRC_ALPHA &&
+	  ctx->Color.Blend[0].DstRGB == GL_ONE_MINUS_SRC_ALPHA &&
+	  !ctx->DrawBuffer->Visual.alphaBits;
+}
+
+/* GL logic op to access type and boolean op (the mga rop table) */
+static const GLuint myst_rop[16] = {
+   MYST_ATYPE_RPL  | 0x00000000, MYST_ATYPE_RSTR | 0x00080000,
+   MYST_ATYPE_RSTR | 0x00040000, MYST_ATYPE_RPL  | 0x000c0000,
+   MYST_ATYPE_RSTR | 0x00020000, MYST_ATYPE_RSTR | 0x000a0000,
+   MYST_ATYPE_RSTR | 0x00060000, MYST_ATYPE_RSTR | 0x000e0000,
+   MYST_ATYPE_RSTR | 0x00010000, MYST_ATYPE_RSTR | 0x00090000,
+   MYST_ATYPE_RSTR | 0x00050000, MYST_ATYPE_RSTR | 0x000d0000,
+   MYST_ATYPE_RPL  | 0x00030000, MYST_ATYPE_RSTR | 0x000b0000,
+   MYST_ATYPE_RSTR | 0x00070000, MYST_ATYPE_RPL  | 0x000f0000
+};
+
+/**
+ * Alpha test and blending: the engine keys texels with alpha 0 out
+ * (ARGB1555 alpha key, the HAL's SRCALPHA blend), a constant vertex alpha
+ * decides on the CPU per primitive, see myst_alpha_check.  Blending by the
+ * key or by skipping primitives drops depth writes, so only without them.
+ * Returns GL_FALSE if swrast has to rasterize.
+ */
+static GLboolean mystUpdateAlpha( struct gl_context *ctx )
+{
+   mystContextPtr mmesa = MYST_CONTEXT(ctx);
+   const GLboolean test = ctx->Color.AlphaEnabled &&
+			  ctx->Color.AlphaFunc != GL_ALWAYS;
+   const GLboolean blend = ctx->Color.BlendEnabled && !mystBlendIsReplace( ctx );
+   const GLboolean zwrite = ctx->Depth.Test && ctx->Depth.Mask &&
+			    mmesa->depth_rb;
+
+   mmesa->alpha_mode = MYST_ALPHA_OFF;
+   mmesa->alpha_func = ctx->Color.AlphaFunc;
+   UNCLAMPED_FLOAT_TO_UBYTE( mmesa->alpha_ref, ctx->Color.AlphaRef );
+
+   if (test && blend)
+      return GL_FALSE;
+   if (test)
+      mmesa->alpha_mode = MYST_ALPHA_TEST;
+   else if (blend) {
+      if (!mystBlendIsSrcAlpha( ctx ) || zwrite)
+	 return GL_FALSE;
+      mmesa->alpha_mode = MYST_ALPHA_BLEND;
+   }
+   return GL_TRUE;
+}
+
 /**
  * Recompute the engine state from the GL state, called with no trapezoids
  * pending.
@@ -222,7 +278,9 @@ static void mystUpdateHwState( struct gl_context *ctx )
    mystContextPtr mmesa = MYST_CONTEXT(ctx);
    struct myst_renderbuffer *rb = mmesa->draw_rb;
    GLuint maccess, plnwt, dwgctl;
+   GLboolean alpha_ok, logic;
 
+   alpha_ok = mystUpdateAlpha( ctx );
    mystUpdateTextureState( ctx );
 
    /* Gouraud shading needs the ZI or I access type, I compares without
@@ -246,15 +304,26 @@ static void mystUpdateHwState( struct gl_context *ctx )
    }
    plnwt = rb ? mystPlaneMask( ctx, rb->cpp ) : ~0u;
 
-   FALLBACK( ctx, MYST_FALLBACK_BLEND,
-	     ctx->Color.BlendEnabled && !mystBlendIsReplace( ctx ) );
-   FALLBACK( ctx, MYST_FALLBACK_ALPHA_TEST, ctx->Color.AlphaEnabled &&
-	     ctx->Color.AlphaFunc != GL_ALWAYS );
-   FALLBACK( ctx, MYST_FALLBACK_LOGICOP, ctx->Color.ColorLogicOpEnabled &&
-	     ctx->Color.LogicOp != GL_COPY );
+   /* Logic ops draw the constant FCOL with RSTR, no Gouraud and no depth:
+    * flat untextured primitives, the color checked per primitive
+    */
+   logic = ctx->Color.ColorLogicOpEnabled && ctx->Color.LogicOp != GL_COPY;
+   mmesa->logic_dwgctl = 0;
+   if (logic && !mmesa->tex_enabled && mmesa->alpha_mode == MYST_ALPHA_OFF &&
+       !(ctx->Depth.Test && mmesa->depth_rb))
+      mmesa->logic_dwgctl = MYST_OPCOD_TRAP | MYST_SOLID | MYST_SHFTZERO |
+			    MYST_TRANSC | myst_rop[ctx->Color.LogicOp & 0xf];
+
+   /* The secondary color of untextured primitives adds to the vertex color */
+   mmesa->spec_add = _mesa_need_secondary_color( ctx ) && !mmesa->tex_enabled &&
+		     !ctx->Texture._EnabledCoordUnits;
+
+   FALLBACK( ctx, MYST_FALLBACK_BLEND, !alpha_ok );
+   FALLBACK( ctx, MYST_FALLBACK_LOGICOP, logic && !mmesa->logic_dwgctl );
    FALLBACK( ctx, MYST_FALLBACK_FOG, ctx->Fog.Enabled );
    FALLBACK( ctx, MYST_FALLBACK_STENCIL, _mesa_stencil_is_enabled( ctx ) );
-   FALLBACK( ctx, MYST_FALLBACK_SPECULAR, _mesa_need_secondary_color( ctx ) );
+   FALLBACK( ctx, MYST_FALLBACK_SPECULAR, _mesa_need_secondary_color( ctx ) &&
+	     !mmesa->spec_add );
 
    if (maccess != mmesa->maccess || plnwt != mmesa->plnwt ||
        dwgctl != mmesa->dwgctl) {

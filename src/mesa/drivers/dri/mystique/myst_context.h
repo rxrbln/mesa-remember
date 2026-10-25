@@ -81,10 +81,17 @@
 #define MYST_UPLOAD_ALL			(MYST_UPLOAD_CONTEXT | MYST_UPLOAD_TEX | \
 					 MYST_UPLOAD_CLIP)
 
+/* Alpha test and blending, see mystUpdateAlpha */
+#define MYST_ALPHA_OFF			0
+#define MYST_ALPHA_TEST			1	/* GL alpha test */
+#define MYST_ALPHA_BLEND		2	/* SRC_ALPHA, ONE_MINUS_SRC_ALPHA */
+
 /* Texture pitch 8 << 0..7 texels (TEXCTL tpitch), heights to 2048 */
 #define MYST_MAX_TEXTURE_LEVEL		10
 
-/* x y z rhw, RGBA bytes, s t and q of projective texture coordinates */
+/* x y z rhw, RGBA bytes, s t and q of projective texture coordinates; the
+ * secondary color takes the place of s for untextured primitives
+ */
 typedef union {
    struct {
       GLfloat x, y, z, w;
@@ -121,6 +128,7 @@ struct myst_tex_level {
    GLuint log2w, log2h;
    GLuint pitch_log2;		/* >= 3 */
    GLuint width, height;	/* of the image, for the coordinates */
+   GLuint key_offset;		/* in key_bo */
 };
 
 typedef struct myst_texture_object {
@@ -139,6 +147,16 @@ typedef struct myst_texture_object {
    GLuint texctl;		/* format and wrap bits */
    GLboolean fallback;		/* sampler state not expressible */
    GLboolean dirty;		/* system images changed */
+   GLboolean alpha_binary;	/* every texel alpha is 0 or 1 */
+
+   /* ARGB1555 copy whose alpha bit is the alpha test predicate, sampled
+    * with the engine's alpha key (TEXCTL strans | tamask, traced)
+    */
+   struct myst_bo *key_bo;
+   GLuint key_size;
+   GLenum key_func;
+   GLfloat key_ref;
+   GLboolean key_valid;
 } mystTextureObject, *mystTextureObjectPtr;
 
 struct myst_renderbuffer {
@@ -200,6 +218,18 @@ struct myst_context {
    GLfloat tex_scale_s, tex_scale_t;	/* texcoord to the bound level */
    GLuint tex_cur;		/* index of the bound stored level */
    GLboolean tex_enabled;	/* textured triangles */
+   GLboolean tex_key;		/* the alpha keyed copy is bound */
+   GLboolean tex_alpha_binary;	/* upload scratch */
+
+   /* Alpha test and blending decided per primitive or by the alpha key */
+   GLuint alpha_mode;		/* MYST_ALPHA_* */
+   GLenum alpha_func;
+   GLubyte alpha_ref;
+   GLboolean alpha_tex;		/* fragment alpha from the texture */
+   GLboolean alpha_modulate;	/* times the vertex alpha */
+
+   GLuint logic_dwgctl;		/* constant colored logic op trapezoids, 0 off */
+   GLboolean spec_add;		/* secondary color summed into the vertex */
 
    /* Level selection per primitive with mipmap filters */
    GLboolean tex_lod;

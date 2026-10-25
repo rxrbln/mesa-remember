@@ -62,7 +62,9 @@ GLboolean mystSetVertexFormat( struct gl_context *ctx )
 
    /* q joins 1/w in the perspective divide of the texture unit */
    mmesa->tex_has_q = GL_FALSE;
-   if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_TEX0)) {
+   if (mmesa->spec_add) {
+      EMIT_ATTR( _TNL_ATTRIB_COLOR1, EMIT_4UB_4F_RGBA );
+   } else if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_TEX0)) {
       if (VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 3) {
 	 EMIT_ATTR( _TNL_ATTRIB_TEX0, EMIT_3F_XYW );
 	 mmesa->tex_has_q = GL_TRUE;

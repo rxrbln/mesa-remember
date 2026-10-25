@@ -184,6 +184,8 @@ mystDestroyTexObj( mystContextPtr mmesa, mystTextureObjectPtr t )
 
    /* Pending submissions hold their own reference */
    myst_bo_reference( &t->bo, NULL );
+   myst_bo_reference( &t->key_bo, NULL );
+   t->key_valid = GL_FALSE;
    free( t->levels );
    t->levels = NULL;
    t->allocLevels = 0;

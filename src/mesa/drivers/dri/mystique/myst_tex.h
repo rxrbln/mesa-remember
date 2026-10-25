@@ -39,6 +39,8 @@ void mystSetTexSampler( mystTextureObjectPtr t,
 void mystDestroyTexObj( mystContextPtr mmesa, mystTextureObjectPtr t );
 GLboolean mystSetupTexture( mystContextPtr mmesa, mystTextureObjectPtr t,
 			    const struct gl_sampler_object *samp );
+GLboolean mystSetupKeyTexture( mystContextPtr mmesa, mystTextureObjectPtr t,
+			       GLenum func, GLfloat ref );
 void mystUpdateTextureState( struct gl_context *ctx );
 void mystSelectTexLevel( mystContextPtr mmesa, GLfloat lambda );
 

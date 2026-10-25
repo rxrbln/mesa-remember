@@ -35,6 +35,7 @@
 #define MYST_DWGCTL		0x1c00
 #	define MYST_OPCOD_TRAP			(4 << 0)
 #	define MYST_OPCOD_TEXTURE_TRAP		(6 << 0)
+#	define MYST_ATYPE_MASK			(7 << 4)
 #	define MYST_ATYPE_RPL			(0 << 4)
 #	define MYST_ATYPE_RSTR			(1 << 4)
 #	define MYST_ATYPE_ZI			(3 << 4)	/* depth test and write */
@@ -46,13 +47,16 @@
 #	define MYST_ZMODE_ZLTE			(5 << 8)
 #	define MYST_ZMODE_ZGT			(6 << 8)
 #	define MYST_ZMODE_ZGTE			(7 << 8)
+#	define MYST_SOLID			(1 << 11)
 #	define MYST_SHFTZERO			(1 << 14)
 #	define MYST_BOP_COPY			(0xc << 16)
+#	define MYST_TRANSC			(1 << 30)	/* 2164W solid fills */
 #define MYST_MACCESS		0x1c04
 #	define MYST_MA_PW16			(1 << 0)
 #	define MYST_MA_PW32			(2 << 0)
 #	define MYST_MA_NODITHER			(1 << 30)
 #	define MYST_MA_DIT555			(1u << 31)
+#define MYST_FCOL		0x1c24
 #define MYST_DMAPAD		0x1c54
 #define MYST_SGN		0x1c58
 #	define MYST_SGN_SDXL			(1 << 1)	/* left edge x decreases */
@@ -106,6 +110,8 @@
 #	define MYST_TC_TW32			6	/* ARGB8888 */
 #	define MYST_TC_TPITCH_SHIFT		16	/* log2(pitch) - 3 */
 #	define MYST_TC_TAKEY			(1 << 25)
+#	define MYST_TC_TAMASK			(1 << 26)	/* alpha key: */
+#	define MYST_TC_STRANS			(1 << 30)	/* texel alpha 0 drops */
 #	define MYST_TC_CLAMPV			(1 << 27)
 #	define MYST_TC_CLAMPU			(1 << 28)
 #	define MYST_TC_TMODULATE		(1 << 29)

@@ -32,6 +32,7 @@
 
 #include "main/glheader.h"
 #include "main/formats.h"
+#include "main/format_unpack.h"
 #include "main/macros.h"
 #include "main/mtypes.h"
 #include "util/u_math.h"
@@ -43,6 +44,9 @@
 
 /* TEXORG takes 32 byte aligned addresses */
 #define MYST_TEX_ALIGN	64
+
+static GLboolean mystRowAlphaBinary( mesa_format format, const GLubyte *row,
+				     GLuint w );
 
 /**
  * Copy a level image into its 2^log2w x 2^log2h texels with a pitch of
@@ -83,6 +87,8 @@ mystUploadLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
       sy = repeat ? y % h : MIN2( y, h - 1 );
       if (sy != staged) {
 	 row = src + sy * srcStride;
+	 if (y < h && !mystRowAlphaBinary( texImage->TexFormat, row, w ))
+	    mmesa->tex_alpha_binary = GL_FALSE;
 	 if (buf) {
 	    memcpy( buf, row, w * bytes );
 	    for ( x = w ; x < pw ; x++ )
@@ -99,6 +105,31 @@ mystUploadLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
    ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
    free( buf );
    return GL_TRUE;
+}
+
+/* Alpha of every texel of a row 0 or 1 */
+static GLboolean
+mystRowAlphaBinary( mesa_format format, const GLubyte *row, GLuint w )
+{
+   GLuint x;
+
+   switch (format) {
+   case MESA_FORMAT_B4G4R4A4_UNORM:
+      for (x = 0; x < w; x++) {
+	 const GLuint a = row[2 * x + 1] >> 4;
+
+	 if (a && a != 0xf)
+	    return GL_FALSE;
+      }
+      return GL_TRUE;
+   case MESA_FORMAT_B8G8R8A8_UNORM:
+      for (x = 0; x < w; x++)
+	 if (row[4 * x + 3] && row[4 * x + 3] != 0xff)
+	    return GL_FALSE;
+      return GL_TRUE;
+   default:
+      return GL_TRUE;
+   }
 }
 
 static GLuint
@@ -241,12 +272,153 @@ mystSetupTexture( mystContextPtr mmesa, mystTextureObjectPtr t,
 	      img->Width, img->Height, nr, t->totalSize);
 
    t->validLevels = 0;
+   t->key_valid = GL_FALSE;
+   mmesa->tex_alpha_binary = GL_TRUE;
    for (i = 0; i < nr; i++) {
       if (!mystUploadLevel( mmesa, tObj->Image[0][first + i],
 			    map + t->levels[i].offset, &t->levels[i], repeat ))
 	 return GL_FALSE;
    }
+   t->alpha_binary = mmesa->tex_alpha_binary;
    t->validLevels = nr;
    t->dirty = GL_FALSE;
+   return GL_TRUE;
+}
+
+static GLboolean
+mystAlphaPasses( GLenum func, GLfloat a, GLfloat ref )
+{
+   switch (func) {
+   case GL_NEVER:
+      return GL_FALSE;
+   case GL_LESS:
+      return a < ref;
+   case GL_EQUAL:
+      return a == ref;
+   case GL_LEQUAL:
+      return a <= ref;
+   case GL_GREATER:
+      return a > ref;
+   case GL_NOTEQUAL:
+      return a != ref;
+   case GL_GEQUAL:
+      return a >= ref;
+   default:
+      return GL_TRUE;
+   }
+}
+
+/* One level as ARGB1555, the alpha bit the predicate of the texel alpha,
+ * RGB white for alpha textures (their color is the fragment's)
+ */
+static GLboolean
+mystUploadKeyLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
+		    GLubyte *dst, const struct myst_tex_level *l,
+		    GLboolean repeat, GLenum func, GLfloat ref )
+{
+   struct gl_context *ctx = &mmesa->glCtx;
+   const unsigned swap = mmesa->mystScreen->aperture_swap;
+   const GLuint w = texImage->Width, h = texImage->Height;
+   const GLuint pw = 1u << l->log2w, ph = 1u << l->log2h;
+   const GLuint pitch = 2u << l->pitch_log2;
+   const GLboolean white = texImage->_BaseFormat == GL_ALPHA;
+   GLubyte (*rgba)[4];
+   GLushort *row;
+   GLubyte *src;
+   GLint srcStride;
+   GLuint x, y, sy, staged = ~0u;
+
+   rgba = malloc( w * 4 );
+   row = calloc( 1, pitch );
+   if (!rgba || !row) {
+      free( rgba );
+      free( row );
+      return GL_FALSE;
+   }
+
+   ctx->Driver.MapTextureImage( ctx, texImage, 0, 0, 0, w, h,
+				GL_MAP_READ_BIT, &src, &srcStride );
+   if (!src) {
+      free( rgba );
+      free( row );
+      return GL_FALSE;
+   }
+
+   for ( y = 0 ; y < ph ; y++ ) {
+      sy = repeat ? y % h : MIN2( y, h - 1 );
+      if (sy != staged) {
+	 _mesa_unpack_ubyte_rgba_row( texImage->TexFormat, w,
+				      src + sy * srcStride, rgba );
+	 for ( x = 0 ; x < pw ; x++ ) {
+	    const GLubyte *c = rgba[repeat ? x % w : MIN2( x, w - 1 )];
+	    const GLuint key = mystAlphaPasses( func, c[3] / 255.0f, ref );
+
+	    row[x] = white ? (key << 15) | 0x7fff :
+		     (key << 15) | ((c[0] >> 3) << 10) | ((c[1] >> 3) << 5) |
+		     (c[2] >> 3);
+	 }
+	 staged = sy;
+      }
+      myst_copy_swapped( dst + y * pitch, row, MIN2( pitch, pw * 2 ), 2, swap );
+   }
+
+   ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
+   free( rgba );
+   free( row );
+   return GL_TRUE;
+}
+
+/**
+ * Make sure the keyed copy of a laid out texture holds the alpha
+ * predicate (func, ref), uploading all its levels when it changed.
+ */
+GLboolean
+mystSetupKeyTexture( mystContextPtr mmesa, mystTextureObjectPtr t,
+		     GLenum func, GLfloat ref )
+{
+   struct gl_texture_object *tObj = &t->base;
+   const GLboolean repeat = (t->texctl & (MYST_TC_CLAMPU | MYST_TC_CLAMPV)) !=
+			    (MYST_TC_CLAMPU | MYST_TC_CLAMPV);
+   GLuint i, size = 0;
+   GLubyte *map;
+
+   for (i = 0; i < t->numLevels; i++) {
+      t->levels[i].key_offset = size;
+      size += ALIGN( (2u << t->levels[i].pitch_log2) << t->levels[i].log2h,
+		     MYST_TEX_ALIGN );
+   }
+
+   if (t->key_valid && t->key_bo && t->key_size == size &&
+       t->key_func == func && t->key_ref == ref)
+      return GL_TRUE;
+
+   if ( !t->key_bo || t->key_bo->size < size ||
+	myst_cmdbuf_references( &mmesa->cmdbuf, t->key_bo ) ||
+	myst_bo_busy( t->key_bo ) ) {
+      struct myst_bo *bo = myst_bo_create( &mmesa->mystScreen->bom,
+					   ALIGN( size, 4096 ),
+					   MGA_GEM_DOMAIN_VRAM );
+      if ( !bo )
+	 return GL_FALSE;
+
+      myst_bo_reference( &t->key_bo, NULL );
+      t->key_bo = bo;
+   }
+
+   map = myst_bo_map( t->key_bo );
+   if ( !map )
+      return GL_FALSE;
+
+   t->key_valid = GL_FALSE;
+   for (i = 0; i < t->numLevels; i++) {
+      if (!mystUploadKeyLevel( mmesa, tObj->Image[0][t->firstLevel + i],
+			       map + t->levels[i].key_offset, &t->levels[i],
+			       repeat, func, ref ))
+	 return GL_FALSE;
+   }
+   t->key_size = size;
+   t->key_func = func;
+   t->key_ref = ref;
+   t->key_valid = GL_TRUE;
    return GL_TRUE;
 }
