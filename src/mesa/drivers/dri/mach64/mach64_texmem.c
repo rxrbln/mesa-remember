@@ -63,14 +63,14 @@ void mach64DestroyTexObj( mach64ContextPtr mmesa, mach64TexObjPtr t )
 }
 
 
-/* Copy the base level from the system memory image, rows are stored
- * with a pitch of their width.
+/* Copy a level from the system memory image, rows are stored with a pitch
+ * of their width.
  */
-static void mach64UploadImage( mach64ContextPtr mmesa, mach64TexObjPtr t,
+static void mach64UploadImage( mach64ContextPtr mmesa,
+			       struct gl_texture_image *texImage,
 			       GLubyte *map )
 {
    struct gl_context *ctx = &mmesa->glCtx;
-   struct gl_texture_image *texImage = t->base.Image[0][t->base.Attrib.BaseLevel];
    GLubyte *src, *dst, *tmp = NULL;
    GLint srcStride, row, rowBytes;
    unsigned elem, swap;
@@ -125,6 +125,7 @@ static void mach64UploadImage( mach64ContextPtr mmesa, mach64TexObjPtr t,
 int mach64UploadTexImages( mach64ContextPtr mmesa, mach64TexObjPtr t )
 {
    GLubyte *map;
+   GLuint i;
 
    if ( (t == NULL) || (t->totalSize == 0) )
       return -1;
@@ -152,7 +153,9 @@ int mach64UploadTexImages( mach64ContextPtr mmesa, mach64TexObjPtr t )
    if ( MACH64_DEBUG & DEBUG_VERBOSE_API )
       fprintf( stderr, "%s: %u bytes\n", __func__, t->totalSize );
 
-   mach64UploadImage( mmesa, t, map );
+   for ( i = 0 ; i < t->levels ; i++ )
+      mach64UploadImage( mmesa, t->base.Image[0][t->base.Attrib.BaseLevel + i],
+			 map + t->levelOffset[i] );
 
    t->dirty = GL_FALSE;
    return 0;

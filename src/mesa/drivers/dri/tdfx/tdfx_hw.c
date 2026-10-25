@@ -256,7 +256,7 @@ hw_check_budget(tdfxContextPtr fx, struct tdfx_bo *extra)
 {
    struct tdfx_hw_state *hw = &fx->hw;
    struct tdfx_bo *bos[ARRAY_SIZE(reloc_regs) + 1];
-   const uint64_t limit = fx->fxScreen->vram_size *
+   const uint64_t limit = fx->fxScreen->vram_avail *
                           TDFX_BATCH_VRAM_PERCENT / 100;
    unsigned i;
 

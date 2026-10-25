@@ -44,6 +44,7 @@ typedef struct r128_screen {
    int chipset;			/* PCI device ID */
    int family;			/* R128_FAMILY_* */
    uint64_t vram_size;
+   uint64_t vram_avail;		/* of it left beside the scanout reservation */
    uint64_t gart_size;		/* bus master memory usable for textures */
    unsigned int vertex_max;	/* max vertex data bytes of one vertex packet */
    unsigned int aperture_swap;	/* byte swap unit of CPU VRAM accesses */

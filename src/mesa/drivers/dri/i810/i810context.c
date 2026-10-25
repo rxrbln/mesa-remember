@@ -162,7 +162,7 @@ i810CreateContext( gl_api api,
    ctx->Const.MaxCombinedTextureImageUnits = 2;
    ctx->Const.MaxTextureSize = 1 << (I810_TEX_MAXLEVELS - 1);
    ctx->Const.MaxTextureRectSize = 512;
-   ctx->Const.Max3DTextureLevels = 1;
+   ctx->Const.Max3DTextureLevels = 9;	/* swrast, GL 1.2 needs 16 */
    ctx->Const.MaxCubeTextureLevels = 1;
    ctx->Const.StripTextureBorder = GL_TRUE;
 

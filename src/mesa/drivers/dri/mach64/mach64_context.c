@@ -178,7 +178,7 @@ GLboolean mach64CreateContext( gl_api api,
    ctx->Const.MaxTextureCoordUnits = 2;
    ctx->Const.MaxCombinedTextureImageUnits = 2;
    ctx->Const.MaxTextureSize = 1024;
-   ctx->Const.Max3DTextureLevels = 1;
+   ctx->Const.Max3DTextureLevels = 9;	/* swrast, GL 1.2 needs 16 */
    ctx->Const.MaxCubeTextureLevels = 1;
    ctx->Const.StripTextureBorder = GL_TRUE;
 
@@ -326,6 +326,12 @@ mach64_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
    if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
        !screen->dri2.loader->getBuffersWithFormat)
       return;
+
+   /* The server fills a fake front from the real front, pending front
+    * rendering has to reach the real front first
+    */
+   if (mmesa->front_buffer_dirty)
+      mmesa->glCtx.Driver.Flush( &mmesa->glCtx, 0 );
 
    FLUSH_BATCH( mmesa );
 

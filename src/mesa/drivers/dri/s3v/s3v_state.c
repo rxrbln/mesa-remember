@@ -11,6 +11,7 @@
 #include "main/framebuffer.h"
 #include "main/fbobject.h"
 #include "main/stencil.h"
+#include "main/state.h"
 #include "main/viewport.h"
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
@@ -193,6 +194,9 @@ static void s3vUpdateHwState( struct gl_context *ctx )
    } else {
       cmd |= S3VIRGE_CMD_ZBUF_OFF;
    }
+   /* compare mode 000 turns Z buffering off instead of failing (databook 15.4.6) */
+   FALLBACK( ctx, S3V_FALLBACK_DEPTH_NEVER, ctx->Depth.Test && vmesa->depth_rb &&
+	     ctx->Depth.Func == GL_NEVER );
 
    /* Textured triangles take the alpha of the texture unit */
    if (ctx->Color.BlendEnabled)
@@ -208,6 +212,8 @@ static void s3vUpdateHwState( struct gl_context *ctx )
 	     (GET_COLORMASK(ctx->Color.ColorMask, 0) & 0x7) != 0x7 );
    FALLBACK( ctx, S3V_FALLBACK_FOG, ctx->Fog.Enabled );
    FALLBACK( ctx, S3V_FALLBACK_STENCIL, _mesa_stencil_is_enabled( ctx ) );
+   /* No specular color add in the engine */
+   FALLBACK( ctx, S3V_FALLBACK_SPECULAR, _mesa_need_secondary_color( ctx ) );
 
    UNCLAMPED_FLOAT_TO_UBYTE( fog[0], ctx->Fog.Color[0] );
    UNCLAMPED_FLOAT_TO_UBYTE( fog[1], ctx->Fog.Color[1] );
@@ -229,14 +235,25 @@ static void s3vRenderMode( struct gl_context *ctx, GLenum mode )
    FALLBACK( ctx, S3V_FALLBACK_RENDERMODE, (mode != GL_RENDER) );
 }
 
+/* The front buffer is fetched from the window system on first use */
 static void s3vDDDrawBuffer( struct gl_context *ctx )
 {
+   __DRIcontext *driContext = S3V_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+       driContext->driDrawablePriv)
+      s3v_update_renderbuffers( driContext, driContext->driDrawablePriv );
+
    s3vUpdateDrawBuffer( ctx );
 }
 
 static void s3vDDReadBuffer( struct gl_context *ctx, GLenum mode )
 {
-   /* nothing, reads are done by mapping the renderbuffer */
+   __DRIcontext *driContext = S3V_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+       driContext->driReadablePriv)
+      s3v_update_renderbuffers( driContext, driContext->driReadablePriv );
 }
 
 static void s3vViewport( struct gl_context *ctx )

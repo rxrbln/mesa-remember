@@ -513,6 +513,25 @@ static void gammaUpdateHwState( struct gl_context *ctx )
    gmesa->Begin = begin;
 }
 
+/* The front buffer is fetched from the window system on first use */
+static void gammaDDDrawBuffer( struct gl_context *ctx )
+{
+   __DRIcontext *driContext = GAMMA_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+       driContext->driDrawablePriv)
+      gamma_update_renderbuffers( driContext, driContext->driDrawablePriv );
+}
+
+static void gammaDDReadBuffer( struct gl_context *ctx, GLenum mode )
+{
+   __DRIcontext *driContext = GAMMA_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+       driContext->driReadablePriv)
+      gamma_update_renderbuffers( driContext, driContext->driReadablePriv );
+}
+
 void gammaValidateState( struct gl_context *ctx )
 {
    gammaContextPtr gmesa = GAMMA_CONTEXT(ctx);
@@ -703,7 +722,7 @@ GLboolean gammaEmitState( gammaContextPtr gmesa, unsigned ndw )
    const gammaScreenRec *screen = gmesa->gammaScreen;
    struct gamma_cmdbuf *cb = &gmesa->cmdbuf;
    struct gamma_renderbuffer *rb = gmesa->draw_rb;
-   const uint64_t fb_limit = screen->fb_size * GAMMA_BATCH_FB_PERCENT / 100;
+   const uint64_t fb_limit = screen->fb_avail * GAMMA_BATCH_FB_PERCENT / 100;
 
    if (!rb || !rb->bo)
       return GL_FALSE;
@@ -777,6 +796,8 @@ static void gammaRunPipeline( struct gl_context *ctx )
 void gammaDDInitStateFuncs( struct gl_context *ctx )
 {
    ctx->Driver.UpdateState = gammaDDInvalidateState;
+   ctx->Driver.DrawBuffer = gammaDDDrawBuffer;
+   ctx->Driver.ReadBuffer = gammaDDReadBuffer;
    ctx->Driver.RenderMode = gammaRenderMode;
 
    TNL_CONTEXT(ctx)->Driver.RunPipeline = gammaRunPipeline;

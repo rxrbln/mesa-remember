@@ -182,7 +182,7 @@ viaCreateContext(gl_api api,
        vmesa->depth_max = (GLfloat)0xffff;
        vmesa->depth_clear_mask = 0x3;
        vmesa->ClearDepth = 0xffff;
-       vmesa->polygon_offset_scale = 1.0 / vmesa->depth_max;
+       vmesa->polygon_offset_scale = 1.0;
        break;
     case 24:
        vmesa->hasDepth = GL_TRUE;
@@ -193,7 +193,7 @@ viaCreateContext(gl_api api,
        vmesa->have_hw_stencil = visual->stencilBits == 8;
        vmesa->stencilBits = visual->stencilBits;
        vmesa->stencil_clear_mask = 0x1;
-       vmesa->polygon_offset_scale = 2.0 / vmesa->depth_max;
+       vmesa->polygon_offset_scale = 2.0;
        break;
     case 32:
        vmesa->hasDepth = GL_TRUE;
@@ -202,7 +202,7 @@ viaCreateContext(gl_api api,
        vmesa->depth_max = (GLfloat)0xffffffff;
        vmesa->depth_clear_mask = 0xf;
        vmesa->ClearDepth = 0xffffffff;
-       vmesa->polygon_offset_scale = 2.0 / vmesa->depth_max;
+       vmesa->polygon_offset_scale = 2.0;
        break;
     default:
        assert(0);

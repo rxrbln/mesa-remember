@@ -273,6 +273,10 @@ viaInitScreen(__DRIscreen *sPriv)
       goto fail;
    viaScreen->hc_max = value;
 
+   if (viaGetParam(sPriv->fd, VIA_PARAM_VRAM_AVAIL, &viaScreen->vram_avail) ||
+       !viaScreen->vram_avail)
+      viaScreen->vram_avail = viaScreen->vram_size;
+
    if (viaGetParam(sPriv->fd, VIA_PARAM_AGP_SIZE, &value) == 0)
       viaScreen->agp_size = value;
 

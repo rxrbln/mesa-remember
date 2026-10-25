@@ -549,8 +549,12 @@ ffb_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
 	    !screen->dri2.loader->getBuffersWithFormat)
 		return;
 
-	/* Rendering so far goes to the old views */
+	/* Rendering so far goes to the old views; the server fills a fake
+	 * front from the real front, pending front rendering goes there first
+	 */
 	if (&fmesa->glCtx == _mesa_get_current_context()) {
+		if (fmesa->front_buffer_dirty)
+			fmesa->glCtx.Driver.Flush(&fmesa->glCtx, 0);
 		ffbSyncSoftware(fmesa);
 		ffbFlushCmdBuf(fmesa);
 	}

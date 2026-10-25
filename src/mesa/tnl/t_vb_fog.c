@@ -2,6 +2,7 @@
  * Mesa 3-D graphics library
  *
  * Copyright (C) 1999-2006  Brian Paul   All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -90,8 +91,8 @@ init_static_data( void )
  * evaluating the GL_LINEAR, GL_EXP or GL_EXP2 fog function.
  * Fog coordinates are distances from the eye (typically between the
  * near and far clip plane distances).
- * Note that fogcoords may be negative, if eye z is source absolute
- * value must be taken earlier.
+ * Fog coordinates from eye z are negative behind the eye in perspective
+ * projections, they give unfogged factors there.
  * Fog blend factors are in the range [0,1].
  */
 static void
@@ -122,14 +123,14 @@ compute_fog_blend_factors(struct gl_context *ctx, GLvector4f *out, const GLvecto
    case GL_EXP:
       d = ctx->Fog.Density;
       for ( i = 0 ; i < n ; i++, STRIDE_F(v,stride)) {
-         const GLfloat z = *v;
+         const GLfloat z = MAX2(*v, 0.0F);
          NEG_EXP( data[i][0], d * z );
       }
       break;
    case GL_EXP2:
       d = ctx->Fog.Density*ctx->Fog.Density;
       for ( i = 0 ; i < n ; i++, STRIDE_F(v, stride)) {
-         const GLfloat z = *v;
+         const GLfloat z = MAX2(*v, 0.0F);
          NEG_EXP( data[i][0], d * z * z );
       }
       break;
@@ -153,6 +154,10 @@ run_fog_stage(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
       return GL_TRUE;
 
    if (ctx->Fog.FogCoordinateSource == GL_FRAGMENT_DEPTH_EXT && !ctx->VertexProgram._Current) {
+      /* Perspective projections clip everything behind the eye: signed
+       * distances interpolate correctly up to the near plane */
+      const GLboolean perspective =
+         ctx->ProjectionMatrixStack.Top->m[11] != 0.0F;
       GLuint i;
       GLfloat *coord;
       /* Fog is computed from vertex or fragment Z values */
@@ -183,16 +188,14 @@ run_fog_stage(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 
 	 input->count = VB->AttribPtr[_TNL_ATTRIB_POS]->count;
 
-	 /* make sure coords are really positive
-	    NOTE should avoid going through array twice */
 	 coord = input->start;
 	 for (i = 0; i < input->count; i++) {
-	    *coord = fabsf(*coord);
+	    *coord = perspective ? -*coord : fabsf(*coord);
 	    STRIDE_F(coord, input->stride);
 	 }
       }
       else {
-         /* fog coordinates = eye Z coordinates - need to copy for ABS */
+         /* fog coordinates = eye distances, copied */
 	 input = &store->fogcoord;
 
 	 if (VB->EyePtr->size < 2)
@@ -202,7 +205,7 @@ run_fog_stage(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 	 input->count = VB->EyePtr->count;
 	 coord = VB->EyePtr->start;
 	 for (i = 0 ; i < VB->EyePtr->count; i++) {
-	    input->data[i][0] = fabsf(coord[2]);
+	    input->data[i][0] = perspective ? -coord[2] : fabsf(coord[2]);
 	    STRIDE_F(coord, VB->EyePtr->stride);
 	 }
       }

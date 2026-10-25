@@ -67,6 +67,7 @@ typedef struct mga_screen_private_s {
    int chipset;
 
    uint64_t vram_size;
+   uint64_t vram_avail;		/**< of it left beside the scanout reservation */
    uint64_t agp_size;		/**< AGP memory usable for textures */
    unsigned int vertex_max;	/**< max bytes of one vertex packet */
    unsigned int aperture_swap;	/**< byte swap unit of CPU VRAM accesses */

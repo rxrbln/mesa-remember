@@ -335,6 +335,12 @@ gamma_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
        !screen->dri2.loader->getBuffersWithFormat)
       return;
 
+   /* The server fills a fake front from the real front, pending front
+    * rendering has to reach the real front first
+    */
+   if (gmesa->front_buffer_dirty)
+      gmesa->glCtx.Driver.Flush( &gmesa->glCtx, 0 );
+
    FLUSH_BATCH( gmesa );
 
    if (gfb->color_rb[0] &&

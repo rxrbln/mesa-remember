@@ -7,6 +7,8 @@
  * from the tnl_dd templates.
  */
 
+#include <float.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -25,6 +27,7 @@
 
 #include "s3v_context.h"
 #include "s3v_ioctl.h"
+#include "s3v_tex.h"
 #include "s3v_tris.h"
 #include "s3v_vb.h"
 
@@ -45,6 +48,16 @@ s3v_fixed( double f )
    return (int32_t) f;
 }
 
+/* TBU/TBV: texel offset inside the wrap period, (4 + s).(16 - s) */
+static inline GLuint
+s3v_tex_base( double base, int lvl )
+{
+   const int size = 1 << lvl;
+   const int t = ((int) fmod( base, size ) + size) % size;
+
+   return t << (16 - lvl);
+}
+
 /* Colors are 8.7 fixed point, two components per register */
 static inline GLuint
 s3v_pack_delta( int hi, int lo )
@@ -53,9 +66,62 @@ s3v_pack_delta( int hi, int lo )
 }
 
 /**
+ * GL's lambda (GL 1.2 3.8.5) at the centroid, from the plane equations of
+ * u/w, v/w and 1/w in window coordinates, u and v in texels of the base
+ * level.  Returns GL_FALSE for degenerate triangles.
+ */
+static GLboolean
+s3v_tri_lambda( s3vContextPtr vmesa, const s3vVertex *v0,
+		const s3vVertex *v1, const s3vVertex *v2, GLfloat *lambda )
+{
+   const struct s3v_tex_level *base = &vmesa->CurrentTexObj->levels[0];
+   const GLfloat x1 = v1->v.x - v0->v.x, y1 = v1->v.y - v0->v.y;
+   const GLfloat x2 = v2->v.x - v0->v.x, y2 = v2->v.y - v0->v.y;
+   const GLfloat area = x1 * y2 - x2 * y1;
+   const GLfloat q0 = v0->v.w, q1 = v1->v.w, q2 = v2->v.w;
+   const GLfloat qc = (q0 + q1 + q2) * (1.0f / 3.0f);
+   GLfloat u0, u1, u2, t0, t1, t2, uc, tc, ia;
+   GLfloat dqdx, dqdy, dudx, dudy, dtdx, dtdy, rho2;
+
+   if (area == 0.0f || !(qc > 0.0f))
+      return GL_FALSE;
+
+   /* No texture coordinates in the vertices, they are constant */
+   if (vmesa->vertex_size <= 5) {
+      *lambda = -FLT_MAX;
+      return GL_TRUE;
+   }
+
+   u0 = v0->v.s * q0 * base->width;
+   u1 = v1->v.s * q1 * base->width;
+   u2 = v2->v.s * q2 * base->width;
+   t0 = v0->v.t * q0 * base->height;
+   t1 = v1->v.t * q1 * base->height;
+   t2 = v2->v.t * q2 * base->height;
+   uc = (u0 + u1 + u2) * (1.0f / 3.0f) / qc;
+   tc = (t0 + t1 + t2) * (1.0f / 3.0f) / qc;
+
+   ia = 1.0f / area;
+   dqdx = ((q1 - q0) * y2 - (q2 - q0) * y1) * ia;
+   dqdy = ((q2 - q0) * x1 - (q1 - q0) * x2) * ia;
+   dudx = (((u1 - u0) * y2 - (u2 - u0) * y1) * ia - uc * dqdx) / qc;
+   dudy = (((u2 - u0) * x1 - (u1 - u0) * x2) * ia - uc * dqdy) / qc;
+   dtdx = (((t1 - t0) * y2 - (t2 - t0) * y1) * ia - tc * dqdx) / qc;
+   dtdy = (((t2 - t0) * x1 - (t1 - t0) * x2) * ia - tc * dqdy) / qc;
+
+   rho2 = MAX2( dudx * dudx + dtdx * dtdx, dudy * dudy + dtdy * dtdy );
+   *lambda = rho2 > 0.0f ? 0.5f * log2f( rho2 ) : -FLT_MAX;
+   return GL_TRUE;
+}
+
+/**
  * Compute the register block of one triangle, see S3VIRGE_PKT_TRI.  The
- * engine walks from the lowest vertex on screen upwards; x is 12.20,
- * z 16.15 and the colors 8.7 fixed point.
+ * engine draws dy02 rows upwards from YSTART; x is 12.20 (S11.20), z 16.15
+ * and the colors 8.7 fixed point.  Rows are covered when their center is
+ * inside, start values are taken at the center of the first row.  In a row
+ * the engine covers the pixels whose left corner lies between the edges and
+ * evaluates attributes there, relative to the edge (measured): x is moved
+ * half a pixel left for GL's pixel centers.
  */
 static void
 s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
@@ -64,9 +130,9 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
    const GLboolean tex = vmesa->tri_prim != S3VIRGE_TRI_GOURAUD;
    const GLfloat h = vmesa->draw_rb->base.Base.Height;
    const s3vVertex *vv[3] = { v0, v1, v2 }, *v[3];
-   int64_t x[3], y[3], z[3], dx01, dy01, dx02, dy02, dx12, dy12;
+   int64_t x[3], y[3], z[3], dy01, dy02, dy12;
    int64_t delt01 = 0, delt02, delt12 = 0, tmp;
-   GLfloat fy[3], ydiff;
+   GLfloat fy[3], fd01, fd02, fd12, ydiff, wpx;
    GLuint lr, *b;
    int i, c[3][4];
    int ctmp[4], cx[4] = { 0, 0, 0, 0 };
@@ -97,105 +163,125 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
    }
 
    for (i = 0; i < 3; i++) {
-      x[i] = s3v_fixed( v[i]->v.x * 1024.0 * 1024.0 );
+      x[i] = s3v_fixed( (v[i]->v.x - 0.5f) * 1024.0 * 1024.0 );
       fy[i] = h - v[i]->v.y;
-      y[i] = (int) fy[i];
+      /* lowest row whose center lies above the vertex */
+      y[i] = (int) ceilf( fy[i] - 0.5f ) - 1;
       z[i] = s3v_fixed( v[i]->v.z * 65535.0 * 32768.0 );
    }
 
    dy02 = y[0] - y[2];
-   if (dy02 == 0)
+   if (dy02 <= 0)
       return;
-
-   ydiff = fy[0] - (GLfloat) y[0];
-   dx12 = x[2] - x[1];
-   dy12 = y[1] - y[2];
-   dx01 = x[1] - x[0];
    dy01 = y[0] - y[1];
-   dx02 = x[2] - x[0];
+   dy12 = y[1] - y[2];
 
-   if (dy01)
-      delt01 = dx01 / dy01;
-   if (dy12)
-      delt12 = dx12 / dy12;
-   delt02 = dx02 / dy02;
+   /* Slopes per row over the vertex distances */
+   fd02 = fy[0] - fy[2];
+   fd01 = fy[0] - fy[1];
+   fd12 = fy[1] - fy[2];
+   ydiff = fy[0] - ((GLfloat) y[0] + 0.5f);
+   delt02 = s3v_fixed( (x[2] - x[0]) / fd02 );
+   if (fd01 > 0.0f)
+      delt01 = s3v_fixed( (x[1] - x[0]) / fd01 );
+   if (fd12 > 0.0f)
+      delt12 = s3v_fixed( (x[2] - x[1]) / fd12 );
 
    /* Width at the middle vertex, the sign selects the scan direction */
-   tmp = x[1] - (dy01 * delt02 + x[0]);
+   tmp = x[1] - s3v_fixed( fd01 * delt02 + x[0] );
    if (tmp > 0) {
       lr = 0x80000000;
    } else {
       tmp = -tmp;
       lr = 0;
    }
-   tmp >>= 20;
+   wpx = tmp / (1024.0f * 1024.0f);
 
-   b = s3vAllocVerts( vmesa, vmesa->tri_prim,
-		      tex ? S3VIRGE_TRI_TEX_DWORDS : S3VIRGE_TRI_GOURAUD_DWORDS );
+   if (vmesa->tex_lod) {
+      GLfloat lambda;
+
+      if (s3v_tri_lambda( vmesa, v0, v1, v2, &lambda ))
+	 s3vSelectTexLevel( vmesa, lambda );
+   }
 
    if (tex) {
       const GLboolean has_st = vmesa->vertex_size > 5;
-      const int size = 1 << vmesa->tex_level;
-      GLfloat ru[3], rv[3], rw[3];
-      int u[3], tv[3], baseu, basev;
-      int64_t deltuy, deltvy, deltwy, deltux = 0, deltvx = 0, deltwx = 0;
+      const int lvl = vmesa->tex_level;
+      const GLboolean affine = vmesa->s3vScreen->tri_affine &&
+	 v[0]->v.w == v[1]->v.w && v[0]->v.w == v[2]->v.w;
+      const GLboolean wrap = (vmesa->cmd & S3VIRGE_CMD_TEX_WRAP) != 0;
+      const double size = 1 << lvl;
+      double su[3], sv[3], ru[3], rv[3], rw[3], scale, baseu, basev;
+      double duy, dvy, dwy, dux = 0, dvx = 0, dwx = 0;
+      GLuint tbu, tbv;
 
       for (i = 0; i < 3; i++) {
-	 u[i] = has_st ? s3v_fixed( v[i]->v.s * vmesa->tex_scale_s * 256.0 ) : 0;
-	 tv[i] = has_st ? s3v_fixed( v[i]->v.t * vmesa->tex_scale_t * 256.0 ) : 0;
-	 rw[i] = 512.0f * v[i]->v.w;
+	 su[i] = has_st ? v[i]->v.s * vmesa->tex_scale_s : 0.0;
+	 sv[i] = has_st ? v[i]->v.t * vmesa->tex_scale_t : 0.0;
       }
 
-      baseu = MIN3( u[0], u[1], u[2] );
-      basev = MIN3( tv[0], tv[1], tv[2] );
+      /* Without wrapping the engine samples the texture at 8 to 9 texture
+       * widths (measured): bias the coordinates, beyond is border color.
+       * Linear mode ignores TBU/TBV, U and V carry the offsets.
+       */
+      if (affine) {
+	 baseu = wrap ? floor( MIN3( su[0], su[1], su[2] ) / size ) * size :
+			-8.0 * size;
+	 basev = wrap ? floor( MIN3( sv[0], sv[1], sv[2] ) / size ) * size :
+			-8.0 * size;
+	 tbu = tbv = 0;
+	 /* U = texel * 2^(27 - s), measured */
+	 scale = ldexp( 1.0, 27 - lvl );
+	 for (i = 0; i < 3; i++)
+	    rw[i] = 1.0;
+      } else {
+	 const double wmax = MAX3( v[0]->v.w, v[1]->v.w, v[2]->v.w );
 
+	 baseu = wrap ? floor( MIN3( su[0], su[1], su[2] ) ) : 0.0;
+	 basev = wrap ? floor( MIN3( sv[0], sv[1], sv[2] ) ) : 0.0;
+	 tbu = wrap ? s3v_tex_base( baseu, lvl ) : 8 << 16;
+	 tbv = wrap ? s3v_tex_base( basev, lvl ) : 8 << 16;
+	 /* U*W / W = texel / 128, levels below 8x8 count as 8x8 (measured);
+	  * W relative to the nearest vertex in S12.19 */
+	 scale = ldexp( 1.0, 20 + MAX2( lvl, 3 ) - lvl );
+	 for (i = 0; i < 3; i++)
+	    rw[i] = v[i]->v.w / wmax;
+      }
       for (i = 0; i < 3; i++) {
-	 ru[i] = (u[i] - baseu) * rw[i];
-	 rv[i] = (tv[i] - basev) * rw[i];
+	 ru[i] = (su[i] - baseu) * rw[i] * scale;
+	 rv[i] = (sv[i] - basev) * rw[i] * scale;
+	 rw[i] *= ldexp( 1.0, 27 );
       }
 
-      /* Texel offset of the triangle inside the wrap period */
-      while (baseu < 0)
-	 baseu += size << 8;
-      while (basev < 0)
-	 basev += size << 8;
-
-      if (!(baseu & 0xff))
-	 baseu >>= 8;
-      else
-	 baseu = (baseu >> 8) + 1;
-
-      if ((basev & 0x80) || !(basev & 0xff))
-	 basev >>= 8;
-      else
-	 basev = (basev >> 8) - 1;
-
-      deltuy = s3v_fixed( (ru[2] - ru[0]) / dy02 );
-      deltvy = s3v_fixed( (rv[2] - rv[0]) / dy02 );
-      for (i = 0; i < 3; i++)
-	 rw[i] *= 1024.0f * 512.0f;
-      deltwy = s3v_fixed( (rw[2] - rw[0]) / dy02 );
-      if (tmp) {
-	 deltux = s3v_fixed( (ru[1] - (dy01 * deltuy + ru[0])) / tmp );
-	 deltvx = s3v_fixed( (rv[1] - (dy01 * deltvy + rv[0])) / tmp );
-	 deltwx = s3v_fixed( (rw[1] - (dy01 * deltwy + rw[0])) / tmp );
+      duy = (ru[2] - ru[0]) / fd02;
+      dvy = (rv[2] - rv[0]) / fd02;
+      dwy = (rw[2] - rw[0]) / fd02;
+      if (wpx >= 1.0f) {
+	 dux = (ru[1] - (fd01 * duy + ru[0])) / wpx;
+	 dvx = (rv[1] - (fd01 * dvy + rv[0])) / wpx;
+	 dwx = (rw[1] - (fd01 * dwy + rw[0])) / wpx;
       }
 
-      /* BASEU high bits as set by the experimental driver */
-      *b++ = (basev << (16 - vmesa->tex_level)) & 0xffff;
-      *b++ = 0xa0000000 | ((baseu << (16 - vmesa->tex_level)) & 0xffff);
-      *b++ = deltwx;
-      *b++ = deltwy;
-      *b++ = s3v_fixed( deltwy * ydiff + rw[0] );
-      *b++ = 0;			/* no mip level selection */
-      *b++ = deltvx;
-      *b++ = deltux;
+      b = s3vAllocVerts( vmesa, affine ? vmesa->tri_prim - 4 : vmesa->tri_prim,
+			 S3VIRGE_TRI_TEX_DWORDS );
+
+      /* Start values on the 02 edge at the first row center */
+      *b++ = tbv;
+      *b++ = tbu;
+      *b++ = s3v_fixed( dwx );
+      *b++ = s3v_fixed( dwy );
+      *b++ = s3v_fixed( rw[0] + ydiff * dwy );
+      *b++ = 0;			/* no mip level interpolation */
+      *b++ = s3v_fixed( dvx );
+      *b++ = s3v_fixed( dux );
       *b++ = 0;
-      *b++ = deltvy;
-      *b++ = deltuy;
+      *b++ = s3v_fixed( dvy );
+      *b++ = s3v_fixed( duy );
       *b++ = 0;
-      *b++ = s3v_fixed( deltvy * ydiff + rv[0] );
-      *b++ = s3v_fixed( deltuy * ydiff + ru[0] );
+      *b++ = s3v_fixed( rv[0] + ydiff * dvy );
+      *b++ = s3v_fixed( ru[0] + ydiff * duy );
+   } else {
+      b = s3vAllocVerts( vmesa, vmesa->tri_prim, S3VIRGE_TRI_GOURAUD_DWORDS );
    }
 
    /* Colors in A R G B order of the register pairs */
@@ -206,9 +292,10 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
       c[i][3] = v[i]->v.color[2];
    }
    for (i = 0; i < 4; i++) {
-      ctmp[i] = ((c[2][i] - c[0][i]) << 7) / dy02;
-      if (tmp)
-	 cx[i] = ((c[1][i] << 7) - (dy01 * ctmp[i] + (c[0][i] << 7))) / tmp;
+      ctmp[i] = (int) (((c[2][i] - c[0][i]) << 7) / fd02);
+      if (wpx >= 1.0f)
+	 cx[i] = (int) (((c[1][i] << 7) - (fd01 * ctmp[i] + (c[0][i] << 7))) /
+			wpx);
    }
 
    *b++ = s3v_pack_delta( cx[2], cx[3] );		/* GBX */
@@ -221,15 +308,16 @@ s3v_draw_triangle( s3vContextPtr vmesa, s3vVertex *v0, s3vVertex *v1,
 	  ((int) (ydiff * ctmp[1] + (c[0][1] << 7)) & 0x7fff);
 
    {
-      const int64_t deltzy = (z[2] - z[0]) / dy02;
-      const int64_t deltzx = tmp ? (z[1] - (dy01 * deltzy + z[0])) / tmp : 0;
+      const int64_t deltzy = s3v_fixed( (z[2] - z[0]) / fd02 );
+      const int64_t deltzx = wpx >= 1.0f ?
+	 s3v_fixed( (z[1] - (fd01 * deltzy + z[0])) / wpx ) : 0;
 
       *b++ = deltzx;
       *b++ = deltzy;
       *b++ = s3v_fixed( deltzy * ydiff + z[0] );
    }
    *b++ = delt12;
-   *b++ = s3v_fixed( x[1] + (fy[1] - (GLfloat) y[1]) * delt12 );
+   *b++ = s3v_fixed( x[1] + (fy[1] - ((GLfloat) y[1] + 0.5f)) * delt12 );
    *b++ = delt01;
    *b++ = s3v_fixed( x[0] + ydiff * delt01 );
    *b++ = delt02;
@@ -420,7 +508,8 @@ static struct {
 #define VERT_X(_v) _v->v.x
 #define VERT_Y(_v) _v->v.y
 #define VERT_Z(_v) _v->v.z
-#define AREA_IS_CCW( a ) (a > 0)
+/* Window coordinates are not flipped, y points up as in swrast */
+#define AREA_IS_CCW( a ) (a < 0)
 #define GET_VERTEX(e) ((s3vVertex *) (vmesa->verts + \
 				      (e * vmesa->vertex_size * sizeof(int))))
 
@@ -850,7 +939,9 @@ static const char * const fallbackStrings[] = {
    "Color mask",
    "Fog",
    "Stencil",
-   "rasterization fallback option"
+   "rasterization fallback option",
+   "Depth test GL_NEVER",
+   "Separate specular color"
 };
 
 static const char *getFallbackString( GLuint bit )

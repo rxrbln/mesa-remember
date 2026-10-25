@@ -37,7 +37,7 @@ s3vSetTexWrapping( s3vTextureObjectPtr t, GLenum swrap, GLenum twrap )
    t->fallback = !((srep && trep) || (sclamp && tclamp));
 }
 
-/* Mip maps are not used, the base level is filtered like the magnification */
+/* One filter for the base level, mipmap filters select it per primitive */
 static void
 s3vSetTexFilter( s3vTextureObjectPtr t, GLenum minf, GLenum magf )
 {
@@ -135,10 +135,15 @@ s3vDestroyTexObj( s3vContextPtr vmesa, s3vTextureObjectPtr t )
    if ( vmesa && vmesa->CurrentTexObj == t ) {
       vmesa->CurrentTexObj = NULL;
       vmesa->tex_bo = NULL;
+      vmesa->tex_lod = GL_FALSE;
    }
 
    /* Pending submissions hold their own reference */
    s3v_bo_reference( &t->bo, NULL );
+   free( t->levels );
+   t->levels = NULL;
+   t->allocLevels = 0;
+   t->validLevels = 0;
 }
 
 static void s3vDeleteTexture( struct gl_context *ctx,

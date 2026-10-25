@@ -296,6 +296,10 @@ tdfxInitScreen( __DRIscreen *sPriv )
       goto fail;
    fxScreen->num_tmus = value;
 
+   if (tdfxGetParam( sPriv->fd, TDFX_PARAM_VRAM_AVAIL, &fxScreen->vram_avail ) ||
+       !fxScreen->vram_avail)
+      fxScreen->vram_avail = fxScreen->vram_size;
+
    if (tdfxGetParam( sPriv->fd, TDFX_PARAM_DEVICE_ID, &value ) == 0)
       fxScreen->device_id = value;
 

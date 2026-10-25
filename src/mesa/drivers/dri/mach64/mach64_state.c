@@ -411,30 +411,14 @@ static void mach64DDScissor( struct gl_context *ctx )
 static void mach64UpdateCull( struct gl_context *ctx )
 {
    mach64ContextPtr mmesa = MACH64_CONTEXT(ctx);
-   GLfloat backface_sign = 1;
+   GLboolean ccw = ctx->Polygon.FrontFace == GL_CCW;
+   GLenum mode = ctx->Polygon.CullFlag ? ctx->Polygon.CullFaceMode : GL_NONE;
 
-   if ( ctx->Polygon.CullFlag /*&& ctx->PB->primitive == GL_POLYGON*/ ) {
-      backface_sign = 1;
-      switch ( ctx->Polygon.CullFaceMode ) {
-      case GL_BACK:
-	 if ( ctx->Polygon.FrontFace == GL_CCW )
-	    backface_sign = -1;
-	 break;
-      case GL_FRONT:
-	 if ( ctx->Polygon.FrontFace != GL_CCW )
-	    backface_sign = -1;
-	 break;
-      default:
-      case GL_FRONT_AND_BACK:
-	 backface_sign = 0;
-	 break;
-      }
-   } else {
-      backface_sign = 0;
-   }
-
-   mmesa->backface_sign = backface_sign;
-
+   /* CCW front faces have a negative window area */
+   mmesa->cull_neg_area = mode == GL_FRONT_AND_BACK ||
+			  (mode == GL_FRONT && ccw) || (mode == GL_BACK && !ccw);
+   mmesa->cull_pos_area = mode == GL_FRONT_AND_BACK ||
+			  (mode == GL_FRONT && !ccw) || (mode == GL_BACK && ccw);
 }
 
 static void mach64DDCullFace( struct gl_context *ctx, GLenum mode )
@@ -667,14 +651,25 @@ void mach64UpdateDrawBuffer( struct gl_context *ctx )
    FALLBACK( mmesa, MACH64_FALLBACK_DRAW_BUFFER, fallback );
 }
 
+/* The front buffer is fetched from the window system on first use */
 static void mach64DDDrawBuffer( struct gl_context *ctx )
 {
+   __DRIcontext *driContext = MACH64_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer) &&
+       driContext->driDrawablePriv)
+      mach64_update_renderbuffers( driContext, driContext->driDrawablePriv );
+
    mach64UpdateDrawBuffer( ctx );
 }
 
 static void mach64DDReadBuffer( struct gl_context *ctx, GLenum mode )
 {
-   /* nothing, reads are done by mapping the renderbuffer */
+   __DRIcontext *driContext = MACH64_CONTEXT(ctx)->driContext;
+
+   if (_mesa_is_front_buffer_reading(ctx->ReadBuffer) &&
+       driContext->driReadablePriv)
+      mach64_update_renderbuffers( driContext, driContext->driReadablePriv );
 }
 
 /* =============================================================
@@ -841,7 +836,7 @@ GLboolean mach64EmitHwState( mach64ContextPtr mmesa, unsigned ndw )
    }
 
    extra = (1 + sizeof(struct drm_mach64_pkt_context) / 4) +
-	   (1 + sizeof(struct drm_mach64_pkt_texture) / 4) +
+	   (1 + sizeof(struct drm_mach64_pkt_texture_mip) / 4) +
 	   (1 + sizeof(struct drm_mach64_pkt_clip) / 4);
 
    if (!mach64ReserveBatch( mmesa, bos, tex, nr_bos, extra + ndw )) {
@@ -894,11 +889,25 @@ GLboolean mach64EmitHwState( mach64ContextPtr mmesa, unsigned ndw )
    if ((mmesa->dirty & MACH64_UPLOAD_TEXTURE) && t[0] && t[0]->bo) {
       struct drm_mach64_pkt_texture *p;
 
-      p = (struct drm_mach64_pkt_texture *)
-	 mach64_cmdbuf_packet( &mmesa->cmdbuf, MACH64_PKT_TEXTURE,
-			       sizeof(*p) / 4 );
-      if (!p)
-	 return GL_FALSE;
+      if (t[0]->levels > 1) {
+	 struct drm_mach64_pkt_texture_mip *mip;
+
+	 mip = (struct drm_mach64_pkt_texture_mip *)
+	    mach64_cmdbuf_packet( &mmesa->cmdbuf, MACH64_PKT_TEXTURE_MIP,
+				  sizeof(*mip) / 4 );
+	 if (!mip)
+	    return GL_FALSE;
+	 mip->levels = t[0]->levels;
+	 for (i = 0; i < MACH64_TEX_MAX_LEVELS; i++)
+	    mip->level_offset[i] = i < t[0]->levels ? t[0]->levelOffset[i] : 0;
+	 p = &mip->tex;
+      } else {
+	 p = (struct drm_mach64_pkt_texture *)
+	    mach64_cmdbuf_packet( &mmesa->cmdbuf, MACH64_PKT_TEXTURE,
+				  sizeof(*p) / 4 );
+	 if (!p)
+	    return GL_FALSE;
+      }
 
       p->tex_cntl = mmesa->setup.tex_cntl;
       p->pad = 0;

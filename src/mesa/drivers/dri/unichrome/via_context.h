@@ -131,7 +131,7 @@ struct via_context {
    GLuint depth_clear_mask;
    GLuint stencil_clear_mask;
    GLfloat depth_max;
-   GLfloat polygon_offset_scale;
+   GLfloat polygon_offset_scale;	/* depth steps per offset unit */
 
    /* Raw 3D command run */
    GLubyte *dma;

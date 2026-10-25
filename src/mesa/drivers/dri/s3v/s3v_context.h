@@ -47,13 +47,15 @@
 #define S3V_FALLBACK_FOG		0x80
 #define S3V_FALLBACK_STENCIL		0x100
 #define S3V_FALLBACK_DISABLE		0x200
+#define S3V_FALLBACK_DEPTH_NEVER	0x400
+#define S3V_FALLBACK_SPECULAR		0x800
 
 #define S3V_UPLOAD_CONTEXT		0x1
 #define S3V_UPLOAD_CLIP			0x2
 #define S3V_UPLOAD_ALL			(S3V_UPLOAD_CONTEXT | S3V_UPLOAD_CLIP)
 
-/* The engine takes 2^n x 2^n textures, 1024x1024 at most */
-#define S3V_MAX_TEXTURE_LEVEL		10
+/* The engine takes 2^n x 2^n textures, 512x512 at most (databook 19-31) */
+#define S3V_MAX_TEXTURE_LEVEL		9
 
 /* x y z rhw, RGBA bytes, s t */
 typedef union {
@@ -78,27 +80,39 @@ typedef void (*s3v_point_func)( s3vContextPtr, s3vVertex * );
 typedef struct s3v_screen_private {
    unsigned chip;		/* PCI device id */
    uint64_t vram_size;		/* video memory for buffer objects */
+   uint64_t vram_avail;		/* of it left beside the scanout reservation */
    unsigned aperture_swap;	/* byte swap unit of CPU VRAM accesses */
+   GLboolean tri_affine;	/* kernel takes S3VIRGE_TRI_TEX_*_AFFINE */
 
    __DRIscreen *sPriv;
    struct s3v_bo_manager bom;
    driOptionCache optionCache;
 } s3vScreenPrivate;
 
+/* One stored level, a 2^level square with pitch bytes per row */
+struct s3v_tex_level {
+   GLuint offset;		/* bytes into the buffer object */
+   GLuint level;
+   GLuint pitch;
+   GLuint width, height;	/* of the image, for the coordinates */
+};
+
 typedef struct s3v_texture_object {
    struct gl_texture_object base;
 
-   /* The base level is stored as a 2^level square with pitch bytes per
-    * row, the hardware does not take mip maps whose layout is known.
+   /* The levels from firstLevel are stored one after the other as flat
+    * textures, the mip map layout of the hardware is not documented.
     */
    struct s3v_bo *bo;
-   GLuint level;
-   GLuint pitch;
-   GLuint totalSize;
+   struct s3v_tex_level *levels;
+   GLuint allocLevels;		/* entries of levels */
+   GLuint numLevels;		/* sampled by the filter */
+   GLuint validLevels;		/* uploaded into bo */
+   GLuint totalSize;		/* of the sampled levels */
    GLint firstLevel;
-   GLuint width, height;	/* of the stored level, for the coordinates */
    GLuint cmd;			/* S3VIRGE_CMD_TEX_* | FILTER | TEX_WRAP */
    GLuint border_color;
+   GLboolean repeat;		/* the padding repeats the image */
    GLboolean fallback;		/* sampler state not expressible */
    GLboolean dirty;		/* system images changed */
 } s3vTextureObject, *s3vTextureObjectPtr;
@@ -153,9 +167,17 @@ struct s3v_context {
    GLuint fog_color;
    s3vTextureObjectPtr CurrentTexObj;
    struct s3v_bo *tex_bo;	/* of CurrentTexObj when latched */
+   GLuint tex_offset;
    GLuint tex_pitch;
    GLfloat tex_scale_s, tex_scale_t;	/* texels of the stored level */
    GLuint tex_level;
+   GLuint tex_cur;			/* index of the bound stored level */
+
+   /* Level and filter selection per primitive with mipmap filters */
+   GLboolean tex_lod;
+   GLfloat tex_lod_bias, tex_min_lod, tex_max_lod;
+   GLfloat tex_lod_thresh;		/* lambda above it minifies */
+   GLuint tex_min_filter, tex_mag_filter;	/* S3VIRGE_CMD_FILTER_* */
 
    struct s3v_renderbuffer *draw_rb;
    struct s3v_renderbuffer *depth_rb;

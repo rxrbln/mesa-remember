@@ -49,7 +49,8 @@
 #include "GL/internal/dri_interface.h"
 
 /* Triangle register blocks of one packet, see s3vAllocVerts */
-#define S3V_VB_DWORDS	(4096 * S3VIRGE_TRI_TEX_DWORDS)
+/* The packet length field holds 16 bits, the primitive dword included */
+#define S3V_VB_DWORDS	(2048 * S3VIRGE_TRI_TEX_DWORDS)
 
 static const driOptionDescription s3v_driconf[] = {
     DRI_CONF_SECTION_QUALITY
@@ -243,8 +244,15 @@ s3vInitScreen( __DRIscreen *sPriv )
    if (s3vGetParam( sPriv->fd, S3VIRGE_PARAM_VRAM_SIZE, &s3vScreen->vram_size ))
       goto fail;
 
+   if (s3vGetParam( sPriv->fd, S3VIRGE_PARAM_VRAM_AVAIL,
+		    &s3vScreen->vram_avail ) || !s3vScreen->vram_avail)
+      s3vScreen->vram_avail = s3vScreen->vram_size;
+
    if (s3vGetParam( sPriv->fd, S3VIRGE_PARAM_APERTURE_SWAP, &value ) == 0)
       s3vScreen->aperture_swap = value;
+
+   if (s3vGetParam( sPriv->fd, S3VIRGE_PARAM_TRI_AFFINE, &value ) == 0)
+      s3vScreen->tri_affine = value;
 
    if (!s3v_bo_manager_init( &s3vScreen->bom, sPriv->fd ))
       goto fail;
@@ -542,6 +550,12 @@ s3v_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
    if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
        !screen->dri2.loader->getBuffersWithFormat)
       return;
+
+   /* The server fills a fake front from the real front, pending front
+    * rendering has to reach the real front first
+    */
+   if (vmesa->front_buffer_dirty)
+      vmesa->glCtx.Driver.Flush( &vmesa->glCtx, 0 );
 
    FLUSH_BATCH( vmesa );
 

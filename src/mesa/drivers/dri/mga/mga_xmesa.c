@@ -311,6 +311,10 @@ mgaInitScreen( __DRIscreen *sPriv )
       goto fail;
    mgaScreen->vertex_max = value & ~3;
 
+   if (mgaGetParam( sPriv->fd, MGA_PARAM_VRAM_AVAIL, &mgaScreen->vram_avail ) ||
+       !mgaScreen->vram_avail)
+      mgaScreen->vram_avail = mgaScreen->vram_size;
+
    if (mgaGetParam( sPriv->fd, MGA_PARAM_SGRAM, &value ) == 0)
       mgaScreen->sgram = value != 0;
 

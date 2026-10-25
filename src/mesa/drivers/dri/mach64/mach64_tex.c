@@ -86,6 +86,9 @@ static void mach64SetTexFilter( mach64TexObjPtr t,
       t->BilinearMin = GL_TRUE;
       break;
    }
+   t->MipMin = minf != GL_NEAREST && minf != GL_LINEAR;
+   t->MipLinear = minf == GL_NEAREST_MIPMAP_LINEAR ||
+		  minf == GL_LINEAR_MIPMAP_LINEAR;
 
    switch ( magf ) {
    case GL_NEAREST:

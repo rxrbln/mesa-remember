@@ -255,6 +255,10 @@ sisInitScreen( __DRIscreen *sPriv )
       goto fail;
    sisScreen->vertex_max = value & ~3;
 
+   if (sisGetParam( sPriv->fd, SIS_PARAM_VRAM_AVAIL, &sisScreen->vram_avail ) ||
+       !sisScreen->vram_avail)
+      sisScreen->vram_avail = sisScreen->vram_size;
+
    if (sisGetParam( sPriv->fd, SIS_PARAM_AGP_SIZE, &value ) == 0)
       sisScreen->agp_size = value;
 

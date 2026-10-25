@@ -122,9 +122,10 @@ static struct {
 #define HAVE_TEX3_VERTICES  0
 #define HAVE_PTEX_VERTICES  0
 
+/* positions are truncated to quarter pixels: return the cell middle */
 #define UNVIEWPORT_VARS						\
-   const GLfloat dx = - SUBPIXEL_X;				\
-   const GLfloat dy = ctx->DrawBuffer->Height + SUBPIXEL_Y;	\
+   const GLfloat dx = 0.125 - SUBPIXEL_X;			\
+   const GLfloat dy = ctx->DrawBuffer->Height + SUBPIXEL_Y - 0.125;	\
    const GLfloat sz = 1.0 / mmesa->depth_scale
 
    

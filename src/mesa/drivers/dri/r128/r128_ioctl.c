@@ -83,8 +83,8 @@ r128ReserveBatch( r128ContextPtr rmesa, struct r128_bo *const *bos,
                     const bool *texture, unsigned nr_bos, unsigned ndw )
 {
    const r128ScreenRec *screen = rmesa->r128Screen;
-   const uint64_t rt_limit = screen->vram_size * R128_BATCH_VRAM_PERCENT / 100;
-   const uint64_t limit = (screen->vram_size + screen->gart_size) *
+   const uint64_t rt_limit = screen->vram_avail * R128_BATCH_VRAM_PERCENT / 100;
+   const uint64_t limit = (screen->vram_avail + screen->gart_size) *
                           R128_BATCH_VRAM_PERCENT / 100;
    struct r128_cmdbuf *cb = &rmesa->cmdbuf;
    uint64_t rt, tex;

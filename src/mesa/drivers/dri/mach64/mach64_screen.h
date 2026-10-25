@@ -40,9 +40,11 @@
 typedef struct mach64_screen {
    int chipset;			/* PCI device ID */
    uint64_t vram_size;
+   uint64_t vram_avail;		/* of it left beside the scanout reservation */
    uint64_t agp_size;		/* AGP memory usable for textures */
    unsigned int vertex_max;	/* max bytes of one vertex packet */
    unsigned int aperture_swap;	/* byte swap unit of CPU VRAM accesses */
+   unsigned int tex_levels;	/* mipmap levels the kernel takes, 0 without */
 
    __DRIscreen *driScreen;
    struct mach64_bo_manager bom;

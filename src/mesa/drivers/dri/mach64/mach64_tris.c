@@ -150,9 +150,7 @@ static inline void mach64_draw_quad( mach64ContextPtr mmesa,
    a = (xx[0] - xx[2]) * (yy[1] - yy[2]) -
        (yy[0] - yy[2]) * (xx[1] - xx[2]);
 
-   if ( (mmesa->backface_sign &&
-	((a < 0 && !signbit( mmesa->backface_sign )) || 
-	(a > 0 && signbit( mmesa->backface_sign )))) ) {
+   if ( (a < 0 && mmesa->cull_neg_area) || (a > 0 && mmesa->cull_pos_area) ) {
       /* cull quad */
       if ( MACH64_DEBUG & DEBUG_VERBOSE_PRIMS )
 	 fprintf(stderr,"Quad culled\n");
@@ -226,9 +224,7 @@ static inline void mach64_draw_triangle( mach64ContextPtr mmesa,
    a = (xx[0] - xx[2]) * (yy[1] - yy[2]) -
        (yy[0] - yy[2]) * (xx[1] - xx[2]);
    
-   if ( mmesa->backface_sign &&
-	((a < 0 && !signbit( mmesa->backface_sign )) || 
-	(a > 0 && signbit( mmesa->backface_sign ))) ) {
+   if ( (a < 0 && mmesa->cull_neg_area) || (a > 0 && mmesa->cull_pos_area) ) {
       /* cull triangle */
       if ( MACH64_DEBUG & DEBUG_VERBOSE_PRIMS )
 	 fprintf(stderr,"Triangle culled\n");
@@ -310,16 +306,15 @@ static inline void mach64_draw_line( mach64ContextPtr mmesa,
    vb = (CARD32 *)mach64AllocDmaLow( mmesa, vbsiz * sizeof(CARD32) );
    vbchk = vb + vbsiz;
 
+   /* v1 is the provoking vertex: slot 3 of both triangles for flat shading */
    LE32_OUT( pxy0, (( x0 - ix ) << 16) | (( y0 - iy ) & 0xffff) );
    COPY_VERTEX( vb, vertsize, v0, 1 );
-   LE32_OUT( pxy1, (( x1 - ix ) << 16) | (( y1 - iy ) & 0xffff) );
-   COPY_VERTEX( vb, vertsize, v1, 2 );
    LE32_OUT( pxy0, (( x0 + ix ) << 16) | (( y0 + iy ) & 0xffff) );
-   COPY_VERTEX_OOA( vb, vertsize, v0, 3 );
-   LE32_OUT( vb++, fui( ooa ) );
+   COPY_VERTEX( vb, vertsize, v0, 2 );
+   LE32_OUT( pxy1, (( x1 - ix ) << 16) | (( y1 - iy ) & 0xffff) );
+   COPY_VERTEX_OOA( vb, vertsize, v1, 3 );
+   LE32_OUT( vb++, fui( -ooa ) );
 
-   ooa = -ooa;
-   
    LE32_OUT( pxy1, (( x1 + ix ) << 16) | (( y1 + iy ) & 0xffff) );
    COPY_VERTEX_OOA( vb, vertsize, v1, 1 );
    LE32_OUT( vb++, fui( ooa ) );
@@ -462,8 +457,8 @@ static struct {
 #define TAB rast_tab
 
 
-/* #define DEPTH_SCALE 65536.0 */
-#define DEPTH_SCALE 1
+/* vertex Z is the depth value in 16.16 fixed point */
+#define DEPTH_SCALE (65536.0 / ctx->DrawBuffer->_MRD)
 #define UNFILLED_TRI unfilled_tri
 #define UNFILLED_QUAD unfilled_quad
 #define VERT_X(_v) ((GLfloat)(GLshort)(LE32_IN( &(_v)->ui[xyoffset] ) & 0xffff) / 4.0)
@@ -471,7 +466,7 @@ static struct {
 #define VERT_Z(_v) ((GLfloat) LE32_IN( &(_v)->ui[zoffset] ))
 #define INSANE_VERTICES
 #define VERT_SET_Z(_v,val) LE32_OUT( &(_v)->ui[zoffset], (GLuint)(val) )
-#define VERT_Z_ADD(_v,val) LE32_OUT( &(_v)->ui[zoffset], LE32_IN( &(_v)->ui[zoffset] ) + (GLuint)(val) )
+#define VERT_Z_ADD(_v,val) LE32_OUT( &(_v)->ui[zoffset], LE32_IN( &(_v)->ui[zoffset] ) + (GLint)(val) )
 #define AREA_IS_CCW( a ) ((a) < 0)
 #define GET_VERTEX(e) (mmesa->verts + ((e) * mmesa->vertex_size * sizeof(int)))
 
@@ -779,9 +774,7 @@ static void mach64FastRenderClippedPoly( struct gl_context *ctx, const GLuint *e
    a = (xx[0] - xx[2]) * (yy[1] - yy[2]) -
        (yy[0] - yy[2]) * (xx[1] - xx[2]);
 
-   if ( (mmesa->backface_sign &&
-	((a < 0 && !signbit( mmesa->backface_sign )) || 
-	(a > 0 && signbit( mmesa->backface_sign )))) ) {
+   if ( (a < 0 && mmesa->cull_neg_area) || (a > 0 && mmesa->cull_pos_area) ) {
       /* cull polygon */
       if ( MACH64_DEBUG & DEBUG_VERBOSE_PRIMS )
 	 fprintf(stderr,"Polygon culled\n");

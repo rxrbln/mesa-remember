@@ -87,8 +87,8 @@ sisReserveBatch( sisContextPtr smesa, struct sis_bo *const *bos,
                  const bool *texture, unsigned nr_bos, unsigned ndw )
 {
    const sisScreenRec *screen = smesa->sisScreen;
-   const uint64_t rt_limit = screen->vram_size * SIS_BATCH_VRAM_PERCENT / 100;
-   const uint64_t limit = (screen->vram_size + screen->agp_size) *
+   const uint64_t rt_limit = screen->vram_avail * SIS_BATCH_VRAM_PERCENT / 100;
+   const uint64_t limit = (screen->vram_avail + screen->agp_size) *
                           SIS_BATCH_VRAM_PERCENT / 100;
    struct sis_cmdbuf *cb = &smesa->cmdbuf;
    uint64_t rt, tex;
