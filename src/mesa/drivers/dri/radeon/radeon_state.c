@@ -1507,11 +1507,23 @@ static void radeonEnable( struct gl_context *ctx, GLenum cap, GLboolean state )
       break;
 
    case GL_DEPTH_TEST:
-      RADEON_STATECHANGE(rmesa, ctx );
-      if ( state ) {
-	 rmesa->hw.ctx.cmd[CTX_RB3D_CNTL] |=  RADEON_Z_ENABLE;
-      } else {
-	 rmesa->hw.ctx.cmd[CTX_RB3D_CNTL] &= ~RADEON_Z_ENABLE;
+      {
+	 /* Without a depth buffer the test is disabled (and the kernel
+	  * rejects Z testing without one), like the stencil test below
+	  */
+	 GLboolean hw_depth = GL_FALSE;
+	 if (ctx->DrawBuffer) {
+	    struct radeon_renderbuffer *rrbDepth
+	       = radeon_get_renderbuffer(ctx->DrawBuffer, BUFFER_DEPTH);
+	    hw_depth = (rrbDepth && rrbDepth->bo);
+	 }
+
+	 RADEON_STATECHANGE(rmesa, ctx );
+	 if ( state && hw_depth ) {
+	    rmesa->hw.ctx.cmd[CTX_RB3D_CNTL] |=  RADEON_Z_ENABLE;
+	 } else {
+	    rmesa->hw.ctx.cmd[CTX_RB3D_CNTL] &= ~RADEON_Z_ENABLE;
+	 }
       }
       break;
 
