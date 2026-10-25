@@ -140,14 +140,15 @@ s3vEmitHwState( s3vContextPtr vmesa, unsigned ndw )
       if (vmesa->tex_bo) {
 	 c->tex_bo = s3v_cmdbuf_add_bo( &vmesa->cmdbuf, vmesa->tex_bo,
 					S3VIRGE_SUBMIT_BO_READ );
+	 c->tex_offset = vmesa->tex_offset;
 	 c->tex_pitch = vmesa->tex_pitch;
 	 c->tex_border_color = vmesa->CurrentTexObj->border_color;
       } else {
 	 c->tex_bo = S3VIRGE_NO_BO;
+	 c->tex_offset = 0;
 	 c->tex_pitch = 0;
 	 c->tex_border_color = 0;
       }
-      c->tex_offset = 0;
       c->cmd = vmesa->cmd;
       if (!zbuf)
 	 c->cmd = (c->cmd & ~(S3VIRGE_CMD_ZBUF_MASK | S3VIRGE_CMD_ZUPDATE)) |

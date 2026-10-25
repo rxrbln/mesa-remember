@@ -9,6 +9,12 @@
 
 #include "s3v_context.h"
 
+static inline GLboolean
+s3vMipmapFilter( GLenum filter )
+{
+   return filter != GL_NEAREST && filter != GL_LINEAR;
+}
+
 void s3vInitTextureFuncs( struct dd_function_table *functions );
 void s3vSetTexSampler( s3vTextureObjectPtr t,
 		       const struct gl_sampler_object *samp );

@@ -86,18 +86,27 @@ typedef struct s3v_screen_private {
    driOptionCache optionCache;
 } s3vScreenPrivate;
 
+/* One stored level, a 2^level square with pitch bytes per row */
+struct s3v_tex_level {
+   GLuint offset;		/* bytes into the buffer object */
+   GLuint level;
+   GLuint pitch;
+   GLuint width, height;	/* of the image, for the coordinates */
+};
+
 typedef struct s3v_texture_object {
    struct gl_texture_object base;
 
-   /* The base level is stored as a 2^level square with pitch bytes per
-    * row, the hardware does not take mip maps whose layout is known.
+   /* The levels from firstLevel are stored one after the other as flat
+    * textures, the mip map layout of the hardware is not documented.
     */
    struct s3v_bo *bo;
-   GLuint level;
-   GLuint pitch;
-   GLuint totalSize;
+   struct s3v_tex_level *levels;
+   GLuint allocLevels;		/* entries of levels */
+   GLuint numLevels;		/* sampled by the filter */
+   GLuint validLevels;		/* uploaded into bo */
+   GLuint totalSize;		/* of the sampled levels */
    GLint firstLevel;
-   GLuint width, height;	/* of the stored level, for the coordinates */
    GLuint cmd;			/* S3VIRGE_CMD_TEX_* | FILTER | TEX_WRAP */
    GLuint border_color;
    GLboolean repeat;		/* the padding repeats the image */
@@ -155,6 +164,7 @@ struct s3v_context {
    GLuint fog_color;
    s3vTextureObjectPtr CurrentTexObj;
    struct s3v_bo *tex_bo;	/* of CurrentTexObj when latched */
+   GLuint tex_offset;
    GLuint tex_pitch;
    GLfloat tex_scale_s, tex_scale_t;	/* texels of the stored level */
    GLuint tex_level;

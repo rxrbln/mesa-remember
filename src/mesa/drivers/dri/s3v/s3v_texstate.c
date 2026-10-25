@@ -71,15 +71,16 @@ s3vUpdateTextureState( struct gl_context *ctx )
 
    vmesa->CurrentTexObj = t;
    vmesa->tex_bo = t->bo;
-   vmesa->tex_pitch = t->pitch;
-   vmesa->tex_level = t->level;
+   vmesa->tex_offset = t->levels[0].offset;
+   vmesa->tex_pitch = t->levels[0].pitch;
+   vmesa->tex_level = t->levels[0].level;
    /* Rectangle textures are addressed in texels already */
    if (tObj->Target == GL_TEXTURE_RECTANGLE) {
       vmesa->tex_scale_s = 1.0f;
       vmesa->tex_scale_t = 1.0f;
    } else {
-      vmesa->tex_scale_s = t->width;
-      vmesa->tex_scale_t = t->height;
+      vmesa->tex_scale_s = t->levels[0].width;
+      vmesa->tex_scale_t = t->levels[0].height;
    }
    vmesa->tri_prim = prim;
    return t->cmd | blend;

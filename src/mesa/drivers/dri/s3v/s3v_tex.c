@@ -139,6 +139,10 @@ s3vDestroyTexObj( s3vContextPtr vmesa, s3vTextureObjectPtr t )
 
    /* Pending submissions hold their own reference */
    s3v_bo_reference( &t->bo, NULL );
+   free( t->levels );
+   t->levels = NULL;
+   t->allocLevels = 0;
+   t->validLevels = 0;
 }
 
 static void s3vDeleteTexture( struct gl_context *ctx,

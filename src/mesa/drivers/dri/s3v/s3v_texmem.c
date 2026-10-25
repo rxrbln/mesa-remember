@@ -110,60 +110,107 @@ s3vTexBorderColor( mesa_format format, const GLfloat color[4] )
    }
 }
 
+/* Room for nr level entries */
+static GLboolean
+s3vAllocLevels( s3vTextureObjectPtr t, GLuint nr )
+{
+   struct s3v_tex_level *levels;
+
+   if (nr <= t->allocLevels)
+      return GL_TRUE;
+
+   levels = realloc( t->levels, nr * sizeof(*levels) );
+   if (!levels)
+      return GL_FALSE;
+   memset( levels + t->allocLevels, 0,
+	   (nr - t->allocLevels) * sizeof(*levels) );
+   t->levels = levels;
+   t->allocLevels = nr;
+   return GL_TRUE;
+}
+
 /**
- * Lay out the base level as a 2^n square and make sure its buffer object
- * is current.  A buffer object still in use by the GPU is replaced instead
- * of waiting for it.  Returns GL_FALSE if the texture needs software.
+ * Lay out the levels the filter samples, each as a 2^n square after the
+ * previous one, and make sure the buffer object holds them.  A buffer
+ * object still in use by the GPU is replaced instead of waiting for it.
+ * Returns GL_FALSE if the texture needs software.
  */
 GLboolean
 s3vSetupTexture( s3vContextPtr vmesa, s3vTextureObjectPtr t,
 		 const struct gl_sampler_object *samp )
 {
    struct gl_texture_object *tObj = &t->base;
-   struct gl_texture_image *img = tObj->Image[0][tObj->Attrib.BaseLevel];
-   GLuint bytes, colbits, level, pitch;
-   GLboolean repeat, padded;
+   const GLint first = tObj->Attrib.BaseLevel;
+   struct gl_texture_image *img = tObj->Image[0][first];
+   GLuint bytes, colbits, nr, i, offset = 0;
+   GLboolean repeat;
    GLubyte *map;
 
-   if (!img || !img->Width || !img->Height || img->Border)
+   if (!img)
       return GL_FALSE;
 
    colbits = s3vTexColorBits( img->TexFormat );
    if (colbits == ~0u)
       return GL_FALSE;
 
-   /* Kernel interface rows are multiples of 8 bytes */
-   bytes = _mesa_get_format_bytes( img->TexFormat );
-   level = util_logbase2_ceil( MAX2( img->Width, img->Height ) );
-   while ((bytes << level) < 8)
-      level++;
-   pitch = bytes << level;
-   if (level > S3V_MAX_TEXTURE_LEVEL || pitch >= 4096)
-      return GL_FALSE;
-
    s3vSetTexSampler( t, samp );
-
-   /* The hardware wraps at the square, the padding repeats the image */
+   if (t->fallback)
+      return GL_FALSE;
    repeat = !!(t->cmd & S3VIRGE_CMD_TEX_WRAP);
-   if (t->fallback || (repeat && (!util_is_power_of_two_nonzero( img->Width ) ||
-				  !util_is_power_of_two_nonzero( img->Height ))))
+
+   /* Mesa only binds textures complete for the filter */
+   nr = s3vMipmapFilter( samp->Attrib.MinFilter ) ?
+	MAX2( tObj->_MaxLevel - first, 0 ) + 1 : 1;
+   if (!s3vAllocLevels( t, nr ))
       return GL_FALSE;
 
-   padded = img->Width != 1u << level || img->Height != 1u << level;
-   if (t->firstLevel != tObj->Attrib.BaseLevel || t->level != level ||
-       t->pitch != pitch || t->width != img->Width ||
-       t->height != img->Height || (padded && t->repeat != repeat))
+   if (t->firstLevel != first || nr > t->validLevels)
       t->dirty = GL_TRUE;
 
-   t->firstLevel = tObj->Attrib.BaseLevel;
-   t->level = level;
-   t->pitch = pitch;
-   t->width = img->Width;
-   t->height = img->Height;
+   bytes = _mesa_get_format_bytes( img->TexFormat );
+   for (i = 0; i < nr; i++) {
+      const struct gl_texture_image *li = tObj->Image[0][first + i];
+      struct s3v_tex_level *l = &t->levels[i];
+      GLuint level, pitch;
+      GLboolean padded;
+
+      if (!li || !li->Width || !li->Height || li->Border ||
+	  li->TexFormat != img->TexFormat)
+	 return GL_FALSE;
+
+      /* Kernel interface rows are multiples of 8 bytes */
+      level = util_logbase2_ceil( MAX2( li->Width, li->Height ) );
+      while ((bytes << level) < 8)
+	 level++;
+      pitch = bytes << level;
+      if (level > S3V_MAX_TEXTURE_LEVEL || pitch >= 4096)
+	 return GL_FALSE;
+
+      /* The hardware wraps at the square, the padding repeats the image */
+      if (repeat && (!util_is_power_of_two_nonzero( li->Width ) ||
+		     !util_is_power_of_two_nonzero( li->Height )))
+	 return GL_FALSE;
+
+      padded = li->Width != 1u << level || li->Height != 1u << level;
+      if (l->offset != offset || l->level != level || l->pitch != pitch ||
+	  l->width != li->Width || l->height != li->Height ||
+	  (padded && t->repeat != repeat))
+	 t->dirty = GL_TRUE;
+
+      l->offset = offset;
+      l->level = level;
+      l->pitch = pitch;
+      l->width = li->Width;
+      l->height = li->Height;
+      offset += pitch << level;
+   }
+
+   t->firstLevel = first;
+   t->numLevels = nr;
    t->repeat = repeat;
-   t->totalSize = pitch << level;
+   t->totalSize = offset;
    t->cmd = (t->cmd & (S3VIRGE_CMD_FILTER_MASK | S3VIRGE_CMD_TEX_WRAP)) |
-	    colbits | (level << S3VIRGE_CMD_MIP_LEVEL_SHIFT);
+	    colbits | (t->levels[0].level << S3VIRGE_CMD_MIP_LEVEL_SHIFT);
    t->border_color = s3vTexBorderColor( img->TexFormat,
 					samp->Attrib.state.border_color.f );
 
@@ -188,11 +235,19 @@ s3vSetupTexture( s3vContextPtr vmesa, s3vTextureObjectPtr t,
       return GL_FALSE;
 
    if (S3V_DEBUG & DEBUG_VERBOSE_TEXTURE)
-      fprintf(stderr, "%s: %ux%u in 2^%u square, %u bytes\n", __func__,
-	      img->Width, img->Height, level, t->totalSize);
+      fprintf(stderr, "%s: %ux%u in 2^%u square, %u levels, %u bytes\n",
+	      __func__, img->Width, img->Height, t->levels[0].level, nr,
+	      t->totalSize);
 
-   if (!s3vUploadLevel( vmesa, img, map, level, pitch, repeat ))
-      return GL_FALSE;
+   t->validLevels = 0;
+   for (i = 0; i < nr; i++) {
+      const struct s3v_tex_level *l = &t->levels[i];
+
+      if (!s3vUploadLevel( vmesa, tObj->Image[0][first + i], map + l->offset,
+			   l->level, l->pitch, repeat ))
+	 return GL_FALSE;
+   }
+   t->validLevels = nr;
    t->dirty = GL_FALSE;
    return GL_TRUE;
 }
