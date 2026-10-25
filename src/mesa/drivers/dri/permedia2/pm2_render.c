@@ -178,6 +178,59 @@ pm2_pack_clear_color(const struct gl_context *ctx, GLuint cpp)
           ((uint32_t) c[1] << 8) | c[2];
 }
 
+/*
+ * Fill the local buffer like a 16 bit color buffer with a block fill, much
+ * faster than writes through the depth unit.  The scissor applies, the
+ * next primitive binds the render target again.
+ */
+static GLboolean
+pm2_clear_lb_block(pm2ContextPtr pm2, struct pm2_renderbuffer *drb, GLuint v)
+{
+   struct drm_glint_pkt_target *t;
+   uint32_t *p;
+   int di;
+
+   if (pm2->cmdbuf.used + 64 > PM2_CMDBUF_FLUSH_DWORDS)
+      pm2FlushCmdBuf(pm2);
+   if (pm2->dirty)
+      pm2EmitState(pm2);
+
+   di = pm2_cmdbuf_add_bo(&pm2->cmdbuf, drb->bo,
+                          GLINT_SUBMIT_BO_READ | GLINT_SUBMIT_BO_WRITE);
+   if (di < 0)
+      return GL_FALSE;
+   t = (struct drm_glint_pkt_target *)
+       pm2_cmdbuf_packet(&pm2->cmdbuf, GLINT_PKT_TARGET, sizeof(*t) / 4);
+   if (!t)
+      return GL_FALSE;
+   memset(t, 0, sizeof(*t));
+   t->color_bo = di;
+   t->depth_bo = GLINT_NO_BO;
+   t->pitch = drb->hw_pitch;
+   t->width = pm2->width;
+   t->height = pm2->height;
+   t->cpp = 2;
+
+   p = pm2_cmdbuf_regs_begin(&pm2->cmdbuf, 2 * 10);
+   if (!p)
+      return GL_FALSE;
+   p = pm2_out(p, PM2_SCISSORMODE, pm2->hw.scissor_mode);
+   p = pm2_out(p, PM2_SCISSORMINXY, pm2->hw.scissor_min);
+   p = pm2_out(p, PM2_SCISSORMAXXY, pm2->hw.scissor_max);
+   p = pm2_out(p, PM2_FBWRITEMODE, 1);
+   p = pm2_out(p, PM2_FBREADMODE, 0);
+   p = pm2_out(p, PM2_FBHARDWAREWRITEMASK, 0xffffffff);
+   p = pm2_out(p, PM2_FBBLOCKCOLOR, v << 16 | v);
+   p = pm2_out(p, PM2_RECTANGLEORIGIN, 0);
+   p = pm2_out(p, PM2_RECTANGLESIZE, (pm2->height << 16) | pm2->width);
+   p = pm2_out(p, PM2_RENDER, PM2_RENDER_RECTANGLE | PM2_RENDER_FASTFILL |
+               PM2_RENDER_INCREASEX | PM2_RENDER_INCREASEY);
+   pm2CommitRegs(pm2, p);
+   pm2->dirty |= PM2_UPLOAD_TARGET | PM2_UPLOAD_FB | PM2_UPLOAD_LB |
+                 PM2_UPLOAD_SCISSOR;
+   return GL_TRUE;
+}
+
 static void
 pm2Clear(struct gl_context *ctx, GLbitfield mask)
 {
@@ -247,6 +300,19 @@ pm2Clear(struct gl_context *ctx, GLbitfield mask)
     */
    if (depth || stencil) {
       /* as the Delta unit converts depth: trunc(z * 2^bits) (measured) */
+      const GLuint max = drb->stencil ? 0x7fff : 0xffff;
+      const GLuint z = MIN2((GLuint) (ctx->Depth.Clear * (max + 1)), max);
+
+      /* whole pixels replaced: block fill the buffer as a 16 bit target */
+      if (depth && (!drb->stencil || stencil) &&
+          pm2_clear_lb_block(pm2, drb, drb->stencil ?
+                             z | (ctx->Stencil.Clear & 1) << 15 : z)) {
+         mask &= ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
+         depth = stencil = GL_FALSE;
+      }
+   }
+
+   if (depth || stencil) {
       const GLuint max = drb->stencil ? 0x7fff : 0xffff;
       const GLuint z = MIN2((GLuint) (ctx->Depth.Clear * (max + 1)), max);
 
