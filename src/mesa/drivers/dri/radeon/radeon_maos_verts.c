@@ -429,6 +429,8 @@ void radeonEmitArrays( struct gl_context *ctx, GLuint inputs )
    radeon_bo_unmap(rmesa->radeon.tcl.aos[0].bo);
    //   rmesa->radeon.tcl.aos[0].size = setup_tab[i].vertex_size;
    rmesa->radeon.tcl.aos[0].stride = setup_tab[i].vertex_size;
+   /* Bounds the indices of RNDR_GEN_INDX_PRIM, see radeonEmitAOS() */
+   rmesa->radeon.tcl.aos[0].count = VB->Count;
    rmesa->tcl.vertex_format = setup_tab[i].vertex_format;
    rmesa->radeon.tcl.aos_count = 1;
 }
