@@ -77,7 +77,7 @@ GLboolean
 s3vReserveBatch( s3vContextPtr vmesa, struct s3v_bo *const *bos,
                  unsigned nr_bos, unsigned ndw )
 {
-   const uint64_t limit = vmesa->s3vScreen->vram_size *
+   const uint64_t limit = vmesa->s3vScreen->vram_avail *
                           S3V_BATCH_VRAM_PERCENT / 100;
    struct s3v_cmdbuf *cb = &vmesa->cmdbuf;
 

@@ -244,6 +244,10 @@ s3vInitScreen( __DRIscreen *sPriv )
    if (s3vGetParam( sPriv->fd, S3VIRGE_PARAM_VRAM_SIZE, &s3vScreen->vram_size ))
       goto fail;
 
+   if (s3vGetParam( sPriv->fd, S3VIRGE_PARAM_VRAM_AVAIL,
+		    &s3vScreen->vram_avail ) || !s3vScreen->vram_avail)
+      s3vScreen->vram_avail = s3vScreen->vram_size;
+
    if (s3vGetParam( sPriv->fd, S3VIRGE_PARAM_APERTURE_SWAP, &value ) == 0)
       s3vScreen->aperture_swap = value;
 

@@ -80,6 +80,7 @@ typedef void (*s3v_point_func)( s3vContextPtr, s3vVertex * );
 typedef struct s3v_screen_private {
    unsigned chip;		/* PCI device id */
    uint64_t vram_size;		/* video memory for buffer objects */
+   uint64_t vram_avail;		/* of it left beside the scanout reservation */
    unsigned aperture_swap;	/* byte swap unit of CPU VRAM accesses */
    GLboolean tri_affine;	/* kernel takes S3VIRGE_TRI_TEX_*_AFFINE */
 
