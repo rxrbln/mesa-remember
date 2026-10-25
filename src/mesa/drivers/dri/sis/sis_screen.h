@@ -58,6 +58,7 @@ struct sis_context;
 typedef struct {
    int chipset;			/* SIS_CHIP_* */
    uint64_t vram_size;
+   uint64_t vram_avail;		/* of it left beside the display reservations */
    uint64_t agp_size;		/* AGP memory usable for textures */
    unsigned int vertex_max;	/* max vertex bytes of one vertex packet */
 
