@@ -91,11 +91,55 @@ static void savageDDAlphaFunc_s3d(struct gl_context *ctx, GLenum func, GLfloat r
     savageBlendFunc_s3d(ctx);
 }
 
+static GLboolean savageSrcFactorOK( GLenum f )
+{
+    switch (f) {
+    case GL_ZERO: case GL_ONE:
+    case GL_DST_COLOR: case GL_ONE_MINUS_DST_COLOR:
+    case GL_SRC_ALPHA: case GL_ONE_MINUS_SRC_ALPHA:
+    case GL_DST_ALPHA: case GL_ONE_MINUS_DST_ALPHA:
+	return GL_TRUE;
+    default:
+	return GL_FALSE;
+    }
+}
+
+static GLboolean savageDstFactorOK( GLenum f )
+{
+    switch (f) {
+    case GL_ZERO: case GL_ONE:
+    case GL_SRC_COLOR: case GL_ONE_MINUS_SRC_COLOR:
+    case GL_SRC_ALPHA: case GL_ONE_MINUS_SRC_ALPHA:
+    case GL_DST_ALPHA: case GL_ONE_MINUS_DST_ALPHA:
+	return GL_TRUE;
+    default:
+	return GL_FALSE;
+    }
+}
+
+/* The blend unit adds, one factor for color and alpha, no source color
+ * source factor, destination color destination factor or constant color.
+ */
+static void savageUpdateBlendFallback( struct gl_context *ctx )
+{
+    const GLenum16 srcRGB = ctx->Color.Blend[0].SrcRGB;
+    const GLenum16 srcA = ctx->Color.Blend[0].SrcA;
+    const GLenum16 dstRGB = ctx->Color.Blend[0].DstRGB;
+    const GLenum16 dstA = ctx->Color.Blend[0].DstA;
+
+    FALLBACK( ctx, SAVAGE_FALLBACK_BLEND_EQ,
+	      ctx->Color.BlendEnabled &&
+	      (ctx->Color.Blend[0].EquationRGB != GL_FUNC_ADD ||
+	       ctx->Color.Blend[0].EquationA != GL_FUNC_ADD));
+    FALLBACK( ctx, SAVAGE_FALLBACK_BLEND_FUNC,
+	      ctx->Color.BlendEnabled &&
+	      (srcRGB != srcA || dstRGB != dstA ||
+	       !savageSrcFactorOK(srcRGB) || !savageDstFactorOK(dstRGB)));
+}
+
 static void savageDDBlendEquationSeparate(struct gl_context *ctx,
 					  GLenum modeRGB, GLenum modeA)
 {
-    assert( modeRGB == modeA );
-
     /* BlendEquation sets ColorLogicOpEnabled in an unexpected 
      * manner.  
      */
@@ -103,9 +147,7 @@ static void savageDDBlendEquationSeparate(struct gl_context *ctx,
 	      (ctx->Color.ColorLogicOpEnabled && 
 	       ctx->Color.LogicOp != GL_COPY));
 
-   /* Can only do blend addition, not min, max, subtract, etc. */
-   FALLBACK( ctx, SAVAGE_FALLBACK_BLEND_EQ,
-	     modeRGB != GL_FUNC_ADD);
+    savageUpdateBlendFallback( ctx );
 }
 
 
@@ -115,6 +157,8 @@ static void savageBlendFunc_s4(struct gl_context *ctx)
     uint32_t drawLocalCtrl = imesa->regs.s4.drawLocalCtrl.ui;
     uint32_t drawCtrl0 = imesa->regs.s4.drawCtrl0.ui;
     uint32_t drawCtrl1 = imesa->regs.s4.drawCtrl1.ui;
+
+    savageUpdateBlendFallback(ctx);
 
     /* set up draw control register (including blending, alpha
      * test, and shading model)
@@ -290,6 +334,8 @@ static void savageBlendFunc_s3d(struct gl_context *ctx)
     uint32_t drawCtrl = imesa->regs.s3d.drawCtrl.ui;
     uint32_t zBufCtrl = imesa->regs.s3d.zBufCtrl.ui;
 
+    savageUpdateBlendFallback(ctx);
+
     /* set up draw control register (including blending, alpha
      * test, dithering, and shading model)
      */
@@ -459,14 +505,12 @@ static void savageDDBlendFuncSeparate_s4( struct gl_context *ctx, GLenum sfactor
 					  GLenum dfactorRGB, GLenum sfactorA,
 					  GLenum dfactorA )
 {
-    assert (dfactorRGB == dfactorA && sfactorRGB == sfactorA);
     savageBlendFunc_s4( ctx );
 }
 static void savageDDBlendFuncSeparate_s3d( struct gl_context *ctx, GLenum sfactorRGB, 
 					   GLenum dfactorRGB, GLenum sfactorA,
 					   GLenum dfactorA )
 {
-    assert (dfactorRGB == dfactorA && sfactorRGB == sfactorA);
     savageBlendFunc_s3d( ctx );
 }
 

@@ -93,6 +93,7 @@ typedef struct savage_texture_object_t *savageTextureObjectPtr;
 #define SAVAGE_FALLBACK_NORAST         0x200
 #define SAVAGE_FALLBACK_PROJ_TEXTURE   0x400
 #define SAVAGE_FALLBACK_CULL           0x800
+#define SAVAGE_FALLBACK_BLEND_FUNC     0x1000
 
 
 #define HW_CULL    1
