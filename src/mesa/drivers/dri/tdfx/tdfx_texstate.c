@@ -507,8 +507,9 @@ setCU( struct tdfx_cu_ext *u, GLubyte a, GLubyte aMode, GLubyte b,
 #define MIX(u, a, b, c)	setCU(u, a, MODE_X, b, MODE_NEG_X, c, GL_FALSE, \
 			      SRC_B)
 
+/* The color of an alpha texture is zero, its texels hold alpha in RGB */
 static GLubyte
-argSource( GLenum source, GLenum operand, GLboolean alpha,
+argSource( GLenum source, GLenum operand, GLboolean alpha, GLenum format,
 	   GLubyte prevRGB, GLubyte prevA )
 {
    alpha = alpha || operand == GL_SRC_ALPHA ||
@@ -516,6 +517,8 @@ argSource( GLenum source, GLenum operand, GLboolean alpha,
 
    switch (source) {
    case GL_TEXTURE:
+      if (!alpha && format == GL_ALPHA)
+	 return SRC_ZERO;
       return alpha ? SRC_LOCAL_A : SRC_LOCAL_RGB;
    case GL_CONSTANT:
       return alpha ? SRC_CONST_A : SRC_CONST_RGB;
@@ -538,7 +541,8 @@ operandInverted( GLenum operand )
 /* GL_COMBINE of one channel */
 static GLboolean
 envCombineExt( const struct gl_tex_env_combine_state *cmb, GLboolean alpha,
-	       GLubyte prevRGB, GLubyte prevA, struct tdfx_cu_ext *u )
+	       GLenum format, GLubyte prevRGB, GLubyte prevA,
+	       struct tdfx_cu_ext *u )
 {
    const GLenum mode = alpha ? cmb->ModeA : cmb->ModeRGB;
    const GLenum16 *src = alpha ? cmb->SourceA : cmb->SourceRGB;
@@ -547,7 +551,12 @@ envCombineExt( const struct gl_tex_env_combine_state *cmb, GLboolean alpha,
    GLuint i;
 
    for (i = 0; i < 3; i++)
-      arg[i] = argSource(src[i], op[i], alpha, prevRGB, prevA);
+      arg[i] = argSource(src[i], op[i], alpha, format, prevRGB, prevA);
+
+   /* one minus a zero operand can not be selected */
+   for (i = 0; i < 2; i++)
+      if (arg[i] == SRC_ZERO && operandInverted(op[i]))
+	 return GL_FALSE;
 
    switch (mode) {
    case GL_REPLACE:
@@ -657,8 +666,10 @@ envNapalm( const struct gl_fixedfunc_texture_unit *texUnit, GLenum format,
 	 PASS(&env->a, pa);
       break;
    case GL_COMBINE:
-      if (!envCombineExt(&texUnit->Combine, GL_FALSE, prgb, pa, &env->rgb) ||
-	  !envCombineExt(&texUnit->Combine, GL_TRUE, prgb, pa, &env->a))
+      if (!envCombineExt(&texUnit->Combine, GL_FALSE, format, prgb, pa,
+			 &env->rgb) ||
+	  !envCombineExt(&texUnit->Combine, GL_TRUE, format, prgb, pa,
+			 &env->a))
 	 return GL_FALSE;
       break;
    default:
