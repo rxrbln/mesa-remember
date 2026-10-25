@@ -2,6 +2,7 @@
  * Mesa 3-D graphics library
  *
  * Copyright (C) 1999-2007  Brian Paul   All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -198,17 +199,13 @@ NAME(line)(struct gl_context *ctx, const SWvertex *v0, const SWvertex *v1)
       for (i = 0; i < iLen; i++) {
          const GLuint bit = (swrast->StippleCounter / ctx->Line.StippleFactor) & 0xf;
          if ((1 << bit) & ctx->Line.StipplePattern) {
-            /* stipple bit is on */
-            const GLfloat t = (GLfloat) i / (GLfloat) line.len;
+            /* stipple bit is on, the segment covers this whole pixel */
             if (!inSegment) {
                /* start new segment */
                inSegment = GL_TRUE;
-               tStart = t;
+               tStart = (GLfloat) i / (GLfloat) line.len;
             }
-            else {
-               /* still in the segment, extend it */
-               tEnd = t;
-            }
+            tEnd = (GLfloat) (i + 1) / (GLfloat) line.len;
          }
          else {
             /* stipple bit is off */
