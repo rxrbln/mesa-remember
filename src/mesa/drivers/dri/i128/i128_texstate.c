@@ -249,6 +249,15 @@ void i128UpdateTextureState( struct gl_context *ctx )
       return;
    }
 
-   if ( enabled & 1 )
+   if ( enabled & 1 ) {
       i128UpdateTextureUnit( ctx );
+   } else if ( (mmesa->setup.ctrl_3d & I128_TC_RSL) == 0 ||
+	       (mmesa->setup.acntrl & (I128_AC_ASL | I128_AC_AMD | I128_AC_DAB)) !=
+	       I128_AC_ASL ) {
+      /* Without texture the fragment takes the vertex colour, not texel 0 */
+      mmesa->setup.ctrl_3d |= I128_TC_RSL;
+      mmesa->setup.acntrl = (mmesa->setup.acntrl &
+			     ~(I128_AC_AMD | I128_AC_DAB)) | I128_AC_ASL;
+      mmesa->dirty |= I128_UPLOAD_CONTEXT;
+   }
 }
