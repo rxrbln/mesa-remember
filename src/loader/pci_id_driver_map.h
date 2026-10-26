@@ -82,6 +82,13 @@ static const int ti_permedia2_chip_ids[] = {
    0x3d07, /* TI TVP4020 Permedia 2 */
 };
 
+static const int mystique_chip_ids[] = {
+   0x051a, /* MGA-1064SG Mystique */
+   0x051e, /* MGA-1064SG Mystique AGP */
+   0x051b, /* MGA-2164W Millennium II */
+   0x051f, /* MGA-2164W Millennium II AGP */
+};
+
 static const int i810_chip_ids[] = {
    0x7121, /* i810 */
    0x7123, /* i810 DC-100 */
@@ -126,6 +133,7 @@ static const struct {
    { 0x10de, "nouveau", NULL, -1, },
    { 0x1af4, "virtio_gpu", virtio_gpu_chip_ids, ARRAY_SIZE(virtio_gpu_chip_ids) },
    { 0x15ad, "vmwgfx", vmwgfx_chip_ids, ARRAY_SIZE(vmwgfx_chip_ids) },
+   { 0x102b, "mystique", mystique_chip_ids, ARRAY_SIZE(mystique_chip_ids), is_kernel_mga },
    { 0x102b, "mga", NULL, -1, is_kernel_mga },
    { 0x3d3d, "glint", glint_chip_ids, ARRAY_SIZE(glint_chip_ids) },
    { 0x3d3d, "permedia2", permedia2_chip_ids, ARRAY_SIZE(permedia2_chip_ids) },

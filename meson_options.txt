@@ -56,7 +56,7 @@ option(
   'dri-drivers',
   type : 'array',
   value : ['auto'],
-  choices : ['auto', 'i915', 'i965', 'r100', 'r200', 'nouveau', 'mga', 'glint', 'mach64', 's3virge', 'ffb', 'i810', 'r128', 'sis', 'unichrome', 'savage', 'tdfx', 'i128', 'permedia2'],
+  choices : ['auto', 'i915', 'i965', 'r100', 'r200', 'nouveau', 'mga', 'glint', 'mach64', 's3virge', 'ffb', 'i810', 'r128', 'sis', 'unichrome', 'savage', 'tdfx', 'i128', 'permedia2', 'mystique'],
   description : 'List of dri drivers to build. If this is set to auto all drivers applicable to the target OS/architecture will be built'
 )
 option(
