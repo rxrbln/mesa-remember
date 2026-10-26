@@ -46,6 +46,7 @@
 #include "ffb_context.h"
 #include "ffb_tris.h"
 #include "ffb_afb.h"
+#include "ffb_fog.h"
 #include "ffb_state.h"
 
 #undef STATE_TRACE
@@ -800,8 +801,8 @@ static void ffbDDEnable(struct gl_context *ctx, GLenum cap, GLboolean state)
 		break;
 
 	case GL_FOG:
-		/* Until I implement the fog support... */
-		FALLBACK( ctx, FFB_BADATTR_FOG, state );
+		/* Elite3D depth cue, otherwise software */
+		FALLBACK( ctx, FFB_BADATTR_FOG, !ffbUpdateFog(ctx) );
 		break;
 
 	case GL_LINE_STIPPLE:
@@ -964,6 +965,10 @@ static void ffbDDUpdateState(struct gl_context *ctx)
 
 	if (newstate & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
 		ffbCalcViewportRegs(ctx);
+
+	/* the fog table depends on the projection and the depth range */
+	if (newstate & (_NEW_FOG | _NEW_PROJECTION | _NEW_VIEWPORT))
+		FALLBACK( ctx, FFB_BADATTR_FOG, !ffbUpdateFog(ctx) );
 
 	if (newstate & (_NEW_TEXTURE | _NEW_PROGRAM))
 		FALLBACK( ctx, FFB_BADATTR_TEXTURE,

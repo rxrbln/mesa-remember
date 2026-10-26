@@ -32,6 +32,8 @@ files_ffb = files(
   'ffb_context.h',
   'ffb_dd.c',
   'ffb_dd.h',
+  'ffb_fog.c',
+  'ffb_fog.h',
   'ffb_lines.c',
   'ffb_lines.h',
   'ffb_linetmp.h',

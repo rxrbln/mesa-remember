@@ -139,7 +139,7 @@ typedef struct ffb_context_t {
 	 * all clear, we return to full hw rendering.
 	 */
 	unsigned int		bad_fragment_attrs;
-#define FFB_BADATTR_FOG		0x00000001	/* Bad fog possible only when < FFB2 */
+#define FFB_BADATTR_FOG		0x00000001	/* Fog not done by the depth cue */
 #define FFB_BADATTR_BLENDFUNC	0x00000002	/* Any non-const func based upon dst alpha */
 #define FFB_BADATTR_BLENDROP	0x00000004	/* Blend enabled and LogicOP != GL_COPY */
 #define FFB_BADATTR_BLENDEQN	0x00000008	/* Blend equation other than ADD */
