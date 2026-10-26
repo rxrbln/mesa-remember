@@ -584,14 +584,14 @@ static void veriteDDClear( struct gl_context *ctx, GLbitfield mask )
          continue;
       }
 
-      /* The fill engine has no plane mask, the pixel engine does */
-      if (pmask == full ?
-          veriteClearBuffer(vmesa, vrb, cx, cy, cw, ch,
-                            veritePackColor(vrb->cpp, ub)) :
-          veriteClearQuad(vmesa, vrb,
+      /* Always clear through the pixel engine quad: the fill engine
+       * (veriteClearBuffer) hard-deadlocks the memory controller under
+       * active scanout, the pixel engine does not.  The quad clears colour
+       * and, in the same pass, depth. */
+      if (veriteClearQuad(vmesa, vrb,
                           (mask & BUFFER_BIT_DEPTH) ? drb : NULL,
                           cx, cy, cw, ch, ub, pmask, depth)) {
-         if (pmask != full && (mask & BUFFER_BIT_DEPTH) && drb)
+         if ((mask & BUFFER_BIT_DEPTH) && drb)
             mask &= ~BUFFER_BIT_DEPTH;
          mask &= ~BITFIELD_BIT(idx);
          if (idx == BUFFER_FRONT_LEFT)
@@ -599,9 +599,9 @@ static void veriteDDClear( struct gl_context *ctx, GLbitfield mask )
       }
    }
 
-   if ((mask & BUFFER_BIT_DEPTH) && drb &&
-       veriteClearBuffer(vmesa, drb, cx, cy, cw, ch, depth))
-      mask &= ~BUFFER_BIT_DEPTH;
+   /* A depth-only clear (no colour quad cleared it) has no pixel-engine
+    * target here; the fill engine would wedge under scanout, so let swrast
+    * handle that rare case below. */
 
    if (mask)
       _swrast_Clear( ctx, mask );
