@@ -34,7 +34,8 @@
 #define AFB_DIRTY_LIGHT		0x10
 #define AFB_DIRTY_POLYGON	0x20
 #define AFB_DIRTY_POINT		0x40
-#define AFB_DIRTY_ALL		0x7f
+#define AFB_DIRTY_CLIP		0x80
+#define AFB_DIRTY_ALL		0xff
 
 extern const struct tnl_pipeline_stage _ffb_afb_tcl_stage;
 

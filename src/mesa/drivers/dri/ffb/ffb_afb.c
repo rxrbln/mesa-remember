@@ -56,6 +56,7 @@
 #define AFB_CMD_LIGHT_POS	0x67
 #define AFB_CMD_LIGHT_LIST	0x68
 #define AFB_CMD_CLIP_ENABLE	0x69
+#define AFB_CMD_CLIP_PLANE	0x6a
 #define AFB_CMD_CLIP_COUNT	0x6b
 #define AFB_CMD_POINT_RADIUS	0x6d
 #define AFB_CMD_TWO_SIDE	0x70
@@ -92,6 +93,9 @@
 #define AFB_RASTER_LINE		0x03040014
 #define AFB_RASTER_AA_LINE	0x000c0000
 #define AFB_RASTER_FILL		0x04000016
+#define AFB_RASTER_FILL_OFFSET	0x04000011
+#define AFB_RASTER_POLY_LINE	0x0300000c
+#define AFB_RASTER_POLY_POINT	0x0100000e
 
 #define AFB_SHADE_FLAT		0x1800
 #define AFB_SHADE_FLAT_FIRST	0x11800
@@ -402,19 +406,49 @@ static void afb_emit_lights(struct gl_context *ctx)
 				  0.0f, 1.0f) * 255.0f) << 24;
 }
 
-/* State that stays at its default: infinite viewer, no clip planes */
+/* State that stays at its default: infinite viewer */
 static void afb_emit_fixed(ffbContextPtr fmesa)
 {
 	const uint32_t dc[5] = { 0, 0, 0, 0, AFB_S14_ONE };
 	const uint32_t eye[6] = { 0, 0, afb_f(1.0f), 0, 0, afb_f(1.0f) };
-	const uint32_t po[3] = { 0, 0, 0 };
 
 	afb_cmd(fmesa, AFB_CMD_DC_TO_EYE, 5, dc);
 	afb_cmd(fmesa, AFB_CMD_EYE, 6, eye);
 	afb_cmd1(fmesa, AFB_CMD_INF_VIEWER, 1);
-	afb_cmd1(fmesa, AFB_CMD_CLIP_ENABLE, 0);
-	afb_cmd1(fmesa, AFB_CMD_CLIP_COUNT, 0);
-	afb_cmd(fmesa, AFB_CMD_POLY_OFFSET, 3, po);
+}
+
+/* User clip planes in clip space, as tested on the hardware */
+static void afb_emit_clip(struct gl_context *ctx)
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+	uint32_t w[5], k = 0, i, j;
+
+	for (i = 0; i < ctx->Const.MaxClipPlanes; i++) {
+		if (!(ctx->Transform.ClipPlanesEnabled & (1u << i)))
+			continue;
+		w[0] = 4 * k++;
+		for (j = 0; j < 4; j++)
+			w[1 + j] = afb_f(ctx->Transform._ClipUserPlane[i][j]);
+		afb_cmd(fmesa, AFB_CMD_CLIP_PLANE, 5, w);
+	}
+	afb_cmd1(fmesa, AFB_CMD_CLIP_ENABLE, k != 0);
+	afb_cmd1(fmesa, AFB_CMD_CLIP_COUNT, k);
+}
+
+/* Factor and units in normalized depth, 1600 units of 2^-28 as Sun */
+static void afb_emit_offset(struct gl_context *ctx)
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+	uint32_t w[3];
+
+	w[0] = afb_f(ctx->Polygon.OffsetFactor);
+	w[1] = afb_f(ctx->Polygon.OffsetUnits * 1600.0f / 268435456.0f);
+	switch (ctx->Polygon.FrontMode) {
+	case GL_POINT: w[2] = ctx->Polygon.OffsetPoint; break;
+	case GL_LINE: w[2] = ctx->Polygon.OffsetLine; break;
+	default: w[2] = ctx->Polygon.OffsetFill; break;
+	}
+	afb_cmd(fmesa, AFB_CMD_POLY_OFFSET, 3, w);
 }
 
 static void afb_emit_state(struct gl_context *ctx)
@@ -426,6 +460,8 @@ static void afb_emit_state(struct gl_context *ctx)
 		afb_emit_fixed(fmesa);
 	if (dirty & AFB_DIRTY_XFORM)
 		afb_emit_xform(ctx);
+	if (dirty & AFB_DIRTY_CLIP)
+		afb_emit_clip(ctx);
 	if (dirty & AFB_DIRTY_PROJECTION)
 		afb_emit_projection(ctx);
 	if (dirty & AFB_DIRTY_VIEWPORT)
@@ -439,6 +475,7 @@ static void afb_emit_state(struct gl_context *ctx)
 			cull = ctx->Polygon.CullFaceMode == GL_BACK ? 1 :
 			       ctx->Polygon.CullFaceMode == GL_FRONT ? 2 : 3;
 		afb_cmd1(fmesa, AFB_CMD_CULL, cull);
+		afb_emit_offset(ctx);
 	}
 	if ((dirty & AFB_DIRTY_POINT) && ctx->Point.Size > 1.0f)
 		afb_cmd1(fmesa, AFB_CMD_POINT_RADIUS,
@@ -453,11 +490,9 @@ static bool afb_state_ok(struct gl_context *ctx)
 
 	if (fmesa->bad_fragment_attrs || ctx->RenderMode != GL_RENDER ||
 	    ctx->VertexProgram._Current ||
-	    ctx->Transform.ClipPlanesEnabled ||
+	    (ctx->Transform.ClipPlanesEnabled & ~0x3fu) ||
 	    ctx->Transform.DepthClampNear || ctx->Transform.DepthClampFar ||
-	    ctx->Polygon.FrontMode != GL_FILL || ctx->Polygon.BackMode != GL_FILL ||
-	    ctx->Polygon.OffsetFill || ctx->Polygon.OffsetLine ||
-	    ctx->Polygon.OffsetPoint)
+	    ctx->Polygon.FrontMode != GL_FILL || ctx->Polygon.BackMode != GL_FILL)
 		return false;
 	if (ctx->Point.SmoothFlag || ctx->Point.Size > 11.0f ||
 	    ctx->Point._Attenuated || ctx->Line.Width > 1.0f ||
@@ -498,7 +533,18 @@ static void afb_class(struct gl_context *ctx, GLenum mode)
 		shade = flat ? AFB_SHADE_FLAT : 0;
 		break;
 	default:
-		raster = AFB_RASTER_FILL;
+		switch (ctx->Polygon.FrontMode) {
+		case GL_POINT:
+			raster = AFB_RASTER_POLY_POINT;
+			break;
+		case GL_LINE:
+			raster = AFB_RASTER_POLY_LINE;
+			break;
+		default:
+			raster = ctx->Polygon.OffsetFill ? AFB_RASTER_FILL_OFFSET :
+							   AFB_RASTER_FILL;
+			break;
+		}
 		shade = !flat ? 0 : mode == GL_POLYGON ? AFB_SHADE_FLAT_FIRST :
 							 AFB_SHADE_FLAT;
 		break;
@@ -508,7 +554,8 @@ static void afb_class(struct gl_context *ctx, GLenum mode)
 			     FFB_PPC_XS_MASK | FFB_PPC_ABE_MASK |
 			     FFB_PPC_APE_MASK);
 	ppc |= FFB_PPC_ZS_VAR | FFB_PPC_CS_VAR;
-	ppc |= (raster == AFB_RASTER_FILL && ctx->Polygon.StippleFlag) ?
+	ppc |= ((raster & 0x0f000000) == (AFB_RASTER_FILL & 0x0f000000) &&
+		ctx->Polygon.StippleFlag) ?
 	       FFB_PPC_APE_ENABLE : FFB_PPC_APE_DISABLE;
 	vertex_alpha = !ctx->Light.Enabled ||
 		       (ctx->Light.ColorMaterialEnabled &&
@@ -564,15 +611,15 @@ afb_attr(const GLvector4f *v, GLuint i)
 	return (const GLfloat *) ((const GLubyte *) v->start + i * v->stride);
 }
 
-/* One vertex in the stream format */
+/* One vertex in the stream format, color and normal of vertex a */
 static inline uint32_t *
 afb_vertex(uint32_t *p, enum afb_fmt fmt, const GLvector4f *pos,
-	   const GLvector4f *nrm, const GLvector4f *col, GLuint i)
+	   const GLvector4f *nrm, const GLvector4f *col, GLuint i, GLuint a)
 {
 	const GLfloat *v = afb_attr(pos, i);
 
 	if (fmt != AFB_FMT_NV) {
-		const GLfloat *c = afb_attr(col, i);
+		const GLfloat *c = afb_attr(col, a);
 
 		*p++ = afb_f(c[0]);
 		*p++ = afb_f(c[1]);
@@ -580,7 +627,7 @@ afb_vertex(uint32_t *p, enum afb_fmt fmt, const GLvector4f *pos,
 		*p++ = afb_f(col->size > 3 ? c[3] : 1.0f);
 	}
 	if (fmt != AFB_FMT_CV) {
-		const GLfloat *n = afb_attr(nrm, i);
+		const GLfloat *n = afb_attr(nrm, a);
 
 		*p++ = afb_f(n[0]);
 		*p++ = afb_f(n[1]);
@@ -619,9 +666,10 @@ static void afb_emit_run(struct gl_context *ctx, uint32_t prim, uint32_t xhr,
 		if (!p)
 			return;
 		for (e = 0; e < n; e++, j++) {
-			const GLuint k = start + (j < count ? j : 0);
+			GLuint k = start + (j < count ? j : 0);
 
-			p = afb_vertex(p, fmt, pos, nrm, col, elts ? elts[k] : k);
+			k = elts ? elts[k] : k;
+			p = afb_vertex(p, fmt, pos, nrm, col, k, k);
 		}
 	}
 }
@@ -711,6 +759,7 @@ static GLboolean afb_run_tcl(struct gl_context *ctx,
 		if (!pr->count)
 			continue;
 		afb_class(ctx, pr->mode);
+		/* flat shading: the hardware may pick another provoking vertex */
 		afb_emit_prim(ctx, pr, fmt, bits |
 			      (surface && ctx->Polygon.FrontFace == GL_CW ?
 			       AFB_PRIM_CW : 0), VB->Elts);
@@ -744,6 +793,8 @@ void ffbAfbUpdateState(struct gl_context *ctx, GLbitfield newstate)
 		fmesa->afb.dirty |= AFB_DIRTY_LIGHT;
 	if (newstate & _NEW_POLYGON)
 		fmesa->afb.dirty |= AFB_DIRTY_POLYGON;
+	if (newstate & (_NEW_TRANSFORM | _NEW_PROJECTION))
+		fmesa->afb.dirty |= AFB_DIRTY_CLIP;
 	if (newstate & _NEW_POINT)
 		fmesa->afb.dirty |= AFB_DIRTY_POINT;
 }
