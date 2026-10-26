@@ -60,7 +60,7 @@ struct ffb_bo *ffb_bo_open_name(struct ffb_bo_manager *bom, uint32_t name);
 void ffb_bo_ref(struct ffb_bo *bo);
 void ffb_bo_unref(struct ffb_bo *bo);
 int ffb_bo_query(struct ffb_bo *bo);
-int ffb_bo_pixels(struct ffb_bo *bo, uint32_t op, int x, int y,
+int ffb_bo_pixels(struct ffb_bo *bo, uint32_t op, uint32_t flags, int x, int y,
                   unsigned width, unsigned height, void *data,
                   unsigned stride);
 

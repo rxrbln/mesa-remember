@@ -143,7 +143,7 @@ ffb_bo_query(struct ffb_bo *bo)
 }
 
 int
-ffb_bo_pixels(struct ffb_bo *bo, uint32_t op, int x, int y,
+ffb_bo_pixels(struct ffb_bo *bo, uint32_t op, uint32_t flags, int x, int y,
               unsigned width, unsigned height, void *data, unsigned stride)
 {
    struct drm_ffb_pixels req;
@@ -157,6 +157,7 @@ ffb_bo_pixels(struct ffb_bo *bo, uint32_t op, int x, int y,
    req.height = height;
    req.data = (uintptr_t) data;
    req.stride = stride;
+   req.flags = flags;
    if (drmIoctl(bo->bom->fd, DRM_IOCTL_FFB_PIXELS, &req))
       return -errno;
    return 0;

@@ -90,6 +90,7 @@ typedef struct ffb_context_t {
 	/* Bound render targets: color views 0 and 1, depth view */
 	struct ffb_renderbuffer	*color_rb[2];
 	struct ffb_renderbuffer	*depth_rb;
+	struct ffb_renderbuffer	*stencil_rb;	/* Y of the depth view */
 	GLboolean		front_buffer_dirty;
 
 	/* Software rendering state, see ffb_span.c */
@@ -166,7 +167,8 @@ typedef struct ffb_context_t {
 #define FFB_STATE_BLEND		0x00010000
 #define FFB_STATE_CLIP		0x00020000
 #define FFB_STATE_APAT		0x00080000
-#define FFB_STATE_ALL		0x000fffff
+#define FFB_STATE_STENCIL	0x00100000
+#define FFB_STATE_ALL		0x001fffff
 
 #define FFB_MAKE_DIRTY(FMESA, STATE_MASK)		\
 do {	(FMESA)->state_dirty |= (STATE_MASK);		\
@@ -189,6 +191,11 @@ do {	(FMESA)->state_dirty |= (STATE_MASK);		\
 	unsigned int		magnab;
 	unsigned int		matchc;
 	unsigned int		magnc;
+
+	/* Stencil hw reg state, FFB_CAP_STENCIL */
+	unsigned int		stencil;
+	unsigned int		stencilctl;
+	unsigned int		consty;
 
 	/* Depth cue unit hw reg state. */
 	unsigned int		dcss;	/* All FFB		*/

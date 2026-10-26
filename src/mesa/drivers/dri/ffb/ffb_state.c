@@ -33,6 +33,7 @@
 #include "main/fbobject.h"
 #include "main/state.h"
 #include "main/viewport.h"
+#include "main/stencil.h"
 
 #include "vbo/vbo.h"
 #include "tnl/tnl.h"
@@ -236,21 +237,133 @@ static void ffbDDDepthFunc(struct gl_context *ctx, GLenum func)
 	}
 }
 
-/* Depth writes need the bound depth view, test and mask enabled */
+static unsigned int ffbStencilOp(GLenum op)
+{
+	switch (op) {
+	case GL_ZERO: return FFB_STENCIL_OP_ZERO;
+	case GL_KEEP: return FFB_STENCIL_OP_KEEP;
+	case GL_INVERT: return FFB_STENCIL_OP_INVERT;
+	case GL_REPLACE: return FFB_STENCIL_OP_REPLACE;
+	case GL_INCR: return FFB_STENCIL_OP_INCR;
+	case GL_DECR: return FFB_STENCIL_OP_DECR;
+	default: return ~0u;	/* the wrap ops */
+	}
+}
+
+static unsigned int ffbStencilFunc(GLenum func)
+{
+	switch (func) {
+	case GL_NEVER: return FFB_XCLIP_TEST_NEVER;
+	case GL_LESS: return FFB_XCLIP_TEST_LT;
+	case GL_EQUAL: return FFB_XCLIP_TEST_EQ;
+	case GL_LEQUAL: return FFB_XCLIP_TEST_LE;
+	case GL_GREATER: return FFB_XCLIP_TEST_GT;
+	case GL_NOTEQUAL: return FFB_XCLIP_TEST_NE;
+	case GL_GEQUAL: return FFB_XCLIP_TEST_GE;
+	default: return FFB_XCLIP_TEST_ALWAYS;
+	}
+}
+
+static GLboolean ffbStencilEnabled(struct gl_context *ctx)
+{
+	return ctx->Stencil.Enabled && ctx->DrawBuffer &&
+	       ctx->DrawBuffer->Visual.stencilBits > 0;
+}
+
+/*
+ * Elite3D hardware stencil in the Y bits of the depth view.  Differing back
+ * face state and the wrap ops are left to software.
+ */
+static void ffbUpdateStencil(struct gl_context *ctx)
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+	const GLboolean on = ffbStencilEnabled(ctx);
+	unsigned int ctl = FFB_STENCILCTL_OFF, stencil = FFB_STENCIL_DEFAULT;
+	unsigned int consty = 0, ypmask = 0xf, cmp, fail, zfail, zpass;
+	GLboolean sw = GL_FALSE;
+
+	if (on) {
+		fail = ffbStencilOp(ctx->Stencil.FailFunc[0]);
+		zfail = ffbStencilOp(ctx->Stencil.ZFailFunc[0]);
+		zpass = ffbStencilOp(ctx->Stencil.ZPassFunc[0]);
+		sw = !fmesa->stencil_rb || _mesa_stencil_is_two_sided(ctx) ||
+		     fail == ~0u || zfail == ~0u || zpass == ~0u;
+		if (!sw) {
+			ctl = (fail << 28) | (zfail << 24) | (zpass << 20) |
+			      ffbStencilFunc(ctx->Stencil.Function[0]);
+			stencil |= (ctx->Stencil.ValueMask[0] & 0xf) << 20;
+			consty = ctx->Stencil.Ref[0] & 0xf;
+			ypmask = ctx->Stencil.WriteMask[0] & 0xf;
+		}
+	}
+	FALLBACK(ctx, FFB_BADATTR_STENCIL, sw);
+
+	cmp = (fmesa->cmp & ~FFB_CMP_MATCHC_MASK) |
+	      ((on && !sw ? FFB_CMP_MATCH_EQ : FFB_CMP_MATCH_ALWAYS) << 24);
+	if (cmp != fmesa->cmp) {
+		fmesa->cmp = cmp;
+		FFB_MAKE_DIRTY(fmesa, FFB_STATE_CMP);
+	}
+	if (ypmask != fmesa->ypmask) {
+		fmesa->ypmask = ypmask;
+		FFB_MAKE_DIRTY(fmesa, FFB_STATE_YPMASK);
+	}
+	if (fmesa->stencil_rb && (ctl != fmesa->stencilctl ||
+				  stencil != fmesa->stencil ||
+				  consty != fmesa->consty)) {
+		fmesa->stencilctl = ctl;
+		fmesa->stencil = stencil;
+		fmesa->consty = consty;
+		FFB_MAKE_DIRTY(fmesa, FFB_STATE_STENCIL);
+	}
+}
+
+/* Plane C writes need the bound depth view: Z with test and mask enabled,
+ * Y with the hardware stencil test
+ */
 static void ffbUpdateDepthWrites(struct gl_context *ctx)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
-	GLuint fbc = fmesa->fbc & ~(FFB_FBC_ZE_MASK | FFB_FBC_WB_C);
+	GLuint fbc = fmesa->fbc & ~(FFB_FBC_ZE_MASK | FFB_FBC_YE_MASK |
+				    FFB_FBC_WB_C);
+	const GLboolean ys = fmesa->stencil_rb && ffbStencilEnabled(ctx) &&
+			     !(fmesa->bad_fragment_attrs & FFB_BADATTR_STENCIL);
 
 	if (fmesa->depth_rb && ctx->Depth.Test && ctx->Depth.Mask)
 		fbc |= FFB_FBC_WB_C | FFB_FBC_ZE_ON;
 	else
 		fbc |= FFB_FBC_ZE_OFF;
+	/* Y writes under YPMASK */
+	if (ys)
+		fbc |= FFB_FBC_WB_C | FFB_FBC_YE_MASK;
+	else
+		fbc |= FFB_FBC_YE_OFF;
 
 	if (fbc != fmesa->fbc) {
 		fmesa->fbc = fbc;
 		FFB_MAKE_DIRTY(fmesa, FFB_STATE_FBC);
 	}
+}
+
+static void ffbDDStencilFuncSeparate(struct gl_context *ctx, GLenum face,
+				     GLenum func, GLint ref, GLuint mask)
+{
+	ffbUpdateStencil(ctx);
+	ffbUpdateDepthWrites(ctx);
+}
+
+static void ffbDDStencilMaskSeparate(struct gl_context *ctx, GLenum face,
+				     GLuint mask)
+{
+	ffbUpdateStencil(ctx);
+	ffbUpdateDepthWrites(ctx);
+}
+
+static void ffbDDStencilOpSeparate(struct gl_context *ctx, GLenum face,
+				   GLenum fail, GLenum zfail, GLenum zpass)
+{
+	ffbUpdateStencil(ctx);
+	ffbUpdateDepthWrites(ctx);
 }
 
 static void ffbDDDepthMask(struct gl_context *ctx, GLboolean flag)
@@ -348,6 +461,7 @@ void ffbUpdateDrawBuffer(struct gl_context *ctx)
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
 	struct ffb_renderbuffer *color[2] = { NULL, NULL }, *depth = NULL;
+	struct ffb_renderbuffer *stencil = NULL;
 	unsigned int fbc = fmesa->fbc;
 	GLboolean fallback = GL_FALSE;
 
@@ -369,6 +483,9 @@ void ffbUpdateDrawBuffer(struct gl_context *ctx)
 
 		if (drb && ffb_is_ffb_renderbuffer(drb))
 			depth = ffb_renderbuffer(drb);
+		drb = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
+		if (depth && drb && ffb_is_ffb_renderbuffer(drb))
+			stencil = ffb_renderbuffer(drb);
 	}
 
 	if (!color[0] || !color[0]->bo)
@@ -379,7 +496,7 @@ void ffbUpdateDrawBuffer(struct gl_context *ctx)
 		fallback = GL_TRUE;
 
 	if (fallback) {
-		color[0] = color[1] = depth = NULL;
+		color[0] = color[1] = depth = stencil = NULL;
 	}
 
 	if (color[0] != fmesa->color_rb[0] || color[1] != fmesa->color_rb[1] ||
@@ -388,6 +505,7 @@ void ffbUpdateDrawBuffer(struct gl_context *ctx)
 	fmesa->color_rb[0] = color[0];
 	fmesa->color_rb[1] = color[1];
 	fmesa->depth_rb = depth;
+	fmesa->stencil_rb = stencil;
 
 	fbc &= ~(FFB_FBC_WB_AB | FFB_FBC_RB_MASK);
 	fbc |= FFB_FBC_WB_A | FFB_FBC_RB_A;
@@ -398,6 +516,7 @@ void ffbUpdateDrawBuffer(struct gl_context *ctx)
 		FFB_MAKE_DIRTY(fmesa, FFB_STATE_FBC);
 	}
 
+	ffbUpdateStencil(ctx);
 	ffbUpdateDepthWrites(ctx);
 	ffbDDDepthFunc(ctx, ctx->Depth.Func);
 	ffbCalcViewport(ctx);
@@ -617,8 +736,8 @@ static void ffbDDEnable(struct gl_context *ctx, GLenum cap, GLboolean state)
 		break;
 
 	case GL_STENCIL_TEST:
-		/* The DRI1 driver also used software stencil */
-		FALLBACK( ctx, FFB_BADATTR_STENCIL, state );
+		ffbUpdateStencil(ctx);
+		ffbUpdateDepthWrites(ctx);
 		break;
 
 	case GL_FOG:
@@ -714,6 +833,12 @@ void ffbSyncHardware(ffbContextPtr fmesa)
 		FFB_WRITE(fmesa, MATCHC, fmesa->matchc);
 	if (dirty & FFB_STATE_MAGNC)
 		FFB_WRITE(fmesa, MAGNC, fmesa->magnc);
+	if ((dirty & FFB_STATE_STENCIL) &&
+	    (fmesa->ffbScreen->caps & FFB_CAP_STENCIL)) {
+		FFB_WRITE(fmesa, STENCIL, fmesa->stencil);
+		FFB_WRITE(fmesa, STENCILCTL, fmesa->stencilctl);
+		FFB_WRITE(fmesa, CONSTY, fmesa->consty);
+	}
 
 	if (dirty & FFB_STATE_DCUE) {
 		FFB_WRITE(fmesa, DCSS, fmesa->dcss);
@@ -809,6 +934,9 @@ void ffbDDInitStateFuncs(struct gl_context *ctx)
 	ctx->Driver.BlendFuncSeparate = ffbDDBlendFuncSeparate;
 	ctx->Driver.DepthFunc = ffbDDDepthFunc;
 	ctx->Driver.DepthMask = ffbDDDepthMask;
+	ctx->Driver.StencilFuncSeparate = ffbDDStencilFuncSeparate;
+	ctx->Driver.StencilMaskSeparate = ffbDDStencilMaskSeparate;
+	ctx->Driver.StencilOpSeparate = ffbDDStencilOpSeparate;
 	ctx->Driver.Fogfv = ffbDDFogfv;
 	ctx->Driver.LineStipple = ffbDDLineStipple;
 	ctx->Driver.PolygonStipple = ffbDDPolygonStipple;
@@ -871,6 +999,10 @@ void ffbDDInitContextHwState(struct gl_context *ctx)
 	fmesa->magnab  = 0x00000000;
 	fmesa->matchc  = 0x00000000;
 	fmesa->magnc   = 0x00000000;
+
+	fmesa->stencil = FFB_STENCIL_DEFAULT;
+	fmesa->stencilctl = FFB_STENCILCTL_OFF;
+	fmesa->consty = 0;
 
 	/* Depth cue parameters, all zeros to start. */
 	fmesa->dcss  = 0x00000000;

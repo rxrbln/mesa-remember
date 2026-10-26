@@ -52,7 +52,8 @@ void ffbDDClear(struct gl_context *ctx, GLbitfield mask)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
-	unsigned int fbc, ppc, color = 0, depth = 0, x1, y1, x2, y2;
+	unsigned int fbc, ppc, color = 0, depth = 0, stencil = 0;
+	unsigned int x1, y1, x2, y2;
 	GLbitfield done = 0;
 	GLint cx, cy, cw, ch;
 	GLubyte c[4];
@@ -93,10 +94,18 @@ void ffbDDClear(struct gl_context *ctx, GLbitfield mask)
 		done |= BUFFER_BIT_DEPTH;
 	}
 
-	if (color || depth) {
-		fbc = (color | depth | FFB_FBC_RB_A | FFB_FBC_WE_FORCEON |
-		       FFB_FBC_WM_COMBINED | FFB_FBC_SB_BOTH |
-		       FFB_FBC_XE_OFF | FFB_FBC_YE_OFF |
+	/* Elite3D stencil: the Y bits of the depth view, under YPMASK */
+	if ((mask & BUFFER_BIT_STENCIL) && fmesa->stencil_rb) {
+		if (ctx->Stencil.WriteMask[0] & 0xf)
+			stencil = FFB_FBC_WB_C;
+		done |= BUFFER_BIT_STENCIL;
+	}
+
+	if (color || depth || stencil) {
+		fbc = (color | depth | stencil | FFB_FBC_RB_A |
+		       FFB_FBC_WE_FORCEON | FFB_FBC_WM_COMBINED |
+		       FFB_FBC_SB_BOTH | FFB_FBC_XE_OFF |
+		       (stencil ? FFB_FBC_YE_MASK : FFB_FBC_YE_OFF) |
 		       (color ? FFB_FBC_RGBE_MASK : FFB_FBC_RGBE_OFF) |
 		       (depth ? FFB_FBC_ZE_ON : FFB_FBC_ZE_OFF));
 		ppc = (FFB_PPC_ACE_DISABLE | FFB_PPC_DCE_DISABLE |
@@ -115,7 +124,13 @@ void ffbDDClear(struct gl_context *ctx, GLbitfield mask)
 		y2 = fmesa->draw_y + (GLint) fb->Height - cy;
 
 		if ((GLint) x2 > (GLint) x1 && (GLint) y2 > (GLint) y1) {
-			ffbPrimBegin(fmesa, 16);
+			ffbPrimBegin(fmesa, 21);
+			if (stencil) {
+				FFB_WRITE(fmesa, STENCIL, FFB_STENCIL_DEFAULT);
+				FFB_WRITE(fmesa, STENCILCTL, FFB_STENCILCTL_REPLACE);
+				FFB_WRITE(fmesa, CONSTY, ctx->Stencil.Clear & 0xf);
+				FFB_WRITE(fmesa, YPMASK, ctx->Stencil.WriteMask[0] & 0xf);
+			}
 			FFB_WRITE(fmesa, FBC, fbc);
 			FFB_WRITE(fmesa, PPC, ppc);
 			FFB_WRITE(fmesa, XCLIP, FFB_XCLIP_TEST_ALWAYS);
@@ -139,18 +154,22 @@ void ffbDDClear(struct gl_context *ctx, GLbitfield mask)
 			FFB_WRITE(fmesa, BH, y2 - y1);
 			FFB_WRITE(fmesa, BW, x2 - x1);
 			ffb_clear_known(fmesa, fb, color, depth,
+					stencil && (ctx->Stencil.WriteMask[0] & 0xf) == 0xf,
 					cx == 0 && cy == 0 && cw == (GLint) fb->Width &&
 					ch == (GLint) fb->Height,
 					(c[0] << 0) | (c[1] << 8) | (c[2] << 16),
 					(Z_FROM_MESA(ctx->Depth.Clear * 4294967295.0) &
-					 0x0fffffff) << 4);
+					 0x0fffffff) << 4,
+					ctx->Stencil.Clear & 0xf);
 
 			/* Restore the rendering state */
 			FFB_MAKE_DIRTY(fmesa, FFB_STATE_FBC | FFB_STATE_PPC |
 				       FFB_STATE_XCLIP | FFB_STATE_CMP |
 				       FFB_STATE_ROP | FFB_STATE_PMASK |
 				       FFB_STATE_ZPMASK | FFB_STATE_CLIP |
-				       FFB_STATE_DRAWOP);
+				       FFB_STATE_DRAWOP |
+				       (stencil ? FFB_STATE_STENCIL |
+						  FFB_STATE_YPMASK : 0));
 		}
 
 		if (_mesa_is_front_buffer_drawing(fb))

@@ -57,15 +57,22 @@ ffb_cmp_mask(const struct ffb_renderbuffer *frb)
    return frb->base.Base.Format == MESA_FORMAT_Z_UNORM32 ? ~0u : 0x00ffffffu;
 }
 
-/* Plane C words carry Z in bits 0-27, Mesa uses 32 bit Z */
+/* Plane C words carry Z in bits 0-27 and Y in 28-31, Mesa uses 32 bit Z */
 static void
-ffb_from_hw(const struct ffb_renderbuffer *frb, uint32_t *p, size_t n)
+ffb_from_hw(const struct ffb_renderbuffer *frb, const uint32_t *src,
+            uint8_t *dst, size_t n)
 {
+   uint32_t *d = (uint32_t *) dst;
    size_t i;
 
-   if (frb->base.Base.Format == MESA_FORMAT_Z_UNORM32)
+   if (frb->cpp == 1)
       for (i = 0; i < n; i++)
-         p[i] = (p[i] & 0x0fffffff) << 4;
+         dst[i] = src[i] >> 28;
+   else if (frb->base.Base.Format == MESA_FORMAT_Z_UNORM32)
+      for (i = 0; i < n; i++)
+         d[i] = (src[i] & 0x0fffffff) << 4;
+   else if (d != src)
+      memcpy(d, src, n * 4);
 }
 
 static void
@@ -86,8 +93,8 @@ ffb_free_shadow(struct ffb_renderbuffer *frb)
  */
 void
 ffb_clear_known(ffbContextPtr fmesa, struct gl_framebuffer *fb,
-                unsigned color_wb, unsigned depth_wb, bool whole,
-                uint32_t color, uint32_t depth)
+                unsigned color_wb, unsigned depth_wb, bool stencil,
+                bool whole, uint32_t color, uint32_t depth, uint8_t sval)
 {
    const struct gl_renderbuffer *back = fb->Attachment[BUFFER_BACK_LEFT].Renderbuffer;
    unsigned i;
@@ -107,6 +114,11 @@ ffb_clear_known(ffbContextPtr fmesa, struct gl_framebuffer *fb,
       fmesa->depth_rb->clear_gen = fmesa->hw_gen;
       fmesa->depth_rb->clear_value = depth;
    }
+   if (fmesa->stencil_rb && stencil) {
+      fmesa->stencil_rb->clear_known = whole;
+      fmesa->stencil_rb->clear_gen = fmesa->hw_gen;
+      fmesa->stencil_rb->clear_value = sval;
+   }
 }
 
 static bool
@@ -116,10 +128,15 @@ ffb_contents_known(const ffbContextPtr fmesa, const struct ffb_renderbuffer *frb
 }
 
 static void
-ffb_fill(uint32_t *p, size_t n, uint32_t v)
+ffb_fill(const struct ffb_renderbuffer *frb, uint8_t *dst, size_t n, uint32_t v)
 {
+   uint32_t *p = (uint32_t *) dst;
    size_t i;
 
+   if (frb->cpp == 1) {
+      memset(dst, v, n);
+      return;
+   }
    for (i = 0; i < n; i++)
       p[i] = v;
 }
@@ -128,7 +145,7 @@ ffb_fill(uint32_t *p, size_t n, uint32_t v)
 static void
 ffb_writeback(struct ffb_renderbuffer *frb)
 {
-   const unsigned w = frb->shadow_w, h = frb->shadow_h;
+   const unsigned w = frb->shadow_w, h = frb->shadow_h, cpp = frb->cpp;
    const uint32_t mask = ffb_cmp_mask(frb);
    const bool depth = frb->base.Base.Format == MESA_FORMAT_Z_UNORM32;
    unsigned x0 = w, x1 = 0, y0 = h, y1 = 0, x, y;
@@ -138,15 +155,28 @@ ffb_writeback(struct ffb_renderbuffer *frb)
    frb->shadow_dirty = false;
 
    for (y = 0; y < h; y++) {
-      const uint32_t *s = frb->shadow + (size_t) y * w;
-      const uint32_t *o = frb->orig + (size_t) y * w;
+      const uint8_t *sr = frb->shadow + (size_t) y * w * cpp;
+      const uint8_t *or = frb->orig + (size_t) y * w * cpp;
 
-      for (x = 0; x < w; x++) {
-         if ((s[x] ^ o[x]) & mask) {
-            if (x < x0) x0 = x;
-            if (x > x1) x1 = x;
-            if (y < y0) y0 = y;
-            y1 = y;
+      if (cpp == 1) {
+         for (x = 0; x < w; x++) {
+            if (sr[x] != or[x]) {
+               if (x < x0) x0 = x;
+               if (x > x1) x1 = x;
+               if (y < y0) y0 = y;
+               y1 = y;
+            }
+         }
+      } else {
+         const uint32_t *s = (const uint32_t *) sr, *o = (const uint32_t *) or;
+
+         for (x = 0; x < w; x++) {
+            if ((s[x] ^ o[x]) & mask) {
+               if (x < x0) x0 = x;
+               if (x > x1) x1 = x;
+               if (y < y0) y0 = y;
+               y1 = y;
+            }
          }
       }
    }
@@ -154,26 +184,30 @@ ffb_writeback(struct ffb_renderbuffer *frb)
       return;
    frb->clear_known = false;
 
-   if (depth) {
+   if (depth || cpp == 1) {
       const unsigned bw = x1 - x0 + 1, bh = y1 - y0 + 1;
       uint32_t *raw = malloc((size_t) bw * bh * sizeof(uint32_t));
 
       if (!raw)
          return;
-      for (y = 0; y < bh; y++)
+      for (y = 0; y < bh; y++) {
+         const uint8_t *row = frb->shadow + ((size_t) (y0 + y) * w + x0) * cpp;
+
          for (x = 0; x < bw; x++)
-            raw[(size_t) y * bw + x] =
-               frb->shadow[(size_t) (y0 + y) * w + x0 + x] >> 4;
-      ffb_bo_pixels(frb->bo, FFB_PIXELS_WRITE, x0, y0, bw, bh, raw, bw * 4);
+            raw[(size_t) y * bw + x] = cpp == 1 ? (uint32_t) row[x] << 28 :
+                                       ((const uint32_t *) row)[x] >> 4;
+      }
+      ffb_bo_pixels(frb->bo, FFB_PIXELS_WRITE, cpp == 1 ? FFB_PIXELS_STENCIL : 0,
+                    x0, y0, bw, bh, raw, bw * 4);
       free(raw);
    } else {
-      ffb_bo_pixels(frb->bo, FFB_PIXELS_WRITE, x0, y0, x1 - x0 + 1,
-                    y1 - y0 + 1, frb->shadow + (size_t) y0 * w + x0, w * 4);
+      ffb_bo_pixels(frb->bo, FFB_PIXELS_WRITE, 0, x0, y0, x1 - x0 + 1,
+                    y1 - y0 + 1, frb->shadow + ((size_t) y0 * w + x0) * 4, w * 4);
    }
 
    for (y = y0; y <= y1; y++)
-      memcpy(frb->orig + (size_t) y * w, frb->shadow + (size_t) y * w,
-             w * sizeof(uint32_t));
+      memcpy(frb->orig + (size_t) y * w * cpp, frb->shadow + (size_t) y * w * cpp,
+             (size_t) w * cpp);
 }
 
 static void
@@ -217,19 +251,35 @@ ffb_create_renderbuffer(mesa_format format, __DRIdrawable *dPriv)
    rb->AllocStorage = ffbAllocWindowStorage;
 
    frb->dPriv = dPriv;
+   frb->cpp = _mesa_get_format_bytes(format);
    return frb;
 }
 
+/* Read a rectangle into dst, stride in pixels */
 static bool
 ffb_read(struct ffb_renderbuffer *frb, unsigned x, unsigned y, unsigned w,
-         unsigned h, uint32_t *dst, unsigned stride)
+         unsigned h, uint8_t *dst, unsigned stride)
 {
-   unsigned row;
+   uint32_t *raw = (uint32_t *) dst;
+   unsigned row, rstride = stride;
 
-   if (ffb_bo_pixels(frb->bo, FFB_PIXELS_READ, x, y, w, h, dst, stride * 4))
+   /* Y bytes are extracted from whole plane C words */
+   if (frb->cpp == 1) {
+      raw = malloc((size_t) w * h * sizeof(uint32_t));
+      if (!raw)
+         return false;
+      rstride = w;
+   }
+   if (ffb_bo_pixels(frb->bo, FFB_PIXELS_READ, 0, x, y, w, h, raw, rstride * 4)) {
+      if (raw != (uint32_t *) dst)
+         free(raw);
       return false;
+   }
    for (row = 0; row < h; row++)
-      ffb_from_hw(frb, dst + (size_t) row * stride, w);
+      ffb_from_hw(frb, raw + (size_t) row * rstride,
+                  dst + (size_t) row * stride * frb->cpp, w);
+   if (raw != (uint32_t *) dst)
+      free(raw);
    return true;
 }
 
@@ -241,7 +291,7 @@ ffbMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
 {
    ffbContextPtr fmesa = FFB_CONTEXT(ctx);
    struct ffb_renderbuffer *frb = ffb_renderbuffer(rb);
-   const unsigned W = rb->Width, H = rb->Height;
+   const unsigned W = rb->Width, H = rb->Height, cpp = frb->cpp;
    GLubyte *map;
 
    if (rb->ClassID != FFB_RB_CLASS) {
@@ -263,14 +313,14 @@ ffbMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
       if (frb->shadow && (frb->shadow_w != W || frb->shadow_h != H))
          ffb_free_shadow(frb);
       if (!frb->shadow) {
-         frb->shadow = calloc((size_t) W * H, sizeof(uint32_t));
+         frb->shadow = calloc((size_t) W * H, cpp);
          if (!frb->shadow)
             return;
          frb->shadow_w = W;
          frb->shadow_h = H;
       }
-      *out_map = (GLubyte *) (frb->shadow + (size_t) (H - 1 - y) * W + x);
-      *out_stride = -(GLint) (W * sizeof(uint32_t));
+      *out_map = frb->shadow + ((size_t) (H - 1 - y) * W + x) * cpp;
+      *out_stride = -(GLint) (W * cpp);
       return;
    }
 
@@ -289,28 +339,28 @@ ffbMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
    if (!frb->shadow && !(mode & GL_MAP_WRITE_BIT) &&
        (uint64_t) w * h * 2 < (uint64_t) W * H) {
       free(frb->tmp);
-      frb->tmp = malloc((size_t) w * h * sizeof(uint32_t));
+      frb->tmp = malloc((size_t) w * h * cpp);
       if (frb->tmp && ffb_contents_known(fmesa, frb))
-         ffb_fill(frb->tmp, (size_t) w * h, frb->clear_value);
+         ffb_fill(frb, frb->tmp, (size_t) w * h, frb->clear_value);
       else if (!frb->tmp || !ffb_read(frb, x, H - y - h, w, h, frb->tmp, w))
          return;
-      *out_map = (GLubyte *) (frb->tmp + (size_t) (h - 1) * w);
-      *out_stride = -(GLint) (w * sizeof(uint32_t));
+      *out_map = frb->tmp + (size_t) (h - 1) * w * cpp;
+      *out_stride = -(GLint) (w * cpp);
       return;
    }
 
    if (!frb->shadow) {
-      frb->shadow = malloc((size_t) W * H * sizeof(uint32_t));
-      frb->orig = malloc((size_t) W * H * sizeof(uint32_t));
+      frb->shadow = malloc((size_t) W * H * cpp);
+      frb->orig = malloc((size_t) W * H * cpp);
       /* a cleared buffer is not read back */
       if (frb->shadow && frb->orig && ffb_contents_known(fmesa, frb)) {
-         ffb_fill(frb->orig, (size_t) W * H, frb->clear_value);
+         ffb_fill(frb, frb->orig, (size_t) W * H, frb->clear_value);
       } else if (!frb->shadow || !frb->orig ||
                  !ffb_read(frb, 0, 0, W, H, frb->orig, W)) {
          ffb_free_shadow(frb);
          return;
       }
-      memcpy(frb->shadow, frb->orig, (size_t) W * H * sizeof(uint32_t));
+      memcpy(frb->shadow, frb->orig, (size_t) W * H * cpp);
       frb->shadow_w = W;
       frb->shadow_h = H;
       fmesa->have_shadows = GL_TRUE;
@@ -320,9 +370,9 @@ ffbMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
       frb->shadow_dirty = true;
 
    /* Window system buffers are stored top to bottom */
-   map = (GLubyte *) (frb->shadow + (size_t) (H - 1 - y) * W + x);
+   map = frb->shadow + ((size_t) (H - 1 - y) * W + x) * cpp;
    *out_map = map;
-   *out_stride = -(GLint) (W * sizeof(uint32_t));
+   *out_stride = -(GLint) (W * cpp);
 }
 
 static void
@@ -344,7 +394,7 @@ void
 ffbFlushShadows(ffbContextPtr fmesa, struct gl_framebuffer *fb)
 {
    static const gl_buffer_index idx[] = {
-      BUFFER_FRONT_LEFT, BUFFER_BACK_LEFT, BUFFER_DEPTH
+      BUFFER_FRONT_LEFT, BUFFER_BACK_LEFT, BUFFER_DEPTH, BUFFER_STENCIL
    };
    unsigned i;
 

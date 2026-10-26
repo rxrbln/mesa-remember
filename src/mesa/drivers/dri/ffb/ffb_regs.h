@@ -191,6 +191,19 @@
 #define FFB_ROP_NNEW_OR_NOLD	0x8e
 #define FFB_ROP_ONES		0x8f
 
+/* Elite3D stencil, 4-bit Y of plane C: fail, zfail, zpass op nibbles and
+ * the function (XCLIP test codes) in STENCILCTL
+ */
+#define FFB_STENCILCTL_OFF	0x11100000	/* keep, always */
+#define FFB_STENCILCTL_REPLACE	0x33300000
+#define FFB_STENCIL_OP_ZERO	0x0
+#define FFB_STENCIL_OP_KEEP	0x1
+#define FFB_STENCIL_OP_INVERT	0x2
+#define FFB_STENCIL_OP_REPLACE	0x3
+#define FFB_STENCIL_OP_INCR	0x4
+#define FFB_STENCIL_OP_DECR	0x5
+#define FFB_STENCIL_DEFAULT	0xf0000000	/* value mask in bits 23:20 */
+
 /* FB Compare */
 #define FFB_CMP_MATCHC_MASK	0x8f000000
 #define FFB_CMP_MAGNC_MASK	0x00870000

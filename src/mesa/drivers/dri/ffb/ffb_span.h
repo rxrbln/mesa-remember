@@ -39,12 +39,13 @@ struct ffb_renderbuffer {
    struct ffb_bo *bo;
    __DRIdrawable *dPriv;
 
-   uint32_t *shadow;		/* rows top to bottom, Mesa format */
-   uint32_t *orig;		/* as read, to find the changes */
+   uint8_t *shadow;		/* rows top to bottom, Mesa format */
+   uint8_t *orig;		/* as read, to find the changes */
    unsigned shadow_w, shadow_h;
    bool shadow_dirty;
+   unsigned cpp;		/* 4, 1 for the stencil (Y) of plane C */
 
-   uint32_t *tmp;		/* partial read only mapping */
+   uint8_t *tmp;		/* partial read only mapping */
 
    /* Contents known from a whole buffer clear while hw_gen is clear_gen */
    bool clear_known;
@@ -66,8 +67,9 @@ struct ffb_renderbuffer *ffb_create_renderbuffer(mesa_format format,
                                                  __DRIdrawable *dPriv);
 void ffbFlushShadows(struct ffb_context_t *fmesa, struct gl_framebuffer *fb);
 void ffb_clear_known(struct ffb_context_t *fmesa, struct gl_framebuffer *fb,
-                     unsigned color_wb, unsigned depth_wb, bool whole,
-                     uint32_t color, uint32_t depth);
+                     unsigned color_wb, unsigned depth_wb, bool stencil,
+                     bool whole, uint32_t color, uint32_t depth,
+                     uint8_t sval);
 void ffbSyncSoftware(struct ffb_context_t *fmesa);
 void ffbInitRenderbufferFuncs(struct dd_function_table *functions);
 void ffbDDInitSpanFuncs(struct gl_context *ctx);

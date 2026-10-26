@@ -68,6 +68,7 @@ struct ffb_framebuffer {
 	struct gl_framebuffer base;
 	struct ffb_renderbuffer *color_rb[2];	/* front, back */
 	struct ffb_renderbuffer *depth_rb;
+	struct ffb_renderbuffer *stencil_rb;	/* Y of the depth view */
 };
 
 static int
@@ -92,20 +93,24 @@ ffbFillInModes(const ffbScreenPrivate *ffbScreen)
 	static const GLenum back_buffer_modes[] = {
 		__DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
 	};
-	/* Z is 28 bits in plane C, used as 32 bit by Mesa.  Stencil
-	 * and boards without Z buffer are handled in software.
+	/* Z is 28 bits in plane C, used as 32 bit by Mesa.  The Elite3D
+	 * has 4 stencil bits on top, otherwise stencil and boards without
+	 * Z buffer are handled in software.
 	 */
 	static const uint8_t depth_hw[] = { 0, 32, 32 };
 	static const uint8_t depth_sw[] = { 0, 24, 24 };
-	static const uint8_t stencil[] = { 0, 0, 8 };
+	static const uint8_t stencil_sw[] = { 0, 0, 8 };
+	static const uint8_t stencil_hw[] = { 0, 0, 4 };
 	uint8_t msaa_samples_array[1] = { 0 };
 	__DRIconfig **configs;
 	const bool z = ffbScreen->caps & FFB_CAP_Z_BUFFER;
 	const bool db = ffbScreen->caps & FFB_CAP_DOUBLE_BUFFER;
+	const bool hws = z && (ffbScreen->caps & FFB_CAP_STENCIL);
 
 	configs = driCreateConfigs(MESA_FORMAT_R8G8B8X8_UNORM,
-				   z ? depth_hw : depth_sw, stencil,
-				   ARRAY_SIZE(stencil),
+				   z ? depth_hw : depth_sw,
+				   hws ? stencil_hw : stencil_sw,
+				   ARRAY_SIZE(stencil_sw),
 				   back_buffer_modes,
 				   db ? ARRAY_SIZE(back_buffer_modes) : 1,
 				   msaa_samples_array,
@@ -460,6 +465,8 @@ ffbCreateBuffer(__DRIscreen *driScrnPriv,
 	ffbScreenPrivate *ffbScreen = driScrnPriv->driverPrivate;
 	const GLboolean hwDepth = mesaVis->depthBits > 0 &&
 				  (ffbScreen->caps & FFB_CAP_Z_BUFFER);
+	const GLboolean hwStencil = hwDepth && mesaVis->stencilBits > 0 &&
+				    (ffbScreen->caps & FFB_CAP_STENCIL);
 	struct ffb_framebuffer *ffb;
 
 	/* Rendering is limited to window IDs, pixmaps have none */
@@ -492,10 +499,17 @@ ffbCreateBuffer(__DRIscreen *driScrnPriv,
 					&ffb->depth_rb->base.Base);
 	}
 
+	if (hwStencil) {
+		ffb->stencil_rb = ffb_create_renderbuffer(MESA_FORMAT_S_UINT8,
+							  driDrawPriv);
+		_mesa_attach_and_own_rb(&ffb->base, BUFFER_STENCIL,
+					&ffb->stencil_rb->base.Base);
+	}
+
 	_swrast_add_soft_renderbuffers(&ffb->base,
 				       GL_FALSE, /* color */
 				       mesaVis->depthBits > 0 && !hwDepth,
-				       mesaVis->stencilBits > 0,
+				       mesaVis->stencilBits > 0 && !hwStencil,
 				       mesaVis->accumRedBits > 0,
 				       GL_FALSE /* alpha */);
 
@@ -610,6 +624,10 @@ ffb_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
 		ffb_attach_view(ffbScreen, rb, buffers[i].name);
 		if (rb->bo && !pos)
 			pos = rb;
+		/* The stencil is the Y part of the depth view */
+		if (rb == ffb->depth_rb && ffb->stencil_rb)
+			ffb_attach_view(ffbScreen, ffb->stencil_rb,
+					buffers[i].name);
 	}
 
 	if (pos) {
