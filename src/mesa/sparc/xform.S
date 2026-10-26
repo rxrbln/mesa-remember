@@ -1390,3 +1390,7 @@ _mesa_sparc_transform_points4_perspective:
 2:
 	ba	__set_v4f_4
 	 nop
+
+#if defined (__ELF__) && defined (__linux__)
+	.section .note.GNU-stack,"",%progbits
+#endif

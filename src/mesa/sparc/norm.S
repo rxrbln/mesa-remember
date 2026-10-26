@@ -603,3 +603,7 @@ _mesa_sparc_rescale_normals:
 
 7:	retl
 	 nop
+
+#if defined (__ELF__) && defined (__linux__)
+	.section .note.GNU-stack,"",%progbits
+#endif

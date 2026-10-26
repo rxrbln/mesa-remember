@@ -218,3 +218,7 @@ _mesa_sparc_cliptest_points4_np:
 1:	stb		%g3, [%i4]		! LSU	Group
 	ret					! CTI	Group
 	 restore	%i1, 0x0, %o0
+
+#if defined (__ELF__) && defined (__linux__)
+	.section .note.GNU-stack,"",%progbits
+#endif
