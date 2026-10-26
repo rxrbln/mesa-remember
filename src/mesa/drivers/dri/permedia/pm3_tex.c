@@ -26,13 +26,16 @@
  * \file pm3_tex.c
  * Permedia 3 texture state.
  *
- * Unit 0 samples the levels from slot 0 on with the hardware's mipmapping;
- * texture coordinates are s/w, t/w in map units (1.0 the map width).  The
+ * Unit 0 samples one level, chosen per primitive from its level of detail
+ * on the CPU as on the Permedia 2 (the hardware's level selection did not
+ * pick the expected levels, tools/pm3-drm-test 15); texture coordinates
+ * are s/w, t/w in map units (1.0 the map width).  The
  * texture environment runs on the composite unit as the 3Dlabs OpenGL
  * driver programs it, TextureApplicationMode passes its result through.
  * Unit 1 stays disabled: the caches of the two units are not combined.
  */
 
+#include <math.h>
 #include <string.h>
 
 #include "main/glheader.h"
@@ -178,10 +181,8 @@ pm3UpdateTexture(pm2ContextPtr pm2, pm2TexObj *t)
 {
    struct gl_context *ctx = &pm2->glCtx;
    const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, 0);
-   const GLuint wl = t->level[0].width_log2, hl = t->level[0].height_log2;
    const GLboolean is2d = t->base.Target != GL_TEXTURE_1D;
-   GLuint color, alpha, sw, tw, min;
-   GLboolean mipmap;
+   GLuint color, alpha, sw, tw;
 
    if (!pm3_tex_env(ctx, t, &color, &alpha)) {
       FALLBACK(pm2, PM2_FALLBACK_TEXENV, GL_TRUE);
@@ -190,37 +191,51 @@ pm3UpdateTexture(pm2ContextPtr pm2, pm2TexObj *t)
 
    sw = pm3_tex_wrap(samp->Attrib.WrapS);
    tw = pm3_tex_wrap(samp->Attrib.WrapT);
-   min = pm3_tex_min_filter(samp->Attrib.MinFilter);
-   mipmap = min >= 2;
-   if (mipmap && t->num_levels == 1)
-      min = (min - 2) >> 1;	/* the level's nearest or linear filter */
+
+   pm2->tex_min_linear = samp->Attrib.MinFilter == GL_LINEAR ||
+                         samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_NEAREST ||
+                         samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_LINEAR;
+   pm2->tex_mag_linear = samp->Attrib.MagFilter == GL_LINEAR;
+   pm2->tex_mipmap = pm3_tex_min_filter(samp->Attrib.MinFilter) >= 2 &&
+                     t->num_levels > 1;
+   pm2->tex_min_lod = samp->Attrib.MinLod;
+   pm2->tex_max_lod = samp->Attrib.MaxLod;
+   pm2->tex_lod_bias = samp->Attrib.LodBias + ctx->Texture.Unit[0].LodBias;
+   pm2->tex_lod = pm2->tex_mipmap || pm2->tex_min_linear != pm2->tex_mag_linear;
+   /* one level per primitive approximates the blend of two (GL 1.2 3.8.8) */
+   if (pm2->tex_mipmap &&
+       (samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_LINEAR ||
+        samp->Attrib.MinFilter == GL_NEAREST_MIPMAP_LINEAR) &&
+       (samp->Attrib.MinLod != floorf(samp->Attrib.MinLod) ||
+        samp->Attrib.MaxLod != floorf(samp->Attrib.MaxLod)))
+      FALLBACK(pm2, PM2_FALLBACK_TEXLOD, GL_TRUE);
+   pm2->tex_level0_w = 1u << t->level[0].width_log2;
+   pm2->tex_level0_h = 1u << t->level[0].height_log2;
+   if (!pm2->tex_lod) {
+      pm2->tex_want_level = 0;
+      pm2->tex_want_bilinear = pm2->tex_mag_linear;
+   } else if (pm2->tex_want_level >= (GLint) t->num_levels) {
+      pm2->tex_want_level = 0;
+   }
 
    pm2->tex_enabled = GL_TRUE;
-   pm2->tex_lod = GL_FALSE;
    pm2->tex_repeat_s = samp->Attrib.WrapS == GL_REPEAT;
    pm2->tex_repeat_t = samp->Attrib.WrapT == GL_REPEAT;
    pm2->tex_scale_s = pm2->tex_scale_t = 1.0f;
 
+   /* the level sizes and filter follow at emission */
    pm2->hw.texture_address_mode = PM3_TCM_ENABLE |
       ((sw == 3 ? 0 : sw) << PM3_TCM_SWRAP_SHIFT) |
       ((tw == 3 ? 0 : tw) << PM3_TCM_TWRAP_SHIFT) | PM3_TCM_DEFAULT5 |
-      (min >= 2 || (min & 1) != samp->Attrib.MagFilter - GL_NEAREST ? PM3_TCM_LOD : 0) |
-      (wl << PM3_TCM_WIDTH_SHIFT) | (hl << PM3_TCM_HEIGHT_SHIFT) |
       (is2d ? PM3_TCM_2D : 0) | PM3_TCM_UNIT1_REPEAT;
    pm2->hw.texture_index_mode = PM3_TIM_ENABLE |
-      (wl << PM3_TIM_WIDTH_SHIFT) | (hl << PM3_TIM_HEIGHT_SHIFT) |
       (sw << PM3_TIM_SWRAP_SHIFT) | (tw << PM3_TIM_TWRAP_SHIFT) |
-      (is2d ? PM3_TIM_2D : 0) |
-      (samp->Attrib.MagFilter == GL_LINEAR ? PM3_TIM_MAG_LINEAR : 0) |
-      (min << PM3_TIM_MIN_SHIFT) |
-      ((pm2->hw.texture_address_mode & PM3_TCM_LOD) ? PM3_TIM_LOD : 0) |
-      PM3_TIM_DEFAULT21;
+      (is2d ? PM3_TIM_2D : 0) | PM3_TIM_DEFAULT21;
    pm2->hw.texture_data_format = PM3_TFM_ENABLE |
       (t->hw_format << PM3_TFM_FORMAT0_SHIFT) | PM3_TFM_ORDER0 |
       (t->hw_format << PM3_TFM_FORMAT1_SHIFT) | PM3_TFM_ORDER1;
    pm2->hw.texture_color_mode = color;
    pm2->hw.texture_alpha_mode = alpha;
-   pm2->tex_want_level = 0;
    return GL_TRUE;
 }
 
@@ -235,8 +250,11 @@ pm3EmitTexture(pm2ContextPtr pm2)
    const struct pm2_hw_state *hw = &pm2->hw;
    pm2TexObj *t = pm2->tex;
    GLboolean on = pm2->tex_enabled && t && t->bo;
+   const struct pm2_tex_level *l = on ? &t->level[pm2->tex_want_level] : NULL;
+   const GLuint size = on ? (l->height_log2 << 4) | l->width_log2 : 0;
+   const GLuint filter = on && pm2->tex_want_bilinear ?
+                         PM3_TIM_MAG_LINEAR | (1 << PM3_TIM_MIN_SHIFT) : 0;
    uint32_t *p;
-   GLuint i;
    int bi = -1;
 
    pkt = (struct drm_glint_pkt_pm3_texture *)
@@ -250,22 +268,22 @@ pm3EmitTexture(pm2ContextPtr pm2)
    pkt->bo = on ? (uint32_t) bi : GLINT_NO_BO;
    if (on) {
       pkt->read_mode = PM3_TRM_ENABLE |
-                       (t->level[0].width_log2 << PM3_TRM_WIDTH_SHIFT) |
-                       (t->level[0].height_log2 << PM3_TRM_HEIGHT_SHIFT) |
-                       (t->texel_size << PM3_TRM_TEXELSIZE_SHIFT) |
-                       ((t->num_levels - 1) << PM3_TRM_MAXLEVEL_SHIFT);
-      for (i = 0; i < t->num_levels; i++) {
-         pkt->offset[i] = t->level[i].offset;
-         pkt->map_width[i] = t->level[i].pitch;
-      }
+                       (l->width_log2 << PM3_TRM_WIDTH_SHIFT) |
+                       (l->height_log2 << PM3_TRM_HEIGHT_SHIFT) |
+                       (t->texel_size << PM3_TRM_TEXELSIZE_SHIFT);
+      pkt->offset[0] = l->offset;
+      pkt->map_width[0] = l->pitch;
    }
-   pm2->tex_level = on ? 0 : -1;
+   pm2->tex_level = on ? pm2->tex_want_level : -1;
+   pm2->tex_bilinear = pm2->tex_want_bilinear;
 
    p = pm2_cmdbuf_regs_begin(&pm2->cmdbuf, 2 * 10);
    if (!p)
       return;
-   p = pm2_out(p, PM3_TEXTURECOORDMODE, on ? hw->texture_address_mode : 0);
-   p = pm2_out(p, PM3_TEXTUREINDEXMODE0, on ? hw->texture_index_mode : 0);
+   p = pm2_out(p, PM3_TEXTURECOORDMODE, on ? hw->texture_address_mode |
+                                            size << PM3_TCM_WIDTH_SHIFT : 0);
+   p = pm2_out(p, PM3_TEXTUREINDEXMODE0, on ? hw->texture_index_mode | filter |
+                                            size << PM3_TIM_WIDTH_SHIFT : 0);
    p = pm2_out(p, PM3_TEXTUREINDEXMODE1, 0);
    p = pm2_out(p, PM3_TEXTUREFILTERMODE, on ? hw->texture_data_format : 0);
    p = pm2_out(p, PM3_TEXTURECOMPOSITEMODE, on ? 1 : 0);

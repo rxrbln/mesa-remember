@@ -328,7 +328,7 @@ pm2CreateBuffer(__DRIscreen *driScrnPriv, __DRIdrawable *driDrawPriv,
 
    if (mesaVis->depthBits == 24) {
       /* Permedia 3: one buffer holds both, swrast reads it directly */
-      pfb->depth_rb = pm2_create_renderbuffer(MESA_FORMAT_S8_UINT_Z24_UNORM,
+      pfb->depth_rb = pm2_create_renderbuffer(MESA_FORMAT_Z24_UNORM_S8_UINT,
                                               driDrawPriv);
       pfb->depth_rb->z24s8 = GL_TRUE;
       _mesa_attach_and_own_rb(&pfb->base, BUFFER_DEPTH,

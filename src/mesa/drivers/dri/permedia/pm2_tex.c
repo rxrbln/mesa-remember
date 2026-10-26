@@ -165,7 +165,11 @@ pm2_choose_format(struct gl_context *ctx, GLenum target,
    }
 }
 
-/* The Permedia 3 has no 565 texels (Windows driver formats): 5551, alpha 1 */
+/*
+ * Permedia 3: 32 bit color texels, the 16 bit 5551 and 4444 codes of the
+ * Windows driver sample wrong colors (texture-packed-formats) and no 565
+ * code is known
+ */
 static mesa_format
 pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
                        GLint internalFormat, GLenum srcFormat, GLenum srcType)
@@ -173,8 +177,17 @@ pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
    const mesa_format f = pm2_choose_format(ctx, target, internalFormat,
                                            srcFormat, srcType);
 
-   if (PM2_CONTEXT(ctx)->pm3 && f == MESA_FORMAT_B5G6R5_UNORM)
-      return MESA_FORMAT_B5G5R5A1_UNORM;
+   if (PM2_CONTEXT(ctx)->pm3) {
+      switch (f) {
+      case MESA_FORMAT_B5G6R5_UNORM:
+         return MESA_FORMAT_B8G8R8X8_UNORM;
+      case MESA_FORMAT_B5G5R5A1_UNORM:
+      case MESA_FORMAT_B4G4R4A4_UNORM:
+         return MESA_FORMAT_B8G8R8A8_UNORM;
+      default:
+         break;
+      }
+   }
    return f;
 }
 
@@ -534,7 +547,8 @@ pm2UpdateTexture(pm2ContextPtr pm2)
    if (pm2->pm3) {
       if (!pm3UpdateTexture(pm2, t))
          return GL_FALSE;
-      if (t->bo != old_bo || pm2->tex_level < 0)
+      if (t->bo != old_bo || pm2->tex_want_level != pm2->tex_level ||
+          pm2->tex_want_bilinear != pm2->tex_bilinear)
          pm2->dirty |= PM2_UPLOAD_TEX;
       return GL_TRUE;
    }
@@ -605,6 +619,11 @@ pm2EmitTexture(pm2ContextPtr pm2)
    pm2TexObj *t = pm2->tex;
    const struct pm2_tex_level *l;
    int bi;
+
+   if (pm2->pm3) {
+      pm3EmitTexture(pm2);
+      return;
+   }
 
    pkt = (struct drm_glint_pkt_pm2_texture *)
          pm2_cmdbuf_packet(&pm2->cmdbuf, GLINT_PKT_PM2_TEXTURE,

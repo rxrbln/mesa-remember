@@ -365,7 +365,8 @@ pm3Clear(struct gl_context *ctx, GLbitfield mask, GLbitfield softwareMask)
    }
 
    /* whole local buffer pixels replaced: a block fill */
-   if (depth && (!drb->z24s8 || stencil)) {
+   if (depth && (!drb->z24s8 ||
+                 (stencil && (ctx->Stencil.WriteMask[0] & 0xff) == 0xff))) {
       GLuint v;
 
       if (drb->z24s8)

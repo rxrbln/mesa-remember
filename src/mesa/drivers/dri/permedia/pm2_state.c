@@ -365,6 +365,7 @@ pm3_update_lb(pm2ContextPtr pm2)
    pm2->hw.stencil_mode = 0;
    pm2->hw.stencil_data = 0;
    pm2->depth_enabled = GL_FALSE;
+   FALLBACK(pm2, PM2_FALLBACK_STENCIL, GL_FALSE);
 
    if (!drb)
       return;
@@ -380,6 +381,15 @@ pm3_update_lb(pm2ContextPtr pm2)
    if (depth_test)
       pm2->hw.depth_mode = PM2_DM_ENABLE | (ctx->Depth.Mask ? PM2_DM_WRITE : 0) |
                            ((ctx->Depth.Func - GL_NEVER) << PM2_DM_FUNC_SHIFT);
+
+   /* the wrapping operations have no known Permedia 3 encoding */
+   FALLBACK(pm2, PM2_FALLBACK_STENCIL, stencil_test &&
+            (ctx->Stencil.ZPassFunc[0] == GL_INCR_WRAP ||
+             ctx->Stencil.ZPassFunc[0] == GL_DECR_WRAP ||
+             ctx->Stencil.ZFailFunc[0] == GL_INCR_WRAP ||
+             ctx->Stencil.ZFailFunc[0] == GL_DECR_WRAP ||
+             ctx->Stencil.FailFunc[0] == GL_INCR_WRAP ||
+             ctx->Stencil.FailFunc[0] == GL_DECR_WRAP));
 
    /* needs hw test: 8 bit stencil fields as on the GLINT MX */
    if (stencil_test) {
@@ -507,7 +517,6 @@ pm2_update_shade(pm2ContextPtr pm2)
                         PM2_DELTA_DIAMONDEXIT | PM2_DELTA_CLAMP |
                         (pm2->tex_enabled ? PM2_DELTA_TEXTURE |
                                             (pm2->pm3 ? 0 : PM2_DELTA_TEX_NORMALIZE) : 0) |
-                        (pm2->pm3 ? PM3_DELTA_TARGET : 0) |
                         (fog ? PM2_DELTA_FOG : 0);
    pm2->hw.fog_mode = fog ? 1 : 0;
    pm2->hw.fog_color = pm2_pack_abgr(ctx->Fog.Color);

@@ -220,8 +220,9 @@
 #define PM3_FMT_565			3
 #	define PM3_DITHER_FORMAT(f)		((f) << 2)
 
-/* Permedia 3 Delta: target chip 1 and bit 19 as the Windows OpenGL driver */
-#	define PM3_DELTA_TARGET			((1 << 0) | (1 << 19))
+/* Permedia 3 Delta: the Windows driver's target chip 1 (bits 0-1) expects
+ * other depth values, every depth saturates with the Permedia 2 ones (measured)
+ */
 
 /* Permedia 3 blend: GL factors per register, Windows OpenGL driver tables */
 #	define PM3_ABM_ENABLE			(1 << 0)
