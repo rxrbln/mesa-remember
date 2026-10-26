@@ -30,8 +30,10 @@
 
 #define FFB_UBYTE_FROM_COLOR(VAL) ((FFB_IROUND((VAL) * fmesa->ffb_ubyte_color_scale)))
 
+/* Constant alpha blending keeps the blend color alpha in FG */
 #define FFB_PACK_CONST_UBYTE_ARGB_COLOR(C) 		\
-        ((FFB_UBYTE_FROM_COLOR(C.alpha) << 24) |	\
+        ((fmesa->blend_const ? (fmesa->fg & 0xff000000) :	\
+	  (FFB_UBYTE_FROM_COLOR(C.alpha) << 24)) |	\
          (FFB_UBYTE_FROM_COLOR(C.blue)  << 16) |	\
          (FFB_UBYTE_FROM_COLOR(C.green) <<  8) |	\
          (FFB_UBYTE_FROM_COLOR(C.red)   <<  0))

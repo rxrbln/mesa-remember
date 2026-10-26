@@ -168,7 +168,8 @@ typedef struct ffb_context_t {
 #define FFB_STATE_CLIP		0x00020000
 #define FFB_STATE_APAT		0x00080000
 #define FFB_STATE_STENCIL	0x00100000
-#define FFB_STATE_ALL		0x001fffff
+#define FFB_STATE_FG		0x00200000
+#define FFB_STATE_ALL		0x003fffff
 
 #define FFB_MAKE_DIRTY(FMESA, STATE_MASK)		\
 do {	(FMESA)->state_dirty |= (STATE_MASK);		\
@@ -213,7 +214,9 @@ do {	(FMESA)->state_dirty |= (STATE_MASK);		\
 	unsigned int		dcd3;	/* >=FFB2 only		*/
 	unsigned int		dcd4;	/* >=FFB2 only		*/
 
-	/* Blend unit hw reg state. */
+	/* Blend unit hw reg state, constant alpha in FG on the Elite3D */
+	unsigned int		fg;
+	GLboolean		blend_const;
 	unsigned int		blendc;
 	unsigned int		blendc1;
 	unsigned int		blendc2;

@@ -127,7 +127,7 @@ ffbDDBitmap(struct gl_context *ctx, GLint px, GLint py,
 	}
 
 	/* The PPC is restored with the next state update */
-	FFB_MAKE_DIRTY(fmesa, FFB_STATE_PPC);
+	FFB_MAKE_DIRTY(fmesa, FFB_STATE_PPC | FFB_STATE_FG);
 
 	if (_mesa_is_front_buffer_drawing(fb))
 		fmesa->front_buffer_dirty = GL_TRUE;

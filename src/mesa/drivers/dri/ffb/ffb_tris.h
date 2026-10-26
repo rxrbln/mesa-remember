@@ -57,7 +57,7 @@ ffb_tri_caps(const struct gl_context *ctx)
 
 extern void ffbDDInitRenderFuncs( struct gl_context *ctx );
 
-#define _FFB_NEW_RENDER (_NEW_LIGHT | _NEW_POLYGON)
+#define _FFB_NEW_RENDER (_NEW_LIGHT | _NEW_POLYGON | _NEW_COLOR)
 extern void ffbChooseRenderState(struct gl_context *ctx);
 
 #define _FFB_NEW_TRIANGLE (_NEW_LIGHT | _NEW_POLYGON | _NEW_COLOR)

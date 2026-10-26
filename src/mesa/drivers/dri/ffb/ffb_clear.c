@@ -167,7 +167,7 @@ void ffbDDClear(struct gl_context *ctx, GLbitfield mask)
 				       FFB_STATE_XCLIP | FFB_STATE_CMP |
 				       FFB_STATE_ROP | FFB_STATE_PMASK |
 				       FFB_STATE_ZPMASK | FFB_STATE_CLIP |
-				       FFB_STATE_DRAWOP |
+				       FFB_STATE_DRAWOP | FFB_STATE_FG |
 				       (stencil ? FFB_STATE_STENCIL |
 						  FFB_STATE_YPMASK : 0));
 		}

@@ -43,6 +43,7 @@ typedef struct {
 
 /* FFB2 and later chips have the extended depth cue registers */
 #define FFB_IS_FFB2(scrn)	((scrn)->board != FFB_BOARD_FFB1)
+#define FFB_IS_AFB(scrn)	((scrn)->board == FFB_BOARD_AFB)
 
 struct ffb_context_t;
 

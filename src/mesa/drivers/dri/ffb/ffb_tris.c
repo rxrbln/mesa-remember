@@ -765,13 +765,20 @@ static void ffbRasterPrimitive(struct gl_context *ctx, GLenum rprim)
 		return;
 	};
 
+	/*
+	 * Blending, and on the Elite3D the alpha test, use the X channel:
+	 * the vertex alpha, or FG for flat primitives and constant alpha.
+	 */
 	ppc &= ~(FFB_PPC_ABE_MASK | FFB_PPC_XS_MASK);
-	if (ctx->Color.BlendEnabled & 1) {
-		if ((rprim == GL_POINTS && !ctx->Point.SmoothFlag) ||
+	if ((ctx->Color.BlendEnabled & 1) ||
+	    (ctx->Color.AlphaEnabled && FFB_IS_AFB(fmesa->ffbScreen))) {
+		ppc |= FFB_PPC_ABE_ENABLE;
+		if (fmesa->blend_const ||
+		    (rprim == GL_POINTS && !ctx->Point.SmoothFlag) ||
 		    (rprim != GL_POINTS && (flags & DD_FLATSHADE)))
-			ppc |= FFB_PPC_ABE_ENABLE | FFB_PPC_XS_CONST;
+			ppc |= FFB_PPC_XS_CONST;
 		else
-			ppc |= FFB_PPC_ABE_ENABLE | FFB_PPC_XS_VAR;
+			ppc |= FFB_PPC_XS_VAR;
 	} else {
 		ppc |= FFB_PPC_ABE_DISABLE | FFB_PPC_XS_WID;
 	}

@@ -106,13 +106,36 @@ static void ffbDDBlendEquationSeparate(struct gl_context *ctx,
 		  (modeRGB != GL_FUNC_ADD || modeA != GL_FUNC_ADD));
 }
 
+/* Elite3D constant alpha blending takes the alpha from FG */
+static void ffbDDBlendColor(struct gl_context *ctx, const GLfloat color[4])
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+	GLubyte a;
+
+	UNCLAMPED_FLOAT_TO_UBYTE(a, color[3]);
+	if (fmesa->fg != (unsigned int) a << 24) {
+		fmesa->fg = (unsigned int) a << 24;
+		FFB_MAKE_DIRTY(fmesa, FFB_STATE_FG);
+	}
+}
+
 static void ffbDDBlendFuncSeparate(struct gl_context *ctx, GLenum sfactorRGB,
 				   GLenum dfactorRGB, GLenum sfactorA,
 				   GLenum dfactorA)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	const GLboolean enabled = ctx->Color.BlendEnabled & 1;
-	unsigned int blendc = 1 << 4;
+	const GLboolean afb = FFB_IS_AFB(fmesa->ffbScreen);
+	unsigned int blendc = 1 << 4, nconst = 0, nalpha = 0;
+
+	fmesa->blend_const = GL_FALSE;
+
+	/* The Elite3D alpha test runs with the blend unit, ONE/ZERO passes */
+	if (!enabled) {
+		FALLBACK( ctx, (FFB_BADATTR_BLENDFUNC|FFB_BADATTR_BLENDROP), GL_FALSE );
+		blendc |= (1 << 0) | (0 << 2);
+		goto out;
+	}
 
 #ifdef STATE_TRACE
 	fprintf(stderr, "ffbDDBlendFuncSeparate: sRGB(%s) dRGB(%s) sA(%s) dA(%s)\n",
@@ -132,10 +155,22 @@ static void ffbDDBlendFuncSeparate(struct gl_context *ctx, GLenum sfactorRGB,
 
 	case GL_ONE_MINUS_SRC_ALPHA:
 		blendc |= (2 << 0);
+		nalpha++;
 		break;
 
 	case GL_SRC_ALPHA:
 		blendc |= (3 << 0);
+		nalpha++;
+		break;
+
+	case GL_ONE_MINUS_CONSTANT_ALPHA:
+		blendc |= (2 << 0);
+		nconst++;
+		break;
+
+	case GL_CONSTANT_ALPHA:
+		blendc |= (3 << 0);
+		nconst++;
 		break;
 
 	default:
@@ -154,16 +189,35 @@ static void ffbDDBlendFuncSeparate(struct gl_context *ctx, GLenum sfactorRGB,
 
 	case GL_ONE_MINUS_SRC_ALPHA:
 		blendc |= (2 << 2);
+		nalpha++;
 		break;
 
 	case GL_SRC_ALPHA:
 		blendc |= (3 << 2);
+		nalpha++;
+		break;
+
+	case GL_ONE_MINUS_CONSTANT_ALPHA:
+		blendc |= (2 << 2);
+		nconst++;
+		break;
+
+	case GL_CONSTANT_ALPHA:
+		blendc |= (3 << 2);
+		nconst++;
 		break;
 
 	default:
 		FALLBACK( ctx, FFB_BADATTR_BLENDFUNC, enabled );
 		return;
 	};
+
+	/* The X channel carries either the fragment or the constant alpha */
+	if (nconst && (!afb || nalpha || ctx->Color.AlphaEnabled)) {
+		FALLBACK( ctx, FFB_BADATTR_BLENDFUNC, enabled );
+		return;
+	}
+	fmesa->blend_const = enabled && nconst;
 
 	if (enabled &&
 	    ctx->Color.ColorLogicOpEnabled &&
@@ -181,6 +235,7 @@ static void ffbDDBlendFuncSeparate(struct gl_context *ctx, GLenum sfactorRGB,
 
 	FALLBACK( ctx, (FFB_BADATTR_BLENDFUNC|FFB_BADATTR_BLENDROP), GL_FALSE );
 
+out:
 	if (blendc != fmesa->blendc) {
 		fmesa->blendc = blendc;
 		FFB_MAKE_DIRTY(fmesa, FFB_STATE_BLEND);
@@ -701,6 +756,8 @@ static void ffbDDEnable(struct gl_context *ctx, GLenum cap, GLboolean state)
 			fmesa->xclip = tmp;
 			FFB_MAKE_DIRTY(fmesa, FFB_STATE_XCLIP);
 		}
+		/* constant alpha blending and the alpha test exclude each other */
+		ffbDDBlendFuncSeparate(ctx, 0, 0, 0, 0);
 		break;
 
 	case GL_BLEND:
@@ -859,6 +916,9 @@ void ffbSyncHardware(ffbContextPtr fmesa)
 		}
 	}
 
+	if (dirty & FFB_STATE_FG)
+		FFB_WRITE(fmesa, FG, fmesa->fg);
+
 	if (dirty & FFB_STATE_BLEND) {
 		FFB_WRITE(fmesa, BLENDC, fmesa->blendc);
 		FFB_WRITE(fmesa, BLENDC1, fmesa->blendc1);
@@ -932,6 +992,7 @@ void ffbDDInitStateFuncs(struct gl_context *ctx)
 	ctx->Driver.AlphaFunc = ffbDDAlphaFunc;
 	ctx->Driver.BlendEquationSeparate = ffbDDBlendEquationSeparate;
 	ctx->Driver.BlendFuncSeparate = ffbDDBlendFuncSeparate;
+	ctx->Driver.BlendColor = ffbDDBlendColor;
 	ctx->Driver.DepthFunc = ffbDDDepthFunc;
 	ctx->Driver.DepthMask = ffbDDDepthMask;
 	ctx->Driver.StencilFuncSeparate = ffbDDStencilFuncSeparate;
@@ -1021,6 +1082,8 @@ void ffbDDInitContextHwState(struct gl_context *ctx)
 	fmesa->dcd4  = 0x00000000;
 
 	/* Alpha blending unit state. */
+	fmesa->fg = 0;
+	fmesa->blend_const = GL_FALSE;
 	fmesa->blendc  = (1 << 0) | (0 << 2);  /* src(GL_ONE) | dst(GL_ZERO) */
 	fmesa->blendc1 = 0x00000000;
 	fmesa->blendc2 = 0x00000000;
