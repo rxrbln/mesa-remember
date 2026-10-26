@@ -207,6 +207,8 @@ struct pm2_hw_state {
    GLuint texture_index_mode;	/* Permedia 3: TextureIndexMode0 */
    GLuint texture_lod_bias;	/* Permedia 3: TextureLODBiasS/T */
    GLuint texture_lod_range;	/* Permedia 3: LodRange0/1 */
+   GLuint texture_app_mode;	/* Permedia 3: TextureApplicationMode, 0 composite */
+   GLuint texture_env_color;	/* Permedia 3 */
    GLuint texture_data_format;	/* Permedia 3: TextureFilterMode */
 
    GLuint yuv_mode;

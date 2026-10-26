@@ -152,6 +152,34 @@ pm3_tex_env(const struct gl_context *ctx, const pm2TexObj *t, GLuint *color,
    }
 }
 
+/*
+ * GL_BLEND on TextureApplicationMode with the composite unit off, as the
+ * Windows driver does: C = Cf * (1 - Ct) + Cc * Ct
+ */
+static GLuint
+pm3_tex_env_blend(const pm2TexObj *t)
+{
+   const GLenum base = t->base_format;
+   GLuint tam = PM3_TAM_ENABLE;
+
+   if (base == GL_ALPHA)
+      tam |= PM3_TAM_OP_A << PM3_TAM_COP_SHIFT;
+   else
+      tam |= (PM3_TAM_SEL_CC << PM3_TAM_CB_SHIFT) |
+             (PM3_TAM_I_CT << PM3_TAM_CI_SHIFT) |
+             (PM3_TAM_OP_LERP << PM3_TAM_COP_SHIFT);
+
+   if (base == GL_RGB || base == GL_LUMINANCE)
+      tam |= PM3_TAM_OP_A << PM3_TAM_AOP_SHIFT;
+   else if (base == GL_INTENSITY)
+      tam |= (PM3_TAM_SEL_AC << PM3_TAM_AB_SHIFT) |
+             (PM3_TAM_I_AT << PM3_TAM_AI_SHIFT) |
+             (PM3_TAM_OP_LERP << PM3_TAM_AOP_SHIFT);
+   else
+      tam |= PM3_TAM_OP_MODULATE << PM3_TAM_AOP_SHIFT;
+   return tam;
+}
+
 /* TextureIndexMode wrap codes; TextureCoordMode takes clamp to edge as clamp */
 static GLuint
 pm3_tex_wrap(GLenum wrap)
@@ -192,7 +220,20 @@ pm3UpdateTexture(pm2ContextPtr pm2, pm2TexObj *t)
    GLboolean mag_linear, lod;
    GLint bias;
 
-   if (!pm3_tex_env(ctx, t, &color, &alpha)) {
+   pm2->hw.texture_app_mode = 0;
+   color = alpha = 0;
+   if (ctx->Texture.FixedFuncUnit[0].EnvMode == GL_BLEND) {
+      const GLfloat *c = ctx->Texture.FixedFuncUnit[0].EnvColor;
+      GLubyte b[4];
+
+      pm2->hw.texture_app_mode = pm3_tex_env_blend(t);
+      CLAMPED_FLOAT_TO_UBYTE(b[0], c[0]);
+      CLAMPED_FLOAT_TO_UBYTE(b[1], c[1]);
+      CLAMPED_FLOAT_TO_UBYTE(b[2], c[2]);
+      CLAMPED_FLOAT_TO_UBYTE(b[3], c[3]);
+      pm2->hw.texture_env_color = ((GLuint) b[3] << 24) | ((GLuint) b[2] << 16) |
+                                  ((GLuint) b[1] << 8) | b[0];
+   } else if (!pm3_tex_env(ctx, t, &color, &alpha)) {
       FALLBACK(pm2, PM2_FALLBACK_TEXENV, GL_TRUE);
       return GL_TRUE;
    }
@@ -295,7 +336,7 @@ pm3EmitTexture(pm2ContextPtr pm2)
    pkt->bo = GLINT_NO_BO;
    pkt->flags = on && pm2->tex_mipmap ? GLINT_PM3_TEXTURE_SHARE : 0;
 
-   p = pm2_cmdbuf_regs_begin(&pm2->cmdbuf, 2 * 14);
+   p = pm2_cmdbuf_regs_begin(&pm2->cmdbuf, 2 * 15);
    if (!p)
       return;
    p = pm2_out(p, PM3_TEXTURECOORDMODE, on ? hw->texture_address_mode : 0);
@@ -306,14 +347,16 @@ pm3EmitTexture(pm2ContextPtr pm2)
    p = pm2_out(p, PM3_TEXTURELODBIAST, hw->texture_lod_bias);
    p = pm2_out(p, PM3_LODRANGE0, hw->texture_lod_range);
    p = pm2_out(p, PM3_LODRANGE1, hw->texture_lod_range);
-   p = pm2_out(p, PM3_TEXTURECOMPOSITEMODE, on ? 1 : 0);
+   p = pm2_out(p, PM3_TEXTUREENVCOLOR, hw->texture_env_color);
+   p = pm2_out(p, PM3_TEXTURECOMPOSITEMODE, on && !hw->texture_app_mode ? 1 : 0);
    p = pm2_out(p, PM3_TEXTURECOMPOSITECOLORMODE0, hw->texture_color_mode);
    p = pm2_out(p, PM3_TEXTURECOMPOSITEALPHAMODE0, hw->texture_alpha_mode);
    p = pm2_out(p, PM3_TEXTURECOMPOSITECOLORMODE1,
                pm3_tc(PM3_TC_PREV_COLOR, 0, 0, PM3_TC_OP_ARG, GL_FALSE));
    p = pm2_out(p, PM3_TEXTURECOMPOSITEALPHAMODE1,
                pm3_tc(PM3_TC_PREV_ALPHA, 0, 0, PM3_TC_OP_ARG, GL_FALSE));
-   p = pm2_out(p, PM3_TEXTUREAPPLICATIONMODE, on ? PM3_TAM_COMPOSITE : 0);
+   p = pm2_out(p, PM3_TEXTUREAPPLICATIONMODE, !on ? 0 :
+               hw->texture_app_mode ? hw->texture_app_mode : PM3_TAM_COMPOSITE);
    pm2_cmdbuf_regs_end(&pm2->cmdbuf, p);
    pm2->slot_gen++;
 }

@@ -275,6 +275,24 @@
 #	define PM3_TEXFMT_8888			0xa
 #define PM3_TEXTUREAPPLICATIONMODE	0x0d0
 #	define PM3_TAM_COMPOSITE		0x00042901	/* pass through the composite unit */
+/* TextureApplicationMode (measured, tools/pm3-drm-test 19): A * (1 - I) + B * I */
+#	define PM3_TAM_ENABLE			(1 << 0)
+#	define PM3_TAM_CA_SHIFT			1	/* 0 Cf, 1 Af, 2 Cc, 3 Ac */
+#	define PM3_TAM_CB_SHIFT			3	/* 0 Ct, 1 At, 2 Cc, 3 Ac */
+#	define PM3_TAM_CI_SHIFT			5	/* 0 Af, 1 Ac, 2 Ct, 3 At */
+#	define PM3_TAM_COP_SHIFT		8	/* 0 A, 1 B, 2 A+B, 3 A*B, 4 lerp */
+#	define PM3_TAM_AA_SHIFT			11
+#	define PM3_TAM_AB_SHIFT			13
+#	define PM3_TAM_AI_SHIFT			15
+#	define PM3_TAM_AOP_SHIFT		18
+#	define PM3_TAM_OP_A			0
+#	define PM3_TAM_OP_MODULATE		3
+#	define PM3_TAM_OP_LERP			4
+#	define PM3_TAM_SEL_CC			2
+#	define PM3_TAM_SEL_AC			3
+#	define PM3_TAM_I_CT			2
+#	define PM3_TAM_I_AT			3
+#define PM3_TEXTUREENVCOLOR		0x0d1
 #define PM3_TEXTURECOMPOSITEMODE	0x660
 #define PM3_TEXTURECOMPOSITECOLORMODE0	0x661
 #define PM3_TEXTURECOMPOSITEALPHAMODE0	0x662
