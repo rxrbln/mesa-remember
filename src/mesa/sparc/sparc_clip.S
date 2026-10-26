@@ -4,11 +4,14 @@
  * Copyright (C) 2026 René Rebe <rene@exactco.de>
  */
 
+/* the register window save area of the ABI */
 #if __arch64__
+#define FRAME_SIZE	176
 #define LDPTR		ldx
 #define MATH_ASM_PTR_SIZE 8
 #include "math/m_vector_asm.h"
 #else
+#define FRAME_SIZE	96
 #define LDPTR		ld
 #define MATH_ASM_PTR_SIZE 4
 #include "math/m_vector_asm.h"
@@ -57,7 +60,7 @@ __pc_tramp:
 
 	.globl		_mesa_sparc_cliptest_points4
 _mesa_sparc_cliptest_points4:
-	save		%sp, -64, %sp
+	save		%sp, -FRAME_SIZE, %sp
 	call		__pc_tramp
 	 sub		%o7, (. - one_dot_zero - 4), %g1
 	ld		[%g1 + 0x0], %f4
@@ -153,7 +156,7 @@ _mesa_sparc_cliptest_points4:
 
 	.globl		_mesa_sparc_cliptest_points4_np
 _mesa_sparc_cliptest_points4_np:
-	save		%sp, -64, %sp
+	save		%sp, -FRAME_SIZE, %sp
 
 	call		__pc_tramp
 	 sub		%o7, (. - one_dot_zero - 4), %g1
