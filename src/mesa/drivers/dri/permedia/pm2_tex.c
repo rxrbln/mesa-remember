@@ -485,6 +485,48 @@ pm3_tex_upload3d(struct gl_context *ctx, pm2TexObj *t, GLubyte *map)
    return GL_TRUE;
 }
 
+/*
+ * Permedia 3: bytes of the staged texture at offset into the buffer by
+ * TEXUPLOAD packets, written by the engine in stream order (90 MB/s by
+ * bus master DMA against 80 MB/s of CPU writes at full load,
+ * tools/pm3-drm-test 27, tools/gl-texupload-bench)
+ */
+static GLboolean
+pm3_tex_upload_dma(pm2ContextPtr pm2, pm2TexObj *t, const GLubyte *staging,
+                   GLuint offset, GLuint bytes)
+{
+   const GLuint hdr = sizeof(struct drm_glint_pkt_texupload) / 4;
+   const GLubyte *src = staging + offset;
+   GLuint left = bytes / 4;
+
+   while (left) {
+      const GLuint n = MIN2(left, PM2_PKT_MAX_NDW - hdr);
+      struct drm_glint_pkt_texupload *up;
+      uint32_t *p;
+      int bi;
+
+      if (pm2->cmdbuf.used + 1 + hdr + n > PM2_CMDBUF_FLUSH_DWORDS)
+         pm2FlushCmdBuf(pm2);
+      bi = pm2AddBo(pm2, t->bo, GLINT_SUBMIT_BO_WRITE);
+      p = bi < 0 ? NULL : pm2_cmdbuf_packet(&pm2->cmdbuf, GLINT_PKT_TEXUPLOAD, hdr + n);
+      if (!p)
+         return GL_FALSE;
+      up = (struct drm_glint_pkt_texupload *) p;
+      memset(up, 0, sizeof(*up));
+      up->bo = bi;
+      up->offset = offset;
+      memcpy(p + hdr, src, n * 4);
+      src += n * 4;
+      offset += n * 4;
+      left -= n;
+   }
+   /* the kernel leaves the engine reset, the texture packet invalidates the cache */
+   pm2->dirty = PM2_UPLOAD_ALL;
+   pm2->tex_level = -1;
+   pm2->slot_gen++;
+   return GL_TRUE;
+}
+
 static GLboolean
 pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
 {
@@ -492,8 +534,10 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
    GLubyte *map, *row = NULL;
    GLuint n, y;
 
+   /* Permedia 3 uploads by the engine after earlier reads: no busy wait */
    if (!t->bo || t->bo->size < t->size ||
-       pm2_cmdbuf_references(&pm2->cmdbuf, t->bo) || pm2_bo_busy(t->bo)) {
+       (!pm2->pm3 && (pm2_cmdbuf_references(&pm2->cmdbuf, t->bo) ||
+                      pm2_bo_busy(t->bo)))) {
       struct pm2_bo *bo = pm2_bo_create(&pm2->screen->bom,
                                         ALIGN(t->size, 4096),
                                         GLINT_GEM_DOMAIN_VRAM);
@@ -503,14 +547,19 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
       t->bo = bo;
    }
 
-   map = pm2_bo_map(t->bo);
+   /* Permedia 3: the levels are laid out in system memory, then uploaded */
+   map = pm2->pm3 ? malloc(t->size) : pm2_bo_map(t->bo);
    if (!map)
       return GL_FALSE;
    if (t->is3d) {
-      if (!pm3_tex_upload3d(ctx, t, map))
-         return GL_FALSE;
-      t->dirty = GL_FALSE;
-      return GL_TRUE;
+      const struct pm2_tex_level *l = &t->level[0];
+      GLboolean ok = pm3_tex_upload3d(ctx, t, map) &&
+                     pm3_tex_upload_dma(pm2, t, map, 0, ((1u << t->depth_log2) + 1) *
+                                        l->pitch * (1u << l->height_log2) * t->cpp);
+
+      free(map);
+      t->dirty = !ok;
+      return ok;
    }
 
    for (n = 0; n < t->num_levels; n++) {
@@ -523,6 +572,8 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
                                   GL_MAP_READ_BIT, &src, &stride);
       if (!src) {
          free(row);
+         if (pm2->pm3)
+            free(map);
          return GL_FALSE;
       }
       if (l->subpatch && !row) {
@@ -538,6 +589,7 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
          row = malloc((size_t) l->pitch * MAX2(img->Height, 2) * t->cpp);
          if (!row) {
             ctx->Driver.UnmapTextureImage(ctx, img, 0);
+            free(map);
             return GL_FALSE;
          }
       }
@@ -563,6 +615,19 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
                               l->pitch, t->cpp);
    }
    free(row);
+   if (pm2->pm3) {
+      GLboolean ok = GL_TRUE;
+
+      for (n = 0; n < t->num_levels && ok; n++) {
+         const struct pm2_tex_level *l = &t->level[n];
+
+         ok = pm3_tex_upload_dma(pm2, t, map, l->offset, l->pitch *
+                                 MAX2(1u << l->height_log2, 2) * t->cpp);
+      }
+      free(map);
+      if (!ok)
+         return GL_FALSE;
+   }
 
    if (PM2_DEBUG & DEBUG_TEX) {
       GLuint sp = 0;

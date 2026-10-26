@@ -36,7 +36,6 @@
 #include "util/macros.h"
 #include "pm2_cmdbuf.h"
 
-#define PM2_PKT_MAX_NDW	0xffff
 
 void
 pm2_cmdbuf_init(struct pm2_cmdbuf *cb)

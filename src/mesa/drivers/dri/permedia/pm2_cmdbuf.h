@@ -37,6 +37,7 @@
 
 /* Soft limit of one submission, the stream itself grows on demand */
 #define PM2_CMDBUF_FLUSH_DWORDS	(256 * 1024 / 4)
+#define PM2_PKT_MAX_NDW	0xffff
 
 struct pm2_cmdbuf {
    uint32_t *buf;
