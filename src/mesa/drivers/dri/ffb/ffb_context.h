@@ -148,6 +148,7 @@ typedef struct ffb_context_t {
 #define FFB_BADATTR_SWONLY	0x00000040	/* Environment var set */
 #define FFB_BADATTR_DRAWBUFFER	0x00000080	/* No hardware render target */
 #define FFB_BADATTR_SPECULAR	0x00000100	/* Separate specular or color sum */
+#define FFB_BADATTR_QUERY	0x00000200	/* Sample counting occlusion query */
 
 	unsigned int		state_dirty;
 #define FFB_STATE_FBC		0x00000001

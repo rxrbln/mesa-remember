@@ -41,6 +41,7 @@
 #include "ffb_clear.h"
 #include "ffb_bitmap.h"
 #include "ffb_state.h"
+#include "ffb_tris.h"
 
 #define FFB_DATE	"20260424"
 
@@ -197,8 +198,56 @@ ffbChooseTextureFormat(struct gl_context *ctx, GLenum target,
 	}
 }
 
+/*
+ * Occlusion queries: GL_ANY_SAMPLES_PASSED with the pick hit detection of
+ * the Elite3D, exact sample counts by software rendering.
+ */
+static GLboolean ffbPick(ffbContextPtr fmesa, uint32_t op)
+{
+	struct drm_ffb_pick req;
+
+	memset(&req, 0, sizeof(req));
+	req.ctx_id = fmesa->kctx;
+	req.op = op;
+	if (drmIoctl(fmesa->ffbScreen->sPriv->fd, DRM_IOCTL_FFB_PICK, &req))
+		return GL_FALSE;
+	return req.result != 0;
+}
+
+static void ffbBeginQuery(struct gl_context *ctx, struct gl_query_object *q)
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+
+	if (q->Target == GL_SAMPLES_PASSED) {
+		FALLBACK(ctx, FFB_BADATTR_QUERY, GL_TRUE);
+		return;
+	}
+	ffbSyncSoftware(fmesa);
+	ffbFlushCmdBuf(fmesa);
+	ffbPick(fmesa, FFB_PICK_BEGIN);
+}
+
+static void ffbEndQuery(struct gl_context *ctx, struct gl_query_object *q)
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+
+	if (q->Target == GL_SAMPLES_PASSED) {
+		FALLBACK(ctx, FFB_BADATTR_QUERY, GL_FALSE);
+	} else {
+		/* software rendered spans count in q->Result */
+		ffbSyncSoftware(fmesa);
+		ffbFlushCmdBuf(fmesa);
+		if (ffbPick(fmesa, FFB_PICK_END))
+			q->Result = 1;
+		q->Result = q->Result != 0;
+	}
+	q->Ready = GL_TRUE;
+}
+
 void ffbDDInitDriverFuncs(struct dd_function_table *functions)
 {
+	functions->BeginQuery = ffbBeginQuery;
+	functions->EndQuery = ffbEndQuery;
 	functions->ChooseTextureFormat = ffbChooseTextureFormat;
 	functions->GetString	= ffbDDGetString;
 	functions->Clear	= ffbDDClear;

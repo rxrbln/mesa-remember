@@ -401,6 +401,10 @@ ffbCreateContext(gl_api api,
 	if (getenv("LIBGL_SOFTWARE_RENDERING"))
 		FALLBACK(ctx, FFB_BADATTR_SWONLY, GL_TRUE);
 
+	if (ffbScreen->caps & FFB_CAP_PICK) {
+		ctx->Extensions.ARB_occlusion_query = GL_TRUE;
+		ctx->Extensions.ARB_occlusion_query2 = GL_TRUE;
+	}
 	_mesa_override_extensions(ctx);
 	_mesa_compute_version(ctx);
 	if (ctx->Version < ctx_config->major_version * 10 +

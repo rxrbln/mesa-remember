@@ -386,8 +386,11 @@ static void ffbUpdateDepthWrites(struct gl_context *ctx)
 	const GLboolean ys = fmesa->stencil_rb && ffbStencilEnabled(ctx) &&
 			     !(fmesa->bad_fragment_attrs & FFB_BADATTR_STENCIL);
 
+	/* the depth test reads plane C also without depth writes (Sun) */
+	if (fmesa->depth_rb && ctx->Depth.Test)
+		fbc |= FFB_FBC_WB_C;
 	if (fmesa->depth_rb && ctx->Depth.Test && ctx->Depth.Mask)
-		fbc |= FFB_FBC_WB_C | FFB_FBC_ZE_ON;
+		fbc |= FFB_FBC_ZE_ON;
 	else
 		fbc |= FFB_FBC_ZE_OFF;
 	/* Y writes under YPMASK */

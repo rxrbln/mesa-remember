@@ -825,7 +825,8 @@ static const char *fallbackStrings[] = {
 	"Texture",
 	"LIBGL_SOFTWARE_RENDERING",
 	"Draw buffer",
-	"Secondary color"
+	"Secondary color",
+	"Occlusion query"
 };
 
 static const char *getFallbackString(GLuint bit)

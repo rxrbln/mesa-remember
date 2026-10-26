@@ -489,7 +489,7 @@ static bool afb_state_ok(struct gl_context *ctx)
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 
 	if (fmesa->bad_fragment_attrs || ctx->RenderMode != GL_RENDER ||
-	    ctx->VertexProgram._Current ||
+	    ctx->VertexProgram._Current || ctx->Query.CurrentOcclusionObject ||
 	    (ctx->Transform.ClipPlanesEnabled & ~0x3fu) ||
 	    ctx->Transform.DepthClampNear || ctx->Transform.DepthClampFar ||
 	    ctx->Polygon.FrontMode != GL_FILL || ctx->Polygon.BackMode != GL_FILL)
