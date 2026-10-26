@@ -780,9 +780,18 @@ static const struct {
 #define AFB_TV_T	11
 #define AFB_TV_N	12
 
+/* Piece keys: base level, then tile row and column of that level */
+#define AFB_KEY(L, tx, ty)	((uint32_t) (L) << 28 | (uint32_t) (ty) << 14 | (tx))
+#define AFB_KEY_L(k)		((k) >> 28)
+#define AFB_KEY_TX(k)		((k) & 0x3fff)
+#define AFB_KEY_TY(k)		((k) >> 14 & 0x3fff)
+
 struct afb_tex_tri {
-	uint32_t tile;			/* ty << 16 | tx */
 	float v[3][AFB_TV_N];
+};
+
+struct afb_tex_key {
+	uint32_t key, idx;
 };
 
 static const struct gl_texture_object *afb_tex_obj(const struct gl_context *ctx)
@@ -983,11 +992,22 @@ static unsigned afb_clip_poly(float (*in)[AFB_TV_N], unsigned n,
 
 struct afb_tex_batch {
 	struct afb_tex_tri *tri;
+	struct afb_tex_key *key;
 	unsigned n, size;
-	float ts;			/* tile size in level 0 texel units */
-	GLint nts, ntt;			/* tiles of the base level */
+	float sw, th;			/* level 0 size, at least one tile */
+	GLint L;			/* base level of the current triangle */
+	float ts;			/* its tile size in level 0 texel units */
+	GLint nts, ntt;			/* its tiles */
 	GLenum ws, wt;
 };
+
+static void afb_tex_level(struct afb_tex_batch *b, GLint L)
+{
+	b->L = L;
+	b->ts = (float) (AFB_TILE << L);
+	b->nts = MAX2((GLint) (b->sw / b->ts), 1);
+	b->ntt = MAX2((GLint) (b->th / b->ts), 1);
+}
 
 static void afb_tex_add(struct afb_tex_batch *b, GLint cs, GLint ct,
 			float (*v)[AFB_TV_N], unsigned i0, unsigned i1, unsigned i2)
@@ -998,12 +1018,18 @@ static void afb_tex_add(struct afb_tex_batch *b, GLint cs, GLint ct,
 	if (b->n == b->size) {
 		unsigned size = b->size ? 2 * b->size : 256;
 		struct afb_tex_tri *nt = realloc(b->tri, size * sizeof(*nt));
+		struct afb_tex_key *nk;
 
 		if (!nt)
 			return;
 		b->tri = nt;
+		nk = realloc(b->key, size * sizeof(*nk));
+		if (!nk)
+			return;
+		b->key = nk;
 		b->size = size;
 	}
+	b->key[b->n].idx = b->n;
 	t = &b->tri[b->n++];
 	memcpy(t->v[0], v[i0], sizeof(t->v[0]));
 	memcpy(t->v[1], v[i1], sizeof(t->v[1]));
@@ -1028,7 +1054,7 @@ static void afb_tex_add(struct afb_tex_batch *b, GLint cs, GLint ct,
 	if (b->wt != GL_REPEAT && ct != ty)
 		for (i0 = 0; i0 < 3; i0++)
 			t->v[i0][AFB_TV_T] = ct < ty ? 0.0f : 1.0f;
-	t->tile = (uint32_t) ty << 16 | (uint32_t) tx;
+	b->key[b->n - 1].key = AFB_KEY(b->L, tx, ty);
 }
 
 /* Split a triangle at the tile boundaries into the cells it covers */
@@ -1075,10 +1101,10 @@ static void afb_tex_split(struct afb_tex_batch *b, const float *a0,
 	}
 }
 
-static int afb_tex_tri_cmp(const void *a, const void *b)
+static int afb_tex_key_cmp(const void *a, const void *b)
 {
-	const uint32_t ta = ((const struct afb_tex_tri *) a)->tile;
-	const uint32_t tb = ((const struct afb_tex_tri *) b)->tile;
+	const uint32_t ta = ((const struct afb_tex_key *) a)->key;
+	const uint32_t tb = ((const struct afb_tex_key *) b)->key;
 
 	return ta < tb ? -1 : ta > tb;
 }
@@ -1101,41 +1127,30 @@ static bool afb_tex_window(struct gl_context *ctx, const GLfloat *v, GLuint size
 }
 
 /*
- * Base level of the batch: the finest level any triangle needs, the tile
- * pyramid covers the coarser ones.  Bases keep 16 texels per side.
+ * Base level of a triangle from its texel to pixel area ratio: the finest
+ * level its pixels need, the tile pyramid covers the coarser ones.
  */
-static GLint afb_tex_lod(struct gl_context *ctx, const GLuint (*tris)[3],
-			 unsigned ntris, const float (*st)[2], GLint maxlod)
+static GLint afb_tex_lod(struct gl_context *ctx, const GLvector4f *pos,
+			 const GLuint *tri, const float (*st)[2], GLint maxlod)
 {
-	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
-	const GLvector4f *pos = VB->AttribPtr[_TNL_ATTRIB_POS];
-	float rmin = 1e30f;
-	unsigned i, k;
+	float x[3], y[3], ta, pa, r;
+	unsigned k;
 
 	if (maxlod <= 0)
 		return 0;
-	for (i = 0; i < ntris; i++) {
-		float x[3], y[3], ta, pa;
-
-		for (k = 0; k < 3; k++)
-			if (!afb_tex_window(ctx, afb_attr(pos, tris[i][k]), pos->size,
-					    &x[k], &y[k]))
-				break;
-		if (k < 3)
-			continue;
-		pa = fabsf((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
-		ta = fabsf((st[tris[i][1]][0] - st[tris[i][0]][0]) *
-			   (st[tris[i][2]][1] - st[tris[i][0]][1]) -
-			   (st[tris[i][2]][0] - st[tris[i][0]][0]) *
-			   (st[tris[i][1]][1] - st[tris[i][0]][1]));
-		if (pa > 0.0f && ta / pa < rmin)
-			rmin = ta / pa;
-	}
-	/* Sun's rho^2 = sum of the squared derivatives, about twice the ratio */
-	rmin *= 2.0f;
-	if (rmin >= 1e30f || rmin < 4.0f)
+	for (k = 0; k < 3; k++)
+		if (!afb_tex_window(ctx, afb_attr(pos, tri[k]), pos->size, &x[k], &y[k]))
+			return 0;
+	pa = fabsf((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
+	ta = fabsf((st[tri[1]][0] - st[tri[0]][0]) * (st[tri[2]][1] - st[tri[0]][1]) -
+		   (st[tri[2]][0] - st[tri[0]][0]) * (st[tri[1]][1] - st[tri[0]][1]));
+	if (pa <= 0.0f)
 		return 0;
-	return MIN2(ilogbf(rmin) >> 1, maxlod);
+	/* Sun's rho^2 = sum of the squared derivatives, about twice the ratio */
+	r = 2.0f * ta / pa;
+	if (r < 4.0f)
+		return 0;
+	return MIN2(ilogbf(r) >> 1, maxlod);
 }
 
 /* Triangles of the primitives as vertex index triples, GL winding */
@@ -1240,7 +1255,7 @@ static void afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	GLuint (*tris)[3] = NULL;
 	float (*st)[2] = NULL;
 	uint32_t border, tile[AFB_TILE_WORDS_MAX], w[4];
-	GLint L, maxlod, nlev, ncoarse;
+	GLint maxlod, nlev;
 	unsigned ntris, i, k, t0;
 	GLubyte bc[4];
 
@@ -1273,19 +1288,15 @@ static void afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	if (mip && img->Width >= AFB_TILE && img->Height >= AFB_TILE)
 		maxlod = MIN2(util_logbase2(MIN2(img->Width, img->Height) / AFB_TILE),
 			      nlev - 1);
-	L = mip ? afb_tex_lod(ctx, (const GLuint (*)[3]) tris, ntris,
-			      (const float (*)[2]) st, maxlod) : 0;
-	ncoarse = mip ? MIN2(nlev - 1 - L, 6) : 0;
-
-	b.ts = (float) (AFB_TILE << L);
-	b.nts = MAX2((GLint) (sw / b.ts), 1);
-	b.ntt = MAX2((GLint) (th / b.ts), 1);
+	b.sw = sw;
+	b.th = th;
 	b.ws = samp->Attrib.WrapS;
 	b.wt = samp->Attrib.WrapT;
 
 	/* attributes per triangle, split at the tile boundaries */
 	for (i = 0; i < ntris; i++) {
-		float a[3][AFB_TV_N];
+		/* unused attributes zero: the tile clipper interpolates all of them */
+		float a[3][AFB_TV_N] = { { 0 } };
 
 		for (k = 0; k < 3; k++) {
 			const GLuint e = tris[i][k];
@@ -1312,11 +1323,13 @@ static void afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 			a[k][AFB_TV_S] = st[e][0];
 			a[k][AFB_TV_T] = st[e][1];
 		}
+		afb_tex_level(&b, afb_tex_lod(ctx, pos, tris[i], (const float (*)[2]) st,
+					      maxlod));
 		afb_tex_split(&b, a[0], a[1], a[2]);
 	}
 	if (!b.n)
 		goto out;
-	qsort(b.tri, b.n, sizeof(*b.tri), afb_tex_tri_cmp);
+	qsort(b.key, b.n, sizeof(*b.key), afb_tex_key_cmp);
 
 	/* raster class, header, texture unit */
 	afb_class(ctx, GL_TRIANGLES);
@@ -1359,14 +1372,16 @@ static void afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR, ortho ? 0x3000 : 0x2000);
 
 	for (t0 = 0; t0 < b.n; ) {
-		const uint32_t key = b.tri[t0].tile;
+		const uint32_t key = b.key[t0].key;
+		const GLint L = AFB_KEY_L(key);
+		const GLint ncoarse = mip ? MIN2(nlev - 1 - L, 6) : 0;
 		unsigned t1 = t0, nwords, j;
 		uint32_t *p;
 
-		while (t1 < b.n && b.tri[t1].tile == key)
+		while (t1 < b.n && b.key[t1].key == key)
 			t1++;
-		nwords = afb_build_tile(obj, base, L, ncoarse, key & 0xffff, key >> 16,
-					b.ws, b.wt, border, tile);
+		nwords = afb_build_tile(obj, base, L, ncoarse, AFB_KEY_TX(key),
+					AFB_KEY_TY(key), b.ws, b.wt, border, tile);
 
 		/* tile download through the float input stream */
 		ffbPrimBegin(fmesa, 16 + nwords + (t1 - t0) * 3 * nw);
@@ -1400,7 +1415,7 @@ static void afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 					goto done;
 			}
 			for (k = 0; k < 3; k++) {
-				const float *v = b.tri[j].v[k];
+				const float *v = b.tri[b.key[j].idx].v[k];
 				float u = v[AFB_TV_S], vv = v[AFB_TV_T];
 
 				/* Sun's tile coordinates: 0.995 of the tile, nearest
@@ -1444,6 +1459,7 @@ done:
 	fmesa->afb.fmt = -1;
 out:
 	free(b.tri);
+	free(b.key);
 	free(tris);
 	free(st);
 }

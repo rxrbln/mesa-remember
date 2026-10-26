@@ -47,6 +47,7 @@
 #include "swrast/s_renderbuffer.h"
 #include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
+#include "tnl/t_context.h"
 #include "vbo/vbo.h"
 #include "drivers/common/driverfuncs.h"
 #include "drivers/common/meta.h"
@@ -385,6 +386,8 @@ ffbCreateContext(gl_api api,
 
 	/* The vertex setup uses the projected coordinates */
 	_tnl_need_projected_coords(ctx, GL_TRUE);
+	/* display list prims in one pipeline run: one texture tile pass */
+	TNL_CONTEXT(ctx)->MergeContiguousPrims = GL_TRUE;
 
 	ffbDDInitStateFuncs(ctx);
 	ffbDDInitSpanFuncs(ctx);
