@@ -160,6 +160,7 @@ typedef struct pm2_texture {
    GLint first_level;		/* GL level of level[0] */
    GLuint num_levels;
    GLboolean is3d;		/* Permedia 3: the base level, both read units */
+   GLuint hw_type;		/* Permedia 3 TextureReadMode type: 2 UYVY, 3 YUYV */
    GLuint depth_log2;		/* 3D: of the stored slices */
    GLuint chain_levels;		/* 3D: levels of the GL texture */
    struct pm2_tex_level level[PM2_MAX_TEXTURE_LEVELS];

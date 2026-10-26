@@ -264,9 +264,11 @@
 #	define PM3_TFM_ORDER0			(1 << 5)	/* B in the low bits */
 #	define PM3_TFM_FORMAT1_SHIFT		9
 #	define PM3_TFM_ORDER1			(1 << 13)
+#	define PM3_TEXFMT_L4A4			0	/* measured: L bits 3:0, A 7:4 */
 #	define PM3_TEXFMT_L8			1
 #	define PM3_TEXFMT_I8			2
 #	define PM3_TEXFMT_A8			3
+#	define PM3_TEXFMT_B2G3R3		4	/* measured: R bits 7:5 with the order bit, alpha 1 */
 #	define PM3_TEXFMT_L8A8			5
 #	define PM3_TEXFMT_5551			6
 #	define PM3_TEXFMT_565			7	/* measured, alpha 1 */
@@ -343,6 +345,8 @@
 #	define PM3_TRM_TEXELSIZE_SHIFT		9	/* 0 8, 1 16, 2 32 bit */
 #	define PM3_TRM_BASELEVEL_SHIFT		13
 #	define PM3_TRM_MAXLEVEL_SHIFT		17
+#	define PM3_TRM_TYPE_SHIFT		23	/* 2 UYVY, 3 YUYV: B = Y, G = Cb, R = Cr */
+#define PM3_YUVMODE			0x1e0	/* bit 0: YCbCr to RGB, full range BT.601 (measured) */
 #define PM3_TEX_MAX_LEVELS		12	/* unit 0 level slots 0-11 */
 #define PM3_TMW_PATCH2			(3 << 13)	/* TextureMapWidth 2x2 texel patches */
 #define PM3_TEXTURELODBIASS		0x08a	/* signed, 8 fraction bits (measured) */

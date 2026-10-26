@@ -150,7 +150,7 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
 
    _mesa_meta_init(ctx);
 
-   /* one texture unit, 2048 texels per side, 3D textures by swrast */
+   /* 2048 texels per side */
    ctx->Const.MaxTextureSize = 2048;
    ctx->Const.Max3DTextureLevels = 9;
    /* Permedia 3: two texture units */
@@ -209,6 +209,8 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
       FALLBACK(pm2, PM2_FALLBACK_DISABLE, GL_TRUE);
    }
 
+   /* Permedia 3: 4:2:2 texture types with YUVMode (full range BT.601) */
+   ctx->Extensions.MESA_ycbcr_texture = pm2->pm3;
    _mesa_override_extensions(ctx);
    _mesa_compute_version(ctx);
    if (ctx->Version < ctx_config->major_version * 10 +

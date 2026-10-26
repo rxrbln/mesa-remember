@@ -53,6 +53,7 @@ GLboolean
 pm3_tex_format(pm2TexObj *t, mesa_format format)
 {
    t->no_alpha = GL_FALSE;
+   t->hw_type = 0;
    switch (format) {
    case MESA_FORMAT_A_UNORM8:
       t->hw_format = PM3_TEXFMT_A8;
@@ -69,6 +70,15 @@ pm3_tex_format(pm2TexObj *t, mesa_format format)
    case MESA_FORMAT_LA_UNORM8:
       t->hw_format = PM3_TEXFMT_L8A8;
       t->cpp = 2;
+      break;
+   case MESA_FORMAT_L4A4_UNORM:
+      t->hw_format = PM3_TEXFMT_L4A4;
+      t->cpp = 1;
+      break;
+   case MESA_FORMAT_B2G3R3_UNORM:
+      t->hw_format = PM3_TEXFMT_B2G3R3;
+      t->no_alpha = GL_TRUE;
+      t->cpp = 1;
       break;
    case MESA_FORMAT_B5G5R5A1_UNORM:
       t->hw_format = PM3_TEXFMT_5551;
@@ -91,6 +101,14 @@ pm3_tex_format(pm2TexObj *t, mesa_format format)
    case MESA_FORMAT_B8G8R8A8_UNORM:
       t->hw_format = PM3_TEXFMT_8888;
       t->cpp = 4;
+      break;
+   /* 4:2:2 pairs unpacked as 8888, YUVMode converts them (test 17) */
+   case MESA_FORMAT_YCBCR:
+   case MESA_FORMAT_YCBCR_REV:
+      t->hw_format = PM3_TEXFMT_8888;
+      t->hw_type = format == MESA_FORMAT_YCBCR ? 2 : 3;
+      t->no_alpha = GL_TRUE;
+      t->cpp = 2;
       break;
    default:
       return GL_FALSE;
@@ -184,6 +202,15 @@ pm3_tex_env_blend(const pm2TexObj *t)
    return tam;
 }
 
+/* TextureFilterMode of a texture on both units, YCbCr in the B = Y order */
+static GLuint
+pm3_tfm(const pm2TexObj *t)
+{
+   return PM3_TFM_ENABLE | (t->hw_format << PM3_TFM_FORMAT0_SHIFT) |
+          (t->hw_format << PM3_TFM_FORMAT1_SHIFT) |
+          (t->hw_type ? 0 : PM3_TFM_ORDER0 | PM3_TFM_ORDER1);
+}
+
 /* TextureIndexMode wrap codes; TextureCoordMode takes clamp to edge as clamp */
 static GLuint
 pm3_tex_wrap(GLenum wrap)
@@ -263,9 +290,7 @@ pm3_update_tex3d(pm2ContextPtr pm2, pm2TexObj *t,
    pm2->hw.texture_index_mode1 = tim | (rw << PM3_TIM_SWRAP_SHIFT) |
       (t->depth_log2 << PM3_TIM_WIDTH_SHIFT) |
       (l->height_log2 << PM3_TIM_HEIGHT_SHIFT);
-   pm2->hw.texture_data_format = PM3_TFM_ENABLE |
-      (t->hw_format << PM3_TFM_FORMAT0_SHIFT) | PM3_TFM_ORDER0 |
-      (t->hw_format << PM3_TFM_FORMAT1_SHIFT) | PM3_TFM_ORDER1;
+   pm2->hw.texture_data_format = pm3_tfm(t);
    pm2->hw.texture_color_mode = color;
    pm2->hw.texture_alpha_mode = alpha;
    return GL_TRUE;
@@ -347,9 +372,7 @@ pm3UpdateTexture(pm2ContextPtr pm2, pm2TexObj *t)
       (sw << PM3_TIM_SWRAP_SHIFT) | (tw << PM3_TIM_TWRAP_SHIFT) |
       (is2d ? PM3_TIM_2D : 0) | (mag_linear ? PM3_TIM_MAG_LINEAR : 0) |
       (min << PM3_TIM_MIN_SHIFT) | (lod ? PM3_TIM_LOD : 0) | PM3_TIM_DEFAULT21;
-   pm2->hw.texture_data_format = PM3_TFM_ENABLE |
-      (t->hw_format << PM3_TFM_FORMAT0_SHIFT) | PM3_TFM_ORDER0 |
-      (t->hw_format << PM3_TFM_FORMAT1_SHIFT) | PM3_TFM_ORDER1;
+   pm2->hw.texture_data_format = pm3_tfm(t);
    pm2->hw.texture_color_mode = color;
    pm2->hw.texture_alpha_mode = alpha;
    return GL_TRUE;
@@ -447,6 +470,9 @@ pm3UpdateTextures(pm2ContextPtr pm2)
    if (units & 2) {
       t1 = pm2_texture(ctx->Texture.Unit[1]._Current);
       if (pm2->hw.texture_app_mode || pm2->tex_3d || !pm2_tex_validate(pm2, t1))
+         return GL_FALSE;
+      /* one YUVMode for both units */
+      if (t0->hw_type || t1->hw_type)
          return GL_FALSE;
       if (!pm3_update_unit1(pm2, t1))
          return GL_FALSE;
@@ -549,7 +575,8 @@ pm3EmitTexture(pm2ContextPtr pm2)
                        (t->level[0].width_log2 << PM3_TRM_WIDTH_SHIFT) |
                        (t->level[0].height_log2 << PM3_TRM_HEIGHT_SHIFT) |
                        (t->texel_size << PM3_TRM_TEXELSIZE_SHIFT) |
-                       ((t->num_levels - 1) << PM3_TRM_MAXLEVEL_SHIFT);
+                       ((t->num_levels - 1) << PM3_TRM_MAXLEVEL_SHIFT) |
+                       (t->hw_type << PM3_TRM_TYPE_SHIFT);
       for (i = 0; i < t->num_levels; i++) {
          pkt->offset[i] = t->level[i].offset;
          pkt->map_width[i] = t->level[i].pitch |
@@ -565,13 +592,14 @@ pm3EmitTexture(pm2ContextPtr pm2)
    if (!(on && t->is3d) && !pm3_emit_unit1(pm2, on))
       return;
 
-   p = pm2_cmdbuf_regs_begin(&pm2->cmdbuf, 2 * 15);
+   p = pm2_cmdbuf_regs_begin(&pm2->cmdbuf, 2 * 16);
    if (!p)
       return;
    p = pm2_out(p, PM3_TEXTURECOORDMODE, on ? hw->texture_address_mode : 0);
    p = pm2_out(p, PM3_TEXTUREINDEXMODE0, on ? hw->texture_index_mode : 0);
    p = pm2_out(p, PM3_TEXTUREINDEXMODE1, on ? hw->texture_index_mode1 : 0);
    p = pm2_out(p, PM3_TEXTUREFILTERMODE, on ? hw->texture_data_format : 0);
+   p = pm2_out(p, PM3_YUVMODE, on && t->hw_type ? 1 : 0);
    p = pm2_out(p, PM3_TEXTURELODBIASS, hw->texture_lod_bias);
    p = pm2_out(p, PM3_TEXTURELODBIAST, hw->texture_lod_bias);
    p = pm2_out(p, PM3_LODRANGE0, hw->texture_lod_range);

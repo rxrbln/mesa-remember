@@ -90,6 +90,7 @@ pm2_choose_format(struct gl_context *ctx, GLenum target,
                   GLint internalFormat, GLenum srcFormat, GLenum srcType)
 {
    const GLint depth = PM2_CONTEXT(ctx)->texture_depth;
+   const GLboolean pm3 = PM2_CONTEXT(ctx)->pm3;
 
    switch (internalFormat) {
    case GL_ALPHA:
@@ -107,9 +108,12 @@ pm2_choose_format(struct gl_context *ctx, GLenum target,
    case GL_LUMINANCE16:
    case GL_COMPRESSED_LUMINANCE:
       return MESA_FORMAT_L_UNORM8;
+   case GL_LUMINANCE4_ALPHA4:
+      if (pm3)
+         return MESA_FORMAT_L4A4_UNORM;
+      FALLTHROUGH;
    case 2:
    case GL_LUMINANCE_ALPHA:
-   case GL_LUMINANCE4_ALPHA4:
    case GL_LUMINANCE6_ALPHA2:
    case GL_LUMINANCE8_ALPHA8:
    case GL_LUMINANCE12_ALPHA4:
@@ -130,6 +134,9 @@ pm2_choose_format(struct gl_context *ctx, GLenum target,
       return depth == DRI_CONF_TEXTURE_DEPTH_32 ?
              MESA_FORMAT_B8G8R8X8_UNORM : MESA_FORMAT_B5G6R5_UNORM;
    case GL_R3_G3_B2:
+      if (pm3)
+         return MESA_FORMAT_B2G3R3_UNORM;
+      FALLTHROUGH;
    case GL_RGB4:
    case GL_RGB5:
       return MESA_FORMAT_B5G6R5_UNORM;
@@ -165,7 +172,7 @@ pm2_choose_format(struct gl_context *ctx, GLenum target,
    }
 }
 
-/* The Permedia 2 and 3 sample the same Mesa formats */
+/* The Permedia 3 adds 8 bit L4A4 and B2G3R3 */
 static mesa_format
 pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
                        GLint internalFormat, GLenum srcFormat, GLenum srcType)
@@ -270,7 +277,9 @@ pm2_tex_convert_row(GLubyte *dst, const GLubyte *src, GLuint n,
          const GLuint cpp = _mesa_get_format_bytes(format);
 
          for (i = 0; i < n; i++) {
-            if (cpp == 2) {
+            if (cpp == 1) {
+               dst[i] = src[i];
+            } else if (cpp == 2) {
                uint16_t v;
 
                memcpy(&v, src + 2 * i, 2);
@@ -308,7 +317,7 @@ pm3_tex_layout3d(pm2TexObj *t, const struct gl_texture_image *img,
    struct pm2_tex_level *l = &t->level[0];
    GLuint dl;
 
-   if (!util_is_power_of_two_nonzero(img->Depth) ||
+   if (t->hw_type || !util_is_power_of_two_nonzero(img->Depth) ||
        img->Depth > (1u << PM2_TEX_MAX_LOG2))
       return GL_FALSE;
    dl = util_logbase2(img->Depth);
@@ -324,7 +333,8 @@ pm3_tex_layout3d(pm2TexObj *t, const struct gl_texture_image *img,
    t->num_levels = 1;
    t->size = ALIGN(((1u << t->depth_log2) + 1) * l->pitch *
                    (1u << l->height_log2) * t->cpp, PM2_TEX_ALIGN);
-   t->base_format = img->_BaseFormat;
+   /* YCbCr samples as RGB */
+   t->base_format = t->hw_type ? GL_RGB : img->_BaseFormat;
    return GL_TRUE;
 }
 
@@ -372,8 +382,8 @@ pm2_tex_layout(struct gl_context *ctx, pm2TexObj *t)
          break;
       l->width_log2 = util_logbase2(w);
       l->height_log2 = util_logbase2(h);
-      /* Permedia 3: linear rows, at least 2 texels wide (Windows driver) */
-      l->pitch = pm3 ? MAX2(w, 2) : pm2_pp_width(w);
+      /* Permedia 3: patch2 map widths are taken down to 8 (8 bit) or 4 texels */
+      l->pitch = pm3 ? ALIGN(w, t->cpp == 1 ? 8 : 4) : pm2_pp_width(w);
       /* whole patches only: smaller levels would pad to 32x32 texels */
       l->subpatch = !pm3 && PM2_CONTEXT(ctx)->subpatch && w >= 32 && h >= 32;
       l->offset = offset;
@@ -385,7 +395,8 @@ pm2_tex_layout(struct gl_context *ctx, pm2TexObj *t)
    t->first_level = base;
    t->num_levels = n;
    t->size = offset;
-   t->base_format = img->_BaseFormat;
+   /* YCbCr samples as RGB */
+   t->base_format = t->hw_type ? GL_RGB : img->_BaseFormat;
    return n > 0;
 }
 
