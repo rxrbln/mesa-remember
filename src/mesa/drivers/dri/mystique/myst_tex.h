@@ -34,6 +34,9 @@ mystMipmapFilter( GLenum filter )
 }
 
 void mystInitTextureFuncs( struct dd_function_table *functions );
+struct myst_bo *mystTexBoGet( mystContextPtr mmesa, uint64_t size );
+void mystTexBoPut( mystContextPtr mmesa, struct myst_bo **bo );
+void mystTexBoCacheFini( mystContextPtr mmesa );
 void mystSetTexSampler( mystTextureObjectPtr t,
 			const struct gl_sampler_object *samp );
 void mystDestroyTexObj( mystContextPtr mmesa, mystTextureObjectPtr t );

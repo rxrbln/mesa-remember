@@ -42,12 +42,83 @@
 #include "myst_swap.h"
 #include "myst_tex.h"
 
+/* Share of the video memory the texture buffer cache keeps */
+#define MYST_BO_CACHE_DIV	4
+
+/* An idle cached buffer object of the page aligned size, or a new one */
+struct myst_bo *
+mystTexBoGet( mystContextPtr mmesa, uint64_t size )
+{
+   GLuint i;
+
+   size = ALIGN( size, 4096 );
+   for (i = 0; i < mmesa->bo_cache_n; i++) {
+      struct myst_bo *bo = mmesa->bo_cache[i];
+
+      if (bo->size != size || myst_cmdbuf_references( &mmesa->cmdbuf, bo ) ||
+	  myst_bo_busy( bo ))
+	 continue;
+      mmesa->bo_cache[i] = mmesa->bo_cache[--mmesa->bo_cache_n];
+      mmesa->bo_cache_bytes -= size;
+      return bo;
+   }
+   return myst_bo_create( &mmesa->mystScreen->bom, size, MGA_GEM_DOMAIN_VRAM );
+}
+
+/* Hand a texture buffer object to the cache, the oldest ones leave it */
+void
+mystTexBoPut( mystContextPtr mmesa, struct myst_bo **pbo )
+{
+   const uint64_t limit = mmesa->mystScreen->vram_avail / MYST_BO_CACHE_DIV;
+   struct myst_bo *bo = *pbo;
+
+   *pbo = NULL;
+   if (!bo)
+      return;
+   if (!mmesa || bo->size > limit) {
+      myst_bo_unref( bo );
+      return;
+   }
+   while (mmesa->bo_cache_n &&
+	  mmesa->bo_cache_bytes + bo->size > limit) {
+      mmesa->bo_cache_bytes -= mmesa->bo_cache[0]->size;
+      myst_bo_unref( mmesa->bo_cache[0] );
+      memmove( mmesa->bo_cache, mmesa->bo_cache + 1,
+	       --mmesa->bo_cache_n * sizeof(*mmesa->bo_cache) );
+   }
+   if (mmesa->bo_cache_n == mmesa->bo_cache_max) {
+      GLuint max = MAX2( 2 * mmesa->bo_cache_max, 16 );
+      struct myst_bo **c = realloc( mmesa->bo_cache, max * sizeof(*c) );
+
+      if (!c) {
+	 myst_bo_unref( bo );
+	 return;
+      }
+      mmesa->bo_cache = c;
+      mmesa->bo_cache_max = max;
+   }
+   mmesa->bo_cache[mmesa->bo_cache_n++] = bo;
+   mmesa->bo_cache_bytes += bo->size;
+}
+
+void
+mystTexBoCacheFini( mystContextPtr mmesa )
+{
+   while (mmesa->bo_cache_n)
+      myst_bo_unref( mmesa->bo_cache[--mmesa->bo_cache_n] );
+   free( mmesa->bo_cache );
+   mmesa->bo_cache = NULL;
+   mmesa->bo_cache_max = 0;
+   mmesa->bo_cache_bytes = 0;
+}
+
 /* TEXORG takes 32 byte aligned addresses */
 #define MYST_TEX_ALIGN	64
 
 static GLboolean mystRowAlphaBinary( mesa_format format, const GLubyte *row,
 				     GLuint w );
 static GLboolean mystTexDirect( mesa_format format );
+static GLboolean mystBytesRGBA( mesa_format format, GLuint o[4] );
 
 /**
  * Copy a level image into its 2^log2w x 2^log2h texels with a pitch of
@@ -68,6 +139,8 @@ mystUploadLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
    GLubyte *src, *row = NULL, *buf = NULL;
    GLubyte (*rgba)[4] = NULL;
    GLint srcStride;
+   GLuint o[4];
+   const GLboolean bytes = mystBytesRGBA( texImage->TexFormat, o );
 
    /* Other formats are converted to RGB565 row by row */
    if (w < pw || !direct) {
@@ -75,7 +148,7 @@ mystUploadLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
       if (!buf)
 	 return GL_FALSE;
    }
-   if (!direct) {
+   if (!direct && !bytes) {
       rgba = malloc( w * 4 );
       if (!rgba) {
 	 free( buf );
@@ -103,6 +176,10 @@ mystUploadLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
 
 	    if (direct) {
 	       memcpy( buf, row, w * 2 );
+	    } else if (bytes) {
+	       for ( x = 0 ; x < w ; x++ )
+		  d[x] = ((row[4 * x + o[0]] >> 3) << 11) |
+			 ((row[4 * x + o[1]] >> 2) << 5) | (row[4 * x + o[2]] >> 3);
 	    } else {
 	       _mesa_unpack_ubyte_rgba_row( texImage->TexFormat, w, row, rgba );
 	       for ( x = 0 ; x < w ; x++ )
@@ -128,7 +205,14 @@ mystUploadLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
 static GLboolean
 mystRowAlphaBinary( mesa_format format, const GLubyte *row, GLuint w )
 {
-   GLuint x;
+   GLuint x, o[4];
+
+   if (mystBytesRGBA( format, o )) {
+      for (x = 0; x < w; x++)
+	 if (row[4 * x + o[3]] && row[4 * x + o[3]] != 0xff)
+	    return GL_FALSE;
+      return GL_TRUE;
+   }
 
    switch (format) {
    case MESA_FORMAT_B4G4R4A4_UNORM:
@@ -139,14 +223,29 @@ mystRowAlphaBinary( mesa_format format, const GLubyte *row, GLuint w )
 	    return GL_FALSE;
       }
       return GL_TRUE;
-   case MESA_FORMAT_B8G8R8A8_UNORM:
-      for (x = 0; x < w; x++)
-	 if (row[4 * x + 3] && row[4 * x + 3] != 0xff)
-	    return GL_FALSE;
-      return GL_TRUE;
    default:
       return GL_TRUE;
    }
+}
+
+/* Byte offsets of R, G, B and A of the 32 bit formats converted inline */
+static GLboolean
+mystBytesRGBA( mesa_format format, GLuint o[4] )
+{
+   static const GLuint rgba[4] = { 0, 1, 2, 3 };
+#if UTIL_ARCH_LITTLE_ENDIAN
+   static const GLuint bgra[4] = { 2, 1, 0, 3 };
+#else
+   static const GLuint bgra[4] = { 1, 2, 3, 0 };
+#endif
+
+   if (format == MESA_FORMAT_RGBA_UNORM8)
+      memcpy( o, rgba, sizeof(rgba) );
+   else if (format == MESA_FORMAT_B8G8R8A8_UNORM)
+      memcpy( o, bgra, sizeof(bgra) );
+   else
+      return GL_FALSE;
+   return GL_TRUE;
 }
 
 /* The engine samples RGB565, ARGB1555 (and palettes): the HAL's texture
@@ -269,13 +368,12 @@ mystSetupTexture( mystContextPtr mmesa, mystTextureObjectPtr t,
    if ( !t->bo || t->bo->size < t->totalSize ||
 	myst_cmdbuf_references( &mmesa->cmdbuf, t->bo ) ||
 	myst_bo_busy( t->bo ) ) {
-      struct myst_bo *bo = myst_bo_create( &mmesa->mystScreen->bom,
-					   ALIGN( t->totalSize, 4096 ),
-					   MGA_GEM_DOMAIN_VRAM );
+      struct myst_bo *bo = mystTexBoGet( mmesa, t->totalSize );
+
       if ( !bo )
 	 return GL_FALSE;
 
-      myst_bo_reference( &t->bo, NULL );
+      mystTexBoPut( mmesa, &t->bo );
       t->bo = bo;
    }
 
@@ -411,13 +509,12 @@ mystSetupKeyTexture( mystContextPtr mmesa, mystTextureObjectPtr t,
    if ( !t->key_bo || t->key_bo->size < size ||
 	myst_cmdbuf_references( &mmesa->cmdbuf, t->key_bo ) ||
 	myst_bo_busy( t->key_bo ) ) {
-      struct myst_bo *bo = myst_bo_create( &mmesa->mystScreen->bom,
-					   ALIGN( size, 4096 ),
-					   MGA_GEM_DOMAIN_VRAM );
+      struct myst_bo *bo = mystTexBoGet( mmesa, size );
+
       if ( !bo )
 	 return GL_FALSE;
 
-      myst_bo_reference( &t->key_bo, NULL );
+      mystTexBoPut( mmesa, &t->key_bo );
       t->key_bo = bo;
    }
 

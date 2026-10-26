@@ -507,6 +507,7 @@ mystDestroyContext( __DRIcontext *driContextPriv )
 
    _mesa_free_context_data( ctx, true );
 
+   mystTexBoCacheFini( mmesa );
    myst_cmdbuf_fini( &mmesa->cmdbuf );
    myst_bo_unref( mmesa->sync_bo );
    for (i = 0; i < 2; i++)

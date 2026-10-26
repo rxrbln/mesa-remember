@@ -72,6 +72,14 @@ mystSetTexSampler( mystTextureObjectPtr t, const struct gl_sampler_object *samp 
    mystSetTexWrapping( t, samp->Attrib.WrapS, samp->Attrib.WrapT );
 }
 
+/* RGBA bytes are stored as given, the upload converts them to RGB565 */
+static mesa_format
+mystRGBA8( GLenum format, GLenum type )
+{
+   return format == GL_RGBA && type == GL_UNSIGNED_BYTE ?
+      MESA_FORMAT_RGBA_UNORM8 : MESA_FORMAT_B8G8R8A8_UNORM;
+}
+
 static mesa_format
 mystChooseTextureFormat( struct gl_context *ctx, GLenum target,
                          GLint internalFormat, GLenum format, GLenum type )
@@ -81,9 +89,8 @@ mystChooseTextureFormat( struct gl_context *ctx, GLenum target,
        ( mmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_32 );
    const GLboolean force16bpt =
        ( mmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_FORCE_16 );
-   (void) format;
 
-   /* The engine samples RGB565, ARGB1555, ARGB4444 and ARGB8888 */
+   /* The engine samples RGB565 and ARGB1555, the upload converts others */
    switch ( internalFormat ) {
    case 4:
    case GL_RGBA:
@@ -96,7 +103,8 @@ mystChooseTextureFormat( struct gl_context *ctx, GLenum target,
       case GL_UNSIGNED_SHORT_4_4_4_4_REV:
 	 return MESA_FORMAT_B4G4R4A4_UNORM;
       default:
-	 return do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
+	 /* the engine samples RGB565 + key anyway, no 4444 to pack */
+	 return mystRGBA8( format, type );
       }
 
    case 3:
@@ -121,7 +129,7 @@ mystChooseTextureFormat( struct gl_context *ctx, GLenum target,
    case GL_RGBA12:
    case GL_RGBA16:
       return !force16bpt ?
-	  MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
+	  mystRGBA8( format, type ) : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_RGBA4:
    case GL_RGBA2:
@@ -183,8 +191,8 @@ mystDestroyTexObj( mystContextPtr mmesa, mystTextureObjectPtr t )
    }
 
    /* Pending submissions hold their own reference */
-   myst_bo_reference( &t->bo, NULL );
-   myst_bo_reference( &t->key_bo, NULL );
+   mystTexBoPut( mmesa, &t->bo );
+   mystTexBoPut( mmesa, &t->key_bo );
    t->key_valid = GL_FALSE;
    free( t->levels );
    t->levels = NULL;

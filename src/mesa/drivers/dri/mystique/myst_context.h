@@ -250,6 +250,14 @@ struct myst_context {
    int texture_depth;
    GLuint max_tex_level;	/* log2 of the largest texture */
 
+   /* Texture buffer objects of deleted or reallocated textures, reused
+    * once idle: they stay in video memory instead of new objects being
+    * filled in system memory and moved
+    */
+   struct myst_bo **bo_cache;
+   GLuint bo_cache_n, bo_cache_max;
+   uint64_t bo_cache_bytes;
+
    /* Register blocks of the next draw packet */
    GLuint *vb;
    GLuint vb_used;		/* dwords, whole blocks */
