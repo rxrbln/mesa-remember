@@ -234,6 +234,15 @@ do {	(FMESA)->state_dirty |= (STATE_MASK);		\
 	/* Area pattern (used for polygon stipples). */
 	unsigned int		pattern[32];
 
+	/* Elite3D geometry engine, see ffb_afb.c */
+	struct {
+		GLboolean	tcl;
+		GLuint		dirty;
+		int		fmt;
+		uint32_t	raster, shade;
+		uint32_t	fg_alpha;
+	} afb;
+
 	unsigned int		setupindex;
 	unsigned int		setupnewinputs;
 	unsigned int		new_gl_state;

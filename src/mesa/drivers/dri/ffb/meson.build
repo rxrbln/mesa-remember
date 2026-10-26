@@ -19,6 +19,8 @@
 # SOFTWARE.
 
 files_ffb = files(
+  'ffb_afb.c',
+  'ffb_afb.h',
   'ffb_bitmap.c',
   'ffb_bitmap.h',
   'ffb_bo.c',

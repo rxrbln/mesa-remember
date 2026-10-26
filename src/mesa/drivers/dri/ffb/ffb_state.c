@@ -45,6 +45,7 @@
 #include "ffb_span.h"
 #include "ffb_context.h"
 #include "ffb_tris.h"
+#include "ffb_afb.h"
 #include "ffb_state.h"
 
 #undef STATE_TRACE
@@ -488,6 +489,7 @@ void ffbCalcViewport(struct gl_context *ctx)
 	ffbCalcViewportRegs(ctx);
 
 	fmesa->setupnewinputs |= VERT_BIT_POS;
+	fmesa->afb.dirty |= AFB_DIRTY_VIEWPORT;
 }
 
 static void ffbDDViewport(struct gl_context *ctx)
@@ -958,6 +960,7 @@ static void ffbDDUpdateState(struct gl_context *ctx)
 	_swrast_InvalidateState( ctx, newstate );
 	_swsetup_InvalidateState( ctx, newstate );
 	_tnl_InvalidateState( ctx, newstate );
+	ffbAfbUpdateState( ctx, newstate );
 
 	if (newstate & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
 		ffbCalcViewportRegs(ctx);

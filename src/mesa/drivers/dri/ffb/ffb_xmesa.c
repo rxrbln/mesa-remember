@@ -63,6 +63,21 @@
 #include "ffb_lines.h"
 #include "ffb_points.h"
 #include "ffb_state.h"
+#include "ffb_afb.h"
+
+/* Elite3D: the float processors first, the host pipeline as fallback */
+static const struct tnl_pipeline_stage *ffb_afb_pipeline[] = {
+	&_ffb_afb_tcl_stage,
+	&_tnl_vertex_transform_stage,
+	&_tnl_normal_transform_stage,
+	&_tnl_lighting_stage,
+	&_tnl_fog_coordinate_stage,
+	&_tnl_texgen_stage,
+	&_tnl_texture_transform_stage,
+	&_tnl_point_attenuation_stage,
+	&_tnl_render_stage,
+	NULL,
+};
 
 struct ffb_framebuffer {
 	struct gl_framebuffer base;
@@ -372,6 +387,11 @@ ffbCreateContext(gl_api api,
 	ffbDDInitRenderFuncs(ctx);
 	ffbInitVB(ctx);
 	ffbDDInitContextHwState(ctx);
+	ffbAfbInit(ctx);
+	if (fmesa->afb.tcl) {
+		_tnl_destroy_pipeline(ctx);
+		_tnl_install_pipeline(ctx, ffb_afb_pipeline);
+	}
 
 	if (!fmesa->verts) {
 		*error = __DRI_CTX_ERROR_NO_MEMORY;
