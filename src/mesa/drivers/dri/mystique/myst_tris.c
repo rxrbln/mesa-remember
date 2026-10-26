@@ -266,6 +266,29 @@ myst_alpha_check( mystContextPtr mmesa, mystVertex *const *v, int n )
    if (mmesa->alpha_mode == MYST_ALPHA_OFF)
       return MYST_DRAW;
 
+   /* Additive: at most half the pixels, fewer for dark (or transparent)
+    * vertex colors; the key drops the dark texels
+    */
+   if (mmesa->alpha_mode == MYST_ALPHA_ADDITIVE) {
+      GLuint sum = 0;
+
+      if (mmesa->alpha_tex && !mmesa->alpha_modulate) {
+	 sum = 255;
+      } else {
+	 for (i = 0; i < n; i++) {
+	    const GLubyte *c = v[i]->v.color;
+	    GLuint b = MAX3( c[0], c[1], c[2] );
+
+	    sum += mmesa->additive_alpha ? b * c[3] / 255 : b;
+	 }
+	 sum /= n;
+      }
+      if (sum < 16)
+	 return MYST_SKIP;
+      mmesa->trans = (sum < 48 ? 0x7 : sum < 96 ? 0x3 : 0x1) << MYST_TRANS_SHIFT;
+      return MYST_DRAW;
+   }
+
    /* Coverage nearest to the mean alpha: 1/2, 1/4, 1/8 or none of the
     * pixels of the 4x4 patterns, the HAL's thresholds; texel alpha by the
     * key, unless it replaces the fragment alpha

@@ -63,6 +63,10 @@
    DRI_CONF_OPT_B(alpha_stipple, def, \
                   "Alpha blending as screen door transparency (approximate, fast)")
 
+#define DRI_CONF_ADDITIVE_STIPPLE(def) \
+   DRI_CONF_OPT_B(additive_stipple, def, \
+                  "Additive blending as screen door transparency of the bright texels (approximate, fast)")
+
 #define DRI_CONF_NO_RAST(def) \
    DRI_CONF_OPT_B(no_rast, def, "Disable 3D acceleration")
 
@@ -90,6 +94,12 @@
 #define MYST_ALPHA_TEST			1	/* GL alpha test */
 #define MYST_ALPHA_BLEND		2	/* SRC_ALPHA, ONE_MINUS_SRC_ALPHA */
 #define MYST_ALPHA_STIPPLE		3	/* the same as transparency pattern */
+#define MYST_ALPHA_ADDITIVE		4	/* ONE or SRC_ALPHA, ONE as pattern */
+
+/* Key predicate of the keyed texture copy: max(R, G, B) >= ref */
+#define MYST_KEY_COLOR			GL_LUMINANCE
+/* Additive texels drawn: dimmer ones would darken instead of brighten */
+#define MYST_ADDITIVE_KEY		0.5f
 
 /* Texture pitch 8 << 0..7 texels (TEXCTL tpitch), heights to 2048 */
 #define MYST_MAX_TEXTURE_LEVEL		10
@@ -233,6 +243,8 @@ struct myst_context {
    GLboolean alpha_tex;		/* fragment alpha from the texture */
    GLboolean alpha_modulate;	/* times the vertex alpha */
    GLboolean alpha_stipple;	/* driconf alpha_stipple */
+   GLboolean additive_stipple;	/* driconf additive_stipple */
+   GLboolean additive_alpha;	/* additive by SRC_ALPHA, ONE */
    GLuint trans;		/* DWGCTL transparency of the primitive */
 
    GLuint logic_dwgctl;		/* constant colored logic op trapezoids, 0 off */

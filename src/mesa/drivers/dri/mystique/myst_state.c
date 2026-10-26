@@ -226,6 +226,17 @@ mystBlendIsSrcAlpha( const struct gl_context *ctx )
 	  !ctx->DrawBuffer->Visual.alphaBits;
 }
 
+/* Additive blending of the source, plain or by its alpha */
+static GLboolean
+mystBlendIsAdditive( const struct gl_context *ctx )
+{
+   return ctx->Color.Blend[0].EquationRGB == GL_FUNC_ADD &&
+	  (ctx->Color.Blend[0].SrcRGB == GL_ONE ||
+	   ctx->Color.Blend[0].SrcRGB == GL_SRC_ALPHA) &&
+	  ctx->Color.Blend[0].DstRGB == GL_ONE &&
+	  !ctx->DrawBuffer->Visual.alphaBits;
+}
+
 /* GL logic op to access type and boolean op (the mga rop table) */
 static const GLuint myst_rop[16] = {
    MYST_ATYPE_RPL  | 0x00000000, MYST_ATYPE_RSTR | 0x00080000,
@@ -263,6 +274,12 @@ static GLboolean mystUpdateAlpha( struct gl_context *ctx )
    if (test)
       mmesa->alpha_mode = MYST_ALPHA_TEST;
    else if (blend) {
+      /* Additive: the bright texels as transparency pattern, optional */
+      if (mmesa->additive_stipple && mystBlendIsAdditive( ctx )) {
+	 mmesa->alpha_mode = MYST_ALPHA_ADDITIVE;
+	 mmesa->additive_alpha = ctx->Color.Blend[0].SrcRGB == GL_SRC_ALPHA;
+	 return GL_TRUE;
+      }
       if (!mystBlendIsSrcAlpha( ctx ))
 	 return GL_FALSE;
       /* The HAL blends with transparency patterns, depth writes included */

@@ -183,9 +183,12 @@ mystUpdateTextureState( struct gl_context *ctx )
 	tObj->Image[0][tObj->Attrib.BaseLevel] &&
 	mystTexEnv( env, base, &modulate, &textured );
 
-   /* Fragment alpha from the texel for REPLACE and MODULATE */
-   if (ok && mmesa->alpha_mode != MYST_ALPHA_OFF && mystBaseHasAlpha( base ) &&
-       (env == GL_REPLACE || env == GL_MODULATE)) {
+   /* Fragment alpha from the texel for REPLACE and MODULATE, additive
+    * blending keys the dark texels out
+    */
+   if (ok && (env == GL_REPLACE || env == GL_MODULATE) &&
+       ((mmesa->alpha_mode != MYST_ALPHA_OFF && mystBaseHasAlpha( base )) ||
+	mmesa->alpha_mode == MYST_ALPHA_ADDITIVE)) {
       mmesa->alpha_tex = GL_TRUE;
       mmesa->alpha_modulate = env == GL_MODULATE;
       textured = GL_TRUE;
@@ -207,6 +210,11 @@ mystUpdateTextureState( struct gl_context *ctx )
       if (mmesa->alpha_mode == MYST_ALPHA_TEST)
 	 ok = mystSetupKeyTexture( mmesa, t, ctx->Color.AlphaFunc,
 				   ctx->Color.AlphaRef );
+      else if (mmesa->alpha_mode == MYST_ALPHA_ADDITIVE)
+	 ok = mystSetupKeyTexture( mmesa, t,
+				   base == GL_ALPHA || (mmesa->additive_alpha &&
+							mystBaseHasAlpha( base )) ?
+				   GL_GEQUAL : MYST_KEY_COLOR, MYST_ADDITIVE_KEY );
       else if (mmesa->alpha_mode == MYST_ALPHA_STIPPLE)
 	 ok = mystSetupKeyTexture( mmesa, t, t->alpha_binary ? GL_GREATER : GL_GEQUAL,
 				   t->alpha_binary ? 0.0f : 0.5f );
