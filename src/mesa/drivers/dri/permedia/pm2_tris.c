@@ -165,21 +165,25 @@ pm2_emit_vertex(const pm2ContextPtr pm2, uint32_t *p, GLuint store,
       /* Permedia 3: map units, 1.0 the map size */
       const GLfloat unit = pm2->pm3 ? 1.0f : PM2_DELTA_ST_UNIT;
 
+      const GLfloat kw = w * pm2->tex_k;
+
       *p++ = GLINT_CMD_INCREMENT(store + PM2_VS_S, 3);
-      *p++ = fui((f[PM2_V_S] * pm2->tex_scale_s - pm2->tex_off_s * q) * w * unit);
-      *p++ = fui((f[PM2_V_T] * pm2->tex_scale_t - pm2->tex_off_t * q) * w * unit);
-      *p++ = fui(q * w);
+      *p++ = fui((f[PM2_V_S] * pm2->tex_scale_s - pm2->tex_off_s * q) * kw * unit);
+      *p++ = fui((f[PM2_V_T] * pm2->tex_scale_t - pm2->tex_off_t * q) * kw * unit);
+      *p++ = fui(q * kw);
       /* 3D: unit 1 indexes the depth by r/w */
       if (pm2->tex_q == PM2_V_Q3) {
+         const GLfloat kw1 = w * pm2->tex1_k;
+
          *p++ = GLINT_CMD_INCREMENT(store + PM3_VS_S1, 3);
-         *p++ = fui((f[PM2_V_R3] - pm2->tex_off_r * q) * w);
+         *p++ = fui((f[PM2_V_R3] - pm2->tex_off_r * q) * kw1);
          *p++ = fui(0.0f);
-         *p++ = fui(q * w);
+         *p++ = fui(q * kw1);
       }
    }
    /* Permedia 3 unit 1: s1/w, t1/w, q1/w in the Fixed store of the vertex */
    if (pm2->tex1_enabled) {
-      const GLfloat w = f[PM2_V_W];
+      const GLfloat w = f[PM2_V_W] * pm2->tex1_k;
       const GLfloat q = pm2->tex1_has_q ? f[PM2_V_Q1] : 1.0f;
 
       *p++ = GLINT_CMD_INCREMENT(store + PM3_VS_S1, 3);
@@ -322,26 +326,51 @@ pm3_coord(const pm2ContextRec *pm2, const pm2Vertex *v, GLuint c)
    return v->f[c] / q;
 }
 
+/* Unit 1 coordinate c divided by q1 */
+static GLfloat
+pm3_coord1(const pm2ContextRec *pm2, const pm2Vertex *v, GLuint c)
+{
+   const GLfloat q = pm2->tex1_has_q && v->f[PM2_V_Q1] != 0.0f ? v->f[PM2_V_Q1] : 1.0f;
+
+   return v->f[c] / q;
+}
+
+/* Whole periods to move coordinates in [min, max] by, outside +-range */
+static GLfloat
+pm2_period_offset(GLfloat min, GLfloat max, GLfloat period, GLfloat range)
+{
+   if (period == 0.0f || (min >= -range && max <= range))
+      return 0.0f;
+   return floorf(min / period) * period;
+}
+
 /*
  * Texture coordinates of repeated maps far from the origin are moved by
- * whole periods, the hardware coordinate range ends at +-2048 texels.
+ * whole periods: the Permedia 2 coordinate range ends at +-2048 texels,
+ * Permedia 3 mirrored repeat samples within 8 map units (measured).
  */
 static void
 pm2_repeat_offset(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
 {
    GLfloat smin = 0.0f, tmin = 0.0f, smax = 0.0f, tmax = 0.0f;
-   GLfloat off_s = 0.0f, off_t = 0.0f;
+   GLfloat off_s, off_t;
    GLuint i;
 
-   if (!(pm2->tex_repeat_s || pm2->tex_repeat_t || pm2->tex1_repeat_s ||
-         pm2->tex1_repeat_t || pm2->tex_repeat_r))
+   /* offsets of an earlier repeated texture */
+   if (!(pm2->tex_period_s || pm2->tex_period_t || pm2->tex1_period_s ||
+         pm2->tex1_period_t || pm2->tex_period_r)) {
+      if (pm2->tex_off_s || pm2->tex_off_t || pm2->tex_off_r ||
+          pm2->tex1_off_s || pm2->tex1_off_t) {
+         pm2->tex_off_s = pm2->tex_off_t = pm2->tex_off_r = 0.0f;
+         pm2->tex1_off_s = pm2->tex1_off_t = 0.0f;
+         pm2->slot_gen++;
+      }
       return;
+   }
 
    for (i = 0; i < n; i++) {
-      const GLfloat q = pm2->tex_has_q && v[i]->f[pm2->tex_q] != 0.0f ?
-                        v[i]->f[pm2->tex_q] : 1.0f;
-      const GLfloat s = v[i]->f[PM2_V_S] * pm2->tex_scale_s / q;
-      const GLfloat t = v[i]->f[PM2_V_T] * pm2->tex_scale_t / q;
+      const GLfloat s = pm3_coord(pm2, v[i], PM2_V_S) * pm2->tex_scale_s;
+      const GLfloat t = pm3_coord(pm2, v[i], PM2_V_T) * pm2->tex_scale_t;
 
       smin = i ? MIN2(smin, s) : s;
       smax = i ? MAX2(smax, s) : s;
@@ -349,14 +378,10 @@ pm2_repeat_offset(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
       tmax = i ? MAX2(tmax, t) : t;
    }
 
-   /* needs hw test: Permedia 3 coordinate range, moved beyond 8 periods */
-   const GLfloat range = pm2->pm3 ? 8.0f : 1024.0f;
+   const GLfloat range = pm2->pm3 ? 2.0f : 1024.0f;
 
-   if (pm2->tex_repeat_s && (smin < -range || smax > range))
-      off_s = floorf(smin / pm2->tex_scale_s) * pm2->tex_scale_s;
-   if (pm2->tex_repeat_t && (tmin < -range || tmax > range))
-      off_t = floorf(tmin / pm2->tex_scale_t) * pm2->tex_scale_t;
-
+   off_s = pm2_period_offset(smin, smax, pm2->tex_period_s * pm2->tex_scale_s, range);
+   off_t = pm2_period_offset(tmin, tmax, pm2->tex_period_t * pm2->tex_scale_t, range);
    if (off_s != pm2->tex_off_s || off_t != pm2->tex_off_t) {
       pm2->tex_off_s = off_s;
       pm2->tex_off_t = off_t;
@@ -365,7 +390,7 @@ pm2_repeat_offset(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
 
    /* 3D: r in map units */
    if (pm2->tex_q == PM2_V_Q3) {
-      GLfloat rmin = 0.0f, rmax = 0.0f, off_r = 0.0f;
+      GLfloat rmin = 0.0f, rmax = 0.0f, off_r;
 
       for (i = 0; i < n; i++) {
          const GLfloat r = pm3_coord(pm2, v[i], PM2_V_R3);
@@ -373,8 +398,7 @@ pm2_repeat_offset(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
          rmin = i ? MIN2(rmin, r) : r;
          rmax = i ? MAX2(rmax, r) : r;
       }
-      if (pm2->tex_repeat_r && (rmin < -range || rmax > range))
-         off_r = floorf(rmin);
+      off_r = pm2_period_offset(rmin, rmax, pm2->tex_period_r, range);
       if (off_r != pm2->tex_off_r) {
          pm2->tex_off_r = off_r;
          pm2->slot_gen++;
@@ -383,27 +407,123 @@ pm2_repeat_offset(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
 
    /* Permedia 3 unit 1, in map units */
    if (pm2->tex1_enabled) {
-      off_s = off_t = 0.0f;
       for (i = 0; i < n; i++) {
-         const GLfloat q = pm2->tex1_has_q && v[i]->f[PM2_V_Q1] != 0.0f ?
-                           v[i]->f[PM2_V_Q1] : 1.0f;
-         const GLfloat s = v[i]->f[PM2_V_S1] / q;
-         const GLfloat t = v[i]->f[PM2_V_T1] / q;
+         const GLfloat s = pm3_coord1(pm2, v[i], PM2_V_S1);
+         const GLfloat t = pm3_coord1(pm2, v[i], PM2_V_T1);
 
          smin = i ? MIN2(smin, s) : s;
          smax = i ? MAX2(smax, s) : s;
          tmin = i ? MIN2(tmin, t) : t;
          tmax = i ? MAX2(tmax, t) : t;
       }
-      if (pm2->tex1_repeat_s && (smin < -range || smax > range))
-         off_s = floorf(smin);
-      if (pm2->tex1_repeat_t && (tmin < -range || tmax > range))
-         off_t = floorf(tmin);
+      off_s = pm2_period_offset(smin, smax, pm2->tex1_period_s, range);
+      off_t = pm2_period_offset(tmin, tmax, pm2->tex1_period_t, range);
       if (off_s != pm2->tex1_off_s || off_t != pm2->tex1_off_t) {
          pm2->tex1_off_s = off_s;
          pm2->tex1_off_t = off_t;
          pm2->slot_gen++;
       }
+   }
+}
+
+/*
+ * Permedia 3 texture coordinates within the sampled range (measured with
+ * tools/gl-wrap-probe): clamped axes in [-8, 8) map units, mirrored repeat
+ * spans below 6 so the offset brings them there, repeat unlimited
+ */
+static GLboolean
+pm3_tex_range_ok(const pm2ContextRec *pm2, pm2Vertex **v, GLuint n)
+{
+   const GLuint c0[3] = { PM2_V_S, PM2_V_T, PM2_V_R3 };
+   const GLfloat p0[3] = { pm2->tex_period_s, pm2->tex_period_t, pm2->tex_period_r };
+   const GLuint c1[2] = { PM2_V_S1, PM2_V_T1 };
+   const GLfloat p1[2] = { pm2->tex1_period_s, pm2->tex1_period_t };
+   GLuint a, i;
+
+   for (a = 0; a < (pm2->tex_q == PM2_V_Q3 ? 3u : 2u) && pm2->tex_enabled; a++) {
+      GLfloat min = 0.0f, max = 0.0f;
+
+      if (p0[a] == 1.0f)
+         continue;
+      for (i = 0; i < n; i++) {
+         const GLfloat c = pm3_coord(pm2, v[i], c0[a]);
+
+         min = i ? MIN2(min, c) : c;
+         max = i ? MAX2(max, c) : c;
+      }
+      if (p0[a] == 0.0f ? (min < -8.0f || max >= 7.875f) : max - min >= 6.0f)
+         return GL_FALSE;
+   }
+   for (a = 0; a < 2 && pm2->tex1_enabled; a++) {
+      GLfloat min = 0.0f, max = 0.0f;
+
+      if (p1[a] == 1.0f)
+         continue;
+      for (i = 0; i < n; i++) {
+         const GLfloat c = pm3_coord1(pm2, v[i], c1[a]);
+
+         min = i ? MIN2(min, c) : c;
+         max = i ? MAX2(max, c) : c;
+      }
+      if (p1[a] == 0.0f ? (min < -8.0f || max >= 7.875f) : max - min >= 6.0f)
+         return GL_FALSE;
+   }
+   return GL_TRUE;
+}
+
+#define PM3_STQ_MAX		1.875f
+
+/* Power of two scale bringing m within PM3_STQ_MAX, k kept while it fits */
+static GLfloat
+pm3_stq_scale(GLfloat k, GLfloat m)
+{
+   GLuint i;
+
+   if (m * k <= PM3_STQ_MAX && (k >= 1.0f || m * k * 2.0f > PM3_STQ_MAX))
+      return k;
+   k = 1.0f;
+   for (i = 0; i < 64 && m * k > PM3_STQ_MAX; i++)
+      k *= 0.5f;
+   return k;
+}
+
+/*
+ * Permedia 3: S, T, Q given to the Delta unit (s/w, t/w, q/w) beyond +-2
+ * sample wrong texels (measured with tools/gl-wrap-probe, the texture space
+ * s/q is not limited).  Each unit's values of a primitive are scaled by
+ * a common power of two, which keeps s/q.
+ */
+static void
+pm3_stq_normalize(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
+{
+   GLfloat m0 = 0.0f, m1 = 0.0f, k0, k1;
+   GLuint i;
+
+   for (i = 0; i < n; i++) {
+      const GLfloat *f = v[i]->f;
+      const GLfloat w = f[PM2_V_W];
+      const GLfloat q = pm2->tex_has_q ? f[pm2->tex_q] : 1.0f;
+
+      m0 = MAX2(m0, fabsf((f[PM2_V_S] * pm2->tex_scale_s - pm2->tex_off_s * q) * w));
+      m0 = MAX2(m0, fabsf((f[PM2_V_T] * pm2->tex_scale_t - pm2->tex_off_t * q) * w));
+      m0 = MAX2(m0, fabsf(q * w));
+      if (pm2->tex_q == PM2_V_Q3) {
+         m1 = MAX2(m1, fabsf((f[PM2_V_R3] - pm2->tex_off_r * q) * w));
+         m1 = MAX2(m1, fabsf(q * w));
+      } else if (pm2->tex1_enabled) {
+         const GLfloat q1 = pm2->tex1_has_q ? f[PM2_V_Q1] : 1.0f;
+
+         m1 = MAX2(m1, fabsf((f[PM2_V_S1] - pm2->tex1_off_s * q1) * w));
+         m1 = MAX2(m1, fabsf((f[PM2_V_T1] - pm2->tex1_off_t * q1) * w));
+         m1 = MAX2(m1, fabsf(q1 * w));
+      }
+   }
+   k0 = pm3_stq_scale(pm2->tex_k, m0);
+   k1 = pm3_stq_scale(pm2->tex1_k, m1);
+   if (k0 != pm2->tex_k || k1 != pm2->tex1_k) {
+      pm2->tex_k = k0;
+      pm2->tex1_k = k1;
+      pm2->slot_gen++;
    }
 }
 
@@ -450,6 +570,8 @@ pm2_hw_tri_emit(pm2ContextPtr pm2, pm2Vertex **v)
           pm2SelectTexLevel(pm2, pm2TriangleLod(pm2, v[0], v[1], v[2])))
          pm2->slot_gen++;
       pm2_repeat_offset(pm2, v, 3);
+      if (pm2->pm3)
+         pm3_stq_normalize(pm2, v, 3);
    }
 
    p = pm2AllocRegs(pm2, 3 * PM2_VERTEX_DWORDS + 2 + 4);
@@ -466,104 +588,6 @@ pm2_hw_tri_emit(pm2ContextPtr pm2, pm2Vertex **v)
    }
    p = pm2_out(p, PM2_DRAWTRIANGLE, pm2->draw_cmd);
    pm2CommitRegs(pm2, p);
-}
-
-/*
- * Permedia 3: the Delta unit's texture coordinates span about 8 map units
- * (measured, tools/pm3-drm-test 15): beyond that the level of detail and
- * the texels go wrong.  Triangles repeating the map more often are split
- * at the edge midpoints, attributes interpolated perspective correctly.
- */
-#define PM3_COORD_SPAN		7.0f
-#define PM3_SPLIT_DEPTH		6
-
-static void
-pm3_midpoint(const pm2ContextRec *pm2, pm2Vertex *m, const pm2Vertex *a,
-             const pm2Vertex *b)
-{
-   GLuint i;
-
-   for (i = 0; i < PM2_V_SIZE; i++)
-      m->f[i] = 0.5f * (a->f[i] + b->f[i]);
-   /* window x, y, z and colors are linear on the screen, s, t, q in 1/w */
-   if (m->f[PM2_V_W] != 0.0f)
-      for (i = PM2_V_S; i <= PM2_V_Q1; i++)
-         m->f[i] = 0.5f * (a->f[i] * a->f[PM2_V_W] + b->f[i] * b->f[PM2_V_W]) /
-                   m->f[PM2_V_W];
-}
-
-/* Returns GL_TRUE if the triangle was drawn in pieces */
-static GLboolean
-pm3_split_tri(pm2ContextPtr pm2, pm2Vertex **v, GLuint depth)
-{
-   GLfloat smin = 0, smax = 0, tmin = 0, tmax = 0;
-   pm2Vertex m[3], *t[3];
-   GLuint i;
-
-   for (i = 0; i < 3; i++) {
-      const GLfloat s = pm3_coord(pm2, v[i], PM2_V_S);
-      const GLfloat tc = pm3_coord(pm2, v[i], PM2_V_T);
-
-      smin = i ? MIN2(smin, s) : s;
-      smax = i ? MAX2(smax, s) : s;
-      tmin = i ? MIN2(tmin, tc) : tc;
-      tmax = i ? MAX2(tmax, tc) : tc;
-   }
-   if (pm2->tex_q == PM2_V_Q3) {
-      GLfloat rmin = 0, rmax = 0;
-
-      for (i = 0; i < 3; i++) {
-         const GLfloat r = pm3_coord(pm2, v[i], PM2_V_R3);
-
-         rmin = i ? MIN2(rmin, r) : r;
-         rmax = i ? MAX2(rmax, r) : r;
-      }
-      smax = MAX2(smax - smin, rmax - rmin);
-      smin = 0.0f;
-   }
-   if (pm2->tex1_enabled) {
-      GLfloat s1min = 0, s1max = 0, t1min = 0, t1max = 0;
-
-      for (i = 0; i < 3; i++) {
-         const GLfloat q = pm2->tex1_has_q && v[i]->f[PM2_V_Q1] != 0.0f ?
-                           v[i]->f[PM2_V_Q1] : 1.0f;
-         const GLfloat s1 = v[i]->f[PM2_V_S1] / q, t1 = v[i]->f[PM2_V_T1] / q;
-
-         s1min = i ? MIN2(s1min, s1) : s1;
-         s1max = i ? MAX2(s1max, s1) : s1;
-         t1min = i ? MIN2(t1min, t1) : t1;
-         t1max = i ? MAX2(t1max, t1) : t1;
-      }
-      smax = MAX2(smax - smin, s1max - s1min);
-      tmax = MAX2(tmax - tmin, t1max - t1min);
-      smin = tmin = 0.0f;
-   }
-   if ((smax - smin <= PM3_COORD_SPAN && tmax - tmin <= PM3_COORD_SPAN) || !depth)
-      return GL_FALSE;
-
-   pm3_midpoint(pm2, &m[0], v[0], v[1]);
-   pm3_midpoint(pm2, &m[1], v[1], v[2]);
-   pm3_midpoint(pm2, &m[2], v[2], v[0]);
-
-   /* the pieces live on the stack: no Delta store reuse by pointer */
-   t[0] = v[0]; t[1] = &m[0]; t[2] = &m[2];
-   pm2->slot_gen++;
-   if (!pm3_split_tri(pm2, t, depth - 1))
-      pm2_hw_tri_emit(pm2, t);
-   t[0] = &m[0]; t[1] = v[1]; t[2] = &m[1];
-   pm2->slot_gen++;
-   if (!pm3_split_tri(pm2, t, depth - 1))
-      pm2_hw_tri_emit(pm2, t);
-   t[0] = &m[2]; t[1] = &m[1]; t[2] = v[2];
-   pm2->slot_gen++;
-   if (!pm3_split_tri(pm2, t, depth - 1))
-      pm2_hw_tri_emit(pm2, t);
-   t[0] = &m[0]; t[1] = &m[1]; t[2] = &m[2];
-   pm2->slot_gen++;
-   if (!pm3_split_tri(pm2, t, depth - 1))
-      pm2_hw_tri_emit(pm2, t);
-   pm2->slot_gen++;
-   return GL_TRUE;
 }
 
 static void
@@ -590,11 +614,12 @@ pm2_hw_tri(pm2ContextPtr pm2, pm2Vertex *v0, pm2Vertex *v1, pm2Vertex *v2)
       pm2_sw_tri(pm2, v0, v1, v2);
       return;
    }
-   pm2SwFinish(pm2);
-
-   if (pm2->pm3 && (pm2->tex_enabled || pm2->tex1_enabled) &&
-       pm3_split_tri(pm2, v, PM3_SPLIT_DEPTH))
+   /* coordinates the Permedia 3 can not sample */
+   if (pm2->pm3 && pm2->tex_enabled && !pm3_tex_range_ok(pm2, v, 3)) {
+      pm2_sw_tri(pm2, v0, v1, v2);
       return;
+   }
+   pm2SwFinish(pm2);
    pm2_hw_tri_emit(pm2, v);
 }
 
@@ -691,11 +716,17 @@ pm2_hw_line(pm2ContextPtr pm2, pm2Vertex *v0, pm2Vertex *v1)
       return;
    }
 
+   if (pm2->pm3 && pm2->tex_enabled && !pm3_tex_range_ok(pm2, v, 2)) {
+      pm2_sw_line(pm2, v0, v1);
+      return;
+   }
    pm2SwFinish(pm2);
    if (pm2->tex_enabled) {
       if (pm2->tex_lod && pm2SelectTexLevel(pm2, pm2LineLod(pm2, v0, v1)))
          pm2->slot_gen++;
       pm2_repeat_offset(pm2, v, 2);
+      if (pm2->pm3)
+         pm3_stq_normalize(pm2, v, 2);
    }
 
    p = pm2AllocRegs(pm2, 2 * PM2_VERTEX_DWORDS + 2);

@@ -211,6 +211,10 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
 
    /* Permedia 3: 4:2:2 texture types with YUVMode (full range BT.601) */
    ctx->Extensions.MESA_ycbcr_texture = pm2->pm3;
+   /* Permedia 3 composite unit: combine and crossbar, DOT3 and color interpolants by swrast */
+   ctx->Extensions.ARB_texture_env_combine = pm2->pm3;
+   ctx->Extensions.ARB_texture_env_crossbar = pm2->pm3;
+   ctx->Extensions.ATI_texture_env_combine3 = pm2->pm3;
    _mesa_override_extensions(ctx);
    _mesa_compute_version(ctx);
    if (ctx->Version < ctx_config->major_version * 10 +

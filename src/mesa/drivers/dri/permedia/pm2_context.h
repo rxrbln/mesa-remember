@@ -220,7 +220,9 @@ struct pm2_hw_state {
    GLuint texture_color_mode1;	/* Permedia 3: composite color mode 1 */
    GLuint texture_alpha_mode1;	/* Permedia 3: composite alpha mode 1 */
    GLuint texture_app_mode;	/* Permedia 3: TextureApplicationMode, 0 composite */
-   GLuint texture_env_color;	/* Permedia 3 */
+   GLuint texture_env_color;
+   GLuint texture_factor[2];	/* Permedia 3 composite constants, GL_COMBINE */
+   GLuint texture_border[2];	/* Permedia 3 border colors of the units */	/* Permedia 3 */
    GLuint texture_data_format;	/* Permedia 3: TextureFilterMode */
 
    GLuint yuv_mode;
@@ -282,8 +284,9 @@ struct pm2_context {
    pm2TexObj *tex1;
    GLboolean tex1_enabled;
    GLboolean tex1_has_q;
-   GLboolean tex1_repeat_s, tex1_repeat_t;
+   GLfloat tex1_period_s, tex1_period_t;
    GLfloat tex1_off_s, tex1_off_t;
+   GLfloat tex1_k;		/* Permedia 3 S1, T1, Q1 scale */
    GLboolean tex_lod_tri;	/* LOD per triangle in LOD/LOD1, both units mipmap filtered */
    GLuint tex1_levels;		/* levels in slots 12-15 */
    GLfloat tex1_level0_w, tex1_level0_h;
@@ -302,13 +305,15 @@ struct pm2_context {
    GLint tex_min_level, tex_max_level;	/* stored levels usable */
    GLfloat tex_min_lod, tex_max_lod, tex_lod_bias;
    GLuint tex_wrap;		/* TextureReadMode wrap bits */
-   GLboolean tex_repeat_s, tex_repeat_t;
+   /* wrap periods in map units: 1 repeat, 2 mirrored repeat, 0 clamps */
+   GLfloat tex_period_s, tex_period_t;
+   GLfloat tex_k;		/* Permedia 3 S, T, Q scale */
    GLfloat tex_scale_s, tex_scale_t;	/* texcoord to texels */
    GLint texture_depth;		/* DRI_CONF_TEXTURE_DEPTH_*, FB resolved */
    GLboolean subpatch;		/* subpatched textures: kernel and driconf */
    GLfloat tex_off_s, tex_off_t;	/* repeat offset in hardware units */
    GLboolean tex_3d;		/* Permedia 3 3D texture, r on unit 1 */
-   GLboolean tex_repeat_r;
+   GLfloat tex_period_r;
    GLfloat tex_off_r;
    GLfloat tex_level0_w, tex_level0_h;
 

@@ -690,8 +690,8 @@ pm2UpdateTexture(pm2ContextPtr pm2)
       FALLBACK(pm2, PM2_FALLBACK_TEXLOD, GL_TRUE);
    pm2->tex_wrap = (pm2_tex_wrap(samp->Attrib.WrapS) << PM2_TRM_SWRAP_SHIFT) |
                    (pm2_tex_wrap(samp->Attrib.WrapT) << PM2_TRM_TWRAP_SHIFT);
-   pm2->tex_repeat_s = samp->Attrib.WrapS == GL_REPEAT;
-   pm2->tex_repeat_t = samp->Attrib.WrapT == GL_REPEAT;
+   pm2->tex_period_s = samp->Attrib.WrapS == GL_REPEAT ? 1.0f : 0.0f;
+   pm2->tex_period_t = samp->Attrib.WrapT == GL_REPEAT ? 1.0f : 0.0f;
    pm2->tex_level0_w = 1u << t->level[0].width_log2;
    pm2->tex_level0_h = 1u << t->level[0].height_log2;
 

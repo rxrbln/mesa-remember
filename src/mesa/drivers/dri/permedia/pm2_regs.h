@@ -300,26 +300,47 @@
 #define PM3_TEXTURECOMPOSITEALPHAMODE0	0x662
 #define PM3_TEXTURECOMPOSITECOLORMODE1	0x663
 #define PM3_TEXTURECOMPOSITEALPHAMODE1	0x664
+#define PM3_TEXTURECOMPOSITEFACTOR0	0x665	/* constant of stage 0, ABGR (measured) */
+#define PM3_TEXTURECOMPOSITEFACTOR1	0x666	/* of stage 1 */
+#define PM3_TEXTUREBORDERCOLOR0		0x095	/* GL_CLAMP border, R in bits 7:0 */
+#define PM3_TEXTUREBORDERCOLOR1		0x09f
+/* composite stage fields, measured with tools/pm3-drm-test 25 */
 #	define PM3_TC_ARG1_SHIFT		1
+#	define PM3_TC_INV_ARG1			(1 << 5)	/* 1 - Arg1 */
 #	define PM3_TC_ARG2_SHIFT		6
+#	define PM3_TC_INV_ARG2			(1 << 10)
 #	define PM3_TC_I_SHIFT			11
+#	define PM3_TC_INV_I			(1 << 14)
 #	define PM3_TC_SELECT_ARG2		(1 << 15)
 #	define PM3_TC_OP_SHIFT			17
-#	define PM3_TC_DEFAULT			((1 << 0) | (1 << 16) | (1 << 21))
+#	define PM3_TC_SCALE_SHIFT		21	/* 0 1/2, 1 1, 2 2, 3 4 */
+#	define PM3_TC_DEFAULT			((1 << 0) | (1 << 16) | (1 << 21))	/* bit 16: Arg2 used */
 #	define PM3_TC_PREV_COLOR		0
 #	define PM3_TC_PREV_ALPHA		1
 #	define PM3_TC_FRAG_COLOR		2
 #	define PM3_TC_FRAG_ALPHA		3
+#	define PM3_TC_CONST_COLOR		4
+#	define PM3_TC_CONST_ALPHA		5
 #	define PM3_TC_TEX0_COLOR		6
 #	define PM3_TC_TEX0_ALPHA		7
 #	define PM3_TC_TEX1_COLOR		8
 #	define PM3_TC_TEX1_ALPHA		9
+#	define PM3_TC_ZERO			10
+#	define PM3_TC_I_PREV_ALPHA		0
+#	define PM3_TC_I_FRAG_ALPHA		1
+#	define PM3_TC_I_CONST_ALPHA		2
 #	define PM3_TC_I_TEX0_ALPHA		3
 #	define PM3_TC_I_TEX1_ALPHA		4
 #	define PM3_TC_OP_ARG		0	/* Arg1, Arg2 with SELECT_ARG2 */
 #	define PM3_TC_OP_ADD			1
+#	define PM3_TC_OP_ADD_SIGNED		2	/* Arg1 + Arg2 - 0.5 */
+#	define PM3_TC_OP_SUBTRACT		3	/* Arg1 - Arg2 */
 #	define PM3_TC_OP_MODULATE		4
 #	define PM3_TC_OP_LERP			5	/* Arg1 * (1 - I) + Arg2 * I */
+#	define PM3_TC_OP_MODULATE_ADD_I	6	/* Arg1 * Arg2 + I */
+#	define PM3_TC_OP_MODULATE_I_ADD	7	/* Arg1 * I + Arg2 */
+#	define PM3_TC_OP_SCREEN		8	/* Arg1 + Arg2 - Arg1 * Arg2 */
+#	define PM3_TC_OP_SIGNED_MODULATE	9	/* (Arg1 - 0.5) * (Arg2 - 0.5), wraps */
 #define PM3_TEXTUREINDEXMODE0		0x667
 #define PM3_TEXTUREINDEXMODE1		0x668
 #define PM3_LOD				0x07a	/* per triangle LOD of unit 0, 8 fraction bits */

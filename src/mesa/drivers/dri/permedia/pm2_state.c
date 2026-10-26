@@ -907,4 +907,5 @@ pm2InitState(pm2ContextPtr pm2)
    pm2->tex_want_level = 0;
    pm2->alpha_scaled = 255;
    pm2->tex_scale_s = pm2->tex_scale_t = 1.0f;
+   pm2->tex_k = pm2->tex1_k = 1.0f;
 }
