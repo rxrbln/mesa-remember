@@ -231,6 +231,163 @@ pm2_clear_lb_block(pm2ContextPtr pm2, struct pm2_renderbuffer *drb, GLuint v)
    return GL_TRUE;
 }
 
+/* Permedia 3 has no rectangle primitive: a trapezoid with vertical edges */
+static uint32_t *
+pm3_out_rect(uint32_t *p, GLuint x, GLuint y, GLuint w, GLuint h, GLuint render)
+{
+   p = pm2_out(p, PM2_STARTXDOM, x << 16);
+   p = pm2_out(p, PM2_STARTXSUB, (x + w) << 16);
+   p = pm2_out(p, PM2_STARTY, y << 16);
+   p = pm2_out(p, PM2_COUNT, h);
+   p = pm2_out(p, PM2_DXDOM, 0);
+   p = pm2_out(p, PM2_DXSUB, 0);
+   p = pm2_out(p, PM2_DY, 1 << 16);
+   return pm2_out(p, PM2_RENDER, PM2_RENDER_TRAPEZOID | render);
+}
+
+/*
+ * Permedia 3 block fill of a whole buffer with a 32 bit value, the scissor
+ * applies.  Block fills of 32 bit pixels cover only part of a span
+ * (measured, as the X driver notes): those buffers are filled as 16 bit
+ * pixels of twice the width.  The next primitive binds the render target
+ * again.
+ */
+static GLboolean
+pm3_clear_block(pm2ContextPtr pm2, struct pm2_renderbuffer *rb, GLuint v)
+{
+   const GLuint scale = rb->cpp == 4 ? 2 : 1;
+   const GLuint pitch = rb->hw_pitch * scale, width = pm2->width * scale;
+   const struct pm2_hw_state *hw = &pm2->hw;
+   uint32_t *p;
+   int bi;
+
+   if (pitch > PM3_MAX_COORD || width > PM3_MAX_COORD)
+      return GL_FALSE;
+   if (pm2->cmdbuf.used + 64 > PM2_CMDBUF_FLUSH_DWORDS)
+      pm2FlushCmdBuf(pm2);
+   if (pm2->dirty)
+      pm2EmitState(pm2);
+
+   bi = pm2_cmdbuf_add_bo(&pm2->cmdbuf, rb->bo,
+                          GLINT_SUBMIT_BO_READ | GLINT_SUBMIT_BO_WRITE);
+   if (bi < 0)
+      return GL_FALSE;
+   pm3_emit_target(pm2, bi, 0, -1, 0, pitch, width, pm2->height, 2);
+
+   p = pm2_cmdbuf_regs_begin(&pm2->cmdbuf, 2 * 15);
+   if (!p)
+      return GL_FALSE;
+   p = pm2_out(p, PM2_SCISSORMODE, hw->scissor_mode);
+   p = pm2_out(p, PM2_SCISSORMINXY, (hw->scissor_min & 0xffff0000) |
+               ((hw->scissor_min & 0xffff) * scale));
+   p = pm2_out(p, PM2_SCISSORMAXXY, (hw->scissor_max & 0xffff0000) |
+               ((hw->scissor_max & 0xffff) * scale));
+   p = pm2_out(p, PM2_FBWRITEMODE, 1);
+   p = pm2_out(p, PM2_FBHARDWAREWRITEMASK,
+               rb == pm2->draw_rb ? hw->fb_hw_write_mask : 0xffffffff);
+   p = pm2_out(p, PM2_FBBLOCKCOLOR, rb->cpp == 2 ? v << 16 | (v & 0xffff) : v);
+   p = pm3_out_rect(p, 0, 0, width, pm2->height, PM2_RENDER_FASTFILL);
+   pm2CommitRegs(pm2, p);
+   pm2->dirty |= PM2_UPLOAD_TARGET | PM2_UPLOAD_FB | PM2_UPLOAD_LB |
+                 PM2_UPLOAD_SCISSOR;
+   return GL_TRUE;
+}
+
+/* Permedia 3 depth or stencil of a 24/8 buffer, the other plane kept */
+static void
+pm3_clear_depth_unit(pm2ContextPtr pm2, GLboolean depth, GLboolean stencil)
+{
+   struct gl_context *ctx = &pm2->glCtx;
+   const GLuint z = MIN2((GLuint) (ctx->Depth.Clear * 0x1000000), 0xffffff);
+   GLuint ds = PM2_DM_ENABLE | PM2_DM_SOURCE_REG | (7 << PM2_DM_FUNC_SHIFT);
+   uint32_t *p;
+
+   if (depth)
+      ds |= PM2_DM_WRITE;
+   p = pm2AllocRegs(pm2, 2 * 20);
+   if (!p)
+      return;
+   p = pm2_out(p, PM2_FBWRITEMODE, 0);
+   p = pm2_out(p, PM3_FBDESTREADMODE, 0);
+   p = pm2_out(p, PM2_COLORDDAMODE, 0);
+   p = pm2_out(p, PM2_FOGMODE, 0);
+   p = pm2_out(p, PM2_LBREADFORMAT, PM3_LBF_DEPTH24 | PM3_LBF_STENCIL8);
+   p = pm2_out(p, PM2_LBWRITEFORMAT, PM3_LBF_DEPTH24 | PM3_LBF_STENCIL8);
+   p = pm2_out(p, PM3_LBDESTREADMODE, 1);
+   p = pm2_out(p, PM2_LBWRITEMODE, 1 | PM3_LBWM_BYTEENABLES);
+   p = pm2_out(p, PM2_WINDOW, 0);
+   p = pm2_out(p, PM2_DEPTH, z);
+   p = pm2_out(p, PM2_DEPTHMODE, ds);
+   p = pm2_out(p, PM2_STENCILDATA, (ctx->Stencil.Clear & 0xff) | (0xff << 8) |
+               (stencil ? (ctx->Stencil.WriteMask[0] & 0xff) << 16 : 0));
+   p = pm2_out(p, PM2_STENCILMODE, 1 | (7 << PM2_SM_FUNC_SHIFT) |
+               ((stencil ? PM2_SOP_REPLACE : PM2_SOP_KEEP) << PM2_SM_DPPASS_SHIFT));
+   p = pm3_out_rect(p, 0, 0, pm2->width, pm2->height, 0);
+   pm2CommitRegs(pm2, p);
+   pm2->dirty |= PM2_UPLOAD_FB | PM2_UPLOAD_LB | PM2_UPLOAD_SHADE;
+}
+
+static void
+pm3Clear(struct gl_context *ctx, GLbitfield mask, GLbitfield softwareMask)
+{
+   pm2ContextPtr pm2 = PM2_CONTEXT(ctx);
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct pm2_renderbuffer *drb = pm2->depth_rb;
+   GLboolean depth, stencil;
+   GLuint i;
+
+   if (!ctx->Depth.Mask)
+      mask &= ~BUFFER_BIT_DEPTH;
+   if (!(ctx->Stencil.WriteMask[0] & 0xff))
+      mask &= ~BUFFER_BIT_STENCIL;
+   if (!drb || !drb->bo || (!drb->z24s8 && (mask & BUFFER_BIT_STENCIL))) {
+      softwareMask |= mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
+      mask &= ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
+   }
+   depth = (mask & BUFFER_BIT_DEPTH) != 0;
+   stencil = (mask & BUFFER_BIT_STENCIL) != 0;
+
+   pm2SwFinish(pm2);
+
+   for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
+      gl_buffer_index idx = fb->_ColorDrawBufferIndexes[i];
+      struct gl_renderbuffer *rb = fb->_ColorDrawBuffers[i];
+
+      if (idx == BUFFER_NONE || !rb || !(mask & BITFIELD_BIT(idx)) ||
+          pm2_renderbuffer(rb) != pm2->draw_rb)
+         continue;
+      if (!pm3_clear_block(pm2, pm2->draw_rb,
+                           pm2_pack_clear_color(ctx, pm2->draw_rb->cpp)))
+         continue;
+      mask &= ~BITFIELD_BIT(idx);
+      if (idx == BUFFER_FRONT_LEFT)
+         pm2->front_buffer_dirty = GL_TRUE;
+   }
+
+   /* whole local buffer pixels replaced: a block fill */
+   if (depth && (!drb->z24s8 || stencil)) {
+      GLuint v;
+
+      if (drb->z24s8)
+         v = MIN2((GLuint) (ctx->Depth.Clear * 0x1000000), 0xffffff) |
+             (GLuint) (ctx->Stencil.Clear & 0xff) << 24;
+      else
+         v = MIN2((GLuint) (ctx->Depth.Clear * 0x10000), 0xffff);
+      if (pm3_clear_block(pm2, drb, v)) {
+         mask &= ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
+         depth = stencil = GL_FALSE;
+      }
+   }
+   if ((depth || stencil) && drb->z24s8) {
+      pm3_clear_depth_unit(pm2, depth, stencil);
+      mask &= ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
+   }
+
+   softwareMask |= mask;
+   if (softwareMask)
+      _swrast_Clear(ctx, softwareMask);
+}
+
 static void
 pm2Clear(struct gl_context *ctx, GLbitfield mask)
 {
@@ -251,6 +408,11 @@ pm2Clear(struct gl_context *ctx, GLbitfield mask)
       return;
    }
    mask &= ~BUFFER_BIT_ACCUM;
+
+   if (pm2->pm3) {
+      pm3Clear(ctx, mask, softwareMask);
+      return;
+   }
 
    if (!ctx->Depth.Mask)
       mask &= ~BUFFER_BIT_DEPTH;

@@ -110,6 +110,7 @@ struct pm2_renderbuffer {
    GLuint cpp;
    GLuint hw_pitch;		/* pixels, 0 if not a partial product width */
    GLboolean stencil;		/* 15 bit depth with the stencil bit 15 */
+   GLboolean z24s8;		/* Permedia 3: 24 bit depth, 8 bit stencil above */
    GLboolean stencil_view;	/* the stencil bit of a depth_rb with stencil */
    __DRIdrawable *dPriv;
 
@@ -180,7 +181,8 @@ struct pm2_hw_state {
    GLuint fb_write_mode;
    GLuint fb_hw_write_mask;
    GLuint dither_mode;
-   GLuint alpha_blend_mode;
+   GLuint alpha_blend_mode;	/* Permedia 3: AlphaBlendColorMode */
+   GLuint alpha_blend_alpha_mode;	/* Permedia 3 */
    GLuint logical_op_mode;
 
    GLuint lb_read_mode;
@@ -219,6 +221,7 @@ struct pm2_context {
 
    __DRIcontext *driContext;
    pm2ScreenPtr screen;
+   GLboolean pm3;		/* Permedia 3 registers */
 
    GLuint new_gl_state;		/* _NEW_* since the last state update */
    GLuint new_render_state;	/* _NEW_* since the render functions were chosen */
@@ -325,6 +328,9 @@ void pm2EmitState(pm2ContextPtr pm2);
 void pm2UpdateDrawBuffer(struct gl_context *ctx);
 void pm2UpdateViewport(struct gl_context *ctx);
 void pm2UpdateAlphaTest(pm2ContextPtr pm2);
+void pm3_emit_target(pm2ContextPtr pm2, int ci, uint32_t offset, int di,
+                     GLuint dcpp, GLuint pitch, GLuint width, GLuint height,
+                     GLuint cpp);
 
 				/* pm2_tris.c */
 void pm2InitTriFuncs(struct gl_context *ctx);

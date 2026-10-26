@@ -25,7 +25,9 @@
 /**
  * \file pm2_regs.h
  * Permedia 2 (TI TVP4020) tags and register fields, after the TVP4020
- * Programmer's Reference Manual ("PRM p." = PDF page).
+ * Programmer's Reference Manual ("PRM p." = PDF page), and the Permedia 3
+ * differences (pm3fb.h, the 3Dlabs Windows driver and measurements with
+ * tools/pm3-drm-test).
  */
 
 #ifndef PM2_REGS_H
@@ -200,5 +202,17 @@
 #	define PM2_DELTA_TEX_NORMALIZE		(2 << 14)
 #define PM2_DRAWTRIANGLE		0x261
 #define PM2_DRAWLINE01			0x263
+
+/* Permedia 3: the units above at the same tags unless listed here */
+#	define PM3_DELTA_DEPTH24		(2 << 2)	/* 0 15, 1 16, 3 31 bit (measured) */
+#	define PM3_LBF_DEPTH24			(1 << 0)	/* 0 16, 2 32, 3 15 bit (measured) */
+#	define PM3_LBF_STENCIL8			((8 << 2) | (24 << 6))	/* width, position */
+#	define PM3_LBWM_BYTEENABLES		(0xf << 24)	/* Windows driver */
+#define PM3_FBDESTREADMODE		0x5dc
+#	define PM3_FBDRM_READ			((1 << 0) | (1 << 8))	/* buffer 0 */
+#define PM3_LBDESTREADMODE		0x6a0
+#define PM3_ALPHABLENDCOLORMODE		0x5f4
+#define PM3_ALPHABLENDALPHAMODE		0x5f5
+#define PM3_MAX_COORD			4095	/* buffer widths, screen size */
 
 #endif

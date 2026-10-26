@@ -90,6 +90,8 @@ pm2GetParam(int fd, uint32_t param, uint64_t *value)
 const char *
 pm2GetRendererString(const pm2ScreenRec *screen)
 {
+   if (screen->pm3)
+      return "3Dlabs Permedia 3";
    return (screen->device_id >> 16) == 0x104c ? "TI TVP4020 Permedia 2" :
           (screen->device_id & 0xffff) == 0x0009 ? "3Dlabs Permedia 2v" :
                                                    "3Dlabs Permedia 2";
@@ -97,12 +99,14 @@ pm2GetRendererString(const pm2ScreenRec *screen)
 
 
 /*
- * 16 bit depth or 15 bit depth with a 1 bit stencil in the local buffer
- * (PRM p.34-35).  The 32 bpp configurations render with the 8888 format.
+ * Permedia 2: 16 bit depth or 15 bit depth with a 1 bit stencil in the
+ * local buffer (PRM p.34-35).  Permedia 3: 16 bit depth or 24 bit depth
+ * with 8 bit stencil.  The 32 bpp configurations render with the 8888
+ * format.
  * needs hw test: 32 bpp rendering quality (PRM p.127 against App F p.308)
  */
 static const __DRIconfig **
-pm2FillInModes(void)
+pm2FillInModes(GLboolean pm3)
 {
    static const mesa_format formats[3] = {
       MESA_FORMAT_B5G6R5_UNORM,
@@ -113,8 +117,12 @@ pm2FillInModes(void)
       __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
    };
    /* 15 bit depth with the stencil bit, shown as 16 bit depth */
-   static const uint8_t depth_bits[] = { 0, 16, 16 };
-   static const uint8_t stencil_bits[] = { 0, 0, 1 };
+   static const uint8_t pm2_depth_bits[] = { 0, 16, 16 };
+   static const uint8_t pm2_stencil_bits[] = { 0, 0, 1 };
+   static const uint8_t pm3_depth_bits[] = { 0, 16, 24 };
+   static const uint8_t pm3_stencil_bits[] = { 0, 0, 8 };
+   const uint8_t *depth_bits = pm3 ? pm3_depth_bits : pm2_depth_bits;
+   const uint8_t *stencil_bits = pm3 ? pm3_stencil_bits : pm2_stencil_bits;
    uint8_t msaa_samples_array[1] = { 0 };
    __DRIconfig **configs = NULL;
    unsigned i;
@@ -123,7 +131,7 @@ pm2FillInModes(void)
       __DRIconfig **new_configs;
 
       new_configs = driCreateConfigs(formats[i], depth_bits, stencil_bits,
-                                     ARRAY_SIZE(depth_bits),
+                                     ARRAY_SIZE(pm2_depth_bits),
                                      back_buffer_modes,
                                      ARRAY_SIZE(back_buffer_modes),
                                      msaa_samples_array,
@@ -229,8 +237,8 @@ pm2InitScreen(__DRIscreen *sPriv)
    uint64_t value;
 
    if (pm2GetParam(sPriv->fd, GLINT_PARAM_CHIP, &value) ||
-       value != GLINT_CHIP_PERMEDIA2) {
-      fprintf(stderr, "permedia: no Permedia 2 glint kernel driver\n");
+       (value != GLINT_CHIP_PERMEDIA2 && value != GLINT_CHIP_PERMEDIA3)) {
+      fprintf(stderr, "permedia: no Permedia 2 or 3 glint kernel driver\n");
       return NULL;
    }
 
@@ -238,6 +246,7 @@ pm2InitScreen(__DRIscreen *sPriv)
    if (!screen)
       return NULL;
    screen->driScreen = sPriv;
+   screen->pm3 = value == GLINT_CHIP_PERMEDIA3;
 
    if (pm2GetParam(sPriv->fd, GLINT_PARAM_VRAM_SIZE, &screen->vram_size) ||
        pm2GetParam(sPriv->fd, GLINT_PARAM_MAX_CMD, &value))
@@ -258,7 +267,7 @@ pm2InitScreen(__DRIscreen *sPriv)
    sPriv->extensions = pm2ScreenExtensions;
    sPriv->max_gl_compat_version = 12;
 
-   return pm2FillInModes();
+   return pm2FillInModes(screen->pm3);
 
 fail:
    free(screen);
@@ -317,7 +326,16 @@ pm2CreateBuffer(__DRIscreen *driScrnPriv, __DRIdrawable *driDrawPriv,
                               &pfb->color_rb[1]->base.Base);
    }
 
-   if (mesaVis->depthBits) {
+   if (mesaVis->depthBits == 24) {
+      /* Permedia 3: one buffer holds both, swrast reads it directly */
+      pfb->depth_rb = pm2_create_renderbuffer(MESA_FORMAT_S8_UINT_Z24_UNORM,
+                                              driDrawPriv);
+      pfb->depth_rb->z24s8 = GL_TRUE;
+      _mesa_attach_and_own_rb(&pfb->base, BUFFER_DEPTH,
+                              &pfb->depth_rb->base.Base);
+      _mesa_attach_and_reference_rb(&pfb->base, BUFFER_STENCIL,
+                                    &pfb->depth_rb->base.Base);
+   } else if (mesaVis->depthBits) {
       const GLboolean stencil = mesaVis->stencilBits > 0;
 
       pfb->depth_rb = pm2_create_renderbuffer(MESA_FORMAT_Z_UNORM16,

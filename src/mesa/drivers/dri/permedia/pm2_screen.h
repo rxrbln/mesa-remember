@@ -43,6 +43,7 @@ typedef struct pm2_screen {
    uint64_t vram_size;		/* bytes of unified video memory */
    unsigned max_cmd;		/* data dwords of one GLINT command */
    GLboolean subpatch;		/* kernel accepts subpatched textures */
+   GLboolean pm3;		/* Permedia 3 */
 
    driOptionCache optionCache;
 } pm2ScreenRec, *pm2ScreenPtr;

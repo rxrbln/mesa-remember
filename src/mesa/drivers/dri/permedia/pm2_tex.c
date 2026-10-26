@@ -491,6 +491,10 @@ pm2UpdateTexture(pm2ContextPtr pm2)
    t = pm2_texture(tObj);
    pm2->tex = t;
 
+   /* needs hw test: Permedia 3 texture unit fields */
+   if (pm2->pm3)
+      return GL_FALSE;
+
    if (t->dirty || !t->bo)
       t->hw_ok = pm2_tex_layout(ctx, t) && pm2_tex_upload(pm2, t);
    if (!t->hw_ok)
