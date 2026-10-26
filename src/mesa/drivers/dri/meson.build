@@ -109,10 +109,10 @@ if with_dri_i128
   _dri_drivers += libi128
   _dri_link += 'i128_dri.so'
 endif
-if with_dri_permedia2
-  subdir('permedia2')
-  _dri_drivers += libpermedia2
-  _dri_link += 'permedia2_dri.so'
+if with_dri_permedia
+  subdir('permedia')
+  _dri_drivers += libpermedia
+  _dri_link += ['permedia_dri.so', 'permedia2_dri.so', 'permedia3_dri.so']
 endif
 if with_dri_mystique
   subdir('mystique')

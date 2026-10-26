@@ -103,8 +103,10 @@ pm2UpdateDrawBuffer(struct gl_context *ctx)
    if (fb && _mesa_is_winsys_fbo(fb) && fb->_NumColorDrawBuffers == 1 &&
        fb->_ColorDrawBuffers[0]) {
       rb = pm2_renderbuffer(fb->_ColorDrawBuffers[0]);
+      const GLuint max = pm2->pm3 ? PM3_MAX_COORD : PM2_MAX_COORD;
+
       ok = rb->bo && rb->hw_pitch && (rb->cpp == 2 || rb->cpp == 4) &&
-           fb->Width <= PM2_MAX_COORD && fb->Height <= PM2_MAX_COORD;
+           fb->Width <= max && fb->Height <= max;
    }
 
    /* the depth buffer shares the pitch, a software one rules hardware out */
@@ -116,6 +118,10 @@ pm2UpdateDrawBuffer(struct gl_context *ctx)
           drb->hw_pitch != rb->hw_pitch)
          ok = GL_FALSE;
    }
+
+   /* the Delta unit resolves 24 bit depth to 2 units (piglit gl-1.4-polygon-offset) */
+   if (fb && drb && drb->z24s8)
+      fb->_MRD = 2.0f / fb->_DepthMaxF;
 
    pm2->draw_rb = ok ? rb : NULL;
    pm2->depth_rb = ok ? drb : NULL;
@@ -158,6 +164,76 @@ pm2_blend_op(GLenum src, GLenum dst, GLuint *ramp)
    return -1;
 }
 
+/* Permedia 3 source and destination factor codes, -1 if not available */
+static GLint
+pm3_blend_src(GLenum f)
+{
+   switch (f) {
+   case GL_ZERO:			return 0;
+   case GL_ONE:				return 1;
+   case GL_DST_COLOR:			return 2;
+   case GL_ONE_MINUS_DST_COLOR:		return 3;
+   case GL_SRC_ALPHA:			return 4;
+   case GL_ONE_MINUS_SRC_ALPHA:		return 5;
+   case GL_DST_ALPHA:			return 6;
+   case GL_ONE_MINUS_DST_ALPHA:		return 7;
+   case GL_SRC_ALPHA_SATURATE:		return 8;
+   default:				return -1;
+   }
+}
+
+static GLint
+pm3_blend_dst(GLenum f)
+{
+   switch (f) {
+   case GL_ZERO:			return 0;
+   case GL_ONE:				return 1;
+   case GL_SRC_COLOR:			return 2;
+   case GL_ONE_MINUS_SRC_COLOR:		return 3;
+   case GL_SRC_ALPHA:			return 4;
+   case GL_ONE_MINUS_SRC_ALPHA:		return 5;
+   case GL_DST_ALPHA:			return 6;
+   case GL_ONE_MINUS_DST_ALPHA:		return 7;
+   default:				return -1;
+   }
+}
+
+static GLint
+pm3_blend_eq(GLenum eq)
+{
+   switch (eq) {
+   case GL_FUNC_ADD:			return PM3_BLEND_EQ_ADD;
+   case GL_FUNC_SUBTRACT:		return PM3_BLEND_EQ_SUBTRACT;
+   case GL_FUNC_REVERSE_SUBTRACT:	return PM3_BLEND_EQ_REVSUBTRACT;
+   case GL_MIN:				return PM3_BLEND_EQ_MIN;
+   case GL_MAX:				return PM3_BLEND_EQ_MAX;
+   default:				return -1;
+   }
+}
+
+/*
+ * Permedia 3 AlphaBlendColorMode and AlphaBlendAlphaMode: separate color
+ * and alpha factors and equations.  Returns GL_FALSE where software blends.
+ */
+static GLboolean
+pm3_blend(const struct gl_context *ctx, GLuint fmt, GLboolean dst_alpha,
+          GLuint *color, GLuint *alpha)
+{
+   const __typeof__(ctx->Color.Blend[0]) *b = &ctx->Color.Blend[0];
+   const GLint sc = pm3_blend_src(b->SrcRGB), dc = pm3_blend_dst(b->DstRGB);
+   const GLint sa = pm3_blend_src(b->SrcA), da = pm3_blend_dst(b->DstA);
+   const GLint ec = pm3_blend_eq(b->EquationRGB), ea = pm3_blend_eq(b->EquationA);
+
+   if (sc < 0 || dc < 0 || sa < 0 || da < 0 || ec < 0 || ea < 0)
+      return GL_FALSE;
+   *color = PM3_ABM_ENABLE | (sc << PM3_ABM_SRC_SHIFT) | (dc << PM3_ABM_DST_SHIFT) |
+            (fmt << PM3_ABCM_FORMAT_SHIFT) | PM3_ABCM_RGB |
+            (ec << PM3_ABCM_EQ_SHIFT);
+   *alpha = PM3_ABM_ENABLE | (sa << PM3_ABM_SRC_SHIFT) | (da << PM3_ABM_DST_SHIFT) |
+            (dst_alpha ? 0 : PM3_ABAM_NODSTALPHA) | (ea << PM3_ABAM_EQ_SHIFT);
+   return GL_TRUE;
+}
+
 static GLboolean
 pm2_factor_uses_src_alpha(GLenum f)
 {
@@ -170,10 +246,11 @@ pm2_update_fb(pm2ContextPtr pm2, GLboolean *src_alpha)
 {
    struct gl_context *ctx = &pm2->glCtx;
    const GLuint cpp = pm2->draw_rb ? pm2->draw_rb->cpp : 2;
-   const GLuint fmt = cpp == 2 ? PM2_FMT_565 : PM2_FMT_8888;
+   const GLuint fmt = pm2->pm3 ? (cpp == 2 ? PM3_FMT_565 : PM3_FMT_8888) :
+                      (cpp == 2 ? PM2_FMT_565 : PM2_FMT_8888);
    const GLboolean dst_alpha = cpp == 4 && ctx->DrawBuffer &&
                                ctx->DrawBuffer->Visual.alphaBits;
-   GLuint blend = 0, logic = 0, mask = 0, ramp = 0;
+   GLuint blend = 0, blend_alpha = 0, logic = 0, mask = 0, ramp = 0;
    GLboolean fallback = GL_FALSE;
 
    *src_alpha = GL_FALSE;
@@ -181,6 +258,18 @@ pm2_update_fb(pm2ContextPtr pm2, GLboolean *src_alpha)
    /* the logic op replaces blending (GL 1.2 4.1.7) */
    if (ctx->Color.ColorLogicOpEnabled) {
       logic = PM2_LOGICOP_ENABLE | ((GLuint) ctx->Color._LogicOp << PM2_LOGICOP_SHIFT);
+   } else if ((ctx->Color.BlendEnabled & 1) && pm2->pm3) {
+      const __typeof__(ctx->Color.Blend[0]) *b = &ctx->Color.Blend[0];
+
+      fallback = !pm3_blend(ctx, fmt, dst_alpha, &blend, &blend_alpha);
+      if (fallback && (PM2_DEBUG & DEBUG_FALLBACKS) &&
+          !(pm2->Fallback & PM2_FALLBACK_BLEND))
+         fprintf(stderr, "permedia: blend %s %s, alpha %s %s, equation %s\n",
+                 _mesa_enum_to_string(b->SrcRGB), _mesa_enum_to_string(b->DstRGB),
+                 _mesa_enum_to_string(b->SrcA), _mesa_enum_to_string(b->DstA),
+                 _mesa_enum_to_string(b->EquationRGB));
+      *src_alpha = pm2_factor_uses_src_alpha(b->SrcRGB) ||
+                   pm2_factor_uses_src_alpha(b->DstRGB);
    } else if (ctx->Color.BlendEnabled & 1) {
       const GLenum srcRGB = ctx->Color.Blend[0].SrcRGB;
       const GLenum dstRGB = ctx->Color.Blend[0].DstRGB;
@@ -195,7 +284,7 @@ pm2_update_fb(pm2ContextPtr pm2, GLboolean *src_alpha)
       if (op < 0) {
          fallback = GL_TRUE;
          if ((PM2_DEBUG & DEBUG_FALLBACKS) && !(pm2->Fallback & PM2_FALLBACK_BLEND))
-            fprintf(stderr, "permedia2: blend %s %s, alpha %s %s, equation %s\n",
+            fprintf(stderr, "permedia: blend %s %s, alpha %s %s, equation %s\n",
                     _mesa_enum_to_string(srcRGB), _mesa_enum_to_string(dstRGB),
                     _mesa_enum_to_string(ctx->Color.Blend[0].SrcA),
                     _mesa_enum_to_string(ctx->Color.Blend[0].DstA),
@@ -230,13 +319,17 @@ pm2_update_fb(pm2ContextPtr pm2, GLboolean *src_alpha)
    }
 
    pm2->hw.alpha_blend_mode = blend;
+   pm2->hw.alpha_blend_alpha_mode = blend_alpha;
    pm2->hw.logical_op_mode = logic;
-   pm2->hw.dither_mode = PM2_DITHER_UNIT | PM2_DITHER_FORMAT(fmt) |
-                         PM2_DITHER_RGB |
+   pm2->hw.dither_mode = PM2_DITHER_UNIT | PM2_DITHER_RGB |
+                         (pm2->pm3 ? PM3_DITHER_FORMAT(fmt) : PM2_DITHER_FORMAT(fmt)) |
                          (ctx->Color.DitherFlag ? PM2_DITHER_ENABLE : 0);
    pm2->hw.fb_hw_write_mask = mask;
    pm2->hw.fb_write_mode = mask ? 1 : 0;
-   pm2->hw.fb_read_mode = (blend || logic) ? PM2_FBRM_READDEST : 0;
+   if (pm2->pm3)
+      pm2->hw.fb_read_mode = (blend || logic) ? PM3_FBDRM_READ : 0;
+   else
+      pm2->hw.fb_read_mode = (blend || logic) ? PM2_FBRM_READDEST : 0;
 }
 
 
@@ -260,12 +353,79 @@ pm2_stencil_op(GLenum op)
    }
 }
 
+/* Permedia 3: 16 bit depth or 24 bit depth with 8 bit stencil */
+static void
+pm3_update_lb(pm2ContextPtr pm2)
+{
+   struct gl_context *ctx = &pm2->glCtx;
+   const struct pm2_renderbuffer *drb = pm2->depth_rb;
+   GLboolean depth_test, stencil_test, depth_writes, stencil_writes;
+
+   pm2->hw.lb_read_mode = 0;
+   pm2->hw.lb_format = PM2_LBF_DEPTH16;
+   pm2->hw.lb_write_mode = 0;
+   pm2->hw.window = 0;
+   pm2->hw.depth_mode = 0;
+   pm2->hw.stencil_mode = 0;
+   pm2->hw.stencil_data = 0;
+   pm2->depth_enabled = GL_FALSE;
+   FALLBACK(pm2, PM2_FALLBACK_STENCIL, GL_FALSE);
+
+   if (!drb)
+      return;
+
+   depth_test = ctx->Depth.Test;
+   stencil_test = _mesa_stencil_is_enabled(ctx) && drb->z24s8;
+   depth_writes = depth_test && ctx->Depth.Mask;
+   stencil_writes = stencil_test && (ctx->Stencil.WriteMask[0] & 0xff);
+
+   if (drb->z24s8)
+      pm2->hw.lb_format = PM3_LBF_DEPTH24 | PM3_LBF_STENCIL8;
+
+   if (depth_test)
+      pm2->hw.depth_mode = PM2_DM_ENABLE | (ctx->Depth.Mask ? PM2_DM_WRITE : 0) |
+                           ((ctx->Depth.Func - GL_NEVER) << PM2_DM_FUNC_SHIFT);
+
+   /* the wrapping operations have no known Permedia 3 encoding */
+   FALLBACK(pm2, PM2_FALLBACK_STENCIL, stencil_test &&
+            (ctx->Stencil.ZPassFunc[0] == GL_INCR_WRAP ||
+             ctx->Stencil.ZPassFunc[0] == GL_DECR_WRAP ||
+             ctx->Stencil.ZFailFunc[0] == GL_INCR_WRAP ||
+             ctx->Stencil.ZFailFunc[0] == GL_DECR_WRAP ||
+             ctx->Stencil.FailFunc[0] == GL_INCR_WRAP ||
+             ctx->Stencil.FailFunc[0] == GL_DECR_WRAP));
+
+   if (stencil_test) {
+      pm2->hw.stencil_mode = 1 | PM3_SM_WIDTH8 |
+         (pm2_stencil_op(ctx->Stencil.ZPassFunc[0]) << PM2_SM_DPPASS_SHIFT) |
+         (pm2_stencil_op(ctx->Stencil.ZFailFunc[0]) << PM2_SM_DPFAIL_SHIFT) |
+         (pm2_stencil_op(ctx->Stencil.FailFunc[0]) << PM2_SM_SFAIL_SHIFT) |
+         ((ctx->Stencil.Function[0] - GL_NEVER) << PM2_SM_FUNC_SHIFT);
+      pm2->hw.stencil_data = (_mesa_get_stencil_ref(ctx, 0) & 0xff) |
+                             ((ctx->Stencil.ValueMask[0] & 0xff) << 8) |
+                             ((ctx->Stencil.WriteMask[0] & 0xff) << 16);
+   } else if (drb->z24s8 && depth_writes) {
+      /* depth writes keep the stencil byte through a keep test */
+      pm2->hw.stencil_mode = 1 | PM3_SM_WIDTH8 | (7 << PM2_SM_FUNC_SHIFT);
+   }
+
+   pm2->hw.lb_read_mode = (depth_test || stencil_test) ? 1 : 0;
+   pm2->hw.lb_write_mode = (depth_writes || stencil_writes) ?
+                           1 | PM3_LBWM_BYTEENABLES : 0;
+   pm2->depth_enabled = depth_test;
+}
+
 static void
 pm2_update_lb(pm2ContextPtr pm2)
 {
    struct gl_context *ctx = &pm2->glCtx;
    const struct pm2_renderbuffer *drb = pm2->depth_rb;
    GLboolean depth_test, stencil_test, depth_writes, stencil_writes;
+
+   if (pm2->pm3) {
+      pm3_update_lb(pm2);
+      return;
+   }
 
    pm2->hw.lb_read_mode = 0;
    pm2->hw.lb_format = PM2_LBF_DEPTH16;
@@ -328,10 +488,11 @@ pm2_update_scissor(pm2ContextPtr pm2)
    /* exclusive maximum (PRM p.237), origin at the top left */
    if (ctx->Scissor.EnableFlags & 1) {
       const struct gl_scissor_rect *r = &ctx->Scissor.ScissorArray[0];
-      const GLint x0 = CLAMP(r->X, 0, PM2_MAX_COORD);
-      const GLint x1 = CLAMP(r->X + r->Width, 0, PM2_MAX_COORD);
-      const GLint y0 = CLAMP(pm2->height - (r->Y + r->Height), 0, PM2_MAX_COORD);
-      const GLint y1 = CLAMP(pm2->height - r->Y, 0, PM2_MAX_COORD);
+      const GLint max = pm2->pm3 ? PM3_MAX_COORD : PM2_MAX_COORD;
+      const GLint x0 = CLAMP(r->X, 0, max);
+      const GLint x1 = CLAMP(r->X + r->Width, 0, max);
+      const GLint y0 = CLAMP(pm2->height - (r->Y + r->Height), 0, max);
+      const GLint y1 = CLAMP(pm2->height - r->Y, 0, max);
 
       pm2->hw.scissor_mode = PM2_SCISSOR_USER;
       pm2->hw.scissor_min = (y0 << 16) | x0;
@@ -348,12 +509,19 @@ pm2_update_shade(pm2ContextPtr pm2)
 
    /* flat shading copies the provoking color (t_dd_tritmp.h DO_FLAT) */
    pm2->hw.color_dda_mode = PM2_CDDA_ENABLE | PM2_CDDA_GOURAUD;
-   pm2->hw.delta_mode = (stencil ? PM2_DELTA_DEPTH15 : PM2_DELTA_DEPTH16) |
+   const GLuint depth_format = pm2->depth_rb && pm2->depth_rb->z24s8 ?
+                               PM3_DELTA_DEPTH24 :
+                               stencil ? PM2_DELTA_DEPTH15 : PM2_DELTA_DEPTH16;
+
+   /* Permedia 3: s, t in map units without normalization (Windows driver) */
+   pm2->hw.delta_mode = depth_format |
                         (pm2->depth_enabled ? PM2_DELTA_DEPTH : 0) |
                         PM2_DELTA_SMOOTH | PM2_DELTA_SUBPIXEL |
                         PM2_DELTA_DIAMONDEXIT | PM2_DELTA_CLAMP |
                         (pm2->tex_enabled ? PM2_DELTA_TEXTURE |
-                                            PM2_DELTA_TEX_NORMALIZE : 0) |
+                                            (pm2->pm3 ? 0 : PM2_DELTA_TEX_NORMALIZE) : 0) |
+                        (pm2->tex1_enabled ? PM3_DELTA_TEXTURE1 : 0) |
+                        (pm2->tex_3d ? PM3_DELTA_TEXTURE1 | PM3_DELTA_3D : 0) |
                         (fog ? PM2_DELTA_FOG : 0);
    pm2->hw.fog_mode = fog ? 1 : 0;
    pm2->hw.fog_color = pm2_pack_abgr(ctx->Fog.Color);
@@ -398,6 +566,7 @@ pm2UpdateAlphaTest(pm2ContextPtr pm2)
    pm2->alpha_test = PM2_ALPHA_OFF;
    pm2->alpha_modulate = GL_FALSE;
    pm2->hw.yuv_mode = 0;
+   pm2->hw.alpha_test_mode = 0;
    pm2->hw.chroma_lower = 0;
    pm2->hw.chroma_upper = 0xffffffff;
 
@@ -405,6 +574,15 @@ pm2UpdateAlphaTest(pm2ContextPtr pm2)
       return;
 
    CLAMPED_FLOAT_TO_UBYTE(ref, ctx->Color.AlphaRef);
+
+   /* needs hw test: Permedia 3 alpha test unit, GLINT field layout */
+   if (pm2->pm3) {
+      pm2->hw.alpha_test_mode = 1 |
+         ((ctx->Color.AlphaFunc - GL_NEVER) << PM3_ATM_FUNC_SHIFT) |
+         ((GLuint) ref << PM3_ATM_REF_SHIFT);
+      return;
+   }
+
    pm2->alpha_func = ctx->Color.AlphaFunc;
    pm2->alpha_ref = ref;
 
@@ -486,7 +664,9 @@ pm2UpdateHwState(struct gl_context *ctx)
    /* alpha is not interpolated (PRM p.115): where varying vertex alpha
     * changes the result, such primitives are rasterized in software
     */
-   vertex_alpha = !(pm2->tex_enabled &&
+   /* needs hw test: the Permedia 3 color DDA interpolates alpha */
+   vertex_alpha = !pm2->pm3 &&
+                  !(pm2->tex_enabled &&
                     (pm2->hw.texture_color_mode & 0xe) == PM2_TCM_COPY);
    pm2->alpha_varies = vertex_alpha &&
                        ctx->Light.ShadeModel == GL_SMOOTH &&
@@ -528,6 +708,28 @@ pm2_state_bo_size(pm2ContextPtr pm2)
    return size;
 }
 
+/* Permedia 3 render target packet, color buffer ci and depth buffer di (or -1) */
+void
+pm3_emit_target(pm2ContextPtr pm2, int ci, uint32_t offset, int di, GLuint dcpp,
+                GLuint pitch, GLuint width, GLuint height, GLuint cpp)
+{
+   struct drm_glint_pkt_pm3_target *t;
+
+   t = (struct drm_glint_pkt_pm3_target *)
+       pm2_cmdbuf_packet(&pm2->cmdbuf, GLINT_PKT_PM3_TARGET, sizeof(*t) / 4);
+   if (!t || ci < 0)
+      return;
+   memset(t, 0, sizeof(*t));
+   t->color_bo = ci;
+   t->color_offset = offset;
+   t->depth_bo = di >= 0 ? (uint32_t) di : GLINT_NO_BO;
+   t->depth_cpp = di >= 0 ? dcpp : 0;
+   t->pitch = pitch;
+   t->width = width;
+   t->height = height;
+   t->cpp = cpp;
+}
+
 void
 pm2EmitState(pm2ContextPtr pm2)
 {
@@ -554,38 +756,50 @@ pm2EmitState(pm2ContextPtr pm2)
       if (drb)
          di = pm2_cmdbuf_add_bo(&pm2->cmdbuf, drb->bo,
                                 GLINT_SUBMIT_BO_READ | GLINT_SUBMIT_BO_WRITE);
-      t = (struct drm_glint_pkt_target *)
-          pm2_cmdbuf_packet(&pm2->cmdbuf, GLINT_PKT_TARGET, sizeof(*t) / 4);
-      if (t && ci >= 0) {
-         memset(t, 0, sizeof(*t));
-         t->color_bo = ci;
-         t->depth_bo = di >= 0 ? (uint32_t) di : GLINT_NO_BO;
-         t->pitch = rb->hw_pitch;
-         t->width = pm2->width;
-         t->height = pm2->height;
-         t->cpp = rb->cpp;
+      if (pm2->pm3) {
+         pm3_emit_target(pm2, ci, 0, di, drb ? drb->cpp : 0, rb->hw_pitch,
+                         pm2->width, pm2->height, rb->cpp);
+      } else {
+         t = (struct drm_glint_pkt_target *)
+             pm2_cmdbuf_packet(&pm2->cmdbuf, GLINT_PKT_TARGET, sizeof(*t) / 4);
+         if (t && ci >= 0) {
+            memset(t, 0, sizeof(*t));
+            t->color_bo = ci;
+            t->depth_bo = di >= 0 ? (uint32_t) di : GLINT_NO_BO;
+            t->pitch = rb->hw_pitch;
+            t->width = pm2->width;
+            t->height = pm2->height;
+            t->cpp = rb->cpp;
+         }
       }
       /* the kernel reset the frame and local buffer modes */
       dirty |= PM2_UPLOAD_FB | PM2_UPLOAD_LB | PM2_UPLOAD_SCISSOR;
    }
 
-   p = pm2_cmdbuf_regs_begin(&pm2->cmdbuf, 2 * 33);
+   p = pm2_cmdbuf_regs_begin(&pm2->cmdbuf, 2 * 34);
    if (!p)
       return;
 
    if (dirty & PM2_UPLOAD_FB) {
-      p = pm2_out(p, PM2_FBREADMODE, hw->fb_read_mode);
+      p = pm2_out(p, pm2->pm3 ? PM3_FBDESTREADMODE : PM2_FBREADMODE,
+                  hw->fb_read_mode);
       p = pm2_out(p, PM2_FBWRITEMODE, hw->fb_write_mode);
       p = pm2_out(p, PM2_FBHARDWAREWRITEMASK, hw->fb_hw_write_mask);
       p = pm2_out(p, PM2_FBSOFTWAREWRITEMASK, 0xffffffff);
       p = pm2_out(p, PM2_DITHERMODE, hw->dither_mode);
-      p = pm2_out(p, PM2_ALPHABLENDMODE, hw->alpha_blend_mode);
+      if (pm2->pm3) {
+         p = pm2_out(p, PM3_ALPHABLENDCOLORMODE, hw->alpha_blend_mode);
+         p = pm2_out(p, PM3_ALPHABLENDALPHAMODE, hw->alpha_blend_alpha_mode);
+      } else {
+         p = pm2_out(p, PM2_ALPHABLENDMODE, hw->alpha_blend_mode);
+      }
       p = pm2_out(p, PM2_LOGICALOPMODE, hw->logical_op_mode);
    }
    if (dirty & PM2_UPLOAD_LB) {
       p = pm2_out(p, PM2_LBREADFORMAT, hw->lb_format);
       p = pm2_out(p, PM2_LBWRITEFORMAT, hw->lb_format);
-      p = pm2_out(p, PM2_LBREADMODE, hw->lb_read_mode);
+      p = pm2_out(p, pm2->pm3 ? PM3_LBDESTREADMODE : PM2_LBREADMODE,
+                  hw->lb_read_mode);
       p = pm2_out(p, PM2_LBWRITEMODE, hw->lb_write_mode);
       p = pm2_out(p, PM2_WINDOW, hw->window);
       p = pm2_out(p, PM2_DEPTHMODE, hw->depth_mode);
@@ -604,13 +818,16 @@ pm2EmitState(pm2ContextPtr pm2)
       p = pm2_out(p, PM2_FOGMODE, hw->fog_mode);
       p = pm2_out(p, PM2_FOGCOLOR, hw->fog_color);
    }
-   if (dirty & PM2_UPLOAD_TEX) {
+   /* Permedia 3: the texture after the packet below, the alpha test unit */
+   if (pm2->pm3 && (dirty & PM2_UPLOAD_ALPHA))
+      p = pm2_out(p, PM3_ALPHATESTMODE, hw->alpha_test_mode);
+   if ((dirty & PM2_UPLOAD_TEX) && !pm2->pm3) {
       p = pm2_out(p, PM2_TEXTUREADDRESSMODE, hw->texture_address_mode);
       p = pm2_out(p, PM2_TEXTURECOLORMODE, hw->texture_color_mode);
       p = pm2_out(p, PM2_TEXTUREDATAFORMAT, hw->texture_data_format);
       p = pm2_out(p, PM2_TEXELLUTMODE, 0);
    }
-   if (dirty & PM2_UPLOAD_ALPHA) {
+   if ((dirty & PM2_UPLOAD_ALPHA) && !pm2->pm3) {
       p = pm2_out(p, PM2_YUVMODE, hw->yuv_mode);
       p = pm2_out(p, PM2_CHROMALOWERBOUND, hw->chroma_lower);
       p = pm2_out(p, PM2_CHROMAUPPERBOUND, hw->chroma_upper);
@@ -623,7 +840,10 @@ pm2EmitState(pm2ContextPtr pm2)
 
    if (dirty & PM2_UPLOAD_TEX) {
       pm2->tex_level = -1;
-      pm2EmitTexture(pm2);
+      if (pm2->pm3)
+         pm3EmitTexture(pm2);
+      else
+         pm2EmitTexture(pm2);
    }
 }
 
@@ -687,4 +907,5 @@ pm2InitState(pm2ContextPtr pm2)
    pm2->tex_want_level = 0;
    pm2->alpha_scaled = 255;
    pm2->tex_scale_s = pm2->tex_scale_t = 1.0f;
+   pm2->tex_k = pm2->tex1_k = 1.0f;
 }

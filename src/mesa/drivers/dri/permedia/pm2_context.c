@@ -54,6 +54,7 @@
 
 #include "drm-uapi/glint_drm.h"
 #include "pm2_context.h"
+#include "pm2_regs.h"
 #include "utils.h"
 
 #if DO_DEBUG
@@ -112,9 +113,10 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
    }
    pm2->driContext = driContextPriv;
    pm2->screen = screen;
+   pm2->pm3 = screen->pm3;
 
    driParseConfigFiles(&pm2->optionCache, &screen->optionCache,
-                       sPriv->myNum, "permedia2", NULL, NULL, NULL, 0, NULL, 0);
+                       sPriv->myNum, "permedia", NULL, NULL, NULL, 0, NULL, 0);
 
    pm2->texture_depth = driQueryOptioni(&pm2->optionCache, "texture_depth");
    if (pm2->texture_depth == DRI_CONF_TEXTURE_DEPTH_FB)
@@ -148,26 +150,29 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
 
    _mesa_meta_init(ctx);
 
-   /* one texture unit, 2048 texels per side, 3D textures by swrast */
+   /* 2048 texels per side */
    ctx->Const.MaxTextureSize = 2048;
    ctx->Const.Max3DTextureLevels = 9;
-   ctx->Const.MaxTextureUnits = 1;
-   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 1;
-   ctx->Const.MaxTextureCoordUnits = 1;
-   ctx->Const.MaxCombinedTextureImageUnits = 1;
+   /* Permedia 3: two texture units */
+   ctx->Const.MaxTextureUnits = pm2->pm3 ? 2 : 1;
+   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = ctx->Const.MaxTextureUnits;
+   ctx->Const.MaxTextureCoordUnits = ctx->Const.MaxTextureUnits;
+   ctx->Const.MaxCombinedTextureImageUnits = ctx->Const.MaxTextureUnits;
    ctx->Const.StripTextureBorder = GL_TRUE;
 
-   /* aliased points and wide lines are quads, antialiasing is swrast */
+   /* aliased points and wide lines are quads, antialiasing is swrast on
+    * the Permedia 2; Permedia 3 antialiased points 0.5-16, lines 1-10 (ICD)
+    */
    ctx->Const.MinPointSize = 1.0;
    ctx->Const.MaxPointSize = 16.0;
-   ctx->Const.MinPointSizeAA = 1.0;
-   ctx->Const.MaxPointSizeAA = 1.0;
-   ctx->Const.PointSizeGranularity = 1.0;
+   ctx->Const.MinPointSizeAA = pm2->pm3 ? 0.5 : 1.0;
+   ctx->Const.MaxPointSizeAA = pm2->pm3 ? 16.0 : 1.0;
+   ctx->Const.PointSizeGranularity = pm2->pm3 ? 0.125 : 1.0;
    ctx->Const.MinLineWidth = 1.0;
    ctx->Const.MaxLineWidth = 16.0;
    ctx->Const.MinLineWidthAA = 1.0;
-   ctx->Const.MaxLineWidthAA = 1.0;
-   ctx->Const.LineWidthGranularity = 1.0;
+   ctx->Const.MaxLineWidthAA = pm2->pm3 ? 10.0 : 1.0;
+   ctx->Const.LineWidthGranularity = pm2->pm3 ? 0.25 : 1.0;
 
    ctx->Const.MaxDrawBuffers = 1;
    ctx->Const.MaxColorAttachments = 1;
@@ -202,10 +207,16 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
 
 
    if (driQueryOptionb(&pm2->optionCache, "no_rast")) {
-      fprintf(stderr, "permedia2: disabling 3D acceleration\n");
+      fprintf(stderr, "permedia: disabling 3D acceleration\n");
       FALLBACK(pm2, PM2_FALLBACK_DISABLE, GL_TRUE);
    }
 
+   /* Permedia 3: 4:2:2 texture types with YUVMode (full range BT.601) */
+   ctx->Extensions.MESA_ycbcr_texture = pm2->pm3;
+   /* Permedia 3 composite unit: combine and crossbar, DOT3 and color interpolants by swrast */
+   ctx->Extensions.ARB_texture_env_combine = pm2->pm3;
+   ctx->Extensions.ARB_texture_env_crossbar = pm2->pm3;
+   ctx->Extensions.ATI_texture_env_combine3 = pm2->pm3;
    _mesa_override_extensions(ctx);
    _mesa_compute_version(ctx);
    if (ctx->Version < ctx_config->major_version * 10 +
@@ -279,13 +290,20 @@ pm2_bits_per_pixel(const struct pm2_renderbuffer *rb)
    return _mesa_get_format_bytes(rb->base.Base.Format) * 8;
 }
 
-/* Engine pitch in pixels of a window system buffer, 0 if not addressable */
+/*
+ * Engine pitch in pixels of a window system buffer, 0 if not addressable:
+ * a partial product width on the Permedia 2, up to 4095 on the Permedia 3
+ */
 static GLuint
-pm2_hw_pitch(GLuint pitch, GLuint cpp)
+pm2_hw_pitch(const pm2ContextRec *pm2, GLuint pitch, GLuint cpp)
 {
    const GLuint w = cpp ? pitch / cpp : 0;
 
-   return cpp && !(pitch % cpp) && pm2_pp_width(w) == w ? w : 0;
+   if (!cpp || (pitch % cpp))
+      return 0;
+   if (pm2->pm3)
+      return w <= PM3_MAX_COORD ? w : 0;
+   return pm2_pp_width(w) == w ? w : 0;
 }
 
 /**
@@ -352,7 +370,7 @@ pm2_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
          rb = pfb->color_rb[1];
          break;
       default:
-         fprintf(stderr, "permedia2: unhandled buffer attachment %d\n",
+         fprintf(stderr, "permedia: unhandled buffer attachment %d\n",
                  buffers[i].attachment);
          continue;
       }
@@ -362,7 +380,7 @@ pm2_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
 
       rb->pitch = buffers[i].pitch;
       rb->cpp = buffers[i].cpp;
-      rb->hw_pitch = pm2_hw_pitch(rb->pitch, rb->cpp);
+      rb->hw_pitch = pm2_hw_pitch(pm2, rb->pitch, rb->cpp);
 
       if (rb->bo && rb->bo->name == buffers[i].name)
          continue;
@@ -377,11 +395,10 @@ pm2_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
       pm2_bo_unref(bo);
    }
 
-   /* the depth buffer shares the partial products of the color buffers */
+   /* the depth buffer shares the pitch in pixels of the color buffers */
    crb = pfb->color_rb[1] ? pfb->color_rb[1] : pfb->color_rb[0];
    if (drb && crb && crb->bo && crb->hw_pitch && drawable->h > 0) {
-      const uint64_t size = (uint64_t) crb->hw_pitch *
-                            GLINT_PM2_LB_PIXEL_BYTES * drawable->h;
+      const uint64_t size = (uint64_t) crb->hw_pitch * drb->cpp * drawable->h;
 
       if (!drb->bo || drb->hw_pitch != crb->hw_pitch || drb->bo->size < size) {
          struct pm2_bo *bo = pm2_bo_create(&pm2Screen->bom, ALIGN(size, 4096),
@@ -390,7 +407,7 @@ pm2_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
          pm2_bo_reference(&drb->bo, bo);
          pm2_bo_unref(bo);
          drb->hw_pitch = crb->hw_pitch;
-         drb->pitch = crb->hw_pitch * GLINT_PM2_LB_PIXEL_BYTES;
+         drb->pitch = crb->hw_pitch * drb->cpp;
       }
       if (pfb->stencil_rb) {
          pm2_bo_reference(&pfb->stencil_rb->bo, drb->bo);

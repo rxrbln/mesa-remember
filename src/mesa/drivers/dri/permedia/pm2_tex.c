@@ -86,10 +86,11 @@ pm2_pp_width(GLuint w)
  */
 
 static mesa_format
-pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
-                       GLint internalFormat, GLenum srcFormat, GLenum srcType)
+pm2_choose_format(struct gl_context *ctx, GLenum target,
+                  GLint internalFormat, GLenum srcFormat, GLenum srcType)
 {
    const GLint depth = PM2_CONTEXT(ctx)->texture_depth;
+   const GLboolean pm3 = PM2_CONTEXT(ctx)->pm3;
 
    switch (internalFormat) {
    case GL_ALPHA:
@@ -107,9 +108,12 @@ pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
    case GL_LUMINANCE16:
    case GL_COMPRESSED_LUMINANCE:
       return MESA_FORMAT_L_UNORM8;
+   case GL_LUMINANCE4_ALPHA4:
+      if (pm3)
+         return MESA_FORMAT_L4A4_UNORM;
+      FALLTHROUGH;
    case 2:
    case GL_LUMINANCE_ALPHA:
-   case GL_LUMINANCE4_ALPHA4:
    case GL_LUMINANCE6_ALPHA2:
    case GL_LUMINANCE8_ALPHA8:
    case GL_LUMINANCE12_ALPHA4:
@@ -130,6 +134,9 @@ pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
       return depth == DRI_CONF_TEXTURE_DEPTH_32 ?
              MESA_FORMAT_B8G8R8X8_UNORM : MESA_FORMAT_B5G6R5_UNORM;
    case GL_R3_G3_B2:
+      if (pm3)
+         return MESA_FORMAT_B2G3R3_UNORM;
+      FALLTHROUGH;
    case GL_RGB4:
    case GL_RGB5:
       return MESA_FORMAT_B5G6R5_UNORM;
@@ -163,6 +170,14 @@ pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
       return _mesa_choose_tex_format(ctx, target, internalFormat,
                                      srcFormat, srcType);
    }
+}
+
+/* The Permedia 3 adds 8 bit L4A4 and B2G3R3 */
+static mesa_format
+pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
+                       GLint internalFormat, GLenum srcFormat, GLenum srcType)
+{
+   return pm2_choose_format(ctx, target, internalFormat, srcFormat, srcType);
 }
 
 /* Hardware layout of a Mesa format, GL_FALSE if the hardware can not sample it */
@@ -205,9 +220,27 @@ pm2_tex_format(pm2TexObj *t, mesa_format format)
 /* One row in the little-endian hardware layout */
 static void
 pm2_tex_convert_row(GLubyte *dst, const GLubyte *src, GLuint n,
-                    mesa_format format)
+                    mesa_format format, GLboolean pm3)
 {
    GLuint i;
+
+   /* Permedia 3: luminance, intensity, alpha texels as stored by Mesa,
+    * the x888 byte is read as alpha (Windows driver writes 0xff)
+    */
+   if (pm3 && format == MESA_FORMAT_B8G8R8X8_UNORM) {
+      for (i = 0; i < n; i++) {
+         uint32_t v;
+
+         memcpy(&v, src + 4 * i, 4);
+         v = util_cpu_to_le32(util_le32_to_cpu(v) | 0xff000000);
+         memcpy(dst + 4 * i, &v, 4);
+      }
+      return;
+   }
+   if (pm3 && _mesa_get_format_bytes(format) <= 2 && !UTIL_ARCH_BIG_ENDIAN) {
+      memcpy(dst, src, (size_t) n * _mesa_get_format_bytes(format));
+      return;
+   }
 
    switch (format) {
    case MESA_FORMAT_A_UNORM8:
@@ -244,7 +277,9 @@ pm2_tex_convert_row(GLubyte *dst, const GLubyte *src, GLuint n,
          const GLuint cpp = _mesa_get_format_bytes(format);
 
          for (i = 0; i < n; i++) {
-            if (cpp == 2) {
+            if (cpp == 1) {
+               dst[i] = src[i];
+            } else if (cpp == 2) {
                uint16_t v;
 
                memcpy(&v, src + 2 * i, 2);
@@ -271,6 +306,39 @@ pm2_tex_convert_row(GLubyte *dst, const GLubyte *src, GLuint n,
  */
 
 /*
+ * Permedia 3 3D texture: the base level in linear slices plus the slice
+ * read after the last one (glint_drm.h), each dimension at least 2 texels
+ * by repetition, which samples the same
+ */
+static GLboolean
+pm3_tex_layout3d(pm2TexObj *t, const struct gl_texture_image *img,
+                 GLuint wl, GLuint hl)
+{
+   struct pm2_tex_level *l = &t->level[0];
+   GLuint dl;
+
+   if (t->hw_type || !util_is_power_of_two_nonzero(img->Depth) ||
+       img->Depth > (1u << PM2_TEX_MAX_LOG2))
+      return GL_FALSE;
+   dl = util_logbase2(img->Depth);
+   t->chain_levels = MIN2(t->base.Attrib.MaxLevel - t->base.Attrib.BaseLevel,
+                          (GLint) MAX3(wl, hl, dl)) + 1;
+   l->width_log2 = MAX2(wl, 1);
+   l->height_log2 = MAX2(hl, 1);
+   t->depth_log2 = MAX2(dl, 1);
+   l->pitch = 1u << l->width_log2;
+   l->subpatch = GL_FALSE;
+   l->offset = 0;
+   t->first_level = t->base.Attrib.BaseLevel;
+   t->num_levels = 1;
+   t->size = ALIGN(((1u << t->depth_log2) + 1) * l->pitch *
+                   (1u << l->height_log2) * t->cpp, PM2_TEX_ALIGN);
+   /* YCbCr samples as RGB */
+   t->base_format = t->hw_type ? GL_RGB : img->_BaseFormat;
+   return GL_TRUE;
+}
+
+/*
  * Lay the levels out from the base level down, each at a partial product
  * pitch.  Returns GL_FALSE if the hardware can not sample the texture.
  */
@@ -283,17 +351,23 @@ pm2_tex_layout(struct gl_context *ctx, pm2TexObj *t)
    GLuint offset = 0, n, wl, hl;
    GLint last;
 
+   const GLboolean pm3 = PM2_CONTEXT(ctx)->pm3;
+
+   t->is3d = pm3 && tObj->Target == GL_TEXTURE_3D;
    if (!img || img->Border || (tObj->Target != GL_TEXTURE_1D &&
-                               tObj->Target != GL_TEXTURE_2D) ||
+                               tObj->Target != GL_TEXTURE_2D && !t->is3d) ||
        !util_is_power_of_two_nonzero(img->Width) ||
        !util_is_power_of_two_nonzero(img->Height) ||
        img->Width > (1u << PM2_TEX_MAX_LOG2) ||
        img->Height > (1u << PM2_TEX_MAX_LOG2) ||
-       !pm2_tex_format(t, img->TexFormat))
+       !(pm3 ? pm3_tex_format(t, img->TexFormat) :
+               pm2_tex_format(t, img->TexFormat)))
       return GL_FALSE;
 
    wl = util_logbase2(img->Width);
    hl = util_logbase2(img->Height);
+   if (t->is3d)
+      return pm3_tex_layout3d(t, img, wl, hl);
    last = MIN2(tObj->Attrib.MaxLevel, base + (GLint) MAX2(wl, hl));
    last = MIN2(last, base + PM2_MAX_TEXTURE_LEVELS - 1);
 
@@ -308,17 +382,21 @@ pm2_tex_layout(struct gl_context *ctx, pm2TexObj *t)
          break;
       l->width_log2 = util_logbase2(w);
       l->height_log2 = util_logbase2(h);
-      l->pitch = pm2_pp_width(w);
+      /* Permedia 3: patch2 map widths are taken down to 8 (8 bit) or 4 texels */
+      l->pitch = pm3 ? ALIGN(w, t->cpp == 1 ? 8 : 4) : pm2_pp_width(w);
       /* whole patches only: smaller levels would pad to 32x32 texels */
-      l->subpatch = PM2_CONTEXT(ctx)->subpatch && w >= 32 && h >= 32;
+      l->subpatch = !pm3 && PM2_CONTEXT(ctx)->subpatch && w >= 32 && h >= 32;
       l->offset = offset;
-      offset = ALIGN(offset + l->pitch * h * t->cpp, PM2_TEX_ALIGN);
+      /* Permedia 3: levels are read as at least 2x2 texels */
+      offset = ALIGN(offset + l->pitch * (pm3 ? MAX2(h, 2) : h) * t->cpp,
+                     PM2_TEX_ALIGN);
    }
 
    t->first_level = base;
    t->num_levels = n;
    t->size = offset;
-   t->base_format = img->_BaseFormat;
+   /* YCbCr samples as RGB */
+   t->base_format = t->hw_type ? GL_RGB : img->_BaseFormat;
    return n > 0;
 }
 
@@ -347,6 +425,108 @@ pm2_tex_subpatch_row(GLubyte *level, const GLubyte *row, GLuint y, GLuint w,
              src, cpp);
 }
 
+/*
+ * Permedia 3 2x2 texel patches (TextureMapWidth layout 3, the Windows
+ * OpenGL driver's patch2 writer): texel (x, y) of a pitch texels wide
+ * level at (y & ~1) * pitch + (y & 1) * 2 + (x & ~1) * 2 + (x & 1).
+ * 1 texel wide or high levels are repeated into the 2x2 texels read.
+ */
+static void
+pm3_tex_patch2_level(GLubyte *dst, GLubyte *lin, GLuint w, GLuint h,
+                     GLuint pitch, GLuint cpp)
+{
+   const size_t rowb = (size_t) pitch * cpp;
+   GLuint x, y;
+
+   if (w == 1)
+      for (y = 0; y < h; y++)
+         memcpy(lin + y * rowb + cpp, lin + y * rowb, cpp);
+   if (h == 1)
+      memcpy(lin + rowb, lin, rowb);
+   w = MAX2(w, 2);
+   h = MAX2(h, 2);
+   for (y = 0; y < h; y++)
+      for (x = 0; x < w; x += 2)
+         memcpy(dst + ((size_t) (y & ~1u) * pitch + (y & 1) * 2 + x * 2) * cpp,
+                lin + y * rowb + (size_t) x * cpp, 2 * cpp);
+}
+
+/*
+ * 3D base level into linear slices: 1 texel wide, high or deep images
+ * repeated to the stored 2, slice 0 again after the last
+ */
+static GLboolean
+pm3_tex_upload3d(struct gl_context *ctx, pm2TexObj *t, GLubyte *map)
+{
+   struct gl_texture_image *img = t->base.Image[0][t->first_level];
+   const struct pm2_tex_level *l = &t->level[0];
+   const GLuint h = 1u << l->height_log2, d = 1u << t->depth_log2;
+   const size_t rowb = (size_t) l->pitch * t->cpp, sliceb = rowb * h;
+   GLuint x, y, z;
+
+   for (z = 0; z <= d; z++) {
+      GLubyte *dst = map + z * sliceb, *src;
+      GLint stride;
+
+      ctx->Driver.MapTextureImage(ctx, img, z % img->Depth, 0, 0, img->Width,
+                                  img->Height, GL_MAP_READ_BIT, &src, &stride);
+      if (!src)
+         return GL_FALSE;
+      for (y = 0; y < h; y++) {
+         GLubyte *row = dst + y * rowb;
+
+         pm2_tex_convert_row(row, src + (size_t) (y % img->Height) * stride,
+                             img->Width, img->TexFormat, GL_TRUE);
+         for (x = img->Width; x < l->pitch; x++)
+            memcpy(row + x * t->cpp, row, t->cpp);
+      }
+      ctx->Driver.UnmapTextureImage(ctx, img, z % img->Depth);
+   }
+   return GL_TRUE;
+}
+
+/*
+ * Permedia 3: bytes of the staged texture at offset into the buffer by
+ * TEXUPLOAD packets, written by the engine in stream order (90 MB/s by
+ * bus master DMA against 80 MB/s of CPU writes at full load,
+ * tools/pm3-drm-test 27, tools/gl-texupload-bench)
+ */
+static GLboolean
+pm3_tex_upload_dma(pm2ContextPtr pm2, pm2TexObj *t, const GLubyte *staging,
+                   GLuint offset, GLuint bytes)
+{
+   const GLuint hdr = sizeof(struct drm_glint_pkt_texupload) / 4;
+   const GLubyte *src = staging + offset;
+   GLuint left = bytes / 4;
+
+   while (left) {
+      const GLuint n = MIN2(left, PM2_PKT_MAX_NDW - hdr);
+      struct drm_glint_pkt_texupload *up;
+      uint32_t *p;
+      int bi;
+
+      if (pm2->cmdbuf.used + 1 + hdr + n > PM2_CMDBUF_FLUSH_DWORDS)
+         pm2FlushCmdBuf(pm2);
+      bi = pm2AddBo(pm2, t->bo, GLINT_SUBMIT_BO_WRITE);
+      p = bi < 0 ? NULL : pm2_cmdbuf_packet(&pm2->cmdbuf, GLINT_PKT_TEXUPLOAD, hdr + n);
+      if (!p)
+         return GL_FALSE;
+      up = (struct drm_glint_pkt_texupload *) p;
+      memset(up, 0, sizeof(*up));
+      up->bo = bi;
+      up->offset = offset;
+      memcpy(p + hdr, src, n * 4);
+      src += n * 4;
+      offset += n * 4;
+      left -= n;
+   }
+   /* the kernel leaves the engine reset, the texture packet invalidates the cache */
+   pm2->dirty = PM2_UPLOAD_ALL;
+   pm2->tex_level = -1;
+   pm2->slot_gen++;
+   return GL_TRUE;
+}
+
 static GLboolean
 pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
 {
@@ -354,8 +534,10 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
    GLubyte *map, *row = NULL;
    GLuint n, y;
 
+   /* Permedia 3 uploads by the engine after earlier reads: no busy wait */
    if (!t->bo || t->bo->size < t->size ||
-       pm2_cmdbuf_references(&pm2->cmdbuf, t->bo) || pm2_bo_busy(t->bo)) {
+       (!pm2->pm3 && (pm2_cmdbuf_references(&pm2->cmdbuf, t->bo) ||
+                      pm2_bo_busy(t->bo)))) {
       struct pm2_bo *bo = pm2_bo_create(&pm2->screen->bom,
                                         ALIGN(t->size, 4096),
                                         GLINT_GEM_DOMAIN_VRAM);
@@ -365,9 +547,20 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
       t->bo = bo;
    }
 
-   map = pm2_bo_map(t->bo);
+   /* Permedia 3: the levels are laid out in system memory, then uploaded */
+   map = pm2->pm3 ? malloc(t->size) : pm2_bo_map(t->bo);
    if (!map)
       return GL_FALSE;
+   if (t->is3d) {
+      const struct pm2_tex_level *l = &t->level[0];
+      GLboolean ok = pm3_tex_upload3d(ctx, t, map) &&
+                     pm3_tex_upload_dma(pm2, t, map, 0, ((1u << t->depth_log2) + 1) *
+                                        l->pitch * (1u << l->height_log2) * t->cpp);
+
+      free(map);
+      t->dirty = !ok;
+      return ok;
+   }
 
    for (n = 0; n < t->num_levels; n++) {
       struct gl_texture_image *img = t->base.Image[0][t->first_level + n];
@@ -379,6 +572,8 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
                                   GL_MAP_READ_BIT, &src, &stride);
       if (!src) {
          free(row);
+         if (pm2->pm3)
+            free(map);
          return GL_FALSE;
       }
       if (l->subpatch && !row) {
@@ -388,28 +583,58 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
             return GL_FALSE;
          }
       }
+      /* Permedia 3: linear rows in system memory, patched below */
+      if (pm2->pm3) {
+         free(row);
+         row = malloc((size_t) l->pitch * MAX2(img->Height, 2) * t->cpp);
+         if (!row) {
+            ctx->Driver.UnmapTextureImage(ctx, img, 0);
+            free(map);
+            return GL_FALSE;
+         }
+      }
       for (y = 0; y < img->Height; y++) {
-         if (l->subpatch) {
+         if (pm2->pm3) {
+            pm2_tex_convert_row(row + (size_t) y * l->pitch * t->cpp,
+                                src + (size_t) y * stride, img->Width,
+                                img->TexFormat, GL_TRUE);
+         } else if (l->subpatch) {
             pm2_tex_convert_row(row, src + (size_t) y * stride, img->Width,
-                                img->TexFormat);
+                                img->TexFormat, GL_FALSE);
             pm2_tex_subpatch_row(map + l->offset, row, y, img->Width,
                                  l->pitch, t->cpp);
          } else {
             pm2_tex_convert_row(map + l->offset + (size_t) y * l->pitch * t->cpp,
                                 src + (size_t) y * stride, img->Width,
-                                img->TexFormat);
+                                img->TexFormat, GL_FALSE);
          }
       }
       ctx->Driver.UnmapTextureImage(ctx, img, 0);
+      if (pm2->pm3)
+         pm3_tex_patch2_level(map + l->offset, row, img->Width, img->Height,
+                              l->pitch, t->cpp);
    }
    free(row);
+   if (pm2->pm3) {
+      GLboolean ok = GL_TRUE;
+
+      for (n = 0; n < t->num_levels && ok; n++) {
+         const struct pm2_tex_level *l = &t->level[n];
+
+         ok = pm3_tex_upload_dma(pm2, t, map, l->offset, l->pitch *
+                                 MAX2(1u << l->height_log2, 2) * t->cpp);
+      }
+      free(map);
+      if (!ok)
+         return GL_FALSE;
+   }
 
    if (PM2_DEBUG & DEBUG_TEX) {
       GLuint sp = 0;
 
       for (n = 0; n < t->num_levels; n++)
          sp += t->level[n].subpatch;
-      fprintf(stderr, "permedia2: uploaded %u levels (%u subpatched), %u bytes\n",
+      fprintf(stderr, "permedia: uploaded %u levels (%u subpatched), %u bytes\n",
               t->num_levels, sp, t->size);
    }
    t->dirty = GL_FALSE;
@@ -483,6 +708,9 @@ pm2UpdateTexture(pm2ContextPtr pm2)
    FALLBACK(pm2, PM2_FALLBACK_TEXENV, GL_FALSE);
    FALLBACK(pm2, PM2_FALLBACK_TEXLOD, GL_FALSE);
 
+   if (pm2->pm3)
+      return pm3UpdateTextures(pm2);
+
    if (!tObj || !(ctx->Texture._EnabledCoordUnits & 1)) {
       pm2->tex = NULL;
       return GL_TRUE;
@@ -527,8 +755,8 @@ pm2UpdateTexture(pm2ContextPtr pm2)
       FALLBACK(pm2, PM2_FALLBACK_TEXLOD, GL_TRUE);
    pm2->tex_wrap = (pm2_tex_wrap(samp->Attrib.WrapS) << PM2_TRM_SWRAP_SHIFT) |
                    (pm2_tex_wrap(samp->Attrib.WrapT) << PM2_TRM_TWRAP_SHIFT);
-   pm2->tex_repeat_s = samp->Attrib.WrapS == GL_REPEAT;
-   pm2->tex_repeat_t = samp->Attrib.WrapT == GL_REPEAT;
+   pm2->tex_period_s = samp->Attrib.WrapS == GL_REPEAT ? 1.0f : 0.0f;
+   pm2->tex_period_t = samp->Attrib.WrapT == GL_REPEAT ? 1.0f : 0.0f;
    pm2->tex_level0_w = 1u << t->level[0].width_log2;
    pm2->tex_level0_h = 1u << t->level[0].height_log2;
 
@@ -554,6 +782,15 @@ pm2UpdateTexture(pm2ContextPtr pm2)
    return GL_TRUE;
 }
 
+/* Lay out and upload a texture whose images changed, GL_FALSE if swrast samples it */
+GLboolean
+pm2_tex_validate(pm2ContextPtr pm2, pm2TexObj *t)
+{
+   if (t->dirty || !t->bo)
+      t->hw_ok = pm2_tex_layout(&pm2->glCtx, t) && pm2_tex_upload(pm2, t);
+   return t->hw_ok;
+}
+
 /* TEXTURE packet of the level and filter the next primitive needs */
 void
 pm2EmitTexture(pm2ContextPtr pm2)
@@ -562,6 +799,11 @@ pm2EmitTexture(pm2ContextPtr pm2)
    pm2TexObj *t = pm2->tex;
    const struct pm2_tex_level *l;
    int bi;
+
+   if (pm2->pm3) {
+      pm3EmitTexture(pm2);
+      return;
+   }
 
    pkt = (struct drm_glint_pkt_pm2_texture *)
          pm2_cmdbuf_packet(&pm2->cmdbuf, GLINT_PKT_PM2_TEXTURE,

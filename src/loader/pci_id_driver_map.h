@@ -73,12 +73,13 @@ static const int glint_chip_ids[] = {
    0x0008, /* GLINT Gamma */
 };
 
-static const int permedia2_chip_ids[] = {
+static const int permedia_chip_ids[] = {
    0x0007, /* 3Dlabs Permedia 2 */
    0x0009, /* 3Dlabs Permedia 2v */
+   0x000a, /* 3Dlabs GLINT R3 / Permedia 3 */
 };
 
-static const int ti_permedia2_chip_ids[] = {
+static const int ti_permedia_chip_ids[] = {
    0x3d07, /* TI TVP4020 Permedia 2 */
 };
 
@@ -136,8 +137,8 @@ static const struct {
    { 0x102b, "mystique", mystique_chip_ids, ARRAY_SIZE(mystique_chip_ids), is_kernel_mga },
    { 0x102b, "mga", NULL, -1, is_kernel_mga },
    { 0x3d3d, "glint", glint_chip_ids, ARRAY_SIZE(glint_chip_ids) },
-   { 0x3d3d, "permedia2", permedia2_chip_ids, ARRAY_SIZE(permedia2_chip_ids) },
-   { 0x104c, "permedia2", ti_permedia2_chip_ids, ARRAY_SIZE(ti_permedia2_chip_ids) },
+   { 0x3d3d, "permedia", permedia_chip_ids, ARRAY_SIZE(permedia_chip_ids) },
+   { 0x104c, "permedia", ti_permedia_chip_ids, ARRAY_SIZE(ti_permedia_chip_ids) },
    { 0x5333, "s3virge", NULL, -1, is_kernel_s3virge },
    { 0x1039, "sis", NULL, -1, is_kernel_sis },
    { 0x1106, "unichrome", NULL, -1, is_kernel_via },

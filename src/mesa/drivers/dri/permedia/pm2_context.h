@@ -91,7 +91,12 @@
 #define PM2_V_S		9
 #define PM2_V_T		10
 #define PM2_V_Q		11
-#define PM2_V_SIZE	12
+#define PM2_V_S1	12	/* Permedia 3 texture unit 1 */
+#define PM2_V_T1	13
+#define PM2_V_Q1	14
+#define PM2_V_SIZE	15
+#define PM2_V_R3	11	/* 3D textures: s, t, r, q from PM2_V_S */
+#define PM2_V_Q3	12
 
 /* Window system buffers have the origin at the top left corner, the
  * offsets move GL pixel centers to the Delta sample points.
@@ -110,6 +115,7 @@ struct pm2_renderbuffer {
    GLuint cpp;
    GLuint hw_pitch;		/* pixels, 0 if not a partial product width */
    GLboolean stencil;		/* 15 bit depth with the stencil bit 15 */
+   GLboolean z24s8;		/* Permedia 3: 24 bit depth, 8 bit stencil above */
    GLboolean stencil_view;	/* the stencil bit of a depth_rb with stencil */
    __DRIdrawable *dPriv;
 
@@ -153,6 +159,10 @@ typedef struct pm2_texture {
    GLenum base_format;		/* of the base level */
    GLint first_level;		/* GL level of level[0] */
    GLuint num_levels;
+   GLboolean is3d;		/* Permedia 3: the base level, both read units */
+   GLuint hw_type;		/* Permedia 3 TextureReadMode type: 2 UYVY, 3 YUYV */
+   GLuint depth_log2;		/* 3D: of the stored slices */
+   GLuint chain_levels;		/* 3D: levels of the GL texture */
    struct pm2_tex_level level[PM2_MAX_TEXTURE_LEVELS];
    GLuint size;			/* bytes of all levels */
 } pm2TexObj;
@@ -180,7 +190,8 @@ struct pm2_hw_state {
    GLuint fb_write_mode;
    GLuint fb_hw_write_mask;
    GLuint dither_mode;
-   GLuint alpha_blend_mode;
+   GLuint alpha_blend_mode;	/* Permedia 3: AlphaBlendColorMode */
+   GLuint alpha_blend_alpha_mode;	/* Permedia 3 */
    GLuint logical_op_mode;
 
    GLuint lb_read_mode;
@@ -199,11 +210,23 @@ struct pm2_hw_state {
    GLuint fog_mode;
    GLuint fog_color;
 
-   GLuint texture_address_mode;
-   GLuint texture_color_mode;
-   GLuint texture_data_format;
+   GLuint texture_address_mode;	/* Permedia 3: TextureCoordMode */
+   GLuint texture_color_mode;	/* Permedia 3: composite color mode 0 */
+   GLuint texture_alpha_mode;	/* Permedia 3: composite alpha mode 0 */
+   GLuint texture_index_mode;	/* Permedia 3: TextureIndexMode0 */
+   GLuint texture_lod_bias;	/* Permedia 3: TextureLODBiasS/T */
+   GLuint texture_lod_range;	/* Permedia 3: LodRange0/1 */
+   GLuint texture_index_mode1;	/* Permedia 3: TextureIndexMode1 */
+   GLuint texture_color_mode1;	/* Permedia 3: composite color mode 1 */
+   GLuint texture_alpha_mode1;	/* Permedia 3: composite alpha mode 1 */
+   GLuint texture_app_mode;	/* Permedia 3: TextureApplicationMode, 0 composite */
+   GLuint texture_env_color;
+   GLuint texture_factor[2];	/* Permedia 3 composite constants, GL_COMBINE */
+   GLuint texture_border[2];	/* Permedia 3 border colors of the units */	/* Permedia 3 */
+   GLuint texture_data_format;	/* Permedia 3: TextureFilterMode */
 
    GLuint yuv_mode;
+   GLuint alpha_test_mode;	/* Permedia 3 */
    GLuint chroma_lower, chroma_upper;
 };
 
@@ -219,6 +242,7 @@ struct pm2_context {
 
    __DRIcontext *driContext;
    pm2ScreenPtr screen;
+   GLboolean pm3;		/* Permedia 3 registers */
 
    GLuint new_gl_state;		/* _NEW_* since the last state update */
    GLuint new_render_state;	/* _NEW_* since the render functions were chosen */
@@ -235,6 +259,7 @@ struct pm2_context {
    GLubyte *verts;
    GLuint setup_index;
    GLboolean tex_has_q;
+   GLuint tex_q;		/* float index of q: PM2_V_Q, PM2_V_Q3 for 3D */
    GLfloat hw_viewport[16];
 
    /* per primitive software paths */
@@ -255,6 +280,21 @@ struct pm2_context {
    GLboolean front_ccw;
    GLboolean alpha_varies;	/* varying alpha changes the result */
 
+   /* Permedia 3 texture unit 1, with unit 0 (GL units 0 and 1) */
+   pm2TexObj *tex1;
+   GLboolean tex1_enabled;
+   GLboolean tex1_has_q;
+   GLfloat tex1_period_s, tex1_period_t;
+   GLfloat tex1_off_s, tex1_off_t;
+   GLfloat tex1_k;		/* Permedia 3 S1, T1, Q1 scale */
+   GLfloat aa_point_size;	/* Permedia 3 point table loaded for */
+   GLuint aa_point_s;
+   GLboolean tex_lod_tri;	/* LOD per triangle in LOD/LOD1, both units mipmap filtered */
+   GLuint tex1_levels;		/* levels in slots 12-15 */
+   GLfloat tex1_level0_w, tex1_level0_h;
+   GLfloat tex1_lod_bias;
+   GLboolean tex_mipmap1;
+
    /* bound texture */
    pm2TexObj *tex;
    GLboolean tex_enabled;
@@ -267,11 +307,16 @@ struct pm2_context {
    GLint tex_min_level, tex_max_level;	/* stored levels usable */
    GLfloat tex_min_lod, tex_max_lod, tex_lod_bias;
    GLuint tex_wrap;		/* TextureReadMode wrap bits */
-   GLboolean tex_repeat_s, tex_repeat_t;
+   /* wrap periods in map units: 1 repeat, 2 mirrored repeat, 0 clamps */
+   GLfloat tex_period_s, tex_period_t;
+   GLfloat tex_k;		/* Permedia 3 S, T, Q scale */
    GLfloat tex_scale_s, tex_scale_t;	/* texcoord to texels */
    GLint texture_depth;		/* DRI_CONF_TEXTURE_DEPTH_*, FB resolved */
    GLboolean subpatch;		/* subpatched textures: kernel and driconf */
    GLfloat tex_off_s, tex_off_t;	/* repeat offset in hardware units */
+   GLboolean tex_3d;		/* Permedia 3 3D texture, r on unit 1 */
+   GLfloat tex_period_r;
+   GLfloat tex_off_r;
    GLfloat tex_level0_w, tex_level0_h;
 
    /* alpha test */
@@ -325,6 +370,9 @@ void pm2EmitState(pm2ContextPtr pm2);
 void pm2UpdateDrawBuffer(struct gl_context *ctx);
 void pm2UpdateViewport(struct gl_context *ctx);
 void pm2UpdateAlphaTest(pm2ContextPtr pm2);
+void pm3_emit_target(pm2ContextPtr pm2, int ci, uint32_t offset, int di,
+                     GLuint dcpp, GLuint pitch, GLuint width, GLuint height,
+                     GLuint cpp);
 
 				/* pm2_tris.c */
 void pm2InitTriFuncs(struct gl_context *ctx);
@@ -342,6 +390,13 @@ GLfloat pm2TriangleLod(pm2ContextPtr pm2, const pm2Vertex *v0,
                        const pm2Vertex *v1, const pm2Vertex *v2);
 GLfloat pm2LineLod(pm2ContextPtr pm2, const pm2Vertex *v0,
                    const pm2Vertex *v1);
+
+				/* pm3_tex.c */
+GLboolean pm3_tex_format(pm2TexObj *t, mesa_format format);
+GLboolean pm3UpdateTexture(pm2ContextPtr pm2, pm2TexObj *t);
+void pm3EmitTexture(pm2ContextPtr pm2);
+GLboolean pm2_tex_validate(pm2ContextPtr pm2, pm2TexObj *t);
+GLboolean pm3UpdateTextures(pm2ContextPtr pm2);
 
 				/* pm2_span.c */
 struct pm2_renderbuffer *pm2_create_renderbuffer(mesa_format format,

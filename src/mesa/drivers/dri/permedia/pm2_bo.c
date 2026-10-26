@@ -77,7 +77,7 @@ pm2_bo_create(struct pm2_bo_manager *bom, uint64_t size, uint32_t domain)
    if (drmIoctl(bom->fd, DRM_IOCTL_GLINT_GEM_CREATE, &req)) {
       int err = errno;
 
-      fprintf(stderr, "permedia2: GEM_CREATE of %llu bytes failed: %s\n",
+      fprintf(stderr, "permedia: GEM_CREATE of %llu bytes failed: %s\n",
               (unsigned long long) size, strerror(err));
       free(bo);
       errno = err;
@@ -116,7 +116,7 @@ pm2_bo_open_name(struct pm2_bo_manager *bom, uint32_t name)
    memset(&req, 0, sizeof(req));
    req.name = name;
    if (drmIoctl(bom->fd, DRM_IOCTL_GEM_OPEN, &req)) {
-      fprintf(stderr, "permedia2: GEM_OPEN of name %u failed: %s\n",
+      fprintf(stderr, "permedia: GEM_OPEN of name %u failed: %s\n",
               name, strerror(errno));
       free(bo);
       bo = NULL;
@@ -189,14 +189,14 @@ pm2_bo_map(struct pm2_bo *bo)
    memset(&req, 0, sizeof(req));
    req.handle = bo->handle;
    if (drmIoctl(bo->bom->fd, DRM_IOCTL_GLINT_GEM_MMAP, &req)) {
-      fprintf(stderr, "permedia2: GEM_MMAP failed: %s\n", strerror(errno));
+      fprintf(stderr, "permedia: GEM_MMAP failed: %s\n", strerror(errno));
       return NULL;
    }
 
    map = pm2_mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED,
                   bo->bom->fd, req.offset);
    if (map == MAP_FAILED) {
-      fprintf(stderr, "permedia2: mmap of buffer object failed: %s\n",
+      fprintf(stderr, "permedia: mmap of buffer object failed: %s\n",
               strerror(errno));
       return NULL;
    }
