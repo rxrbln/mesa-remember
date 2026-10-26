@@ -33,7 +33,8 @@
  * The
  * texture environment runs on the composite unit as the 3Dlabs OpenGL
  * driver programs it, TextureApplicationMode passes its result through.
- * Unit 1 stays disabled: the caches of the two units are not combined.
+ * 3D textures take both read units, unit 1 indexes the depth by r
+ * (tools/pm3-drm-test 24): one level, nearest or linear.
  */
 
 #include <math.h>
@@ -210,6 +211,67 @@ pm3_tex_min_filter(GLenum f)
 }
 
 /*
+ * 3D texture: the slices interpolate as the levels of a mipmap filter,
+ * min filter 2 nearest, 5 linear, without level of detail (Windows
+ * driver).  Unit 1 indexes the depth by r with its S wrap.
+ */
+static GLboolean
+pm3_update_tex3d(pm2ContextPtr pm2, pm2TexObj *t,
+                 const struct gl_sampler_object *samp, GLuint sw, GLuint tw,
+                 GLuint min, GLboolean mag_linear, GLuint color, GLuint alpha)
+{
+   const struct pm2_tex_level *l = &t->level[0];
+   GLuint rw = pm3_tex_wrap(samp->Attrib.WrapR), tim;
+
+   /* the extra slice behind clamp (0) would not match the GL border */
+   if (rw == 0)
+      rw = 3;
+   if (sw == 0)
+      sw = 3;
+   if (tw == 0)
+      tw = 3;
+   /* mipmaps and a filter changing with the level of detail */
+   if (min > 1 || min != mag_linear)
+      return GL_FALSE;
+
+   pm2->tex_3d = GL_TRUE;
+   pm2->tex_mipmap = GL_FALSE;
+   pm2->tex_lod = GL_FALSE;
+   pm2->tex_want_level = 0;
+   pm2->tex_want_bilinear = mag_linear;
+   pm2->hw.texture_lod_bias = 0;
+   pm2->hw.texture_lod_range = 0;
+   pm2->tex_enabled = GL_TRUE;
+   pm2->tex_repeat_s = samp->Attrib.WrapS == GL_REPEAT;
+   pm2->tex_repeat_t = samp->Attrib.WrapT == GL_REPEAT;
+   pm2->tex_repeat_r = samp->Attrib.WrapR == GL_REPEAT;
+   pm2->tex_scale_s = pm2->tex_scale_t = 1.0f;
+
+   pm2->hw.texture_address_mode = PM3_TCM_ENABLE |
+      ((sw == 3 ? 0 : sw) << PM3_TCM_SWRAP_SHIFT) |
+      ((tw == 3 ? 0 : tw) << PM3_TCM_TWRAP_SHIFT) | PM3_TCM_DEFAULT5 |
+      (l->width_log2 << PM3_TCM_WIDTH_SHIFT) |
+      (l->height_log2 << PM3_TCM_HEIGHT_SHIFT) | PM3_TCM_2D |
+      ((rw == 3 ? 0 : rw) << PM3_TCM_UNIT1_SWRAP_SHIFT) |
+      ((tw == 3 ? 0 : tw) << PM3_TCM_UNIT1_TWRAP_SHIFT);
+   tim = PM3_TIM_ENABLE | (tw << PM3_TIM_TWRAP_SHIFT) | PM3_TIM_2D |
+         (mag_linear ? PM3_TIM_MAG_LINEAR | (5 << PM3_TIM_MIN_SHIFT) :
+                       2 << PM3_TIM_MIN_SHIFT) | PM3_TIM_3D | PM3_TIM_DEFAULT21;
+   pm2->hw.texture_index_mode = tim | (sw << PM3_TIM_SWRAP_SHIFT) |
+      (l->width_log2 << PM3_TIM_WIDTH_SHIFT) |
+      (l->height_log2 << PM3_TIM_HEIGHT_SHIFT);
+   pm2->hw.texture_index_mode1 = tim | (rw << PM3_TIM_SWRAP_SHIFT) |
+      (t->depth_log2 << PM3_TIM_WIDTH_SHIFT) |
+      (l->height_log2 << PM3_TIM_HEIGHT_SHIFT);
+   pm2->hw.texture_data_format = PM3_TFM_ENABLE |
+      (t->hw_format << PM3_TFM_FORMAT0_SHIFT) | PM3_TFM_ORDER0 |
+      (t->hw_format << PM3_TFM_FORMAT1_SHIFT) | PM3_TFM_ORDER1;
+   pm2->hw.texture_color_mode = color;
+   pm2->hw.texture_alpha_mode = alpha;
+   return GL_TRUE;
+}
+
+/*
  * Derive the unit 0 state of the bound texture, uploaded before.  Returns
  * GL_FALSE where texturing needs software rasterization.
  */
@@ -245,9 +307,11 @@ pm3UpdateTexture(pm2ContextPtr pm2, pm2TexObj *t)
    tw = pm3_tex_wrap(samp->Attrib.WrapT);
 
    min = pm3_tex_min_filter(samp->Attrib.MinFilter);
-   if (min >= 2 && t->num_levels == 1)
+   if (min >= 2 && (t->is3d ? t->chain_levels : t->num_levels) == 1)
       min = (min - 2) >> 1;	/* the level's nearest or linear filter */
    mag_linear = samp->Attrib.MagFilter == GL_LINEAR;
+   if (t->is3d)
+      return pm3_update_tex3d(pm2, t, samp, sw, tw, min, mag_linear, color, alpha);
    lod = min >= 2 || (min & 1) != mag_linear;
    /* the hardware truncates the LOD, the nearest level rounds (GL 1.2 3.8.8) */
    bias = (GLint) roundf(CLAMP(samp->Attrib.LodBias + ctx->Texture.Unit[0].LodBias +
@@ -360,6 +424,8 @@ pm3UpdateTextures(pm2ContextPtr pm2)
    pm2TexObj *t0, *t1;
 
    pm2->tex1_enabled = GL_FALSE;
+   pm2->tex_3d = GL_FALSE;
+   pm2->tex_repeat_r = GL_FALSE;
    pm2->tex_lod_tri = GL_FALSE;
    pm2->tex1_repeat_s = pm2->tex1_repeat_t = GL_FALSE;
    pm2->hw.texture_index_mode1 = 0;
@@ -380,7 +446,7 @@ pm3UpdateTextures(pm2ContextPtr pm2)
 
    if (units & 2) {
       t1 = pm2_texture(ctx->Texture.Unit[1]._Current);
-      if (pm2->hw.texture_app_mode || !pm2_tex_validate(pm2, t1))
+      if (pm2->hw.texture_app_mode || pm2->tex_3d || !pm2_tex_validate(pm2, t1))
          return GL_FALSE;
       if (!pm3_update_unit1(pm2, t1))
          return GL_FALSE;
@@ -404,48 +470,19 @@ pm3UpdateTextures(pm2ContextPtr pm2)
 }
 
 /*
- * PM3_TEXTURE packet of the bound texture, then the unit registers that
- * the kernel checks against it
+ * Unit 1: GL unit 1's texture, or the second read unit serving alternate
+ * levels of mipmapped textures
  */
-void
-pm3EmitTexture(pm2ContextPtr pm2)
+static GLboolean
+pm3_emit_unit1(pm2ContextPtr pm2, GLboolean on)
 {
    struct drm_glint_pkt_pm3_texture *pkt;
-   const struct pm2_hw_state *hw = &pm2->hw;
-   pm2TexObj *t = pm2->tex;
-   GLboolean on = pm2->tex_enabled && t && t->bo;
-   uint32_t *p;
    GLuint i;
-   int bi = -1;
 
    pkt = (struct drm_glint_pkt_pm3_texture *)
          pm2_cmdbuf_packet(&pm2->cmdbuf, GLINT_PKT_PM3_TEXTURE, sizeof(*pkt) / 4);
    if (!pkt)
-      return;
-   memset(pkt, 0, sizeof(*pkt));
-   if (on)
-      bi = pm2_cmdbuf_add_bo(&pm2->cmdbuf, t->bo, GLINT_SUBMIT_BO_READ);
-   on = bi >= 0;
-   pkt->bo = on ? (uint32_t) bi : GLINT_NO_BO;
-   if (on) {
-      pkt->read_mode = PM3_TRM_ENABLE |
-                       (t->level[0].width_log2 << PM3_TRM_WIDTH_SHIFT) |
-                       (t->level[0].height_log2 << PM3_TRM_HEIGHT_SHIFT) |
-                       (t->texel_size << PM3_TRM_TEXELSIZE_SHIFT) |
-                       ((t->num_levels - 1) << PM3_TRM_MAXLEVEL_SHIFT);
-      for (i = 0; i < t->num_levels; i++) {
-         pkt->offset[i] = t->level[i].offset;
-         pkt->map_width[i] = t->level[i].pitch | PM3_TMW_PATCH2;
-      }
-   }
-   pm2->tex_level = on ? 0 : -1;
-   pm2->tex_bilinear = pm2->tex_want_bilinear;
-
-   /* the second read unit serves alternate levels of mipmapped textures */
-   pkt = (struct drm_glint_pkt_pm3_texture *)
-         pm2_cmdbuf_packet(&pm2->cmdbuf, GLINT_PKT_PM3_TEXTURE, sizeof(*pkt) / 4);
-   if (!pkt)
-      return;
+      return GL_FALSE;
    memset(pkt, 0, sizeof(*pkt));
    pkt->unit = 1;
    pkt->bo = GLINT_NO_BO;
@@ -469,6 +506,64 @@ pm3EmitTexture(pm2ContextPtr pm2)
    } else if (on && pm2->tex_mipmap) {
       pkt->flags = GLINT_PM3_TEXTURE_SHARE;
    }
+   return GL_TRUE;
+}
+
+/*
+ * PM3_TEXTURE packet of the bound texture, then the unit registers that
+ * the kernel checks against it
+ */
+void
+pm3EmitTexture(pm2ContextPtr pm2)
+{
+   struct drm_glint_pkt_pm3_texture *pkt;
+   const struct pm2_hw_state *hw = &pm2->hw;
+   pm2TexObj *t = pm2->tex;
+   GLboolean on = pm2->tex_enabled && t && t->bo;
+   uint32_t *p;
+   GLuint i;
+   int bi = -1;
+
+   /* a 3D texture takes over unit 1, released before */
+   if (on && t->is3d) {
+      pkt = (struct drm_glint_pkt_pm3_texture *)
+            pm2_cmdbuf_packet(&pm2->cmdbuf, GLINT_PKT_PM3_TEXTURE, sizeof(*pkt) / 4);
+      if (!pkt)
+         return;
+      memset(pkt, 0, sizeof(*pkt));
+      pkt->unit = 1;
+      pkt->bo = GLINT_NO_BO;
+   }
+
+   pkt = (struct drm_glint_pkt_pm3_texture *)
+         pm2_cmdbuf_packet(&pm2->cmdbuf, GLINT_PKT_PM3_TEXTURE, sizeof(*pkt) / 4);
+   if (!pkt)
+      return;
+   memset(pkt, 0, sizeof(*pkt));
+   if (on)
+      bi = pm2_cmdbuf_add_bo(&pm2->cmdbuf, t->bo, GLINT_SUBMIT_BO_READ);
+   on = bi >= 0;
+   pkt->bo = on ? (uint32_t) bi : GLINT_NO_BO;
+   if (on) {
+      pkt->read_mode = PM3_TRM_ENABLE |
+                       (t->level[0].width_log2 << PM3_TRM_WIDTH_SHIFT) |
+                       (t->level[0].height_log2 << PM3_TRM_HEIGHT_SHIFT) |
+                       (t->texel_size << PM3_TRM_TEXELSIZE_SHIFT) |
+                       ((t->num_levels - 1) << PM3_TRM_MAXLEVEL_SHIFT);
+      for (i = 0; i < t->num_levels; i++) {
+         pkt->offset[i] = t->level[i].offset;
+         pkt->map_width[i] = t->level[i].pitch |
+                             (t->is3d ? 0 : PM3_TMW_PATCH2);
+      }
+      if (t->is3d)
+         pkt->flags = GLINT_PM3_TEXTURE_3D |
+                      GLINT_PM3_TEXTURE_DEPTH(t->depth_log2);
+   }
+   pm2->tex_level = on ? 0 : -1;
+   pm2->tex_bilinear = pm2->tex_want_bilinear;
+
+   if (!(on && t->is3d) && !pm3_emit_unit1(pm2, on))
+      return;
 
    p = pm2_cmdbuf_regs_begin(&pm2->cmdbuf, 2 * 15);
    if (!p)

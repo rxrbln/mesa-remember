@@ -95,6 +95,8 @@
 #define PM2_V_T1	13
 #define PM2_V_Q1	14
 #define PM2_V_SIZE	15
+#define PM2_V_R3	11	/* 3D textures: s, t, r, q from PM2_V_S */
+#define PM2_V_Q3	12
 
 /* Window system buffers have the origin at the top left corner, the
  * offsets move GL pixel centers to the Delta sample points.
@@ -157,6 +159,9 @@ typedef struct pm2_texture {
    GLenum base_format;		/* of the base level */
    GLint first_level;		/* GL level of level[0] */
    GLuint num_levels;
+   GLboolean is3d;		/* Permedia 3: the base level, both read units */
+   GLuint depth_log2;		/* 3D: of the stored slices */
+   GLuint chain_levels;		/* 3D: levels of the GL texture */
    struct pm2_tex_level level[PM2_MAX_TEXTURE_LEVELS];
    GLuint size;			/* bytes of all levels */
 } pm2TexObj;
@@ -251,6 +256,7 @@ struct pm2_context {
    GLubyte *verts;
    GLuint setup_index;
    GLboolean tex_has_q;
+   GLuint tex_q;		/* float index of q: PM2_V_Q, PM2_V_Q3 for 3D */
    GLfloat hw_viewport[16];
 
    /* per primitive software paths */
@@ -300,6 +306,9 @@ struct pm2_context {
    GLint texture_depth;		/* DRI_CONF_TEXTURE_DEPTH_*, FB resolved */
    GLboolean subpatch;		/* subpatched textures: kernel and driconf */
    GLfloat tex_off_s, tex_off_t;	/* repeat offset in hardware units */
+   GLboolean tex_3d;		/* Permedia 3 3D texture, r on unit 1 */
+   GLboolean tex_repeat_r;
+   GLfloat tex_off_r;
    GLfloat tex_level0_w, tex_level0_h;
 
    /* alpha test */

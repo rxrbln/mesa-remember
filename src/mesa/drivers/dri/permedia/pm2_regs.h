@@ -323,6 +323,7 @@
 #define PM3_LOD				0x07a	/* per triangle LOD of unit 0, 8 fraction bits */
 #define PM3_LOD1			0x089	/* of unit 1 */
 #	define PM3_DELTA_TEXTURE1		(1 << 26)	/* S1, T1, Q1 in V0-V2 Fixed */
+#	define PM3_DELTA_3D			(1 << 29)	/* 3D texture: S1 the r coordinate */
 #	define PM3_VS_S1			(-0x30)	/* 0x200 group of the 0x230 store */
 #define PM3_TEX1_SLOT			12	/* unit 1 levels in slots 12-15 */
 #	define PM3_TIM_ENABLE			(1 << 0)
@@ -333,6 +334,7 @@
 #	define PM3_TIM_2D			(1 << 14)
 #	define PM3_TIM_MAG_LINEAR		(1 << 15)
 #	define PM3_TIM_MIN_SHIFT		16	/* GL filter order, NEAREST 0 */
+#	define PM3_TIM_3D			(1 << 19)
 #	define PM3_TIM_LOD			(1 << 20)
 #	define PM3_TIM_DEFAULT21		(1 << 21)
 #	define PM3_TRM_ENABLE			(1 << 0)

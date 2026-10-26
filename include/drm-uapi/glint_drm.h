@@ -355,9 +355,21 @@ struct drm_glint_pkt_target {
  * holds level i - base of max(width >> l, 2) x max(height >> l, 2) texels
  * (the hardware reads at least 2x2 texels of a level) at offset[i] (a multiple of the texel size) of the buffer, map_width[i]
  * is TextureMapWidth: the width in texels (bits 0-11, at least the level
- * width) and the layout (bits 13-14: 0 linear rows, 3 2x2 texel patches).
+ * width) and the layout (bits 13-14: 0 linear rows, 2 32x32 texel patches
+ * of 2x2 texel subpatches, texel (x, y) at (y & ~31) * W + (y & 0x1e) * 32
+ * + (y & 1) * 2 + (x & ~31) * 32 + (x & 0x1e) * 2 + (x & 1) for map width
+ * W, bounded as whole patches; 3 2x2 texel patches).
  * The level slots of the two units must not overlap.  bo GLINT_NO_BO with
  * read_mode 0 disables the unit.
+ *
+ * GLINT_PM3_TEXTURE_3D (unit 0): a 3D texture of one level, 1 << depth
+ * slices (GLINT_PM3_TEXTURE_DEPTH) of width x height texels in linear
+ * rows (map width = width) one after the other; the buffer holds one
+ * more slice, read after the last one when the R wrap (the S wrap of
+ * TextureIndexMode1: 1 repeat, 2 mirror, 3 clamp to edge) is 0.  Both
+ * read units read it (TextureReadMode bit 11 is accepted, unit 1 shares
+ * unit 0, the two neighbouring slices of linear filtering), and
+ * TextureIndexMode1 gets log2 depth as its width.
  *
  * GLINT_PM3_TEXTURE_SHARE (unit 1, bo GLINT_NO_BO, read_mode 0): unit 1
  * reads the texture of unit 0 (TextureReadMode1 = TextureReadMode0, as
@@ -367,6 +379,8 @@ struct drm_glint_pkt_target {
  */
 #define GLINT_PM3_TEXTURE_SLOTS	16
 #define GLINT_PM3_TEXTURE_SHARE	0x1
+#define GLINT_PM3_TEXTURE_3D	0x2
+#define GLINT_PM3_TEXTURE_DEPTH(log2)	((log2) << 8)	/* 3D: log2 depth, 0-11 */
 
 struct drm_glint_pkt_pm3_texture {
 	__u32 unit;		/* 0 or 1 */

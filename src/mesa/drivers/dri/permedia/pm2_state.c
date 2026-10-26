@@ -521,6 +521,7 @@ pm2_update_shade(pm2ContextPtr pm2)
                         (pm2->tex_enabled ? PM2_DELTA_TEXTURE |
                                             (pm2->pm3 ? 0 : PM2_DELTA_TEX_NORMALIZE) : 0) |
                         (pm2->tex1_enabled ? PM3_DELTA_TEXTURE1 : 0) |
+                        (pm2->tex_3d ? PM3_DELTA_TEXTURE1 | PM3_DELTA_3D : 0) |
                         (fog ? PM2_DELTA_FOG : 0);
    pm2->hw.fog_mode = fog ? 1 : 0;
    pm2->hw.fog_color = pm2_pack_abgr(ctx->Fog.Color);

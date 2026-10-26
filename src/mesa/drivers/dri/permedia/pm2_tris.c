@@ -160,7 +160,7 @@ pm2_emit_vertex(const pm2ContextPtr pm2, uint32_t *p, GLuint store,
    /* Perspective correct: s/w, t/w, q/w, normalized by the Delta unit */
    if (pm2->tex_enabled) {
       const GLfloat w = f[PM2_V_W];
-      const GLfloat q = pm2->tex_has_q ? f[PM2_V_Q] : 1.0f;
+      const GLfloat q = pm2->tex_has_q ? f[pm2->tex_q] : 1.0f;
 
       /* Permedia 3: map units, 1.0 the map size */
       const GLfloat unit = pm2->pm3 ? 1.0f : PM2_DELTA_ST_UNIT;
@@ -169,6 +169,13 @@ pm2_emit_vertex(const pm2ContextPtr pm2, uint32_t *p, GLuint store,
       *p++ = fui((f[PM2_V_S] * pm2->tex_scale_s - pm2->tex_off_s * q) * w * unit);
       *p++ = fui((f[PM2_V_T] * pm2->tex_scale_t - pm2->tex_off_t * q) * w * unit);
       *p++ = fui(q * w);
+      /* 3D: unit 1 indexes the depth by r/w */
+      if (pm2->tex_q == PM2_V_Q3) {
+         *p++ = GLINT_CMD_INCREMENT(store + PM3_VS_S1, 3);
+         *p++ = fui((f[PM2_V_R3] - pm2->tex_off_r * q) * w);
+         *p++ = fui(0.0f);
+         *p++ = fui(q * w);
+      }
    }
    /* Permedia 3 unit 1: s1/w, t1/w, q1/w in the Fixed store of the vertex */
    if (pm2->tex1_enabled) {
@@ -305,6 +312,16 @@ pm2_prim_alpha(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
    }
 }
 
+/* Unit 0 coordinate c divided by q */
+static GLfloat
+pm3_coord(const pm2ContextRec *pm2, const pm2Vertex *v, GLuint c)
+{
+   const GLfloat q = pm2->tex_has_q && v->f[pm2->tex_q] != 0.0f ?
+                    v->f[pm2->tex_q] : 1.0f;
+
+   return v->f[c] / q;
+}
+
 /*
  * Texture coordinates of repeated maps far from the origin are moved by
  * whole periods, the hardware coordinate range ends at +-2048 texels.
@@ -317,12 +334,12 @@ pm2_repeat_offset(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
    GLuint i;
 
    if (!(pm2->tex_repeat_s || pm2->tex_repeat_t || pm2->tex1_repeat_s ||
-         pm2->tex1_repeat_t))
+         pm2->tex1_repeat_t || pm2->tex_repeat_r))
       return;
 
    for (i = 0; i < n; i++) {
-      const GLfloat q = pm2->tex_has_q && v[i]->f[PM2_V_Q] != 0.0f ?
-                        v[i]->f[PM2_V_Q] : 1.0f;
+      const GLfloat q = pm2->tex_has_q && v[i]->f[pm2->tex_q] != 0.0f ?
+                        v[i]->f[pm2->tex_q] : 1.0f;
       const GLfloat s = v[i]->f[PM2_V_S] * pm2->tex_scale_s / q;
       const GLfloat t = v[i]->f[PM2_V_T] * pm2->tex_scale_t / q;
 
@@ -344,6 +361,24 @@ pm2_repeat_offset(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
       pm2->tex_off_s = off_s;
       pm2->tex_off_t = off_t;
       pm2->slot_gen++;
+   }
+
+   /* 3D: r in map units */
+   if (pm2->tex_q == PM2_V_Q3) {
+      GLfloat rmin = 0.0f, rmax = 0.0f, off_r = 0.0f;
+
+      for (i = 0; i < n; i++) {
+         const GLfloat r = pm3_coord(pm2, v[i], PM2_V_R3);
+
+         rmin = i ? MIN2(rmin, r) : r;
+         rmax = i ? MAX2(rmax, r) : r;
+      }
+      if (pm2->tex_repeat_r && (rmin < -range || rmax > range))
+         off_r = floorf(rmin);
+      if (off_r != pm2->tex_off_r) {
+         pm2->tex_off_r = off_r;
+         pm2->slot_gen++;
+      }
    }
 
    /* Permedia 3 unit 1, in map units */
@@ -442,14 +477,6 @@ pm2_hw_tri_emit(pm2ContextPtr pm2, pm2Vertex **v)
 #define PM3_COORD_SPAN		7.0f
 #define PM3_SPLIT_DEPTH		6
 
-static GLfloat
-pm3_coord(const pm2ContextRec *pm2, const pm2Vertex *v, GLuint c)
-{
-   const GLfloat q = pm2->tex_has_q && v->f[PM2_V_Q] != 0.0f ? v->f[PM2_V_Q] : 1.0f;
-
-   return v->f[c] / q;
-}
-
 static void
 pm3_midpoint(const pm2ContextRec *pm2, pm2Vertex *m, const pm2Vertex *a,
              const pm2Vertex *b)
@@ -481,6 +508,18 @@ pm3_split_tri(pm2ContextPtr pm2, pm2Vertex **v, GLuint depth)
       smax = i ? MAX2(smax, s) : s;
       tmin = i ? MIN2(tmin, tc) : tc;
       tmax = i ? MAX2(tmax, tc) : tc;
+   }
+   if (pm2->tex_q == PM2_V_Q3) {
+      GLfloat rmin = 0, rmax = 0;
+
+      for (i = 0; i < 3; i++) {
+         const GLfloat r = pm3_coord(pm2, v[i], PM2_V_R3);
+
+         rmin = i ? MIN2(rmin, r) : r;
+         rmax = i ? MAX2(rmax, r) : r;
+      }
+      smax = MAX2(smax - smin, rmax - rmin);
+      smin = 0.0f;
    }
    if (pm2->tex1_enabled) {
       GLfloat s1min = 0, s1max = 0, t1min = 0, t1max = 0;
@@ -1161,6 +1200,7 @@ do {									\
 #define PM2_SETUP_TEXQ	0x4
 #define PM2_SETUP_TEX1	0x8
 #define PM2_SETUP_TEX1Q	0x10
+#define PM2_SETUP_TEX3D	0x20
 
 /* Fixed layout of PM2_V_SIZE floats, absent attributes are padding */
 static void
@@ -1183,6 +1223,8 @@ pm2ChooseVertexFormat(struct gl_context *ctx)
       index |= PM2_SETUP_TEX1;
       if (VB->AttribPtr[_TNL_ATTRIB_TEX1]->size == 4)
          index |= PM2_SETUP_TEX1Q;
+   } else if (pm2->tex_3d && (index & PM2_SETUP_TEX)) {
+      index = (index & PM2_SETUP_FOG) | PM2_SETUP_TEX3D;
    }
 
    if (index == pm2->setup_index && pm2->vertex_size)
@@ -1195,7 +1237,11 @@ pm2ChooseVertexFormat(struct gl_context *ctx)
       EMIT_ATTR(_TNL_ATTRIB_FOG, EMIT_1F);
    else
       EMIT_PAD(4);
-   if (index & PM2_SETUP_TEXQ) {
+   if (index & PM2_SETUP_TEX3D) {
+      /* s, t, r, q over the unit 1 coordinates */
+      EMIT_ATTR(_TNL_ATTRIB_TEX0, EMIT_4F);
+      EMIT_PAD(8);
+   } else if (index & PM2_SETUP_TEXQ) {
       EMIT_ATTR(_TNL_ATTRIB_TEX0, EMIT_3F_XYW);
    } else if (index & PM2_SETUP_TEX) {
       EMIT_ATTR(_TNL_ATTRIB_TEX0, EMIT_2F);
@@ -1208,7 +1254,7 @@ pm2ChooseVertexFormat(struct gl_context *ctx)
    } else if (index & PM2_SETUP_TEX1) {
       EMIT_ATTR(_TNL_ATTRIB_TEX1, EMIT_2F);
       EMIT_PAD(4);
-   } else {
+   } else if (!(index & PM2_SETUP_TEX3D)) {
       EMIT_PAD(12);
    }
 
@@ -1217,7 +1263,8 @@ pm2ChooseVertexFormat(struct gl_context *ctx)
                                          pm2->hw_viewport, 0);
    assert(pm2->vertex_size == PM2_V_SIZE * sizeof(GLfloat));
    pm2->setup_index = index;
-   pm2->tex_has_q = (index & PM2_SETUP_TEXQ) != 0;
+   pm2->tex_has_q = (index & (PM2_SETUP_TEXQ | PM2_SETUP_TEX3D)) != 0;
+   pm2->tex_q = index & PM2_SETUP_TEX3D ? PM2_V_Q3 : PM2_V_Q;
    pm2->tex1_has_q = (index & PM2_SETUP_TEX1Q) != 0;
 }
 

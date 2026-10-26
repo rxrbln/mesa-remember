@@ -297,6 +297,38 @@ pm2_tex_convert_row(GLubyte *dst, const GLubyte *src, GLuint n,
  */
 
 /*
+ * Permedia 3 3D texture: the base level in linear slices plus the slice
+ * read after the last one (glint_drm.h), each dimension at least 2 texels
+ * by repetition, which samples the same
+ */
+static GLboolean
+pm3_tex_layout3d(pm2TexObj *t, const struct gl_texture_image *img,
+                 GLuint wl, GLuint hl)
+{
+   struct pm2_tex_level *l = &t->level[0];
+   GLuint dl;
+
+   if (!util_is_power_of_two_nonzero(img->Depth) ||
+       img->Depth > (1u << PM2_TEX_MAX_LOG2))
+      return GL_FALSE;
+   dl = util_logbase2(img->Depth);
+   t->chain_levels = MIN2(t->base.Attrib.MaxLevel - t->base.Attrib.BaseLevel,
+                          (GLint) MAX3(wl, hl, dl)) + 1;
+   l->width_log2 = MAX2(wl, 1);
+   l->height_log2 = MAX2(hl, 1);
+   t->depth_log2 = MAX2(dl, 1);
+   l->pitch = 1u << l->width_log2;
+   l->subpatch = GL_FALSE;
+   l->offset = 0;
+   t->first_level = t->base.Attrib.BaseLevel;
+   t->num_levels = 1;
+   t->size = ALIGN(((1u << t->depth_log2) + 1) * l->pitch *
+                   (1u << l->height_log2) * t->cpp, PM2_TEX_ALIGN);
+   t->base_format = img->_BaseFormat;
+   return GL_TRUE;
+}
+
+/*
  * Lay the levels out from the base level down, each at a partial product
  * pitch.  Returns GL_FALSE if the hardware can not sample the texture.
  */
@@ -311,8 +343,9 @@ pm2_tex_layout(struct gl_context *ctx, pm2TexObj *t)
 
    const GLboolean pm3 = PM2_CONTEXT(ctx)->pm3;
 
+   t->is3d = pm3 && tObj->Target == GL_TEXTURE_3D;
    if (!img || img->Border || (tObj->Target != GL_TEXTURE_1D &&
-                               tObj->Target != GL_TEXTURE_2D) ||
+                               tObj->Target != GL_TEXTURE_2D && !t->is3d) ||
        !util_is_power_of_two_nonzero(img->Width) ||
        !util_is_power_of_two_nonzero(img->Height) ||
        img->Width > (1u << PM2_TEX_MAX_LOG2) ||
@@ -323,6 +356,8 @@ pm2_tex_layout(struct gl_context *ctx, pm2TexObj *t)
 
    wl = util_logbase2(img->Width);
    hl = util_logbase2(img->Height);
+   if (t->is3d)
+      return pm3_tex_layout3d(t, img, wl, hl);
    last = MIN2(tObj->Attrib.MaxLevel, base + (GLint) MAX2(wl, hl));
    last = MIN2(last, base + PM2_MAX_TEXTURE_LEVELS - 1);
 
@@ -405,6 +440,40 @@ pm3_tex_patch2_level(GLubyte *dst, GLubyte *lin, GLuint w, GLuint h,
                 lin + y * rowb + (size_t) x * cpp, 2 * cpp);
 }
 
+/*
+ * 3D base level into linear slices: 1 texel wide, high or deep images
+ * repeated to the stored 2, slice 0 again after the last
+ */
+static GLboolean
+pm3_tex_upload3d(struct gl_context *ctx, pm2TexObj *t, GLubyte *map)
+{
+   struct gl_texture_image *img = t->base.Image[0][t->first_level];
+   const struct pm2_tex_level *l = &t->level[0];
+   const GLuint h = 1u << l->height_log2, d = 1u << t->depth_log2;
+   const size_t rowb = (size_t) l->pitch * t->cpp, sliceb = rowb * h;
+   GLuint x, y, z;
+
+   for (z = 0; z <= d; z++) {
+      GLubyte *dst = map + z * sliceb, *src;
+      GLint stride;
+
+      ctx->Driver.MapTextureImage(ctx, img, z % img->Depth, 0, 0, img->Width,
+                                  img->Height, GL_MAP_READ_BIT, &src, &stride);
+      if (!src)
+         return GL_FALSE;
+      for (y = 0; y < h; y++) {
+         GLubyte *row = dst + y * rowb;
+
+         pm2_tex_convert_row(row, src + (size_t) (y % img->Height) * stride,
+                             img->Width, img->TexFormat, GL_TRUE);
+         for (x = img->Width; x < l->pitch; x++)
+            memcpy(row + x * t->cpp, row, t->cpp);
+      }
+      ctx->Driver.UnmapTextureImage(ctx, img, z % img->Depth);
+   }
+   return GL_TRUE;
+}
+
 static GLboolean
 pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
 {
@@ -426,6 +495,12 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
    map = pm2_bo_map(t->bo);
    if (!map)
       return GL_FALSE;
+   if (t->is3d) {
+      if (!pm3_tex_upload3d(ctx, t, map))
+         return GL_FALSE;
+      t->dirty = GL_FALSE;
+      return GL_TRUE;
+   }
 
    for (n = 0; n < t->num_levels; n++) {
       struct gl_texture_image *img = t->base.Image[0][t->first_level + n];
