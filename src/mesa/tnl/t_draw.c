@@ -2,6 +2,7 @@
  * Mesa 3-D graphics library
  *
  * Copyright (C) 1999-2007  Brian Paul   All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -341,7 +342,7 @@ static void bind_inputs(struct gl_context *ctx,
 /* Translate indices to GLuints and store in VB->Elts.
  */
 static void bind_indices(struct gl_context *ctx,
-                         unsigned start,
+                         unsigned start, unsigned count,
                          const struct _mesa_index_buffer *ib,
                          struct gl_buffer_object **bo,
                          GLuint *nr_bo)
@@ -361,8 +362,11 @@ static void bind_indices(struct gl_context *ctx,
          /* if the buffer object isn't mapped yet, map it now */
          bo[*nr_bo] = ib->obj;
          (*nr_bo)++;
+         const unsigned n = TNL_CONTEXT(ctx)->MergeContiguousPrims ?
+                            start + count : ib->count;
+
          ptr = ctx->Driver.MapBufferRange(ctx, (GLsizeiptr) ib->ptr,
-                                          ib->count << ib->index_size_shift,
+                                          n << ib->index_size_shift,
                                           GL_MAP_READ_BIT, ib->obj,
                                           MAP_INTERNAL);
          assert(ib->obj->Mappings[MAP_INTERNAL].Pointer);
@@ -377,24 +381,24 @@ static void bind_indices(struct gl_context *ctx,
       VB->Elts = (GLuint *) ptr;
    }
    else {
-      GLuint *elts = (GLuint *)get_space(ctx, (start + ib->count) * sizeof(GLuint));
+      GLuint *elts = (GLuint *)get_space(ctx, (start + count) * sizeof(GLuint));
       VB->Elts = elts;
 
       elts += start;
 
       if (ib->index_size_shift == 2) {
          const GLuint *in = (GLuint *)ptr + start;
-         for (i = 0; i < ib->count; i++)
+         for (i = 0; i < count; i++)
             *elts++ = (GLuint)(*in++) + VB->Primitive[0].basevertex;
       }
       else if (ib->index_size_shift == 1) {
          const GLushort *in = (GLushort *)ptr + start;
-         for (i = 0; i < ib->count; i++)
+         for (i = 0; i < count; i++)
             *elts++ = (GLuint)(*in++) + VB->Primitive[0].basevertex;
       }
       else {
          const GLubyte *in = (GLubyte *)ptr + start;
-         for (i = 0; i < ib->count; i++)
+         for (i = 0; i < count; i++)
             *elts++ = (GLuint)(*in++) + VB->Primitive[0].basevertex;
       }
    }
@@ -500,17 +504,29 @@ void _tnl_draw_prims(struct gl_context *ctx,
       assert(num_instances > 0);
 
       for (i = 0; i < nr_prims;) {
-         GLuint this_nr_prims;
+         GLuint this_nr_prims, start, end;
 
          /* Our SW TNL pipeline doesn't handle basevertex yet, so bind_indices
           * will rebase the elements to the basevertex, and we'll only
           * emit strings of prims with the same basevertex in one draw call.
+          * VB->Elts is indexed by prim start, so one run also covers prims
+          * with contiguous index ranges (display lists: one run, not one
+          * per prim).
           */
+         start = prim[i].start;
+         end = prim[i].start + (tnl->MergeContiguousPrims || !ib ?
+                                prim[i].count : ib->count);
          for (this_nr_prims = 1; i + this_nr_prims < nr_prims;
               this_nr_prims++) {
-            if (prim[i].basevertex != prim[i + this_nr_prims].basevertex ||
-                prim[i].start != prim[i + this_nr_prims].start)
+            const struct _mesa_prim *p = &prim[i + this_nr_prims];
+
+            /* same start as before, or the contiguous range that follows */
+            if (prim[i].basevertex != p->basevertex ||
+                (p->start != prim[i].start &&
+                 (!tnl->MergeContiguousPrims || p->start != end)))
                break;
+            if (tnl->MergeContiguousPrims)
+               end = MAX2(end, p->start + p->count);
          }
 
          /* Binding inputs may imply mapping some vertex buffer objects.
@@ -522,7 +538,7 @@ void _tnl_draw_prims(struct gl_context *ctx,
             bind_prims(ctx, &prim[i], this_nr_prims);
             bind_inputs(ctx, arrays, max_index + prim[i].basevertex + 1,
                         bo, &nr_bo);
-            bind_indices(ctx, prim[i].start, ib, bo, &nr_bo);
+            bind_indices(ctx, start, end - start, ib, bo, &nr_bo);
 
             tnl->CurInstance = inst;
             TNL_CONTEXT(ctx)->Driver.RunPipeline(ctx);

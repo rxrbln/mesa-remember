@@ -557,6 +557,8 @@ typedef struct
    GLboolean NeedNdcCoords;
    GLboolean AllowVertexFog;
    GLboolean AllowPixelFog;
+   /* Driver opt-in: one pipeline run for prims with contiguous indices */
+   GLboolean MergeContiguousPrims;
    GLboolean _DoVertexFog;  /* eval fog function at each vertex? */
 
    GLbitfield64 render_inputs_bitset;

@@ -3,6 +3,7 @@
  * Mesa 3-D graphics library
  *
  * Copyright (C) 1999-2006  Brian Paul   All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -54,6 +55,7 @@
 #include "main/mtypes.h"
 #include "vbo/vbo.h"
 
+#include "t_context.h"
 #include "t_rebase.h"
 
 
@@ -146,9 +148,15 @@ void t_rebase_prims(struct gl_context *ctx,
 
       prim = tmp_prims;
    } else if (ib) {
+      /* prims with the same start or contiguous index ranges together */
+      const bool merge = TNL_CONTEXT(ctx)->MergeContiguousPrims;
       unsigned start = prim[0].start;
+      unsigned end = start + (merge ? prim[0].count : ib->count);
       for (i = 1; i < nr_prims; i++) {
-         if (prim[i].start != start) {
+         if (prim[i].start == start || (merge && prim[i].start == end)) {
+            if (merge)
+               end = MAX2(end, prim[i].start + prim[i].count);
+         } else {
             if (0) {
                printf("%s recursing due to mismatched start "
                       "(prim[0].start = %u vs. prim[%u].start = %u)\n",
@@ -184,13 +192,13 @@ void t_rebase_prims(struct gl_context *ctx,
        */
       switch (ib->index_size_shift) {
       case 2:
-         tmp_indices = rebase_GLuint(ptr, start, ib->count, min_index);
+         tmp_indices = rebase_GLuint(ptr, start, end - start, min_index);
          break;
       case 1:
-         tmp_indices = rebase_GLushort(ptr, start, ib->count, min_index);
+         tmp_indices = rebase_GLushort(ptr, start, end - start, min_index);
          break;
       case 0:
-         tmp_indices = rebase_GLubyte(ptr, start, ib->count, min_index);
+         tmp_indices = rebase_GLubyte(ptr, start, end - start, min_index);
          break;
       }
 
@@ -202,7 +210,7 @@ void t_rebase_prims(struct gl_context *ctx,
 
       tmp_ib.obj = NULL;
       tmp_ib.ptr = tmp_indices;
-      tmp_ib.count = ib->count;
+      tmp_ib.count = end - start;
       tmp_ib.index_size_shift = ib->index_size_shift;
 
       ib = &tmp_ib;
