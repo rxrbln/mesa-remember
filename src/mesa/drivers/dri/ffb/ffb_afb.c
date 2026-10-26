@@ -33,10 +33,15 @@
 #include "main/framebuffer.h"
 #include "math/m_matrix.h"
 #include "tnl/t_context.h"
+#include "swrast/s_context.h"
+#include "program/prog_instruction.h"
+#include "util/u_math.h"
+#include <float.h>
 
 #include "drm-uapi/ffb_drm.h"
 #include "ffb_context.h"
 #include "ffb_afb.h"
+#include "ffb_tris.h"
 
 /* Float processor commands */
 #define AFB_CMD_MC_TO_CC	0x50
@@ -59,10 +64,12 @@
 #define AFB_CMD_CLIP_PLANE	0x6a
 #define AFB_CMD_CLIP_COUNT	0x6b
 #define AFB_CMD_POINT_RADIUS	0x6d
+#define AFB_CMD_MINMAG		0x6f
 #define AFB_CMD_TWO_SIDE	0x70
 #define AFB_CMD_CULL		0x71
 #define AFB_CMD_TWO_SIDE2	0x72
 #define AFB_CMD_PERSPECTIVE	0x73
+#define AFB_CMD_TEX_HEADER	0x76
 #define AFB_CMD_INF_VIEWER	0x77
 #define AFB_CMD_SCENE_AMBIENT	0x78
 #define AFB_CMD_VP_X		0x7a
@@ -80,6 +87,7 @@
 #define AFB_PRIM_ON		0x4000
 #define AFB_PRIM_NORMALIZE	0x2000
 #define AFB_PRIM_CW		0x0800
+#define AFB_PRIM_TEXTURED	0x1066		/* facing from the code words */
 
 /* Vertex sequencing */
 #define AFB_XHR_POINTS		0x1
@@ -93,6 +101,7 @@
 #define AFB_RASTER_LINE		0x03040014
 #define AFB_RASTER_AA_LINE	0x000c0000
 #define AFB_RASTER_FILL		0x04000016
+#define AFB_RASTER_TEXTURED	0x05000017
 #define AFB_RASTER_FILL_OFFSET	0x04000011
 #define AFB_RASTER_POLY_LINE	0x0300000c
 #define AFB_RASTER_POLY_POINT	0x0100000e
@@ -170,6 +179,13 @@ static void afb_cmd(ffbContextPtr fmesa, uint32_t op, unsigned n,
 	memcpy(p + 1, w, n * sizeof(uint32_t));
 }
 
+static bool afb_ortho(const struct gl_context *ctx)
+{
+	const GLfloat *m = ctx->ProjectionMatrixStack.Top->m;
+
+	return m[3] == 0.0f && m[7] == 0.0f && m[11] == 0.0f && m[15] == 1.0f;
+}
+
 static void afb_cmd1(ffbContextPtr fmesa, uint32_t op, uint32_t w)
 {
 	afb_cmd(fmesa, op, 1, &w);
@@ -213,15 +229,13 @@ static void afb_emit_projection(struct gl_context *ctx)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	GLmatrix *proj = ctx->ProjectionMatrixStack.Top;
-	const GLfloat *m = proj->m;
 	uint32_t w[16], i;
 
 	_math_matrix_analyse(proj);
 	for (i = 0; i < 16; i++)
 		w[i] = afb_f(proj->inv[i]);
 	afb_cmd(fmesa, AFB_CMD_CC_TO_EC, 16, w);
-	afb_cmd1(fmesa, AFB_CMD_PERSPECTIVE,
-		 !(m[3] == 0.0f && m[7] == 0.0f && m[11] == 0.0f && m[15] == 1.0f));
+	afb_cmd1(fmesa, AFB_CMD_PERSPECTIVE, !afb_ortho(ctx));
 }
 
 /* Screen coordinates, y top to bottom, depth range in [0, 1] */
@@ -483,12 +497,12 @@ static void afb_emit_state(struct gl_context *ctx)
 	fmesa->afb.dirty = 0;
 }
 
-/* GL state the geometry engine renders like GL */
-static bool afb_state_ok(struct gl_context *ctx)
+/* GL state the geometry engine renders like GL, fragment state aside */
+static bool afb_geom_ok(struct gl_context *ctx)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 
-	if (fmesa->bad_fragment_attrs || ctx->RenderMode != GL_RENDER ||
+	if (ctx->RenderMode != GL_RENDER ||
 	    ctx->VertexProgram._Current || ctx->Query.CurrentOcclusionObject ||
 	    (ctx->Transform.ClipPlanesEnabled & ~0x3fu) ||
 	    ctx->Transform.DepthClampNear || ctx->Transform.DepthClampFar ||
@@ -503,6 +517,11 @@ static bool afb_state_ok(struct gl_context *ctx)
 	     ctx->Light.Model.ColorControl != GL_SINGLE_COLOR))
 		return false;
 	return true;
+}
+
+static bool afb_state_ok(struct gl_context *ctx)
+{
+	return !FFB_CONTEXT(ctx)->bad_fragment_attrs && afb_geom_ok(ctx);
 }
 
 static enum afb_fmt afb_format(struct gl_context *ctx)
@@ -724,6 +743,711 @@ static void afb_emit_prim(struct gl_context *ctx, const struct _mesa_prim *pr,
 	}
 }
 
+
+/*
+ * Texturing: the texture unit samples one 17x17 texel tile (16x16 plus a
+ * border row and column for bilinear filtering, followed by the coarser
+ * levels of the same area for mipmapping) from a double buffered tile
+ * memory.  As Sun's library does it: triangles are split at the tile
+ * boundaries of one base level per batch, the pieces are grouped per tile,
+ * each tile is built from the texture image, downloaded, and followed by
+ * its triangles with tile relative s,t.
+ */
+#define AFB_TILE		16
+#define AFB_TILE_LINE		15		/* texels per 60 byte line */
+#define AFB_TEXFMT_RGBA8888	0x1400
+#if UTIL_ARCH_LITTLE_ENDIAN
+#define AFB_TEXFMT_RGBX		MESA_FORMAT_R8G8B8X8_UNORM
+#else
+#define AFB_TEXFMT_RGBX		MESA_FORMAT_X8B8G8R8_UNORM
+#endif
+
+/* Textured vertices: code word, x, y, z, [r, g, b, a], [nx, ny, nz], s, t */
+static const struct {
+	uint32_t fco[4];
+	unsigned words;
+} afb_tex_fmts[] = {
+	[AFB_FMT_CV] = { { 0x20010203, 0x04050607, 0x0b4c0000, 0 }, 10 },
+	[AFB_FMT_NV] = { { 0x20010203, 0x08090a0b, 0x4c000000, 0 }, 9 },
+	[AFB_FMT_CNV] = { { 0x20010203, 0x04050607, 0x08090a0b, 0x4c000000 }, 13 },
+};
+
+/* Attributes of a split vertex: position, color, normal, s, t (texels) */
+#define AFB_TV_X	0
+#define AFB_TV_R	3
+#define AFB_TV_NX	7
+#define AFB_TV_S	10
+#define AFB_TV_T	11
+#define AFB_TV_N	12
+
+struct afb_tex_tri {
+	uint32_t tile;			/* ty << 16 | tx */
+	float v[3][AFB_TV_N];
+};
+
+static const struct gl_texture_object *afb_tex_obj(const struct gl_context *ctx)
+{
+	return ctx->Texture.Unit[0]._Current;
+}
+
+static const struct gl_sampler_object *afb_tex_samp(const struct gl_context *ctx)
+{
+	const struct gl_texture_unit *u = &ctx->Texture.Unit[0];
+
+	return u->Sampler ? u->Sampler : &u->_Current->Sampler;
+}
+
+static bool afb_tex_wrap_ok(GLenum wrap)
+{
+	return wrap == GL_REPEAT || wrap == GL_CLAMP || wrap == GL_CLAMP_TO_EDGE;
+}
+
+/* Texture state the texture unit renders like GL */
+static bool afb_tex_state_ok(struct gl_context *ctx)
+{
+	const struct gl_texture_object *obj = afb_tex_obj(ctx);
+	const struct gl_fixedfunc_texture_unit *fu = &ctx->Texture.FixedFuncUnit[0];
+	const struct gl_sampler_object *samp;
+	const struct gl_texture_image *img;
+	GLenum env = fu->EnvMode;
+	GLint lv;
+
+	if (ctx->Texture._MaxEnabledTexImageUnit != 0 ||
+	    ctx->Texture._EnabledCoordUnits != 1 || !obj ||
+	    obj->Target != GL_TEXTURE_2D || !obj->_BaseComplete ||
+	    obj->Attrib._Swizzle != SWIZZLE_NOOP || fu->TexGenEnabled ||
+	    ctx->Texture.Unit[0].LodBias != 0.0f)
+		return false;
+	if (env != GL_REPLACE && env != GL_MODULATE && env != GL_BLEND &&
+	    env != GL_DECAL)
+		return false;
+	samp = afb_tex_samp(ctx);
+	if (!afb_tex_wrap_ok(samp->Attrib.WrapS) ||
+	    !afb_tex_wrap_ok(samp->Attrib.WrapT) ||
+	    samp->Attrib.LodBias != 0.0f || samp->Attrib.MinLod > 0.0f ||
+	    samp->Attrib.CompareMode != GL_NONE)
+		return false;
+	if (samp->Attrib.MinFilter != GL_NEAREST && samp->Attrib.MinFilter != GL_LINEAR &&
+	    !obj->_MipmapComplete)
+		return false;
+	for (lv = obj->Attrib.BaseLevel; lv <= (samp->Attrib.MinFilter == GL_NEAREST ||
+						 samp->Attrib.MinFilter == GL_LINEAR ?
+						 obj->Attrib.BaseLevel : obj->_MaxLevel); lv++) {
+		img = obj->Image[0][lv];
+		if (!img || img->Border || img->Depth != 1 ||
+		    !util_is_power_of_two_nonzero(img->Width) ||
+		    !util_is_power_of_two_nonzero(img->Height) ||
+		    !swrast_texture_image_const(img)->ImageSlices ||
+		    !swrast_texture_image_const(img)->ImageSlices[0])
+			return false;
+		if (!(img->TexFormat == MESA_FORMAT_RGBA_UNORM8 &&
+		      (img->_BaseFormat == GL_RGBA || img->_BaseFormat == GL_RGB)) &&
+		    !(img->TexFormat == AFB_TEXFMT_RGBX && img->_BaseFormat == GL_RGB))
+			return false;
+	}
+	return true;
+}
+
+/* Whether textured primitives can go to the texture unit with this state */
+GLboolean ffbAfbTextureOk(struct gl_context *ctx)
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+
+	return fmesa->afb.tcl && afb_geom_ok(ctx) && afb_tex_state_ok(ctx);
+}
+
+/* Draws the texture path does not take: points, lines, w, materials, q */
+GLboolean ffbAfbTextureVBOk(struct gl_context *ctx)
+{
+	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	GLuint i;
+
+	if (VB->AttribPtr[_TNL_ATTRIB_POS]->size > 3 ||
+	    VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 2)
+		return GL_FALSE;
+	for (i = 0; i < VB->PrimitiveCount; i++)
+		if (VB->Primitive[i].count && VB->Primitive[i].mode < GL_TRIANGLES)
+			return GL_FALSE;
+	if (ctx->Light.Enabled)
+		for (i = _TNL_FIRST_MAT; i <= _TNL_LAST_MAT; i++)
+			if (VB->AttribPtr[i]->stride)
+				return GL_FALSE;
+	return GL_TRUE;
+}
+
+/* Texel of a level as A<<24 | B<<16 | G<<8 | R, wrap applied */
+static inline uint32_t afb_texel(const struct gl_texture_image *img, GLint i,
+				 GLint j, GLenum ws, GLenum wt, uint32_t border)
+{
+	const struct swrast_texture_image *swi = swrast_texture_image_const(img);
+	const GLint w = img->Width, h = img->Height;
+	const GLubyte *p;
+
+	if (ws == GL_REPEAT)
+		i &= w - 1;
+	else if (ws == GL_CLAMP_TO_EDGE)
+		i = CLAMP(i, 0, w - 1);
+	else if (i < 0 || i >= w)
+		return border;
+	if (wt == GL_REPEAT)
+		j &= h - 1;
+	else if (wt == GL_CLAMP_TO_EDGE)
+		j = CLAMP(j, 0, h - 1);
+	else if (j < 0 || j >= h)
+		return border;
+	p = (const GLubyte *) swi->ImageSlices[0] + j * swi->RowStride + i * 4;
+	/* RGBA bytes, RGB textures leave the last byte undefined */
+	return (img->_BaseFormat == GL_RGBA ? (uint32_t) p[3] << 24 : 0xff000000) |
+	       (uint32_t) p[2] << 16 | (uint32_t) p[1] << 8 | p[0];
+}
+
+/*
+ * The tile (tx, ty) of base level L: 17x17 texels, the column and row 16
+ * from the neighbour tile (wrap rules at the texture edge), then levels
+ * L+1.. of the same area as 9x9, 5x5, 3x3, 2x2.. blocks.  Textures smaller
+ * than a tile are replicated over it.  Returns the words, padded to whole
+ * 60 byte lines.
+ */
+static unsigned afb_build_tile(const struct gl_texture_object *obj, GLint base,
+			       GLint L, GLint ncoarse, GLint tx, GLint ty,
+			       GLenum ws, GLenum wt, uint32_t border, uint32_t *out)
+{
+	const struct gl_texture_image *img = obj->Image[0][base + L];
+	const GLint sh_s = img->Width < AFB_TILE ? 4 - util_logbase2(img->Width) : 0;
+	const GLint sh_t = img->Height < AFB_TILE ? 4 - util_logbase2(img->Height) : 0;
+	unsigned n = 0, dim = AFB_TILE + 1;
+	GLint r, c, k;
+
+	for (r = 0; r <= AFB_TILE; r++)
+		for (c = 0; c <= AFB_TILE; c++) {
+			const GLint i = c < AFB_TILE ? (tx * AFB_TILE + c) >> sh_s :
+				        (tx * AFB_TILE >> sh_s) + (AFB_TILE >> sh_s);
+			const GLint j = r < AFB_TILE ? (ty * AFB_TILE + r) >> sh_t :
+				        (ty * AFB_TILE >> sh_t) + (AFB_TILE >> sh_t);
+
+			out[n++] = afb_texel(img, i, j, ws, wt, border);
+		}
+	for (k = 1; k <= ncoarse; k++) {
+		const struct gl_texture_image *li = obj->Image[0][base + L + k];
+		const GLint si = (tx * AFB_TILE) >> k, sj = (ty * AFB_TILE) >> k;
+
+		dim = (dim >> 1) + 1;
+		for (r = 0; r < (GLint) dim; r++)
+			for (c = 0; c < (GLint) dim; c++)
+				out[n++] = afb_texel(li, (si + c) >> sh_s, (sj + r) >> sh_t,
+						     ws, wt, border);
+	}
+	while (n % AFB_TILE_LINE)
+		out[n++] = 0;
+	return n;
+}
+
+/* Number of words a tile download needs at most: 17x17 + six coarser */
+#define AFB_TILE_WORDS_MAX	(289 + 81 + 25 + 9 + 4 + 4 + 4 + AFB_TILE_LINE)
+
+static uint32_t afb_tppcr_function(GLenum env, GLenum base)
+{
+	const uint32_t rgba = base == GL_RGBA;
+
+	switch (env) {
+	case GL_REPLACE: return 0x24 + rgba;
+	case GL_MODULATE: return 0x2a + rgba;
+	case GL_BLEND: return 0x30 + rgba;
+	default: return 0x32 + rgba;	/* GL_DECAL */
+	}
+}
+
+/* Clip a polygon of n vertices against v[a] >= lo (sign 1) or <= hi */
+static unsigned afb_clip_poly(float (*in)[AFB_TV_N], unsigned n,
+			      float (*out)[AFB_TV_N], unsigned a, float lim, float sign)
+{
+	unsigned i, m = 0, k;
+
+	for (i = 0; i < n; i++) {
+		const float *p = in[i], *q = in[(i + 1) % n];
+		const float dp = sign * (p[a] - lim), dq = sign * (q[a] - lim);
+
+		if (dp >= 0.0f)
+			memcpy(out[m++], p, sizeof(float) * AFB_TV_N);
+		if ((dp >= 0.0f) != (dq >= 0.0f)) {
+			const float t = dp / (dp - dq);
+
+			for (k = 0; k < AFB_TV_N; k++)
+				out[m][k] = p[k] + t * (q[k] - p[k]);
+			out[m][a] = lim;
+			m++;
+		}
+	}
+	return m;
+}
+
+struct afb_tex_batch {
+	struct afb_tex_tri *tri;
+	unsigned n, size;
+	float ts;			/* tile size in level 0 texel units */
+	GLint nts, ntt;			/* tiles of the base level */
+	GLenum ws, wt;
+};
+
+static void afb_tex_add(struct afb_tex_batch *b, GLint cs, GLint ct,
+			float (*v)[AFB_TV_N], unsigned i0, unsigned i1, unsigned i2)
+{
+	struct afb_tex_tri *t;
+	GLint tx = cs, ty = ct;
+
+	if (b->n == b->size) {
+		unsigned size = b->size ? 2 * b->size : 256;
+		struct afb_tex_tri *nt = realloc(b->tri, size * sizeof(*nt));
+
+		if (!nt)
+			return;
+		b->tri = nt;
+		b->size = size;
+	}
+	t = &b->tri[b->n++];
+	memcpy(t->v[0], v[i0], sizeof(t->v[0]));
+	memcpy(t->v[1], v[i1], sizeof(t->v[1]));
+	memcpy(t->v[2], v[i2], sizeof(t->v[2]));
+	/* s, t become relative to the tile of the cell (cs, ct) */
+	for (i0 = 0; i0 < 3; i0++) {
+		t->v[i0][AFB_TV_S] = t->v[i0][AFB_TV_S] / b->ts - cs;
+		t->v[i0][AFB_TV_T] = t->v[i0][AFB_TV_T] / b->ts - ct;
+	}
+	if (b->ws == GL_REPEAT)
+		tx = ((cs % b->nts) + b->nts) % b->nts;
+	else
+		tx = CLAMP(cs, 0, b->nts - 1);
+	if (b->wt == GL_REPEAT)
+		ty = ((ct % b->ntt) + b->ntt) % b->ntt;
+	else
+		ty = CLAMP(ct, 0, b->ntt - 1);
+	/* clamped cells outside the texture sample its edge */
+	if (b->ws != GL_REPEAT && cs != tx)
+		for (i0 = 0; i0 < 3; i0++)
+			t->v[i0][AFB_TV_S] = cs < tx ? 0.0f : 1.0f;
+	if (b->wt != GL_REPEAT && ct != ty)
+		for (i0 = 0; i0 < 3; i0++)
+			t->v[i0][AFB_TV_T] = ct < ty ? 0.0f : 1.0f;
+	t->tile = (uint32_t) ty << 16 | (uint32_t) tx;
+}
+
+/* Split a triangle at the tile boundaries into the cells it covers */
+static void afb_tex_split(struct afb_tex_batch *b, const float *a0,
+			  const float *a1, const float *a2)
+{
+	float tri[3][AFB_TV_N], col[9][AFB_TV_N], tmp[9][AFB_TV_N], cell[9][AFB_TV_N];
+	float smin, smax, tmin, tmax;
+	GLint cs0, cs1, ct0, ct1, cs, ct;
+	unsigned n, m, k;
+
+	memcpy(tri[0], a0, sizeof(tri[0]));
+	memcpy(tri[1], a1, sizeof(tri[1]));
+	memcpy(tri[2], a2, sizeof(tri[2]));
+	smin = MIN3(a0[AFB_TV_S], a1[AFB_TV_S], a2[AFB_TV_S]);
+	smax = MAX3(a0[AFB_TV_S], a1[AFB_TV_S], a2[AFB_TV_S]);
+	tmin = MIN3(a0[AFB_TV_T], a1[AFB_TV_T], a2[AFB_TV_T]);
+	tmax = MAX3(a0[AFB_TV_T], a1[AFB_TV_T], a2[AFB_TV_T]);
+	cs0 = (GLint) floorf(smin / b->ts);
+	cs1 = (GLint) ceilf(smax / b->ts) - 1;
+	ct0 = (GLint) floorf(tmin / b->ts);
+	ct1 = (GLint) ceilf(tmax / b->ts) - 1;
+	cs1 = MAX2(cs1, cs0);
+	ct1 = MAX2(ct1, ct0);
+	/* degenerate or absurdly repeated: give up on the triangle */
+	if ((int64_t) (cs1 - cs0 + 1) * (ct1 - ct0 + 1) > 4096)
+		return;
+
+	if (cs0 == cs1 && ct0 == ct1) {
+		afb_tex_add(b, cs0, ct0, tri, 0, 1, 2);
+		return;
+	}
+	for (cs = cs0; cs <= cs1; cs++) {
+		n = afb_clip_poly(tri, 3, tmp, AFB_TV_S, cs * b->ts, 1.0f);
+		n = afb_clip_poly(tmp, n, col, AFB_TV_S, (cs + 1) * b->ts, -1.0f);
+		if (n < 3)
+			continue;
+		for (ct = ct0; ct <= ct1; ct++) {
+			m = afb_clip_poly(col, n, tmp, AFB_TV_T, ct * b->ts, 1.0f);
+			m = afb_clip_poly(tmp, m, cell, AFB_TV_T, (ct + 1) * b->ts, -1.0f);
+			for (k = 2; k < m; k++)
+				afb_tex_add(b, cs, ct, cell, 0, k - 1, k);
+		}
+	}
+}
+
+static int afb_tex_tri_cmp(const void *a, const void *b)
+{
+	const uint32_t ta = ((const struct afb_tex_tri *) a)->tile;
+	const uint32_t tb = ((const struct afb_tex_tri *) b)->tile;
+
+	return ta < tb ? -1 : ta > tb;
+}
+
+/* Window position for the level of detail estimate */
+static bool afb_tex_window(struct gl_context *ctx, const GLfloat *v, GLuint size,
+			   float *wx, float *wy)
+{
+	const GLfloat *m = ctx->_ModelProjectMatrix.m;
+	const float z = size > 2 ? v[2] : 0.0f;
+	const float cx = m[0] * v[0] + m[4] * v[1] + m[8] * z + m[12];
+	const float cy = m[1] * v[0] + m[5] * v[1] + m[9] * z + m[13];
+	const float cw = m[3] * v[0] + m[7] * v[1] + m[11] * z + m[15];
+
+	if (cw <= 1e-6f)
+		return false;
+	*wx = cx / cw * ctx->ViewportArray[0].Width * 0.5f;
+	*wy = cy / cw * ctx->ViewportArray[0].Height * 0.5f;
+	return true;
+}
+
+/*
+ * Base level of the batch: the finest level any triangle needs, the tile
+ * pyramid covers the coarser ones.  Bases keep 16 texels per side.
+ */
+static GLint afb_tex_lod(struct gl_context *ctx, const GLuint (*tris)[3],
+			 unsigned ntris, const float (*st)[2], GLint maxlod)
+{
+	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	const GLvector4f *pos = VB->AttribPtr[_TNL_ATTRIB_POS];
+	float rmin = 1e30f;
+	unsigned i, k;
+
+	if (maxlod <= 0)
+		return 0;
+	for (i = 0; i < ntris; i++) {
+		float x[3], y[3], ta, pa;
+
+		for (k = 0; k < 3; k++)
+			if (!afb_tex_window(ctx, afb_attr(pos, tris[i][k]), pos->size,
+					    &x[k], &y[k]))
+				break;
+		if (k < 3)
+			continue;
+		pa = fabsf((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
+		ta = fabsf((st[tris[i][1]][0] - st[tris[i][0]][0]) *
+			   (st[tris[i][2]][1] - st[tris[i][0]][1]) -
+			   (st[tris[i][2]][0] - st[tris[i][0]][0]) *
+			   (st[tris[i][1]][1] - st[tris[i][0]][1]));
+		if (pa > 0.0f && ta / pa < rmin)
+			rmin = ta / pa;
+	}
+	/* Sun's rho^2 = sum of the squared derivatives, about twice the ratio */
+	rmin *= 2.0f;
+	if (rmin >= 1e30f || rmin < 4.0f)
+		return 0;
+	return MIN2(ilogbf(rmin) >> 1, maxlod);
+}
+
+/* Triangles of the primitives as vertex index triples, GL winding */
+static unsigned afb_tex_triangles(const struct vertex_buffer *VB, GLuint (**out)[3])
+{
+	GLuint (*t)[3];
+	unsigned n = 0, size = 0, p, i;
+
+	for (p = 0; p < VB->PrimitiveCount; p++)
+		size += VB->Primitive[p].count * 2;
+	t = malloc(sizeof(*t) * (size + 1));
+	if (!t)
+		return 0;
+#define E(i) (VB->Elts ? VB->Elts[i] : (i))
+#define TRI(a, b, c) do { t[n][0] = E(a); t[n][1] = E(b); t[n][2] = E(c); n++; } while (0)
+	for (p = 0; p < VB->PrimitiveCount; p++) {
+		const struct _mesa_prim *pr = &VB->Primitive[p];
+		const GLuint s0 = pr->start, c = pr->count;
+
+		switch (pr->mode) {
+		case GL_TRIANGLES:
+			for (i = 0; i + 2 < c; i += 3)
+				TRI(s0 + i, s0 + i + 1, s0 + i + 2);
+			break;
+		case GL_TRIANGLE_STRIP:
+			for (i = 0; i + 2 < c; i++) {
+				if (i & 1)
+					TRI(s0 + i + 1, s0 + i, s0 + i + 2);
+				else
+					TRI(s0 + i, s0 + i + 1, s0 + i + 2);
+			}
+			break;
+		case GL_TRIANGLE_FAN:
+		case GL_POLYGON:
+			for (i = 1; i + 1 < c; i++)
+				TRI(s0, s0 + i, s0 + i + 1);
+			break;
+		case GL_QUADS:
+			for (i = 0; i + 3 < c; i += 4) {
+				TRI(s0 + i, s0 + i + 1, s0 + i + 2);
+				TRI(s0 + i, s0 + i + 2, s0 + i + 3);
+			}
+			break;
+		case GL_QUAD_STRIP:
+			for (i = 0; i + 3 < c; i += 2) {
+				TRI(s0 + i, s0 + i + 1, s0 + i + 3);
+				TRI(s0 + i, s0 + i + 3, s0 + i + 2);
+			}
+			break;
+		default:
+			break;
+		}
+	}
+#undef TRI
+#undef E
+	*out = t;
+	return n;
+}
+
+/* Perspective scale of the texture header: near plane distance (Sun) */
+static float afb_tex_near(const struct gl_context *ctx)
+{
+	const GLfloat *m = ctx->ProjectionMatrixStack.Top->m;
+	float n;
+
+	if (m[10] > 0.9999999f && m[10] < 1.0000001f)
+		return FLT_MAX;
+	n = m[14] / (m[10] - 1.0f);
+	if (n < 0.0f)
+		return 1e-8f;
+	return n > 1000.0f ? 1.0f : n;
+}
+
+/* Triangles per stream packet, the packet count field has 16 bits */
+static inline unsigned afb_tex_tris_pkt(unsigned nw)
+{
+	return 0xfff0 / (3 * nw);
+}
+
+static void afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bits)
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	const struct gl_texture_object *obj = afb_tex_obj(ctx);
+	const struct gl_sampler_object *samp = afb_tex_samp(ctx);
+	const struct gl_fixedfunc_texture_unit *fu = &ctx->Texture.FixedFuncUnit[0];
+	const GLint base = obj->Attrib.BaseLevel;
+	const struct gl_texture_image *img = obj->Image[0][base];
+	const GLenum minf = samp->Attrib.MinFilter, magf = samp->Attrib.MagFilter;
+	const bool mip = minf != GL_NEAREST && minf != GL_LINEAR;
+	const bool ortho = afb_ortho(ctx);
+	const GLvector4f *pos = VB->AttribPtr[_TNL_ATTRIB_POS];
+	const GLvector4f *nrm = VB->AttribPtr[_TNL_ATTRIB_NORMAL];
+	const GLvector4f *col = VB->AttribPtr[_TNL_ATTRIB_COLOR0];
+	const GLvector4f *tc = VB->AttribPtr[_TNL_ATTRIB_TEX0];
+	GLmatrix *tm = ctx->TextureMatrixStack[0].Top;
+	const float sw = MAX2(img->Width, AFB_TILE), th = MAX2(img->Height, AFB_TILE);
+	const float half = magf == GL_LINEAR ? 0.5f : 0.0f;
+	const uint32_t parity = ctx->Polygon.FrontFace == GL_CCW ? 0x10 : 0;
+	const unsigned nw = afb_tex_fmts[fmt].words;
+	struct afb_tex_batch b = { 0 };
+	GLuint (*tris)[3] = NULL;
+	float (*st)[2] = NULL;
+	uint32_t border, tile[AFB_TILE_WORDS_MAX], w[4];
+	GLint L, maxlod, nlev, ncoarse;
+	unsigned ntris, i, k, t0;
+	GLubyte bc[4];
+
+	ntris = afb_tex_triangles(VB, &tris);
+	st = malloc(sizeof(*st) * (VB->Count + 1));
+	if (!ntris || !st)
+		goto out;
+
+	/* s, t in level 0 texels, the texture matrix applied on the host */
+	_math_matrix_analyse(tm);
+	for (i = 0; i < VB->Count; i++) {
+		const GLfloat *c = afb_attr(tc, i);
+		float s = c[0], t = tc->size > 1 ? c[1] : 0.0f;
+
+		if (tm->type != MATRIX_IDENTITY) {
+			const GLfloat *m = tm->m;
+			const float ns = m[0] * s + m[4] * t + m[12];
+			const float nt = m[1] * s + m[5] * t + m[13];
+			const float q = m[3] * s + m[7] * t + m[15];
+
+			s = q != 0.0f ? ns / q : ns;
+			t = q != 0.0f ? nt / q : nt;
+		}
+		st[i][0] = s * sw - half;
+		st[i][1] = t * th - half;
+	}
+
+	nlev = mip ? obj->_MaxLevel - base + 1 : 1;
+	maxlod = 0;
+	if (mip && img->Width >= AFB_TILE && img->Height >= AFB_TILE)
+		maxlod = MIN2(util_logbase2(MIN2(img->Width, img->Height) / AFB_TILE),
+			      nlev - 1);
+	L = mip ? afb_tex_lod(ctx, (const GLuint (*)[3]) tris, ntris,
+			      (const float (*)[2]) st, maxlod) : 0;
+	ncoarse = mip ? MIN2(nlev - 1 - L, 6) : 0;
+
+	b.ts = (float) (AFB_TILE << L);
+	b.nts = MAX2((GLint) (sw / b.ts), 1);
+	b.ntt = MAX2((GLint) (th / b.ts), 1);
+	b.ws = samp->Attrib.WrapS;
+	b.wt = samp->Attrib.WrapT;
+
+	/* attributes per triangle, split at the tile boundaries */
+	for (i = 0; i < ntris; i++) {
+		float a[3][AFB_TV_N];
+
+		for (k = 0; k < 3; k++) {
+			const GLuint e = tris[i][k];
+			const GLfloat *p = afb_attr(pos, e);
+
+			a[k][AFB_TV_X] = p[0];
+			a[k][AFB_TV_X + 1] = p[1];
+			a[k][AFB_TV_X + 2] = pos->size > 2 ? p[2] : 0.0f;
+			if (fmt != AFB_FMT_NV) {
+				const GLfloat *c = afb_attr(col, e);
+
+				a[k][AFB_TV_R] = c[0];
+				a[k][AFB_TV_R + 1] = c[1];
+				a[k][AFB_TV_R + 2] = c[2];
+				a[k][AFB_TV_R + 3] = col->size > 3 ? c[3] : 1.0f;
+			}
+			if (fmt != AFB_FMT_CV) {
+				const GLfloat *n = afb_attr(nrm, e);
+
+				a[k][AFB_TV_NX] = n[0];
+				a[k][AFB_TV_NX + 1] = n[1];
+				a[k][AFB_TV_NX + 2] = n[2];
+			}
+			a[k][AFB_TV_S] = st[e][0];
+			a[k][AFB_TV_T] = st[e][1];
+		}
+		afb_tex_split(&b, a[0], a[1], a[2]);
+	}
+	if (!b.n)
+		goto out;
+	qsort(b.tri, b.n, sizeof(*b.tri), afb_tex_tri_cmp);
+
+	/* raster class, header, texture unit */
+	afb_class(ctx, GL_TRIANGLES);
+	UNCLAMPED_FLOAT_TO_UBYTE(bc[0], samp->Attrib.state.border_color.f[0]);
+	UNCLAMPED_FLOAT_TO_UBYTE(bc[1], samp->Attrib.state.border_color.f[1]);
+	UNCLAMPED_FLOAT_TO_UBYTE(bc[2], samp->Attrib.state.border_color.f[2]);
+	UNCLAMPED_FLOAT_TO_UBYTE(bc[3], samp->Attrib.state.border_color.f[3]);
+	border = (uint32_t) bc[3] << 24 | bc[2] << 16 | bc[1] << 8 | bc[0];
+	afb_cmd1(fmesa, AFB_CMD_MINMAG, minf != magf);
+	w[0] = 0;
+	w[1] = ortho ? 0 : afb_f(afb_tex_near(ctx));
+	afb_cmd(fmesa, AFB_CMD_TEX_HEADER, 2, w);
+	ffbPrimBegin(fmesa, 16);
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_MER, 0x30);
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_RASTER, AFB_RASTER_FILL);
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_RASTER, AFB_RASTER_TEXTURED);
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_PRIM,
+		       (bits & AFB_PRIM_STATE_MASK) | AFB_PRIM_TEXTURED);
+	if (fu->EnvMode == GL_BLEND) {
+		GLubyte ec[4];
+
+		UNCLAMPED_FLOAT_TO_UBYTE(ec[0], fu->EnvColor[0]);
+		UNCLAMPED_FLOAT_TO_UBYTE(ec[1], fu->EnvColor[1]);
+		UNCLAMPED_FLOAT_TO_UBYTE(ec[2], fu->EnvColor[2]);
+		UNCLAMPED_FLOAT_TO_UBYTE(ec[3], fu->EnvColor[3]);
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXENV,
+			       (uint32_t) ec[3] << 24 | ec[2] << 16 | ec[1] << 8 | ec[0]);
+	}
+	/* TPPCR fields, each with its own edit bit */
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR,
+		       afb_tppcr_function(fu->EnvMode, img->_BaseFormat));
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR, 0x20000);
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR,
+		       !mip ? 0x400 : (minf == GL_NEAREST_MIPMAP_LINEAR ||
+				       minf == GL_LINEAR_MIPMAP_LINEAR) ? 0xc00 : 0x800);
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR,
+		       (minf == GL_NEAREST || minf == GL_NEAREST_MIPMAP_NEAREST ||
+			minf == GL_NEAREST_MIPMAP_LINEAR) ? 0x300 : 0x200);
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR, magf == GL_LINEAR ? 0x80 : 0xc0);
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR, ortho ? 0x3000 : 0x2000);
+
+	for (t0 = 0; t0 < b.n; ) {
+		const uint32_t key = b.tri[t0].tile;
+		unsigned t1 = t0, nwords, j;
+		uint32_t *p;
+
+		while (t1 < b.n && b.tri[t1].tile == key)
+			t1++;
+		nwords = afb_build_tile(obj, base, L, ncoarse, key & 0xffff, key >> 16,
+					b.ws, b.wt, border, tile);
+
+		/* tile download through the float input stream */
+		ffbPrimBegin(fmesa, 16 + nwords + (t1 - t0) * 3 * nw);
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXLVL, nlev - 1 - L);
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXFMT,
+			       AFB_TEXFMT_RGBA8888 | AFB_TILE_LINE << 2 | 3);
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_DLCTL, 0x02800030);
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_INMODE, 0x3e);
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_DLADDR, 0);
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_FCO(0), 0x80808080);
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_FCO(1), 0x80808080);
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_FCO(2), 0x80808080);
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_FCO(3), 0x8080c080);
+		p = ffb_cmdbuf_packet(&fmesa->cmdbuf, FFB_PKT_STREAM, nwords);
+		if (!p)
+			goto done;
+		memcpy(p, tile, nwords * sizeof(uint32_t));
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_INMODE, 0x17);
+		w[0] = 0;
+		afb_cmd(fmesa, FFB_AFB_TEX_LOAD_END, 1, w);
+
+		/* its triangles */
+		for (k = 0; k < 4; k++)
+			ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_FCO(k),
+				       afb_tex_fmts[fmt].fco[k]);
+		for (j = t0; j < t1; j++) {
+			if ((j - t0) % afb_tex_tris_pkt(nw) == 0) {
+				p = ffb_cmdbuf_packet(&fmesa->cmdbuf, FFB_PKT_STREAM,
+						      MIN2(t1 - j, afb_tex_tris_pkt(nw)) * 3 * nw);
+				if (!p)
+					goto done;
+			}
+			for (k = 0; k < 3; k++) {
+				const float *v = b.tri[j].v[k];
+				float u = v[AFB_TV_S], vv = v[AFB_TV_T];
+
+				/* Sun's tile coordinates: 0.995 of the tile, nearest
+				 * samples centred by -1/34
+				 */
+				if (magf == GL_LINEAR) {
+					u = CLAMP(u, 0.0f, 0.995f);
+					vv = CLAMP(vv, 0.0f, 0.995f);
+				} else {
+					u = CLAMP(u * 0.995f, 0.0f, 0.995f) - 1.0f / 34.0f;
+					vv = CLAMP(vv * 0.995f, 0.0f, 0.995f) - 1.0f / 34.0f;
+				}
+				*p++ = k ? parity | 8 : parity;
+				*p++ = afb_f(v[AFB_TV_X]);
+				*p++ = afb_f(v[AFB_TV_X + 1]);
+				*p++ = afb_f(v[AFB_TV_X + 2]);
+				if (fmt != AFB_FMT_NV) {
+					*p++ = afb_f(v[AFB_TV_R]);
+					*p++ = afb_f(v[AFB_TV_R + 1]);
+					*p++ = afb_f(v[AFB_TV_R + 2]);
+					*p++ = afb_f(v[AFB_TV_R + 3]);
+				}
+				if (fmt != AFB_FMT_CV) {
+					*p++ = afb_f(v[AFB_TV_NX]);
+					*p++ = afb_f(v[AFB_TV_NX + 1]);
+					*p++ = afb_f(v[AFB_TV_NX + 2]);
+				}
+				*p++ = afb_f(u);
+				*p++ = afb_f(vv);
+			}
+		}
+		t0 = t1;
+	}
+
+done:
+	/* back to untextured fill, the stream routing is gone */
+	ffbPrimBegin(fmesa, 2);
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_RASTER, AFB_RASTER_FILL);
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_MER, 0x20);
+	fmesa->afb.raster = AFB_RASTER_FILL;
+	fmesa->afb.fmt = -1;
+out:
+	free(b.tri);
+	free(tris);
+	free(st);
+}
+
 static GLboolean afb_run_tcl(struct gl_context *ctx,
 			     struct tnl_pipeline_stage *stage)
 {
@@ -733,7 +1457,18 @@ static GLboolean afb_run_tcl(struct gl_context *ctx,
 	uint32_t bits;
 	GLuint i;
 
-	if (!fmesa->afb.tcl || !afb_state_ok(ctx))
+	if (!fmesa->afb.tcl)
+		return GL_TRUE;
+	/* textured draws the texture unit cannot take: software for the frame */
+	if (ctx->Texture._MaxEnabledTexImageUnit != -1 &&
+	    !(fmesa->bad_fragment_attrs & FFB_BADATTR_TEXTURE) &&
+	    !ffbAfbTextureVBOk(ctx)) {
+		fmesa->sw_used = GL_TRUE;
+		if (!(fmesa->bad_fragment_attrs & FFB_BADATTR_STICKY))
+			FALLBACK(ctx, FFB_BADATTR_STICKY, GL_TRUE);
+		return GL_TRUE;
+	}
+	if (!afb_state_ok(ctx))
 		return GL_TRUE;
 	if (VB->Count == 0)
 		return GL_FALSE;
@@ -751,6 +1486,13 @@ static GLboolean afb_run_tcl(struct gl_context *ctx,
 
 	if (fmesa->afb.dirty)
 		afb_emit_state(ctx);
+
+	if (ctx->Texture._MaxEnabledTexImageUnit != -1) {
+		afb_emit_textured(ctx, fmt, bits);
+		if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+			fmesa->front_buffer_dirty = GL_TRUE;
+		return GL_FALSE;
+	}
 
 	for (i = 0; i < VB->PrimitiveCount; i++) {
 		const struct _mesa_prim *pr = &VB->Primitive[i];

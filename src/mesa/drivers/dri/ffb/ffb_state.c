@@ -973,9 +973,12 @@ static void ffbDDUpdateState(struct gl_context *ctx)
 	if (newstate & (_NEW_FOG | _NEW_PROJECTION | _NEW_VIEWPORT))
 		FALLBACK( ctx, FFB_BADATTR_FOG, !ffbUpdateFog(ctx) );
 
-	if (newstate & (_NEW_TEXTURE | _NEW_PROGRAM))
+	/* the texture unit also depends on the geometry engine state */
+	if (ctx->Texture._MaxEnabledTexImageUnit != -1 ||
+	    (fmesa->bad_fragment_attrs & FFB_BADATTR_TEXTURE))
 		FALLBACK( ctx, FFB_BADATTR_TEXTURE,
-			  (ctx->Texture._MaxEnabledTexImageUnit != -1));
+			  ctx->Texture._MaxEnabledTexImageUnit != -1 &&
+			  !ffbAfbTextureOk(ctx));
 
 	/* There is a single color per vertex */
 	if (newstate & (_NEW_LIGHT_STATE | _NEW_FOG | _NEW_PROGRAM))
