@@ -45,6 +45,11 @@ struct ffb_renderbuffer {
    bool shadow_dirty;
 
    uint32_t *tmp;		/* partial read only mapping */
+
+   /* Contents known from a whole buffer clear while hw_gen is clear_gen */
+   bool clear_known;
+   GLuint clear_gen;
+   uint32_t clear_value;	/* Mesa format */
 };
 
 static inline struct ffb_renderbuffer *
@@ -60,6 +65,9 @@ bool ffb_is_ffb_renderbuffer(const struct gl_renderbuffer *rb);
 struct ffb_renderbuffer *ffb_create_renderbuffer(mesa_format format,
                                                  __DRIdrawable *dPriv);
 void ffbFlushShadows(struct ffb_context_t *fmesa, struct gl_framebuffer *fb);
+void ffb_clear_known(struct ffb_context_t *fmesa, struct gl_framebuffer *fb,
+                     unsigned color_wb, unsigned depth_wb, bool whole,
+                     uint32_t color, uint32_t depth);
 void ffbSyncSoftware(struct ffb_context_t *fmesa);
 void ffbInitRenderbufferFuncs(struct dd_function_table *functions);
 void ffbDDInitSpanFuncs(struct gl_context *ctx);

@@ -79,6 +79,51 @@ ffb_free_shadow(struct ffb_renderbuffer *frb)
    frb->shadow_dirty = false;
 }
 
+/*
+ * After a hardware clear: buffers cleared as a whole hold the clear value
+ * until the hardware draws again (hw_gen).  Front buffers are excluded,
+ * the X server draws into them.
+ */
+void
+ffb_clear_known(ffbContextPtr fmesa, struct gl_framebuffer *fb,
+                unsigned color_wb, unsigned depth_wb, bool whole,
+                uint32_t color, uint32_t depth)
+{
+   const struct gl_renderbuffer *back = fb->Attachment[BUFFER_BACK_LEFT].Renderbuffer;
+   unsigned i;
+
+   for (i = 0; i < 2; i++) {
+      struct ffb_renderbuffer *frb = fmesa->color_rb[i];
+
+      if (!frb || !(color_wb & (i ? FFB_FBC_WB_B : FFB_FBC_WB_A)))
+         continue;
+      frb->clear_known = whole && &frb->base.Base == back &&
+                         (fmesa->pmask & 0x00ffffff) == 0x00ffffff;
+      frb->clear_gen = fmesa->hw_gen;
+      frb->clear_value = color;
+   }
+   if (fmesa->depth_rb && depth_wb) {
+      fmesa->depth_rb->clear_known = whole;
+      fmesa->depth_rb->clear_gen = fmesa->hw_gen;
+      fmesa->depth_rb->clear_value = depth;
+   }
+}
+
+static bool
+ffb_contents_known(const ffbContextPtr fmesa, const struct ffb_renderbuffer *frb)
+{
+   return frb->clear_known && frb->clear_gen == fmesa->hw_gen;
+}
+
+static void
+ffb_fill(uint32_t *p, size_t n, uint32_t v)
+{
+   size_t i;
+
+   for (i = 0; i < n; i++)
+      p[i] = v;
+}
+
 /* Write the bounding box of the software changes back to the plane */
 static void
 ffb_writeback(struct ffb_renderbuffer *frb)
@@ -107,6 +152,7 @@ ffb_writeback(struct ffb_renderbuffer *frb)
    }
    if (y0 > y1)
       return;
+   frb->clear_known = false;
 
    if (depth) {
       const unsigned bw = x1 - x0 + 1, bh = y1 - y0 + 1;
@@ -244,7 +290,9 @@ ffbMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
        (uint64_t) w * h * 2 < (uint64_t) W * H) {
       free(frb->tmp);
       frb->tmp = malloc((size_t) w * h * sizeof(uint32_t));
-      if (!frb->tmp || !ffb_read(frb, x, H - y - h, w, h, frb->tmp, w))
+      if (frb->tmp && ffb_contents_known(fmesa, frb))
+         ffb_fill(frb->tmp, (size_t) w * h, frb->clear_value);
+      else if (!frb->tmp || !ffb_read(frb, x, H - y - h, w, h, frb->tmp, w))
          return;
       *out_map = (GLubyte *) (frb->tmp + (size_t) (h - 1) * w);
       *out_stride = -(GLint) (w * sizeof(uint32_t));
@@ -254,8 +302,11 @@ ffbMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
    if (!frb->shadow) {
       frb->shadow = malloc((size_t) W * H * sizeof(uint32_t));
       frb->orig = malloc((size_t) W * H * sizeof(uint32_t));
-      if (!frb->shadow || !frb->orig ||
-          !ffb_read(frb, 0, 0, W, H, frb->orig, W)) {
+      /* a cleared buffer is not read back */
+      if (frb->shadow && frb->orig && ffb_contents_known(fmesa, frb)) {
+         ffb_fill(frb->orig, (size_t) W * H, frb->clear_value);
+      } else if (!frb->shadow || !frb->orig ||
+                 !ffb_read(frb, 0, 0, W, H, frb->orig, W)) {
          ffb_free_shadow(frb);
          return;
       }

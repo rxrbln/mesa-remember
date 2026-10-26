@@ -138,6 +138,12 @@ void ffbDDClear(struct gl_context *ctx, GLbitfield mask)
 			FFB_WRITE(fmesa, BX, x1);
 			FFB_WRITE(fmesa, BH, y2 - y1);
 			FFB_WRITE(fmesa, BW, x2 - x1);
+			ffb_clear_known(fmesa, fb, color, depth,
+					cx == 0 && cy == 0 && cw == (GLint) fb->Width &&
+					ch == (GLint) fb->Height,
+					(c[0] << 0) | (c[1] << 8) | (c[2] << 16),
+					(Z_FROM_MESA(ctx->Depth.Clear * 4294967295.0) &
+					 0x0fffffff) << 4);
 
 			/* Restore the rendering state */
 			FFB_MAKE_DIRTY(fmesa, FFB_STATE_FBC | FFB_STATE_PPC |

@@ -128,6 +128,8 @@ ffbDRI2Flush(__DRIdrawable *drawable)
 
 	fmesa = (ffbContextPtr) drawable->driContextPriv->driverPrivate;
 	fmesa->glCtx.Driver.Flush(&fmesa->glCtx, 0);
+	/* a swap may exchange the planes: cleared contents are unknown */
+	fmesa->hw_gen++;
 }
 
 static const struct __DRI2flushExtensionRec ffbFlushExtension = {
@@ -642,6 +644,7 @@ ffbPrepareRender(ffbContextPtr fmesa)
 	if (drawable && drawable->dri2.stamp != driContext->dri2.draw_stamp) {
 		if (drawable->lastStamp != drawable->dri2.stamp)
 			ffb_update_renderbuffers(driContext, drawable);
+		fmesa->hw_gen++;
 
 		ffbUpdateDrawBuffer(&fmesa->glCtx);
 		driContext->dri2.draw_stamp = drawable->dri2.stamp;

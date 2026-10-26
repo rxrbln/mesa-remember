@@ -95,6 +95,7 @@ typedef struct ffb_context_t {
 	/* Software rendering state, see ffb_span.c */
 	GLboolean		sw_active;
 	GLboolean		have_shadows;
+	GLuint			hw_gen;		/* hardware primitive batches begun */
 
 	/* Screen position of the drawable, from its views */
 	GLint			draw_x, draw_y;

@@ -98,6 +98,7 @@ void ffbPrimBegin(ffbContextPtr fmesa, unsigned nwrites)
 	struct ffb_cmdbuf *cb = &fmesa->cmdbuf;
 
 	ffbSyncSoftware(fmesa);
+	fmesa->hw_gen++;
 
 	if (cb->used && cb->used + 2 * nwrites > FFB_CMDBUF_FLUSH_DWORDS)
 		ffbFlushCmdBuf(fmesa);
