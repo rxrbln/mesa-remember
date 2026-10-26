@@ -116,8 +116,12 @@ static GLuint veriteMaxTextureSize( const veriteScreenRec *screen, GLuint cpp )
 {
    GLuint size = 1 << VERITE_TEX_MAX_LOG2;
 
+   /* the base level has to be placeable beside the render target; a
+    * mipmap chain of the maximum size may still fall back to software
+    */
    while ( size > 64 &&
-	   ((uint64_t) size * size * cpp > screen->vram_avail / 2 ||
+	   ((uint64_t) size * size * cpp + 3 * screen->vram_avail / 8 >
+	    screen->vram_avail ||
 	    verite_encodable_pitch( size * cpp ) != size * cpp) )
       size >>= 1;
    return size;
