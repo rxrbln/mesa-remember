@@ -242,6 +242,17 @@ is_kernel_i128(int fd)
    return is_i128;
 }
 
+/* Rendition Verite V2x00 with the DRI2 verite kernel driver */
+bool
+is_kernel_verite(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_verite = kernel_driver && strcmp(kernel_driver, "verite") == 0;
+
+   free(kernel_driver);
+   return is_verite;
+}
+
 #if defined(HAVE_LIBDRM)
 int
 loader_open_render_node(const char *name)

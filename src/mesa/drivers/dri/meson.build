@@ -119,6 +119,11 @@ if with_dri_mystique
   _dri_drivers += libmystique
   _dri_link += 'mystique_dri.so'
 endif
+if with_dri_verite
+  subdir('verite')
+  _dri_drivers += libverite
+  _dri_link += 'verite_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(
