@@ -179,6 +179,8 @@ static void veriteTexDownload( veriteContextPtr vmesa, veriteTexObjPtr t )
    GLint stride;
    GLuint rowBytes, y;
 
+   GLuint pitch;
+
    if ( !t->stale || !t->bo || t->level < 0 )
       return;
    t->stale = GL_FALSE;
@@ -186,21 +188,23 @@ static void veriteTexDownload( veriteContextPtr vmesa, veriteTexObjPtr t )
    image = t->base.Image[0][t->level];
    if ( !image )
       return;
+   pitch = t->levelPitch[t->level];
 
    veriteWaitBo( vmesa, t->bo, GL_FALSE );
    map = verite_bo_map( t->bo );
-   row = malloc( t->pitch );
+   row = malloc( pitch );
    if ( !map || !row ) {
       free( row );
       return;
    }
+   map += t->levelOffset[t->level];
 
    _swrast_map_teximage( ctx, image, 0, 0, 0, image->Width, image->Height,
 			 GL_MAP_WRITE_BIT, &dst, &stride );
    if ( dst ) {
       rowBytes = image->Width * t->cpp;
       for ( y = 0 ; y < image->Height ; y++ ) {
-	 verite_copy_perm( row, map + y * t->pitch, ALIGN( rowBytes, 4 ), perm );
+	 verite_copy_perm( row, map + y * pitch, ALIGN( rowBytes, 4 ), perm );
 	 memcpy( dst + (GLint) y * stride, row, rowBytes );
       }
       _swrast_unmap_teximage( ctx, image, 0 );
@@ -216,13 +220,11 @@ static void veriteTexDownload( veriteContextPtr vmesa, veriteTexObjPtr t )
 static GLboolean veriteTexUpload( veriteContextPtr vmesa, veriteTexObjPtr t )
 {
    struct gl_context *ctx = &vmesa->glCtx;
-   struct gl_texture_image *image = t->base.Image[0][t->level];
    const struct verite_perm *perm = verite_perm_up( vmesa->veriteScreen, t->cpp );
-   const GLuint rowBytes = image->Width * t->cpp;
-   GLubyte *map, *src, *staging = NULL, *dst;
+   const struct gl_texture_image *base = t->base.Image[0][t->firstLevel];
+   GLubyte *map, *staging = NULL, *dst;
    GLubyte (*rgba)[4] = NULL;
-   GLint srcStride;
-   GLuint y;
+   GLint level;
 
    if ( !t->bo || t->bo->size < t->size ||
 	verite_cmdbuf_references( &vmesa->cmdbuf, t->bo ) ||
@@ -241,7 +243,8 @@ static GLboolean veriteTexUpload( veriteContextPtr vmesa, veriteTexObjPtr t )
       return GL_FALSE;
 
    if ( VERITE_DEBUG & DEBUG_VERBOSE_API )
-      fprintf( stderr, "%s: level %d, %u bytes\n", __func__, t->level, t->size );
+      fprintf( stderr, "%s: levels %d..%d, %u bytes\n", __func__,
+	       t->firstLevel, t->lastLevel, t->size );
 
    /* Rows are built host native, then swapped as whole words */
    if ( perm->kind != VERITE_PERM_IDENTITY ) {
@@ -250,35 +253,43 @@ static GLboolean veriteTexUpload( veriteContextPtr vmesa, veriteTexObjPtr t )
 	 return GL_FALSE;
    }
    if ( !t->direct ) {
-      rgba = malloc( image->Width * sizeof(*rgba) );
+      rgba = malloc( base->Width * sizeof(*rgba) );
       if ( !rgba ) {
 	 free( staging );
 	 return GL_FALSE;
       }
    }
 
-   _swrast_map_teximage( ctx, image, 0, 0, 0, image->Width, image->Height,
-			 GL_MAP_READ_BIT, &src, &srcStride );
-   if ( !src ) {
-      free( rgba );
-      free( staging );
-      return GL_FALSE;
-   }
-
    dst = staging ? staging : map;
-   for ( y = 0 ; y < image->Height ; y++ ) {
-      const GLubyte *s = src + (GLint) y * srcStride;
-      GLubyte *d = dst + y * t->pitch;
+   for ( level = t->firstLevel ; level <= t->lastLevel ; level++ ) {
+      struct gl_texture_image *image = t->base.Image[0][level];
+      const GLuint rowBytes = image->Width * t->cpp;
+      const GLuint pitch = t->levelPitch[level];
+      GLubyte *lvl = dst + t->levelOffset[level];
+      GLubyte *src;
+      GLint srcStride;
+      GLuint y;
 
-      if ( t->direct ) {
-	 memcpy( d, s, rowBytes );
-      } else {
-	 _mesa_unpack_ubyte_rgba_row( image->TexFormat, image->Width, s, rgba );
-	 veritePackTexRow( t->hwFormat, image->_BaseFormat, image->Width, rgba, d );
+      _swrast_map_teximage( ctx, image, 0, 0, 0, image->Width, image->Height,
+			    GL_MAP_READ_BIT, &src, &srcStride );
+      if ( !src ) {
+	 free( rgba );
+	 free( staging );
+	 return GL_FALSE;
       }
-   }
+      for ( y = 0 ; y < image->Height ; y++ ) {
+	 const GLubyte *s = src + (GLint) y * srcStride;
+	 GLubyte *d = lvl + y * pitch;
 
-   _swrast_unmap_teximage( ctx, image, 0 );
+	 if ( t->direct ) {
+	    memcpy( d, s, rowBytes );
+	 } else {
+	    _mesa_unpack_ubyte_rgba_row( image->TexFormat, image->Width, s, rgba );
+	    veritePackTexRow( t->hwFormat, image->_BaseFormat, image->Width, rgba, d );
+	 }
+      }
+      _swrast_unmap_teximage( ctx, image, 0 );
+   }
 
    if ( staging )
       verite_copy_perm( map, staging, t->size, perm );
@@ -290,48 +301,72 @@ static GLboolean veriteTexUpload( veriteContextPtr vmesa, veriteTexObjPtr t )
 }
 
 /**
- * Select level of the texture for the engine and make its buffer object
- * current.  Returns GL_FALSE if the engine can not texture from it.
+ * Lay out and upload the levels first..last of the texture and select
+ * `first' for the engine.  Returns GL_FALSE if the engine can not texture
+ * from it.
  */
-GLboolean veriteSetTexImage( veriteContextPtr vmesa, veriteTexObjPtr t,
-			     GLint level )
+GLboolean veriteSetTexImages( veriteContextPtr vmesa, veriteTexObjPtr t,
+			      GLint first, GLint last )
 {
-   struct gl_texture_image *image;
-   GLboolean direct;
-   GLuint format, cpp, pitch;
+   GLuint offs[MAX_TEXTURE_LEVELS], pits[MAX_TEXTURE_LEVELS];
+   GLuint format = 0, cpp = 0, size = 0;
+   GLboolean direct = GL_FALSE;
+   GLboolean changed;
+   GLint level;
 
-   if ( level < 0 || level >= MAX_TEXTURE_LEVELS )
-      return GL_FALSE;
-   image = t->base.Image[0][level];
-   if ( !image || image->Border ||
-	image->WidthLog2 > VERITE_TEX_MAX_LOG2 ||
-	image->HeightLog2 > VERITE_TEX_MAX_LOG2 ||
-	image->Width != 1u << image->WidthLog2 ||
-	image->Height != 1u << image->HeightLog2 )
+   if ( first < 0 || last < first || last >= MAX_TEXTURE_LEVELS )
       return GL_FALSE;
 
-   format = veriteHwTexFormat( vmesa, image, &direct );
-   if ( !format )
-      return GL_FALSE;
-   cpp = veriteHwTexCpp( format );
-   pitch = verite_encodable_pitch( image->Width * cpp );
-   if ( !pitch )
-      return GL_FALSE;
+   changed = t->firstLevel != first || t->lastLevel != last;
+   for ( level = first ; level <= last ; level++ ) {
+      struct gl_texture_image *image = t->base.Image[0][level];
+      GLboolean ldirect;
+      GLuint lformat, pitch;
 
-   if ( t->level != level || t->hwFormat != format || t->pitch != pitch ) {
-      /* The engine wrote the previous level, keep its contents */
+      if ( !image || image->Border ||
+	   image->WidthLog2 > VERITE_TEX_MAX_LOG2 ||
+	   image->HeightLog2 > VERITE_TEX_MAX_LOG2 ||
+	   image->Width != 1u << image->WidthLog2 ||
+	   image->Height != 1u << image->HeightLog2 )
+	 return GL_FALSE;
+
+      lformat = veriteHwTexFormat( vmesa, image, &ldirect );
+      if ( !lformat || (level > first && lformat != format) )
+	 return GL_FALSE;
+      if ( level == first ) {
+	 format = lformat;
+	 direct = ldirect;
+	 cpp = veriteHwTexCpp( format );
+      }
+      pitch = verite_encodable_pitch( image->Width * cpp );
+      if ( !pitch )
+	 return GL_FALSE;
+
+      size = ALIGN( size, 32 );
+      changed |= t->levelOffset[level] != size || t->levelPitch[level] != pitch;
+      offs[level] = size;
+      pits[level] = pitch;
+      size += pitch * image->Height;
+   }
+
+   if ( changed || t->hwFormat != format ) {
+      /* The engine wrote into the previous layout, keep its contents */
       veriteTexDownload( vmesa, t );
       t->dirty = GL_TRUE;
    }
 
-   t->level = level;
+   for ( level = first ; level <= last ; level++ ) {
+      t->levelOffset[level] = offs[level];
+      t->levelPitch[level] = pits[level];
+   }
+   t->firstLevel = first;
+   t->lastLevel = last;
+   if ( t->level < first || t->level > last )
+      t->level = first;
    t->hwFormat = format;
    t->cpp = cpp;
-   t->pitch = pitch;
-   t->size = pitch * image->Height;
+   t->size = size;
    t->direct = direct;
-   t->widthLog2 = image->WidthLog2;
-   t->heightLog2 = image->HeightLog2;
 
    if ( t->dirty || !t->bo ) {
       FLUSH_BATCH( vmesa );
@@ -427,11 +462,16 @@ static void veriteUpdateTextureUnit( struct gl_context *ctx )
       return;
    }
 
-   /* One level without mipmap hardware: the base level, filtered as
-    * magnified
+   /* No LOD unit: mipmap minification keeps the whole chain resident and
+    * selects a level per primitive; other filters use the base level only
     */
+   vmesa->tex_mip = samp->Attrib.MinFilter != GL_NEAREST &&
+		    samp->Attrib.MinFilter != GL_LINEAR;
+
    FLUSH_BATCH( vmesa );
-   if ( !veriteSetTexImage( vmesa, t, tObj->Attrib.BaseLevel ) ) {
+   if ( !veriteSetTexImages( vmesa, t, tObj->Attrib.BaseLevel,
+			     vmesa->tex_mip ? tObj->_MaxLevel :
+					      tObj->Attrib.BaseLevel ) ) {
       FALLBACK( vmesa, VERITE_FALLBACK_TEXTURE, GL_TRUE );
       return;
    }
@@ -439,6 +479,21 @@ static void veriteUpdateTextureUnit( struct gl_context *ctx )
    mode = func << VERITE_SRC_FUNC_SHIFT | wrap_s | wrap_t;
    if ( samp->Attrib.MagFilter == GL_LINEAR )
       mode |= VERITE_SRC_FILTER;
+
+   /* Within level filtering per selected level (trilinear becomes
+    * bilinear in the nearest level)
+    */
+   vmesa->tex_mag_linear = samp->Attrib.MagFilter == GL_LINEAR ?
+			   VERITE_SRC_FILTER : 0;
+   vmesa->tex_min_linear = samp->Attrib.MinFilter == GL_LINEAR ||
+			   samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_NEAREST ||
+			   samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_LINEAR ?
+			   VERITE_SRC_FILTER : 0;
+   vmesa->tex_base_w = (GLfloat) image->Width;
+   vmesa->tex_base_h = (GLfloat) image->Height;
+   vmesa->tex_min_lod = samp->Attrib.MinLod;
+   vmesa->tex_max_lod = MIN2( samp->Attrib.MaxLod,
+			      (GLfloat) (t->lastLevel - t->firstLevel) );
 
    vmesa->CurrentTexObj = t;
    vmesa->src_mode = mode;
@@ -685,16 +740,18 @@ veriteTryCopyTexSubImage( struct gl_context *ctx, GLuint dims,
       return GL_TRUE;
 
    veritePrepareRender( vmesa );
-   if ( !veriteSetTexImage( vmesa, t, texImage->Level ) || !t->direct ||
-	t->cpp != vrb->cpp ||
-	(GLuint) (xoffset + width) * t->cpp > t->pitch ||
+   if ( !veriteSetTexImages( vmesa, t, texImage->Level, texImage->Level ) ||
+	!t->direct || t->cpp != vrb->cpp ||
+	(GLuint) (xoffset + width) * t->cpp > t->levelPitch[texImage->Level] ||
 	(GLuint) (yoffset + height) > texImage->Height )
       return GL_FALSE;
+   t->level = texImage->Level;
 
    top = rb->Height - y - 1;
    for ( r = 0 ; r < height ; r++ )
       if ( !veriteBlitBo( vmesa, t->cpp, vrb->bo, vrb->offset, vrb->pitch,
-			  x, top - r, t->bo, 0, t->pitch,
+			  x, top - r, t->bo, t->levelOffset[t->level],
+			  t->levelPitch[t->level],
 			  xoffset, yoffset + r, width, 1 ) ) {
 	 /* Rows already copied are kept, the rest in software */
 	 if ( r == 0 )

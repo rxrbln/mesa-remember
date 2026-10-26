@@ -144,16 +144,21 @@ typedef struct {
 struct verite_texture_object {
    struct gl_texture_object base;
 
+   /* The buffer object holds the levels firstLevel..lastLevel (one level
+    * without mipmap filtering); the engine samples one level at a time,
+    * selected per primitive
+    */
    struct verite_bo *bo;
-   GLint level;			/* level held by the buffer object */
+   GLint firstLevel;
+   GLint lastLevel;
+   GLint level;			/* level currently selected for the engine */
+   GLuint levelOffset[MAX_TEXTURE_LEVELS];	/* bytes into the bo */
+   GLuint levelPitch[MAX_TEXTURE_LEVELS];	/* encodable pitch, bytes */
    GLuint hwFormat;		/* VERITE_FMT_* */
    GLuint cpp;			/* bytes per texel */
-   GLuint pitch;		/* encodable pitch, bytes */
-   GLuint size;			/* bytes of the level */
-   GLint widthLog2;
-   GLint heightLog2;
+   GLuint size;			/* bytes of all resident levels */
    GLboolean direct;		/* Mesa format equals the hardware format */
-   GLboolean dirty;		/* system memory image changed */
+   GLboolean dirty;		/* system memory images changed */
    GLboolean stale;		/* buffer object changed by the engine */
 
    GLuint src_mode;		/* SrcMode filter and clamp bits */
@@ -227,6 +232,18 @@ struct verite_context {
    GLuint cpp;			/* bytes per pixel of the visual */
 
    veriteTexObjPtr CurrentTexObj;
+
+   /* Per primitive mipmap level selection (no LOD unit): the level is
+    * picked from the texel to pixel area ratio and switched with a
+    * texture state packet between primitives
+    */
+   GLboolean tex_mip;		/* a mipmap minification filter is active */
+   GLfloat tex_base_w;		/* base level size in texels */
+   GLfloat tex_base_h;
+   GLfloat tex_min_lod;		/* sampler lod clamps */
+   GLfloat tex_max_lod;
+   GLuint tex_min_linear;	/* SrcFilter bit when minifying */
+   GLuint tex_mag_linear;	/* SrcFilter bit when magnifying */
 
    /* Fallback rasterization functions
     */

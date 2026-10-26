@@ -37,8 +37,8 @@
 
 extern void veriteUpdateTextureState( struct gl_context *ctx );
 
-extern GLboolean veriteSetTexImage( veriteContextPtr vmesa, veriteTexObjPtr t,
-				    GLint level );
+extern GLboolean veriteSetTexImages( veriteContextPtr vmesa, veriteTexObjPtr t,
+				     GLint first, GLint last );
 
 extern void veriteDestroyTexObj( veriteContextPtr vmesa, veriteTexObjPtr t );
 

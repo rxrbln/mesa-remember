@@ -51,7 +51,14 @@ Implemented
   bilinear (from the magnification filter), REPLACE/MODULATE/DECAL.
   565, 4444, 1555, 8888 and 332 images are copied as they are; alpha,
   luminance, luminance-alpha, intensity and other uncompressed formats
-  are converted to 565/4444 (16 bpp visual) or 8888 at upload.  REPLACE
+  are converted to 565/4444 (16 bpp visual) or 8888 at upload.
+  Mipmapping: the whole level chain is resident in the texture buffer
+  and the level is selected per primitive from the texel to pixel area
+  ratio (GL round half down rule, BASE/MAX_LEVEL and MIN/MAX_LOD
+  honoured); strips use their first triangle.  No LOD unit: GL_LINEAR
+  between levels is demoted to the nearest level (bilinear within it),
+  so lodclamp-between(-max) fail by design; GetTexImage returns the
+  reduced storage precision (16 bpp visuals store RGBA as 4444).  REPLACE
   with RGB/luminance and alpha textures is done as MODULATE with a white
   or opaque vertex colour.  Projective texture coordinates are supported
   (U = s/q, V = t/q, Q = q/w); Q is scaled per primitive to at most 1.

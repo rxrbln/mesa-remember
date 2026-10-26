@@ -177,6 +177,54 @@ static inline GLfloat *veriteEmitVertex( GLfloat *out, const veriteVertex *v,
 static void verite_fallback_tri( veriteContextPtr vmesa, veriteVertex *v0,
 				 veriteVertex *v1, veriteVertex *v2 );
 
+/*
+ * Mipmap level for a primitive from the texel to pixel area ratio (no LOD
+ * unit; GL_LINEAR between levels becomes the nearest level).  A level
+ * change closes the open primitive packet and re-emits the texture state.
+ */
+static void verite_choose_level( veriteContextPtr vmesa, const veriteVertex *v0,
+				 const veriteVertex *v1, const veriteVertex *v2 )
+{
+   veriteTexObjPtr t = vmesa->CurrentTexObj;
+   GLfloat ex, ey, fx, fy, eu, ev, fu, fv, apix, atex, lambda;
+   GLuint mode;
+   GLint level;
+
+   if ( !vmesa->tex_mip || !t )
+      return;
+
+   ex = v1->f[VERITE_VTX_X] - v0->f[VERITE_VTX_X];
+   ey = v1->f[VERITE_VTX_Y] - v0->f[VERITE_VTX_Y];
+   fx = v2->f[VERITE_VTX_X] - v0->f[VERITE_VTX_X];
+   fy = v2->f[VERITE_VTX_Y] - v0->f[VERITE_VTX_Y];
+   apix = fabsf( ex * fy - ey * fx );
+
+   eu = (v1->f[VERITE_VTX_U] - v0->f[VERITE_VTX_U]) * vmesa->tex_base_w;
+   ev = (v1->f[VERITE_VTX_V] - v0->f[VERITE_VTX_V]) * vmesa->tex_base_h;
+   fu = (v2->f[VERITE_VTX_U] - v0->f[VERITE_VTX_U]) * vmesa->tex_base_w;
+   fv = (v2->f[VERITE_VTX_V] - v0->f[VERITE_VTX_V]) * vmesa->tex_base_h;
+   atex = fabsf( eu * fv - ev * fu );
+
+   if ( !(apix > 0.0f) || !(atex > apix) )
+      lambda = 0.0f;
+   else
+      lambda = 0.5f * log2f( atex / apix );
+   lambda = CLAMP( lambda, vmesa->tex_min_lod, vmesa->tex_max_lod );
+   /* nearest level with the GL round half down rule: ceil(l + 1/2) - 1 */
+   level = CLAMP( (GLint) ceilf( lambda + 0.5f ) - 1, 0,
+		  t->lastLevel - t->firstLevel );
+
+   mode = (vmesa->src_mode & ~VERITE_SRC_FILTER) |
+	  (lambda > 0.0f ? vmesa->tex_min_linear : vmesa->tex_mag_linear);
+   level += t->firstLevel;
+   if ( t->level == level && vmesa->src_mode == mode )
+      return;
+   t->level = level;
+   vmesa->src_mode = mode;
+   vmesa->prim_hdr = ~0u;
+   vmesa->dirty |= VERITE_UPLOAD_TEXTURE;
+}
+
 static void verite_draw_triangle( veriteContextPtr vmesa,
 				  veriteVertex *v0, veriteVertex *v1,
 				  veriteVertex *v2 )
@@ -203,6 +251,7 @@ static void verite_draw_triangle( veriteContextPtr vmesa,
       return;
    }
 
+   verite_choose_level( vmesa, v0, v1, v2 );
    vb = (GLfloat *) veriteAllocPrims( vmesa, VERITE_PKT_TRIANGLES,
 				      3 * vmesa->vtx_words );
    if ( !vb )
@@ -686,6 +735,11 @@ static GLboolean veriteEmitList( veriteContextPtr vmesa, GLuint type,
    for ( i = start ; i < count ; i++ )
       if ( !veriteVertexOk( LIST_VERT(i), emit ) )
 	 return GL_FALSE;
+
+   /* one level per strip, from its first triangle */
+   if ( count - start >= 3 )
+      verite_choose_level( vmesa, LIST_VERT(start), LIST_VERT(start + 1),
+			   LIST_VERT(start + 2) );
 
    first = start;
    while ( count - first >= 3 ) {

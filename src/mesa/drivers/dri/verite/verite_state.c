@@ -665,12 +665,14 @@ GLboolean veriteEmitHwState( veriteContextPtr vmesa, unsigned ndw )
 
       memset( p, 0, sizeof(*p) );
       if (t && t->bo) {
+	 const struct gl_texture_image *image = t->base.Image[0][t->level];
+
 	 p->bo = verite_cmdbuf_add_bo( cb, t->bo, VERITE_SUBMIT_BO_READ );
-	 p->offset = 0;
-	 p->pitch = t->pitch;
+	 p->offset = t->levelOffset[t->level];
+	 p->pitch = t->levelPitch[t->level];
 	 p->format = t->hwFormat;
-	 p->log2_width = t->widthLog2;
-	 p->log2_height = t->heightLog2;
+	 p->log2_width = image->WidthLog2;
+	 p->log2_height = image->HeightLog2;
 	 p->src_mode = vmesa->src_mode;
       } else {
 	 p->bo = VERITE_NO_BO;
