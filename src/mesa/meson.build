@@ -732,10 +732,13 @@ libmesa_common = static_library(
   build_by_default : false,
 )
 
+# every UltraSPARC has VIS 1, used by the swrast fast texture path
+c_args_classic_arch = with_asm_arch == 'sparc' ? ['-mcpu=ultrasparc'] : []
+
 libmesa_classic = static_library(
   'mesa_classic',
   files_libmesa_classic,
-  c_args : [c_msvc_compat_args],
+  c_args : [c_msvc_compat_args, c_args_classic_arch],
   cpp_args : [cpp_msvc_compat_args],
   gnu_symbol_visibility : 'hidden',
   include_directories : [inc_include, inc_src, inc_mapi, inc_mesa, inc_gallium, inc_gallium_aux, inc_libmesa_asm, include_directories('main')],
