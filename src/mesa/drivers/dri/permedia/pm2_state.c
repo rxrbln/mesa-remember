@@ -119,6 +119,10 @@ pm2UpdateDrawBuffer(struct gl_context *ctx)
          ok = GL_FALSE;
    }
 
+   /* the Delta unit resolves 24 bit depth to 2 units (piglit gl-1.4-polygon-offset) */
+   if (fb && drb && drb->z24s8)
+      fb->_MRD = 2.0f / fb->_DepthMaxF;
+
    pm2->draw_rb = ok ? rb : NULL;
    pm2->depth_rb = ok ? drb : NULL;
    if (fb) {
