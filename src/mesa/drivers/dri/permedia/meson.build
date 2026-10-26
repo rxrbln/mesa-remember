@@ -19,7 +19,7 @@
 # SOFTWARE.
 
 
-files_permedia2 = files(
+files_permedia = files(
   'pm2_bo.c',
   'pm2_bo.h',
   'pm2_cmdbuf.c',
@@ -36,9 +36,9 @@ files_permedia2 = files(
   'pm2_tris.c',
 )
 
-libpermedia2 = static_library(
-  'permedia2',
-  files_permedia2,
+libpermedia = static_library(
+  'permedia',
+  files_permedia,
   include_directories : [
     inc_include, inc_src, inc_mapi, inc_mesa, inc_gallium, inc_gallium_aux,
     inc_dri_common, inc_util,

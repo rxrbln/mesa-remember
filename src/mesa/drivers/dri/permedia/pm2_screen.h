@@ -50,6 +50,8 @@ typedef struct pm2_screen {
 int pm2GetParam(int fd, uint32_t param, uint64_t *value);
 const char *pm2GetRendererString(const pm2ScreenRec *screen);
 
+PUBLIC const __DRIextension **__driDriverGetExtensions_permedia(void);
 PUBLIC const __DRIextension **__driDriverGetExtensions_permedia2(void);
+PUBLIC const __DRIextension **__driDriverGetExtensions_permedia3(void);
 
 #endif

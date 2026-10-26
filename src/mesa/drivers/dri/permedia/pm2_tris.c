@@ -1129,7 +1129,7 @@ pm2Fallback(pm2ContextPtr pm2, GLuint bit, GLboolean mode)
          pm2->RenderIndex = ~0;
       }
       if (!(oldfallback & bit) && (PM2_DEBUG & DEBUG_FALLBACKS))
-         fprintf(stderr, "permedia2: begin fallback 0x%x %s\n", bit,
+         fprintf(stderr, "permedia: begin fallback 0x%x %s\n", bit,
                  index < ARRAY_SIZE(fallbackStrings) ? fallbackStrings[index] : "");
    } else {
       pm2->Fallback &= ~bit;
@@ -1148,7 +1148,7 @@ pm2Fallback(pm2ContextPtr pm2, GLuint bit, GLboolean mode)
          pm2->new_render_state |= _PM2_NEW_RENDER_STATE;
       }
       if ((oldfallback & bit) && (PM2_DEBUG & DEBUG_FALLBACKS))
-         fprintf(stderr, "permedia2: end fallback 0x%x %s\n", bit,
+         fprintf(stderr, "permedia: end fallback 0x%x %s\n", bit,
                  index < ARRAY_SIZE(fallbackStrings) ? fallbackStrings[index] : "");
    }
 }

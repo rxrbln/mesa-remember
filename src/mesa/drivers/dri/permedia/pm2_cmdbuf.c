@@ -82,7 +82,7 @@ pm2_cmdbuf_space(struct pm2_cmdbuf *cb, unsigned ndw)
    size = MAX2(cb->size * 2, cb->used + ndw);
    buf = realloc(cb->buf, size * sizeof(uint32_t));
    if (!buf) {
-      fprintf(stderr, "permedia2: out of memory for the command stream\n");
+      fprintf(stderr, "permedia: out of memory for the command stream\n");
       return false;
    }
    cb->buf = buf;
@@ -213,7 +213,7 @@ pm2_cmdbuf_submit(struct pm2_cmdbuf *cb, int fd)
 
       if (drmIoctl(fd, DRM_IOCTL_GLINT_SUBMIT, &req)) {
          ret = -errno;
-         fprintf(stderr, "permedia2: command submission failed: %s\n",
+         fprintf(stderr, "permedia: command submission failed: %s\n",
                  strerror(errno));
       }
    }

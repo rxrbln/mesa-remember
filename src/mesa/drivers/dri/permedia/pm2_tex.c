@@ -409,7 +409,7 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
 
       for (n = 0; n < t->num_levels; n++)
          sp += t->level[n].subpatch;
-      fprintf(stderr, "permedia2: uploaded %u levels (%u subpatched), %u bytes\n",
+      fprintf(stderr, "permedia: uploaded %u levels (%u subpatched), %u bytes\n",
               t->num_levels, sp, t->size);
    }
    t->dirty = GL_FALSE;

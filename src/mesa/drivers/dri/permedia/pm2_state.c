@@ -195,7 +195,7 @@ pm2_update_fb(pm2ContextPtr pm2, GLboolean *src_alpha)
       if (op < 0) {
          fallback = GL_TRUE;
          if ((PM2_DEBUG & DEBUG_FALLBACKS) && !(pm2->Fallback & PM2_FALLBACK_BLEND))
-            fprintf(stderr, "permedia2: blend %s %s, alpha %s %s, equation %s\n",
+            fprintf(stderr, "permedia: blend %s %s, alpha %s %s, equation %s\n",
                     _mesa_enum_to_string(srcRGB), _mesa_enum_to_string(dstRGB),
                     _mesa_enum_to_string(ctx->Color.Blend[0].SrcA),
                     _mesa_enum_to_string(ctx->Color.Blend[0].DstA),

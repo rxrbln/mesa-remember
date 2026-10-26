@@ -114,7 +114,7 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
    pm2->screen = screen;
 
    driParseConfigFiles(&pm2->optionCache, &screen->optionCache,
-                       sPriv->myNum, "permedia2", NULL, NULL, NULL, 0, NULL, 0);
+                       sPriv->myNum, "permedia", NULL, NULL, NULL, 0, NULL, 0);
 
    pm2->texture_depth = driQueryOptioni(&pm2->optionCache, "texture_depth");
    if (pm2->texture_depth == DRI_CONF_TEXTURE_DEPTH_FB)
@@ -202,7 +202,7 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
 
 
    if (driQueryOptionb(&pm2->optionCache, "no_rast")) {
-      fprintf(stderr, "permedia2: disabling 3D acceleration\n");
+      fprintf(stderr, "permedia: disabling 3D acceleration\n");
       FALLBACK(pm2, PM2_FALLBACK_DISABLE, GL_TRUE);
    }
 
@@ -352,7 +352,7 @@ pm2_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
          rb = pfb->color_rb[1];
          break;
       default:
-         fprintf(stderr, "permedia2: unhandled buffer attachment %d\n",
+         fprintf(stderr, "permedia: unhandled buffer attachment %d\n",
                  buffers[i].attachment);
          continue;
       }

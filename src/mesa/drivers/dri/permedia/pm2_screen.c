@@ -230,7 +230,7 @@ pm2InitScreen(__DRIscreen *sPriv)
 
    if (pm2GetParam(sPriv->fd, GLINT_PARAM_CHIP, &value) ||
        value != GLINT_CHIP_PERMEDIA2) {
-      fprintf(stderr, "permedia2: no Permedia 2 glint kernel driver\n");
+      fprintf(stderr, "permedia: no Permedia 2 glint kernel driver\n");
       return NULL;
    }
 
@@ -434,10 +434,23 @@ static const __DRIextension *pm2_driver_extensions[] = {
    NULL
 };
 
+/* One driver for the Permedia 2 and 3, also under the chip names */
 PUBLIC const __DRIextension **
-__driDriverGetExtensions_permedia2(void)
+__driDriverGetExtensions_permedia(void)
 {
    globalDriverAPI = &pm2_driver_api;
 
    return pm2_driver_extensions;
+}
+
+PUBLIC const __DRIextension **
+__driDriverGetExtensions_permedia2(void)
+{
+   return __driDriverGetExtensions_permedia();
+}
+
+PUBLIC const __DRIextension **
+__driDriverGetExtensions_permedia3(void)
+{
+   return __driDriverGetExtensions_permedia();
 }
