@@ -39,6 +39,7 @@
 #include "main/stencil.h"
 #include "main/state.h"
 #include "main/viewport.h"
+#include "main/enums.h"
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
@@ -287,6 +288,13 @@ static void mystUpdateHwState( struct gl_context *ctx )
    GLboolean alpha_ok, logic;
 
    alpha_ok = mystUpdateAlpha( ctx );
+   if (!alpha_ok && !(mmesa->Fallback & MYST_FALLBACK_BLEND) &&
+       (MYST_DEBUG & DEBUG_VERBOSE_FALLBACK))
+      fprintf(stderr, "mystique blend %s,%s alpha test %s\n",
+	      _mesa_enum_to_string(ctx->Color.Blend[0].SrcRGB),
+	      _mesa_enum_to_string(ctx->Color.Blend[0].DstRGB),
+	      ctx->Color.AlphaEnabled ?
+	      _mesa_enum_to_string(ctx->Color.AlphaFunc) : "off");
    mystUpdateTextureState( ctx );
 
    /* Gouraud shading needs the ZI or I access type, I compares without
