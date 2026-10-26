@@ -34,6 +34,7 @@ files_permedia = files(
   'pm2_state.c',
   'pm2_tex.c',
   'pm2_tris.c',
+  'pm3_tex.c',
 )
 
 libpermedia = static_library(

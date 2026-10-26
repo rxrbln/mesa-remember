@@ -86,8 +86,8 @@ pm2_pp_width(GLuint w)
  */
 
 static mesa_format
-pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
-                       GLint internalFormat, GLenum srcFormat, GLenum srcType)
+pm2_choose_format(struct gl_context *ctx, GLenum target,
+                  GLint internalFormat, GLenum srcFormat, GLenum srcType)
 {
    const GLint depth = PM2_CONTEXT(ctx)->texture_depth;
 
@@ -165,6 +165,19 @@ pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
    }
 }
 
+/* The Permedia 3 has no 565 texels (Windows driver formats): 5551, alpha 1 */
+static mesa_format
+pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
+                       GLint internalFormat, GLenum srcFormat, GLenum srcType)
+{
+   const mesa_format f = pm2_choose_format(ctx, target, internalFormat,
+                                           srcFormat, srcType);
+
+   if (PM2_CONTEXT(ctx)->pm3 && f == MESA_FORMAT_B5G6R5_UNORM)
+      return MESA_FORMAT_B5G5R5A1_UNORM;
+   return f;
+}
+
 /* Hardware layout of a Mesa format, GL_FALSE if the hardware can not sample it */
 static GLboolean
 pm2_tex_format(pm2TexObj *t, mesa_format format)
@@ -205,9 +218,27 @@ pm2_tex_format(pm2TexObj *t, mesa_format format)
 /* One row in the little-endian hardware layout */
 static void
 pm2_tex_convert_row(GLubyte *dst, const GLubyte *src, GLuint n,
-                    mesa_format format)
+                    mesa_format format, GLboolean pm3)
 {
    GLuint i;
+
+   /* Permedia 3: luminance, intensity, alpha texels as stored by Mesa,
+    * the x888 byte is read as alpha (Windows driver writes 0xff)
+    */
+   if (pm3 && format == MESA_FORMAT_B8G8R8X8_UNORM) {
+      for (i = 0; i < n; i++) {
+         uint32_t v;
+
+         memcpy(&v, src + 4 * i, 4);
+         v = util_cpu_to_le32(util_le32_to_cpu(v) | 0xff000000);
+         memcpy(dst + 4 * i, &v, 4);
+      }
+      return;
+   }
+   if (pm3 && _mesa_get_format_bytes(format) <= 2 && !UTIL_ARCH_BIG_ENDIAN) {
+      memcpy(dst, src, (size_t) n * _mesa_get_format_bytes(format));
+      return;
+   }
 
    switch (format) {
    case MESA_FORMAT_A_UNORM8:
@@ -283,13 +314,16 @@ pm2_tex_layout(struct gl_context *ctx, pm2TexObj *t)
    GLuint offset = 0, n, wl, hl;
    GLint last;
 
+   const GLboolean pm3 = PM2_CONTEXT(ctx)->pm3;
+
    if (!img || img->Border || (tObj->Target != GL_TEXTURE_1D &&
                                tObj->Target != GL_TEXTURE_2D) ||
        !util_is_power_of_two_nonzero(img->Width) ||
        !util_is_power_of_two_nonzero(img->Height) ||
        img->Width > (1u << PM2_TEX_MAX_LOG2) ||
        img->Height > (1u << PM2_TEX_MAX_LOG2) ||
-       !pm2_tex_format(t, img->TexFormat))
+       !(pm3 ? pm3_tex_format(t, img->TexFormat) :
+               pm2_tex_format(t, img->TexFormat)))
       return GL_FALSE;
 
    wl = util_logbase2(img->Width);
@@ -308,9 +342,10 @@ pm2_tex_layout(struct gl_context *ctx, pm2TexObj *t)
          break;
       l->width_log2 = util_logbase2(w);
       l->height_log2 = util_logbase2(h);
-      l->pitch = pm2_pp_width(w);
+      /* Permedia 3: linear rows, at least 2 texels wide (Windows driver) */
+      l->pitch = pm3 ? MAX2(w, 2) : pm2_pp_width(w);
       /* whole patches only: smaller levels would pad to 32x32 texels */
-      l->subpatch = PM2_CONTEXT(ctx)->subpatch && w >= 32 && h >= 32;
+      l->subpatch = !pm3 && PM2_CONTEXT(ctx)->subpatch && w >= 32 && h >= 32;
       l->offset = offset;
       offset = ALIGN(offset + l->pitch * h * t->cpp, PM2_TEX_ALIGN);
    }
@@ -391,13 +426,13 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
       for (y = 0; y < img->Height; y++) {
          if (l->subpatch) {
             pm2_tex_convert_row(row, src + (size_t) y * stride, img->Width,
-                                img->TexFormat);
+                                img->TexFormat, pm2->pm3);
             pm2_tex_subpatch_row(map + l->offset, row, y, img->Width,
                                  l->pitch, t->cpp);
          } else {
             pm2_tex_convert_row(map + l->offset + (size_t) y * l->pitch * t->cpp,
                                 src + (size_t) y * stride, img->Width,
-                                img->TexFormat);
+                                img->TexFormat, pm2->pm3);
          }
       }
       ctx->Driver.UnmapTextureImage(ctx, img, 0);
@@ -491,14 +526,18 @@ pm2UpdateTexture(pm2ContextPtr pm2)
    t = pm2_texture(tObj);
    pm2->tex = t;
 
-   /* needs hw test: Permedia 3 texture unit fields */
-   if (pm2->pm3)
-      return GL_FALSE;
-
    if (t->dirty || !t->bo)
       t->hw_ok = pm2_tex_layout(ctx, t) && pm2_tex_upload(pm2, t);
    if (!t->hw_ok)
       return GL_FALSE;
+
+   if (pm2->pm3) {
+      if (!pm3UpdateTexture(pm2, t))
+         return GL_FALSE;
+      if (t->bo != old_bo || pm2->tex_level < 0)
+         pm2->dirty |= PM2_UPLOAD_TEX;
+      return GL_TRUE;
+   }
 
    if (!pm2_tex_env(ctx, t, &tcm)) {
       FALLBACK(pm2, PM2_FALLBACK_TEXENV, GL_TRUE);

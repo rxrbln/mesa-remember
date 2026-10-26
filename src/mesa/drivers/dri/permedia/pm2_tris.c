@@ -162,11 +162,12 @@ pm2_emit_vertex(const pm2ContextPtr pm2, uint32_t *p, GLuint store,
       const GLfloat w = f[PM2_V_W];
       const GLfloat q = pm2->tex_has_q ? f[PM2_V_Q] : 1.0f;
 
+      /* Permedia 3: map units, 1.0 the map size */
+      const GLfloat unit = pm2->pm3 ? 1.0f : PM2_DELTA_ST_UNIT;
+
       *p++ = GLINT_CMD_INCREMENT(store + PM2_VS_S, 3);
-      *p++ = fui((f[PM2_V_S] * pm2->tex_scale_s - pm2->tex_off_s * q) * w *
-                 PM2_DELTA_ST_UNIT);
-      *p++ = fui((f[PM2_V_T] * pm2->tex_scale_t - pm2->tex_off_t * q) * w *
-                 PM2_DELTA_ST_UNIT);
+      *p++ = fui((f[PM2_V_S] * pm2->tex_scale_s - pm2->tex_off_s * q) * w * unit);
+      *p++ = fui((f[PM2_V_T] * pm2->tex_scale_t - pm2->tex_off_t * q) * w * unit);
       *p++ = fui(q * w);
    }
    return p;
@@ -320,9 +321,12 @@ pm2_repeat_offset(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
       tmax = i ? MAX2(tmax, t) : t;
    }
 
-   if (pm2->tex_repeat_s && (smin < -1024.0f || smax > 1024.0f))
+   /* needs hw test: Permedia 3 coordinate range, moved beyond 8 periods */
+   const GLfloat range = pm2->pm3 ? 8.0f : 1024.0f;
+
+   if (pm2->tex_repeat_s && (smin < -range || smax > range))
       off_s = floorf(smin / pm2->tex_scale_s) * pm2->tex_scale_s;
-   if (pm2->tex_repeat_t && (tmin < -1024.0f || tmax > 1024.0f))
+   if (pm2->tex_repeat_t && (tmin < -range || tmax > range))
       off_t = floorf(tmin / pm2->tex_scale_t) * pm2->tex_scale_t;
 
    if (off_s != pm2->tex_off_s || off_t != pm2->tex_off_t) {

@@ -201,11 +201,14 @@ struct pm2_hw_state {
    GLuint fog_mode;
    GLuint fog_color;
 
-   GLuint texture_address_mode;
-   GLuint texture_color_mode;
-   GLuint texture_data_format;
+   GLuint texture_address_mode;	/* Permedia 3: TextureCoordMode */
+   GLuint texture_color_mode;	/* Permedia 3: composite color mode 0 */
+   GLuint texture_alpha_mode;	/* Permedia 3: composite alpha mode 0 */
+   GLuint texture_index_mode;	/* Permedia 3: TextureIndexMode0 */
+   GLuint texture_data_format;	/* Permedia 3: TextureFilterMode */
 
    GLuint yuv_mode;
+   GLuint alpha_test_mode;	/* Permedia 3 */
    GLuint chroma_lower, chroma_upper;
 };
 
@@ -348,6 +351,11 @@ GLfloat pm2TriangleLod(pm2ContextPtr pm2, const pm2Vertex *v0,
                        const pm2Vertex *v1, const pm2Vertex *v2);
 GLfloat pm2LineLod(pm2ContextPtr pm2, const pm2Vertex *v0,
                    const pm2Vertex *v1);
+
+				/* pm3_tex.c */
+GLboolean pm3_tex_format(pm2TexObj *t, mesa_format format);
+GLboolean pm3UpdateTexture(pm2ContextPtr pm2, pm2TexObj *t);
+void pm3EmitTexture(pm2ContextPtr pm2);
 
 				/* pm2_span.c */
 struct pm2_renderbuffer *pm2_create_renderbuffer(mesa_format format,

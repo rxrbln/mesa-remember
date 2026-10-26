@@ -160,6 +160,76 @@ pm2_blend_op(GLenum src, GLenum dst, GLuint *ramp)
    return -1;
 }
 
+/* Permedia 3 source and destination factor codes, -1 if not available */
+static GLint
+pm3_blend_src(GLenum f)
+{
+   switch (f) {
+   case GL_ZERO:			return 0;
+   case GL_ONE:				return 1;
+   case GL_DST_COLOR:			return 2;
+   case GL_ONE_MINUS_DST_COLOR:		return 3;
+   case GL_SRC_ALPHA:			return 4;
+   case GL_ONE_MINUS_SRC_ALPHA:		return 5;
+   case GL_DST_ALPHA:			return 6;
+   case GL_ONE_MINUS_DST_ALPHA:		return 7;
+   case GL_SRC_ALPHA_SATURATE:		return 8;
+   default:				return -1;
+   }
+}
+
+static GLint
+pm3_blend_dst(GLenum f)
+{
+   switch (f) {
+   case GL_ZERO:			return 0;
+   case GL_ONE:				return 1;
+   case GL_SRC_COLOR:			return 2;
+   case GL_ONE_MINUS_SRC_COLOR:		return 3;
+   case GL_SRC_ALPHA:			return 4;
+   case GL_ONE_MINUS_SRC_ALPHA:		return 5;
+   case GL_DST_ALPHA:			return 6;
+   case GL_ONE_MINUS_DST_ALPHA:		return 7;
+   default:				return -1;
+   }
+}
+
+static GLint
+pm3_blend_eq(GLenum eq)
+{
+   switch (eq) {
+   case GL_FUNC_ADD:			return PM3_BLEND_EQ_ADD;
+   case GL_FUNC_SUBTRACT:		return PM3_BLEND_EQ_SUBTRACT;
+   case GL_FUNC_REVERSE_SUBTRACT:	return PM3_BLEND_EQ_REVSUBTRACT;
+   case GL_MIN:				return PM3_BLEND_EQ_MIN;
+   case GL_MAX:				return PM3_BLEND_EQ_MAX;
+   default:				return -1;
+   }
+}
+
+/*
+ * Permedia 3 AlphaBlendColorMode and AlphaBlendAlphaMode: separate color
+ * and alpha factors and equations.  Returns GL_FALSE where software blends.
+ */
+static GLboolean
+pm3_blend(const struct gl_context *ctx, GLuint fmt, GLboolean dst_alpha,
+          GLuint *color, GLuint *alpha)
+{
+   const __typeof__(ctx->Color.Blend[0]) *b = &ctx->Color.Blend[0];
+   const GLint sc = pm3_blend_src(b->SrcRGB), dc = pm3_blend_dst(b->DstRGB);
+   const GLint sa = pm3_blend_src(b->SrcA), da = pm3_blend_dst(b->DstA);
+   const GLint ec = pm3_blend_eq(b->EquationRGB), ea = pm3_blend_eq(b->EquationA);
+
+   if (sc < 0 || dc < 0 || sa < 0 || da < 0 || ec < 0 || ea < 0)
+      return GL_FALSE;
+   *color = PM3_ABM_ENABLE | (sc << PM3_ABM_SRC_SHIFT) | (dc << PM3_ABM_DST_SHIFT) |
+            (fmt << PM3_ABCM_FORMAT_SHIFT) | PM3_ABCM_RGB |
+            (ec << PM3_ABCM_EQ_SHIFT);
+   *alpha = PM3_ABM_ENABLE | (sa << PM3_ABM_SRC_SHIFT) | (da << PM3_ABM_DST_SHIFT) |
+            (dst_alpha ? 0 : PM3_ABAM_NODSTALPHA) | (ea << PM3_ABAM_EQ_SHIFT);
+   return GL_TRUE;
+}
+
 static GLboolean
 pm2_factor_uses_src_alpha(GLenum f)
 {
@@ -172,10 +242,11 @@ pm2_update_fb(pm2ContextPtr pm2, GLboolean *src_alpha)
 {
    struct gl_context *ctx = &pm2->glCtx;
    const GLuint cpp = pm2->draw_rb ? pm2->draw_rb->cpp : 2;
-   const GLuint fmt = cpp == 2 ? PM2_FMT_565 : PM2_FMT_8888;
+   const GLuint fmt = pm2->pm3 ? (cpp == 2 ? PM3_FMT_565 : PM3_FMT_8888) :
+                      (cpp == 2 ? PM2_FMT_565 : PM2_FMT_8888);
    const GLboolean dst_alpha = cpp == 4 && ctx->DrawBuffer &&
                                ctx->DrawBuffer->Visual.alphaBits;
-   GLuint blend = 0, logic = 0, mask = 0, ramp = 0;
+   GLuint blend = 0, blend_alpha = 0, logic = 0, mask = 0, ramp = 0;
    GLboolean fallback = GL_FALSE;
 
    *src_alpha = GL_FALSE;
@@ -183,6 +254,18 @@ pm2_update_fb(pm2ContextPtr pm2, GLboolean *src_alpha)
    /* the logic op replaces blending (GL 1.2 4.1.7) */
    if (ctx->Color.ColorLogicOpEnabled) {
       logic = PM2_LOGICOP_ENABLE | ((GLuint) ctx->Color._LogicOp << PM2_LOGICOP_SHIFT);
+   } else if ((ctx->Color.BlendEnabled & 1) && pm2->pm3) {
+      const __typeof__(ctx->Color.Blend[0]) *b = &ctx->Color.Blend[0];
+
+      fallback = !pm3_blend(ctx, fmt, dst_alpha, &blend, &blend_alpha);
+      if (fallback && (PM2_DEBUG & DEBUG_FALLBACKS) &&
+          !(pm2->Fallback & PM2_FALLBACK_BLEND))
+         fprintf(stderr, "permedia: blend %s %s, alpha %s %s, equation %s\n",
+                 _mesa_enum_to_string(b->SrcRGB), _mesa_enum_to_string(b->DstRGB),
+                 _mesa_enum_to_string(b->SrcA), _mesa_enum_to_string(b->DstA),
+                 _mesa_enum_to_string(b->EquationRGB));
+      *src_alpha = pm2_factor_uses_src_alpha(b->SrcRGB) ||
+                   pm2_factor_uses_src_alpha(b->DstRGB);
    } else if (ctx->Color.BlendEnabled & 1) {
       const GLenum srcRGB = ctx->Color.Blend[0].SrcRGB;
       const GLenum dstRGB = ctx->Color.Blend[0].DstRGB;
@@ -193,9 +276,6 @@ pm2_update_fb(pm2ContextPtr pm2, GLboolean *src_alpha)
           srcRGB == ctx->Color.Blend[0].SrcA &&
           dstRGB == ctx->Color.Blend[0].DstA)
          op = pm2_blend_op(srcRGB, dstRGB, &ramp);
-      /* needs hw test: Permedia 3 AlphaBlendColorMode fields */
-      if (pm2->pm3 && op > 0)
-         op = -1;
 
       if (op < 0) {
          fallback = GL_TRUE;
@@ -235,9 +315,10 @@ pm2_update_fb(pm2ContextPtr pm2, GLboolean *src_alpha)
    }
 
    pm2->hw.alpha_blend_mode = blend;
+   pm2->hw.alpha_blend_alpha_mode = blend_alpha;
    pm2->hw.logical_op_mode = logic;
-   pm2->hw.dither_mode = PM2_DITHER_UNIT | PM2_DITHER_FORMAT(fmt) |
-                         PM2_DITHER_RGB |
+   pm2->hw.dither_mode = PM2_DITHER_UNIT | PM2_DITHER_RGB |
+                         (pm2->pm3 ? PM3_DITHER_FORMAT(fmt) : PM2_DITHER_FORMAT(fmt)) |
                          (ctx->Color.DitherFlag ? PM2_DITHER_ENABLE : 0);
    pm2->hw.fb_hw_write_mask = mask;
    pm2->hw.fb_write_mode = mask ? 1 : 0;
@@ -419,12 +500,14 @@ pm2_update_shade(pm2ContextPtr pm2)
                                PM3_DELTA_DEPTH24 :
                                stencil ? PM2_DELTA_DEPTH15 : PM2_DELTA_DEPTH16;
 
+   /* Permedia 3: s, t in map units without normalization (Windows driver) */
    pm2->hw.delta_mode = depth_format |
                         (pm2->depth_enabled ? PM2_DELTA_DEPTH : 0) |
                         PM2_DELTA_SMOOTH | PM2_DELTA_SUBPIXEL |
                         PM2_DELTA_DIAMONDEXIT | PM2_DELTA_CLAMP |
                         (pm2->tex_enabled ? PM2_DELTA_TEXTURE |
-                                            PM2_DELTA_TEX_NORMALIZE : 0) |
+                                            (pm2->pm3 ? 0 : PM2_DELTA_TEX_NORMALIZE) : 0) |
+                        (pm2->pm3 ? PM3_DELTA_TARGET : 0) |
                         (fog ? PM2_DELTA_FOG : 0);
    pm2->hw.fog_mode = fog ? 1 : 0;
    pm2->hw.fog_color = pm2_pack_abgr(ctx->Fog.Color);
@@ -469,6 +552,7 @@ pm2UpdateAlphaTest(pm2ContextPtr pm2)
    pm2->alpha_test = PM2_ALPHA_OFF;
    pm2->alpha_modulate = GL_FALSE;
    pm2->hw.yuv_mode = 0;
+   pm2->hw.alpha_test_mode = 0;
    pm2->hw.chroma_lower = 0;
    pm2->hw.chroma_upper = 0xffffffff;
 
@@ -476,6 +560,15 @@ pm2UpdateAlphaTest(pm2ContextPtr pm2)
       return;
 
    CLAMPED_FLOAT_TO_UBYTE(ref, ctx->Color.AlphaRef);
+
+   /* needs hw test: Permedia 3 alpha test unit, GLINT field layout */
+   if (pm2->pm3) {
+      pm2->hw.alpha_test_mode = 1 |
+         ((ctx->Color.AlphaFunc - GL_NEVER) << PM3_ATM_FUNC_SHIFT) |
+         ((GLuint) ref << PM3_ATM_REF_SHIFT);
+      return;
+   }
+
    pm2->alpha_func = ctx->Color.AlphaFunc;
    pm2->alpha_ref = ref;
 
@@ -557,7 +650,9 @@ pm2UpdateHwState(struct gl_context *ctx)
    /* alpha is not interpolated (PRM p.115): where varying vertex alpha
     * changes the result, such primitives are rasterized in software
     */
-   vertex_alpha = !(pm2->tex_enabled &&
+   /* needs hw test: the Permedia 3 color DDA interpolates alpha */
+   vertex_alpha = !pm2->pm3 &&
+                  !(pm2->tex_enabled &&
                     (pm2->hw.texture_color_mode & 0xe) == PM2_TCM_COPY);
    pm2->alpha_varies = vertex_alpha &&
                        ctx->Light.ShadeModel == GL_SMOOTH &&
@@ -709,16 +804,16 @@ pm2EmitState(pm2ContextPtr pm2)
       p = pm2_out(p, PM2_FOGMODE, hw->fog_mode);
       p = pm2_out(p, PM2_FOGCOLOR, hw->fog_color);
    }
-   /* needs hw test: Permedia 3 texture and alpha test units */
-   if (pm2->pm3)
-      dirty &= ~(PM2_UPLOAD_TEX | PM2_UPLOAD_ALPHA);
-   if (dirty & PM2_UPLOAD_TEX) {
+   /* Permedia 3: the texture after the packet below, the alpha test unit */
+   if (pm2->pm3 && (dirty & PM2_UPLOAD_ALPHA))
+      p = pm2_out(p, PM3_ALPHATESTMODE, hw->alpha_test_mode);
+   if ((dirty & PM2_UPLOAD_TEX) && !pm2->pm3) {
       p = pm2_out(p, PM2_TEXTUREADDRESSMODE, hw->texture_address_mode);
       p = pm2_out(p, PM2_TEXTURECOLORMODE, hw->texture_color_mode);
       p = pm2_out(p, PM2_TEXTUREDATAFORMAT, hw->texture_data_format);
       p = pm2_out(p, PM2_TEXELLUTMODE, 0);
    }
-   if (dirty & PM2_UPLOAD_ALPHA) {
+   if ((dirty & PM2_UPLOAD_ALPHA) && !pm2->pm3) {
       p = pm2_out(p, PM2_YUVMODE, hw->yuv_mode);
       p = pm2_out(p, PM2_CHROMALOWERBOUND, hw->chroma_lower);
       p = pm2_out(p, PM2_CHROMAUPPERBOUND, hw->chroma_upper);
@@ -731,7 +826,10 @@ pm2EmitState(pm2ContextPtr pm2)
 
    if (dirty & PM2_UPLOAD_TEX) {
       pm2->tex_level = -1;
-      pm2EmitTexture(pm2);
+      if (pm2->pm3)
+         pm3EmitTexture(pm2);
+      else
+         pm2EmitTexture(pm2);
    }
 }
 

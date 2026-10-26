@@ -215,4 +215,100 @@
 #define PM3_ALPHABLENDALPHAMODE		0x5f5
 #define PM3_MAX_COORD			4095	/* buffer widths, screen size */
 
+/* Permedia 3 color formats of DitherMode and AlphaBlendColorMode (Windows driver) */
+#define PM3_FMT_8888			0
+#define PM3_FMT_565			3
+#	define PM3_DITHER_FORMAT(f)		((f) << 2)
+
+/* Permedia 3 Delta: target chip 1 and bit 19 as the Windows OpenGL driver */
+#	define PM3_DELTA_TARGET			((1 << 0) | (1 << 19))
+
+/* Permedia 3 blend: GL factors per register, Windows OpenGL driver tables */
+#	define PM3_ABM_ENABLE			(1 << 0)
+#	define PM3_ABM_SRC_SHIFT		1
+#	define PM3_ABM_DST_SHIFT		5
+#	define PM3_ABCM_FORMAT_SHIFT		12
+#	define PM3_ABCM_RGB			(1 << 16)
+#	define PM3_ABCM_EQ_SHIFT		20
+#	define PM3_ABAM_NODSTALPHA		(1 << 12)
+#	define PM3_ABAM_EQ_SHIFT		17
+#	define PM3_BLEND_EQ_ADD			0
+#	define PM3_BLEND_EQ_SUBTRACT		1
+#	define PM3_BLEND_EQ_REVSUBTRACT		2
+#	define PM3_BLEND_EQ_MIN			3
+#	define PM3_BLEND_EQ_MAX			4
+
+/* Permedia 3 alpha test, GLINT layout: enable, GL function, 8 bit reference */
+#define PM3_ALPHATESTMODE		0x100
+#	define PM3_ATM_FUNC_SHIFT		1
+#	define PM3_ATM_REF_SHIFT		4
+
+/* Permedia 3 texture units (Windows OpenGL driver, tools/pm3-drm-test) */
+#define PM3_TEXTURECOORDMODE		0x070
+#	define PM3_TCM_ENABLE			(1 << 0)
+#	define PM3_TCM_SWRAP_SHIFT		1	/* 0 clamp, 1 repeat, 2 mirror */
+#	define PM3_TCM_TWRAP_SHIFT		3
+#	define PM3_TCM_DEFAULT5			(1 << 5)
+#	define PM3_TCM_LOD			((1 << 7) | (1 << 8))
+#	define PM3_TCM_WIDTH_SHIFT		9
+#	define PM3_TCM_HEIGHT_SHIFT		13
+#	define PM3_TCM_2D			(1 << 17)
+#	define PM3_TCM_UNIT1_REPEAT		((1 << 18) | (1 << 20))
+#define PM3_TEXTUREFILTERMODE		0x09c
+#	define PM3_TFM_ENABLE			(1 << 0)
+#	define PM3_TFM_FORMAT0_SHIFT		1
+#	define PM3_TFM_ORDER0			(1 << 5)	/* B in the low bits */
+#	define PM3_TFM_FORMAT1_SHIFT		9
+#	define PM3_TFM_ORDER1			(1 << 13)
+#	define PM3_TEXFMT_L8			1
+#	define PM3_TEXFMT_I8			2
+#	define PM3_TEXFMT_A8			3
+#	define PM3_TEXFMT_L8A8			5
+#	define PM3_TEXFMT_5551			6
+#	define PM3_TEXFMT_4444			8
+#	define PM3_TEXFMT_X888			9
+#	define PM3_TEXFMT_8888			0xa
+#define PM3_TEXTUREAPPLICATIONMODE	0x0d0
+#	define PM3_TAM_COMPOSITE		0x00042901	/* pass through the composite unit */
+#define PM3_TEXTURECOMPOSITEMODE	0x660
+#define PM3_TEXTURECOMPOSITECOLORMODE0	0x661
+#define PM3_TEXTURECOMPOSITEALPHAMODE0	0x662
+#define PM3_TEXTURECOMPOSITECOLORMODE1	0x663
+#define PM3_TEXTURECOMPOSITEALPHAMODE1	0x664
+#	define PM3_TC_ARG1_SHIFT		1
+#	define PM3_TC_ARG2_SHIFT		6
+#	define PM3_TC_I_SHIFT			11
+#	define PM3_TC_SELECT_ARG2		(1 << 15)
+#	define PM3_TC_OP_SHIFT			17
+#	define PM3_TC_DEFAULT			((1 << 0) | (1 << 16) | (1 << 21))
+#	define PM3_TC_PREV_COLOR		0
+#	define PM3_TC_PREV_ALPHA		1
+#	define PM3_TC_FRAG_COLOR		2
+#	define PM3_TC_FRAG_ALPHA		3
+#	define PM3_TC_TEX0_COLOR		6
+#	define PM3_TC_TEX0_ALPHA		7
+#	define PM3_TC_I_TEX0_ALPHA		3
+#	define PM3_TC_OP_ARG		0	/* Arg1, Arg2 with SELECT_ARG2 */
+#	define PM3_TC_OP_ADD			1
+#	define PM3_TC_OP_MODULATE		4
+#	define PM3_TC_OP_LERP			5	/* Arg1 * (1 - I) + Arg2 * I */
+#define PM3_TEXTUREINDEXMODE0		0x667
+#define PM3_TEXTUREINDEXMODE1		0x668
+#	define PM3_TIM_ENABLE			(1 << 0)
+#	define PM3_TIM_WIDTH_SHIFT		1
+#	define PM3_TIM_HEIGHT_SHIFT		5
+#	define PM3_TIM_SWRAP_SHIFT		10	/* 0 clamp, 1 repeat, 2 mirror, 3 edge */
+#	define PM3_TIM_TWRAP_SHIFT		12
+#	define PM3_TIM_2D			(1 << 14)
+#	define PM3_TIM_MAG_LINEAR		(1 << 15)
+#	define PM3_TIM_MIN_SHIFT		16	/* GL filter order, NEAREST 0 */
+#	define PM3_TIM_LOD			(1 << 20)
+#	define PM3_TIM_DEFAULT21		(1 << 21)
+#	define PM3_TRM_ENABLE			(1 << 0)
+#	define PM3_TRM_WIDTH_SHIFT		1
+#	define PM3_TRM_HEIGHT_SHIFT		5
+#	define PM3_TRM_TEXELSIZE_SHIFT		9	/* 0 8, 1 16, 2 32 bit */
+#	define PM3_TRM_MAXLEVEL_SHIFT		17
+#define PM3_TEX_MAX_LEVELS		12	/* unit 0 level slots 0-11 */
+
 #endif
