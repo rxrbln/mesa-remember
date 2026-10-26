@@ -165,30 +165,12 @@ pm2_choose_format(struct gl_context *ctx, GLenum target,
    }
 }
 
-/*
- * Permedia 3: 32 bit color texels, the 16 bit 5551 and 4444 codes of the
- * Windows driver sample wrong colors (texture-packed-formats) and no 565
- * code is known
- */
+/* The Permedia 2 and 3 sample the same Mesa formats */
 static mesa_format
 pm2ChooseTextureFormat(struct gl_context *ctx, GLenum target,
                        GLint internalFormat, GLenum srcFormat, GLenum srcType)
 {
-   const mesa_format f = pm2_choose_format(ctx, target, internalFormat,
-                                           srcFormat, srcType);
-
-   if (PM2_CONTEXT(ctx)->pm3) {
-      switch (f) {
-      case MESA_FORMAT_B5G6R5_UNORM:
-         return MESA_FORMAT_B8G8R8X8_UNORM;
-      case MESA_FORMAT_B5G5R5A1_UNORM:
-      case MESA_FORMAT_B4G4R4A4_UNORM:
-         return MESA_FORMAT_B8G8R8A8_UNORM;
-      default:
-         break;
-      }
-   }
-   return f;
+   return pm2_choose_format(ctx, target, internalFormat, srcFormat, srcType);
 }
 
 /* Hardware layout of a Mesa format, GL_FALSE if the hardware can not sample it */

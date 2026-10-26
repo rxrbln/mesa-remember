@@ -206,7 +206,9 @@
 /* Permedia 3: the units above at the same tags unless listed here */
 #	define PM3_DELTA_DEPTH24		(2 << 2)	/* 0 15, 1 16, 3 31 bit (measured) */
 #	define PM3_LBF_DEPTH24			(1 << 0)	/* 0 16, 2 32, 3 15 bit (measured) */
-#	define PM3_LBF_STENCIL8			((8 << 2) | (24 << 6))	/* width, position */
+/* stencil width, position counted from bit 16 (Windows OpenGL driver) */
+#	define PM3_LBF_STENCIL8			((8 << 2) | ((24 - 16) << 6))
+#	define PM3_SM_WIDTH8			(8 << 15)	/* StencilMode stencil width */
 #	define PM3_LBWM_BYTEENABLES		(0xf << 24)	/* Windows driver */
 #define PM3_FBDESTREADMODE		0x5dc
 #	define PM3_FBDRM_READ			((1 << 0) | (1 << 8))	/* buffer 0 */
@@ -266,6 +268,7 @@
 #	define PM3_TEXFMT_A8			3
 #	define PM3_TEXFMT_L8A8			5
 #	define PM3_TEXFMT_5551			6
+#	define PM3_TEXFMT_565			7	/* measured, alpha 1 */
 #	define PM3_TEXFMT_4444			8
 #	define PM3_TEXFMT_X888			9
 #	define PM3_TEXFMT_8888			0xa

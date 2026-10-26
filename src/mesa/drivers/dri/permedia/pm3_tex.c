@@ -76,6 +76,11 @@ pm3_tex_format(pm2TexObj *t, mesa_format format)
       t->hw_format = PM3_TEXFMT_4444;
       t->cpp = 2;
       break;
+   case MESA_FORMAT_B5G6R5_UNORM:
+      t->hw_format = PM3_TEXFMT_565;
+      t->no_alpha = GL_TRUE;
+      t->cpp = 2;
+      break;
    case MESA_FORMAT_B8G8R8X8_UNORM:
       t->hw_format = PM3_TEXFMT_X888;
       t->no_alpha = GL_TRUE;

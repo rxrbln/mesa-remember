@@ -320,7 +320,7 @@ pm3_clear_depth_unit(pm2ContextPtr pm2, GLboolean depth, GLboolean stencil)
    p = pm2_out(p, PM2_DEPTHMODE, ds);
    p = pm2_out(p, PM2_STENCILDATA, (ctx->Stencil.Clear & 0xff) | (0xff << 8) |
                (stencil ? (ctx->Stencil.WriteMask[0] & 0xff) << 16 : 0));
-   p = pm2_out(p, PM2_STENCILMODE, 1 | (7 << PM2_SM_FUNC_SHIFT) |
+   p = pm2_out(p, PM2_STENCILMODE, 1 | PM3_SM_WIDTH8 | (7 << PM2_SM_FUNC_SHIFT) |
                ((stencil ? PM2_SOP_REPLACE : PM2_SOP_KEEP) << PM2_SM_DPPASS_SHIFT));
    p = pm3_out_rect(p, 0, 0, pm2->width, pm2->height, 0);
    pm2CommitRegs(pm2, p);

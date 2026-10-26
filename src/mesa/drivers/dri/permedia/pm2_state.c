@@ -395,9 +395,8 @@ pm3_update_lb(pm2ContextPtr pm2)
              ctx->Stencil.FailFunc[0] == GL_INCR_WRAP ||
              ctx->Stencil.FailFunc[0] == GL_DECR_WRAP));
 
-   /* needs hw test: 8 bit stencil fields as on the GLINT MX */
    if (stencil_test) {
-      pm2->hw.stencil_mode = 1 |
+      pm2->hw.stencil_mode = 1 | PM3_SM_WIDTH8 |
          (pm2_stencil_op(ctx->Stencil.ZPassFunc[0]) << PM2_SM_DPPASS_SHIFT) |
          (pm2_stencil_op(ctx->Stencil.ZFailFunc[0]) << PM2_SM_DPFAIL_SHIFT) |
          (pm2_stencil_op(ctx->Stencil.FailFunc[0]) << PM2_SM_SFAIL_SHIFT) |
@@ -407,7 +406,7 @@ pm3_update_lb(pm2ContextPtr pm2)
                              ((ctx->Stencil.WriteMask[0] & 0xff) << 16);
    } else if (drb->z24s8 && depth_writes) {
       /* depth writes keep the stencil byte through a keep test */
-      pm2->hw.stencil_mode = 1 | (7 << PM2_SM_FUNC_SHIFT);
+      pm2->hw.stencil_mode = 1 | PM3_SM_WIDTH8 | (7 << PM2_SM_FUNC_SHIFT);
    }
 
    pm2->hw.lb_read_mode = (depth_test || stencil_test) ? 1 : 0;
