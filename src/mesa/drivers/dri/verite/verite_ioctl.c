@@ -50,17 +50,81 @@
 #define VERITE_BATCH_VRAM_PERCENT	70
 
 /* Prints the packets of the batch, primitive packets as vertex rows */
+/* CPU uploads (textures, palettes) are invisible in the packet stream:
+ * dump the content of read-only buffers whenever it changed, so a replay
+ * can restore it before the submission.
+ */
+static void
+veriteDumpData( const struct verite_cmdbuf *cb )
+{
+   static struct { uint32_t handle; uint32_t hash; } *seen;
+   static unsigned nseen, capseen;
+   unsigned i, j, n;
+   static char *line;
+   static unsigned linesz;
+
+   for (i = 0; i < cb->nr_bos; i++) {
+      struct verite_bo *bo = cb->bos[i];
+      const uint32_t *w;
+      uint32_t hash = 2166136261u;
+      unsigned words = bo->size / 4, s;
+
+      if (cb->bo_list[i].flags != VERITE_SUBMIT_BO_READ)
+         continue;
+      w = verite_bo_map(bo);
+      if (!w)
+         continue;
+      for (j = 0; j < words; j++) {
+         hash ^= w[j];
+         hash *= 16777619u;
+      }
+      for (s = 0; s < nseen && seen[s].handle != bo->handle; s++)
+         ;
+      if (s < nseen && seen[s].hash == hash)
+         continue;
+      if (s == nseen) {
+         if (nseen == capseen) {
+            capseen = capseen ? 2 * capseen : 64;
+            seen = realloc(seen, capseen * sizeof(*seen));
+         }
+         seen[nseen++].handle = bo->handle;
+      }
+      seen[s].hash = hash;
+      if (linesz < 16 * 9 + 8) {
+         linesz = 16 * 9 + 8;
+         line = realloc(line, linesz);
+      }
+      fprintf(stderr, "data %u %llu\n", bo->handle, (unsigned long long) bo->size);
+      for (j = 0; j < words; j += 16) {
+         n = 0;
+         for (unsigned k = j; k < words && k < j + 16; k++)
+            n += snprintf(line + n, linesz - n, "%08x ", w[k]);
+         line[n - 1] = '\n';
+         line[n] = 0;
+         fputs(line, stderr);
+      }
+   }
+}
+
 static void
 veriteDumpCmds( const struct verite_cmdbuf *cb )
 {
-   unsigned i = 0, j;
+   /* one write per line so other output of the process can interleave only
+    * between lines; %.9g round-trips every float exactly
+    */
+   static char *line;
+   static unsigned linesz;
+   unsigned i = 0, j, n;
 
    while (i < cb->used) {
       const unsigned type = VERITE_PKT_TYPE(cb->buf[i]);
       const unsigned ndw = VERITE_PKT_NDW(cb->buf[i]);
       const uint32_t *p = cb->buf + i + 1;
 
-      fprintf(stderr, "pkt %u ndw %u:", type, ndw);
+      if (linesz < ndw * 9 + 256) {
+         linesz = ndw * 9 + 256;
+         line = realloc(line, linesz);
+      }
       if ((type == VERITE_PKT_TRIANGLES || type == VERITE_PKT_STRIP ||
            type == VERITE_PKT_FAN) && ndw &&
           p[0] >= 1 && p[0] <= VERITE_VTX_MAX_FMT) {
@@ -69,19 +133,20 @@ veriteDumpCmds( const struct verite_cmdbuf *cb )
          const unsigned vw = attr[VERITE_VTX_ATTR(p[0])] +
                              geom[VERITE_VTX_GEOM(p[0])];
 
-         fprintf(stderr, " fmt %u\n", p[0]);
+         fprintf(stderr, "pkt %u ndw %u: fmt %u\n", type, ndw, p[0]);
          for (j = 1; j + vw <= ndw; j += vw) {
             const float *f = (const float *) p + j;
 
-            fprintf(stderr, " ");
+            n = snprintf(line, linesz, " ");
             for (unsigned k = 0; k < vw; k++)
-               fprintf(stderr, " %g", f[k]);
-            fprintf(stderr, "\n");
+               n += snprintf(line + n, linesz - n, " %.9g", f[k]);
+            fprintf(stderr, "%s\n", line);
          }
       } else {
+         n = snprintf(line, linesz, "pkt %u ndw %u:", type, ndw);
          for (j = 0; j < ndw; j++)
-            fprintf(stderr, " %08x", p[j]);
-         fprintf(stderr, "\n");
+            n += snprintf(line + n, linesz - n, " %08x", p[j]);
+         fprintf(stderr, "%s\n", line);
       }
       i += 1 + ndw;
    }
@@ -101,8 +166,20 @@ veriteSubmit( veriteContextPtr vmesa )
    if (VERITE_DEBUG & DEBUG_VERBOSE_IOCTL)
       fprintf(stderr, "%s: %u dwords, %u bos\n", __func__,
               vmesa->cmdbuf.used, vmesa->cmdbuf.nr_bos);
-   if (VERITE_DEBUG & DEBUG_DUMP_CMDS)
+   if (VERITE_DEBUG & DEBUG_DUMP_CMDS) {
+      unsigned i;
+
+      /* replayable submit header: buffers by identity and size, not index */
+      fprintf(stderr, "veriteSubmit: %u dwords, %u bos\n",
+              vmesa->cmdbuf.used, vmesa->cmdbuf.nr_bos);
+      for (i = 0; i < vmesa->cmdbuf.nr_bos; i++)
+         fprintf(stderr, "bo %u handle %u size %llu flags %u\n", i,
+                 vmesa->cmdbuf.bos[i]->handle,
+                 (unsigned long long) vmesa->cmdbuf.bos[i]->size,
+                 vmesa->cmdbuf.bo_list[i].flags);
+      veriteDumpData(&vmesa->cmdbuf);
       veriteDumpCmds(&vmesa->cmdbuf);
+   }
 
    verite_cmdbuf_submit(&vmesa->cmdbuf, vmesa->veriteScreen->driScreen->fd);
 
