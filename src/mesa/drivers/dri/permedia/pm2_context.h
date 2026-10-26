@@ -91,7 +91,10 @@
 #define PM2_V_S		9
 #define PM2_V_T		10
 #define PM2_V_Q		11
-#define PM2_V_SIZE	12
+#define PM2_V_S1	12	/* Permedia 3 texture unit 1 */
+#define PM2_V_T1	13
+#define PM2_V_Q1	14
+#define PM2_V_SIZE	15
 
 /* Window system buffers have the origin at the top left corner, the
  * offsets move GL pixel centers to the Delta sample points.
@@ -207,6 +210,9 @@ struct pm2_hw_state {
    GLuint texture_index_mode;	/* Permedia 3: TextureIndexMode0 */
    GLuint texture_lod_bias;	/* Permedia 3: TextureLODBiasS/T */
    GLuint texture_lod_range;	/* Permedia 3: LodRange0/1 */
+   GLuint texture_index_mode1;	/* Permedia 3: TextureIndexMode1 */
+   GLuint texture_color_mode1;	/* Permedia 3: composite color mode 1 */
+   GLuint texture_alpha_mode1;	/* Permedia 3: composite alpha mode 1 */
    GLuint texture_app_mode;	/* Permedia 3: TextureApplicationMode, 0 composite */
    GLuint texture_env_color;	/* Permedia 3 */
    GLuint texture_data_format;	/* Permedia 3: TextureFilterMode */
@@ -264,6 +270,18 @@ struct pm2_context {
    GLuint cull;			/* 1 back, 2 front faces */
    GLboolean front_ccw;
    GLboolean alpha_varies;	/* varying alpha changes the result */
+
+   /* Permedia 3 texture unit 1, with unit 0 (GL units 0 and 1) */
+   pm2TexObj *tex1;
+   GLboolean tex1_enabled;
+   GLboolean tex1_has_q;
+   GLboolean tex1_repeat_s, tex1_repeat_t;
+   GLfloat tex1_off_s, tex1_off_t;
+   GLboolean tex_lod_tri;	/* LOD per triangle in LOD/LOD1, both units mipmap filtered */
+   GLuint tex1_levels;		/* levels in slots 12-15 */
+   GLfloat tex1_level0_w, tex1_level0_h;
+   GLfloat tex1_lod_bias;
+   GLboolean tex_mipmap1;
 
    /* bound texture */
    pm2TexObj *tex;
@@ -360,6 +378,8 @@ GLfloat pm2LineLod(pm2ContextPtr pm2, const pm2Vertex *v0,
 GLboolean pm3_tex_format(pm2TexObj *t, mesa_format format);
 GLboolean pm3UpdateTexture(pm2ContextPtr pm2, pm2TexObj *t);
 void pm3EmitTexture(pm2ContextPtr pm2);
+GLboolean pm2_tex_validate(pm2ContextPtr pm2, pm2TexObj *t);
+GLboolean pm3UpdateTextures(pm2ContextPtr pm2);
 
 				/* pm2_span.c */
 struct pm2_renderbuffer *pm2_create_renderbuffer(mesa_format format,

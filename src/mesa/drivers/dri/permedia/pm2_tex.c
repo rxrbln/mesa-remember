@@ -557,6 +557,9 @@ pm2UpdateTexture(pm2ContextPtr pm2)
    FALLBACK(pm2, PM2_FALLBACK_TEXENV, GL_FALSE);
    FALLBACK(pm2, PM2_FALLBACK_TEXLOD, GL_FALSE);
 
+   if (pm2->pm3)
+      return pm3UpdateTextures(pm2);
+
    if (!tObj || !(ctx->Texture._EnabledCoordUnits & 1)) {
       pm2->tex = NULL;
       return GL_TRUE;
@@ -569,15 +572,6 @@ pm2UpdateTexture(pm2ContextPtr pm2)
       t->hw_ok = pm2_tex_layout(ctx, t) && pm2_tex_upload(pm2, t);
    if (!t->hw_ok)
       return GL_FALSE;
-
-   if (pm2->pm3) {
-      if (!pm3UpdateTexture(pm2, t))
-         return GL_FALSE;
-      if (t->bo != old_bo || pm2->tex_want_level != pm2->tex_level ||
-          pm2->tex_want_bilinear != pm2->tex_bilinear)
-         pm2->dirty |= PM2_UPLOAD_TEX;
-      return GL_TRUE;
-   }
 
    if (!pm2_tex_env(ctx, t, &tcm)) {
       FALLBACK(pm2, PM2_FALLBACK_TEXENV, GL_TRUE);
@@ -635,6 +629,15 @@ pm2UpdateTexture(pm2ContextPtr pm2)
        pm2->tex_want_bilinear != pm2->tex_bilinear)
       pm2->dirty |= PM2_UPLOAD_TEX;
    return GL_TRUE;
+}
+
+/* Lay out and upload a texture whose images changed, GL_FALSE if swrast samples it */
+GLboolean
+pm2_tex_validate(pm2ContextPtr pm2, pm2TexObj *t)
+{
+   if (t->dirty || !t->bo)
+      t->hw_ok = pm2_tex_layout(&pm2->glCtx, t) && pm2_tex_upload(pm2, t);
+   return t->hw_ok;
 }
 
 /* TEXTURE packet of the level and filter the next primitive needs */

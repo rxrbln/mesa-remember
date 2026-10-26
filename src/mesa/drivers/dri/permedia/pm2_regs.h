@@ -310,13 +310,21 @@
 #	define PM3_TC_FRAG_ALPHA		3
 #	define PM3_TC_TEX0_COLOR		6
 #	define PM3_TC_TEX0_ALPHA		7
+#	define PM3_TC_TEX1_COLOR		8
+#	define PM3_TC_TEX1_ALPHA		9
 #	define PM3_TC_I_TEX0_ALPHA		3
+#	define PM3_TC_I_TEX1_ALPHA		4
 #	define PM3_TC_OP_ARG		0	/* Arg1, Arg2 with SELECT_ARG2 */
 #	define PM3_TC_OP_ADD			1
 #	define PM3_TC_OP_MODULATE		4
 #	define PM3_TC_OP_LERP			5	/* Arg1 * (1 - I) + Arg2 * I */
 #define PM3_TEXTUREINDEXMODE0		0x667
 #define PM3_TEXTUREINDEXMODE1		0x668
+#define PM3_LOD				0x07a	/* per triangle LOD of unit 0, 8 fraction bits */
+#define PM3_LOD1			0x089	/* of unit 1 */
+#	define PM3_DELTA_TEXTURE1		(1 << 26)	/* S1, T1, Q1 in V0-V2 Fixed */
+#	define PM3_VS_S1			(-0x30)	/* 0x200 group of the 0x230 store */
+#define PM3_TEX1_SLOT			12	/* unit 1 levels in slots 12-15 */
 #	define PM3_TIM_ENABLE			(1 << 0)
 #	define PM3_TIM_WIDTH_SHIFT		1
 #	define PM3_TIM_HEIGHT_SHIFT		5
@@ -331,6 +339,7 @@
 #	define PM3_TRM_WIDTH_SHIFT		1
 #	define PM3_TRM_HEIGHT_SHIFT		5
 #	define PM3_TRM_TEXELSIZE_SHIFT		9	/* 0 8, 1 16, 2 32 bit */
+#	define PM3_TRM_BASELEVEL_SHIFT		13
 #	define PM3_TRM_MAXLEVEL_SHIFT		17
 #define PM3_TEX_MAX_LEVELS		12	/* unit 0 level slots 0-11 */
 #define PM3_TMW_PATCH2			(3 << 13)	/* TextureMapWidth 2x2 texel patches */

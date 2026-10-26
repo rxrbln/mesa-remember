@@ -153,10 +153,11 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
    /* one texture unit, 2048 texels per side, 3D textures by swrast */
    ctx->Const.MaxTextureSize = 2048;
    ctx->Const.Max3DTextureLevels = 9;
-   ctx->Const.MaxTextureUnits = 1;
-   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 1;
-   ctx->Const.MaxTextureCoordUnits = 1;
-   ctx->Const.MaxCombinedTextureImageUnits = 1;
+   /* Permedia 3: two texture units */
+   ctx->Const.MaxTextureUnits = pm2->pm3 ? 2 : 1;
+   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = ctx->Const.MaxTextureUnits;
+   ctx->Const.MaxTextureCoordUnits = ctx->Const.MaxTextureUnits;
+   ctx->Const.MaxCombinedTextureImageUnits = ctx->Const.MaxTextureUnits;
    ctx->Const.StripTextureBorder = GL_TRUE;
 
    /* aliased points and wide lines are quads, antialiasing is swrast */

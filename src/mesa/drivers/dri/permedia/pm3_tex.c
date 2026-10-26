@@ -111,19 +111,25 @@ pm3_tc(GLuint arg1, GLuint arg2, GLuint i, GLuint op, GLboolean arg2_only)
  * table 3.22 with ADD), GL_FALSE where software has to do it
  */
 static GLboolean
-pm3_tex_env(const struct gl_context *ctx, const pm2TexObj *t, GLuint *color,
-            GLuint *alpha)
+pm3_tex_env(const struct gl_context *ctx, GLuint unit, const pm2TexObj *t,
+            GLuint *color, GLuint *alpha)
 {
    const GLenum base = t->base_format;
    const GLboolean no_tex_alpha = base == GL_RGB || base == GL_LUMINANCE;
-   const GLuint cf = pm3_tc(PM3_TC_FRAG_COLOR, PM3_TC_TEX0_COLOR, 0, PM3_TC_OP_ARG, GL_FALSE);
-   const GLuint af = pm3_tc(PM3_TC_FRAG_ALPHA, PM3_TC_TEX0_ALPHA, 0, PM3_TC_OP_ARG, GL_FALSE);
-   const GLuint ct = pm3_tc(PM3_TC_FRAG_COLOR, PM3_TC_TEX0_COLOR, 0, PM3_TC_OP_ARG, GL_TRUE);
-   const GLuint at = pm3_tc(PM3_TC_FRAG_ALPHA, PM3_TC_TEX0_ALPHA, 0, PM3_TC_OP_ARG, GL_TRUE);
-   const GLuint cmul = pm3_tc(PM3_TC_FRAG_COLOR, PM3_TC_TEX0_COLOR, 0, PM3_TC_OP_MODULATE, GL_FALSE);
-   const GLuint amul = pm3_tc(PM3_TC_FRAG_ALPHA, PM3_TC_TEX0_ALPHA, 0, PM3_TC_OP_MODULATE, GL_FALSE);
+   /* stage 0: fragment and texture 0, stage 1: previous stage and texture 1 */
+   const GLuint pc = unit ? PM3_TC_PREV_COLOR : PM3_TC_FRAG_COLOR;
+   const GLuint pa = unit ? PM3_TC_PREV_ALPHA : PM3_TC_FRAG_ALPHA;
+   const GLuint tc = unit ? PM3_TC_TEX1_COLOR : PM3_TC_TEX0_COLOR;
+   const GLuint ta = unit ? PM3_TC_TEX1_ALPHA : PM3_TC_TEX0_ALPHA;
+   const GLuint ti = unit ? PM3_TC_I_TEX1_ALPHA : PM3_TC_I_TEX0_ALPHA;
+   const GLuint cf = pm3_tc(pc, tc, 0, PM3_TC_OP_ARG, GL_FALSE);
+   const GLuint af = pm3_tc(pa, ta, 0, PM3_TC_OP_ARG, GL_FALSE);
+   const GLuint ct = pm3_tc(pc, tc, 0, PM3_TC_OP_ARG, GL_TRUE);
+   const GLuint at = pm3_tc(pa, ta, 0, PM3_TC_OP_ARG, GL_TRUE);
+   const GLuint cmul = pm3_tc(pc, tc, 0, PM3_TC_OP_MODULATE, GL_FALSE);
+   const GLuint amul = pm3_tc(pa, ta, 0, PM3_TC_OP_MODULATE, GL_FALSE);
 
-   switch (ctx->Texture.FixedFuncUnit[0].EnvMode) {
+   switch (ctx->Texture.FixedFuncUnit[unit].EnvMode) {
    case GL_MODULATE:
       *color = base == GL_ALPHA ? cf : cmul;
       *alpha = no_tex_alpha ? af : amul;
@@ -134,16 +140,13 @@ pm3_tex_env(const struct gl_context *ctx, const pm2TexObj *t, GLuint *color,
       return GL_TRUE;
    case GL_DECAL:
       /* undefined for the other base formats, those blend like RGBA */
-      *color = no_tex_alpha ? ct :
-               pm3_tc(PM3_TC_FRAG_COLOR, PM3_TC_TEX0_COLOR, PM3_TC_I_TEX0_ALPHA,
-                      PM3_TC_OP_LERP, GL_FALSE);
+      *color = no_tex_alpha ? ct : pm3_tc(pc, tc, ti, PM3_TC_OP_LERP, GL_FALSE);
       *alpha = af;
       return GL_TRUE;
    case GL_ADD:
-      *color = base == GL_ALPHA ? cf :
-               pm3_tc(PM3_TC_FRAG_COLOR, PM3_TC_TEX0_COLOR, 0, PM3_TC_OP_ADD, GL_FALSE);
+      *color = base == GL_ALPHA ? cf : pm3_tc(pc, tc, 0, PM3_TC_OP_ADD, GL_FALSE);
       if (base == GL_INTENSITY)
-         *alpha = pm3_tc(PM3_TC_FRAG_ALPHA, PM3_TC_TEX0_ALPHA, 0, PM3_TC_OP_ADD, GL_FALSE);
+         *alpha = pm3_tc(pa, ta, 0, PM3_TC_OP_ADD, GL_FALSE);
       else
          *alpha = no_tex_alpha ? af : amul;
       return GL_TRUE;
@@ -233,7 +236,7 @@ pm3UpdateTexture(pm2ContextPtr pm2, pm2TexObj *t)
       CLAMPED_FLOAT_TO_UBYTE(b[3], c[3]);
       pm2->hw.texture_env_color = ((GLuint) b[3] << 24) | ((GLuint) b[2] << 16) |
                                   ((GLuint) b[1] << 8) | b[0];
-   } else if (!pm3_tex_env(ctx, t, &color, &alpha)) {
+   } else if (!pm3_tex_env(ctx, 0, t, &color, &alpha)) {
       FALLBACK(pm2, PM2_FALLBACK_TEXENV, GL_TRUE);
       return GL_TRUE;
    }
@@ -288,6 +291,118 @@ pm3UpdateTexture(pm2ContextPtr pm2, pm2TexObj *t)
    return GL_TRUE;
 }
 
+/* Texture unit 1 of a two texture setup (Windows driver dual texture sequence) */
+static GLboolean
+pm3_update_unit1(pm2ContextPtr pm2, pm2TexObj *t)
+{
+   struct gl_context *ctx = &pm2->glCtx;
+   const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, 1);
+   GLuint min = pm3_tex_min_filter(samp->Attrib.MinFilter);
+   const GLuint sw = pm3_tex_wrap(samp->Attrib.WrapS);
+   const GLuint tw = pm3_tex_wrap(samp->Attrib.WrapT);
+   GLuint color, alpha;
+
+   if (ctx->Texture.FixedFuncUnit[1].EnvMode == GL_BLEND ||
+       !pm3_tex_env(ctx, 1, t, &color, &alpha)) {
+      FALLBACK(pm2, PM2_FALLBACK_TEXENV, GL_TRUE);
+      return GL_TRUE;
+   }
+
+   pm2->tex1 = t;
+   pm2->tex1_enabled = GL_TRUE;
+   pm2->tex1_levels = MIN2(t->num_levels, 16 - PM3_TEX1_SLOT);
+   if (min >= 2 && pm2->tex1_levels == 1)
+      min = (min - 2) >> 1;
+   if (min == 3 || min == 5)
+      min--;			/* trilinear needs both read units */
+   pm2->tex_mipmap1 = min >= 2;
+   pm2->tex1_repeat_s = samp->Attrib.WrapS == GL_REPEAT;
+   pm2->tex1_repeat_t = samp->Attrib.WrapT == GL_REPEAT;
+   pm2->tex1_level0_w = 1u << t->level[0].width_log2;
+   pm2->tex1_level0_h = 1u << t->level[0].height_log2;
+   pm2->tex1_lod_bias = samp->Attrib.LodBias + ctx->Texture.Unit[1].LodBias;
+
+   pm2->hw.texture_index_mode1 = PM3_TIM_ENABLE |
+      (t->level[0].width_log2 << PM3_TIM_WIDTH_SHIFT) |
+      (t->level[0].height_log2 << PM3_TIM_HEIGHT_SHIFT) |
+      (sw << PM3_TIM_SWRAP_SHIFT) | (tw << PM3_TIM_TWRAP_SHIFT) |
+      (t->base.Target != GL_TEXTURE_1D ? PM3_TIM_2D : 0) |
+      (samp->Attrib.MagFilter == GL_LINEAR ? PM3_TIM_MAG_LINEAR : 0) |
+      (min << PM3_TIM_MIN_SHIFT) | (min >= 2 ? PM3_TIM_LOD : 0) |
+      PM3_TIM_DEFAULT21;
+   pm2->hw.texture_color_mode1 = color;
+   pm2->hw.texture_alpha_mode1 = alpha;
+   pm2->hw.texture_data_format = (pm2->hw.texture_data_format &
+                                  ~(0xf << PM3_TFM_FORMAT1_SHIFT)) |
+                                 (t->hw_format << PM3_TFM_FORMAT1_SHIFT);
+   pm2->hw.texture_address_mode = (pm2->hw.texture_address_mode &
+                                   ~((3 << PM3_TCM_UNIT1_SWRAP_SHIFT) |
+                                     (3 << PM3_TCM_UNIT1_TWRAP_SHIFT))) |
+                                  ((sw == 3 ? 0 : sw) << PM3_TCM_UNIT1_SWRAP_SHIFT) |
+                                  ((tw == 3 ? 0 : tw) << PM3_TCM_UNIT1_TWRAP_SHIFT);
+   return GL_TRUE;
+}
+
+/*
+ * The textures of GL units 0 and 1 on the two hardware units.  With both
+ * the hardware takes one level of detail per triangle and unit (LOD,
+ * LOD1, as the Windows driver does), trilinear filters sample the nearest
+ * level.  Unit 1 alone is rasterized by swrast.
+ */
+GLboolean
+pm3UpdateTextures(pm2ContextPtr pm2)
+{
+   struct gl_context *ctx = &pm2->glCtx;
+   const GLbitfield units = ctx->Texture._EnabledCoordUnits;
+   const struct pm2_bo *old0 = pm2->tex ? pm2->tex->bo : NULL;
+   const struct pm2_bo *old1 = pm2->tex1_enabled && pm2->tex1 ? pm2->tex1->bo : NULL;
+   const GLboolean was1 = pm2->tex1_enabled;
+   pm2TexObj *t0, *t1;
+
+   pm2->tex1_enabled = GL_FALSE;
+   pm2->tex_lod_tri = GL_FALSE;
+   pm2->tex1_repeat_s = pm2->tex1_repeat_t = GL_FALSE;
+   pm2->hw.texture_index_mode1 = 0;
+   pm2->hw.texture_color_mode1 = 0;
+   pm2->hw.texture_alpha_mode1 = 0;
+
+   if (!(units & 1)) {
+      pm2->tex = NULL;
+      if (was1)
+         pm2->dirty |= PM2_UPLOAD_TEX;
+      return !(units & 2);
+   }
+
+   t0 = pm2_texture(ctx->Texture.Unit[0]._Current);
+   pm2->tex = t0;
+   if (!pm2_tex_validate(pm2, t0) || !pm3UpdateTexture(pm2, t0))
+      return GL_FALSE;
+
+   if (units & 2) {
+      t1 = pm2_texture(ctx->Texture.Unit[1]._Current);
+      if (pm2->hw.texture_app_mode || !pm2_tex_validate(pm2, t1))
+         return GL_FALSE;
+      if (!pm3_update_unit1(pm2, t1))
+         return GL_FALSE;
+      if (pm2->tex1_enabled) {
+         GLuint min0 = (pm2->hw.texture_index_mode >> PM3_TIM_MIN_SHIFT) & 7;
+
+         if (min0 == 3 || min0 == 5)
+            min0--;
+         pm2->hw.texture_index_mode = (pm2->hw.texture_index_mode &
+                                       ~(7 << PM3_TIM_MIN_SHIFT)) |
+                                      (min0 << PM3_TIM_MIN_SHIFT);
+         pm2->hw.texture_address_mode &= ~PM3_TCM_LOD;
+         pm2->tex_lod_tri = pm2->tex_mipmap || pm2->tex_mipmap1;
+      }
+   }
+
+   if (t0->bo != old0 || was1 != pm2->tex1_enabled ||
+       (pm2->tex1_enabled && pm2->tex1->bo != old1) || pm2->tex_level < 0)
+      pm2->dirty |= PM2_UPLOAD_TEX;
+   return GL_TRUE;
+}
+
 /*
  * PM3_TEXTURE packet of the bound texture, then the unit registers that
  * the kernel checks against it
@@ -334,14 +449,33 @@ pm3EmitTexture(pm2ContextPtr pm2)
    memset(pkt, 0, sizeof(*pkt));
    pkt->unit = 1;
    pkt->bo = GLINT_NO_BO;
-   pkt->flags = on && pm2->tex_mipmap ? GLINT_PM3_TEXTURE_SHARE : 0;
+   if (on && pm2->tex1_enabled && pm2->tex1 && pm2->tex1->bo) {
+      pm2TexObj *t1 = pm2->tex1;
+      const int b1 = pm2_cmdbuf_add_bo(&pm2->cmdbuf, t1->bo, GLINT_SUBMIT_BO_READ);
+
+      if (b1 >= 0) {
+         pkt->bo = b1;
+         pkt->read_mode = PM3_TRM_ENABLE |
+                          (t1->level[0].width_log2 << PM3_TRM_WIDTH_SHIFT) |
+                          (t1->level[0].height_log2 << PM3_TRM_HEIGHT_SHIFT) |
+                          (t1->texel_size << PM3_TRM_TEXELSIZE_SHIFT) |
+                          (PM3_TEX1_SLOT << PM3_TRM_BASELEVEL_SHIFT) |
+                          ((PM3_TEX1_SLOT + pm2->tex1_levels - 1) << PM3_TRM_MAXLEVEL_SHIFT);
+         for (i = 0; i < pm2->tex1_levels; i++) {
+            pkt->offset[PM3_TEX1_SLOT + i] = t1->level[i].offset;
+            pkt->map_width[PM3_TEX1_SLOT + i] = t1->level[i].pitch | PM3_TMW_PATCH2;
+         }
+      }
+   } else if (on && pm2->tex_mipmap) {
+      pkt->flags = GLINT_PM3_TEXTURE_SHARE;
+   }
 
    p = pm2_cmdbuf_regs_begin(&pm2->cmdbuf, 2 * 15);
    if (!p)
       return;
    p = pm2_out(p, PM3_TEXTURECOORDMODE, on ? hw->texture_address_mode : 0);
    p = pm2_out(p, PM3_TEXTUREINDEXMODE0, on ? hw->texture_index_mode : 0);
-   p = pm2_out(p, PM3_TEXTUREINDEXMODE1, 0);
+   p = pm2_out(p, PM3_TEXTUREINDEXMODE1, on ? hw->texture_index_mode1 : 0);
    p = pm2_out(p, PM3_TEXTUREFILTERMODE, on ? hw->texture_data_format : 0);
    p = pm2_out(p, PM3_TEXTURELODBIASS, hw->texture_lod_bias);
    p = pm2_out(p, PM3_TEXTURELODBIAST, hw->texture_lod_bias);
@@ -351,9 +485,11 @@ pm3EmitTexture(pm2ContextPtr pm2)
    p = pm2_out(p, PM3_TEXTURECOMPOSITEMODE, on && !hw->texture_app_mode ? 1 : 0);
    p = pm2_out(p, PM3_TEXTURECOMPOSITECOLORMODE0, hw->texture_color_mode);
    p = pm2_out(p, PM3_TEXTURECOMPOSITEALPHAMODE0, hw->texture_alpha_mode);
-   p = pm2_out(p, PM3_TEXTURECOMPOSITECOLORMODE1,
+   p = pm2_out(p, PM3_TEXTURECOMPOSITECOLORMODE1, pm2->tex1_enabled ?
+               hw->texture_color_mode1 :
                pm3_tc(PM3_TC_PREV_COLOR, 0, 0, PM3_TC_OP_ARG, GL_FALSE));
-   p = pm2_out(p, PM3_TEXTURECOMPOSITEALPHAMODE1,
+   p = pm2_out(p, PM3_TEXTURECOMPOSITEALPHAMODE1, pm2->tex1_enabled ?
+               hw->texture_alpha_mode1 :
                pm3_tc(PM3_TC_PREV_ALPHA, 0, 0, PM3_TC_OP_ARG, GL_FALSE));
    p = pm2_out(p, PM3_TEXTUREAPPLICATIONMODE, !on ? 0 :
                hw->texture_app_mode ? hw->texture_app_mode : PM3_TAM_COMPOSITE);

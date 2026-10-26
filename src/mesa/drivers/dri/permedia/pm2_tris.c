@@ -74,7 +74,7 @@ static const GLuint pm2_vertex_store[3] = {
 };
 
 /* Dwords of one vertex: color, fog, x, y, z and s, t, q */
-#define PM2_VERTEX_DWORDS	(1 + 8 + 1 + 3)
+#define PM2_VERTEX_DWORDS	(1 + 8 + 1 + 3 + 1 + 3)	/* unit 1 on the Permedia 3 */
 
 
 /* ================================================================
@@ -168,6 +168,16 @@ pm2_emit_vertex(const pm2ContextPtr pm2, uint32_t *p, GLuint store,
       *p++ = GLINT_CMD_INCREMENT(store + PM2_VS_S, 3);
       *p++ = fui((f[PM2_V_S] * pm2->tex_scale_s - pm2->tex_off_s * q) * w * unit);
       *p++ = fui((f[PM2_V_T] * pm2->tex_scale_t - pm2->tex_off_t * q) * w * unit);
+      *p++ = fui(q * w);
+   }
+   /* Permedia 3 unit 1: s1/w, t1/w, q1/w in the Fixed store of the vertex */
+   if (pm2->tex1_enabled) {
+      const GLfloat w = f[PM2_V_W];
+      const GLfloat q = pm2->tex1_has_q ? f[PM2_V_Q1] : 1.0f;
+
+      *p++ = GLINT_CMD_INCREMENT(store + PM3_VS_S1, 3);
+      *p++ = fui((f[PM2_V_S1] - pm2->tex1_off_s * q) * w);
+      *p++ = fui((f[PM2_V_T1] - pm2->tex1_off_t * q) * w);
       *p++ = fui(q * w);
    }
    return p;
@@ -306,7 +316,8 @@ pm2_repeat_offset(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
    GLfloat off_s = 0.0f, off_t = 0.0f;
    GLuint i;
 
-   if (!(pm2->tex_repeat_s || pm2->tex_repeat_t))
+   if (!(pm2->tex_repeat_s || pm2->tex_repeat_t || pm2->tex1_repeat_s ||
+         pm2->tex1_repeat_t))
       return;
 
    for (i = 0; i < n; i++) {
@@ -334,6 +345,64 @@ pm2_repeat_offset(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
       pm2->tex_off_t = off_t;
       pm2->slot_gen++;
    }
+
+   /* Permedia 3 unit 1, in map units */
+   if (pm2->tex1_enabled) {
+      off_s = off_t = 0.0f;
+      for (i = 0; i < n; i++) {
+         const GLfloat q = pm2->tex1_has_q && v[i]->f[PM2_V_Q1] != 0.0f ?
+                           v[i]->f[PM2_V_Q1] : 1.0f;
+         const GLfloat s = v[i]->f[PM2_V_S1] / q;
+         const GLfloat t = v[i]->f[PM2_V_T1] / q;
+
+         smin = i ? MIN2(smin, s) : s;
+         smax = i ? MAX2(smax, s) : s;
+         tmin = i ? MIN2(tmin, t) : t;
+         tmax = i ? MAX2(tmax, t) : t;
+      }
+      if (pm2->tex1_repeat_s && (smin < -range || smax > range))
+         off_s = floorf(smin);
+      if (pm2->tex1_repeat_t && (tmin < -range || tmax > range))
+         off_t = floorf(tmin);
+      if (off_s != pm2->tex1_off_s || off_t != pm2->tex1_off_t) {
+         pm2->tex1_off_s = off_s;
+         pm2->tex1_off_t = off_t;
+         pm2->slot_gen++;
+      }
+   }
+}
+
+/*
+ * Permedia 3 level of detail of a triangle for one unit (s, t at float
+ * index c, c + 1, q at c + 2), the nearest level in 8.8 fixed point as
+ * the Windows driver sends it with two textures
+ */
+static GLuint
+pm3_tri_lod(const pm2ContextRec *pm2, pm2Vertex **v, GLuint c, GLboolean has_q,
+            GLfloat w0, GLfloat h0, GLfloat bias, GLuint levels)
+{
+   GLfloat st[3][2], r = -1.0f, lod;
+   GLuint i;
+
+   for (i = 0; i < 3; i++) {
+      const GLfloat q = has_q && v[i]->f[c + 2] != 0.0f ? v[i]->f[c + 2] : 1.0f;
+
+      st[i][0] = v[i]->f[c] / q * w0;
+      st[i][1] = v[i]->f[c + 1] / q * h0;
+   }
+   for (i = 0; i < 3; i++) {
+      const GLuint j = (i + 1) % 3;
+      const GLfloat dx = v[j]->f[PM2_V_X] - v[i]->f[PM2_V_X];
+      const GLfloat dy = v[j]->f[PM2_V_Y] - v[i]->f[PM2_V_Y];
+      const GLfloat ds = st[j][0] - st[i][0], dt = st[j][1] - st[i][1];
+      const GLfloat len2 = dx * dx + dy * dy;
+
+      if (len2 > 1e-6f)
+         r = MAX2(r, (ds * ds + dt * dt) / len2);
+   }
+   lod = r > 0.0f ? 0.5f * log2f(r) + bias : 0.0f;
+   lod = CLAMP(floorf(lod + 0.5f), 0.0f, (GLfloat) (levels - 1));
+   return (GLuint) lod << 8;
 }
 
 static void
@@ -348,10 +417,18 @@ pm2_hw_tri_emit(pm2ContextPtr pm2, pm2Vertex **v)
       pm2_repeat_offset(pm2, v, 3);
    }
 
-   p = pm2AllocRegs(pm2, 3 * PM2_VERTEX_DWORDS + 2);
+   p = pm2AllocRegs(pm2, 3 * PM2_VERTEX_DWORDS + 2 + 4);
    if (!p)
       return;
    p = pm2_load_vertices(pm2, p, v, 3);
+   if (pm2->tex_lod_tri) {
+      p = pm2_out(p, PM3_LOD, pm3_tri_lod(pm2, v, PM2_V_S, pm2->tex_has_q,
+                                          pm2->tex_level0_w, pm2->tex_level0_h,
+                                          pm2->tex_lod_bias, pm2->tex->num_levels));
+      p = pm2_out(p, PM3_LOD1, pm3_tri_lod(pm2, v, PM2_V_S1, pm2->tex1_has_q,
+                                           pm2->tex1_level0_w, pm2->tex1_level0_h,
+                                           pm2->tex1_lod_bias, pm2->tex1_levels));
+   }
    p = pm2_out(p, PM2_DRAWTRIANGLE, pm2->draw_cmd);
    pm2CommitRegs(pm2, p);
 }
@@ -383,7 +460,7 @@ pm3_midpoint(const pm2ContextRec *pm2, pm2Vertex *m, const pm2Vertex *a,
       m->f[i] = 0.5f * (a->f[i] + b->f[i]);
    /* window x, y, z and colors are linear on the screen, s, t, q in 1/w */
    if (m->f[PM2_V_W] != 0.0f)
-      for (i = PM2_V_S; i <= PM2_V_Q; i++)
+      for (i = PM2_V_S; i <= PM2_V_Q1; i++)
          m->f[i] = 0.5f * (a->f[i] * a->f[PM2_V_W] + b->f[i] * b->f[PM2_V_W]) /
                    m->f[PM2_V_W];
 }
@@ -404,6 +481,23 @@ pm3_split_tri(pm2ContextPtr pm2, pm2Vertex **v, GLuint depth)
       smax = i ? MAX2(smax, s) : s;
       tmin = i ? MIN2(tmin, tc) : tc;
       tmax = i ? MAX2(tmax, tc) : tc;
+   }
+   if (pm2->tex1_enabled) {
+      GLfloat s1min = 0, s1max = 0, t1min = 0, t1max = 0;
+
+      for (i = 0; i < 3; i++) {
+         const GLfloat q = pm2->tex1_has_q && v[i]->f[PM2_V_Q1] != 0.0f ?
+                           v[i]->f[PM2_V_Q1] : 1.0f;
+         const GLfloat s1 = v[i]->f[PM2_V_S1] / q, t1 = v[i]->f[PM2_V_T1] / q;
+
+         s1min = i ? MIN2(s1min, s1) : s1;
+         s1max = i ? MAX2(s1max, s1) : s1;
+         t1min = i ? MIN2(t1min, t1) : t1;
+         t1max = i ? MAX2(t1max, t1) : t1;
+      }
+      smax = MAX2(smax - smin, s1max - s1min);
+      tmax = MAX2(tmax - tmin, t1max - t1min);
+      smin = tmin = 0.0f;
    }
    if ((smax - smin <= PM3_COORD_SPAN && tmax - tmin <= PM3_COORD_SPAN) || !depth)
       return GL_FALSE;
@@ -459,7 +553,8 @@ pm2_hw_tri(pm2ContextPtr pm2, pm2Vertex *v0, pm2Vertex *v1, pm2Vertex *v2)
    }
    pm2SwFinish(pm2);
 
-   if (pm2->pm3 && pm2->tex_enabled && pm3_split_tri(pm2, v, PM3_SPLIT_DEPTH))
+   if (pm2->pm3 && (pm2->tex_enabled || pm2->tex1_enabled) &&
+       pm3_split_tri(pm2, v, PM3_SPLIT_DEPTH))
       return;
    pm2_hw_tri_emit(pm2, v);
 }
@@ -1064,6 +1159,8 @@ do {									\
 #define PM2_SETUP_FOG	0x1
 #define PM2_SETUP_TEX	0x2
 #define PM2_SETUP_TEXQ	0x4
+#define PM2_SETUP_TEX1	0x8
+#define PM2_SETUP_TEX1Q	0x10
 
 /* Fixed layout of PM2_V_SIZE floats, absent attributes are padding */
 static void
@@ -1081,6 +1178,11 @@ pm2ChooseVertexFormat(struct gl_context *ctx)
       index |= PM2_SETUP_TEX;
       if (VB->AttribPtr[_TNL_ATTRIB_TEX0]->size == 4)
          index |= PM2_SETUP_TEXQ;
+   }
+   if (inputs & BITFIELD64_BIT(_TNL_ATTRIB_TEX1)) {
+      index |= PM2_SETUP_TEX1;
+      if (VB->AttribPtr[_TNL_ATTRIB_TEX1]->size == 4)
+         index |= PM2_SETUP_TEX1Q;
    }
 
    if (index == pm2->setup_index && pm2->vertex_size)
@@ -1101,6 +1203,14 @@ pm2ChooseVertexFormat(struct gl_context *ctx)
    } else {
       EMIT_PAD(12);
    }
+   if (index & PM2_SETUP_TEX1Q) {
+      EMIT_ATTR(_TNL_ATTRIB_TEX1, EMIT_3F_XYW);
+   } else if (index & PM2_SETUP_TEX1) {
+      EMIT_ATTR(_TNL_ATTRIB_TEX1, EMIT_2F);
+      EMIT_PAD(4);
+   } else {
+      EMIT_PAD(12);
+   }
 
    pm2->vertex_size = _tnl_install_attrs(ctx, pm2->vertex_attrs,
                                          pm2->vertex_attr_count,
@@ -1108,6 +1218,7 @@ pm2ChooseVertexFormat(struct gl_context *ctx)
    assert(pm2->vertex_size == PM2_V_SIZE * sizeof(GLfloat));
    pm2->setup_index = index;
    pm2->tex_has_q = (index & PM2_SETUP_TEXQ) != 0;
+   pm2->tex1_has_q = (index & PM2_SETUP_TEX1Q) != 0;
 }
 
 
