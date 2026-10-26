@@ -1,5 +1,7 @@
 /*
  * Clip testing in SPARC assembly
+ *
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  */
 
 #if __arch64__
@@ -73,7 +75,7 @@ _mesa_sparc_cliptest_points4:
 	ld		[%i1 + V4F_FLAGS], %g3
 	or		%g3, VEC_SIZE_4, %g3
 	st		%g3, [%i1 + V4F_FLAGS]
-	mov		3, %g3
+	mov		4, %g3
 	st		%g3, [%i1 + V4F_SIZE]
 	st		%l3, [%i1 + V4F_COUNT]
 	clr		%l2

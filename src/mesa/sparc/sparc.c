@@ -2,6 +2,7 @@
  * Mesa 3-D graphics library
  * 
  * Copyright (C) 1999-2003  Brian Paul   All Rights Reserved.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * 
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -26,6 +27,8 @@
  * Sparc assembly code by David S. Miller
  */
 
+
+#include <stdlib.h>
 
 #include "sparc.h"
 
@@ -107,6 +110,9 @@ extern void _mesa_sparc_rescale_normals(NORM_ARGS);
 
 void _mesa_init_all_sparc_transform_asm(void)
 {
+   if (getenv("MESA_NO_ASM"))
+      return;
+
    ASSIGN_XFORM_GROUP(sparc, 1)
    ASSIGN_XFORM_GROUP(sparc, 2)
    ASSIGN_XFORM_GROUP(sparc, 3)
