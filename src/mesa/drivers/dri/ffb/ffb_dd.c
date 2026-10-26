@@ -33,6 +33,8 @@
 #include "main/mtypes.h"
 #include "main/framebuffer.h"
 #include "main/fbobject.h"
+#include "main/texformat.h"
+#include "util/u_endian.h"
 #include "ffb_dd.h"
 #include "ffb_span.h"
 #include "ffb_context.h"
@@ -162,8 +164,42 @@ static void ffbDDFinish(struct gl_context *ctx)
 	drmIoctl(fmesa->ffbScreen->sPriv->fd, DRM_IOCTL_FFB_WAIT, &wait);
 }
 
+/*
+ * Textures are sampled by swrast: 4 byte RGB/RGBA texels in byte order
+ * suit its fast texture path (VIS on sparc64)
+ */
+static mesa_format
+ffbChooseTextureFormat(struct gl_context *ctx, GLenum target,
+		       GLint internalFormat, GLenum format, GLenum type)
+{
+	switch (internalFormat) {
+	case 3:
+	case GL_RGB:
+	case GL_RGB4:
+	case GL_RGB5:
+	case GL_RGB8:
+	case GL_R3_G3_B2:
+#if UTIL_ARCH_LITTLE_ENDIAN
+		return MESA_FORMAT_R8G8B8X8_UNORM;
+#else
+		return MESA_FORMAT_X8B8G8R8_UNORM;
+#endif
+	case 4:
+	case GL_RGBA:
+	case GL_RGBA2:
+	case GL_RGBA4:
+	case GL_RGB5_A1:
+	case GL_RGBA8:
+		return MESA_FORMAT_RGBA_UNORM8;
+	default:
+		return _mesa_choose_tex_format(ctx, target, internalFormat,
+					       format, type);
+	}
+}
+
 void ffbDDInitDriverFuncs(struct dd_function_table *functions)
 {
+	functions->ChooseTextureFormat = ffbChooseTextureFormat;
 	functions->GetString	= ffbDDGetString;
 	functions->Clear	= ffbDDClear;
 	functions->Flush	= ffbDDFlush;
