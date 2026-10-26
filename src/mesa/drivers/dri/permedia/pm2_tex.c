@@ -379,6 +379,32 @@ pm2_tex_subpatch_row(GLubyte *level, const GLubyte *row, GLuint y, GLuint w,
              src, cpp);
 }
 
+/*
+ * Permedia 3 2x2 texel patches (TextureMapWidth layout 3, the Windows
+ * OpenGL driver's patch2 writer): texel (x, y) of a pitch texels wide
+ * level at (y & ~1) * pitch + (y & 1) * 2 + (x & ~1) * 2 + (x & 1).
+ * 1 texel wide or high levels are repeated into the 2x2 texels read.
+ */
+static void
+pm3_tex_patch2_level(GLubyte *dst, GLubyte *lin, GLuint w, GLuint h,
+                     GLuint pitch, GLuint cpp)
+{
+   const size_t rowb = (size_t) pitch * cpp;
+   GLuint x, y;
+
+   if (w == 1)
+      for (y = 0; y < h; y++)
+         memcpy(lin + y * rowb + cpp, lin + y * rowb, cpp);
+   if (h == 1)
+      memcpy(lin + rowb, lin, rowb);
+   w = MAX2(w, 2);
+   h = MAX2(h, 2);
+   for (y = 0; y < h; y++)
+      for (x = 0; x < w; x += 2)
+         memcpy(dst + ((size_t) (y & ~1u) * pitch + (y & 1) * 2 + x * 2) * cpp,
+                lin + y * rowb + (size_t) x * cpp, 2 * cpp);
+}
+
 static GLboolean
 pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
 {
@@ -420,32 +446,35 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
             return GL_FALSE;
          }
       }
+      /* Permedia 3: linear rows in system memory, patched below */
+      if (pm2->pm3) {
+         free(row);
+         row = malloc((size_t) l->pitch * MAX2(img->Height, 2) * t->cpp);
+         if (!row) {
+            ctx->Driver.UnmapTextureImage(ctx, img, 0);
+            return GL_FALSE;
+         }
+      }
       for (y = 0; y < img->Height; y++) {
-         if (l->subpatch) {
+         if (pm2->pm3) {
+            pm2_tex_convert_row(row + (size_t) y * l->pitch * t->cpp,
+                                src + (size_t) y * stride, img->Width,
+                                img->TexFormat, GL_TRUE);
+         } else if (l->subpatch) {
             pm2_tex_convert_row(row, src + (size_t) y * stride, img->Width,
-                                img->TexFormat, pm2->pm3);
+                                img->TexFormat, GL_FALSE);
             pm2_tex_subpatch_row(map + l->offset, row, y, img->Width,
                                  l->pitch, t->cpp);
          } else {
             pm2_tex_convert_row(map + l->offset + (size_t) y * l->pitch * t->cpp,
                                 src + (size_t) y * stride, img->Width,
-                                img->TexFormat, pm2->pm3);
+                                img->TexFormat, GL_FALSE);
          }
       }
       ctx->Driver.UnmapTextureImage(ctx, img, 0);
-
-      /* Permedia 3: the texels of 1 texel wide or high levels repeated
-       * into the 2x2 texels the hardware reads */
-      if (pm2->pm3 && (img->Width == 1 || img->Height == 1)) {
-         GLubyte *lv = map + l->offset;
-         const size_t rowb = (size_t) l->pitch * t->cpp;
-
-         if (img->Width == 1)
-            for (y = 0; y < img->Height; y++)
-               memcpy(lv + y * rowb + t->cpp, lv + y * rowb, t->cpp);
-         if (img->Height == 1)
-            memcpy(lv + rowb, lv, rowb);
-      }
+      if (pm2->pm3)
+         pm3_tex_patch2_level(map + l->offset, row, img->Width, img->Height,
+                              l->pitch, t->cpp);
    }
    free(row);
 

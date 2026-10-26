@@ -320,7 +320,7 @@ pm3EmitTexture(pm2ContextPtr pm2)
                        ((t->num_levels - 1) << PM3_TRM_MAXLEVEL_SHIFT);
       for (i = 0; i < t->num_levels; i++) {
          pkt->offset[i] = t->level[i].offset;
-         pkt->map_width[i] = t->level[i].pitch;
+         pkt->map_width[i] = t->level[i].pitch | PM3_TMW_PATCH2;
       }
    }
    pm2->tex_level = on ? 0 : -1;

@@ -333,6 +333,7 @@
 #	define PM3_TRM_TEXELSIZE_SHIFT		9	/* 0 8, 1 16, 2 32 bit */
 #	define PM3_TRM_MAXLEVEL_SHIFT		17
 #define PM3_TEX_MAX_LEVELS		12	/* unit 0 level slots 0-11 */
+#define PM3_TMW_PATCH2			(3 << 13)	/* TextureMapWidth 2x2 texel patches */
 #define PM3_TEXTURELODBIASS		0x08a	/* signed, 8 fraction bits (measured) */
 #define PM3_TEXTURELODBIAST		0x08b
 #define PM3_LODRANGE0			0x669	/* minimum 11:0, maximum 23:12, 8 fraction bits */
