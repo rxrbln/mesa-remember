@@ -467,6 +467,9 @@ mystUploadKeyLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
 	    const GLubyte *c = rgba[repeat ? x % w : MIN2( x, w - 1 )];
 	    const GLuint key = func == MYST_KEY_COLOR ?
 			       MAX3( c[0], c[1], c[2] ) >= ref * 255.0f :
+			       func == MYST_KEY_CONTRAST ?
+			       fabsf( MAX3( c[0], c[1], c[2] ) - 127.5f ) >=
+			       ref * 255.0f :
 			       mystAlphaPasses( func, c[3] / 255.0f, ref );
 
 	    row[x] = white ? (key << 15) | 0x7fff :

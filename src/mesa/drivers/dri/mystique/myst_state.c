@@ -237,6 +237,16 @@ mystBlendIsAdditive( const struct gl_context *ctx )
 	  !ctx->DrawBuffer->Visual.alphaBits;
 }
 
+/* Destination times twice the source */
+static GLboolean
+mystBlendIsMod2x( const struct gl_context *ctx )
+{
+   return ctx->Color.Blend[0].EquationRGB == GL_FUNC_ADD &&
+	  ctx->Color.Blend[0].SrcRGB == GL_DST_COLOR &&
+	  ctx->Color.Blend[0].DstRGB == GL_SRC_COLOR &&
+	  !ctx->DrawBuffer->Visual.alphaBits;
+}
+
 /* GL logic op to access type and boolean op (the mga rop table) */
 static const GLuint myst_rop[16] = {
    MYST_ATYPE_RPL  | 0x00000000, MYST_ATYPE_RSTR | 0x00080000,
@@ -274,10 +284,16 @@ static GLboolean mystUpdateAlpha( struct gl_context *ctx )
    if (test)
       mmesa->alpha_mode = MYST_ALPHA_TEST;
    else if (blend) {
-      /* Additive: the bright texels as transparency pattern, optional */
-      if (mmesa->additive_stipple && mystBlendIsAdditive( ctx )) {
+      /* Additive: the bright texels as transparency pattern, 2x
+       * modulating: the dark ones, optional
+       */
+      if (mmesa->blend_stipple && mystBlendIsAdditive( ctx )) {
 	 mmesa->alpha_mode = MYST_ALPHA_ADDITIVE;
 	 mmesa->additive_alpha = ctx->Color.Blend[0].SrcRGB == GL_SRC_ALPHA;
+	 return GL_TRUE;
+      }
+      if (mmesa->blend_stipple && mystBlendIsMod2x( ctx )) {
+	 mmesa->alpha_mode = MYST_ALPHA_MOD2X;
 	 return GL_TRUE;
       }
       if (!mystBlendIsSrcAlpha( ctx ))

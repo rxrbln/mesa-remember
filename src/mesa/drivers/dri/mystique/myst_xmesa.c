@@ -76,7 +76,7 @@ static const driOptionDescription myst_driconf[] = {
     DRI_CONF_SECTION_QUALITY
         DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
         DRI_CONF_ALPHA_STIPPLE(true)
-        DRI_CONF_ADDITIVE_STIPPLE(false)
+        DRI_CONF_BLEND_STIPPLE(false)
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_DEBUG
         DRI_CONF_NO_RAST(false)
@@ -413,8 +413,8 @@ mystCreateContext( gl_api api,
 	 DRI_CONF_TEXTURE_DEPTH_32 : DRI_CONF_TEXTURE_DEPTH_16;
 
    mmesa->alpha_stipple = driQueryOptionb( &mmesa->optionCache, "alpha_stipple" );
-   mmesa->additive_stipple = driQueryOptionb( &mmesa->optionCache,
-					      "additive_stipple" );
+   mmesa->blend_stipple = driQueryOptionb( &mmesa->optionCache,
+					   "blend_stipple" );
 
    _swrast_CreateContext( ctx );
    _vbo_CreateContext( ctx, false );

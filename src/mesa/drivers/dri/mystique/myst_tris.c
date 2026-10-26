@@ -283,15 +283,34 @@ myst_alpha_check( mystContextPtr mmesa, mystVertex *const *v, int n )
 	 }
 	 sum /= n;
       }
-      if (sum < 16)
+      /* Black adds nothing, any other color draws on an eighth at least */
+      if (!sum)
 	 return MYST_SKIP;
       mmesa->trans = (sum < 48 ? 0x7 : sum < 96 ? 0x3 : 0x1) << MYST_TRANS_SHIFT;
       return MYST_DRAW;
    }
 
-   /* Coverage nearest to the mean alpha: 1/2, 1/4, 1/8 or none of the
-    * pixels of the 4x4 patterns, the HAL's thresholds; texel alpha by the
-    * key, unless it replaces the fragment alpha
+   /* 2x modulating: dark and bright texels (the key drops those near 1/2)
+    * or vertex colors darken and brighten the destination on a quarter of
+    * the pixels, colors near 1/2 change it little: an eighth
+    */
+   if (mmesa->alpha_mode == MYST_ALPHA_MOD2X) {
+      GLuint sum = 0;
+
+      if (!mmesa->alpha_tex) {
+	 for (i = 0; i < n; i++)
+	    sum += MAX3( v[i]->v.color[0], v[i]->v.color[1], v[i]->v.color[2] );
+	 sum /= n;
+      }
+      mmesa->trans = (mmesa->alpha_tex ||
+		      fabsf( sum - 127.5f ) >= MYST_MOD2X_KEY * 255.0f ?
+		      0x3 : 0x7) << MYST_TRANS_SHIFT;
+      return MYST_DRAW;
+   }
+
+   /* Coverage nearest to the mean alpha: 1/2, 1/4 or 1/8 of the pixels of
+    * the 4x4 patterns, the HAL's thresholds (it drops alpha below 16);
+    * texel alpha by the key, unless it replaces the fragment alpha
     */
    if (mmesa->alpha_mode == MYST_ALPHA_STIPPLE) {
       GLuint sum = 0;
@@ -301,7 +320,8 @@ myst_alpha_check( mystContextPtr mmesa, mystVertex *const *v, int n )
       for (i = 0; i < n; i++)
 	 sum += v[i]->v.color[3];
       sum /= n;
-      if (sum < 16)
+      /* Transparent draws nothing, any other alpha an eighth at least */
+      if (!sum)
 	 return MYST_SKIP;
       mmesa->trans = (sum < 48 ? 0x7 : sum < 96 ? 0x3 : sum < 192 ? 0x1 : 0) <<
 		     MYST_TRANS_SHIFT;

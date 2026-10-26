@@ -188,7 +188,8 @@ mystUpdateTextureState( struct gl_context *ctx )
     */
    if (ok && (env == GL_REPLACE || env == GL_MODULATE) &&
        ((mmesa->alpha_mode != MYST_ALPHA_OFF && mystBaseHasAlpha( base )) ||
-	mmesa->alpha_mode == MYST_ALPHA_ADDITIVE)) {
+	mmesa->alpha_mode == MYST_ALPHA_ADDITIVE ||
+	mmesa->alpha_mode == MYST_ALPHA_MOD2X)) {
       mmesa->alpha_tex = GL_TRUE;
       mmesa->alpha_modulate = env == GL_MODULATE;
       textured = GL_TRUE;
@@ -210,6 +211,8 @@ mystUpdateTextureState( struct gl_context *ctx )
       if (mmesa->alpha_mode == MYST_ALPHA_TEST)
 	 ok = mystSetupKeyTexture( mmesa, t, ctx->Color.AlphaFunc,
 				   ctx->Color.AlphaRef );
+      else if (mmesa->alpha_mode == MYST_ALPHA_MOD2X)
+	 ok = mystSetupKeyTexture( mmesa, t, MYST_KEY_CONTRAST, MYST_MOD2X_KEY );
       else if (mmesa->alpha_mode == MYST_ALPHA_ADDITIVE)
 	 ok = mystSetupKeyTexture( mmesa, t,
 				   base == GL_ALPHA || (mmesa->additive_alpha &&
