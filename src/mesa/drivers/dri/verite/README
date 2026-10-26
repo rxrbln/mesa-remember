@@ -1,0 +1,106 @@
+Rendition Verite V2x00 (V2000/V2100/V2200) classic DRI2 driver
+================================================================
+
+Copyright 2026 René Rebe <rene@exactco.de>
+
+Derived from the i128 driver (itself derived from mach64).  It talks to the
+render-only GEM/TTM kernel driver "verite" (include/drm-uapi/verite_drm.h)
+whose SUBMIT ioctl translates validated packets into the command stream of
+the GL microcode running on the chip's RISC.  There is no DRI1 ancestor.
+
+Implemented
+-----------
+- Screen: kernel GETPARAMs (chip id/rev, VRAM size/avail, max submit,
+  aperture byte swap mode, 3D engine; V1000 without triangle engine is
+  refused).  Visuals RGB565 and ARGB8888, 16 bit depth or none, no stencil
+  visuals (no stencil hardware), software accumulation buffer.  GL 1.3.
+- Buffer objects (GEM create/mmap/wait/flink open), command buffer with a
+  growing packet stream and buffer list; batches are submitted when they
+  reach 256 KB (or MAX_SUBMIT) or reference more than 70 % of the free
+  video memory.  Every batch references a sync buffer (glFinish) and frames
+  are throttled by one frame through alternating buffers.
+- DRI2 like i128: front/back colour buffers from the loader (flags bit 0:
+  pinned screen reservation, bits 8+: offset in 16 byte units, as for the
+  other remembered drivers), the 16 bit depth buffer is allocated by the
+  driver with the smallest encodable pitch.  Swaps are server copies.
+- Every buffer pitch the engine sees is checked against the stride code
+  encoding (verite_reg.h); unencodable window buffers fall back to swrast.
+- Triangles: t_vertex builds X Y Z 1/w, colour and specular bytes and the
+  texture coordinates; packet vertices are emitted in the microcode order
+  [R G B | R A G B] [F] X Y [Z] [U V Q] as floats (colours/fog 0..255,
+  Z 0..65535, pixel centre offset and Y flip in the viewport transform).
+  The vertex format (1..24) is chosen from depth test, texture, need for
+  alpha (blend/alpha test/destination alpha) and fog.  Independent
+  triangles go into one TRIANGLES packet; unclipped, unculled triangle
+  strips, quad strips, fans and polygons use STRIP and FAN packets.
+- Host culling (no culling in the microcode), vertices beyond |32000| or
+  with non-positive perspective terms are rasterized by swrast.
+- Lines and points as quads (two triangles), not culled.
+- Unfilled, offset, two-sided and flat shaded triangles through the
+  t_dd_tritmp templates; smooth/stippled primitives fall back per primitive.
+- Fog: per vertex fog factor computed by TNL for all GL fog modes.
+- Separate specular colour: added to the colour on the host when not
+  texturing (exact); with texturing it is a software fallback.
+- Depth test (all functions, write mask), logic ops (all 16), blending
+  (all GL 1.x factors incl. SRC_ALPHA_SATURATE; DST_ALPHA reads as one on
+  16 bpp targets), dither at 16 bpp, colour write mask through the plane
+  mask, scissor, alpha test GREATER/GEQUAL/ALWAYS through TranspReject.
+- Textures: one unit, 1D/2D power of two up to the VRAM dependent maximum
+  (<= 2048, 1024 for 32 bit texels by the pitch encoding), one level in
+  video memory (the base level), REPEAT/CLAMP/CLAMP_TO_EDGE, nearest or
+  bilinear (from the magnification filter), REPLACE/MODULATE/DECAL.
+  565, 4444, 1555, 8888 and 332 images are copied as they are; alpha,
+  luminance, luminance-alpha, intensity and other uncompressed formats
+  are converted to 565/4444 (16 bpp visual) or 8888 at upload.  REPLACE
+  with RGB/luminance and alpha textures is done as MODULATE with a white
+  or opaque vertex colour.  Projective texture coordinates are supported
+  (U = s/q, V = t/q, Q = q/w); Q is scaled per primitive to at most 1.
+- Byte order: CPU access to video memory (texture upload, spans,
+  ReadPixels, swrast fallbacks) uses byte permutations of 32 bit words
+  derived from VERITE_PARAM_APERTURE_SWAP (all four modes) and the host
+  byte order (big-endian hosts included); direct mappings when the
+  permutation is the identity (e.g. 16 bpp with mode 3 on x86), staging
+  copies otherwise.
+- Clears: CLEAR packets (fill engine) for colour and depth, scissored by
+  rectangle; partial colour masks are cleared with a quad through the
+  pixel engine (plane mask, depth written alike when requested).
+- BLIT: glCopyPixels (no per-fragment operations), glBlitFramebuffer
+  between window buffers without scaling (front <-> back copies),
+  glCopyTexSubImage into the video memory level of a texture of the same
+  format (one blit per row for the vertical flip; the system memory image
+  is read back on demand).
+
+Software fallbacks
+------------------
+- User framebuffer objects, GL_FRONT_AND_BACK and other draw buffers.
+- Texture env BLEND, ADD, COMBINE; CLAMP_TO_BORDER, mirrored wrap modes;
+  textures with border, non power of two, 3D, cube, rectangle,
+  compressed or integer formats; more than one texture unit.
+- Alpha test functions other than GREATER, GEQUAL, ALWAYS.
+- Blend equations other than ADD, constant colour factors, separate alpha
+  factors/equations on targets with alpha.
+- Separate specular colour with texturing; fragment programs/shaders.
+- Stencil (no stencil visuals), accumulation, selection/feedback,
+  smooth/stippled points, lines and polygons.
+
+Needs verification on hardware
+------------------------------
+- Pixel centre: X/Y carry the -0.5 offset; texel centre convention of the
+  texture unit (a half texel bias like on the i128 may be needed).
+- Q handling: assumed the microcode interpolates U*Q, V*Q, Q and divides
+  per pixel; the per primitive Q normalisation is a precision precaution.
+  Large U/V (repeat) ranges of the microcode are unknown.
+- Colour without alpha (formats K/KF): which alpha the pixel engine uses
+  for destination alpha and TranspReject (Ka is sent whenever alpha
+  matters).
+- Hardware DECAL and MODULATE semantics per texture format (texture alpha
+  of 565/332 assumed 1, MODULATE assumed per channel), the alpha test
+  compare (alpha <= threshold rejected), blend factor codes as listed.
+- The 565/1555/4444/8888 texel and pixel bit layouts (R in the high bits,
+  SrcBGR/DstBGR clear), I8/A8 formats are not used.
+- Plane mask replication for 16 bpp (two pixels per engine word), dither.
+- 16 bit depth buffer value = Z as sent, ZBufMode semantics.
+- STRIP/FAN packets (winding of strips is irrelevant without culling).
+- Aperture byte order on big-endian hosts (bus word byte reversed by a
+  32 bit load) and the permutations of modes 1 and 2.
+- Clears with partial colour masks (quad path) and BLIT based copies.
