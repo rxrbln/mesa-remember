@@ -287,6 +287,8 @@ struct pm2_context {
    GLfloat tex1_period_s, tex1_period_t;
    GLfloat tex1_off_s, tex1_off_t;
    GLfloat tex1_k;		/* Permedia 3 S1, T1, Q1 scale */
+   GLfloat aa_point_size;	/* Permedia 3 point table loaded for */
+   GLuint aa_point_s;
    GLboolean tex_lod_tri;	/* LOD per triangle in LOD/LOD1, both units mipmap filtered */
    GLuint tex1_levels;		/* levels in slots 12-15 */
    GLfloat tex1_level0_w, tex1_level0_h;

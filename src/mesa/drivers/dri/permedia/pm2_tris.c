@@ -740,6 +740,293 @@ pm2_hw_line(pm2ContextPtr pm2, pm2Vertex *v0, pm2Vertex *v1)
 
 
 /* ================================================================
+ * Permedia 3 antialiased points and lines
+ *
+ * Drawn as the Windows OpenGL driver does (tmp/pm3-re/FIELDS.md): raw
+ * rasterizer trapezoids with AntialiasMode on, Y stepped in sub-scanlines
+ * (4, 8 for GL_NICEST), the coverage scales the fragment alpha for the
+ * application's blending; points widen by the point table.  Colors and
+ * depth go to the color and Z DDAs (x.15 colors, 32.32 depth units,
+ * measured with tools/pm3-drm-test 29); depths below 1 are not written by
+ * the hardware and are raised to 1.
+ */
+
+/* Texturing and fog would need the raw S, T, Q and F DDAs */
+static GLboolean
+pm3_aa_ok(const pm2ContextRec *pm2)
+{
+   return !pm2->tex_enabled && !pm2->fog_enabled;
+}
+
+static uint32_t *
+pm3_out_fixed64(uint32_t *p, GLuint tag, double v)
+{
+   const int64_t f = (int64_t) llrint(v * 4294967296.0);
+
+   p = pm2_out(p, tag, (uint32_t) ((uint64_t) f >> 32));
+   return pm2_out(p, tag + 1, (uint32_t) f);
+}
+
+/* Color and depth DDAs from a value at (x, y) and its gradients per pixel and per step */
+static uint32_t *
+pm3_out_dda(const pm2ContextRec *pm2, uint32_t *p, const GLfloat *c,
+            const GLfloat *dcdx, const GLfloat *dcdy, GLfloat z, GLfloat dzdx,
+            GLfloat dzdy)
+{
+   const GLfloat zmax = pm2->glCtx.DrawBuffer->_DepthMaxF;
+   GLuint i;
+
+   for (i = 0; i < 4; i++) {
+      /* the DDA truncates: start half a unit up to round */
+      p = pm2_out(p, PM2_RSTART + 3 * i,
+                  (uint32_t) lrintf((CLAMP(c[i], 0.0f, 1.0f) * 255.0f + 0.5f) * 32768.0f));
+      p = pm2_out(p, PM2_RSTART + 3 * i + 1, (uint32_t) (int32_t) lrintf(dcdx[i] * 255.0f * 32768.0f));
+      p = pm2_out(p, PM2_RSTART + 3 * i + 2, (uint32_t) (int32_t) lrintf(dcdy[i] * 255.0f * 32768.0f));
+   }
+   p = pm3_out_fixed64(p, PM2_ZSTARTU, CLAMP(z * zmax, 1.0f, zmax));
+   p = pm3_out_fixed64(p, PM2_ZSTARTU + 2, dzdx * zmax);
+   return pm3_out_fixed64(p, PM2_ZSTARTU + 4, dzdy * zmax);
+}
+
+/* The ICD's point table (0x1017bc20): 32 half width steps in 1/8 pixel */
+static void
+pm3_point_table(GLfloat size, GLuint sub, uint32_t *table)
+{
+   const int n = (int) (sub * size / 2.0f);
+   const int first = (n == 1 || ((int) (sub * size) & 1)) ? 0 : 1;
+   const GLfloat r = (GLfloat) n / sub;
+   GLfloat wprev = 0.0f, err = 0.0f;
+   int i, k = 0;
+
+   memset(table, 0, 4 * sizeof(uint32_t));
+   for (i = n - 1; i >= first && k < 32; i--, k++) {
+      const GLfloat y = (i - 0.5f) / sub;
+      const GLfloat w = r * r > y * y ? sqrtf(r * r - y * y) : 0.0f;
+      const GLfloat d = w - wprev + err;
+      const int v = CLAMP((int) (8.0f * d), 0, 15);
+
+      table[k >> 3] |= (uint32_t) v << ((k & 7) * 4);
+      err = d - v / 8.0f;
+      wprev = w;
+   }
+}
+
+static void
+pm3_aa_point(pm2ContextPtr pm2, pm2Vertex *v)
+{
+   struct gl_context *ctx = &pm2->glCtx;
+   const GLfloat zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+   const GLfloat size = ctx->Point.Size;
+   /* diameters 0.25-8 in 1/8 with 8 sub-scanlines, else 0.5-16 in 1/4 */
+   const GLuint sub = ctx->Hint.PointSmooth == GL_NICEST && size <= 8.0f ? 8 : 4;
+   const GLfloat s = CLAMP(floorf(size * sub + 0.5f), 2.0f, 64.0f) / sub;
+   uint32_t *p;
+   GLuint i;
+
+   if (!pm3_aa_ok(pm2)) {
+      pm2_sw_point(pm2, v);
+      return;
+   }
+   pm2SwFinish(pm2);
+   p = pm2AllocRegs(pm2, 2 * (4 + 1 + 12 + 6 + 7 + 2));
+   if (!p)
+      return;
+   if (s != pm2->aa_point_size || sub != pm2->aa_point_s) {
+      uint32_t table[4];
+
+      pm3_point_table(s, sub, table);
+      for (i = 0; i < 4; i++)
+         p = pm2_out(p, PM3_POINTTABLE0 + i, table[i]);
+      pm2->aa_point_size = s;
+      pm2->aa_point_s = sub;
+   }
+   p = pm2_out(p, PM3_ANTIALIASMODE, 1);
+   p = pm3_out_dda(pm2, p, &v->f[PM2_V_R], zero, zero, v->f[PM2_V_Z], 0.0f, 0.0f);
+   p = pm2_out(p, PM2_STARTXDOM, (uint32_t) lrintf(v->f[PM2_V_X] * 65536.0f));
+   p = pm2_out(p, PM2_STARTXSUB, (uint32_t) lrintf(v->f[PM2_V_X] * 65536.0f));
+   p = pm2_out(p, PM2_DXDOM, 0);
+   p = pm2_out(p, PM2_DXSUB, 0);
+   p = pm2_out(p, PM2_STARTY, (uint32_t) (int32_t) lrintf((v->f[PM2_V_Y] - s / 2.0f -
+                                                           1.0f / sub) * 65536.0f));
+   p = pm2_out(p, PM2_DY, 0x10000 / sub);
+   p = pm2_out(p, PM2_COUNT, (GLuint) (sub * s + 1.0f));
+   p = pm2_out(p, PM2_RENDER, PM2_RENDER_TRAPEZOID | PM3_RENDER_ANTIALIAS |
+               PM3_RENDER_POINTTABLE | (sub == 8 ? PM3_RENDER_AA_QUALITY : 0));
+   p = pm2_out(p, PM3_FLUSHSPAN, 0);
+   p = pm2_out(p, PM3_ANTIALIASMODE, 0);
+   pm2CommitRegs(pm2, p);
+}
+
+struct pm3_edge {
+   GLfloat x0, y0, x1, y1;
+};
+
+static GLfloat
+pm3_edge_x(const struct pm3_edge *e, GLfloat y)
+{
+   return e->y1 == e->y0 ? e->x0 : e->x0 + (y - e->y0) * (e->x1 - e->x0) / (e->y1 - e->y0);
+}
+
+static GLfloat
+pm3_edge_dx(const struct pm3_edge *e)
+{
+   return e->y1 == e->y0 ? 0.0f : (e->x1 - e->x0) / (e->y1 - e->y0);
+}
+
+/*
+ * Smooth line: a rectangle of the width (1-10 in 1/4, no extension along
+ * the line) in up to three trapezoid sections, samples on the 1/sub
+ * scanline grid; left chain dominant, colors and depth along the line
+ */
+static void
+pm3_aa_line(pm2ContextPtr pm2, pm2Vertex *v0, pm2Vertex *v1)
+{
+   struct gl_context *ctx = &pm2->glCtx;
+   const GLuint sub = ctx->Hint.LineSmooth == GL_NICEST ? 8 : 4;
+   const GLfloat width = ctx->Line.Width <= 1.0f ? 1.0f :
+                         MIN2(1.0f + floorf(4.0f * (ctx->Line.Width - 1.0f) + 0.5f) / 4.0f, 10.0f);
+   const GLfloat x0 = v0->f[PM2_V_X], y0 = v0->f[PM2_V_Y];
+   const GLfloat dx = v1->f[PM2_V_X] - x0, dy = v1->f[PM2_V_Y] - y0;
+   const GLfloat len2 = dx * dx + dy * dy;
+   GLfloat q[4][2], px, py, dcdx[4], dcdy[4], dzdx, dzdy, ys[4], lp;
+   struct pm3_edge left[3], right[3];
+   GLuint nl = 0, nr = 0, top = 0, bot = 0, i, li = 0, ri = 0;
+   GLboolean started = GL_FALSE;
+   uint32_t *p;
+   int k, kend;
+
+   if (!pm3_aa_ok(pm2) || ctx->Line.StippleFlag) {
+      pm2_sw_line(pm2, v0, v1);
+      return;
+   }
+   /* degenerate (the ICD drops below a quarter pixel, piglit line-smooth-coverage not) */
+   if (len2 < 1e-6f)
+      return;
+
+   lp = 0.5f * width / sqrtf(len2);
+   px = -dy * lp;
+   py = dx * lp;
+   q[0][0] = x0 + px;           q[0][1] = y0 + py;
+   q[1][0] = x0 + dx + px;      q[1][1] = y0 + dy + py;
+   q[2][0] = x0 + dx - px;      q[2][1] = y0 + dy - py;
+   q[3][0] = x0 - px;           q[3][1] = y0 - py;
+   for (i = 1; i < 4; i++) {
+      if (q[i][1] < q[top][1] || (q[i][1] == q[top][1] && q[i][0] < q[top][0]))
+         top = i;
+      if (q[i][1] > q[bot][1])
+         bot = i;
+   }
+   /* the two chains from the top to the bottom corner */
+   {
+      struct pm3_edge a[3], b[3];
+      GLuint na = 0, nb = 0, j;
+
+      for (j = top; j != bot; j = (j + 1) & 3)
+         a[na++] = (struct pm3_edge) { q[j][0], q[j][1], q[(j + 1) & 3][0], q[(j + 1) & 3][1] };
+      for (j = top; j != bot; j = (j + 3) & 3)
+         b[nb++] = (struct pm3_edge) { q[j][0], q[j][1], q[(j + 3) & 3][0], q[(j + 3) & 3][1] };
+      /* the chain whose first edge runs further left is the left one */
+      const GLfloat ya = MIN2(a[0].y1, b[0].y1);
+      const GLfloat ym = q[top][1] + 0.5f * (ya - q[top][1]);
+      const GLboolean a_left = ya == q[top][1] ? a[0].x1 < b[0].x1 :
+                               pm3_edge_x(&a[0], ym) < pm3_edge_x(&b[0], ym);
+
+      for (j = 0; j < na; j++)
+         (a_left ? left : right)[j] = a[j];
+      for (j = 0; j < nb; j++)
+         (a_left ? right : left)[j] = b[j];
+      nl = a_left ? na : nb;
+      nr = a_left ? nb : na;
+   }
+
+   /* attributes along the line, constant across it */
+   for (i = 0; i < 4; i++) {
+      const GLfloat d = v1->f[PM2_V_R + i] - v0->f[PM2_V_R + i];
+
+      dcdx[i] = d * dx / len2;
+      dcdy[i] = d * dy / len2;
+   }
+   dzdx = (v1->f[PM2_V_Z] - v0->f[PM2_V_Z]) * dx / len2;
+   dzdy = (v1->f[PM2_V_Z] - v0->f[PM2_V_Z]) * dy / len2;
+
+   pm2SwFinish(pm2);
+   /* one reservation: a flush must not split the primitive */
+   p = pm2AllocRegs(pm2, 2 * (1 + 12 + 6 + 8 + 2 * 10 + 2));
+   if (!p)
+      return;
+   k = (int) ceilf(q[top][1] * sub);
+   kend = (int) ceilf(q[bot][1] * sub);
+   while (k < kend && li < nl && ri < nr) {
+      const struct pm3_edge *l = &left[li], *r = &right[ri];
+      const int lend = (int) ceilf(l->y1 * sub), rend = (int) ceilf(r->y1 * sub);
+      const int end = MIN2(MIN2(lend, rend), kend);
+      const GLfloat y = (GLfloat) k / sub;
+      const GLfloat xl = pm3_edge_x(l, y), dxl = pm3_edge_dx(l) / sub;
+      GLfloat c[4], dcdyd[4], t;
+
+      if (end > k) {
+         /* values at the dominant edge, steps along it per sub-scanline */
+         t = ((xl - x0) * dx + (y - y0) * dy) / len2;
+         for (i = 0; i < 4; i++) {
+            c[i] = v0->f[PM2_V_R + i] + t * (v1->f[PM2_V_R + i] - v0->f[PM2_V_R + i]);
+            dcdyd[i] = dcdy[i] / sub + dcdx[i] * dxl;
+         }
+         if (!started) {
+            p = pm2_out(p, PM3_ANTIALIASMODE, 1);
+            p = pm3_out_dda(pm2, p, c, dcdx, dcdyd,
+                            v0->f[PM2_V_Z] + t * (v1->f[PM2_V_Z] - v0->f[PM2_V_Z]),
+                            dzdx, dzdy / sub + dzdx * dxl);
+            p = pm2_out(p, PM2_STARTXDOM, (uint32_t) (int32_t) lrintf(xl * 65536.0f));
+            p = pm2_out(p, PM2_DXDOM, (uint32_t) (int32_t) lrintf(dxl * 65536.0f));
+            p = pm2_out(p, PM2_STARTXSUB, (uint32_t) (int32_t) lrintf(pm3_edge_x(r, y) * 65536.0f));
+            p = pm2_out(p, PM2_DXSUB, (uint32_t) (int32_t) lrintf(pm3_edge_dx(r) / sub * 65536.0f));
+            p = pm2_out(p, PM2_STARTY, (uint32_t) (int32_t) (k * (0x10000 / (int) sub)));
+            p = pm2_out(p, PM2_DY, 0x10000 / sub);
+            p = pm2_out(p, PM2_COUNT, end - k);
+            p = pm2_out(p, PM2_RENDER, PM2_RENDER_TRAPEZOID | PM3_RENDER_ANTIALIAS |
+                        (sub == 8 ? PM3_RENDER_AA_QUALITY : 0));
+            started = GL_TRUE;
+         } else if (ys[0] != l->y0) {
+            /* a new dominant edge: its start, steps and the per step gradients */
+            for (i = 0; i < 4; i++)
+               p = pm2_out(p, PM2_RSTART + 3 * i + 2,
+                           (uint32_t) (int32_t) lrintf(dcdyd[i] * 255.0f * 32768.0f));
+            p = pm3_out_fixed64(p, PM2_ZSTARTU + 4,
+                                (dzdy / sub + dzdx * dxl) * ctx->DrawBuffer->_DepthMaxF);
+            if (ys[1] != r->y0) {
+               /* both edges change: the dominant one continues, the sub one restarts */
+               p = pm2_out(p, PM2_DXDOM, (uint32_t) (int32_t) lrintf(dxl * 65536.0f));
+               p = pm2_out(p, PM2_STARTXSUB, (uint32_t) (int32_t) lrintf(pm3_edge_x(r, y) * 65536.0f));
+               p = pm2_out(p, PM2_DXSUB, (uint32_t) (int32_t) lrintf(pm3_edge_dx(r) / sub * 65536.0f));
+               p = pm2_out(p, PM2_CONTINUENEWSUB, end - k);
+            } else {
+               p = pm2_out(p, PM2_STARTXDOM, (uint32_t) (int32_t) lrintf(xl * 65536.0f));
+               p = pm2_out(p, PM2_DXDOM, (uint32_t) (int32_t) lrintf(dxl * 65536.0f));
+               p = pm2_out(p, PM2_CONTINUENEWDOM, end - k);
+            }
+         } else {
+            p = pm2_out(p, PM2_STARTXSUB, (uint32_t) (int32_t) lrintf(pm3_edge_x(r, y) * 65536.0f));
+            p = pm2_out(p, PM2_DXSUB, (uint32_t) (int32_t) lrintf(pm3_edge_dx(r) / sub * 65536.0f));
+            p = pm2_out(p, PM2_CONTINUENEWSUB, end - k);
+         }
+         ys[0] = l->y0;
+         ys[1] = r->y0;
+         k = end;
+      }
+      if (lend <= end)
+         li++;
+      if (rend <= end)
+         ri++;
+   }
+   if (started) {
+      p = pm2_out(p, PM3_FLUSHSPAN, 0);
+      p = pm2_out(p, PM3_ANTIALIASMODE, 0);
+   }
+   pm2CommitRegs(pm2, p);
+}
+
+
+/* ================================================================
  * Macros for t_dd_tritmp.h
  */
 
@@ -1121,7 +1408,7 @@ pm2RenderClippedLine(struct gl_context *ctx, GLuint ii, GLuint jj)
 #define DD_LINE_STIPPLE		(1 << 7)
 #define DD_POINT_SMOOTH		(1 << 8)
 
-/* No antialiasing, line stipple or 32x32 polygon stipple in hardware */
+/* No antialiasing (Permedia 2), line stipple or 32x32 polygon stipple in hardware */
 #define POINT_FALLBACK	(DD_POINT_SMOOTH)
 #define LINE_FALLBACK	(DD_LINE_SMOOTH | DD_LINE_STIPPLE)
 #define TRI_FALLBACK	(DD_TRI_SMOOTH | DD_TRI_STIPPLE)
@@ -1174,10 +1461,12 @@ pm2ChooseRenderState(struct gl_context *ctx)
 
       /* the unfilled functions always use draw_tri, see tdfx */
       if (flags & (ANY_FALLBACK_FLAGS | DD_TRI_UNFILLED)) {
+         /* Permedia 3 antialiased points and unstippled lines in hardware */
          if (flags & POINT_FALLBACK)
-            pm2->draw_point = pm2_sw_point;
+            pm2->draw_point = pm2->pm3 ? pm3_aa_point : pm2_sw_point;
          if (flags & LINE_FALLBACK)
-            pm2->draw_line = pm2_sw_line;
+            pm2->draw_line = pm2->pm3 && !(flags & DD_LINE_STIPPLE) ?
+                             pm3_aa_line : pm2_sw_line;
          if (flags & TRI_FALLBACK)
             pm2->draw_tri = pm2_sw_tri;
          index |= PM2_FALLBACK_BIT;

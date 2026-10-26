@@ -53,6 +53,13 @@
 #	define PM2_RENDER_SUBPIXEL		(1 << 16)
 #	define PM2_RENDER_INCREASEX		(1 << 21)
 #	define PM2_RENDER_INCREASEY		(1 << 22)
+#	define PM3_RENDER_ANTIALIAS		((1 << 8) | (1 << 15))	/* with coverage */
+#	define PM3_RENDER_AA_QUALITY		(1 << 9)	/* 8 sub-scanlines */
+#	define PM3_RENDER_POINTTABLE		(1 << 10)
+#define PM2_CONTINUENEWDOM		0x009
+#define PM2_CONTINUENEWSUB		0x00a
+#define PM3_FLUSHSPAN			0x00c
+#define PM3_POINTTABLE0			0x010	/* 4 words of 4 bit half width steps */
 #define PM2_RASTERIZERMODE		0x014
 #define PM2_WAITFORCOMPLETION		0x017
 #define PM2_RECTANGLEORIGIN		0x01a
@@ -116,10 +123,12 @@
 #define PM2_FOGCOLOR			0x0d3
 
 /* Color DDA (PRM p.114-117, p.177-182) */
+#define PM2_RSTART			0x0f0	/* R, G, B, A: start, dx, dyDom, x.15 */
 #define PM2_COLORDDAMODE		0x0fc
 #	define PM2_CDDA_ENABLE			(1 << 0)
 #	define PM2_CDDA_GOURAUD			(1 << 1)
 #define PM2_CONSTANTCOLOR		0x0fd
+#define PM3_ANTIALIASMODE		0x101	/* bit 0: coverage into alpha */
 
 /* Blend, dither, logic op (PRM p.172-173, p.192-193, p.231) */
 #define PM2_ALPHABLENDMODE		0x102
@@ -173,6 +182,7 @@
 #	define PM2_DM_SOURCE_REG		(2 << 2)
 #	define PM2_DM_FUNC_SHIFT		4
 #define PM2_DEPTH			0x135
+#define PM2_ZSTARTU			0x136	/* 32.32 in depth units: ZStart, dZdx, dZdyDom */
 
 /* Frame buffer (PRM p.202-218) */
 #define PM2_FBREADMODE			0x150

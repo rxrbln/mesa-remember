@@ -160,17 +160,19 @@ pm2CreateContext(gl_api api, const struct gl_config *mesaVis,
    ctx->Const.MaxCombinedTextureImageUnits = ctx->Const.MaxTextureUnits;
    ctx->Const.StripTextureBorder = GL_TRUE;
 
-   /* aliased points and wide lines are quads, antialiasing is swrast */
+   /* aliased points and wide lines are quads, antialiasing is swrast on
+    * the Permedia 2; Permedia 3 antialiased points 0.5-16, lines 1-10 (ICD)
+    */
    ctx->Const.MinPointSize = 1.0;
    ctx->Const.MaxPointSize = 16.0;
-   ctx->Const.MinPointSizeAA = 1.0;
-   ctx->Const.MaxPointSizeAA = 1.0;
-   ctx->Const.PointSizeGranularity = 1.0;
+   ctx->Const.MinPointSizeAA = pm2->pm3 ? 0.5 : 1.0;
+   ctx->Const.MaxPointSizeAA = pm2->pm3 ? 16.0 : 1.0;
+   ctx->Const.PointSizeGranularity = pm2->pm3 ? 0.125 : 1.0;
    ctx->Const.MinLineWidth = 1.0;
    ctx->Const.MaxLineWidth = 16.0;
    ctx->Const.MinLineWidthAA = 1.0;
-   ctx->Const.MaxLineWidthAA = 1.0;
-   ctx->Const.LineWidthGranularity = 1.0;
+   ctx->Const.MaxLineWidthAA = pm2->pm3 ? 10.0 : 1.0;
+   ctx->Const.LineWidthGranularity = pm2->pm3 ? 0.25 : 1.0;
 
    ctx->Const.MaxDrawBuffers = 1;
    ctx->Const.MaxColorAttachments = 1;

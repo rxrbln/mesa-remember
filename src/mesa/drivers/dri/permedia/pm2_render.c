@@ -64,6 +64,8 @@ pm2FlushCmdBuf(pm2ContextPtr pm2)
    pm2->dirty = PM2_UPLOAD_ALL;
    pm2->tex_level = -1;
    pm2->slot_gen++;
+   /* other clients load their own point tables */
+   pm2->aa_point_size = 0.0f;
 
    if (PM2_DEBUG & DEBUG_SYNC)
       pm2_bo_wait(pm2->sync_bo, 0);
