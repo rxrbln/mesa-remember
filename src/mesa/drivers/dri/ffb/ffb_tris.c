@@ -660,6 +660,16 @@ static void ffbRunPipeline(struct gl_context *ctx)
 
 	ffbPrepareRender(fmesa);
 
+	/*
+	 * Frames that need software rendering stay in software: hardware
+	 * primitives in between would force read backs of whole buffers.
+	 */
+	if (fmesa->bad_fragment_attrs & ~FFB_BADATTR_STICKY) {
+		fmesa->sw_used = GL_TRUE;
+		if (!(fmesa->bad_fragment_attrs & FFB_BADATTR_STICKY))
+			FALLBACK(ctx, FFB_BADATTR_STICKY, GL_TRUE);
+	}
+
 	if (fmesa->bad_fragment_attrs == 0 &&
 	    fmesa->new_gl_state) {
 		if (fmesa->new_gl_state & _FFB_NEW_TRIANGLE)
@@ -826,7 +836,8 @@ static const char *fallbackStrings[] = {
 	"LIBGL_SOFTWARE_RENDERING",
 	"Draw buffer",
 	"Secondary color",
-	"Occlusion query"
+	"Occlusion query",
+	"Software frame"
 };
 
 static const char *getFallbackString(GLuint bit)

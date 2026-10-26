@@ -150,6 +150,10 @@ ffbDRI2Flush(__DRIdrawable *drawable)
 	fmesa->glCtx.Driver.Flush(&fmesa->glCtx, 0);
 	/* a swap may exchange the planes: cleared contents are unknown */
 	fmesa->hw_gen++;
+	/* back to hardware after a frame without software needs */
+	if (!fmesa->sw_used && (fmesa->bad_fragment_attrs & FFB_BADATTR_STICKY))
+		FALLBACK(&fmesa->glCtx, FFB_BADATTR_STICKY, GL_FALSE);
+	fmesa->sw_used = GL_FALSE;
 }
 
 static const struct __DRI2flushExtensionRec ffbFlushExtension = {

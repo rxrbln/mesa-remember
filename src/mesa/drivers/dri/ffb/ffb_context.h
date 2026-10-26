@@ -96,6 +96,7 @@ typedef struct ffb_context_t {
 	/* Software rendering state, see ffb_span.c */
 	GLboolean		sw_active;
 	GLboolean		have_shadows;
+	GLboolean		sw_used;	/* software rendering this frame */
 	GLuint			hw_gen;		/* hardware primitive batches begun */
 
 	/* Screen position of the drawable, from its views */
@@ -149,6 +150,7 @@ typedef struct ffb_context_t {
 #define FFB_BADATTR_DRAWBUFFER	0x00000080	/* No hardware render target */
 #define FFB_BADATTR_SPECULAR	0x00000100	/* Separate specular or color sum */
 #define FFB_BADATTR_QUERY	0x00000200	/* Sample counting occlusion query */
+#define FFB_BADATTR_STICKY	0x00000400	/* Frames that need software */
 
 	unsigned int		state_dirty;
 #define FFB_STATE_FBC		0x00000001
