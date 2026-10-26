@@ -342,7 +342,9 @@ pm2_tex_layout(struct gl_context *ctx, pm2TexObj *t)
       /* whole patches only: smaller levels would pad to 32x32 texels */
       l->subpatch = !pm3 && PM2_CONTEXT(ctx)->subpatch && w >= 32 && h >= 32;
       l->offset = offset;
-      offset = ALIGN(offset + l->pitch * h * t->cpp, PM2_TEX_ALIGN);
+      /* Permedia 3: levels are read as at least 2x2 texels */
+      offset = ALIGN(offset + l->pitch * (pm3 ? MAX2(h, 2) : h) * t->cpp,
+                     PM2_TEX_ALIGN);
    }
 
    t->first_level = base;
@@ -431,6 +433,19 @@ pm2_tex_upload(pm2ContextPtr pm2, pm2TexObj *t)
          }
       }
       ctx->Driver.UnmapTextureImage(ctx, img, 0);
+
+      /* Permedia 3: the texels of 1 texel wide or high levels repeated
+       * into the 2x2 texels the hardware reads */
+      if (pm2->pm3 && (img->Width == 1 || img->Height == 1)) {
+         GLubyte *lv = map + l->offset;
+         const size_t rowb = (size_t) l->pitch * t->cpp;
+
+         if (img->Width == 1)
+            for (y = 0; y < img->Height; y++)
+               memcpy(lv + y * rowb + t->cpp, lv + y * rowb, t->cpp);
+         if (img->Height == 1)
+            memcpy(lv + rowb, lv, rowb);
+      }
    }
    free(row);
 

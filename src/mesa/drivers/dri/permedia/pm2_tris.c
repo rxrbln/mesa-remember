@@ -337,10 +337,106 @@ pm2_repeat_offset(pm2ContextPtr pm2, pm2Vertex **v, GLuint n)
 }
 
 static void
+pm2_hw_tri_emit(pm2ContextPtr pm2, pm2Vertex **v)
+{
+   uint32_t *p;
+
+   if (pm2->tex_enabled) {
+      if (pm2->tex_lod &&
+          pm2SelectTexLevel(pm2, pm2TriangleLod(pm2, v[0], v[1], v[2])))
+         pm2->slot_gen++;
+      pm2_repeat_offset(pm2, v, 3);
+   }
+
+   p = pm2AllocRegs(pm2, 3 * PM2_VERTEX_DWORDS + 2);
+   if (!p)
+      return;
+   p = pm2_load_vertices(pm2, p, v, 3);
+   p = pm2_out(p, PM2_DRAWTRIANGLE, pm2->draw_cmd);
+   pm2CommitRegs(pm2, p);
+}
+
+/*
+ * Permedia 3: the Delta unit's texture coordinates span about 8 map units
+ * (measured, tools/pm3-drm-test 15): beyond that the level of detail and
+ * the texels go wrong.  Triangles repeating the map more often are split
+ * at the edge midpoints, attributes interpolated perspective correctly.
+ */
+#define PM3_COORD_SPAN		7.0f
+#define PM3_SPLIT_DEPTH		6
+
+static GLfloat
+pm3_coord(const pm2ContextRec *pm2, const pm2Vertex *v, GLuint c)
+{
+   const GLfloat q = pm2->tex_has_q && v->f[PM2_V_Q] != 0.0f ? v->f[PM2_V_Q] : 1.0f;
+
+   return v->f[c] / q;
+}
+
+static void
+pm3_midpoint(const pm2ContextRec *pm2, pm2Vertex *m, const pm2Vertex *a,
+             const pm2Vertex *b)
+{
+   GLuint i;
+
+   for (i = 0; i < PM2_V_SIZE; i++)
+      m->f[i] = 0.5f * (a->f[i] + b->f[i]);
+   /* window x, y, z and colors are linear on the screen, s, t, q in 1/w */
+   if (m->f[PM2_V_W] != 0.0f)
+      for (i = PM2_V_S; i <= PM2_V_Q; i++)
+         m->f[i] = 0.5f * (a->f[i] * a->f[PM2_V_W] + b->f[i] * b->f[PM2_V_W]) /
+                   m->f[PM2_V_W];
+}
+
+/* Returns GL_TRUE if the triangle was drawn in pieces */
+static GLboolean
+pm3_split_tri(pm2ContextPtr pm2, pm2Vertex **v, GLuint depth)
+{
+   GLfloat smin = 0, smax = 0, tmin = 0, tmax = 0;
+   pm2Vertex m[3], *t[3];
+   GLuint i;
+
+   for (i = 0; i < 3; i++) {
+      const GLfloat s = pm3_coord(pm2, v[i], PM2_V_S);
+      const GLfloat tc = pm3_coord(pm2, v[i], PM2_V_T);
+
+      smin = i ? MIN2(smin, s) : s;
+      smax = i ? MAX2(smax, s) : s;
+      tmin = i ? MIN2(tmin, tc) : tc;
+      tmax = i ? MAX2(tmax, tc) : tc;
+   }
+   if ((smax - smin <= PM3_COORD_SPAN && tmax - tmin <= PM3_COORD_SPAN) || !depth)
+      return GL_FALSE;
+
+   pm3_midpoint(pm2, &m[0], v[0], v[1]);
+   pm3_midpoint(pm2, &m[1], v[1], v[2]);
+   pm3_midpoint(pm2, &m[2], v[2], v[0]);
+
+   /* the pieces live on the stack: no Delta store reuse by pointer */
+   t[0] = v[0]; t[1] = &m[0]; t[2] = &m[2];
+   pm2->slot_gen++;
+   if (!pm3_split_tri(pm2, t, depth - 1))
+      pm2_hw_tri_emit(pm2, t);
+   t[0] = &m[0]; t[1] = v[1]; t[2] = &m[1];
+   pm2->slot_gen++;
+   if (!pm3_split_tri(pm2, t, depth - 1))
+      pm2_hw_tri_emit(pm2, t);
+   t[0] = &m[2]; t[1] = &m[1]; t[2] = v[2];
+   pm2->slot_gen++;
+   if (!pm3_split_tri(pm2, t, depth - 1))
+      pm2_hw_tri_emit(pm2, t);
+   t[0] = &m[0]; t[1] = &m[1]; t[2] = &m[2];
+   pm2->slot_gen++;
+   if (!pm3_split_tri(pm2, t, depth - 1))
+      pm2_hw_tri_emit(pm2, t);
+   pm2->slot_gen++;
+   return GL_TRUE;
+}
+
+static void
 pm2_hw_tri(pm2ContextPtr pm2, pm2Vertex *v0, pm2Vertex *v1, pm2Vertex *v2)
 {
    pm2Vertex *v[3] = { v0, v1, v2 };
-   uint32_t *p;
 
    /* Culling in the hardware coordinates, y grows downwards */
    if (pm2->cull) {
@@ -363,19 +459,9 @@ pm2_hw_tri(pm2ContextPtr pm2, pm2Vertex *v0, pm2Vertex *v1, pm2Vertex *v2)
    }
    pm2SwFinish(pm2);
 
-   if (pm2->tex_enabled) {
-      if (pm2->tex_lod &&
-          pm2SelectTexLevel(pm2, pm2TriangleLod(pm2, v0, v1, v2)))
-         pm2->slot_gen++;
-      pm2_repeat_offset(pm2, v, 3);
-   }
-
-   p = pm2AllocRegs(pm2, 3 * PM2_VERTEX_DWORDS + 2);
-   if (!p)
+   if (pm2->pm3 && pm2->tex_enabled && pm3_split_tri(pm2, v, PM3_SPLIT_DEPTH))
       return;
-   p = pm2_load_vertices(pm2, p, v, 3);
-   p = pm2_out(p, PM2_DRAWTRIANGLE, pm2->draw_cmd);
-   pm2CommitRegs(pm2, p);
+   pm2_hw_tri_emit(pm2, v);
 }
 
 static void

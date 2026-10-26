@@ -256,7 +256,8 @@
 #	define PM3_TCM_WIDTH_SHIFT		9
 #	define PM3_TCM_HEIGHT_SHIFT		13
 #	define PM3_TCM_2D			(1 << 17)
-#	define PM3_TCM_UNIT1_REPEAT		((1 << 18) | (1 << 20))
+#	define PM3_TCM_UNIT1_SWRAP_SHIFT	18
+#	define PM3_TCM_UNIT1_TWRAP_SHIFT	20
 #define PM3_TEXTUREFILTERMODE		0x09c
 #	define PM3_TFM_ENABLE			(1 << 0)
 #	define PM3_TFM_FORMAT0_SHIFT		1
@@ -314,5 +315,9 @@
 #	define PM3_TRM_TEXELSIZE_SHIFT		9	/* 0 8, 1 16, 2 32 bit */
 #	define PM3_TRM_MAXLEVEL_SHIFT		17
 #define PM3_TEX_MAX_LEVELS		12	/* unit 0 level slots 0-11 */
+#define PM3_TEXTURELODBIASS		0x08a	/* signed, 8 fraction bits (measured) */
+#define PM3_TEXTURELODBIAST		0x08b
+#define PM3_LODRANGE0			0x669	/* minimum 11:0, maximum 23:12, 8 fraction bits */
+#define PM3_LODRANGE1			0x66a
 
 #endif
