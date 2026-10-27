@@ -793,6 +793,7 @@ static const struct {
 #define AFB_TV_V1	13
 #define AFB_TV_CX	14		/* clip coordinates x, y, z, w */
 #define AFB_TV_N	18
+#define AFB_TV_K	AFB_TV_CX	/* attributes kept after view clipping */
 
 /* Piece keys: base level, then tile row and column of that level */
 #define AFB_KEY(L, tx, ty)	((uint32_t) (L) << 28 | (uint32_t) (ty) << 14 | (tx))
@@ -1395,11 +1396,11 @@ static unsigned afb_clip_poly(float (*in)[AFB_TV_N], unsigned n,
 		const float dp = sign * (p[a] - lim), dq = sign * (q[a] - lim);
 
 		if (dp >= 0.0f)
-			memcpy(out[m++], p, sizeof(float) * AFB_TV_N);
+			memcpy(out[m++], p, sizeof(float) * AFB_TV_K);
 		if ((dp >= 0.0f) != (dq >= 0.0f)) {
 			const float t = dp / (dp - dq);
 
-			for (k = 0; k < AFB_TV_N; k++)
+			for (k = 0; k < AFB_TV_K; k++)
 				out[m][k] = p[k] + t * (q[k] - p[k]);
 			out[m][a] = lim;
 			m++;
@@ -1409,7 +1410,7 @@ static unsigned afb_clip_poly(float (*in)[AFB_TV_N], unsigned n,
 }
 
 struct afb_tex_batch {
-	float (*vtx)[AFB_TV_N];		/* vertices of all pieces */
+	float (*vtx)[AFB_TV_K];		/* vertices of all pieces */
 	unsigned nv, vsize;
 	struct afb_tex_key *key;
 	unsigned n, size;
@@ -1445,14 +1446,15 @@ static void afb_tex_add(struct afb_tex_batch *b, GLint cs, GLint ct,
 	}
 	if (b->nv + n > b->vsize) {
 		unsigned size = MAX2(b->vsize ? 2 * b->vsize : 1024, b->nv + n);
-		float (*nv)[AFB_TV_N] = realloc(b->vtx, size * sizeof(*nv));
+		float (*nv)[AFB_TV_K] = realloc(b->vtx, size * sizeof(*nv));
 
 		if (!nv)
 			return;
 		b->vtx = nv;
 		b->vsize = size;
 	}
-	memcpy(b->vtx[b->nv], v, n * sizeof(*v));
+	for (i = 0; i < n; i++)
+		memcpy(b->vtx[b->nv + i], v[i], sizeof(b->vtx[0]));
 	if (b->ws == GL_REPEAT)
 		tx = ((cs % b->nts) + b->nts) % b->nts;
 	else
@@ -1733,6 +1735,7 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	uint32_t border, tile[AFB_TILE_WORDS_MAX], w[4];
 	GLint maxlod, nlev;
 	const GLfloat *mvp = ctx->_ModelProjectMatrix.m;
+	float a[9][AFB_TV_N], ctmp[9][AFB_TV_N];
 	const struct afb_hwfmt hwfmt = afb_tex_hwfmt(img, fmesa->afb.tex32);
 	struct afb_tile_cache *tcache;
 	uint32_t tparam[6];
@@ -1774,10 +1777,11 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	b.ws = samp->Attrib.WrapS;
 	b.wt = samp->Attrib.WrapT;
 
-	/* attributes per triangle, split at the tile boundaries */
+	/* attributes per triangle, split at the tile boundaries; the unused
+	 * ones are never written and stay zero for the clippers
+	 */
+	memset(a, 0, sizeof(a));
 	for (i = 0; i < ntris; i++) {
-		/* unused attributes zero: the clippers interpolate all of them */
-		float a[9][AFB_TV_N] = { { 0 } }, ctmp[9][AFB_TV_N];
 		unsigned n;
 
 		for (k = 0; k < 3; k++) {
