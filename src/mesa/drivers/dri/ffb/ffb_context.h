@@ -80,7 +80,8 @@ struct ffb_renderbuffer;
 struct afb_pending;
 
 typedef struct ffb_context_t {
-	struct gl_context	glCtx;
+	struct gl_context	glCtx;		/* first: FFB_CONTEXT casts */
+	driOptionCache		optionCache;	/* drirc options of the context */
 	__DRIcontext		*driContext;
 	ffbScreenPrivate	*ffbScreen;
 

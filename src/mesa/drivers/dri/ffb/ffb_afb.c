@@ -1103,7 +1103,7 @@ static inline uint32_t afb_texel16(uint32_t t, uint32_t code)
 	return (t >> 16 & 0xf000) | (t >> 12 & 0xf00) | (t >> 8 & 0xf0) | (t >> 4 & 0xf);
 }
 
-/* Tile texel format of an image: 16 bit RGB(A) unless FFB_TEX32 or
+/* Tile texel format of an image: 16 bit RGB(A) unless ffb_tex32 or
  * sized with 8 or more bits per channel
  */
 static struct afb_hwfmt afb_tex_hwfmt(const struct gl_texture_image *img, bool tex32)
@@ -2615,17 +2615,17 @@ void ffbAfbInit(struct gl_context *ctx)
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 
 	fmesa->afb.tcl = (fmesa->ffbScreen->caps & FFB_CAP_FLOATS) &&
-			 !getenv("FFB_NO_TCL");
-	/* 16 bit tiles halve the downloads, FFB_TEX32 keeps 8 bit channels */
-	fmesa->afb.tex32 = getenv("FFB_TEX32") != NULL;
+			 driQueryOptionb(&fmesa->optionCache, "ffb_tcl");
+	/* 16 bit tiles halve the downloads, ffb_tex32 keeps 8 bit channels */
+	fmesa->afb.tex32 = driQueryOptionb(&fmesa->optionCache, "ffb_tex32");
 	/* one level coarser: fewer tile pieces, close to swrast for perspective
-	 * (conservative estimate); FFB_TEX_LOD_EXACT=1 GL's levels without
-	 * perspective, FFB_TEX_LOD_BIAS=0 the finest levels
+	 * (conservative estimate); ffb_tex_lod_exact GL's levels without
+	 * perspective, ffb_tex_lod_bias=0 the finest levels
 	 */
-	fmesa->afb.lod_bias = getenv("FFB_TEX_LOD_BIAS") ? atoi(getenv("FFB_TEX_LOD_BIAS")) : 1;
-	fmesa->afb.lod_exact = getenv("FFB_TEX_LOD_EXACT") != NULL;
-	fmesa->afb.batch = !getenv("FFB_NO_BATCH");
-	fmesa->afb.strip = !getenv("FFB_NO_STRIP");
+	fmesa->afb.lod_bias = driQueryOptioni(&fmesa->optionCache, "ffb_tex_lod_bias");
+	fmesa->afb.lod_exact = driQueryOptionb(&fmesa->optionCache, "ffb_tex_lod_exact");
+	fmesa->afb.batch = driQueryOptionb(&fmesa->optionCache, "ffb_tex_batch");
+	fmesa->afb.strip = driQueryOptionb(&fmesa->optionCache, "ffb_tex_strips");
 	fmesa->afb.dirty = AFB_DIRTY_ALL;
 	fmesa->afb.fmt = -1;
 	fmesa->afb.raster = 0x04000016;	/* kernel context default */

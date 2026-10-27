@@ -41,6 +41,7 @@
 #include "main/state.h"
 #include "main/version.h"
 #include "main/vtxfmt.h"
+#include "util/driconf.h"
 #include "util/u_memory.h"
 
 #include "swrast/swrast.h"
@@ -211,6 +212,38 @@ static const __DRI2rendererQueryExtension ffbRendererQueryExtension = {
 	.queryString         = ffbQueryRendererString
 };
 
+/* drirc options: the fast paths are the defaults on this card */
+static const driOptionDescription ffb_driconf[] = {
+	DRI_CONF_SECTION_PERFORMANCE
+		DRI_CONF_OPT_B(ffb_tcl, true,
+			       "Transform, light and texture on the Elite3D geometry engine")
+		DRI_CONF_OPT_B(ffb_tex_batch, true,
+			       "Merge consecutive textured draws into one tile pass")
+		DRI_CONF_OPT_B(ffb_tex_strips, true,
+			       "Send textured pieces of one tile as strips")
+	DRI_CONF_SECTION_END
+	DRI_CONF_SECTION_QUALITY
+		DRI_CONF_OPT_I(ffb_tex_lod_bias, 1, 0, 4,
+			       "Texture levels coarser by this many: fewer tile pieces")
+		DRI_CONF_OPT_B(ffb_tex_lod_exact, false,
+			       "GL's texture levels for triangles without perspective")
+		DRI_CONF_OPT_B(ffb_tex32, false,
+			       "8 bit per channel texture tiles for all textures")
+	DRI_CONF_SECTION_END
+};
+
+static char *
+ffb_driconf_get_xml(const char *driver_name)
+{
+	return driGetOptionsXml(ffb_driconf, ARRAY_SIZE(ffb_driconf));
+}
+
+static const __DRIconfigOptionsExtension ffb_config_options = {
+	.base = { __DRI_CONFIG_OPTIONS, 2 },
+	.xml = NULL,
+	.getXml = ffb_driconf_get_xml,
+};
+
 static const __DRIextension *ffbScreenExtensions[] = {
 	&dri2ConfigQueryExtension.base,
 	&ffbFlushExtension.base,
@@ -229,6 +262,7 @@ ffbDestroyScreen(__DRIscreen *sPriv)
 
 	ffb_bo_manager_fini(&ffbScreen->bom);
 	ffbAfbFreeTileCaches(ffbScreen->tilecaches);
+	driDestroyOptionInfo(&ffbScreen->optionCache);
 	free(ffbScreen);
 	sPriv->driverPrivate = NULL;
 }
@@ -266,6 +300,9 @@ ffbInitScreen(__DRIscreen *sPriv)
 
 	ffbDDLinefuncInit();
 	ffbDDPointfuncInit();
+
+	driParseOptionInfo(&ffbScreen->optionCache, ffb_driconf,
+			   ARRAY_SIZE(ffb_driconf));
 
 	sPriv->extensions = ffbScreenExtensions;
 	sPriv->max_gl_compat_version = 13;
@@ -317,6 +354,8 @@ ffbCreateContext(gl_api api,
 	fmesa->ffbScreen = ffbScreen;
 	fmesa->driContext = driContextPriv;
 	fmesa->kctx = kctx.ctx_id;
+	driParseConfigFiles(&fmesa->optionCache, &ffbScreen->optionCache,
+			    sPriv->myNum, "ffb", NULL, NULL, NULL, 0, NULL, 0);
 	ffb_cmdbuf_init(&fmesa->cmdbuf);
 
 	_mesa_init_driver_functions(&functions);
@@ -332,6 +371,7 @@ ffbCreateContext(gl_api api,
 	if (!_mesa_initialize_context(&fmesa->glCtx, api, mesaVis, shareCtx,
 				      &functions)) {
 		drmIoctl(sPriv->fd, DRM_IOCTL_FFB_CTX_DESTROY, &kctx);
+		driDestroyOptionCache(&fmesa->optionCache);
 		align_free(fmesa);
 		*error = __DRI_CTX_ERROR_NO_MEMORY;
 		return GL_FALSE;
@@ -445,6 +485,7 @@ fail:
 	_mesa_free_context_data(ctx, true);
 	ffbAfbFini(fmesa);
 	ffb_cmdbuf_fini(&fmesa->cmdbuf);
+	driDestroyOptionCache(&fmesa->optionCache);
 	drmIoctl(sPriv->fd, DRM_IOCTL_FFB_CTX_DESTROY, &kctx);
 	align_free(fmesa);
 	return GL_FALSE;
@@ -486,6 +527,7 @@ ffbDestroyContext(__DRIcontext *driContextPriv)
 
 	ffbAfbFini(fmesa);
 	ffb_cmdbuf_fini(&fmesa->cmdbuf);
+	driDestroyOptionCache(&fmesa->optionCache);
 
 	memset(&kctx, 0, sizeof(kctx));
 	kctx.ctx_id = fmesa->kctx;
@@ -803,6 +845,7 @@ static const __DRIextension *ffb_driver_extensions[] = {
 	&driCoreExtension.base,
 	&driDRI2Extension.base,
 	&ffb_vtable.base,
+	&ffb_config_options.base,
 	NULL
 };
 
