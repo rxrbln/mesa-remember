@@ -9,5 +9,6 @@ extern void ffbDDPointfuncInit(void);
 
 extern void ffbChoosePointState(struct gl_context *);
 extern void ffb_fallback_point( struct gl_context *ctx, ffb_vertex *v0 );
+extern void ffb_wide_point(struct gl_context *ctx, ffb_vertex *v0);
 
 #endif /* !(_FFB_POINTS_H) */

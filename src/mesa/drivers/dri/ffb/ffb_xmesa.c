@@ -386,19 +386,17 @@ ffbCreateContext(gl_api api,
 
 	_mesa_meta_init(ctx);
 
-	/* No wide points. */
+	/* Points up to 11 pixels on the Elite3D geometry engine, wide aliased
+	 * points and lines as hardware quads, smooth ones in software
+	 */
 	ctx->Const.MinPointSize = 1.0;
 	ctx->Const.MinPointSizeAA = 1.0;
-	ctx->Const.MaxPointSize = 1.0;
-	ctx->Const.MaxPointSizeAA = 1.0;
-
-	/* Disable wide lines as we can't antialias them correctly in
-	 * hardware.
-	 */
+	ctx->Const.MaxPointSize = 11.0;
+	ctx->Const.MaxPointSizeAA = 11.0;
 	ctx->Const.MinLineWidth = 1.0;
 	ctx->Const.MinLineWidthAA = 1.0;
-	ctx->Const.MaxLineWidth = 1.0;
-	ctx->Const.MaxLineWidthAA = 1.0;
+	ctx->Const.MaxLineWidth = 10.0;
+	ctx->Const.MaxLineWidthAA = 10.0;
 	ctx->Const.LineWidthGranularity = 1.0;
 
 	ctx->Const.MaxDrawBuffers = 1;

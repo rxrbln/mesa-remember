@@ -216,6 +216,114 @@ void ffb_fallback_point(struct gl_context *ctx, ffb_vertex *v0)
 	_swrast_Point(ctx, &v[0]);
 }
 
+/*
+ * Wide aliased points and lines in hardware, as quads of the triangle
+ * rasterizer: their depth then matches the other hardware primitives,
+ * which polygon offset relies on.  Points are squares placed like
+ * swrast's, lines are widened along the minor axis as GL defines aliased
+ * wide lines.  The corners are computed in window coordinates and mapped
+ * back through the hardware viewport.
+ */
+static void ffb_wide_begin(struct gl_context *ctx)
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+	GLuint ppc = fmesa->ppc & ~(FFB_PPC_ZS_MASK | FFB_PPC_CS_MASK |
+				    FFB_PPC_APE_MASK | FFB_PPC_ABE_MASK |
+				    FFB_PPC_XS_MASK);
+
+	ppc |= FFB_PPC_ZS_VAR | FFB_PPC_CS_VAR | FFB_PPC_APE_DISABLE;
+	if ((ctx->Color.BlendEnabled & 1) ||
+	    (ctx->Color.AlphaEnabled && FFB_IS_AFB(fmesa->ffbScreen)))
+		ppc |= FFB_PPC_ABE_ENABLE |
+		       (fmesa->blend_const ? FFB_PPC_XS_CONST : FFB_PPC_XS_VAR);
+	else
+		ppc |= FFB_PPC_ABE_DISABLE | FFB_PPC_XS_WID;
+	if (fmesa->drawop != FFB_DRAWOP_TRIANGLE) {
+		fmesa->drawop = FFB_DRAWOP_TRIANGLE;
+		FFB_MAKE_DIRTY(fmesa, FFB_STATE_DRAWOP);
+	}
+	if (fmesa->ppc != ppc) {
+		fmesa->ppc = ppc;
+		FFB_MAKE_DIRTY(fmesa, FFB_STATE_PPC);
+	}
+	/* the next primitive sets its raster state again */
+	fmesa->raster_primitive = GL_POLYGON + 1;
+}
+
+/* Window x, y edges of a corner to the vertex space of the viewport */
+static void ffb_wide_corner(const ffbContextPtr fmesa, ffb_vertex *q,
+			    const ffb_vertex *v, GLfloat wx, GLfloat wy)
+{
+	const GLfloat *m = fmesa->hw_viewport;
+
+	*q = *v;
+	q->x = (wx + SUBPIXEL_X - m[MAT_TX]) / m[MAT_SX];
+	q->y = (wy + SUBPIXEL_Y - m[MAT_TY]) / m[MAT_SY];
+}
+
+static void ffb_wide_quad(struct gl_context *ctx, ffb_vertex *q)
+{
+	const bool alpha = (ctx->Color.BlendEnabled & 1) || ctx->Color.AlphaEnabled;
+
+	ffb_wide_begin(ctx);
+	ffb_quad_tab[alpha ? FFB_TRI_ALPHA_BIT : 0](ctx, &q[0], &q[1], &q[2], &q[3]);
+}
+
+void ffb_wide_point(struct gl_context *ctx, ffb_vertex *v)
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+	const GLfloat *m = fmesa->hw_viewport;
+	const GLint size = MAX2((GLint) (CLAMP(ctx->Point.Size, ctx->Const.MinPointSize,
+					       ctx->Const.MaxPointSize) + 0.5f), 1);
+	const GLint r = size / 2;
+	const GLfloat x = m[MAT_SX] * v->x + m[MAT_TX] - SUBPIXEL_X;
+	const GLfloat y = m[MAT_SY] * v->y + m[MAT_TY] - SUBPIXEL_Y;
+	GLint x0, y0;
+	ffb_vertex q[4];
+
+	/* first covered pixel, like swrast's aliased points */
+	if (size & 1) {
+		x0 = (GLint) (x - r);
+		y0 = (GLint) (y - r);
+	} else {
+		x0 = (GLint) x - r + 1;
+		y0 = (GLint) y - r + 1;
+	}
+	ffb_wide_corner(fmesa, &q[0], v, x0, y0);
+	ffb_wide_corner(fmesa, &q[1], v, x0 + size, y0);
+	ffb_wide_corner(fmesa, &q[2], v, x0 + size, y0 + size);
+	ffb_wide_corner(fmesa, &q[3], v, x0, y0 + size);
+	ffb_wide_quad(ctx, q);
+}
+
+void ffb_wide_line(struct gl_context *ctx, ffb_vertex *v0, ffb_vertex *v1)
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+	const GLfloat *m = fmesa->hw_viewport;
+	const GLfloat w = (GLfloat) MAX2((GLint) (CLAMP(ctx->Line.Width,
+							 ctx->Const.MinLineWidth,
+							 ctx->Const.MaxLineWidth) + 0.5f), 1);
+	const GLfloat x0 = m[MAT_SX] * v0->x + m[MAT_TX] - SUBPIXEL_X;
+	const GLfloat y0 = m[MAT_SY] * v0->y + m[MAT_TY] - SUBPIXEL_Y;
+	const GLfloat x1 = m[MAT_SX] * v1->x + m[MAT_TX] - SUBPIXEL_X;
+	const GLfloat y1 = m[MAT_SY] * v1->y + m[MAT_TY] - SUBPIXEL_Y;
+	/* flat lines take the color of the last vertex */
+	ffb_vertex *c0 = (ffb_tri_caps(ctx) & DD_FLATSHADE) ? v1 : v0;
+	GLfloat dx = 0.0f, dy = 0.0f;
+	ffb_vertex q[4];
+
+	if (fabsf(x1 - x0) >= fabsf(y1 - y0))
+		dy = w * 0.5f;
+	else
+		dx = w * 0.5f;
+	ffb_wide_corner(fmesa, &q[0], c0, x0 - dx, y0 - dy);
+	ffb_wide_corner(fmesa, &q[1], v1, x1 - dx, y1 - dy);
+	ffb_wide_corner(fmesa, &q[2], v1, x1 + dx, y1 + dy);
+	ffb_wide_corner(fmesa, &q[3], c0, x0 + dx, y0 + dy);
+	q[0].z = q[3].z = v0->z;
+	ffb_wide_quad(ctx, q);
+}
+
 /***********************************************************************
  *             Rasterization functions for culled tris/quads           *
  ***********************************************************************/
@@ -632,7 +740,9 @@ void ffbChooseRenderState(struct gl_context *ctx)
 
 	/* the direct render tables draw every primitive in hardware */
 	if (index == 0 && fmesa->draw_point != ffb_fallback_point &&
+	    fmesa->draw_point != ffb_wide_point &&
 	    fmesa->draw_line != ffb_fallback_line &&
+	    fmesa->draw_line != ffb_wide_line &&
 	    fmesa->draw_tri != ffb_fallback_triangle &&
 	    fmesa->draw_tri != ffb_nodraw_triangle) {
 		GLuint render_index = 0;

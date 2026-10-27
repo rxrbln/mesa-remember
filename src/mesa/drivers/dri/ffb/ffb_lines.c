@@ -90,12 +90,18 @@ void ffbChooseLineState(struct gl_context *ctx)
 	if (flags & DD_FLATSHADE)
 		ind |= FFB_LINE_FLAT_BIT;
 
-	/* the line primitives are one pixel wide */
+	/* the line primitives are one pixel wide: wide aliased lines as
+	 * quads, smooth and stippled wide lines in software
+	 */
 	if (((flags & DD_LINE_STIPPLE) != 0 &&
 	     fmesa->lpat == FFB_LPAT_BAD) ||
-	    (ctx->Line.SmoothFlag ? ctx->Line.Width > 1.0f :
-				    (int) (ctx->Line.Width + 0.5f) > 1)) {
+	    (ctx->Line.Width > 1.0f &&
+	     (ctx->Line.SmoothFlag || (flags & DD_LINE_STIPPLE)))) {
 		fmesa->draw_line = ffb_fallback_line;
+		return;
+	}
+	if ((int) (ctx->Line.Width + 0.5f) > 1) {
+		fmesa->draw_line = ffb_wide_line;
 		return;
 	}
 

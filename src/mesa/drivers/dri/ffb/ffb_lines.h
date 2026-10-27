@@ -10,5 +10,6 @@
 extern void ffbDDLinefuncInit(void);
 extern void ffbChooseLineState(struct gl_context *);
 extern void ffb_fallback_line( struct gl_context *ctx, ffb_vertex *v0, ffb_vertex *v1 );
+extern void ffb_wide_line(struct gl_context *ctx, ffb_vertex *v0, ffb_vertex *v1);
 
 #endif /* !(_FFB_LINES_H) */

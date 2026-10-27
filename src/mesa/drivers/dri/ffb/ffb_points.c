@@ -86,11 +86,14 @@ void ffbChoosePointState(struct gl_context *ctx)
 
 	tnl->Driver.Render.Points = ffb_dd_points;
 
-	/* the dot primitives are one pixel */
+	/* the dot primitives are one pixel: wide aliased points as quads */
 	if (ctx->Point._Attenuated || ctx->Point.PointSprite ||
-	    (ctx->Point.SmoothFlag ? ctx->Point.Size > 1.0f :
-				     (int) (ctx->Point.Size + 0.5f) > 1)) {
+	    (ctx->Point.SmoothFlag && ctx->Point.Size > 1.0f)) {
 		fmesa->draw_point = ffb_fallback_point;
+		return;
+	}
+	if ((int) (ctx->Point.Size + 0.5f) > 1) {
+		fmesa->draw_point = ffb_wide_point;
 		return;
 	}
 
