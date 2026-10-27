@@ -1742,16 +1742,22 @@ static unsigned afb_tex_clip_view(float (*poly)[AFB_TV_N], float (*tmp)[AFB_TV_N
 }
 
 /* Triangles of the primitives as vertex index triples, GL winding */
-static unsigned afb_tex_triangles(const struct vertex_buffer *VB, GLuint (**out)[3])
+/* Into a reused buffer of *cap triangles, grown as needed */
+static unsigned afb_tex_triangles(const struct vertex_buffer *VB, GLuint (**out)[3],
+				  unsigned *cap)
 {
-	GLuint (*t)[3];
+	GLuint (*t)[3] = *out;
 	unsigned n = 0, size = 0, p, i;
 
 	for (p = 0; p < VB->PrimitiveCount; p++)
 		size += VB->Primitive[p].count * 2;
-	t = malloc(sizeof(*t) * (size + 1));
-	if (!t)
-		return 0;
+	if (size + 1 > *cap) {
+		t = realloc(t, sizeof(*t) * (size + 1));
+		if (!t)
+			return 0;
+		*out = t;
+		*cap = size + 1;
+	}
 #define E(i) (VB->Elts ? VB->Elts[i] : (i))
 #define TRI(a, b, c) do { t[n][0] = E(a); t[n][1] = E(b); t[n][2] = E(c); n++; } while (0)
 	for (p = 0; p < VB->PrimitiveCount; p++) {
@@ -2028,7 +2034,20 @@ struct afb_pending {
 	enum afb_fmt fmt;
 	uint32_t bits;
 	bool active;
+	/* per draw scratch, kept to avoid allocation and page zeroing churn */
+	struct afb_tex_batch sb;
+	GLuint (*tris)[3];
+	unsigned tris_cap;
+	float (*st)[2];
+	unsigned st_cap;
 };
+
+static struct afb_pending *afb_pend_get(ffbContextPtr fmesa)
+{
+	if (!fmesa->afb.pend)
+		fmesa->afb.pend = calloc(1, sizeof(struct afb_pending));
+	return fmesa->afb.pend;
+}
 
 static void afb_pend_append(struct afb_pending *pd, const struct afb_tex_batch *b)
 {
@@ -2085,11 +2104,8 @@ static void afb_defer(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bits,
 	struct afb_pending *pd = fmesa->afb.pend;
 	struct afb_class_state cs;
 
-	if (!pd) {
-		pd = fmesa->afb.pend = calloc(1, sizeof(*pd));
-		if (!pd)
-			return;
-	}
+	if (!pd)
+		return;
 	afb_class_compute(ctx, GL_TRIANGLES, &cs);
 	if (pd->active && pd->fmt == fmt && pd->bits == bits && afb_desc_eq(&pd->d, d) &&
 	    !memcmp(&pd->cs, &cs, sizeof(cs)) && cs.ppc == fmesa->ppc &&
@@ -2120,6 +2136,10 @@ void ffbAfbFini(ffbContextPtr fmesa)
 		return;
 	free(pd->b.vtx);
 	free(pd->b.key);
+	free(pd->sb.vtx);
+	free(pd->sb.key);
+	free(pd->tris);
+	free(pd->st);
 	free(pd);
 	fmesa->afb.pend = NULL;
 }
@@ -2153,6 +2173,7 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	GLmatrix *tm = ctx->TextureMatrixStack[0].Top;
 	const float sw = MAX2(img->Width, AFB_TILE), th = MAX2(img->Height, AFB_TILE);
 	const float half = magf == GL_LINEAR ? 0.5f : 0.0f;
+	struct afb_pending *pd = afb_pend_get(fmesa);
 	struct afb_tex_batch b = { 0 };
 	GLuint (*tris)[3] = NULL;
 	float (*st)[2] = NULL;
@@ -2167,9 +2188,25 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 		for (i = 0; i < VB->Count; i++)
 			if (memcmp(afb_attr(tc, i), afb_attr(tc1, i), 2 * sizeof(GLfloat)))
 				return false;
-	ntris = afb_tex_triangles(VB, &tris);
-	st = malloc(sizeof(*st) * (VB->Count + 1));
-	if (!ntris || !st)
+	if (!pd)
+		return false;
+	b.vtx = pd->sb.vtx;
+	b.vsize = pd->sb.vsize;
+	b.key = pd->sb.key;
+	b.size = pd->sb.size;
+	tris = pd->tris;
+	ntris = afb_tex_triangles(VB, &pd->tris, &pd->tris_cap);
+	tris = pd->tris;
+	if (VB->Count + 1 > pd->st_cap) {
+		float (*ns)[2] = realloc(pd->st, sizeof(*ns) * (VB->Count + 1));
+
+		if (!ns)
+			goto out;
+		pd->st = ns;
+		pd->st_cap = VB->Count + 1;
+	}
+	st = pd->st;
+	if (!ntris)
 		goto out;
 
 	/* s, t in level 0 texels, the texture matrix applied on the host */
@@ -2320,10 +2357,11 @@ done:
 	fmesa->afb.raster = AFB_RASTER_FILL;
 	fmesa->afb.fmt = -1;
 out:
-	free(b.vtx);
-	free(b.key);
-	free(tris);
-	free(st);
+	/* the grown piece buffers stay for the next draw */
+	pd->sb.vtx = b.vtx;
+	pd->sb.vsize = b.vsize;
+	pd->sb.key = b.key;
+	pd->sb.size = b.size;
 	return ok;
 }
 
