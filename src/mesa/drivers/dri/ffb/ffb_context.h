@@ -245,6 +245,7 @@ do {	(FMESA)->state_dirty |= (STATE_MASK);		\
 		GLboolean	tex32;
 		int		lod_bias;	/* base level bias, minified triangles */
 		GLboolean	lod_exact;	/* GL's levels for affine triangles */
+		GLboolean	pyramid;	/* coarser levels in the tiles */
 		GLboolean	batch;		/* merge textured draws */
 		GLboolean	strip;		/* textured pieces as strips */
 		uint8_t		*strip_mode;	/* per piece of a tile, see afb_emit_pass */

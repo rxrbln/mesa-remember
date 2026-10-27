@@ -2099,9 +2099,16 @@ static bool afb_emit_pass(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bit
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	const struct afb_tex_batch b = *bt;
 	const struct gl_texture_object *obj = d->obj;
-	const GLint base = d->base, nlev = d->nlev;
-	const GLenum minf = d->minf, magf = d->magf;
-	const bool mip = d->mip;
+	const GLint base = d->base;
+	const GLenum magf = d->magf;
+	/* without the pyramid the cell's level is sampled like a base level */
+	const bool mip = d->mip && fmesa->afb.pyramid;
+	const GLint nlev = mip ? d->nlev : 1;
+	const GLenum minf = mip ? d->minf :
+			    d->minf == GL_NEAREST_MIPMAP_NEAREST ||
+			    d->minf == GL_NEAREST_MIPMAP_LINEAR ? GL_NEAREST :
+			    d->minf == GL_LINEAR_MIPMAP_NEAREST ||
+			    d->minf == GL_LINEAR_MIPMAP_LINEAR ? GL_LINEAR : d->minf;
 	const uint32_t parity = d->parity, border = d->border;
 	const unsigned nw = afb_tex_fmts[fmt].words;
 	const struct afb_hwfmt hwfmt = d->hwfmt;
@@ -2149,6 +2156,7 @@ static bool afb_emit_pass(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bit
 		const uint32_t *tw;
 		const GLint L = AFB_KEY_L(key);
 		const GLint ncoarse = mip ? MIN2(nlev - 1 - L, 6) : 0;
+		const GLint nlev_tile = mip ? nlev - L : 1;
 		unsigned t1 = t0, nwords, j;
 		uint32_t *p;
 
@@ -2179,7 +2187,7 @@ static bool afb_emit_pass(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bit
 
 		/* tile download through the float input stream */
 		afb_begin(fmesa, 16 + nwords + nv * nw, raw);
-		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXLVL, nlev - 1 - L);
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXLVL, nlev_tile - 1);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXFMT,
 			       hwfmt.code | (60 / hwfmt.bpt) << 2 | 3);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_DLCTL, 0x02800030);
@@ -2728,6 +2736,8 @@ void ffbAfbInit(struct gl_context *ctx)
 	 */
 	fmesa->afb.lod_bias = driQueryOptioni(&fmesa->optionCache, "ffb_tex_lod_bias");
 	fmesa->afb.lod_exact = driQueryOptionb(&fmesa->optionCache, "ffb_tex_lod_exact");
+	/* the base level of each tile cell only: 29% fewer 16 bit tile words */
+	fmesa->afb.pyramid = driQueryOptionb(&fmesa->optionCache, "ffb_tex_pyramid");
 	fmesa->afb.batch = driQueryOptionb(&fmesa->optionCache, "ffb_tex_batch");
 	fmesa->afb.strip = driQueryOptionb(&fmesa->optionCache, "ffb_tex_strips");
 	fmesa->afb.dirty = AFB_DIRTY_ALL;

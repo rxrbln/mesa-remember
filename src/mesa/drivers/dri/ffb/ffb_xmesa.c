@@ -229,6 +229,8 @@ static const driOptionDescription ffb_driconf[] = {
 			       "GL's texture levels for triangles without perspective")
 		DRI_CONF_OPT_B(ffb_tex32, false,
 			       "8 bit per channel texture tiles for all textures")
+		DRI_CONF_OPT_B(ffb_tex_pyramid, false,
+			       "Mipmap per pixel inside a tile, downloads the coarser levels")
 	DRI_CONF_SECTION_END
 };
 
