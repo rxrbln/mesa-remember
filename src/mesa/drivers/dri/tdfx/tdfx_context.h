@@ -267,6 +267,7 @@ struct tdfx_context {
    GLboolean haveHwAlpha;
    GLboolean haveHwStencil;
    GLboolean haveHwStipple;
+   GLboolean texEnvApprox;	/* texenv_approx driconf option */
 
    char rendererString[100];
 

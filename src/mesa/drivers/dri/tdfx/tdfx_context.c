@@ -236,6 +236,8 @@ GLboolean tdfxCreateContext( gl_api api,
    TDFX_DEBUG = parse_debug_string( getenv( "TDFX_DEBUG" ), debug_control );
 #endif
 
+   fxMesa->texEnvApprox = driQueryOptionb(&fxMesa->optionCache, "texenv_approx");
+
    if (driQueryOptionb(&fxMesa->optionCache, "no_rast")) {
       fprintf(stderr, "disabling 3D acceleration\n");
       FALLBACK(fxMesa, TDFX_FALLBACK_DISABLE, 1);

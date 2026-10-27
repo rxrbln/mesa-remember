@@ -35,6 +35,7 @@
  *
  */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -227,10 +228,18 @@ tdfxTMUploadCVG( tdfxContextPtr fxMesa, struct gl_texture_object *tObj,
    if (!ti->tmu_bo[tmu] || ti->tmu_bo[tmu]->size < size) {
       tdfxTMReleaseCVG( fxScreen, ti, tmu );
       ti->tmu_bo[tmu] = tdfxTMAllocCVG( fxMesa, tmu, ALIGN(size, 4096) );
-      if (!ti->tmu_bo[tmu])
+      if (!ti->tmu_bo[tmu]) {
+	 if (TDFX_DEBUG & DEBUG_VERBOSE_FALL)
+	    fprintf( stderr, "tdfx: no room for %u bytes in TMU%u\n", size, tmu );
 	 return -1;
+      }
    }
 
+   if (TDFX_DEBUG & DEBUG_VERBOSE_FALL)
+      fprintf( stderr, "tdfx: texture %u to TMU%u: format %d log2 %d-%d aspect %d "
+	       "levels %d-%d base %lld size %u\n", tObj->Name, tmu, ti->format,
+	       ti->largeLog2, ti->smallLog2, ti->aspect, ti->minLevel,
+	       ti->maxLevel, (long long) base, size );
    stage = malloc( tdfx_tex_level_texels( ti->largeLog2, aspect ) * bpp );
    if (!stage)
       return -1;
@@ -252,8 +261,12 @@ tdfxTMUploadCVG( tdfxContextPtr fxMesa, struct gl_texture_object *tObj,
 	 break;
       tdfxTMStageLevel( ctx, texImage, stage, hw_w, hw_h, bpp );
 
-      if (ndw + 1 > cb->limit)
+      if (ndw + 1 > cb->limit) {
+	 if (TDFX_DEBUG & DEBUG_VERBOSE_FALL)
+	    fprintf( stderr, "tdfx: level %d of %u dwords over the stream limit\n",
+		     lod, ndw );
 	 goto fail;
+      }
       if (!tdfx_cmdbuf_reserve( cb, ndw ))
 	 tdfxFlushCmdBuf( fxMesa );
       idx = tdfx_cmdbuf_add_bo( cb, ti->tmu_bo[tmu], TDFX_SUBMIT_BO_WRITE );

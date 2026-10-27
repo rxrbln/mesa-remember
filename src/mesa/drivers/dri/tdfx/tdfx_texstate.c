@@ -41,6 +41,7 @@
 #include <math.h>
 #include <stdlib.h>
 
+#include "main/enums.h"
 #include "main/samplerobj.h"
 #include "tdfx_regs.h"
 #include "tdfx_state.h"
@@ -309,9 +310,25 @@ envDoubleVoodoo3( struct gl_context *ctx, GLenum format0, GLenum format1,
       } else if (e1 == ENV_DECAL && t == TERM_T) {
 	 func[c] = CU_MIX_INV(SST_CU_M_ALOCAL);
 	 op[c] = FBI_TEX;
+      } else if (e1 == ENV_DECAL && t == TERM_CF) {
+	 /* the FBI mixes by the alpha of texture 1, passed by TMU0 */
+	 func[c] = CU_LOCAL;
+	 op[c] = FBI_DECAL;
+      } else if (e1 == ENV_DECAL && t == TERM_CF_MUL_T &&
+		 TDFX_CONTEXT(ctx)->texEnvApprox) {
+	 /* approximation: the fragment color also scales texture 1 */
+	 func[c] = CU_MIX_INV(SST_CU_M_ALOCAL);
+	 op[c] = FBI_MUL;
       } else {
 	 return GL_FALSE;
       }
+   }
+
+   /* the FBI decal needs the alpha of TMU0's own texture */
+   if (op[0] == FBI_DECAL) {
+      if (op[1] != FBI_CF)
+	 return GL_FALSE;
+      func[1] = CU_LOCAL;
    }
 
    *fbzColorPath = fbzColorPathFor(op);
@@ -789,8 +806,18 @@ prepareTexture( struct gl_context *ctx, GLuint unit, GLuint tmu )
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
    struct gl_texture_object *tObj = ctx->Texture.Unit[unit]._Current;
 
-   return tdfxTexValidate(ctx, tObj, unit) &&
-	  tdfxTMUploadTexture(fxMesa, tObj, tmu) == 0;
+   if (!tdfxTexValidate(ctx, tObj, unit)) {
+      if (TDFX_DEBUG & DEBUG_VERBOSE_FALL)
+	 fprintf(stderr, "tdfx: unit %u texture %u not valid\n", unit, tObj->Name);
+      return GL_FALSE;
+   }
+   if (tdfxTMUploadTexture(fxMesa, tObj, tmu)) {
+      if (TDFX_DEBUG & DEBUG_VERBOSE_FALL)
+	 fprintf(stderr, "tdfx: unit %u texture %u upload to TMU%u failed\n",
+		 unit, tObj->Name, tmu);
+      return GL_FALSE;
+   }
+   return GL_TRUE;
 }
 
 static GLenum
@@ -933,5 +960,19 @@ tdfxUpdateTextureState( struct gl_context *ctx )
       ok = !ctx->Texture.Unit[0]._Current && !ctx->Texture.Unit[1]._Current;
    }
 
+   if (!ok && (TDFX_DEBUG & DEBUG_VERBOSE_FALL)) {
+      GLuint u;
+
+      for (u = 0; u < 2; u++) {
+	 const struct gl_texture_object *tObj = ctx->Texture.Unit[u]._Current;
+
+	 if (tObj)
+	    fprintf(stderr, "tdfx: unit %u target %s env %s format %s\n", u,
+		    _mesa_enum_to_string(tObj->Target),
+		    _mesa_enum_to_string(ctx->Texture.FixedFuncUnit[u].EnvMode),
+		    _mesa_enum_to_string(tObj->Image[0][tObj->Attrib.BaseLevel] ?
+		       tObj->Image[0][tObj->Attrib.BaseLevel]->_BaseFormat : 0));
+      }
+   }
    FALLBACK(fxMesa, TDFX_FALLBACK_TEXTURE_ENV, !ok);
 }

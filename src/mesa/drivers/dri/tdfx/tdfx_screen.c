@@ -58,8 +58,14 @@ int TDFX_DEBUG = 0;
 
 #define DRI_CONF_NO_RAST(def) \
    DRI_CONF_OPT_B(no_rast, def, "Disable 3D acceleration")
+#define DRI_CONF_TEXENV_APPROX(def) \
+   DRI_CONF_OPT_B(texenv_approx, def, \
+                  "Approximate two unit texture environments the units cannot express (decal over modulate)")
 
 static const driOptionDescription tdfx_driconf[] = {
+    DRI_CONF_SECTION_QUALITY
+        DRI_CONF_TEXENV_APPROX(true)
+    DRI_CONF_SECTION_END
     DRI_CONF_SECTION_DEBUG
         DRI_CONF_NO_RAST(false)
     DRI_CONF_SECTION_END
