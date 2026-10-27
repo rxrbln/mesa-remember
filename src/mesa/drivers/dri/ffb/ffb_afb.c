@@ -1509,6 +1509,7 @@ struct afb_tex_batch {
 	GLint maxlod;
 	int bias;
 	int tbias;			/* bias of the current triangle */
+	bool exact;			/* no bias without perspective */
 };
 
 static void afb_tex_level(struct afb_tex_batch *b, GLint L)
@@ -1687,10 +1688,10 @@ static bool afb_tex_split_tri(struct gl_context *ctx, struct afb_tex_batch *b,
 	}
 	rmin = b->rk * MIN3(w2[0], w2[1], w2[2]);
 	rmax = b->rk * MAX3(w2[0], w2[1], w2[2]);
-	/* the ratio is exact without perspective, the bias offsets the
-	 * conservative per vertex estimate of perspective triangles only
+	/* the bias trades a level of sharpness for fewer pieces; exact
+	 * levels for triangles without perspective on request
 	 */
-	b->tbias = rmax > rmin * 1.0625f ? b->bias : 0;
+	b->tbias = !b->exact || rmax > rmin * 1.0625f ? b->bias : 0;
 	lmin = b->rk > 0.0f ? afb_tex_level_r(b, rmin) : 0;
 	lmax = b->rk > 0.0f ? afb_tex_level_r(b, rmax) : 0;
 	afb_tex_level(b, lmax);
@@ -2374,6 +2375,7 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	b.th = th;
 	b.maxlod = maxlod;
 	b.bias = fmesa->afb.lod_bias;
+	b.exact = fmesa->afb.lod_exact;
 	b.ws = samp->Attrib.WrapS;
 	b.wt = samp->Attrib.WrapT;
 
@@ -2616,10 +2618,12 @@ void ffbAfbInit(struct gl_context *ctx)
 			 !getenv("FFB_NO_TCL");
 	/* 16 bit tiles halve the downloads, FFB_TEX32 keeps 8 bit channels */
 	fmesa->afb.tex32 = getenv("FFB_TEX32") != NULL;
-	/* the per vertex estimate of perspective triangles is conservative:
-	 * one level coarser matches swrast best, FFB_TEX_LOD_BIAS=0 keeps them
+	/* one level coarser: fewer tile pieces, close to swrast for perspective
+	 * (conservative estimate); FFB_TEX_LOD_EXACT=1 GL's levels without
+	 * perspective, FFB_TEX_LOD_BIAS=0 the finest levels
 	 */
 	fmesa->afb.lod_bias = getenv("FFB_TEX_LOD_BIAS") ? atoi(getenv("FFB_TEX_LOD_BIAS")) : 1;
+	fmesa->afb.lod_exact = getenv("FFB_TEX_LOD_EXACT") != NULL;
 	fmesa->afb.batch = !getenv("FFB_NO_BATCH");
 	fmesa->afb.strip = !getenv("FFB_NO_STRIP");
 	fmesa->afb.dirty = AFB_DIRTY_ALL;
