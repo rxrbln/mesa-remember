@@ -914,7 +914,7 @@ void tdfxUpdateDrawBuffer( struct gl_context *ctx )
 
    if (rb && !fallback && rb->alpha_rb) {
       arb = rb->alpha_rb;
-      if (!arb->bo || rb->cpp != 2)
+      if ((!arb->bo && arb->cvg_buffer != TDFX_CVG_AUX) || rb->cpp != 2)
 	 fallback = GL_TRUE;
    }
 

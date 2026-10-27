@@ -449,6 +449,10 @@ tdfx_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
 	 drb->cvg_buffer = TDFX_CVG_AUX;
 	 drb->pitch = crb ? crb->pitch : 0;
       }
+      if (tfb->alpha_rb) {
+	 tfb->alpha_rb->cvg_buffer = TDFX_CVG_AUX;
+	 tfb->alpha_rb->cpp = 1;
+      }
    } else if (drb && crb && crb->bo && crb->cpp && drawable->h > 0) {
       const unsigned pitch = ALIGN(crb->pitch / crb->cpp * drb->cpp, 16);
       const uint64_t size = (uint64_t) pitch * drawable->h;
@@ -464,7 +468,8 @@ tdfx_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
    }
 
    /* alpha planes: one byte per pixel, 16 byte aligned rows */
-   if (tfb->alpha_rb && drawable->w > 0 && drawable->h > 0) {
+   if (tfb->alpha_rb && !TDFX_IS_CVG(fxMesa) && drawable->w > 0 &&
+       drawable->h > 0) {
       struct tdfx_renderbuffer *arb = tfb->alpha_rb;
       const unsigned pitch = ALIGN(drawable->w, 16);
       const uint64_t size = (uint64_t) pitch * drawable->h;

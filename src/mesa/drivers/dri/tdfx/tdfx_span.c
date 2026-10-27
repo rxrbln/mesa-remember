@@ -104,63 +104,42 @@ tdfx_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv )
    return mrb;
 }
 
-/*
- * Voodoo2: a copy of the rows y ... y + h - 1 (top to bottom) and columns
- * x ... x + w - 1 widened to even columns, read with DRM_TDFX_CVG_READ.
- * Pixels outside the screen read as zero and are not written back.
- */
-static GLubyte *
-tdfx_map_cvg( tdfxContextPtr fxMesa, struct tdfx_renderbuffer *mrb,
-	      GLuint x, GLuint y, GLuint w, GLuint h, GLbitfield mode )
+/* Voodoo2: 16 bit words of a buffer inside the screen, the rest zero */
+static void
+tdfx_cvg_read( tdfxContextPtr fxMesa, unsigned buffer, GLuint cx, GLuint y,
+	       GLuint cw, GLuint h, uint16_t *dst )
 {
-   const GLuint cx = x & ~1u, cw = ALIGN(x + w, 2) - cx;
    const GLuint sw = MIN2(fxMesa->cvg_width, cx + cw);
    const GLuint sh = MIN2(fxMesa->cvg_height, y + h);
-   GLubyte *buf;
+   struct drm_tdfx_cvg_read r;
 
-   tdfxFlushCmdBuf( fxMesa );
-
-   buf = calloc( (size_t) cw * h, 2 );
-   if (!buf)
-      return NULL;
-   mrb->map_x = cx;
-   mrb->map_w = cw;
-
-   if (((mode & GL_MAP_READ_BIT) || cx != x || cw != w) &&
-       sw > cx && sh > y) {
-      struct drm_tdfx_cvg_read r;
-
-      memset( &r, 0, sizeof(r) );
-      r.buffer = mrb->cvg_buffer;
-      r.x = cx;
-      r.y = y;
-      r.width = sw - cx;
-      r.height = sh - y;
-      r.pitch = cw * 2;
-      r.data = (uintptr_t) buf;
-      if (drmCommandWrite( fxMesa->fxScreen->driScrnPriv->fd,
-			   DRM_TDFX_CVG_READ, &r, sizeof(r) ))
-	 fprintf( stderr, "tdfx: CVG_READ of %ux%u failed\n", r.width,
-		  r.height );
-   }
-   return buf;
+   if (sw <= cx || sh <= y)
+      return;
+   memset( &r, 0, sizeof(r) );
+   r.buffer = buffer;
+   r.x = cx;
+   r.y = y;
+   r.width = sw - cx;
+   r.height = sh - y;
+   r.pitch = cw * 2;
+   r.data = (uintptr_t) dst;
+   if (drmCommandWrite( fxMesa->fxScreen->driScrnPriv->fd,
+			DRM_TDFX_CVG_READ, &r, sizeof(r) ))
+      fprintf( stderr, "tdfx: CVG_READ of %ux%u failed\n", r.width, r.height );
 }
 
-/* Rows of the mapped copy inside the screen as TDFX_PKT_LFB writes */
+/* Voodoo2: rows of 16 bit words inside the screen as TDFX_PKT_LFB writes */
 static void
-tdfx_unmap_cvg( tdfxContextPtr fxMesa, struct tdfx_renderbuffer *mrb )
+tdfx_cvg_write( tdfxContextPtr fxMesa, unsigned buffer, GLuint cx, GLuint y,
+		GLuint cw, GLuint h, const uint16_t *src )
 {
    struct tdfx_cmdbuf *cb = &fxMesa->cmdbuf;
-   const GLuint cx = mrb->map_x, cw = mrb->map_w;
    const GLuint sw = MIN2(fxMesa->cvg_width, cx + cw);
-   const GLuint sh = MIN2(fxMesa->cvg_height, mrb->map_row + mrb->map_rows);
-   const GLuint n = (sw - cx) / 2;
-   GLuint y = mrb->map_row;
+   const GLuint sh = MIN2(fxMesa->cvg_height, y + h);
+   const GLuint n = sw > cx ? (sw - cx) / 2 : 0;
+   const GLuint y0 = y;
 
-   if (sw <= cx || sh <= y || !n)
-      return;
-
-   while (y < sh) {
+   while (n && y < sh) {
       const GLuint fit = cb->limit > 16 ? (cb->limit - 16) / n : 0;
       const GLuint rows = MIN2(sh - y, fit);
       struct drm_tdfx_pkt_lfb *pkt;
@@ -176,20 +155,93 @@ tdfx_unmap_cvg( tdfxContextPtr fxMesa, struct tdfx_renderbuffer *mrb )
 	 return;
       pkt = (struct drm_tdfx_pkt_lfb *) dw;
       memset( pkt, 0, sizeof(*pkt) );
-      pkt->buffer = mrb->cvg_buffer;
+      pkt->buffer = buffer;
       pkt->x = cx;
       pkt->y = y;
       pkt->width = n * 2;
       pkt->height = rows;
       dw += 6;
       for (j = 0; j < rows; j++) {
-	 const uint16_t *p = (const uint16_t *)
-	    (mrb->map_buffer + (size_t) (y + j - mrb->map_row) * cw * 2);
+	 const uint16_t *p = src + (size_t) (y + j - y0) * cw;
 
 	 for (i = 0; i < n; i++)
 	    *dw++ = p[2 * i] | (uint32_t) p[2 * i + 1] << 16;
       }
       y += rows;
+   }
+}
+
+/*
+ * Voodoo2: a copy of the rows y ... y + h - 1 (top to bottom) and columns
+ * x ... x + w - 1 widened to even columns.  With alpha planes, which hold
+ * alpha in the low byte of the aux buffer words, it is B8G8R8A8.  Pixels
+ * outside the screen read as zero and are not written back.
+ */
+static GLubyte *
+tdfx_map_cvg( tdfxContextPtr fxMesa, struct tdfx_renderbuffer *mrb,
+	      GLuint x, GLuint y, GLuint w, GLuint h, GLbitfield mode )
+{
+   const GLuint cx = x & ~1u, cw = ALIGN(x + w, 2) - cx;
+   const GLboolean read = (mode & GL_MAP_READ_BIT) || cx != x || cw != w ||
+			  mrb->alpha_rb;
+   const size_t n = (size_t) cw * h;
+   GLubyte *buf;
+
+   tdfxFlushCmdBuf( fxMesa );
+
+   buf = calloc( n, mrb->alpha_rb ? 4 + 2 + 2 : 2 );
+   if (!buf)
+      return NULL;
+   mrb->map_x = cx;
+   mrb->map_w = cw;
+
+   if (!mrb->alpha_rb) {
+      if (read)
+	 tdfx_cvg_read( fxMesa, mrb->cvg_buffer, cx, y, cw, h, (uint16_t *) buf );
+   } else {
+      uint16_t *c = (uint16_t *) (buf + n * 4), *a = c + n;
+      uint32_t *d = (uint32_t *) buf;
+      size_t i;
+
+      tdfx_cvg_read( fxMesa, mrb->cvg_buffer, cx, y, cw, h, c );
+      tdfx_cvg_read( fxMesa, TDFX_CVG_AUX, cx, y, cw, h, a );
+      for (i = 0; i < n; i++) {
+	 const GLuint r = c[i] >> 11, g = (c[i] >> 5) & 0x3f, b = c[i] & 0x1f;
+
+	 d[i] = (uint32_t) (a[i] & 0xff) << 24 |
+		((r << 3) | (r >> 2)) << 16 | ((g << 2) | (g >> 4)) << 8 |
+		((b << 3) | (b >> 2));
+      }
+   }
+   return buf;
+}
+
+static void
+tdfx_unmap_cvg( tdfxContextPtr fxMesa, struct tdfx_renderbuffer *mrb )
+{
+   const GLuint cx = mrb->map_x, cw = mrb->map_w;
+   const size_t n = (size_t) cw * mrb->map_rows;
+
+   if (!mrb->alpha_rb) {
+      tdfx_cvg_write( fxMesa, mrb->cvg_buffer, cx, mrb->map_row, cw,
+		      mrb->map_rows, (const uint16_t *) mrb->map_buffer );
+   } else {
+      const uint32_t *s = (const uint32_t *) mrb->map_buffer;
+      uint16_t *c = (uint16_t *) (mrb->map_buffer + n * 4), *a = c + n;
+      size_t i;
+
+      for (i = 0; i < n; i++) {
+	 const uint32_t p = s[i];
+
+	 c[i] = (((p >> 16 & 0xff) * 31 + 127) / 255) << 11 |
+		(((p >> 8 & 0xff) * 63 + 127) / 255) << 5 |
+		((p & 0xff) * 31 + 127) / 255;
+	 a[i] = p >> 24;
+      }
+      tdfx_cvg_write( fxMesa, mrb->cvg_buffer, cx, mrb->map_row, cw,
+		      mrb->map_rows, c );
+      tdfx_cvg_write( fxMesa, TDFX_CVG_AUX, cx, mrb->map_row, cw,
+		      mrb->map_rows, a );
    }
 }
 
@@ -311,8 +363,8 @@ tdfxMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
       mrb->map_row = row;
       mrb->map_rows = h;
 
-      stride = mrb->map_w * 2;
-      map = mrb->map_buffer + (x - mrb->map_x) * 2;
+      stride = mrb->map_w * (mrb->alpha_rb ? 4 : 2);
+      map = mrb->map_buffer + (x - mrb->map_x) * (mrb->alpha_rb ? 4 : 2);
       if (rb->Name == 0) {
 	 map += stride * (h - 1);
 	 stride = -stride;

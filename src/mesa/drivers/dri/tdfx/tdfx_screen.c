@@ -109,7 +109,7 @@ tdfxGetParam( int fd, uint32_t param, uint64_t *value )
  * buffers match the color depth, stencil is in hardware with 24 bit depth.
  * In 16 bpp the aux buffer holds either depth or 8 bit destination alpha
  * (fbzMode bit 18, spec 8.24), the alpha configs have no depth buffer.
- * The Voodoo2 aux buffer holds 16 bit depth only.
+ * The Voodoo2 aux buffer holds depth or alpha in the low byte of its words.
  */
 static const __DRIconfig **
 tdfxFillInModes( const tdfxScreenPrivate *fxScreen )
@@ -146,8 +146,7 @@ tdfxFillInModes( const tdfxScreenPrivate *fxScreen )
       configs = driConcatConfigs(configs, new_configs);
    }
 
-   if (fxScreen->chip != TDFX_CHIP_VSA100 &&
-       fxScreen->chip != TDFX_CHIP_VOODOO2) {
+   if (fxScreen->chip != TDFX_CHIP_VSA100) {
       static const uint8_t none[] = { 0 };
       __DRIconfig **alpha_configs;
 

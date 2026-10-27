@@ -193,6 +193,15 @@ static void tdfxClearCVG( struct gl_context *ctx, GLbitfield mask,
       depth = (GLuint) (fb->_DepthMaxF * ctx->Depth.Clear) & 0xffff;
       zmask = SST_ZAWRMASK;
    }
+   /* the alpha planes in the aux buffer take the zaColor alpha */
+   if (fxMesa->alpha_rb && GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 3) &&
+       (mask & (BUFFER_BIT_FRONT_LEFT | BUFFER_BIT_BACK_LEFT))) {
+      GLubyte a;
+
+      CLAMPED_FLOAT_TO_UBYTE(a, ctx->Color.ClearColor.f[3]);
+      depth = (GLuint) a << 24;
+      zmask = SST_ZAWRMASK | SST_ENALPHABUFFER;
+   }
 
    CLAMPED_FLOAT_TO_UBYTE(c[0], ctx->Color.ClearColor.f[0]);
    CLAMPED_FLOAT_TO_UBYTE(c[1], ctx->Color.ClearColor.f[1]);
