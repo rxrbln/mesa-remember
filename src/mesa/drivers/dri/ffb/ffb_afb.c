@@ -1564,9 +1564,10 @@ static GLint afb_tex_lod(const struct gl_context *ctx, const float *v0,
 		return 0;
 	/* Sun's rho^2 = sum of the squared derivatives, about twice the ratio */
 	r = 2.0f * ta / pa;
-	if (r < 4.0f)
+	/* a bias for minified triangles trades sharpness for fewer pieces */
+	if (r < 1.0f)
 		return 0;
-	return MIN2(ilogbf(r) >> 1, maxlod);
+	return MIN2((r < 4.0f ? 0 : ilogbf(r) >> 1) + FFB_CONTEXT(ctx)->afb.lod_bias, maxlod);
 }
 
 /*
@@ -2098,6 +2099,7 @@ void ffbAfbInit(struct gl_context *ctx)
 			 !getenv("FFB_NO_TCL");
 	/* 16 bit tiles halve the downloads, FFB_TEX32 keeps 8 bit channels */
 	fmesa->afb.tex32 = getenv("FFB_TEX32") != NULL;
+	fmesa->afb.lod_bias = getenv("FFB_TEX_LOD_BIAS") ? atoi(getenv("FFB_TEX_LOD_BIAS")) : 0;
 	fmesa->afb.dirty = AFB_DIRTY_ALL;
 	fmesa->afb.fmt = -1;
 	fmesa->afb.raster = 0x04000016;	/* kernel context default */

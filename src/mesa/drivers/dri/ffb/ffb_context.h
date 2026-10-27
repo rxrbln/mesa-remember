@@ -241,6 +241,7 @@ do {	(FMESA)->state_dirty |= (STATE_MASK);		\
 	struct {
 		GLboolean	tcl;
 		GLboolean	tex32;
+		int		lod_bias;	/* base level bias, minified triangles */
 		GLuint		dirty;
 		int		fmt;
 		uint32_t	raster, shade;
