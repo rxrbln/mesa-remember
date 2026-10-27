@@ -245,6 +245,9 @@ do {	(FMESA)->state_dirty |= (STATE_MASK);		\
 		GLboolean	tex32;
 		int		lod_bias;	/* base level bias, minified triangles */
 		GLboolean	batch;		/* merge textured draws */
+		GLboolean	strip;		/* textured pieces as strips */
+		uint8_t		*strip_mode;	/* per piece of a tile, see afb_emit_pass */
+		unsigned	strip_cap;
 		struct afb_pending *pend;
 		GLuint		dirty;
 		int		fmt;

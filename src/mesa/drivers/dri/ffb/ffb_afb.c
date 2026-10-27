@@ -1900,6 +1900,113 @@ static inline void afb_begin(ffbContextPtr fmesa, unsigned n, bool raw)
 		ffbPrimBegin(fmesa, n);
 }
 
+/* One textured vertex: code word, position, color, normal, tile s,t */
+static uint32_t *afb_tex_vertex(uint32_t *p, const float *v, uint32_t code,
+				enum afb_fmt fmt, GLenum magf)
+{
+	float u = v[AFB_TV_S], vv = v[AFB_TV_T];
+
+	/* Sun's tile coordinates: 0.995 of the tile, nearest samples centred
+	 * by -1/34
+	 */
+	if (magf == GL_LINEAR) {
+		u = CLAMP(u, 0.0f, 0.995f);
+		vv = CLAMP(vv, 0.0f, 0.995f);
+	} else {
+		u = CLAMP(u * 0.995f, 0.0f, 0.995f) - 1.0f / 34.0f;
+		vv = CLAMP(vv * 0.995f, 0.0f, 0.995f) - 1.0f / 34.0f;
+	}
+	*p++ = code;
+	*p++ = afb_f(v[AFB_TV_X]);
+	*p++ = afb_f(v[AFB_TV_X + 1]);
+	*p++ = afb_f(v[AFB_TV_X + 2]);
+	if (fmt != AFB_FMT_NV) {
+		*p++ = afb_f(v[AFB_TV_R]);
+		*p++ = afb_f(v[AFB_TV_R + 1]);
+		*p++ = afb_f(v[AFB_TV_R + 2]);
+		*p++ = afb_f(v[AFB_TV_R + 3]);
+	}
+	if (fmt != AFB_FMT_CV) {
+		*p++ = afb_f(v[AFB_TV_NX]);
+		*p++ = afb_f(v[AFB_TV_NX + 1]);
+		*p++ = afb_f(v[AFB_TV_NX + 2]);
+	}
+	*p++ = afb_f(u);
+	*p++ = afb_f(vv);
+	return p;
+}
+
+/* Strip modes of a tile's pieces: fan, strip start, or continuation with
+ * the new vertex index (AFB_STRIP_NEXT + 0..2)
+ */
+#define AFB_STRIP_FAN		0
+#define AFB_STRIP_START		1
+#define AFB_STRIP_NEXT		2
+
+static bool afb_vtx_eq(const float *a, const float *b)
+{
+	return !memcmp(a, b, (AFB_TV_T + 1) * sizeof(float));
+}
+
+/* The new vertex of piece j when it is the oriented triangle (e0, e1, new) */
+static int afb_strip_next(const struct afb_tex_batch *b, unsigned j,
+			  const float *e0, const float *e1)
+{
+	const unsigned f = b->key[j].first;
+	int r;
+
+	for (r = 0; r < 3; r++)
+		if (afb_vtx_eq(b->vtx[f + r], e0) &&
+		    afb_vtx_eq(b->vtx[f + (r + 1) % 3], e1))
+			return (r + 2) % 3;
+	return -1;
+}
+
+/*
+ * Consecutive whole triangles of one tile that continue a GL strip go out
+ * like Sun's tile writer: first vertex P, then 4 (replace oldest) for every
+ * following vertex, one vertex per further triangle.  Smooth shading only,
+ * the flat provoking vertex differs.  Returns the vertices to send.
+ */
+static unsigned afb_strip_modes(const struct afb_tex_batch *b, unsigned t0,
+				unsigned t1, uint8_t *m)
+{
+	const float *p = NULL, *q = NULL;
+	unsigned j, k = 0, start = t0, nv = 0;
+
+	for (j = t0; j < t1; j++) {
+		const unsigned f = b->key[j].first;
+
+		m[j - t0] = AFB_STRIP_FAN;
+		if (b->key[j].count != 3) {
+			nv += b->key[j].count;
+			p = NULL;
+			continue;
+		}
+		if (p) {
+			/* GL strips alternate: (p, q, new), then (q, p, new) */
+			const int r = k & 1 ? afb_strip_next(b, j, q, p) :
+					      afb_strip_next(b, j, p, q);
+
+			if (r >= 0) {
+				m[start - t0] = AFB_STRIP_START;
+				m[j - t0] = AFB_STRIP_NEXT + r;
+				p = q;
+				q = b->vtx[f + r];
+				k++;
+				nv++;
+				continue;
+			}
+		}
+		start = j;
+		k = 1;
+		p = b->vtx[f + 1];
+		q = b->vtx[f + 2];
+		nv += 3;
+	}
+	return nv;
+}
+
 static bool afb_emit_pass(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bits,
 			  const struct afb_tex_batch *bt, const struct afb_desc *d, bool raw)
 {
@@ -1912,8 +2019,11 @@ static bool afb_emit_pass(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bit
 	const uint32_t parity = d->parity, border = d->border;
 	const unsigned nw = afb_tex_fmts[fmt].words;
 	const struct afb_hwfmt hwfmt = d->hwfmt;
+	/* strips change the flat shading provoking vertex */
+	const bool strip = fmesa->afb.strip && ctx->Light.ShadeModel == GL_SMOOTH;
 	uint32_t tile[AFB_TILE_WORDS_MAX], w[4], tparam[6];
 	struct afb_tile_cache *tcache;
+	uint8_t *m = NULL;
 	unsigned k, t0, nv;
 
 	afb_cmd1(fmesa, AFB_CMD_MINMAG, minf != magf);
@@ -1965,8 +2075,21 @@ static bool afb_emit_pass(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bit
 			afb_tile_put(fmesa->ffbScreen->tilecaches, tcache, key, tile, nwords);
 			tw = tile;
 		}
-		for (nv = 0, j = t0; j < t1; j++)
-			nv += b.key[j].count;
+		if (strip) {
+			if (t1 - t0 > fmesa->afb.strip_cap) {
+				uint8_t *nm = realloc(fmesa->afb.strip_mode, 2 * (t1 - t0));
+
+				if (!nm)
+					return false;
+				fmesa->afb.strip_mode = nm;
+				fmesa->afb.strip_cap = 2 * (t1 - t0);
+			}
+			m = fmesa->afb.strip_mode;
+			nv = afb_strip_modes(&b, t0, t1, m);
+		} else {
+			for (nv = 0, j = t0; j < t1; j++)
+				nv += b.key[j].count;
+		}
 
 		/* tile download through the float input stream */
 		afb_begin(fmesa, 16 + nwords + nv * nw, raw);
@@ -1988,50 +2111,39 @@ static bool afb_emit_pass(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bit
 		w[0] = 0;
 		afb_cmd(fmesa, FFB_AFB_TEX_LOAD_END, 1, w);
 
-		/* its pieces as fans: restart, then replace the middle vertex */
+		/* its pieces as fans (restart, then replace the middle vertex) or
+		 * strips
+		 */
 		for (k = 0; k < 4; k++)
 			ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_FCO(k),
 				       afb_tex_fmts[fmt].fco[k]);
 		for (j = t0; j < t1; ) {
 			unsigned j1 = j, pw = 0;
 
-			while (j1 < t1 && pw + b.key[j1].count * nw <= AFB_PKT_WORDS_MAX)
-				pw += b.key[j1++].count * nw;
+			while (j1 < t1) {
+				const unsigned n = strip && m[j1 - t0] >= AFB_STRIP_NEXT ?
+						   1 : b.key[j1].count;
+
+				if (pw + n * nw > AFB_PKT_WORDS_MAX)
+					break;
+				pw += n * nw;
+				j1++;
+			}
 			p = ffb_cmdbuf_packet(&fmesa->cmdbuf, FFB_PKT_STREAM, pw);
 			if (!p)
 				return false;
-			for (; j < j1; j++)
-			for (k = 0; k < b.key[j].count; k++) {
-				const float *v = b.vtx[b.key[j].first + k];
-				float u = v[AFB_TV_S], vv = v[AFB_TV_T];
+			for (; j < j1; j++) {
+				float (*pv)[AFB_TV_K] = &b.vtx[b.key[j].first];
+				const unsigned mode = strip ? m[j - t0] : AFB_STRIP_FAN;
 
-				/* Sun's tile coordinates: 0.995 of the tile, nearest
-				 * samples centred by -1/34
-				 */
-				if (magf == GL_LINEAR) {
-					u = CLAMP(u, 0.0f, 0.995f);
-					vv = CLAMP(vv, 0.0f, 0.995f);
-				} else {
-					u = CLAMP(u * 0.995f, 0.0f, 0.995f) - 1.0f / 34.0f;
-					vv = CLAMP(vv * 0.995f, 0.0f, 0.995f) - 1.0f / 34.0f;
+				if (mode >= AFB_STRIP_NEXT) {
+					p = afb_tex_vertex(p, pv[mode - AFB_STRIP_NEXT], 4, fmt, magf);
+					continue;
 				}
-				*p++ = k ? parity | 8 : parity;
-				*p++ = afb_f(v[AFB_TV_X]);
-				*p++ = afb_f(v[AFB_TV_X + 1]);
-				*p++ = afb_f(v[AFB_TV_X + 2]);
-				if (fmt != AFB_FMT_NV) {
-					*p++ = afb_f(v[AFB_TV_R]);
-					*p++ = afb_f(v[AFB_TV_R + 1]);
-					*p++ = afb_f(v[AFB_TV_R + 2]);
-					*p++ = afb_f(v[AFB_TV_R + 3]);
-				}
-				if (fmt != AFB_FMT_CV) {
-					*p++ = afb_f(v[AFB_TV_NX]);
-					*p++ = afb_f(v[AFB_TV_NX + 1]);
-					*p++ = afb_f(v[AFB_TV_NX + 2]);
-				}
-				*p++ = afb_f(u);
-				*p++ = afb_f(vv);
+				for (k = 0; k < b.key[j].count; k++)
+					p = afb_tex_vertex(p, pv[k], !k ? parity :
+							   mode == AFB_STRIP_START ? 4 : parity | 8,
+							   fmt, magf);
 			}
 		}
 		t0 = t1;
@@ -2154,6 +2266,9 @@ void ffbAfbFini(ffbContextPtr fmesa)
 {
 	struct afb_pending *pd = fmesa->afb.pend;
 
+	free(fmesa->afb.strip_mode);
+	fmesa->afb.strip_mode = NULL;
+	fmesa->afb.strip_cap = 0;
 	if (!pd)
 		return;
 	free(pd->b.vtx);
@@ -2506,6 +2621,7 @@ void ffbAfbInit(struct gl_context *ctx)
 	 */
 	fmesa->afb.lod_bias = getenv("FFB_TEX_LOD_BIAS") ? atoi(getenv("FFB_TEX_LOD_BIAS")) : 1;
 	fmesa->afb.batch = !getenv("FFB_NO_BATCH");
+	fmesa->afb.strip = !getenv("FFB_NO_STRIP");
 	fmesa->afb.dirty = AFB_DIRTY_ALL;
 	fmesa->afb.fmt = -1;
 	fmesa->afb.raster = 0x04000016;	/* kernel context default */
