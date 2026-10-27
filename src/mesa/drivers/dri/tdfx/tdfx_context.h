@@ -141,6 +141,7 @@ typedef struct tdfxTexInfo_t
    GLint aspect;		/* log2 of width / height, -3 ... 3 */
    GLint minLevel, maxLevel;
    GLboolean mipmap;
+   GLboolean lodBlend;		/* *_MIPMAP_LINEAR: trilinear or LOD dither */
    GLuint mode;			/* textureMode filter and clamp bits */
    GLuint lod;			/* tLOD mirror bits */
    GLfloat sScale, tScale;	/* texcoord scale factor */

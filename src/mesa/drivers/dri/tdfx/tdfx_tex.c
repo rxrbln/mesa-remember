@@ -219,6 +219,8 @@ tdfxTexSetSampler(tdfxTexInfo *ti, const struct gl_sampler_object *samp)
         ti->mipmap = GL_TRUE;
         break;
     }
+    ti->lodBlend = samp->Attrib.MinFilter == GL_NEAREST_MIPMAP_LINEAR ||
+                   samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_LINEAR;
     if (samp->Attrib.MinFilter == GL_LINEAR ||
         samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_NEAREST ||
         samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_LINEAR)

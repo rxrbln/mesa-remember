@@ -726,7 +726,7 @@ unitLodBias( struct gl_context *ctx, GLuint unit )
  */
 static void
 setupTMU( tdfxContextPtr fxMesa, GLuint tmu, struct gl_texture_object *tObj,
-	  GLuint unit, GLuint combine, GLuint cm )
+	  GLuint unit, GLuint combine, GLuint cm, GLuint lodMode )
 {
    struct gl_context *ctx = &fxMesa->glCtx;
    const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, unit);
@@ -736,8 +736,9 @@ setupTMU( tdfxContextPtr fxMesa, GLuint tmu, struct gl_texture_object *tObj,
    const GLint top = tBig ? 11 : 8;
    const GLint largeLod = top - ti->largeLog2;
    const GLint smallLod = ti->mipmap ? top - ti->smallLog2 : largeLod;
+   /* LOD dither adds 3/8 on average (spec 5.86), mostly taken back */
    const GLint lodBias = lroundf(CLAMP(unitLodBias(ctx, unit), -8.0f, 7.75f) *
-				 4.0f);
+				 4.0f) - ((lodMode & SST_TLODDITHER) ? 1 : 0);
    GLint lodMin = largeLod << SST_LOD_FRACBITS;
    GLint lodMax = smallLod << SST_LOD_FRACBITS;
    GLuint lod;
@@ -757,11 +758,12 @@ setupTMU( tdfxContextPtr fxMesa, GLuint tmu, struct gl_texture_object *tObj,
 	 (((GLuint) lodBias & 0x3f) << SST_LODBIAS_SHIFT) |
 	 ((GLuint) abs(ti->aspect) << SST_LOD_ASPECT_SHIFT) |
 	 (ti->aspect > 0 ? SST_LOD_S_IS_WIDER : 0) |
-	 (tBig ? SST_TBIG : 0);
+	 (tBig ? SST_TBIG : 0) | (lodMode & SST_LOD_ODD);
 
    tdfx_hw_set(hw, TDFX_R_TMU(tmu, TDFX_T_TEXTUREMODE),
 	       SST_TPERSP_ST | SST_TCLAMPW | ti->mode |
-	       ((GLuint) ti->format << SST_TFORMAT_SHIFT) | combine);
+	       ((GLuint) ti->format << SST_TFORMAT_SHIFT) | combine |
+	       (lodMode & (SST_TLODDITHER | SST_TRILINEAR)));
    tdfx_hw_set(hw, TDFX_R_TMU(tmu, TDFX_T_TLOD), lod);
    tdfx_hw_set(hw, TDFX_R_TMU(tmu, TDFX_T_TDETAIL), 0);
    tdfx_hw_set_bo(hw, TDFX_R_TMU(tmu, TDFX_T_TEXBASEADDR),
@@ -862,9 +864,24 @@ static GLboolean setupTextureSingleTMU( struct gl_context *ctx, GLuint unit )
 	 tdfx_hw_set(&fxMesa->hw, TDFX_R_COLOR1, envColor(texUnit));
    }
 
-   setupTMU(fxMesa, 0, tObj, unit, combine, cm);
-   if (fxMesa->hw.num_tmus > 1)
-      idleTMU(fxMesa, 1);
+   /* Glide one pass trilinear: TMU1 samples the odd levels, TMU0 the even
+    * ones and blends by the LOD fraction; else LOD dither
+    */
+   if (ti->mipmap && ti->lodBlend && ti->smallLog2 < ti->largeLog2 &&
+       fxMesa->hw.num_tmus > 1 && !TDFX_IS_NAPALM(fxMesa) &&
+       combine == TEX_COMBINE(CU_LOCAL, CU_LOCAL) &&
+       prepareTexture(ctx, unit, 1)) {
+      setupTMU(fxMesa, 0, tObj, unit,
+	       TEX_COMBINE(CU_MIX(SST_CU_M_LODFRAC), CU_MIX(SST_CU_M_LODFRAC)),
+	       cm, SST_TRILINEAR);
+      setupTMU(fxMesa, 1, tObj, unit, TEX_COMBINE(CU_LOCAL, CU_LOCAL), 0,
+	       SST_TRILINEAR | SST_LOD_ODD);
+   } else {
+      setupTMU(fxMesa, 0, tObj, unit, combine, cm,
+	       ti->mipmap && ti->lodBlend ? SST_TLODDITHER : 0);
+      if (fxMesa->hw.num_tmus > 1)
+	 idleTMU(fxMesa, 1);
+   }
    tdfx_hw_set(&fxMesa->hw, TDFX_R_FBZCOLORPATH,
 	       fbzColorPath | SST_PARMADJUST);
 
@@ -911,8 +928,12 @@ static GLboolean setupTextureDoubleTMU( struct gl_context *ctx )
 	 return GL_FALSE;
    }
 
-   setupTMU(fxMesa, 0, tObj1, 1, combine0, cm0);
-   setupTMU(fxMesa, 1, tObj0, 0, combine1, cm1);
+   setupTMU(fxMesa, 0, tObj1, 1, combine0, cm0,
+	    TDFX_TEXTURE_DATA(tObj1)->mipmap && TDFX_TEXTURE_DATA(tObj1)->lodBlend ?
+	    SST_TLODDITHER : 0);
+   setupTMU(fxMesa, 1, tObj0, 0, combine1, cm1,
+	    TDFX_TEXTURE_DATA(tObj0)->mipmap && TDFX_TEXTURE_DATA(tObj0)->lodBlend ?
+	    SST_TLODDITHER : 0);
    tdfx_hw_set(&fxMesa->hw, TDFX_R_FBZCOLORPATH,
 	       fbzColorPath | SST_PARMADJUST);
 

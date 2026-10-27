@@ -96,6 +96,7 @@
 #define SST_CU_M_ALOCAL			3
 #define SST_CU_M_TEXA			4	/* FBI: texture alpha */
 #define SST_CU_M_TEXRGB			5	/* FBI color: texture RGB */
+#define SST_CU_M_LODFRAC		5	/* TMU: LOD fraction */
 #define SST_CU_M_ITERA			6	/* VSA-100 TMU alpha: iterated */
 #define SST_CU_M_EXT			7	/* VSA-100: combineMode select */
 
@@ -221,9 +222,11 @@
 #define SST_TMINFILTER			SST_BIT(1)
 #define SST_TMAGFILTER			SST_BIT(2)
 #define SST_TCLAMPW			SST_BIT(3)
+#define SST_TLODDITHER			SST_BIT(4)
 #define SST_TCLAMPS			SST_BIT(6)
 #define SST_TCLAMPT			SST_BIT(7)
 #define SST_TFORMAT_SHIFT		8
+#define SST_TRILINEAR			SST_BIT(30)	/* textureMode */
 #define SST_TC_SHIFT			12
 #define SST_TCA_SHIFT			21
 
@@ -242,6 +245,7 @@
 #define SST_LODMIN_SHIFT		0
 #define SST_LODMAX_SHIFT		6
 #define SST_LODBIAS_SHIFT		12
+#define SST_LOD_ODD			SST_BIT(18)	/* trilinear: odd levels */
 #define SST_LOD_S_IS_WIDER		SST_BIT(20)
 #define SST_LOD_ASPECT_SHIFT		21
 #define SST_TMIRRORS			SST_BIT(28)
