@@ -359,6 +359,12 @@ ffbCreateContext(gl_api api,
 	ctx->Const.LineWidthGranularity = 1.0;
 
 	ctx->Const.MaxDrawBuffers = 1;
+
+	/* One texture unit plus the Elite3D lightmap emulation of a second */
+	if (FFB_IS_AFB(ffbScreen) && (ffbScreen->caps & FFB_CAP_FLOATS)) {
+		ctx->Const.MaxTextureUnits = 2;
+		ctx->Const.MaxTextureCoordUnits = 2;
+	}
 	ctx->Const.MaxColorAttachments = 1;
 
 	/* textures are rendered by swrast from system memory */
