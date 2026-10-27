@@ -1513,6 +1513,7 @@ struct afb_tex_batch {
 	GLint L;			/* base level of the current triangle */
 	float ts;			/* its tile size in level 0 texel units */
 	GLint nts, ntt;			/* its tiles */
+	float its;			/* 1 / ts */
 	GLenum ws, wt;
 	float rk;			/* texel/pixel area ratio per w^2 */
 	GLint maxlod;
@@ -1525,8 +1526,15 @@ static void afb_tex_level(struct afb_tex_batch *b, GLint L)
 {
 	b->L = L;
 	b->ts = (float) (AFB_TILE << L);
+	b->its = 1.0f / b->ts;
 	b->nts = MAX2((GLint) (b->sw / b->ts), 1);
 	b->ntt = MAX2((GLint) (b->th / b->ts), 1);
+}
+
+/* Tile of a repeated cell: a mask for power of two tile counts */
+static inline GLint afb_tile_wrap(GLint c, GLint n)
+{
+	return n & (n - 1) ? ((c % n) + n) % n : c & (n - 1);
 }
 
 static void afb_tex_add(struct afb_tex_batch *b, GLint cs, GLint ct,
@@ -1556,11 +1564,11 @@ static void afb_tex_add(struct afb_tex_batch *b, GLint cs, GLint ct,
 	for (i = 0; i < n; i++)
 		memcpy(b->vtx[b->nv + i], v[i], sizeof(b->vtx[0]));
 	if (b->ws == GL_REPEAT)
-		tx = ((cs % b->nts) + b->nts) % b->nts;
+		tx = afb_tile_wrap(cs, b->nts);
 	else
 		tx = CLAMP(cs, 0, b->nts - 1);
 	if (b->wt == GL_REPEAT)
-		ty = ((ct % b->ntt) + b->ntt) % b->ntt;
+		ty = afb_tile_wrap(ct, b->ntt);
 	else
 		ty = CLAMP(ct, 0, b->ntt - 1);
 	/* s, t relative to the tile of the cell; clamped cells sample the edge */
@@ -1568,9 +1576,9 @@ static void afb_tex_add(struct afb_tex_batch *b, GLint cs, GLint ct,
 		float *w = b->vtx[i];
 
 		w[AFB_TV_S] = b->ws != GL_REPEAT && cs != tx ? (cs < tx ? 0.0f : 1.0f) :
-			      w[AFB_TV_S] / b->ts - cs;
+			      w[AFB_TV_S] * b->its - cs;
 		w[AFB_TV_T] = b->wt != GL_REPEAT && ct != ty ? (ct < ty ? 0.0f : 1.0f) :
-			      w[AFB_TV_T] / b->ts - ct;
+			      w[AFB_TV_T] * b->its - ct;
 	}
 	b->key[b->n].key = AFB_KEY(b->L, tx, ty);
 	b->key[b->n].first = b->nv;
@@ -1603,10 +1611,10 @@ static bool afb_tex_cells(struct afb_tex_batch *b, float (*poly)[AFB_TV_N],
 		tmin = MIN2(tmin, poly[i][AFB_TV_T]);
 		tmax = MAX2(tmax, poly[i][AFB_TV_T]);
 	}
-	cs0 = (GLint) floorf(smin / b->ts);
-	cs1 = MAX2((GLint) ceilf(smax / b->ts) - 1, cs0);
-	ct0 = (GLint) floorf(tmin / b->ts);
-	ct1 = MAX2((GLint) ceilf(tmax / b->ts) - 1, ct0);
+	cs0 = (GLint) floorf(smin * b->its);
+	cs1 = MAX2((GLint) ceilf(smax * b->its) - 1, cs0);
+	ct0 = (GLint) floorf(tmin * b->its);
+	ct1 = MAX2((GLint) ceilf(tmax * b->its) - 1, ct0);
 	if ((int64_t) (cs1 - cs0 + 1) * (ct1 - ct0 + 1) > AFB_TEX_MAX_CELLS)
 		return false;
 	if (cs0 == cs1 && ct0 == ct1)
@@ -2006,9 +2014,16 @@ static uint32_t *afb_tex_vertex(uint32_t *p, const float *v, uint32_t code,
 #define AFB_STRIP_START		1
 #define AFB_STRIP_NEXT		2
 
-static bool afb_vtx_eq(const float *a, const float *b)
+/* Same emitted attributes; positions differ most often, they go first */
+static inline bool afb_vtx_eq(const float *a, const float *b)
 {
-	return !memcmp(a, b, (AFB_TV_T + 1) * sizeof(float));
+	const uint32_t *x = (const uint32_t *) a, *y = (const uint32_t *) b;
+	unsigned i;
+
+	for (i = 0; i <= AFB_TV_T; i++)
+		if (x[i] != y[i])
+			return false;
+	return true;
 }
 
 /* The new vertex of piece j when it is the oriented triangle (e0, e1, new) */
@@ -2237,6 +2252,8 @@ struct afb_pending {
 	unsigned tris_cap;
 	float (*st)[2];
 	unsigned st_cap;
+	float (*clip)[4];		/* clip coordinates per vertex */
+	unsigned clip_cap;
 };
 
 static struct afb_pending *afb_pend_get(ffbContextPtr fmesa)
@@ -2344,6 +2361,7 @@ void ffbAfbFini(ffbContextPtr fmesa)
 	free(pd->sb.key);
 	free(pd->tris);
 	free(pd->st);
+	free(pd->clip);
 	free(pd);
 	fmesa->afb.pend = NULL;
 }
@@ -2403,10 +2421,14 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	tris = pd->tris;
 	if (VB->Count + 1 > pd->st_cap) {
 		float (*ns)[2] = realloc(pd->st, sizeof(*ns) * (VB->Count + 1));
+		float (*nc)[4] = realloc(pd->clip, sizeof(*nc) * (VB->Count + 1));
 
-		if (!ns)
+		if (ns)
+			pd->st = ns;
+		if (nc)
+			pd->clip = nc;
+		if (!ns || !nc)
 			goto out;
-		pd->st = ns;
 		pd->st_cap = VB->Count + 1;
 	}
 	st = pd->st;
@@ -2430,6 +2452,15 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 		}
 		st[i][0] = s * sw - half;
 		st[i][1] = t * th - half;
+	}
+	/* clip coordinates once per vertex, strip vertices serve 3 triangles */
+	for (i = 0; i < VB->Count; i++) {
+		const GLfloat *p = afb_attr(pos, i);
+		const float z = pos->size > 2 ? p[2] : 0.0f;
+
+		for (c = 0; c < 4; c++)
+			pd->clip[i][c] = mvp[c] * p[0] + mvp[4 + c] * p[1] +
+					 mvp[8 + c] * z + mvp[12 + c];
 	}
 
 	nlev = mip ? obj->_MaxLevel - base + 1 : 1;
@@ -2483,9 +2514,7 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 			a[k][AFB_TV_S] = st[e][0];
 			a[k][AFB_TV_T] = st[e][1];
 			for (c = 0; c < 4; c++)
-				a[k][AFB_TV_CX + c] = mvp[c] * a[k][AFB_TV_X] +
-						      mvp[4 + c] * a[k][AFB_TV_X + 1] +
-						      mvp[8 + c] * a[k][AFB_TV_X + 2] + mvp[12 + c];
+				a[k][AFB_TV_CX + c] = pd->clip[e][c];
 		}
 		n = afb_tex_clip_view(a, ctmp);
 		for (k = 0; k < n; k++)
