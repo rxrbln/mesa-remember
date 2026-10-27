@@ -31,6 +31,8 @@
 #include "ffb_regs.h"
 #include "ffb_bo.h"
 
+struct afb_tile_caches;
+
 typedef struct {
 	__DRIscreen		*sPriv;
 	struct ffb_bo_manager	bom;
@@ -39,6 +41,7 @@ typedef struct {
 	uint32_t		board;		/* FFB_BOARD_* */
 	uint32_t		caps;		/* FFB_CAP_* */
 	uint32_t		width, height;
+	struct afb_tile_caches	*tilecaches;	/* Elite3D tiles per texture */
 } ffbScreenPrivate;
 
 /* FFB2 and later chips have the extended depth cue registers */

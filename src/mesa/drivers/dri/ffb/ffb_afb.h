@@ -43,5 +43,8 @@ void ffbAfbInit(struct gl_context *ctx);
 void ffbAfbUpdateState(struct gl_context *ctx, GLbitfield newstate);
 GLboolean ffbAfbTextureOk(struct gl_context *ctx);
 GLboolean ffbAfbTextureVBOk(struct gl_context *ctx);
+void ffbAfbInitTextureFuncs(struct dd_function_table *functions);
+struct afb_tile_caches;
+void ffbAfbFreeTileCaches(struct afb_tile_caches *m);
 
 #endif

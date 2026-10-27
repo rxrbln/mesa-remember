@@ -36,6 +36,7 @@
 #include "main/texformat.h"
 #include "util/u_endian.h"
 #include "ffb_dd.h"
+#include "ffb_afb.h"
 #include "ffb_span.h"
 #include "ffb_context.h"
 #include "ffb_clear.h"
@@ -273,4 +274,5 @@ void ffbDDInitDriverFuncs(struct dd_function_table *functions)
 	functions->Flush	= ffbDDFlush;
 	functions->Finish	= ffbDDFinish;
 	functions->Bitmap	= ffbDDBitmap;
+	ffbAfbInitTextureFuncs(functions);
 }

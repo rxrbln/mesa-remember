@@ -31,6 +31,7 @@
 #include "main/macros.h"
 #include "main/viewport.h"
 #include "main/framebuffer.h"
+#include "main/texobj.h"
 #include "math/m_matrix.h"
 #include "tnl/t_context.h"
 #include "swrast/s_context.h"
@@ -40,6 +41,7 @@
 
 #include "drm-uapi/ffb_drm.h"
 #include "ffb_context.h"
+#include "ffb_xmesa.h"
 #include "ffb_afb.h"
 #include "ffb_tris.h"
 
@@ -1107,6 +1109,266 @@ static unsigned afb_build_tile(const struct gl_texture_object *obj, GLint base,
 /* Number of words a tile download needs at most: 17x17 + six coarser */
 #define AFB_TILE_WORDS_MAX	(289 + 81 + 25 + 9 + 4 + 4 + 4 + AFB_TILE_LINE)
 
+/*
+ * Built tiles of a texture object, reused across batches and frames until
+ * an image of the object is written or reallocated.  Keyed by base level
+ * and tile; wrap, border, format and level count must match the batch.
+ */
+#define AFB_TILE_CACHE_BYTES	(32u << 20)	/* all objects of a screen */
+
+struct afb_tile_cache {
+	uint32_t ws, wt, border, code, base, nlev;
+	uint32_t *key;			/* tile key + 1, 0 empty */
+	uint32_t *off, *nw;
+	unsigned cap, n;
+	uint32_t *words;
+	size_t used, size;		/* in words */
+};
+
+struct afb_tc_slot {
+	const struct gl_texture_object *obj;
+	struct afb_tile_cache *c;
+};
+
+struct afb_tile_caches {
+	struct afb_tc_slot *slot;
+	unsigned cap, n;
+	size_t bytes;
+};
+
+static inline unsigned afb_hash(uintptr_t v, unsigned cap)
+{
+	return (unsigned) ((v * 0x9e3779b97f4a7c15ull) >> 40) & (cap - 1);
+}
+
+static void afb_tc_free(struct afb_tile_caches *m, struct afb_tile_cache *c)
+{
+	if (!c)
+		return;
+	m->bytes -= c->size * 4 + c->cap * 12;
+	free(c->key);
+	free(c->off);
+	free(c->nw);
+	free(c->words);
+	free(c);
+}
+
+/* Remove the cache of obj, backward shift keeps the probe chains */
+static void afb_tc_drop(struct afb_tile_caches *m, const struct gl_texture_object *obj)
+{
+	unsigned i, j, h;
+
+	if (!m || !m->n)
+		return;
+	for (i = afb_hash((uintptr_t) obj, m->cap); m->slot[i].obj; i = (i + 1) & (m->cap - 1))
+		if (m->slot[i].obj == obj)
+			break;
+	if (!m->slot[i].obj)
+		return;
+	afb_tc_free(m, m->slot[i].c);
+	m->slot[i].obj = NULL;
+	m->n--;
+	for (j = (i + 1) & (m->cap - 1); m->slot[j].obj; j = (j + 1) & (m->cap - 1)) {
+		h = afb_hash((uintptr_t) m->slot[j].obj, m->cap);
+		if ((j > i && (h <= i || h > j)) || (j < i && h <= i && h > j)) {
+			m->slot[i] = m->slot[j];
+			m->slot[j].obj = NULL;
+			i = j;
+		}
+	}
+}
+
+void ffbAfbFreeTileCaches(struct afb_tile_caches *m)
+{
+	unsigned i;
+
+	if (!m)
+		return;
+	for (i = 0; i < m->cap; i++)
+		if (m->slot[i].obj)
+			afb_tc_free(m, m->slot[i].c);
+	free(m->slot);
+	free(m);
+}
+
+static bool afb_tc_grow_map(struct afb_tile_caches *m)
+{
+	const unsigned cap = m->cap ? 2 * m->cap : 64;
+	struct afb_tc_slot *ns = calloc(cap, sizeof(*ns));
+	unsigned i, j;
+
+	if (!ns)
+		return false;
+	for (i = 0; i < m->cap; i++)
+		if (m->slot[i].obj) {
+			for (j = afb_hash((uintptr_t) m->slot[i].obj, cap); ns[j].obj;
+			     j = (j + 1) & (cap - 1))
+				;
+			ns[j] = m->slot[i];
+		}
+	free(m->slot);
+	m->slot = ns;
+	m->cap = cap;
+	return true;
+}
+
+/* The cache of obj for these parameters, emptied when they changed */
+static struct afb_tile_cache *afb_tc_get(ffbScreenPrivate *scr,
+					 const struct gl_texture_object *obj,
+					 const uint32_t *param)
+{
+	struct afb_tile_caches *m = scr->tilecaches;
+	struct afb_tile_cache *c;
+	unsigned i;
+
+	if (!m) {
+		m = scr->tilecaches = calloc(1, sizeof(*m));
+		if (!m)
+			return NULL;
+	}
+	/* over budget: start over */
+	if (m->bytes > AFB_TILE_CACHE_BYTES)
+		for (i = 0; i < m->cap; i++)
+			if (m->slot[i].obj) {
+				afb_tc_free(m, m->slot[i].c);
+				m->slot[i].obj = NULL;
+				m->n--;
+			}
+	if ((m->n + 1) * 2 > m->cap && !afb_tc_grow_map(m))
+		return NULL;
+	for (i = afb_hash((uintptr_t) obj, m->cap); m->slot[i].obj; i = (i + 1) & (m->cap - 1))
+		if (m->slot[i].obj == obj)
+			break;
+	c = m->slot[i].obj ? m->slot[i].c : NULL;
+	if (c && memcmp(&c->ws, param, 6 * sizeof(uint32_t))) {
+		afb_tc_free(m, c);
+		c = NULL;
+	}
+	if (!c) {
+		c = calloc(1, sizeof(*c));
+		if (!c)
+			return NULL;
+		memcpy(&c->ws, param, 6 * sizeof(uint32_t));
+		if (!m->slot[i].obj)
+			m->n++;
+		m->slot[i].obj = obj;
+		m->slot[i].c = c;
+	}
+	return c;
+}
+
+static const uint32_t *afb_tile_find(const struct afb_tile_cache *c, uint32_t key,
+				     unsigned *nwords)
+{
+	unsigned i;
+
+	if (!c || !c->n)
+		return NULL;
+	for (i = afb_hash(key, c->cap); c->key[i]; i = (i + 1) & (c->cap - 1))
+		if (c->key[i] == key + 1) {
+			*nwords = c->nw[i];
+			return c->words + c->off[i];
+		}
+	return NULL;
+}
+
+static void afb_tile_put(struct afb_tile_caches *m, struct afb_tile_cache *c,
+			 uint32_t key, const uint32_t *w, unsigned n)
+{
+	unsigned i;
+
+	if (!c)
+		return;
+	if ((c->n + 1) * 2 > c->cap) {
+		const unsigned cap = c->cap ? 2 * c->cap : 64;
+		uint32_t *nk = calloc(cap, 4), *no = malloc(cap * 4), *nn = malloc(cap * 4);
+		unsigned j;
+
+		if (!nk || !no || !nn) {
+			free(nk);
+			free(no);
+			free(nn);
+			return;
+		}
+		for (i = 0; i < c->cap; i++)
+			if (c->key[i]) {
+				for (j = afb_hash(c->key[i] - 1, cap); nk[j]; j = (j + 1) & (cap - 1))
+					;
+				nk[j] = c->key[i];
+				no[j] = c->off[i];
+				nn[j] = c->nw[i];
+			}
+		m->bytes += (cap - c->cap) * 12;
+		free(c->key);
+		free(c->off);
+		free(c->nw);
+		c->key = nk;
+		c->off = no;
+		c->nw = nn;
+		c->cap = cap;
+	}
+	if (c->used + n > c->size) {
+		const size_t size = MAX2(c->size * 2, c->used + n + 4096);
+		uint32_t *nw = realloc(c->words, size * 4);
+
+		if (!nw)
+			return;
+		m->bytes += (size - c->size) * 4;
+		c->words = nw;
+		c->size = size;
+	}
+	for (i = afb_hash(key, c->cap); c->key[i]; i = (i + 1) & (c->cap - 1))
+		;
+	c->key[i] = key + 1;
+	c->off[i] = c->used;
+	c->nw[i] = n;
+	memcpy(c->words + c->used, w, n * 4);
+	c->used += n;
+	c->n++;
+}
+
+/* Writes to and reallocations of an image drop the tiles of its object */
+static void afb_tc_invalidate(struct gl_context *ctx, struct gl_texture_image *img)
+{
+	if (img->TexObject)
+		afb_tc_drop(FFB_CONTEXT(ctx)->ffbScreen->tilecaches, img->TexObject);
+}
+
+static void afb_map_teximage(struct gl_context *ctx, struct gl_texture_image *img,
+			     GLuint slice, GLuint x, GLuint y, GLuint w, GLuint h,
+			     GLbitfield mode, GLubyte **map, GLint *stride)
+{
+	if (mode & GL_MAP_WRITE_BIT)
+		afb_tc_invalidate(ctx, img);
+	_swrast_map_teximage(ctx, img, slice, x, y, w, h, mode, map, stride);
+}
+
+static GLboolean afb_alloc_teximage(struct gl_context *ctx, struct gl_texture_image *img)
+{
+	afb_tc_invalidate(ctx, img);
+	return _swrast_alloc_texture_image_buffer(ctx, img);
+}
+
+static void afb_free_teximage(struct gl_context *ctx, struct gl_texture_image *img)
+{
+	afb_tc_invalidate(ctx, img);
+	_swrast_free_texture_image_buffer(ctx, img);
+}
+
+static void afb_delete_texture(struct gl_context *ctx, struct gl_texture_object *obj)
+{
+	afb_tc_drop(FFB_CONTEXT(ctx)->ffbScreen->tilecaches, obj);
+	_mesa_delete_texture_object(ctx, obj);
+}
+
+void ffbAfbInitTextureFuncs(struct dd_function_table *functions)
+{
+	functions->MapTextureImage = afb_map_teximage;
+	functions->AllocTextureImageBuffer = afb_alloc_teximage;
+	functions->FreeTextureImageBuffer = afb_free_teximage;
+	functions->DeleteTexture = afb_delete_texture;
+}
+
 /* Sun's codes: env base 0x20/0x26/0x2c/0x32 + L, A, I, LA, RGB, RGBA */
 static uint32_t afb_tppcr_function(GLenum env, GLenum base)
 {
@@ -1472,6 +1734,8 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	GLint maxlod, nlev;
 	const GLfloat *mvp = ctx->_ModelProjectMatrix.m;
 	const struct afb_hwfmt hwfmt = afb_tex_hwfmt(img, fmesa->afb.tex32);
+	struct afb_tile_cache *tcache;
+	uint32_t tparam[6];
 	unsigned ntris, i, k, t0, c, nv;
 	bool ok = true;
 	GLubyte bc[4];
@@ -1605,8 +1869,16 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR, magf == GL_LINEAR ? 0x80 : 0xc0);
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR, ortho ? 0x3000 : 0x2000);
 
+	tparam[0] = b.ws;
+	tparam[1] = b.wt;
+	tparam[2] = border;
+	tparam[3] = hwfmt.code | hwfmt.bpt << 16;
+	tparam[4] = base;
+	tparam[5] = nlev;
+	tcache = afb_tc_get(fmesa->ffbScreen, obj, tparam);
 	for (t0 = 0; t0 < b.n; ) {
 		const uint32_t key = b.key[t0].key;
+		const uint32_t *tw;
 		const GLint L = AFB_KEY_L(key);
 		const GLint ncoarse = mip ? MIN2(nlev - 1 - L, 6) : 0;
 		unsigned t1 = t0, nwords, j;
@@ -1614,8 +1886,13 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 
 		while (t1 < b.n && b.key[t1].key == key)
 			t1++;
-		nwords = afb_build_tile(obj, base, L, ncoarse, AFB_KEY_TX(key),
-					AFB_KEY_TY(key), b.ws, b.wt, border, hwfmt, tile);
+		tw = afb_tile_find(tcache, key, &nwords);
+		if (!tw) {
+			nwords = afb_build_tile(obj, base, L, ncoarse, AFB_KEY_TX(key),
+						AFB_KEY_TY(key), b.ws, b.wt, border, hwfmt, tile);
+			afb_tile_put(fmesa->ffbScreen->tilecaches, tcache, key, tile, nwords);
+			tw = tile;
+		}
 		for (nv = 0, j = t0; j < t1; j++)
 			nv += b.key[j].count;
 
@@ -1634,7 +1911,7 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 		p = ffb_cmdbuf_packet(&fmesa->cmdbuf, FFB_PKT_STREAM, nwords);
 		if (!p)
 			goto done;
-		memcpy(p, tile, nwords * sizeof(uint32_t));
+		memcpy(p, tw, nwords * sizeof(uint32_t));
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_INMODE, 0x17);
 		w[0] = 0;
 		afb_cmd(fmesa, FFB_AFB_TEX_LOAD_END, 1, w);

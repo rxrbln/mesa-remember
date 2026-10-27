@@ -228,6 +228,7 @@ ffbDestroyScreen(__DRIscreen *sPriv)
 		return;
 
 	ffb_bo_manager_fini(&ffbScreen->bom);
+	ffbAfbFreeTileCaches(ffbScreen->tilecaches);
 	free(ffbScreen);
 	sPriv->driverPrivate = NULL;
 }
