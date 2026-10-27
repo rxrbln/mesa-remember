@@ -865,9 +865,10 @@ static GLboolean setupTextureSingleTMU( struct gl_context *ctx, GLuint unit )
    }
 
    /* Glide one pass trilinear: TMU1 samples the odd levels, TMU0 the even
-    * ones and blends by the LOD fraction; else LOD dither
+    * ones and blends by the LOD fraction; else LOD dither.  It reads finer
+    * levels (Q3 640x480 37.2 -> 34.4 fps), so only with texture_lod_blend
     */
-   if (ti->mipmap && ti->lodBlend && ti->smallLog2 < ti->largeLog2 &&
+   if (ti->mipmap && ti->lodBlend && fxMesa->texLodBlend && ti->smallLog2 < ti->largeLog2 &&
        fxMesa->hw.num_tmus > 1 && !TDFX_IS_NAPALM(fxMesa) &&
        combine == TEX_COMBINE(CU_LOCAL, CU_LOCAL) &&
        prepareTexture(ctx, unit, 1)) {
@@ -878,7 +879,7 @@ static GLboolean setupTextureSingleTMU( struct gl_context *ctx, GLuint unit )
 	       SST_TRILINEAR | SST_LOD_ODD);
    } else {
       setupTMU(fxMesa, 0, tObj, unit, combine, cm,
-	       ti->mipmap && ti->lodBlend ? SST_TLODDITHER : 0);
+	       ti->mipmap && ti->lodBlend && fxMesa->texLodBlend ? SST_TLODDITHER : 0);
       if (fxMesa->hw.num_tmus > 1)
 	 idleTMU(fxMesa, 1);
    }
@@ -929,10 +930,12 @@ static GLboolean setupTextureDoubleTMU( struct gl_context *ctx )
    }
 
    setupTMU(fxMesa, 0, tObj1, 1, combine0, cm0,
-	    TDFX_TEXTURE_DATA(tObj1)->mipmap && TDFX_TEXTURE_DATA(tObj1)->lodBlend ?
+	    TDFX_TEXTURE_DATA(tObj1)->mipmap && TDFX_TEXTURE_DATA(tObj1)->lodBlend &&
+	    fxMesa->texLodBlend ?
 	    SST_TLODDITHER : 0);
    setupTMU(fxMesa, 1, tObj0, 0, combine1, cm1,
-	    TDFX_TEXTURE_DATA(tObj0)->mipmap && TDFX_TEXTURE_DATA(tObj0)->lodBlend ?
+	    TDFX_TEXTURE_DATA(tObj0)->mipmap && TDFX_TEXTURE_DATA(tObj0)->lodBlend &&
+	    fxMesa->texLodBlend ?
 	    SST_TLODDITHER : 0);
    tdfx_hw_set(&fxMesa->hw, TDFX_R_FBZCOLORPATH,
 	       fbzColorPath | SST_PARMADJUST);

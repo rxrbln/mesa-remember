@@ -269,6 +269,7 @@ struct tdfx_context {
    GLboolean haveHwStencil;
    GLboolean haveHwStipple;
    GLboolean texEnvApprox;	/* texenv_approx driconf option */
+   GLboolean texLodBlend;	/* texture_lod_blend driconf option */
 
    char rendererString[100];
 
@@ -343,5 +344,6 @@ extern int TDFX_DEBUG;
 #define DEBUG_VERBOSE_IOCTL	0x10
 #define DEBUG_DUMP		0x20	/* streams to TDFX_DUMP_FILE */
 #define DEBUG_VERBOSE_TEX	0x40	/* texture uploads */
+#define DEBUG_STATS		0x80	/* counters at context destruction */
 
 #endif /* __TDFX_CONTEXT_H__ */

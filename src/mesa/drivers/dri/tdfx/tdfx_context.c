@@ -81,6 +81,7 @@ static const struct debug_control debug_control[] =
     { "ioctl", DEBUG_VERBOSE_IOCTL },
     { "dump",  DEBUG_DUMP },
     { "tex",   DEBUG_VERBOSE_TEX },
+    { "stats", DEBUG_STATS },
     { NULL,    0 }
 };
 
@@ -238,6 +239,7 @@ GLboolean tdfxCreateContext( gl_api api,
 #endif
 
    fxMesa->texEnvApprox = driQueryOptionb(&fxMesa->optionCache, "texenv_approx");
+   fxMesa->texLodBlend = driQueryOptionb(&fxMesa->optionCache, "texture_lod_blend");
 
    if (driQueryOptionb(&fxMesa->optionCache, "no_rast")) {
       fprintf(stderr, "disabling 3D acceleration\n");
@@ -293,6 +295,13 @@ tdfxDestroyContext( __DRIcontext *driContextPriv )
 
    ctx = &fxMesa->glCtx;
    tdfxFlushCmdBuf( fxMesa );
+
+   if (TDFX_DEBUG & DEBUG_STATS)
+      fprintf( stderr, "tdfx: %u frames, %u texture uploads of %u requested, "
+	       "%u MB, %u buffer replacements or evictions\n",
+	       fxMesa->stats.swapBuffer, fxMesa->stats.texUpload,
+	       fxMesa->stats.reqTexUpload, fxMesa->stats.memTexUpload >> 20,
+	       fxMesa->stats.texSwaps );
 
    _mesa_meta_free( ctx );
 
