@@ -841,7 +841,6 @@ static const char *fallbackStrings[] = {
 	"LIBGL_SOFTWARE_RENDERING",
 	"Draw buffer",
 	"Secondary color",
-	"Occlusion query",
 	"Software frame"
 };
 

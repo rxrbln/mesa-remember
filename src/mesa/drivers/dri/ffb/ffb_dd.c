@@ -222,8 +222,9 @@ ffbChooseTextureFormat(struct gl_context *ctx, GLenum target,
 }
 
 /*
- * Occlusion queries: GL_ANY_SAMPLES_PASSED with the pick hit detection of
- * the Elite3D, exact sample counts by software rendering.
+ * Occlusion queries by the pick hit detection of the Elite3D, which has no
+ * sample counter: GL_SAMPLES_PASSED reports 1 for a hit, plus the exact
+ * count of software rendered spans.
  */
 static GLboolean ffbPick(ffbContextPtr fmesa, uint32_t op)
 {
@@ -241,10 +242,6 @@ static void ffbBeginQuery(struct gl_context *ctx, struct gl_query_object *q)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 
-	if (q->Target == GL_SAMPLES_PASSED) {
-		FALLBACK(ctx, FFB_BADATTR_QUERY, GL_TRUE);
-		return;
-	}
 	ffbSyncSoftware(fmesa);
 	ffbFlushCmdBuf(fmesa);
 	ffbPick(fmesa, FFB_PICK_BEGIN);
@@ -254,16 +251,13 @@ static void ffbEndQuery(struct gl_context *ctx, struct gl_query_object *q)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 
-	if (q->Target == GL_SAMPLES_PASSED) {
-		FALLBACK(ctx, FFB_BADATTR_QUERY, GL_FALSE);
-	} else {
-		/* software rendered spans count in q->Result */
-		ffbSyncSoftware(fmesa);
-		ffbFlushCmdBuf(fmesa);
-		if (ffbPick(fmesa, FFB_PICK_END))
-			q->Result = 1;
+	/* software rendered spans count in q->Result */
+	ffbSyncSoftware(fmesa);
+	ffbFlushCmdBuf(fmesa);
+	if (ffbPick(fmesa, FFB_PICK_END) && !q->Result)
+		q->Result = 1;
+	if (q->Target != GL_SAMPLES_PASSED)
 		q->Result = q->Result != 0;
-	}
 	q->Ready = GL_TRUE;
 }
 
