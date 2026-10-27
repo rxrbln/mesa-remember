@@ -778,7 +778,10 @@ static const struct {
 #define AFB_TV_NX	7
 #define AFB_TV_S	10
 #define AFB_TV_T	11
-#define AFB_TV_N	12
+#define AFB_TV_U1	12		/* lightmap unit s, t */
+#define AFB_TV_V1	13
+#define AFB_TV_CX	14		/* clip coordinates x, y, z, w */
+#define AFB_TV_N	18
 
 /* Piece keys: base level, then tile row and column of that level */
 #define AFB_KEY(L, tx, ty)	((uint32_t) (L) << 28 | (uint32_t) (ty) << 14 | (tx))
@@ -811,6 +814,43 @@ static bool afb_tex_wrap_ok(GLenum wrap)
 	return wrap == GL_REPEAT || wrap == GL_CLAMP || wrap == GL_CLAMP_TO_EDGE;
 }
 
+static bool afb_tex_image_ok(const struct gl_texture_image *img)
+{
+	if (!img || img->Border || img->Depth != 1 ||
+	    !util_is_power_of_two_nonzero(img->Width) ||
+	    !util_is_power_of_two_nonzero(img->Height) ||
+	    !swrast_texture_image_const(img)->ImageSlices ||
+	    !swrast_texture_image_const(img)->ImageSlices[0])
+		return false;
+	return (img->TexFormat == MESA_FORMAT_RGBA_UNORM8 &&
+		(img->_BaseFormat == GL_RGBA || img->_BaseFormat == GL_RGB)) ||
+	       (img->TexFormat == AFB_TEXFMT_RGBX && img->_BaseFormat == GL_RGB);
+}
+
+/*
+ * A second unit modulating the first (lightmaps) is sampled at the piece
+ * vertices into the vertex color: the pieces are split at 16 texel tile
+ * boundaries, about the lightmap texel spacing, which approximates the
+ * filtered lightmap.  Unlit only, base level, no texture matrix.
+ */
+static bool afb_lightmap_ok(struct gl_context *ctx)
+{
+	const struct gl_texture_unit *u = &ctx->Texture.Unit[1];
+	const struct gl_texture_object *obj = u->_Current;
+	const struct gl_fixedfunc_texture_unit *fu = &ctx->Texture.FixedFuncUnit[1];
+	const struct gl_sampler_object *samp;
+
+	if (!obj || obj->Target != GL_TEXTURE_2D || !obj->_BaseComplete ||
+	    obj->Attrib._Swizzle != SWIZZLE_NOOP || fu->TexGenEnabled ||
+	    fu->EnvMode != GL_MODULATE || ctx->Light.Enabled ||
+	    (ctx->Texture._TexMatEnabled & ENABLE_TEXMAT(1)))
+		return false;
+	samp = u->Sampler ? u->Sampler : &obj->Sampler;
+	return afb_tex_wrap_ok(samp->Attrib.WrapS) &&
+	       afb_tex_wrap_ok(samp->Attrib.WrapT) &&
+	       afb_tex_image_ok(obj->Image[0][obj->Attrib.BaseLevel]);
+}
+
 /* Texture state the texture unit renders like GL */
 static bool afb_tex_state_ok(struct gl_context *ctx)
 {
@@ -818,17 +858,20 @@ static bool afb_tex_state_ok(struct gl_context *ctx)
 	const struct gl_fixedfunc_texture_unit *fu = &ctx->Texture.FixedFuncUnit[0];
 	const struct gl_sampler_object *samp;
 	const struct gl_texture_image *img;
+	const bool lm = ctx->Texture._EnabledCoordUnits == 3;
 	GLenum env = fu->EnvMode;
 	GLint lv;
 
-	if (ctx->Texture._MaxEnabledTexImageUnit != 0 ||
-	    ctx->Texture._EnabledCoordUnits != 1 || !obj ||
+	if (ctx->Texture._MaxEnabledTexImageUnit != (lm ? 1 : 0) ||
+	    (ctx->Texture._EnabledCoordUnits != 1 && !lm) || !obj ||
 	    obj->Target != GL_TEXTURE_2D || !obj->_BaseComplete ||
 	    obj->Attrib._Swizzle != SWIZZLE_NOOP || fu->TexGenEnabled ||
 	    ctx->Texture.Unit[0].LodBias != 0.0f)
 		return false;
 	if (env != GL_REPLACE && env != GL_MODULATE && env != GL_BLEND &&
 	    env != GL_DECAL)
+		return false;
+	if (lm && ((env != GL_REPLACE && env != GL_MODULATE) || !afb_lightmap_ok(ctx)))
 		return false;
 	samp = afb_tex_samp(ctx);
 	if (!afb_tex_wrap_ok(samp->Attrib.WrapS) ||
@@ -843,15 +886,7 @@ static bool afb_tex_state_ok(struct gl_context *ctx)
 						 samp->Attrib.MinFilter == GL_LINEAR ?
 						 obj->Attrib.BaseLevel : obj->_MaxLevel); lv++) {
 		img = obj->Image[0][lv];
-		if (!img || img->Border || img->Depth != 1 ||
-		    !util_is_power_of_two_nonzero(img->Width) ||
-		    !util_is_power_of_two_nonzero(img->Height) ||
-		    !swrast_texture_image_const(img)->ImageSlices ||
-		    !swrast_texture_image_const(img)->ImageSlices[0])
-			return false;
-		if (!(img->TexFormat == MESA_FORMAT_RGBA_UNORM8 &&
-		      (img->_BaseFormat == GL_RGBA || img->_BaseFormat == GL_RGB)) &&
-		    !(img->TexFormat == AFB_TEXFMT_RGBX && img->_BaseFormat == GL_RGB))
+		if (!afb_tex_image_ok(img))
 			return false;
 	}
 	return true;
@@ -872,7 +907,9 @@ GLboolean ffbAfbTextureVBOk(struct gl_context *ctx)
 	GLuint i;
 
 	if (VB->AttribPtr[_TNL_ATTRIB_POS]->size > 3 ||
-	    VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 2)
+	    VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 2 ||
+	    (ctx->Texture._EnabledCoordUnits & 2 &&
+	     VB->AttribPtr[_TNL_ATTRIB_TEX1]->size > 2))
 		return GL_FALSE;
 	for (i = 0; i < VB->PrimitiveCount; i++)
 		if (VB->Primitive[i].count && VB->Primitive[i].mode < GL_TRIANGLES)
@@ -908,6 +945,39 @@ static inline uint32_t afb_texel(const struct gl_texture_image *img, GLint i,
 	/* RGBA bytes, RGB textures leave the last byte undefined */
 	return (img->_BaseFormat == GL_RGBA ? (uint32_t) p[3] << 24 : 0xff000000) |
 	       (uint32_t) p[2] << 16 | (uint32_t) p[1] << 8 | p[0];
+}
+
+/* Level sample at normalized s, t as RGBA 0..1, bilinear or nearest */
+static void afb_sample(const struct gl_texture_image *img, float s, float t,
+		       bool linear, GLenum ws, GLenum wt, float *rgba)
+{
+	float x = s * img->Width, y = t * img->Height, fx, fy;
+	uint32_t c[4];
+	GLint i, j, k;
+
+	if (!linear) {
+		c[0] = afb_texel(img, (GLint) floorf(x), (GLint) floorf(y), ws, wt, 0);
+		for (k = 0; k < 4; k++)
+			rgba[k] = (float) (c[0] >> (8 * k) & 0xff) * (1.0f / 255.0f);
+		return;
+	}
+	x -= 0.5f;
+	y -= 0.5f;
+	i = (GLint) floorf(x);
+	j = (GLint) floorf(y);
+	fx = x - i;
+	fy = y - j;
+	c[0] = afb_texel(img, i, j, ws, wt, 0);
+	c[1] = afb_texel(img, i + 1, j, ws, wt, 0);
+	c[2] = afb_texel(img, i, j + 1, ws, wt, 0);
+	c[3] = afb_texel(img, i + 1, j + 1, ws, wt, 0);
+	for (k = 0; k < 4; k++) {
+		const float t0 = (float) (c[0] >> (8 * k) & 0xff), t1 = (float) (c[1] >> (8 * k) & 0xff);
+		const float b0 = (float) (c[2] >> (8 * k) & 0xff), b1 = (float) (c[3] >> (8 * k) & 0xff);
+		const float top = t0 + fx * (t1 - t0), bot = b0 + fx * (b1 - b0);
+
+		rgba[k] = (top + fy * (bot - top)) * (1.0f / 255.0f);
+	}
 }
 
 /*
@@ -1057,8 +1127,11 @@ static void afb_tex_add(struct afb_tex_batch *b, GLint cs, GLint ct,
 	b->key[b->n - 1].key = AFB_KEY(b->L, tx, ty);
 }
 
+/* Tile cells one triangle may cover before the draw goes to software */
+#define AFB_TEX_MAX_CELLS	65536
+
 /* Split a triangle at the tile boundaries into the cells it covers */
-static void afb_tex_split(struct afb_tex_batch *b, const float *a0,
+static bool afb_tex_split(struct afb_tex_batch *b, const float *a0,
 			  const float *a1, const float *a2)
 {
 	float tri[3][AFB_TV_N], col[9][AFB_TV_N], tmp[9][AFB_TV_N], cell[9][AFB_TV_N];
@@ -1079,13 +1152,12 @@ static void afb_tex_split(struct afb_tex_batch *b, const float *a0,
 	ct1 = (GLint) ceilf(tmax / b->ts) - 1;
 	cs1 = MAX2(cs1, cs0);
 	ct1 = MAX2(ct1, ct0);
-	/* degenerate or absurdly repeated: give up on the triangle */
-	if ((int64_t) (cs1 - cs0 + 1) * (ct1 - ct0 + 1) > 4096)
-		return;
+	if ((int64_t) (cs1 - cs0 + 1) * (ct1 - ct0 + 1) > AFB_TEX_MAX_CELLS)
+		return false;
 
 	if (cs0 == cs1 && ct0 == ct1) {
 		afb_tex_add(b, cs0, ct0, tri, 0, 1, 2);
-		return;
+		return true;
 	}
 	for (cs = cs0; cs <= cs1; cs++) {
 		n = afb_clip_poly(tri, 3, tmp, AFB_TV_S, cs * b->ts, 1.0f);
@@ -1099,6 +1171,7 @@ static void afb_tex_split(struct afb_tex_batch *b, const float *a0,
 				afb_tex_add(b, cs, ct, cell, 0, k - 1, k);
 		}
 	}
+	return true;
 }
 
 static int afb_tex_key_cmp(const void *a, const void *b)
@@ -1109,41 +1182,32 @@ static int afb_tex_key_cmp(const void *a, const void *b)
 	return ta < tb ? -1 : ta > tb;
 }
 
-/* Window position for the level of detail estimate */
-static bool afb_tex_window(struct gl_context *ctx, const GLfloat *v, GLuint size,
-			   float *wx, float *wy)
-{
-	const GLfloat *m = ctx->_ModelProjectMatrix.m;
-	const float z = size > 2 ? v[2] : 0.0f;
-	const float cx = m[0] * v[0] + m[4] * v[1] + m[8] * z + m[12];
-	const float cy = m[1] * v[0] + m[5] * v[1] + m[9] * z + m[13];
-	const float cw = m[3] * v[0] + m[7] * v[1] + m[11] * z + m[15];
-
-	if (cw <= 1e-6f)
-		return false;
-	*wx = cx / cw * ctx->ViewportArray[0].Width * 0.5f;
-	*wy = cy / cw * ctx->ViewportArray[0].Height * 0.5f;
-	return true;
-}
 
 /*
  * Base level of a triangle from its texel to pixel area ratio: the finest
- * level its pixels need, the tile pyramid covers the coarser ones.
+ * level its pixels need, the tile pyramid covers the coarser ones.  The
+ * vertices are inside the view volume (w > 0).
  */
-static GLint afb_tex_lod(struct gl_context *ctx, const GLvector4f *pos,
-			 const GLuint *tri, const float (*st)[2], GLint maxlod)
+static GLint afb_tex_lod(const struct gl_context *ctx, const float *v0,
+			 const float *v1, const float *v2, GLint maxlod)
 {
+	const float sx = ctx->ViewportArray[0].Width * 0.5f;
+	const float sy = ctx->ViewportArray[0].Height * 0.5f;
+	const float *v[3] = { v0, v1, v2 };
 	float x[3], y[3], ta, pa, r;
 	unsigned k;
 
 	if (maxlod <= 0)
 		return 0;
-	for (k = 0; k < 3; k++)
-		if (!afb_tex_window(ctx, afb_attr(pos, tri[k]), pos->size, &x[k], &y[k]))
-			return 0;
+	for (k = 0; k < 3; k++) {
+		const float iw = 1.0f / v[k][AFB_TV_CX + 3];
+
+		x[k] = v[k][AFB_TV_CX] * iw * sx;
+		y[k] = v[k][AFB_TV_CX + 1] * iw * sy;
+	}
 	pa = fabsf((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
-	ta = fabsf((st[tri[1]][0] - st[tri[0]][0]) * (st[tri[2]][1] - st[tri[0]][1]) -
-		   (st[tri[2]][0] - st[tri[0]][0]) * (st[tri[1]][1] - st[tri[0]][1]));
+	ta = fabsf((v1[AFB_TV_S] - v0[AFB_TV_S]) * (v2[AFB_TV_T] - v0[AFB_TV_T]) -
+		   (v2[AFB_TV_S] - v0[AFB_TV_S]) * (v1[AFB_TV_T] - v0[AFB_TV_T]));
 	if (pa <= 0.0f)
 		return 0;
 	/* Sun's rho^2 = sum of the squared derivatives, about twice the ratio */
@@ -1151,6 +1215,62 @@ static GLint afb_tex_lod(struct gl_context *ctx, const GLvector4f *pos,
 	if (r < 4.0f)
 		return 0;
 	return MIN2(ilogbf(r) >> 1, maxlod);
+}
+
+/*
+ * Clip a triangle to the view volume on the host: only visible texture
+ * area gets tiled, and the level estimate sees w > 0.  Clip coordinates
+ * are linear in the object attributes, one parameter interpolates all.
+ * Returns the polygon size, 0 when invisible.
+ */
+static unsigned afb_tex_clip_view(float (*poly)[AFB_TV_N], float (*tmp)[AFB_TV_N])
+{
+	static const float planes[6][4] = {
+		{ 1, 0, 0, 1 }, { -1, 0, 0, 1 }, { 0, 1, 0, 1 },
+		{ 0, -1, 0, 1 }, { 0, 0, 1, 1 }, { 0, 0, -1, 1 },
+	};
+	float (*in)[AFB_TV_N] = poly, (*out)[AFB_TV_N] = tmp, (*sw)[AFB_TV_N];
+	unsigned n = 3, p, i, m, k, outside = 0;
+
+	for (i = 0; i < 3; i++) {
+		const float *c = &poly[i][AFB_TV_CX];
+
+		outside |= (c[0] > c[3]) | (c[0] < -c[3]) << 1 | (c[1] > c[3]) << 2 |
+			   (c[1] < -c[3]) << 3 | (c[2] > c[3]) << 4 | (c[2] < -c[3]) << 5;
+	}
+	if (!outside)
+		return 3;
+	for (p = 0; p < 6 && n >= 3; p++) {
+		const float *pl = planes[p];
+
+		m = 0;
+		for (i = 0; i < n; i++) {
+			const float *a = in[i], *b = in[(i + 1) % n];
+			const float da = pl[0] * a[AFB_TV_CX] + pl[1] * a[AFB_TV_CX + 1] +
+					 pl[2] * a[AFB_TV_CX + 2] + pl[3] * a[AFB_TV_CX + 3];
+			const float db = pl[0] * b[AFB_TV_CX] + pl[1] * b[AFB_TV_CX + 1] +
+					 pl[2] * b[AFB_TV_CX + 2] + pl[3] * b[AFB_TV_CX + 3];
+
+			if (da >= 0.0f)
+				memcpy(out[m++], a, sizeof(float) * AFB_TV_N);
+			if ((da >= 0.0f) != (db >= 0.0f)) {
+				const float t = da / (da - db);
+
+				for (k = 0; k < AFB_TV_N; k++)
+					out[m][k] = a[k] + t * (b[k] - a[k]);
+				m++;
+			}
+		}
+		n = m;
+		sw = in;
+		in = out;
+		out = sw;
+	}
+	if (n < 3)
+		return 0;
+	if (in != poly)
+		memcpy(poly, in, sizeof(float) * AFB_TV_N * n);
+	return n;
 }
 
 /* Triangles of the primitives as vertex index triples, GL winding */
@@ -1230,7 +1350,8 @@ static inline unsigned afb_tex_tris_pkt(unsigned nw)
 	return 0xfff0 / (3 * nw);
 }
 
-static void afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bits)
+/* Returns false, with nothing emitted, for draws left to software */
+static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bits)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
@@ -1246,6 +1367,14 @@ static void afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	const GLvector4f *nrm = VB->AttribPtr[_TNL_ATTRIB_NORMAL];
 	const GLvector4f *col = VB->AttribPtr[_TNL_ATTRIB_COLOR0];
 	const GLvector4f *tc = VB->AttribPtr[_TNL_ATTRIB_TEX0];
+	const GLvector4f *tc1 = VB->AttribPtr[_TNL_ATTRIB_TEX1];
+	const bool lm = ctx->Texture._EnabledCoordUnits == 3;
+	const struct gl_texture_object *lobj = ctx->Texture.Unit[1]._Current;
+	const struct gl_sampler_object *lsamp = lm ? (ctx->Texture.Unit[1].Sampler ?
+						      ctx->Texture.Unit[1].Sampler :
+						      &lobj->Sampler) : NULL;
+	const struct gl_texture_image *limg = lm ? lobj->Image[0][lobj->Attrib.BaseLevel] : NULL;
+	const bool vcolor = !lm || fu->EnvMode == GL_MODULATE;
 	GLmatrix *tm = ctx->TextureMatrixStack[0].Top;
 	const float sw = MAX2(img->Width, AFB_TILE), th = MAX2(img->Height, AFB_TILE);
 	const float half = magf == GL_LINEAR ? 0.5f : 0.0f;
@@ -1256,7 +1385,9 @@ static void afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	float (*st)[2] = NULL;
 	uint32_t border, tile[AFB_TILE_WORDS_MAX], w[4];
 	GLint maxlod, nlev;
-	unsigned ntris, i, k, t0;
+	const GLfloat *mvp = ctx->_ModelProjectMatrix.m;
+	unsigned ntris, i, k, t0, c;
+	bool ok = true;
 	GLubyte bc[4];
 
 	ntris = afb_tex_triangles(VB, &tris);
@@ -1295,8 +1426,9 @@ static void afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 
 	/* attributes per triangle, split at the tile boundaries */
 	for (i = 0; i < ntris; i++) {
-		/* unused attributes zero: the tile clipper interpolates all of them */
-		float a[3][AFB_TV_N] = { { 0 } };
+		/* unused attributes zero: the clippers interpolate all of them */
+		float a[9][AFB_TV_N] = { { 0 } }, ctmp[9][AFB_TV_N];
+		unsigned n;
 
 		for (k = 0; k < 3; k++) {
 			const GLuint e = tris[i][k];
@@ -1320,12 +1452,27 @@ static void afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 				a[k][AFB_TV_NX + 1] = n[1];
 				a[k][AFB_TV_NX + 2] = n[2];
 			}
+			if (lm) {
+				const GLfloat *c1 = afb_attr(tc1, e);
+
+				a[k][AFB_TV_U1] = c1[0];
+				a[k][AFB_TV_V1] = tc1->size > 1 ? c1[1] : 0.0f;
+			}
 			a[k][AFB_TV_S] = st[e][0];
 			a[k][AFB_TV_T] = st[e][1];
+			for (c = 0; c < 4; c++)
+				a[k][AFB_TV_CX + c] = mvp[c] * a[k][AFB_TV_X] +
+						      mvp[4 + c] * a[k][AFB_TV_X + 1] +
+						      mvp[8 + c] * a[k][AFB_TV_X + 2] + mvp[12 + c];
 		}
-		afb_tex_level(&b, afb_tex_lod(ctx, pos, tris[i], (const float (*)[2]) st,
-					      maxlod));
-		afb_tex_split(&b, a[0], a[1], a[2]);
+		n = afb_tex_clip_view(a, ctmp);
+		for (k = 2; k < n; k++) {
+			afb_tex_level(&b, afb_tex_lod(ctx, a[0], a[k - 1], a[k], maxlod));
+			if (!afb_tex_split(&b, a[0], a[k - 1], a[k])) {
+				ok = false;
+				goto out;
+			}
+		}
 	}
 	if (!b.n)
 		goto out;
@@ -1360,7 +1507,8 @@ static void afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	}
 	/* TPPCR fields, each with its own edit bit */
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR,
-		       afb_tppcr_function(fu->EnvMode, img->_BaseFormat));
+		       afb_tppcr_function(lm ? GL_MODULATE : fu->EnvMode,
+					  img->_BaseFormat));
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR, 0x20000);
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR,
 		       !mip ? 0x400 : (minf == GL_NEAREST_MIPMAP_LINEAR ||
@@ -1432,7 +1580,15 @@ static void afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 				*p++ = afb_f(v[AFB_TV_X]);
 				*p++ = afb_f(v[AFB_TV_X + 1]);
 				*p++ = afb_f(v[AFB_TV_X + 2]);
-				if (fmt != AFB_FMT_NV) {
+				if (lm) {
+					float l[4];
+
+					afb_sample(limg, v[AFB_TV_U1], v[AFB_TV_V1],
+						   lsamp->Attrib.MagFilter != GL_NEAREST,
+						   lsamp->Attrib.WrapS, lsamp->Attrib.WrapT, l);
+					for (c = 0; c < 4; c++)
+						*p++ = afb_f(vcolor ? v[AFB_TV_R + c] * l[c] : l[c]);
+				} else if (fmt != AFB_FMT_NV) {
 					*p++ = afb_f(v[AFB_TV_R]);
 					*p++ = afb_f(v[AFB_TV_R + 1]);
 					*p++ = afb_f(v[AFB_TV_R + 2]);
@@ -1462,6 +1618,7 @@ out:
 	free(b.key);
 	free(tris);
 	free(st);
+	return ok;
 }
 
 static GLboolean afb_run_tcl(struct gl_context *ctx,
@@ -1504,7 +1661,12 @@ static GLboolean afb_run_tcl(struct gl_context *ctx,
 		afb_emit_state(ctx);
 
 	if (ctx->Texture._MaxEnabledTexImageUnit != -1) {
-		afb_emit_textured(ctx, fmt, bits);
+		if (!afb_emit_textured(ctx, fmt, bits)) {
+			fmesa->sw_used = GL_TRUE;
+			if (!(fmesa->bad_fragment_attrs & FFB_BADATTR_STICKY))
+				FALLBACK(ctx, FFB_BADATTR_STICKY, GL_TRUE);
+			return GL_TRUE;
+		}
 		if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer))
 			fmesa->front_buffer_dirty = GL_TRUE;
 		return GL_FALSE;
