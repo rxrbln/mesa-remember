@@ -46,5 +46,8 @@ GLboolean ffbAfbTextureVBOk(struct gl_context *ctx);
 void ffbAfbInitTextureFuncs(struct dd_function_table *functions);
 struct afb_tile_caches;
 void ffbAfbFreeTileCaches(struct afb_tile_caches *m);
+struct ffb_context_t;
+void ffbAfbFlushPending(struct ffb_context_t *fmesa);
+void ffbAfbFini(struct ffb_context_t *fmesa);
 
 #endif

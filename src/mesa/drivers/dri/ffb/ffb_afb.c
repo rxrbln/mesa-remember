@@ -534,12 +534,20 @@ static enum afb_fmt afb_format(struct gl_context *ctx)
 }
 
 /* Raster state of the primitive class: Z and color from the floats */
-static void afb_class(struct gl_context *ctx, GLenum mode)
+/* Raster class of a primitive type: PPC, raster kind, shading, FG alpha */
+struct afb_class_state {
+	uint32_t ppc, raster, shade, fg;
+};
+
+static void afb_class_compute(struct gl_context *ctx, GLenum mode,
+			      struct afb_class_state *cs)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	const bool flat = ctx->Light.ShadeModel == GL_FLAT;
 	uint32_t raster, shade = 0, ppc;
 	bool vertex_alpha;
+
+	cs->fg = fmesa->fg;
 
 	switch (mode) {
 	case GL_POINTS:
@@ -586,32 +594,44 @@ static void afb_class(struct gl_context *ctx, GLenum mode)
 		ppc |= FFB_PPC_ABE_ENABLE;
 		if (fmesa->blend_const || !vertex_alpha) {
 			ppc |= FFB_PPC_XS_CONST;
-			if (!fmesa->blend_const &&
-			    fmesa->fg != fmesa->afb.fg_alpha) {
-				fmesa->fg = fmesa->afb.fg_alpha;
-				FFB_MAKE_DIRTY(fmesa, FFB_STATE_FG);
-			}
+			if (!fmesa->blend_const)
+				cs->fg = fmesa->afb.fg_alpha;
 		} else {
 			ppc |= FFB_PPC_XS_VAR;
 		}
 	} else {
 		ppc |= FFB_PPC_ABE_DISABLE | FFB_PPC_XS_WID;
 	}
-	if (ppc != fmesa->ppc) {
-		fmesa->ppc = ppc;
+	cs->ppc = ppc;
+	cs->raster = raster;
+	cs->shade = shade;
+}
+
+static void afb_class(struct gl_context *ctx, GLenum mode)
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+	struct afb_class_state cs;
+
+	afb_class_compute(ctx, mode, &cs);
+	if (cs.fg != fmesa->fg) {
+		fmesa->fg = cs.fg;
+		FFB_MAKE_DIRTY(fmesa, FFB_STATE_FG);
+	}
+	if (cs.ppc != fmesa->ppc) {
+		fmesa->ppc = cs.ppc;
 		FFB_MAKE_DIRTY(fmesa, FFB_STATE_PPC);
 	}
 	/* the host path sets its own raster primitive state again */
 	fmesa->raster_primitive = GL_POLYGON + 1;
 
 	ffbPrimBegin(fmesa, 8);
-	if (raster != fmesa->afb.raster) {
-		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_RASTER, raster);
-		fmesa->afb.raster = raster;
+	if (cs.raster != fmesa->afb.raster) {
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_RASTER, cs.raster);
+		fmesa->afb.raster = cs.raster;
 	}
-	if (shade != fmesa->afb.shade) {
-		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_SHADE, shade);
-		fmesa->afb.shade = shade;
+	if (cs.shade != fmesa->afb.shade) {
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_SHADE, cs.shade);
+		fmesa->afb.shade = cs.shade;
 	}
 }
 
@@ -1378,6 +1398,8 @@ static void afb_tile_put(struct afb_tile_caches *m, struct afb_tile_cache *c,
 /* Writes to and reallocations of an image drop the tiles of its object */
 static void afb_tc_invalidate(struct gl_context *ctx, struct gl_texture_image *img)
 {
+	/* recorded pieces build their tiles from the images at the flush */
+	ffbAfbFlushPending(FFB_CONTEXT(ctx));
 	if (img->TexObject)
 		afb_tc_drop(FFB_CONTEXT(ctx)->ffbScreen->tilecaches, img->TexObject);
 }
@@ -1405,6 +1427,7 @@ static void afb_free_teximage(struct gl_context *ctx, struct gl_texture_image *i
 
 static void afb_delete_texture(struct gl_context *ctx, struct gl_texture_object *obj)
 {
+	ffbAfbFlushPending(FFB_CONTEXT(ctx));
 	afb_tc_drop(FFB_CONTEXT(ctx)->ffbScreen->tilecaches, obj);
 	_mesa_delete_texture_object(ctx, obj);
 }
@@ -1792,71 +1815,94 @@ static float afb_tex_near(const struct gl_context *ctx)
 /* Stream packet limit, the packet count field has 16 bits */
 #define AFB_PKT_WORDS_MAX	0xfff0
 
-/* One texture pass over the pieces of a batch */
-struct afb_pass {
+/* Texture state of a pass, resolved when its pieces are recorded */
+struct afb_desc {
 	const struct gl_texture_object *obj;
-	const struct gl_sampler_object *samp;
-	const struct gl_fixedfunc_texture_unit *fu;
-	GLenum env;			/* texture function */
-	bool lm;			/* second unit sampled into the colors */
-	const struct gl_texture_image *limg;
-	const struct gl_sampler_object *lsamp;
-	bool vcolor;
+	const struct gl_texture_image *img;
+	GLint base, nlev;
+	GLenum minf, magf, env;
+	bool mip, ortho;
+	uint32_t border, envcol, parity;
+	float near;
+	struct afb_hwfmt hwfmt;
 };
 
+static void afb_desc_init(struct gl_context *ctx, struct afb_desc *d,
+			  const struct gl_texture_object *obj,
+			  const struct gl_sampler_object *samp,
+			  const struct gl_fixedfunc_texture_unit *fu, GLenum env)
+{
+	GLubyte c[4];
+	unsigned i;
+
+	memset(d, 0, sizeof(*d));
+	d->obj = obj;
+	d->base = obj->Attrib.BaseLevel;
+	d->img = obj->Image[0][d->base];
+	d->minf = samp->Attrib.MinFilter;
+	d->magf = samp->Attrib.MagFilter;
+	d->mip = d->minf != GL_NEAREST && d->minf != GL_LINEAR;
+	d->nlev = d->mip ? obj->_MaxLevel - d->base + 1 : 1;
+	d->env = env;
+	d->ortho = afb_ortho(ctx);
+	d->near = d->ortho ? 0.0f : afb_tex_near(ctx);
+	d->parity = ctx->Polygon.FrontFace == GL_CCW ? 0x10 : 0;
+	d->hwfmt = afb_tex_hwfmt(d->img, FFB_CONTEXT(ctx)->afb.tex32);
+	for (i = 0; i < 4; i++)
+		UNCLAMPED_FLOAT_TO_UBYTE(c[i], samp->Attrib.state.border_color.f[i]);
+	d->border = (uint32_t) c[3] << 24 | c[2] << 16 | c[1] << 8 | c[0];
+	for (i = 0; i < 4; i++)
+		UNCLAMPED_FLOAT_TO_UBYTE(c[i], fu->EnvColor[i]);
+	d->envcol = (uint32_t) c[3] << 24 | c[2] << 16 | c[1] << 8 | c[0];
+}
+
+static bool afb_desc_eq(const struct afb_desc *a, const struct afb_desc *b)
+{
+	return a->obj == b->obj && a->img == b->img && a->base == b->base &&
+	       a->nlev == b->nlev && a->minf == b->minf && a->magf == b->magf &&
+	       a->env == b->env && a->ortho == b->ortho && a->border == b->border &&
+	       a->envcol == b->envcol && a->parity == b->parity && a->near == b->near &&
+	       a->hwfmt.code == b->hwfmt.code && a->hwfmt.bpt == b->hwfmt.bpt;
+}
+
+/* Raw emission (merged pieces) keeps the state written when they began */
+static inline void afb_begin(ffbContextPtr fmesa, unsigned n, bool raw)
+{
+	if (!raw)
+		ffbPrimBegin(fmesa, n);
+}
+
 static bool afb_emit_pass(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bits,
-			  const struct afb_tex_batch *bt, const struct afb_pass *ps)
+			  const struct afb_tex_batch *bt, const struct afb_desc *d, bool raw)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	const struct afb_tex_batch b = *bt;
-	const struct gl_texture_object *obj = ps->obj;
-	const struct gl_sampler_object *samp = ps->samp;
-	const struct gl_fixedfunc_texture_unit *fu = ps->fu;
-	const GLint base = obj->Attrib.BaseLevel;
-	const struct gl_texture_image *img = obj->Image[0][base];
-	const GLenum minf = samp->Attrib.MinFilter, magf = samp->Attrib.MagFilter;
-	const bool mip = minf != GL_NEAREST && minf != GL_LINEAR;
-	const GLint nlev = mip ? obj->_MaxLevel - base + 1 : 1;
-	const bool ortho = afb_ortho(ctx);
-	const bool lm = ps->lm, vcolor = ps->vcolor;
-	const struct gl_texture_image *limg = ps->limg;
-	const struct gl_sampler_object *lsamp = ps->lsamp;
-	const uint32_t parity = ctx->Polygon.FrontFace == GL_CCW ? 0x10 : 0;
+	const struct gl_texture_object *obj = d->obj;
+	const GLint base = d->base, nlev = d->nlev;
+	const GLenum minf = d->minf, magf = d->magf;
+	const bool mip = d->mip;
+	const uint32_t parity = d->parity, border = d->border;
 	const unsigned nw = afb_tex_fmts[fmt].words;
-	const struct afb_hwfmt hwfmt = afb_tex_hwfmt(img, fmesa->afb.tex32);
-	uint32_t border, tile[AFB_TILE_WORDS_MAX], w[4], tparam[6];
+	const struct afb_hwfmt hwfmt = d->hwfmt;
+	uint32_t tile[AFB_TILE_WORDS_MAX], w[4], tparam[6];
 	struct afb_tile_cache *tcache;
-	unsigned k, t0, c, nv;
-	GLubyte bc[4];
+	unsigned k, t0, nv;
 
-	UNCLAMPED_FLOAT_TO_UBYTE(bc[0], samp->Attrib.state.border_color.f[0]);
-	UNCLAMPED_FLOAT_TO_UBYTE(bc[1], samp->Attrib.state.border_color.f[1]);
-	UNCLAMPED_FLOAT_TO_UBYTE(bc[2], samp->Attrib.state.border_color.f[2]);
-	UNCLAMPED_FLOAT_TO_UBYTE(bc[3], samp->Attrib.state.border_color.f[3]);
-	border = (uint32_t) bc[3] << 24 | bc[2] << 16 | bc[1] << 8 | bc[0];
 	afb_cmd1(fmesa, AFB_CMD_MINMAG, minf != magf);
 	w[0] = 0;
-	w[1] = ortho ? 0 : afb_f(afb_tex_near(ctx));
+	w[1] = d->ortho ? 0 : afb_f(d->near);
 	afb_cmd(fmesa, AFB_CMD_TEX_HEADER, 2, w);
-	ffbPrimBegin(fmesa, 16);
+	afb_begin(fmesa, 16, raw);
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_MER, 0x30);
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_RASTER, AFB_RASTER_FILL);
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_RASTER, AFB_RASTER_TEXTURED);
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_PRIM,
 		       (bits & AFB_PRIM_STATE_MASK) | AFB_PRIM_TEXTURED);
-	if (ps->env == GL_BLEND) {
-		GLubyte ec[4];
-
-		UNCLAMPED_FLOAT_TO_UBYTE(ec[0], fu->EnvColor[0]);
-		UNCLAMPED_FLOAT_TO_UBYTE(ec[1], fu->EnvColor[1]);
-		UNCLAMPED_FLOAT_TO_UBYTE(ec[2], fu->EnvColor[2]);
-		UNCLAMPED_FLOAT_TO_UBYTE(ec[3], fu->EnvColor[3]);
-		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXENV,
-			       (uint32_t) ec[3] << 24 | ec[2] << 16 | ec[1] << 8 | ec[0]);
-	}
+	if (d->env == GL_BLEND)
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXENV, d->envcol);
 	/* TPPCR fields, each with its own edit bit */
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR,
-		       afb_tppcr_function(ps->env, img->_BaseFormat));
+		       afb_tppcr_function(d->env, d->img->_BaseFormat));
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR, 0x20000);
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR,
 		       !mip ? 0x400 : (minf == GL_NEAREST_MIPMAP_LINEAR ||
@@ -1865,7 +1911,7 @@ static bool afb_emit_pass(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bit
 		       (minf == GL_NEAREST || minf == GL_NEAREST_MIPMAP_NEAREST ||
 			minf == GL_NEAREST_MIPMAP_LINEAR) ? 0x300 : 0x200);
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR, magf == GL_LINEAR ? 0x80 : 0xc0);
-	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR, ortho ? 0x3000 : 0x2000);
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR, d->ortho ? 0x3000 : 0x2000);
 
 	tparam[0] = b.ws;
 	tparam[1] = b.wt;
@@ -1895,7 +1941,7 @@ static bool afb_emit_pass(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bit
 			nv += b.key[j].count;
 
 		/* tile download through the float input stream */
-		ffbPrimBegin(fmesa, 16 + nwords + nv * nw);
+		afb_begin(fmesa, 16 + nwords + nv * nw, raw);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXLVL, nlev - 1 - L);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXFMT,
 			       hwfmt.code | (60 / hwfmt.bpt) << 2 | 3);
@@ -1945,15 +1991,7 @@ static bool afb_emit_pass(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bit
 				*p++ = afb_f(v[AFB_TV_X]);
 				*p++ = afb_f(v[AFB_TV_X + 1]);
 				*p++ = afb_f(v[AFB_TV_X + 2]);
-				if (lm) {
-					float l[4];
-
-					afb_sample(limg, v[AFB_TV_U1], v[AFB_TV_V1],
-						   lsamp->Attrib.MagFilter != GL_NEAREST,
-						   lsamp->Attrib.WrapS, lsamp->Attrib.WrapT, l);
-					for (c = 0; c < 4; c++)
-						*p++ = afb_f(vcolor ? v[AFB_TV_R + c] * l[c] : l[c]);
-				} else if (fmt != AFB_FMT_NV) {
+				if (fmt != AFB_FMT_NV) {
 					*p++ = afb_f(v[AFB_TV_R]);
 					*p++ = afb_f(v[AFB_TV_R + 1]);
 					*p++ = afb_f(v[AFB_TV_R + 2]);
@@ -1972,6 +2010,118 @@ static bool afb_emit_pass(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bit
 	}
 
 	return true;
+}
+
+/*
+ * Textured draws are merged while texture and raster state stay the same
+ * (lightmap rebinds between Quake surfaces do not matter, the lightmap is
+ * in the piece colors): the pieces of all of them are sorted by tile and
+ * every tile goes out once.  The raster state was written when the run
+ * began; anything else writing commands flushes the run first, raw.
+ */
+#define AFB_PEND_MAX_VERTS	(64 * 1024)
+
+struct afb_pending {
+	struct afb_tex_batch b;
+	struct afb_desc d;
+	struct afb_class_state cs;
+	enum afb_fmt fmt;
+	uint32_t bits;
+	bool active;
+};
+
+static void afb_pend_append(struct afb_pending *pd, const struct afb_tex_batch *b)
+{
+	unsigned i;
+
+	if (pd->b.n + b->n > pd->b.size) {
+		const unsigned size = MAX2(2 * pd->b.size, pd->b.n + b->n);
+		struct afb_tex_key *nk = realloc(pd->b.key, size * sizeof(*nk));
+
+		if (!nk)
+			return;
+		pd->b.key = nk;
+		pd->b.size = size;
+	}
+	if (pd->b.nv + b->nv > pd->b.vsize) {
+		const unsigned size = MAX2(2 * pd->b.vsize, pd->b.nv + b->nv);
+		float (*nv)[AFB_TV_K] = realloc(pd->b.vtx, size * sizeof(*nv));
+
+		if (!nv)
+			return;
+		pd->b.vtx = nv;
+		pd->b.vsize = size;
+	}
+	memcpy(pd->b.vtx + pd->b.nv, b->vtx, b->nv * sizeof(*b->vtx));
+	for (i = 0; i < b->n; i++) {
+		pd->b.key[pd->b.n + i] = b->key[i];
+		pd->b.key[pd->b.n + i].first += pd->b.nv;
+	}
+	pd->b.n += b->n;
+	pd->b.nv += b->nv;
+}
+
+void ffbAfbFlushPending(ffbContextPtr fmesa)
+{
+	struct afb_pending *pd = fmesa->afb.pend;
+
+	if (!pd || !pd->active)
+		return;
+	pd->active = false;
+	qsort(pd->b.key, pd->b.n, sizeof(*pd->b.key), afb_tex_key_cmp);
+	afb_emit_pass(&fmesa->glCtx, pd->fmt, pd->bits, &pd->b, &pd->d, true);
+	/* back to untextured fill, the stream routing is gone */
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_RASTER, AFB_RASTER_FILL);
+	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_MER, 0x20);
+	fmesa->afb.raster = AFB_RASTER_FILL;
+	fmesa->afb.fmt = -1;
+	pd->b.n = pd->b.nv = 0;
+}
+
+static void afb_defer(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bits,
+		      const struct afb_tex_batch *b, const struct afb_desc *d)
+{
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
+	struct afb_pending *pd = fmesa->afb.pend;
+	struct afb_class_state cs;
+
+	if (!pd) {
+		pd = fmesa->afb.pend = calloc(1, sizeof(*pd));
+		if (!pd)
+			return;
+	}
+	afb_class_compute(ctx, GL_TRIANGLES, &cs);
+	if (pd->active && pd->fmt == fmt && pd->bits == bits && afb_desc_eq(&pd->d, d) &&
+	    !memcmp(&pd->cs, &cs, sizeof(cs)) && cs.ppc == fmesa->ppc &&
+	    cs.fg == fmesa->fg && !fmesa->state_dirty && !fmesa->bind_dirty &&
+	    !fmesa->sw_active && !fmesa->have_shadows &&
+	    pd->b.ws == b->ws && pd->b.wt == b->wt &&
+	    pd->b.nv + b->nv <= AFB_PEND_MAX_VERTS) {
+		fmesa->hw_gen++;
+	} else {
+		ffbAfbFlushPending(fmesa);
+		afb_class(ctx, GL_TRIANGLES);
+		pd->active = true;
+		pd->fmt = fmt;
+		pd->bits = bits;
+		pd->d = *d;
+		pd->cs = cs;
+		pd->b.ws = b->ws;
+		pd->b.wt = b->wt;
+	}
+	afb_pend_append(pd, b);
+}
+
+void ffbAfbFini(ffbContextPtr fmesa)
+{
+	struct afb_pending *pd = fmesa->afb.pend;
+
+	if (!pd)
+		return;
+	free(pd->b.vtx);
+	free(pd->b.key);
+	free(pd);
+	fmesa->afb.pend = NULL;
 }
 
 /* Returns false, with nothing emitted, for draws left to software */
@@ -1998,14 +2148,8 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	const struct gl_sampler_object *samp1 = two ? (ctx->Texture.Unit[1].Sampler ?
 						       ctx->Texture.Unit[1].Sampler :
 						       &obj1->Sampler) : NULL;
-	const struct afb_pass pass0 = {
-		obj, samp, fu, lm ? GL_MODULATE : fu->EnvMode, lm,
-		lm ? obj1->Image[0][obj1->Attrib.BaseLevel] : NULL, lm ? samp1 : NULL,
-		!lm || fu->EnvMode == GL_MODULATE,
-	};
-	const struct afb_pass pass1 = {
-		obj1, samp1, &ctx->Texture.FixedFuncUnit[1], GL_REPLACE, false, NULL, NULL, true,
-	};
+	const bool vcolor = !lm || fu->EnvMode == GL_MODULATE;
+	struct afb_desc d0, d1;
 	GLmatrix *tm = ctx->TextureMatrixStack[0].Top;
 	const float sw = MAX2(img->Width, AFB_TILE), th = MAX2(img->Height, AFB_TILE);
 	const float half = magf == GL_LINEAR ? 0.5f : 0.0f;
@@ -2113,11 +2257,33 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	}
 	if (!b.n)
 		goto out;
+	/* the second unit modulating the first goes into the piece colors */
+	if (lm) {
+		const struct gl_texture_image *limg = obj1->Image[0][obj1->Attrib.BaseLevel];
+
+		for (i = 0; i < b.nv; i++) {
+			float *v = b.vtx[i], l[4];
+
+			afb_sample(limg, v[AFB_TV_U1], v[AFB_TV_V1],
+				   samp1->Attrib.MagFilter != GL_NEAREST,
+				   samp1->Attrib.WrapS, samp1->Attrib.WrapT, l);
+			for (c = 0; c < 4; c++)
+				v[AFB_TV_R + c] = vcolor ? v[AFB_TV_R + c] * l[c] : l[c];
+		}
+	}
+	afb_desc_init(ctx, &d0, obj, samp, fu, lm ? GL_MODULATE : fu->EnvMode);
+
+	/* consecutive draws with the same state share their tile downloads */
+	if (!dec && fmesa->afb.batch) {
+		afb_defer(ctx, fmt, bits, &b, &d0);
+		goto out;
+	}
+	ffbAfbFlushPending(fmesa);
 	qsort(b.key, b.n, sizeof(*b.key), afb_tex_key_cmp);
 
 	/* raster class, header, texture unit */
 	afb_class(ctx, GL_TRIANGLES);
-	if (!afb_emit_pass(ctx, fmt, bits, &b, &pass0))
+	if (!afb_emit_pass(ctx, fmt, bits, &b, &d0, false))
 		goto done;
 	if (dec) {
 		const uint32_t ppc = fmesa->ppc, blendc = fmesa->blendc;
@@ -2134,7 +2300,8 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 		fmesa->cmp = (cmp & ~(0xff << 16)) | zf << 16;
 		FFB_MAKE_DIRTY(fmesa, FFB_STATE_PPC | FFB_STATE_BLEND | FFB_STATE_FBC |
 			       FFB_STATE_CMP);
-		ok = afb_emit_pass(ctx, fmt, bits, &b, &pass1);
+		afb_desc_init(ctx, &d1, obj1, samp1, &ctx->Texture.FixedFuncUnit[1], GL_REPLACE);
+		ok = afb_emit_pass(ctx, fmt, bits, &b, &d1, false);
 		fmesa->ppc = ppc;
 		fmesa->blendc = blendc;
 		fmesa->fbc = fbc;
@@ -2196,8 +2363,10 @@ static GLboolean afb_run_tcl(struct gl_context *ctx,
 	if (ctx->Light.Enabled && ctx->Transform.Normalize)
 		bits |= AFB_PRIM_NORMALIZE;
 
-	if (fmesa->afb.dirty)
+	if (fmesa->afb.dirty) {
+		ffbAfbFlushPending(fmesa);
 		afb_emit_state(ctx);
+	}
 
 	if (ctx->Texture._MaxEnabledTexImageUnit != -1) {
 		if (!afb_emit_textured(ctx, fmt, bits)) {
@@ -2270,6 +2439,7 @@ void ffbAfbInit(struct gl_context *ctx)
 	 * swrast best, FFB_TEX_LOD_BIAS=0 keeps the finest levels
 	 */
 	fmesa->afb.lod_bias = getenv("FFB_TEX_LOD_BIAS") ? atoi(getenv("FFB_TEX_LOD_BIAS")) : 1;
+	fmesa->afb.batch = !getenv("FFB_NO_BATCH");
 	fmesa->afb.dirty = AFB_DIRTY_ALL;
 	fmesa->afb.fmt = -1;
 	fmesa->afb.raster = 0x04000016;	/* kernel context default */

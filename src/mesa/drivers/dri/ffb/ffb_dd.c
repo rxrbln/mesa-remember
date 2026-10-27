@@ -83,6 +83,7 @@ static const GLubyte *ffbDDGetString(struct gl_context *ctx, GLenum name)
 /* Hand the queued register writes to the kernel */
 void ffbFlushCmdBuf(ffbContextPtr fmesa)
 {
+	ffbAfbFlushPending(fmesa);
 	if (!fmesa->cmdbuf.used)
 		return;
 
@@ -101,6 +102,8 @@ void ffbPrimBegin(ffbContextPtr fmesa, unsigned nwrites)
 {
 	struct ffb_cmdbuf *cb = &fmesa->cmdbuf;
 
+	/* merged textured draws come before anything else */
+	ffbAfbFlushPending(fmesa);
 	ffbSyncSoftware(fmesa);
 	fmesa->hw_gen++;
 

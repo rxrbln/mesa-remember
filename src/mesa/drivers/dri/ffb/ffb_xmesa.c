@@ -443,6 +443,7 @@ fail:
 	_swrast_DestroyContext(ctx);
 	_mesa_meta_free(ctx);
 	_mesa_free_context_data(ctx, true);
+	ffbAfbFini(fmesa);
 	ffb_cmdbuf_fini(&fmesa->cmdbuf);
 	drmIoctl(sPriv->fd, DRM_IOCTL_FFB_CTX_DESTROY, &kctx);
 	align_free(fmesa);
@@ -483,6 +484,7 @@ ffbDestroyContext(__DRIcontext *driContextPriv)
 	/* free the Mesa context data */
 	_mesa_free_context_data(ctx, true);
 
+	ffbAfbFini(fmesa);
 	ffb_cmdbuf_fini(&fmesa->cmdbuf);
 
 	memset(&kctx, 0, sizeof(kctx));

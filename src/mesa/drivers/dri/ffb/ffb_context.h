@@ -77,6 +77,8 @@ typedef void (*ffb_quad_func)(struct gl_context *, ffb_vertex *, ffb_vertex *,
 
 struct ffb_renderbuffer;
 
+struct afb_pending;
+
 typedef struct ffb_context_t {
 	struct gl_context	glCtx;
 	__DRIcontext		*driContext;
@@ -242,6 +244,8 @@ do {	(FMESA)->state_dirty |= (STATE_MASK);		\
 		GLboolean	tcl;
 		GLboolean	tex32;
 		int		lod_bias;	/* base level bias, minified triangles */
+		GLboolean	batch;		/* merge textured draws */
+		struct afb_pending *pend;
 		GLuint		dirty;
 		int		fmt;
 		uint32_t	raster, shade;
