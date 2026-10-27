@@ -113,8 +113,12 @@
 
 #define AFB_S14_ONE		0x3fff0000
 
-/* Stream formats: routing codes, words per vertex */
-enum afb_fmt { AFB_FMT_CV, AFB_FMT_NV, AFB_FMT_CNV };
+/* Stream formats: routing codes, words per vertex.  The C3 formats leave
+ * out alpha like Sun's GL_C3F_V3F, the alpha register holds 1.0.
+ */
+enum afb_fmt { AFB_FMT_CV, AFB_FMT_NV, AFB_FMT_CNV, AFB_FMT_C3V, AFB_FMT_C3NV };
+
+#define AFB_REG_ALPHA		0x101c		/* alpha attribute word */
 
 static const struct {
 	uint32_t fco[3];
@@ -123,7 +127,19 @@ static const struct {
 	[AFB_FMT_CV] = { { 0x04050607, 0x01024300, 0 }, 7 },
 	[AFB_FMT_NV] = { { 0x08090a01, 0x02430000, 0 }, 6 },
 	[AFB_FMT_CNV] = { { 0x04050607, 0x08090a01, 0x02430000 }, 10 },
+	[AFB_FMT_C3V] = { { 0x04050601, 0x02430000, 0 }, 6 },
+	[AFB_FMT_C3NV] = { { 0x04050608, 0x090a0102, 0x43000000 }, 9 },
 };
+
+static inline unsigned afb_fmt_colors(enum afb_fmt f)
+{
+	return f == AFB_FMT_NV ? 0 : f >= AFB_FMT_C3V ? 3 : 4;
+}
+
+static inline bool afb_fmt_normal(enum afb_fmt f)
+{
+	return f == AFB_FMT_NV || f == AFB_FMT_CNV || f == AFB_FMT_C3NV;
+}
 
 static uint32_t afb_f(float f)
 {
@@ -528,11 +544,20 @@ static bool afb_state_ok(struct gl_context *ctx)
 	return !FFB_CONTEXT(ctx)->bad_fragment_attrs && afb_geom_ok(ctx);
 }
 
+/* Vertex alpha reaches pixels only by blending, the alpha test or the
+ * blended decal pass: the X byte of the color planes is the WID
+ */
 static enum afb_fmt afb_format(struct gl_context *ctx)
 {
+	const bool alpha = (ctx->Color.BlendEnabled & 1) || ctx->Color.AlphaEnabled ||
+			   (ctx->Texture._MaxEnabledTexImageUnit >= 1 &&
+			    ctx->Texture.FixedFuncUnit[1].EnvMode == GL_DECAL);
+
 	if (!ctx->Light.Enabled)
-		return AFB_FMT_CV;
-	return ctx->Light.ColorMaterialEnabled ? AFB_FMT_CNV : AFB_FMT_NV;
+		return alpha ? AFB_FMT_CV : AFB_FMT_C3V;
+	if (!ctx->Light.ColorMaterialEnabled)
+		return AFB_FMT_NV;
+	return alpha ? AFB_FMT_CNV : AFB_FMT_C3NV;
 }
 
 /* Raster state of the primitive class: Z and color from the floats */
@@ -645,6 +670,8 @@ static void afb_set_format(ffbContextPtr fmesa, enum afb_fmt fmt)
 		return;
 	for (i = 0; i < 3; i++)
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_FCO(i), afb_fmts[fmt].fco[i]);
+	if (afb_fmt_colors(fmt) == 3)
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, AFB_REG_ALPHA, afb_f(1.0f));
 	fmesa->afb.fmt = fmt;
 }
 
@@ -660,16 +687,18 @@ afb_vertex(uint32_t *p, enum afb_fmt fmt, const GLvector4f *pos,
 	   const GLvector4f *nrm, const GLvector4f *col, GLuint i, GLuint a)
 {
 	const GLfloat *v = afb_attr(pos, i);
+	const unsigned nc = afb_fmt_colors(fmt);
 
-	if (fmt != AFB_FMT_NV) {
+	if (nc) {
 		const GLfloat *c = afb_attr(col, a);
 
 		*p++ = afb_f(c[0]);
 		*p++ = afb_f(c[1]);
 		*p++ = afb_f(c[2]);
-		*p++ = afb_f(col->size > 3 ? c[3] : 1.0f);
+		if (nc == 4)
+			*p++ = afb_f(col->size > 3 ? c[3] : 1.0f);
 	}
-	if (fmt != AFB_FMT_CV) {
+	if (afb_fmt_normal(fmt)) {
 		const GLfloat *n = afb_attr(nrm, a);
 
 		*p++ = afb_f(n[0]);
@@ -803,6 +832,8 @@ static const struct {
 	[AFB_FMT_CV] = { { 0x20010203, 0x04050607, 0x0b4c0000, 0 }, 10 },
 	[AFB_FMT_NV] = { { 0x20010203, 0x08090a0b, 0x4c000000, 0 }, 9 },
 	[AFB_FMT_CNV] = { { 0x20010203, 0x04050607, 0x08090a0b, 0x4c000000 }, 13 },
+	[AFB_FMT_C3V] = { { 0x20010203, 0x0405060b, 0x4c000000, 0 }, 9 },
+	[AFB_FMT_C3NV] = { { 0x20010203, 0x04050608, 0x090a0b4c, 0 }, 12 },
 };
 
 /* Attributes of a split vertex: position, color, normal, s, t (texels) */
@@ -1998,13 +2029,14 @@ static uint32_t *afb_tex_vertex(uint32_t *p, const float *v, uint32_t code,
 	*p++ = afb_f(v[AFB_TV_X]);
 	*p++ = afb_f(v[AFB_TV_X + 1]);
 	*p++ = afb_f(v[AFB_TV_X + 2]);
-	if (fmt != AFB_FMT_NV) {
+	if (afb_fmt_colors(fmt)) {
 		*p++ = afb_f(v[AFB_TV_R]);
 		*p++ = afb_f(v[AFB_TV_R + 1]);
 		*p++ = afb_f(v[AFB_TV_R + 2]);
-		*p++ = afb_f(v[AFB_TV_R + 3]);
+		if (afb_fmt_colors(fmt) == 4)
+			*p++ = afb_f(v[AFB_TV_R + 3]);
 	}
-	if (fmt != AFB_FMT_CV) {
+	if (afb_fmt_normal(fmt)) {
 		*p++ = afb_f(v[AFB_TV_NX]);
 		*p++ = afb_f(v[AFB_TV_NX + 1]);
 		*p++ = afb_f(v[AFB_TV_NX + 2]);
@@ -2131,6 +2163,8 @@ static bool afb_emit_pass(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bit
 		       (bits & AFB_PRIM_STATE_MASK) | AFB_PRIM_TEXTURED);
 	if (d->env == GL_BLEND)
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXENV, d->envcol);
+	if (afb_fmt_colors(fmt) == 3)
+		ffb_cmdbuf_reg(&fmesa->cmdbuf, AFB_REG_ALPHA, afb_f(1.0f));
 	/* TPPCR fields, each with its own edit bit */
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TPPCR,
 		       afb_tppcr_function(d->env, d->img->_BaseFormat));
@@ -2506,7 +2540,7 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 			a[k][AFB_TV_X] = p[0];
 			a[k][AFB_TV_X + 1] = p[1];
 			a[k][AFB_TV_X + 2] = pos->size > 2 ? p[2] : 0.0f;
-			if (fmt != AFB_FMT_NV) {
+			if (afb_fmt_colors(fmt)) {
 				const GLfloat *c = afb_attr(col, e);
 
 				a[k][AFB_TV_R] = c[0];
@@ -2514,7 +2548,7 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 				a[k][AFB_TV_R + 2] = c[2];
 				a[k][AFB_TV_R + 3] = col->size > 3 ? c[3] : 1.0f;
 			}
-			if (fmt != AFB_FMT_CV) {
+			if (afb_fmt_normal(fmt)) {
 				const GLfloat *n = afb_attr(nrm, e);
 
 				a[k][AFB_TV_NX] = n[0];
