@@ -670,13 +670,16 @@ ffb_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
 					buffers[i].name);
 	}
 
-	if (pos) {
+	if (pos && drawable == context->driDrawablePriv) {
 		fmesa->draw_x = pos->bo->x;
 		fmesa->draw_y = pos->bo->y;
 	}
 
 	fmesa->bind_dirty = GL_TRUE;
 	driUpdateFramebufferSize(&fmesa->glCtx, drawable);
+	/* Before the first bind ffbMakeCurrent recomputes them */
+	if (fmesa->glCtx.DrawBuffer != &ffb->base)
+		return;
 	ffbCalcViewport(&fmesa->glCtx);
 	if (fmesa->glCtx.Polygon.StippleFlag)
 		ffbXformAreaPattern(fmesa,
@@ -759,8 +762,7 @@ ffbMakeCurrent(__DRIcontext *driContextPriv,
 		readfb = driReadPriv->driverPrivate;
 	}
 
-	_mesa_make_current(&fmesa->glCtx, drfb, readfb);
-
+	/* The drawable size must be known when the initial viewport is set */
 	if (driDrawPriv) {
 		ffb_update_renderbuffers(driContextPriv, driDrawPriv);
 		driContextPriv->dri2.draw_stamp = driDrawPriv->dri2.stamp;
@@ -770,8 +772,12 @@ ffbMakeCurrent(__DRIcontext *driContextPriv,
 		driContextPriv->dri2.read_stamp = driReadPriv->dri2.stamp;
 	}
 
+	_mesa_make_current(&fmesa->glCtx, drfb, readfb);
 	_mesa_update_state(&fmesa->glCtx);
 	ffbUpdateDrawBuffer(&fmesa->glCtx);
+	if (fmesa->glCtx.Polygon.StippleFlag)
+		ffbXformAreaPattern(fmesa,
+				    (const GLubyte *) fmesa->glCtx.PolygonStipple);
 
 	return GL_TRUE;
 }
