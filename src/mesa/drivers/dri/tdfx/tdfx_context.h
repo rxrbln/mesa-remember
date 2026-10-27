@@ -341,5 +341,6 @@ extern int TDFX_DEBUG;
 #define DEBUG_VERBOSE_FALL	0x08
 #define DEBUG_VERBOSE_IOCTL	0x10
 #define DEBUG_DUMP		0x20	/* streams to TDFX_DUMP_FILE */
+#define DEBUG_VERBOSE_TEX	0x40	/* texture uploads */
 
 #endif /* __TDFX_CONTEXT_H__ */

@@ -80,6 +80,7 @@ static const struct debug_control debug_control[] =
     { "fall",  DEBUG_VERBOSE_FALL },
     { "ioctl", DEBUG_VERBOSE_IOCTL },
     { "dump",  DEBUG_DUMP },
+    { "tex",   DEBUG_VERBOSE_TEX },
     { NULL,    0 }
 };
 

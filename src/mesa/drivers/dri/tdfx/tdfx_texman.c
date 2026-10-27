@@ -235,7 +235,7 @@ tdfxTMUploadCVG( tdfxContextPtr fxMesa, struct gl_texture_object *tObj,
       }
    }
 
-   if (TDFX_DEBUG & DEBUG_VERBOSE_FALL)
+   if (TDFX_DEBUG & DEBUG_VERBOSE_TEX)
       fprintf( stderr, "tdfx: texture %u to TMU%u: format %d log2 %d-%d aspect %d "
 	       "levels %d-%d base %lld size %u\n", tObj->Name, tmu, ti->format,
 	       ti->largeLog2, ti->smallLog2, ti->aspect, ti->minLevel,
