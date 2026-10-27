@@ -240,6 +240,7 @@ do {	(FMESA)->state_dirty |= (STATE_MASK);		\
 	/* Elite3D geometry engine, see ffb_afb.c */
 	struct {
 		GLboolean	tcl;
+		GLboolean	tex32;
 		GLuint		dirty;
 		int		fmt;
 		uint32_t	raster, shade;

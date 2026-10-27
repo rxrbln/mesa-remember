@@ -755,7 +755,9 @@ static void afb_emit_prim(struct gl_context *ctx, const struct _mesa_prim *pr,
  */
 #define AFB_TILE		16
 #define AFB_TILE_LINE		15		/* texels per 60 byte line */
-#define AFB_TEXFMT_RGBA8888	0x1400
+#define AFB_TEXFMT_RGBA8888	0x1400		/* 15 texels per 60 byte line */
+#define AFB_TEXFMT_RGBA4	0x1000		/* 16 bit formats: 30 per line */
+#define AFB_TEXFMT_RGB5A1	0x0e00
 #if UTIL_ARCH_LITTLE_ENDIAN
 #define AFB_TEXFMT_RGBX		MESA_FORMAT_R8G8B8X8_UNORM
 #else
@@ -789,12 +791,9 @@ static const struct {
 #define AFB_KEY_TX(k)		((k) & 0x3fff)
 #define AFB_KEY_TY(k)		((k) >> 14 & 0x3fff)
 
-struct afb_tex_tri {
-	float v[3][AFB_TV_N];
-};
-
+/* A piece: the convex part of a triangle in one tile cell, sent as a fan */
 struct afb_tex_key {
-	uint32_t key, idx;
+	uint32_t key, first, count;
 };
 
 static const struct gl_texture_object *afb_tex_obj(const struct gl_context *ctx)
@@ -987,9 +986,18 @@ static void afb_sample(const struct gl_texture_image *img, float s, float t,
  * than a tile are replicated over it.  Returns the words, padded to whole
  * 60 byte lines.
  */
+/* RGB5A1 (0xe00) or RGBA4 (0x1000) from A<<24 | B<<16 | G<<8 | R */
+static inline uint16_t afb_texel16(uint32_t t, uint32_t hwfmt)
+{
+	if (hwfmt == AFB_TEXFMT_RGB5A1)
+		return 0x8000 | (t >> 9 & 0x7c00) | (t >> 6 & 0x3e0) | (t >> 3 & 0x1f);
+	return (t >> 16 & 0xf000) | (t >> 12 & 0xf00) | (t >> 8 & 0xf0) | (t >> 4 & 0xf);
+}
+
 static unsigned afb_build_tile(const struct gl_texture_object *obj, GLint base,
 			       GLint L, GLint ncoarse, GLint tx, GLint ty,
-			       GLenum ws, GLenum wt, uint32_t border, uint32_t *out)
+			       GLenum ws, GLenum wt, uint32_t border,
+			       uint32_t hwfmt, uint32_t *out)
 {
 	const struct gl_texture_image *img = obj->Image[0][base + L];
 	const GLint sh_s = img->Width < AFB_TILE ? 4 - util_logbase2(img->Width) : 0;
@@ -1016,6 +1024,18 @@ static unsigned afb_build_tile(const struct gl_texture_object *obj, GLint base,
 				out[n++] = afb_texel(li, (si + c) >> sh_s, (sj + r) >> sh_t,
 						     ws, wt, border);
 	}
+	if (hwfmt == AFB_TEXFMT_RGBA8888) {
+		while (n % AFB_TILE_LINE)
+			out[n++] = 0;
+		return n;
+	}
+	/* 16 bit texels, two per word, the first in the high half */
+	for (r = 0; r < (GLint) n; r += 2) {
+		const uint32_t t0 = out[r], t1 = r + 1 < (GLint) n ? out[r + 1] : 0;
+
+		out[r / 2] = (uint32_t) afb_texel16(t0, hwfmt) << 16 | afb_texel16(t1, hwfmt);
+	}
+	n = (n + 1) / 2;
 	while (n % AFB_TILE_LINE)
 		out[n++] = 0;
 	return n;
@@ -1061,7 +1081,8 @@ static unsigned afb_clip_poly(float (*in)[AFB_TV_N], unsigned n,
 }
 
 struct afb_tex_batch {
-	struct afb_tex_tri *tri;
+	float (*vtx)[AFB_TV_N];		/* vertices of all pieces */
+	unsigned nv, vsize;
 	struct afb_tex_key *key;
 	unsigned n, size;
 	float sw, th;			/* level 0 size, at least one tile */
@@ -1080,35 +1101,30 @@ static void afb_tex_level(struct afb_tex_batch *b, GLint L)
 }
 
 static void afb_tex_add(struct afb_tex_batch *b, GLint cs, GLint ct,
-			float (*v)[AFB_TV_N], unsigned i0, unsigned i1, unsigned i2)
+			float (*v)[AFB_TV_N], unsigned n)
 {
-	struct afb_tex_tri *t;
-	GLint tx = cs, ty = ct;
+	GLint tx, ty;
+	unsigned i;
 
 	if (b->n == b->size) {
 		unsigned size = b->size ? 2 * b->size : 256;
-		struct afb_tex_tri *nt = realloc(b->tri, size * sizeof(*nt));
-		struct afb_tex_key *nk;
+		struct afb_tex_key *nk = realloc(b->key, size * sizeof(*nk));
 
-		if (!nt)
-			return;
-		b->tri = nt;
-		nk = realloc(b->key, size * sizeof(*nk));
 		if (!nk)
 			return;
 		b->key = nk;
 		b->size = size;
 	}
-	b->key[b->n].idx = b->n;
-	t = &b->tri[b->n++];
-	memcpy(t->v[0], v[i0], sizeof(t->v[0]));
-	memcpy(t->v[1], v[i1], sizeof(t->v[1]));
-	memcpy(t->v[2], v[i2], sizeof(t->v[2]));
-	/* s, t become relative to the tile of the cell (cs, ct) */
-	for (i0 = 0; i0 < 3; i0++) {
-		t->v[i0][AFB_TV_S] = t->v[i0][AFB_TV_S] / b->ts - cs;
-		t->v[i0][AFB_TV_T] = t->v[i0][AFB_TV_T] / b->ts - ct;
+	if (b->nv + n > b->vsize) {
+		unsigned size = MAX2(b->vsize ? 2 * b->vsize : 1024, b->nv + n);
+		float (*nv)[AFB_TV_N] = realloc(b->vtx, size * sizeof(*nv));
+
+		if (!nv)
+			return;
+		b->vtx = nv;
+		b->vsize = size;
 	}
+	memcpy(b->vtx[b->nv], v, n * sizeof(*v));
 	if (b->ws == GL_REPEAT)
 		tx = ((cs % b->nts) + b->nts) % b->nts;
 	else
@@ -1117,14 +1133,20 @@ static void afb_tex_add(struct afb_tex_batch *b, GLint cs, GLint ct,
 		ty = ((ct % b->ntt) + b->ntt) % b->ntt;
 	else
 		ty = CLAMP(ct, 0, b->ntt - 1);
-	/* clamped cells outside the texture sample its edge */
-	if (b->ws != GL_REPEAT && cs != tx)
-		for (i0 = 0; i0 < 3; i0++)
-			t->v[i0][AFB_TV_S] = cs < tx ? 0.0f : 1.0f;
-	if (b->wt != GL_REPEAT && ct != ty)
-		for (i0 = 0; i0 < 3; i0++)
-			t->v[i0][AFB_TV_T] = ct < ty ? 0.0f : 1.0f;
-	b->key[b->n - 1].key = AFB_KEY(b->L, tx, ty);
+	/* s, t relative to the tile of the cell; clamped cells sample the edge */
+	for (i = b->nv; i < b->nv + n; i++) {
+		float *w = b->vtx[i];
+
+		w[AFB_TV_S] = b->ws != GL_REPEAT && cs != tx ? (cs < tx ? 0.0f : 1.0f) :
+			      w[AFB_TV_S] / b->ts - cs;
+		w[AFB_TV_T] = b->wt != GL_REPEAT && ct != ty ? (ct < ty ? 0.0f : 1.0f) :
+			      w[AFB_TV_T] / b->ts - ct;
+	}
+	b->key[b->n].key = AFB_KEY(b->L, tx, ty);
+	b->key[b->n].first = b->nv;
+	b->key[b->n].count = n;
+	b->n++;
+	b->nv += n;
 }
 
 /* Tile cells one triangle may cover before the draw goes to software */
@@ -1137,7 +1159,7 @@ static bool afb_tex_split(struct afb_tex_batch *b, const float *a0,
 	float tri[3][AFB_TV_N], col[9][AFB_TV_N], tmp[9][AFB_TV_N], cell[9][AFB_TV_N];
 	float smin, smax, tmin, tmax;
 	GLint cs0, cs1, ct0, ct1, cs, ct;
-	unsigned n, m, k;
+	unsigned n, m;
 
 	memcpy(tri[0], a0, sizeof(tri[0]));
 	memcpy(tri[1], a1, sizeof(tri[1]));
@@ -1156,7 +1178,7 @@ static bool afb_tex_split(struct afb_tex_batch *b, const float *a0,
 		return false;
 
 	if (cs0 == cs1 && ct0 == ct1) {
-		afb_tex_add(b, cs0, ct0, tri, 0, 1, 2);
+		afb_tex_add(b, cs0, ct0, tri, 3);
 		return true;
 	}
 	for (cs = cs0; cs <= cs1; cs++) {
@@ -1167,8 +1189,8 @@ static bool afb_tex_split(struct afb_tex_batch *b, const float *a0,
 		for (ct = ct0; ct <= ct1; ct++) {
 			m = afb_clip_poly(col, n, tmp, AFB_TV_T, ct * b->ts, 1.0f);
 			m = afb_clip_poly(tmp, m, cell, AFB_TV_T, (ct + 1) * b->ts, -1.0f);
-			for (k = 2; k < m; k++)
-				afb_tex_add(b, cs, ct, cell, 0, k - 1, k);
+			if (m >= 3)
+				afb_tex_add(b, cs, ct, cell, m);
 		}
 	}
 	return true;
@@ -1344,11 +1366,8 @@ static float afb_tex_near(const struct gl_context *ctx)
 	return n > 1000.0f ? 1.0f : n;
 }
 
-/* Triangles per stream packet, the packet count field has 16 bits */
-static inline unsigned afb_tex_tris_pkt(unsigned nw)
-{
-	return 0xfff0 / (3 * nw);
-}
+/* Stream packet limit, the packet count field has 16 bits */
+#define AFB_PKT_WORDS_MAX	0xfff0
 
 /* Returns false, with nothing emitted, for draws left to software */
 static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t bits)
@@ -1386,7 +1405,10 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	uint32_t border, tile[AFB_TILE_WORDS_MAX], w[4];
 	GLint maxlod, nlev;
 	const GLfloat *mvp = ctx->_ModelProjectMatrix.m;
-	unsigned ntris, i, k, t0, c;
+	const uint32_t hwfmt = fmesa->afb.tex32 ? AFB_TEXFMT_RGBA8888 :
+			       img->_BaseFormat == GL_RGB ? AFB_TEXFMT_RGB5A1 :
+			       AFB_TEXFMT_RGBA4;
+	unsigned ntris, i, k, t0, c, nv;
 	bool ok = true;
 	GLubyte bc[4];
 
@@ -1529,13 +1551,15 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 		while (t1 < b.n && b.key[t1].key == key)
 			t1++;
 		nwords = afb_build_tile(obj, base, L, ncoarse, AFB_KEY_TX(key),
-					AFB_KEY_TY(key), b.ws, b.wt, border, tile);
+					AFB_KEY_TY(key), b.ws, b.wt, border, hwfmt, tile);
+		for (nv = 0, j = t0; j < t1; j++)
+			nv += b.key[j].count;
 
 		/* tile download through the float input stream */
-		ffbPrimBegin(fmesa, 16 + nwords + (t1 - t0) * 3 * nw);
+		ffbPrimBegin(fmesa, 16 + nwords + nv * nw);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXLVL, nlev - 1 - L);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXFMT,
-			       AFB_TEXFMT_RGBA8888 | AFB_TILE_LINE << 2 | 3);
+			       hwfmt | (hwfmt == AFB_TEXFMT_RGBA8888 ? 15 : 30) << 2 | 3);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_DLCTL, 0x02800030);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_INMODE, 0x3e);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_DLADDR, 0);
@@ -1551,19 +1575,21 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 		w[0] = 0;
 		afb_cmd(fmesa, FFB_AFB_TEX_LOAD_END, 1, w);
 
-		/* its triangles */
+		/* its pieces as fans: restart, then replace the middle vertex */
 		for (k = 0; k < 4; k++)
 			ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_FCO(k),
 				       afb_tex_fmts[fmt].fco[k]);
-		for (j = t0; j < t1; j++) {
-			if ((j - t0) % afb_tex_tris_pkt(nw) == 0) {
-				p = ffb_cmdbuf_packet(&fmesa->cmdbuf, FFB_PKT_STREAM,
-						      MIN2(t1 - j, afb_tex_tris_pkt(nw)) * 3 * nw);
-				if (!p)
-					goto done;
-			}
-			for (k = 0; k < 3; k++) {
-				const float *v = b.tri[b.key[j].idx].v[k];
+		for (j = t0; j < t1; ) {
+			unsigned j1 = j, pw = 0;
+
+			while (j1 < t1 && pw + b.key[j1].count * nw <= AFB_PKT_WORDS_MAX)
+				pw += b.key[j1++].count * nw;
+			p = ffb_cmdbuf_packet(&fmesa->cmdbuf, FFB_PKT_STREAM, pw);
+			if (!p)
+				goto done;
+			for (; j < j1; j++)
+			for (k = 0; k < b.key[j].count; k++) {
+				const float *v = b.vtx[b.key[j].first + k];
 				float u = v[AFB_TV_S], vv = v[AFB_TV_T];
 
 				/* Sun's tile coordinates: 0.995 of the tile, nearest
@@ -1614,7 +1640,7 @@ done:
 	fmesa->afb.raster = AFB_RASTER_FILL;
 	fmesa->afb.fmt = -1;
 out:
-	free(b.tri);
+	free(b.vtx);
 	free(b.key);
 	free(tris);
 	free(st);
@@ -1725,6 +1751,8 @@ void ffbAfbInit(struct gl_context *ctx)
 
 	fmesa->afb.tcl = (fmesa->ffbScreen->caps & FFB_CAP_FLOATS) &&
 			 !getenv("FFB_NO_TCL");
+	/* 16 bit tiles halve the downloads, FFB_TEX32 keeps 8 bit channels */
+	fmesa->afb.tex32 = getenv("FFB_TEX32") != NULL;
 	fmesa->afb.dirty = AFB_DIRTY_ALL;
 	fmesa->afb.fmt = -1;
 	fmesa->afb.raster = 0x04000016;	/* kernel context default */
