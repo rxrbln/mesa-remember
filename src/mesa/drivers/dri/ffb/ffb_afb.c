@@ -341,6 +341,8 @@ static void afb_emit_lights(struct gl_context *ctx)
 	for (k = 0; k < n; k++) {
 		const struct gl_light_uniforms *ls = &la->LightSource[order[k]];
 		const bool positional = k >= ndir;
+		/* the spot factor of a directional light is the same everywhere */
+		const float sp = positional ? 1.0f : la->Light[order[k]]._VP_inf_spot_attenuation;
 		float L[3], H[3];
 		unsigned c;
 
@@ -358,12 +360,12 @@ static void afb_emit_lights(struct gl_context *ctx)
 			for (c = 0; c < 3; c++) {
 				w[1 + c] = afb_s14(L[c]);
 				w[4 + c] = afb_s14(H[c]);
-				ambient[c] += ls->Ambient[c];
+				ambient[c] += ls->Ambient[c] * sp;
 			}
 		}
 		for (c = 0; c < 3; c++) {
-			w[7 + c] = afb_c30(ls->Diffuse[c]);
-			w[10 + c] = afb_c30(ls->Specular[c]);
+			w[7 + c] = afb_c30(ls->Diffuse[c] * sp);
+			w[10 + c] = afb_c30(ls->Specular[c] * sp);
 		}
 		afb_cmd(fmesa, AFB_CMD_LIGHT, 13, w);
 
