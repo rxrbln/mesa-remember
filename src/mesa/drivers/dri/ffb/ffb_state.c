@@ -966,7 +966,10 @@ static void ffbDDUpdateState(struct gl_context *ctx)
 	_tnl_InvalidateState( ctx, newstate );
 	ffbAfbUpdateState( ctx, newstate );
 
-	if (newstate & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
+	/* user framebuffers are software, binding one switches the targets */
+	if (newstate & _NEW_BUFFERS)
+		ffbUpdateDrawBuffer(ctx);
+	else if (newstate & (_NEW_SCISSOR | _NEW_VIEWPORT))
 		ffbCalcViewportRegs(ctx);
 
 	/* the fog table depends on the projection and the depth range */
