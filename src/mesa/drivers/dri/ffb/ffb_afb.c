@@ -792,8 +792,8 @@ static const struct {
 #define AFB_TV_U1	12		/* lightmap unit s, t */
 #define AFB_TV_V1	13
 #define AFB_TV_W	14		/* clip w, for the level of detail */
-#define AFB_TV_CX	15		/* clip coordinates x, y, z, w */
-#define AFB_TV_N	19
+#define AFB_TV_CX	16		/* clip coordinates x, y, z, w */
+#define AFB_TV_N	20		/* rows of 8 byte multiples: aligned copies */
 #define AFB_TV_K	AFB_TV_CX	/* attributes kept after view clipping */
 #define AFB_POLY_MAX	16		/* a triangle clipped twice by cells */
 
