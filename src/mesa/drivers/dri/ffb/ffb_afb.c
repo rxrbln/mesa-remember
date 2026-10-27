@@ -2417,6 +2417,12 @@ static GLboolean afb_run_tcl(struct gl_context *ctx,
 		for (i = _TNL_FIRST_MAT; i <= _TNL_LAST_MAT; i++)
 			if (VB->AttribPtr[i]->stride)
 				return GL_TRUE;
+	/* the float path does not restart the stipple per line, the host path does */
+	if (ctx->Line.StippleFlag)
+		for (i = 0; i < VB->PrimitiveCount; i++)
+			if (VB->Primitive[i].count && VB->Primitive[i].mode >= GL_LINES &&
+			    VB->Primitive[i].mode <= GL_LINE_STRIP)
+				return GL_TRUE;
 
 	bits = (ctx->Light.Enabled ? AFB_PRIM_LIT : AFB_PRIM_UNLIT) | AFB_PRIM_ON;
 	if (ctx->Light.Enabled && ctx->Transform.Normalize)
