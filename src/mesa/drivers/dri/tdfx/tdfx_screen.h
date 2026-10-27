@@ -57,6 +57,7 @@ typedef struct {
    uint32_t aux_domain;		/* GEM flags of depth and alpha buffers */
    uint32_t buf_domain;		/* GEM flags of small engine buffers */
    uint64_t tmu_size[2];	/* Voodoo2: texture memory of each TMU */
+   GLboolean partial_texload;	/* DRM 2.2: TDFX_PKT_TEXLOAD from a row */
 
    /* Voodoo2: textures resident in each TMU, least recently used first */
    simple_mtx_t tex_lock;

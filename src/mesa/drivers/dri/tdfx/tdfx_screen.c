@@ -338,6 +338,8 @@ tdfxInitScreen( __DRIscreen *sPriv )
 
       if (version && version->version_minor >= 1)
 	 fxScreen->aux_domain |= TDFX_GEM_TOPDOWN;
+      if (version && version->version_minor >= 2)
+	 fxScreen->partial_texload = GL_TRUE;
       drmFreeVersion( version );
    }
    if (tdfxGetParam( sPriv->fd, TDFX_PARAM_APERTURE_SWIZZLE, &value ) == 0)

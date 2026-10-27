@@ -150,6 +150,9 @@ typedef struct tdfxTexInfo_t
    struct tdfx_bo *tmu_bo[TDFX_NUM_TMU];
    GLboolean tmu_stale[TDFX_NUM_TMU];
    struct list_head tmu_link[TDFX_NUM_TMU];
+   /* Voodoo2: image rows written since the upload, per level, y0 >= y1 none */
+   GLboolean subDirty;
+   GLint dirtyY0[MAX_TEXTURE_LEVELS], dirtyY1[MAX_TEXTURE_LEVELS];
 }
 tdfxTexInfo;
 

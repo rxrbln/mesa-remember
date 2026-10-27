@@ -215,13 +215,17 @@ tdfxTMUploadCVG( tdfxContextPtr fxMesa, struct gl_texture_object *tObj,
    const uint32_t tlod = ((uint32_t) aspect << SST_LOD_ASPECT_SHIFT) |
 			 (ti->aspect > 0 ? SST_LOD_S_IS_WIDER : 0);
    GLubyte *stage;
+   GLboolean partial;
    GLuint t;
    GLint l;
 
-   if (ti->tmu_bo[tmu] && !ti->dirty && !ti->tmu_stale[tmu]) {
+   if (ti->tmu_bo[tmu] && !ti->dirty && !ti->subDirty && !ti->tmu_stale[tmu]) {
       tdfxTMTouchCVG( fxScreen, ti, tmu );
       return 0;
    }
+   /* only the written rows when this copy is current otherwise */
+   partial = ti->tmu_bo[tmu] && !ti->dirty && !ti->tmu_stale[tmu] &&
+	     ti->tmu_bo[tmu]->size >= size;
 
    fxMesa->stats.reqTexUpload++;
 
@@ -235,7 +239,7 @@ tdfxTMUploadCVG( tdfxContextPtr fxMesa, struct gl_texture_object *tObj,
       }
    }
 
-   if (TDFX_DEBUG & DEBUG_VERBOSE_TEX)
+   if ((TDFX_DEBUG & DEBUG_VERBOSE_TEX) && !partial)
       fprintf( stderr, "tdfx: texture %u to TMU%u: format %d log2 %d-%d aspect %d "
 	       "levels %d-%d base %lld size %u\n", tObj->Name, tmu, ti->format,
 	       ti->largeLog2, ti->smallLog2, ti->aspect, ti->minLevel,
@@ -251,7 +255,8 @@ tdfxTMUploadCVG( tdfxContextPtr fxMesa, struct gl_texture_object *tObj,
       const GLuint hw_w = 1u << (ti->aspect >= 0 ? lod : narrow);
       const GLuint hw_h = 1u << (ti->aspect >= 0 ? narrow : lod);
       const GLuint words = MAX2(1, hw_w * bpp / 4);
-      const unsigned ndw = 6 + hw_h * words;
+      GLuint y0 = 0, y1 = hw_h;
+      unsigned ndw;
       struct drm_tdfx_pkt_texload *pkt;
       uint32_t *dw;
       GLuint y;
@@ -259,6 +264,19 @@ tdfxTMUploadCVG( tdfxContextPtr fxMesa, struct gl_texture_object *tObj,
 
       if (!texImage || lod < ti->smallLog2)
 	 break;
+      if (partial) {
+	 if (ti->dirtyY0[l] >= ti->dirtyY1[l])
+	    continue;
+	 /* stretched levels have no row correspondence */
+	 if (hw_w == texImage->Width && hw_h == texImage->Height) {
+	    y0 = MIN2((GLuint) ti->dirtyY0[l], hw_h - 1);
+	    y1 = CLAMP((GLuint) ti->dirtyY1[l], y0 + 1, hw_h);
+	 }
+	 if (TDFX_DEBUG & DEBUG_VERBOSE_TEX)
+	    fprintf( stderr, "tdfx: texture %u level %d rows %u-%u to TMU%u\n",
+		     tObj->Name, l, y0, y1, tmu );
+      }
+      ndw = 6 + (y1 - y0) * words;
       tdfxTMStageLevel( ctx, texImage, stage, hw_w, hw_h, bpp );
 
       if (ndw + 1 > cb->limit) {
@@ -280,9 +298,9 @@ tdfxTMUploadCVG( tdfxContextPtr fxMesa, struct gl_texture_object *tObj,
       pkt->tlod = tlod;
       pkt->format = ti->format;
       pkt->level = lod;
-      pkt->pad = 0;
+      pkt->row = y0;
       dw += 6;
-      for (y = 0; y < hw_h; y++)
+      for (y = y0; y < y1; y++)
 	 dw = tdfxTMPackRow( dw, stage + (size_t) y * hw_w * bpp, hw_w, bpp,
 			     words );
    }
@@ -291,12 +309,13 @@ tdfxTMUploadCVG( tdfxContextPtr fxMesa, struct gl_texture_object *tObj,
    /* the download replaced textureMode, tLOD and texBaseAddr of the TMU */
    tdfx_hw_tmu_lost( fxMesa, tmu );
 
-   if (ti->dirty) {
+   if (ti->dirty || ti->subDirty) {
       for (t = 0; t < TDFX_NUM_TMU; t++)
 	 if (t != tmu && ti->tmu_bo[t])
 	    ti->tmu_stale[t] = GL_TRUE;
    }
    ti->tmu_stale[tmu] = GL_FALSE;
+   ti->subDirty = GL_FALSE;
    ti->tex_base = (int32_t) base;
    ti->size = size;
    ti->dirty = GL_FALSE;

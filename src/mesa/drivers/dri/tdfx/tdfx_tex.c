@@ -443,8 +443,31 @@ tdfxMapTextureImage( struct gl_context *ctx, struct gl_texture_image *texImage,
                      GLbitfield mode, GLubyte **map, GLint *stride )
 {
    if (mode & GL_MAP_WRITE_BIT) {
-      TDFX_TEXTURE_DATA(texImage->TexObject)->dirty = GL_TRUE;
-      TDFX_CONTEXT(ctx)->new_state |= TDFX_NEW_TEXTURE;
+      tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
+      tdfxTexInfo *ti = TDFX_TEXTURE_DATA(texImage->TexObject);
+      const GLuint l = texImage->Level;
+
+      /* the Voodoo2 downloads the written rows of a level again */
+      if (TDFX_IS_CVG(fxMesa) && fxMesa->fxScreen->partial_texload &&
+	  !ti->dirty && slice == 0) {
+	 if (!ti->subDirty) {
+	    GLuint i;
+
+	    for (i = 0; i < MAX_TEXTURE_LEVELS; i++)
+	       ti->dirtyY0[i] = ti->dirtyY1[i] = 0;
+	 }
+	 if (ti->dirtyY0[l] >= ti->dirtyY1[l]) {
+	    ti->dirtyY0[l] = y;
+	    ti->dirtyY1[l] = y + h;
+	 } else {
+	    ti->dirtyY0[l] = MIN2(ti->dirtyY0[l], (GLint) y);
+	    ti->dirtyY1[l] = MAX2(ti->dirtyY1[l], (GLint) (y + h));
+	 }
+	 ti->subDirty = GL_TRUE;
+      } else {
+	 ti->dirty = GL_TRUE;
+      }
+      fxMesa->new_state |= TDFX_NEW_TEXTURE;
    }
 
    _swrast_map_teximage( ctx, texImage, slice, x, y, w, h, mode, map, stride );
