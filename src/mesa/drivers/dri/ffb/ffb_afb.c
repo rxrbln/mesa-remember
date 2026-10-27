@@ -1101,9 +1101,23 @@ static inline uint32_t afb_texel16(uint32_t t, uint32_t code)
 	return (t >> 16 & 0xf000) | (t >> 12 & 0xf00) | (t >> 8 & 0xf0) | (t >> 4 & 0xf);
 }
 
-/* Tile texel format of an image: 16 bit RGB(A) unless FFB_TEX32 */
+/* Tile texel format of an image: 16 bit RGB(A) unless FFB_TEX32 or
+ * sized with 8 or more bits per channel
+ */
 static struct afb_hwfmt afb_tex_hwfmt(const struct gl_texture_image *img, bool tex32)
 {
+	switch (img->InternalFormat) {
+	case GL_RGB8:
+	case GL_RGBA8:
+	case GL_RGB10:
+	case GL_RGB10_A2:
+	case GL_RGB12:
+	case GL_RGBA12:
+	case GL_RGB16:
+	case GL_RGBA16:
+		tex32 = true;
+		break;
+	}
 	switch (img->_BaseFormat) {
 	case GL_LUMINANCE:
 	case GL_INTENSITY:
