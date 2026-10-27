@@ -58,6 +58,7 @@ extern void tdfxUpdateStipple( struct gl_context *ctx );
 extern void tdfxUpdateViewport( struct gl_context *ctx );
 extern void tdfxUpdateDrawBuffer( struct gl_context *ctx );
 extern void tdfxUpdateFbzMode( struct gl_context *ctx );
+extern GLboolean tdfxUseWBuffer( struct gl_context *ctx );
 
 
 #endif

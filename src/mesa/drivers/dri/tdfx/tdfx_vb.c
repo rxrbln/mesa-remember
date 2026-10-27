@@ -35,6 +35,7 @@
 
 #include "tdfx_context.h"
 #include "tdfx_regs.h"
+#include "tdfx_state.h"
 #include "tdfx_vb.h"
 #include "tdfx_render.h"
 #include "tdfx_tris.h"
@@ -242,6 +243,9 @@ void tdfxChooseVertexState( struct gl_context *ctx )
 
    if (ctx->Fog.Enabled && !fxMesa->fogTable)
       ind |= TDFX_W_BIT|TDFX_FOGC_BIT;
+   /* W-buffering compares the per vertex 1/w */
+   else if (tdfxUseWBuffer(ctx))
+      ind |= TDFX_W_BIT;
 
    fxMesa->SetupIndex = ind;
 

@@ -240,6 +240,7 @@ GLboolean tdfxCreateContext( gl_api api,
 
    fxMesa->texEnvApprox = driQueryOptionb(&fxMesa->optionCache, "texenv_approx");
    fxMesa->texLodBlend = driQueryOptionb(&fxMesa->optionCache, "texture_lod_blend");
+   fxMesa->depthWBuffer = driQueryOptionb(&fxMesa->optionCache, "depth_wbuffer");
 
    if (driQueryOptionb(&fxMesa->optionCache, "no_rast")) {
       fprintf(stderr, "disabling 3D acceleration\n");

@@ -45,7 +45,8 @@
 #define _TDFX_NEW_RASTERSETUP (_NEW_TEXTURE |			\
 			       _NEW_LIGHT |			\
 			       _NEW_POLYGON |			\
-			       _NEW_FOG)
+			       _NEW_FOG |			\
+			       _NEW_DEPTH)
 
 
 

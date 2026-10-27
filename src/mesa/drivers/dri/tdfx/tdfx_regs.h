@@ -148,6 +148,7 @@
 
 /* fbzMode (8.24, p. 112) */
 #define SST_ENRECTCLIP			SST_BIT(0)
+#define SST_WBUFFER			SST_BIT(3)	/* floating point W depth */
 #define SST_ENSTIPPLE			SST_BIT(2)
 #define SST_ENDEPTHBUFFER		SST_BIT(4)
 #define SST_ZFUNC_SHIFT			5
@@ -157,6 +158,7 @@
 #define SST_DITHER2x2			SST_BIT(11)
 #define SST_ENSTIPPLEPATTERN		SST_BIT(12)
 #define SST_DRAWBUFFER_SHIFT		14	/* Voodoo2: front 0, back 1 */
+#define SST_ENZBIAS			SST_BIT(16)	/* zaColor[15:0] added */
 #define SST_ENALPHABUFFER		SST_BIT(18)	/* aux holds alpha */
 #define SST_ENDITHERSUBTRACT		SST_BIT(19)
 

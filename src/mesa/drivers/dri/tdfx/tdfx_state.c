@@ -281,6 +281,19 @@ static void tdfxDDBlendFuncSeparate( struct gl_context *ctx,
  * Depth, stencil, dither, stipple and write masks, fbzMode (spec 8.24)
  */
 
+/*
+ * driconf depth_wbuffer: 16 bit depth as 4.12 float of the iterated 1/w
+ * (spec 5.20), vertex fog needs the 1/w slot itself
+ */
+GLboolean tdfxUseWBuffer( struct gl_context *ctx )
+{
+   tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
+
+   return fxMesa->depthWBuffer && fxMesa->depth_rb &&
+	  fxMesa->depth_rb->cpp == 2 && ctx->Depth.Test &&
+	  !(ctx->Fog.Enabled && !fxMesa->fogTable);
+}
+
 void tdfxUpdateFbzMode( struct gl_context *ctx )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
@@ -297,6 +310,20 @@ void tdfxUpdateFbzMode( struct gl_context *ctx )
                     (TDFX_CMP(ctx->Depth.Func) << SST_ZFUNC_SHIFT);
          if (ctx->Depth.Mask)
             fbzMode |= SST_ZAWRMASK;
+         /* the bias adds to the 4.12 W code (probed): a relative step in
+          * W, the slope factor is approximated by 16 codes per unit
+          */
+         if (tdfxUseWBuffer(ctx)) {
+            fbzMode |= SST_WBUFFER;
+            if (ctx->Polygon.OffsetFill) {
+               const GLint bias = CLAMP(lroundf(ctx->Polygon.OffsetUnits +
+                                                ctx->Polygon.OffsetFactor * 16.0f),
+                                        -32768, 32767);
+
+               fbzMode |= SST_ENZBIAS;
+               tdfx_hw_set(&fxMesa->hw, TDFX_R_ZACOLOR, (GLuint) bias & 0xffff);
+            }
+         }
       } else if (stencil) {
          /* the stencil test reads the aux buffer with depth buffering */
          fbzMode |= SST_ENDEPTHBUFFER |
@@ -1077,7 +1104,7 @@ void tdfxDDUpdateHwState( struct gl_context *ctx )
 	 tdfxUpdateAlphaMode( ctx );
 
       if ( new_state & (TDFX_NEW_DEPTH | TDFX_NEW_STENCIL | TDFX_NEW_COLOR |
-			TDFX_NEW_STIPPLE) )
+			TDFX_NEW_STIPPLE | TDFX_NEW_FOG) )
 	 tdfxUpdateFbzMode( ctx );
 
       if ( new_state & TDFX_NEW_COLOR )

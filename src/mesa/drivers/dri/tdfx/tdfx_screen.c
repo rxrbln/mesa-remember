@@ -66,8 +66,13 @@ int TDFX_DEBUG = 0;
    DRI_CONF_OPT_B(texture_lod_blend, def, \
                   "Blend mipmap levels for *_MIPMAP_LINEAR (trilinear with two TMUs, LOD dither otherwise) instead of the nearest level")
 
+#define DRI_CONF_DEPTH_WBUFFER(def) \
+   DRI_CONF_OPT_B(depth_wbuffer, def, \
+                  "16 bit depth as floating point W (more far precision; depth reads and software rendering see W codes)")
+
 static const driOptionDescription tdfx_driconf[] = {
     DRI_CONF_SECTION_QUALITY
+        DRI_CONF_DEPTH_WBUFFER(false)
         DRI_CONF_TEXENV_APPROX(true)
         DRI_CONF_TEXTURE_LOD_BLEND(false)
     DRI_CONF_SECTION_END

@@ -273,6 +273,7 @@ struct tdfx_context {
    GLboolean haveHwStipple;
    GLboolean texEnvApprox;	/* texenv_approx driconf option */
    GLboolean texLodBlend;	/* texture_lod_blend driconf option */
+   GLboolean depthWBuffer;	/* depth_wbuffer driconf option */
 
    char rendererString[100];
 
