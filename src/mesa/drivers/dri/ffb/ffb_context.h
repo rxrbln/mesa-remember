@@ -250,6 +250,8 @@ do {	(FMESA)->state_dirty |= (STATE_MASK);		\
 		GLboolean	strip;		/* textured pieces as strips */
 		uint8_t		*strip_mode;	/* per piece of a tile, see afb_emit_pass */
 		unsigned	strip_cap;
+		void		*sort_tmp;	/* piece key radix sort scratch */
+		unsigned	sort_cap;
 		struct afb_pending *pend;
 		GLuint		dirty;
 		int		fmt;

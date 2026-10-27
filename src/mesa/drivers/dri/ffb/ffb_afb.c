@@ -1472,11 +1472,20 @@ static uint32_t afb_tppcr_function(GLenum env, GLenum base)
 }
 
 /* Clip a polygon of n vertices against v[a] >= lo (sign 1) or <= hi */
-static unsigned afb_clip_poly(float (*in)[AFB_TV_N], unsigned n,
+static unsigned afb_clip_poly(float (**poly)[AFB_TV_N], unsigned n,
 			      float (*out)[AFB_TV_N], unsigned a, float lim, float sign)
 {
-	unsigned i, m = 0, k;
+	float (*in)[AFB_TV_N] = *poly;
+	unsigned i, m = 0, k, inside = 0;
 
+	/* wholly inside: kept in place, no copies */
+	for (i = 0; i < n; i++)
+		inside += sign * (in[i][a] - lim) >= 0.0f;
+	if (inside == n)
+		return n;
+	if (!inside)
+		return 0;
+	*poly = out;
 	for (i = 0; i < n; i++) {
 		const float *p = in[i], *q = in[(i + 1) % n];
 		const float dp = sign * (p[a] - lim), dq = sign * (q[a] - lim);
@@ -1580,8 +1589,10 @@ typedef bool (*afb_cell_fn)(struct afb_tex_batch *b, GLint cs, GLint ct,
 static bool afb_tex_cells(struct afb_tex_batch *b, float (*poly)[AFB_TV_N],
 			  unsigned n, afb_cell_fn fn)
 {
-	float col[AFB_POLY_MAX][AFB_TV_N], tmp[AFB_POLY_MAX][AFB_TV_N];
-	float cell[AFB_POLY_MAX][AFB_TV_N];
+	/* clipped polygons: input and output of a clip never alias */
+	float col0[AFB_POLY_MAX][AFB_TV_N], col1[AFB_POLY_MAX][AFB_TV_N];
+	float row0[AFB_POLY_MAX][AFB_TV_N], row1[AFB_POLY_MAX][AFB_TV_N];
+	float (*pc)[AFB_TV_N], (*pr)[AFB_TV_N];
 	float smin = poly[0][AFB_TV_S], smax = smin, tmin = poly[0][AFB_TV_T], tmax = tmin;
 	GLint cs0, cs1, ct0, ct1, cs, ct;
 	unsigned i, c, m;
@@ -1601,14 +1612,16 @@ static bool afb_tex_cells(struct afb_tex_batch *b, float (*poly)[AFB_TV_N],
 	if (cs0 == cs1 && ct0 == ct1)
 		return fn(b, cs0, ct0, poly, n);
 	for (cs = cs0; cs <= cs1; cs++) {
-		c = afb_clip_poly(poly, n, tmp, AFB_TV_S, cs * b->ts, 1.0f);
-		c = afb_clip_poly(tmp, c, col, AFB_TV_S, (cs + 1) * b->ts, -1.0f);
+		pc = poly;
+		c = afb_clip_poly(&pc, n, col0, AFB_TV_S, cs * b->ts, 1.0f);
+		c = afb_clip_poly(&pc, c, col1, AFB_TV_S, (cs + 1) * b->ts, -1.0f);
 		if (c < 3)
 			continue;
 		for (ct = ct0; ct <= ct1; ct++) {
-			m = afb_clip_poly(col, c, tmp, AFB_TV_T, ct * b->ts, 1.0f);
-			m = afb_clip_poly(tmp, m, cell, AFB_TV_T, (ct + 1) * b->ts, -1.0f);
-			if (m >= 3 && !fn(b, cs, ct, cell, m))
+			pr = pc;
+			m = afb_clip_poly(&pr, c, row0, AFB_TV_T, ct * b->ts, 1.0f);
+			m = afb_clip_poly(&pr, m, row1, AFB_TV_T, (ct + 1) * b->ts, -1.0f);
+			if (m >= 3 && !fn(b, cs, ct, pr, m))
 				return false;
 		}
 	}
@@ -1696,6 +1709,55 @@ static bool afb_tex_split_tri(struct gl_context *ctx, struct afb_tex_batch *b,
 	lmax = b->rk > 0.0f ? afb_tex_level_r(b, rmax) : 0;
 	afb_tex_level(b, lmax);
 	return afb_tex_cells(b, tri, 3, lmin == lmax ? afb_cell_add : afb_cell_refine);
+}
+
+/*
+ * Stable LSD radix sort of the piece keys over the key bytes that differ:
+ * equal tiles keep their order (strip continuation).
+ */
+static bool afb_sort_keys(ffbContextPtr fmesa, struct afb_tex_key *k, unsigned n)
+{
+	struct afb_tex_key *src = k, *dst;
+	uint32_t and = ~0u, or = 0;
+	unsigned i, shift, cnt[256];
+
+	for (i = 0; i < n; i++) {
+		and &= k[i].key;
+		or |= k[i].key;
+	}
+	if (n < 2 || and == or)
+		return true;
+	if (n > fmesa->afb.sort_cap) {
+		void *nt = realloc(fmesa->afb.sort_tmp, 2 * n * sizeof(*k));
+
+		if (!nt)
+			return false;
+		fmesa->afb.sort_tmp = nt;
+		fmesa->afb.sort_cap = 2 * n;
+	}
+	dst = fmesa->afb.sort_tmp;
+	for (shift = 0; shift < 32; shift += 8) {
+		unsigned sum = 0, c;
+
+		if (!((and ^ or) >> shift & 0xff))
+			continue;
+		memset(cnt, 0, sizeof(cnt));
+		for (i = 0; i < n; i++)
+			cnt[src[i].key >> shift & 0xff]++;
+		for (i = 0; i < 256; i++) {
+			c = cnt[i];
+			cnt[i] = sum;
+			sum += c;
+		}
+		for (i = 0; i < n; i++)
+			dst[cnt[src[i].key >> shift & 0xff]++] = src[i];
+		struct afb_tex_key *t = src;
+		src = dst;
+		dst = t;
+	}
+	if (src != k)
+		memcpy(k, src, n * sizeof(*k));
+	return true;
 }
 
 static int afb_tex_key_cmp(const void *a, const void *b)
@@ -2222,7 +2284,8 @@ void ffbAfbFlushPending(ffbContextPtr fmesa)
 	if (!pd || !pd->active)
 		return;
 	pd->active = false;
-	qsort(pd->b.key, pd->b.n, sizeof(*pd->b.key), afb_tex_key_cmp);
+	if (!afb_sort_keys(fmesa, pd->b.key, pd->b.n))
+		qsort(pd->b.key, pd->b.n, sizeof(*pd->b.key), afb_tex_key_cmp);
 	afb_emit_pass(&fmesa->glCtx, pd->fmt, pd->bits, &pd->b, &pd->d, true);
 	/* back to untextured fill, the stream routing is gone */
 	ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_RASTER, AFB_RASTER_FILL);
@@ -2270,6 +2333,9 @@ void ffbAfbFini(ffbContextPtr fmesa)
 	free(fmesa->afb.strip_mode);
 	fmesa->afb.strip_mode = NULL;
 	fmesa->afb.strip_cap = 0;
+	free(fmesa->afb.sort_tmp);
+	fmesa->afb.sort_tmp = NULL;
+	fmesa->afb.sort_cap = 0;
 	if (!pd)
 		return;
 	free(pd->b.vtx);
@@ -2455,7 +2521,8 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 		goto out;
 	}
 	ffbAfbFlushPending(fmesa);
-	qsort(b.key, b.n, sizeof(*b.key), afb_tex_key_cmp);
+	if (!afb_sort_keys(fmesa, b.key, b.n))
+		qsort(b.key, b.n, sizeof(*b.key), afb_tex_key_cmp);
 
 	/* raster class, header, texture unit */
 	afb_class(ctx, GL_TRIANGLES);
