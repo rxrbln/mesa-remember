@@ -1873,7 +1873,8 @@ static void afb_desc_init(struct gl_context *ctx, struct afb_desc *d,
 	d->env = env;
 	d->ortho = afb_ortho(ctx);
 	d->near = d->ortho ? 0.0f : afb_tex_near(ctx);
-	d->parity = ctx->Polygon.FrontFace == GL_CCW ? 0x10 : 0;
+	/* Sun's P = 0x10 for CCW fronts, our viewport flips y: inverted */
+	d->parity = ctx->Polygon.FrontFace == GL_CW ? 0x10 : 0;
 	d->hwfmt = afb_tex_hwfmt(d->img, FFB_CONTEXT(ctx)->afb.tex32);
 	for (i = 0; i < 4; i++)
 		UNCLAMPED_FLOAT_TO_UBYTE(c[i], samp->Attrib.state.border_color.f[i]);
