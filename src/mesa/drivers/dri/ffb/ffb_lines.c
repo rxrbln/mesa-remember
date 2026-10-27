@@ -90,8 +90,11 @@ void ffbChooseLineState(struct gl_context *ctx)
 	if (flags & DD_FLATSHADE)
 		ind |= FFB_LINE_FLAT_BIT;
 
-	if ((flags & DD_LINE_STIPPLE) != 0 &&
-	    fmesa->lpat == FFB_LPAT_BAD) {
+	/* the line primitives are one pixel wide */
+	if (((flags & DD_LINE_STIPPLE) != 0 &&
+	     fmesa->lpat == FFB_LPAT_BAD) ||
+	    (ctx->Line.SmoothFlag ? ctx->Line.Width > 1.0f :
+				    (int) (ctx->Line.Width + 0.5f) > 1)) {
 		fmesa->draw_line = ffb_fallback_line;
 		return;
 	}

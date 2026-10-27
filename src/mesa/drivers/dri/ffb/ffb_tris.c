@@ -606,6 +606,7 @@ static void ffbPrintRenderFlags(GLuint index, GLuint render_index)
 
 void ffbChooseRenderState(struct gl_context *ctx)
 {
+	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	GLuint flags = ffb_tri_caps(ctx);
  	TNLcontext *tnl = TNL_CONTEXT(ctx);
 	GLuint index = 0;
@@ -625,7 +626,11 @@ void ffbChooseRenderState(struct gl_context *ctx)
 	tnl->Driver.Render.Triangle = rast_tab[index].triangle;
 	tnl->Driver.Render.Quad = rast_tab[index].quad;
 
-	if (index == 0) {
+	/* the direct render tables draw every primitive in hardware */
+	if (index == 0 && fmesa->draw_point != ffb_fallback_point &&
+	    fmesa->draw_line != ffb_fallback_line &&
+	    fmesa->draw_tri != ffb_fallback_triangle &&
+	    fmesa->draw_tri != ffb_nodraw_triangle) {
 		GLuint render_index = 0;
 
 		if (flags & DD_FLATSHADE)

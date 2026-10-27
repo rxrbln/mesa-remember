@@ -86,6 +86,14 @@ void ffbChoosePointState(struct gl_context *ctx)
 
 	tnl->Driver.Render.Points = ffb_dd_points;
 
+	/* the dot primitives are one pixel */
+	if (ctx->Point._Attenuated || ctx->Point.PointSprite ||
+	    (ctx->Point.SmoothFlag ? ctx->Point.Size > 1.0f :
+				     (int) (ctx->Point.Size + 0.5f) > 1)) {
+		fmesa->draw_point = ffb_fallback_point;
+		return;
+	}
+
 	if (flags & DD_POINT_SMOOTH)
 		ind |= FFB_POINT_AA_BIT;
 
