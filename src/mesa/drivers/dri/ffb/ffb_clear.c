@@ -44,15 +44,17 @@
 
 /*
  * Clear the bound render targets with a rectangle.  The window ID planes
- * keep the fill inside the window, the clip covers the scissor box.  The
- * DRI1 driver used block fills per clip rectangle, which do not honor the
- * WID test the kernel now enforces.
+ * keep the fill inside the window, the clip covers the scissor box.  With
+ * FFB_CAP_FAST_FILL the kernel turns the fill packet into block or page
+ * fills while the window is unobscured.
  */
 void ffbDDClear(struct gl_context *ctx, GLbitfield mask)
 {
 	ffbContextPtr fmesa = FFB_CONTEXT(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	const bool fast = fmesa->ffbScreen->caps & FFB_CAP_FAST_FILL;
 	unsigned int fbc, ppc, color = 0, depth = 0, stencil = 0;
+	bool ywrite;
 	unsigned int x1, y1, x2, y2;
 	GLbitfield done = 0;
 	GLint cx, cy, cw, ch;
@@ -101,11 +103,15 @@ void ffbDDClear(struct gl_context *ctx, GLbitfield mask)
 		done |= BUFFER_BIT_STENCIL;
 	}
 
+	/* Page fills need all of plane C: unused Y bits are cleared along */
+	ywrite = stencil || (depth && fast && !fmesa->stencil_rb &&
+			     (fmesa->ffbScreen->caps & FFB_CAP_STENCIL));
+
 	if (color || depth || stencil) {
 		fbc = (color | depth | stencil | FFB_FBC_RB_A |
 		       FFB_FBC_WE_FORCEON | FFB_FBC_WM_COMBINED |
 		       FFB_FBC_SB_BOTH | FFB_FBC_XE_OFF |
-		       (stencil ? FFB_FBC_YE_MASK : FFB_FBC_YE_OFF) |
+		       (ywrite ? FFB_FBC_YE_MASK : FFB_FBC_YE_OFF) |
 		       (color ? FFB_FBC_RGBE_MASK : FFB_FBC_RGBE_OFF) |
 		       (depth ? FFB_FBC_ZE_ON : FFB_FBC_ZE_OFF));
 		ppc = (FFB_PPC_ACE_DISABLE | FFB_PPC_DCE_DISABLE |
@@ -125,11 +131,11 @@ void ffbDDClear(struct gl_context *ctx, GLbitfield mask)
 
 		if ((GLint) x2 > (GLint) x1 && (GLint) y2 > (GLint) y1) {
 			ffbPrimBegin(fmesa, 21);
-			if (stencil) {
+			if (ywrite) {
 				FFB_WRITE(fmesa, STENCIL, FFB_STENCIL_DEFAULT);
 				FFB_WRITE(fmesa, STENCILCTL, FFB_STENCILCTL_REPLACE);
-				FFB_WRITE(fmesa, CONSTY, ctx->Stencil.Clear & 0xf);
-				FFB_WRITE(fmesa, YPMASK, ctx->Stencil.WriteMask[0] & 0xf);
+				FFB_WRITE(fmesa, CONSTY, stencil ? ctx->Stencil.Clear & 0xf : 0);
+				FFB_WRITE(fmesa, YPMASK, stencil ? ctx->Stencil.WriteMask[0] & 0xf : 0xf);
 			}
 			FFB_WRITE(fmesa, FBC, fbc);
 			FFB_WRITE(fmesa, PPC, ppc);
@@ -148,11 +154,24 @@ void ffbDDClear(struct gl_context *ctx, GLbitfield mask)
 				  Z_FROM_MESA(ctx->Depth.Clear * 4294967295.0));
 			FFB_WRITE(fmesa, VCLIPMIN, (y1 << 16) | x1);
 			FFB_WRITE(fmesa, VCLIPMAX, ((y2 - 1) << 16) | (x2 - 1));
-			FFB_WRITE(fmesa, DRAWOP, FFB_DRAWOP_RECTANGLE);
-			FFB_WRITE(fmesa, BY, y1);
-			FFB_WRITE(fmesa, BX, x1);
-			FFB_WRITE(fmesa, BH, y2 - y1);
-			FFB_WRITE(fmesa, BW, x2 - x1);
+			if (fast) {
+				struct drm_ffb_pkt_fill *fill = (struct drm_ffb_pkt_fill *)
+					ffb_cmdbuf_packet(&fmesa->cmdbuf, FFB_PKT_FILL,
+							  sizeof(*fill) / 4);
+
+				if (fill) {
+					fill->x = x1;
+					fill->y = y1;
+					fill->width = x2 - x1;
+					fill->height = y2 - y1;
+				}
+			} else {
+				FFB_WRITE(fmesa, DRAWOP, FFB_DRAWOP_RECTANGLE);
+				FFB_WRITE(fmesa, BY, y1);
+				FFB_WRITE(fmesa, BX, x1);
+				FFB_WRITE(fmesa, BH, y2 - y1);
+				FFB_WRITE(fmesa, BW, x2 - x1);
+			}
 			ffb_clear_known(fmesa, fb, color, depth,
 					stencil && (ctx->Stencil.WriteMask[0] & 0xf) == 0xf,
 					cx == 0 && cy == 0 && cw == (GLint) fb->Width &&
@@ -168,8 +187,8 @@ void ffbDDClear(struct gl_context *ctx, GLbitfield mask)
 				       FFB_STATE_ROP | FFB_STATE_PMASK |
 				       FFB_STATE_ZPMASK | FFB_STATE_CLIP |
 				       FFB_STATE_DRAWOP | FFB_STATE_FG |
-				       (stencil ? FFB_STATE_STENCIL |
-						  FFB_STATE_YPMASK : 0));
+				       (ywrite ? FFB_STATE_STENCIL |
+						 FFB_STATE_YPMASK : 0));
 		}
 
 		if (_mesa_is_front_buffer_drawing(fb))
