@@ -46,5 +46,6 @@ GLboolean mystSetupKeyTexture( mystContextPtr mmesa, mystTextureObjectPtr t,
 			       GLenum func, GLfloat ref );
 void mystUpdateTextureState( struct gl_context *ctx );
 void mystSelectTexLevel( mystContextPtr mmesa, GLfloat lambda );
+void mystSetLightmapPlane( mystContextPtr mmesa, GLint plane );
 
 #endif

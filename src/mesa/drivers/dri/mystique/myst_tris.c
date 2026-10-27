@@ -36,6 +36,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 
 #include "main/glheader.h"
 #include "main/mtypes.h"
@@ -266,6 +267,28 @@ myst_alpha_check( mystContextPtr mmesa, mystVertex *const *v, int n )
    if (mmesa->alpha_mode == MYST_ALPHA_OFF)
       return MYST_DRAW;
 
+   /* Lightmaps: the pattern of the pass's key plane; the planes hold the
+    * texel darkness alone, tinted vertex colors go to swrast in one pass
+    */
+   if (mmesa->alpha_mode == MYST_ALPHA_LIGHTMAP) {
+      static const GLuint pattern[MYST_LIGHTMAP_PLANES] = { 0x1, 0x5, 0xc, 0x9 };
+
+      if (!mmesa->tex_key)
+	 return MYST_SOFTWARE;
+      if (mmesa->alpha_modulate) {
+	 for (i = 0; i < n; i++) {
+	    const GLubyte *c = v[i]->v.color;
+
+	    if (MIN3( c[0], c[1], c[2] ) < 248)
+	       return mmesa->lm_plane == mmesa->lm_first ? MYST_SOFTWARE : MYST_SKIP;
+	 }
+      }
+      if (mmesa->lm_plane < 0)
+	 return MYST_SKIP;
+      mmesa->trans = pattern[mmesa->lm_plane] << MYST_TRANS_SHIFT;
+      return MYST_DRAW;
+   }
+
    /* Additive: at most half the pixels, fewer for dark (or transparent)
     * vertex colors; the key drops the dark texels
     */
@@ -321,7 +344,8 @@ myst_alpha_check( mystContextPtr mmesa, mystVertex *const *v, int n )
 	 sum += v[i]->v.color[3];
       sum /= n;
       /* Transparent draws nothing, any other alpha an eighth at least */
-      if (!sum)
+      if (!sum || (mmesa->alpha_test_key &&
+		   !myst_alpha_passes( mmesa->alpha_func, sum, mmesa->alpha_ref )))
 	 return MYST_SKIP;
       mmesa->trans = (sum < 48 ? 0x7 : sum < 96 ? 0x3 : sum < 192 ? 0x1 : 0) <<
 		     MYST_TRANS_SHIFT;
@@ -1207,13 +1231,41 @@ static void mystRenderPrimitive( struct gl_context *ctx, GLenum prim )
       mystRasterPrimitive( ctx, rprim );
 }
 
+/* Lightmap blending: the vertex buffer once per occupied key plane */
+static GLboolean mystLightmapPass( struct gl_context *ctx, GLuint pass )
+{
+   mystContextPtr mmesa = MYST_CONTEXT(ctx);
+   const GLuint mask = mmesa->CurrentTexObj->key_plane_mask;
+   GLint p = mmesa->lm_plane + 1;
+
+   (void) pass;
+   while (p < MYST_LIGHTMAP_PLANES && !(mask & (1u << p)))
+      p++;
+   if (p >= MYST_LIGHTMAP_PLANES)
+      return GL_FALSE;
+   mystSetLightmapPlane( mmesa, p );
+   return GL_TRUE;
+}
+
 static void mystRenderStart( struct gl_context *ctx )
 {
    TNLcontext *tnl = TNL_CONTEXT(ctx);
+   mystContextPtr mmesa = MYST_CONTEXT(ctx);
 
    if (!mystSetVertexFormat( ctx )) {
       mystFallback( ctx, MYST_FALLBACK_TEXTURE, GL_TRUE );
       tnl->Driver.Render.Start( ctx );
+      return;
+   }
+
+   tnl->Driver.Render.Multipass = NULL;
+   if (mmesa->alpha_mode == MYST_ALPHA_LIGHTMAP && mmesa->tex_key) {
+      const GLuint mask = mmesa->CurrentTexObj->key_plane_mask;
+
+      mystSetLightmapPlane( mmesa, mask ? ffs( mask ) - 1 : -1 );
+      mmesa->lm_first = mmesa->lm_plane;
+      if (mask)
+	 tnl->Driver.Render.Multipass = mystLightmapPass;
    }
 }
 

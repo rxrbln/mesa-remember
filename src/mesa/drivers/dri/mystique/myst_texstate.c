@@ -81,6 +81,8 @@ mystBindTexLevel( mystContextPtr mmesa, GLuint i )
    if (mmesa->tex_key) {
       /* ARGB1555 copy sampled with the alpha key, as the HAL blends */
       mmesa->tex_offset = l->key_offset;
+      if (mmesa->alpha_mode == MYST_ALPHA_LIGHTMAP && mmesa->lm_plane > 0)
+	 mmesa->tex_offset += mmesa->lm_plane * t->key_plane_size;
       mmesa->texctl |= (t->texctl & (MYST_TC_CLAMPU | MYST_TC_CLAMPV)) |
 		       MYST_TC_TW15 | MYST_TC_STRANS | MYST_TC_TAMASK;
    } else {
@@ -104,6 +106,20 @@ mystBindTexLevel( mystContextPtr mmesa, GLuint i )
    } else {
       mmesa->tex_scale_s = (GLfloat) l->width / (1u << l->log2w);
       mmesa->tex_scale_t = (GLfloat) l->height / (1u << l->log2h);
+   }
+}
+
+/* Bind the key plane of a lightmap pass, flushing the previous plane */
+void
+mystSetLightmapPlane( mystContextPtr mmesa, GLint plane )
+{
+   if (plane == mmesa->lm_plane)
+      return;
+   FLUSH_BATCH( mmesa );
+   mmesa->lm_plane = plane;
+   if (mmesa->tex_key && plane >= 0) {
+      mystBindTexLevel( mmesa, mmesa->tex_cur );
+      mmesa->dirty |= MYST_UPLOAD_TEX;
    }
 }
 
@@ -189,7 +205,8 @@ mystUpdateTextureState( struct gl_context *ctx )
    if (ok && (env == GL_REPLACE || env == GL_MODULATE) &&
        ((mmesa->alpha_mode != MYST_ALPHA_OFF && mystBaseHasAlpha( base )) ||
 	mmesa->alpha_mode == MYST_ALPHA_ADDITIVE ||
-	mmesa->alpha_mode == MYST_ALPHA_MOD2X)) {
+	mmesa->alpha_mode == MYST_ALPHA_MOD2X ||
+	mmesa->alpha_mode == MYST_ALPHA_LIGHTMAP)) {
       mmesa->alpha_tex = GL_TRUE;
       mmesa->alpha_modulate = env == GL_MODULATE;
       textured = GL_TRUE;
@@ -218,9 +235,22 @@ mystUpdateTextureState( struct gl_context *ctx )
 				   base == GL_ALPHA || (mmesa->additive_alpha &&
 							mystBaseHasAlpha( base )) ?
 				   GL_GEQUAL : MYST_KEY_COLOR, MYST_ADDITIVE_KEY );
-      else if (mmesa->alpha_mode == MYST_ALPHA_STIPPLE)
-	 ok = mystSetupKeyTexture( mmesa, t, t->alpha_binary ? GL_GREATER : GL_GEQUAL,
-				   t->alpha_binary ? 0.0f : 0.5f );
+      else if (mmesa->alpha_mode == MYST_ALPHA_STIPPLE) {
+	 GLenum func = t->alpha_binary ? GL_GREATER : GL_GEQUAL;
+	 GLfloat ref = t->alpha_binary ? 0.0f : 0.5f;
+
+	 /* The stricter of the alpha test and the coverage threshold */
+	 if (mmesa->alpha_test_key && ctx->Color.AlphaRef >= ref) {
+	    func = ctx->Color.AlphaFunc;
+	    ref = ctx->Color.AlphaRef;
+	 }
+	 ok = mystSetupKeyTexture( mmesa, t, func, ref );
+      }
+      /* The planes take the darkness from the texel color */
+      else if (mmesa->alpha_mode == MYST_ALPHA_LIGHTMAP)
+	 ok = base != GL_ALPHA &&
+	      mystSetupKeyTexture( mmesa, t, mmesa->lightmap_inv ?
+				   MYST_KEY_LIGHTMAP_INV : MYST_KEY_LIGHTMAP, 0.0f );
       else
 	 ok = t->alpha_binary && mystSetupKeyTexture( mmesa, t, GL_GREATER, 0.0f );
    }

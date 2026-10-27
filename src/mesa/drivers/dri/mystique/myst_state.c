@@ -247,6 +247,17 @@ mystBlendIsMod2x( const struct gl_context *ctx )
 	  !ctx->DrawBuffer->Visual.alphaBits;
 }
 
+/* The destination times the source color (or its inverse): lightmaps */
+static GLboolean
+mystBlendIsLightmap( const struct gl_context *ctx, GLboolean *inv )
+{
+   *inv = ctx->Color.Blend[0].DstRGB == GL_ONE_MINUS_SRC_COLOR;
+   return ctx->Color.Blend[0].EquationRGB == GL_FUNC_ADD &&
+	  ctx->Color.Blend[0].SrcRGB == GL_ZERO &&
+	  (ctx->Color.Blend[0].DstRGB == GL_SRC_COLOR || *inv) &&
+	  !ctx->DrawBuffer->Visual.alphaBits;
+}
+
 /* GL logic op to access type and boolean op (the mga rop table) */
 static const GLuint myst_rop[16] = {
    MYST_ATYPE_RPL  | 0x00000000, MYST_ATYPE_RSTR | 0x00080000,
@@ -276,11 +287,20 @@ static GLboolean mystUpdateAlpha( struct gl_context *ctx )
 			    mmesa->depth_rb;
 
    mmesa->alpha_mode = MYST_ALPHA_OFF;
+   mmesa->alpha_test_key = GL_FALSE;
    mmesa->alpha_func = ctx->Color.AlphaFunc;
    UNCLAMPED_FLOAT_TO_UBYTE( mmesa->alpha_ref, ctx->Color.AlphaRef );
 
-   if (test && blend)
-      return GL_FALSE;
+   /* A lower bound test before SRC_ALPHA blending narrows the stipple key */
+   if (test && blend) {
+      if (!mmesa->alpha_stipple || !mystBlendIsSrcAlpha( ctx ) ||
+	  (ctx->Color.AlphaFunc != GL_GREATER &&
+	   ctx->Color.AlphaFunc != GL_GEQUAL))
+	 return GL_FALSE;
+      mmesa->alpha_mode = MYST_ALPHA_STIPPLE;
+      mmesa->alpha_test_key = GL_TRUE;
+      return GL_TRUE;
+   }
    if (test)
       mmesa->alpha_mode = MYST_ALPHA_TEST;
    else if (blend) {
@@ -294,6 +314,12 @@ static GLboolean mystUpdateAlpha( struct gl_context *ctx )
       }
       if (mmesa->blend_stipple && mystBlendIsMod2x( ctx )) {
 	 mmesa->alpha_mode = MYST_ALPHA_MOD2X;
+	 return GL_TRUE;
+      }
+      /* Multiplying textures: black patterns as dense as the texel is dark */
+      if (mmesa->blend_stipple && ctx->Texture._EnabledCoordUnits == 0x1 &&
+	  mystBlendIsLightmap( ctx, &mmesa->lightmap_inv )) {
+	 mmesa->alpha_mode = MYST_ALPHA_LIGHTMAP;
 	 return GL_TRUE;
       }
       if (!mystBlendIsSrcAlpha( ctx ))
@@ -469,6 +495,7 @@ void mystInitState( mystContextPtr mmesa )
 		   MYST_SHFTZERO | MYST_BOP_COPY;
    mmesa->plnwt = ~0u;
    mmesa->cur_dwgctl = ~0u;
+   mmesa->lm_plane = -1;
    mmesa->dirty = MYST_UPLOAD_ALL;
    mmesa->NewGLState = ~0;
 }

@@ -65,7 +65,7 @@
 
 #define DRI_CONF_BLEND_STIPPLE(def) \
    DRI_CONF_OPT_B(blend_stipple, def, \
-                  "Additive and 2x modulating blending as screen door transparency (approximate, fast)")
+                  "Additive, 2x modulating and lightmap blending as screen door transparency (approximate, fast)")
 
 #define DRI_CONF_NO_RAST(def) \
    DRI_CONF_OPT_B(no_rast, def, "Disable 3D acceleration")
@@ -96,11 +96,18 @@
 #define MYST_ALPHA_STIPPLE		3	/* the same as transparency pattern */
 #define MYST_ALPHA_ADDITIVE		4	/* ONE or SRC_ALPHA, ONE as pattern */
 #define MYST_ALPHA_MOD2X		5	/* DST_COLOR, SRC_COLOR as pattern */
+#define MYST_ALPHA_LIGHTMAP		6	/* ZERO, (ONE_MINUS_)SRC_COLOR, black patterns */
 
 /* Key predicate of the keyed texture copy: max(R, G, B) >= ref */
 #define MYST_KEY_COLOR			GL_LUMINANCE
 /* Key predicate of the keyed texture copy: |max(R, G, B) - 1/2| >= ref */
 #define MYST_KEY_CONTRAST		GL_INTENSITY
+/* Key planes of a multiplying texture: darkness 1 - L (or L) in eighths,
+ * plane n holds bit 2 - n, plane 3 the full darkness, texels black
+ */
+#define MYST_KEY_LIGHTMAP		GL_SRC_COLOR
+#define MYST_KEY_LIGHTMAP_INV		GL_ONE_MINUS_SRC_COLOR
+#define MYST_LIGHTMAP_PLANES		4
 /* Additive texels drawn: dimmer ones would darken instead of brighten */
 #define MYST_ADDITIVE_KEY		0.5f
 /* 2x modulating texels drawn: the ones that darken or brighten clearly */
@@ -177,6 +184,8 @@ typedef struct myst_texture_object {
    GLenum key_func;
    GLfloat key_ref;
    GLboolean key_valid;
+   GLuint key_plane_size;	/* bytes per lightmap key plane */
+   GLuint key_plane_mask;	/* lightmap planes with drawn texels */
 } mystTextureObject, *mystTextureObjectPtr;
 
 struct myst_renderbuffer {
@@ -251,7 +260,10 @@ struct myst_context {
    GLboolean blend_stipple;	/* driconf blend_stipple */
    GLboolean additive_alpha;	/* additive by SRC_ALPHA, ONE */
    GLuint trans;		/* DWGCTL transparency of the primitive */
-
+   GLboolean alpha_test_key;	/* the stipple key includes the alpha test */
+   GLboolean lightmap_inv;	/* ZERO, ONE_MINUS_SRC_COLOR */
+   GLint lm_plane;		/* lightmap plane of the pass, -1 none */
+   GLint lm_first;		/* first plane of the vertex buffer */
    GLuint logic_dwgctl;		/* constant colored logic op trapezoids, 0 off */
    GLboolean spec_add;		/* secondary color summed into the vertex */
 

@@ -422,13 +422,27 @@ mystAlphaPasses( GLenum func, GLfloat a, GLfloat ref )
    }
 }
 
+/* Lightmap key planes of a texel: darkness in eighths, plane n drawn for
+ * bit 2 - n (patterns of 1/2, 1/4, 1/8 coverage), all four at full darkness
+ */
+static GLuint
+mystLightmapPlanes( const GLubyte *c, GLboolean inv )
+{
+   const GLuint lum = (c[0] * 77 + c[1] * 150 + c[2] * 29) >> 8;
+   const GLuint k = ((inv ? lum : 255 - lum) * 8 + 127) / 255;
+
+   return k >= 8 ? 0xf : ((k & 4) >> 2) | (k & 2) | ((k & 1) << 2);
+}
+
 /* One level as ARGB1555, the alpha bit the predicate of the texel alpha,
- * RGB white for alpha textures (their color is the fragment's)
+ * RGB white for alpha textures (their color is the fragment's); lightmap
+ * keys write black texels into planes plane_size bytes apart
  */
 static GLboolean
 mystUploadKeyLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
 		    GLubyte *dst, const struct myst_tex_level *l,
-		    GLboolean repeat, GLenum func, GLfloat ref )
+		    GLboolean repeat, GLenum func, GLfloat ref,
+		    GLuint plane_size, GLuint *plane_mask )
 {
    struct gl_context *ctx = &mmesa->glCtx;
    const unsigned swap = mmesa->mystScreen->aperture_swap;
@@ -436,14 +450,18 @@ mystUploadKeyLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
    const GLuint pw = 1u << l->log2w, ph = 1u << l->log2h;
    const GLuint pitch = 2u << l->pitch_log2;
    const GLboolean white = texImage->_BaseFormat == GL_ALPHA;
+   const GLboolean lightmap = func == MYST_KEY_LIGHTMAP ||
+			      func == MYST_KEY_LIGHTMAP_INV;
+   const GLuint planes = lightmap ? MYST_LIGHTMAP_PLANES : 1;
    GLubyte (*rgba)[4];
    GLushort *row;
+   GLuint p;
    GLubyte *src;
    GLint srcStride;
    GLuint x, y, sy, staged = ~0u;
 
    rgba = malloc( w * 4 );
-   row = calloc( 1, pitch );
+   row = calloc( planes, pitch );
    if (!rgba || !row) {
       free( rgba );
       free( row );
@@ -463,7 +481,15 @@ mystUploadKeyLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
       if (sy != staged) {
 	 _mesa_unpack_ubyte_rgba_row( texImage->TexFormat, w,
 				      src + sy * srcStride, rgba );
-	 for ( x = 0 ; x < pw ; x++ ) {
+	 for ( x = 0 ; x < pw && lightmap ; x++ ) {
+	    const GLuint m = mystLightmapPlanes( rgba[repeat ? x % w : MIN2( x, w - 1 )],
+						 func == MYST_KEY_LIGHTMAP_INV );
+
+	    *plane_mask |= m;
+	    for (p = 0; p < planes; p++)
+	       row[p * pitch / 2 + x] = ((m >> p) & 1) << 15;
+	 }
+	 for ( x = 0 ; x < pw && !lightmap ; x++ ) {
 	    const GLubyte *c = rgba[repeat ? x % w : MIN2( x, w - 1 )];
 	    const GLuint key = func == MYST_KEY_COLOR ?
 			       MAX3( c[0], c[1], c[2] ) >= ref * 255.0f :
@@ -478,7 +504,9 @@ mystUploadKeyLevel( mystContextPtr mmesa, struct gl_texture_image *texImage,
 	 }
 	 staged = sy;
       }
-      myst_copy_swapped( dst + y * pitch, row, MIN2( pitch, pw * 2 ), 2, swap );
+      for (p = 0; p < planes; p++)
+	 myst_copy_swapped( dst + p * plane_size + y * pitch, row + p * pitch / 2,
+			    MIN2( pitch, pw * 2 ), 2, swap );
    }
 
    ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
@@ -498,7 +526,9 @@ mystSetupKeyTexture( mystContextPtr mmesa, mystTextureObjectPtr t,
    struct gl_texture_object *tObj = &t->base;
    const GLboolean repeat = (t->texctl & (MYST_TC_CLAMPU | MYST_TC_CLAMPV)) !=
 			    (MYST_TC_CLAMPU | MYST_TC_CLAMPV);
-   GLuint i, size = 0;
+   const GLuint planes = func == MYST_KEY_LIGHTMAP || func == MYST_KEY_LIGHTMAP_INV ?
+			 MYST_LIGHTMAP_PLANES : 1;
+   GLuint i, size = 0, mask = 0;
    GLubyte *map;
 
    for (i = 0; i < t->numLevels; i++) {
@@ -511,10 +541,11 @@ mystSetupKeyTexture( mystContextPtr mmesa, mystTextureObjectPtr t,
        t->key_func == func && t->key_ref == ref)
       return GL_TRUE;
 
-   if ( !t->key_bo || t->key_bo->size < size ||
+   t->key_plane_size = size;
+   if ( !t->key_bo || t->key_bo->size < size * planes ||
 	myst_cmdbuf_references( &mmesa->cmdbuf, t->key_bo ) ||
 	myst_bo_busy( t->key_bo ) ) {
-      struct myst_bo *bo = mystTexBoGet( mmesa, size );
+      struct myst_bo *bo = mystTexBoGet( mmesa, size * planes );
 
       if ( !bo )
 	 return GL_FALSE;
@@ -531,9 +562,10 @@ mystSetupKeyTexture( mystContextPtr mmesa, mystTextureObjectPtr t,
    for (i = 0; i < t->numLevels; i++) {
       if (!mystUploadKeyLevel( mmesa, tObj->Image[0][t->firstLevel + i],
 			       map + t->levels[i].key_offset, &t->levels[i],
-			       repeat, func, ref ))
+			       repeat, func, ref, size, &mask ))
 	 return GL_FALSE;
    }
+   t->key_plane_mask = mask;
    t->key_size = size;
    t->key_func = func;
    t->key_ref = ref;
