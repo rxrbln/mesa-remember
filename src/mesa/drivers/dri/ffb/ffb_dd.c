@@ -192,6 +192,25 @@ ffbChooseTextureFormat(struct gl_context *ctx, GLenum target,
 	case GL_RGB5_A1:
 	case GL_RGBA8:
 		return MESA_FORMAT_RGBA_UNORM8;
+	/* 8 bit texels for the Elite3D L8/A8/LA88 tiles */
+	case 1:
+	case GL_LUMINANCE:
+	case GL_LUMINANCE4:
+	case GL_LUMINANCE8:
+		return MESA_FORMAT_L_UNORM8;
+	case GL_ALPHA:
+	case GL_ALPHA4:
+	case GL_ALPHA8:
+		return MESA_FORMAT_A_UNORM8;
+	case GL_INTENSITY:
+	case GL_INTENSITY4:
+	case GL_INTENSITY8:
+		return MESA_FORMAT_I_UNORM8;
+	case 2:
+	case GL_LUMINANCE_ALPHA:
+	case GL_LUMINANCE4_ALPHA4:
+	case GL_LUMINANCE8_ALPHA8:
+		return MESA_FORMAT_LA_UNORM8;
 	default:
 		return _mesa_choose_tex_format(ctx, target, internalFormat,
 					       format, type);

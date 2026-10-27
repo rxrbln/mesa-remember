@@ -758,6 +758,13 @@ static void afb_emit_prim(struct gl_context *ctx, const struct _mesa_prim *pr,
 #define AFB_TEXFMT_RGBA8888	0x1400		/* 15 texels per 60 byte line */
 #define AFB_TEXFMT_RGBA4	0x1000		/* 16 bit formats: 30 per line */
 #define AFB_TEXFMT_RGB5A1	0x0e00
+#define AFB_TEXFMT_LA88		0x0c00
+#define AFB_TEXFMT_L8		0x0200		/* 8 bit formats: 60 per line */
+#define AFB_TEXFMT_A8		0x0000
+
+struct afb_hwfmt {
+	uint32_t code, bpt;		/* register code, bytes per texel */
+};
 #if UTIL_ARCH_LITTLE_ENDIAN
 #define AFB_TEXFMT_RGBX		MESA_FORMAT_R8G8B8X8_UNORM
 #else
@@ -821,9 +828,22 @@ static bool afb_tex_image_ok(const struct gl_texture_image *img)
 	    !swrast_texture_image_const(img)->ImageSlices ||
 	    !swrast_texture_image_const(img)->ImageSlices[0])
 		return false;
-	return (img->TexFormat == MESA_FORMAT_RGBA_UNORM8 &&
-		(img->_BaseFormat == GL_RGBA || img->_BaseFormat == GL_RGB)) ||
-	       (img->TexFormat == AFB_TEXFMT_RGBX && img->_BaseFormat == GL_RGB);
+	switch (img->TexFormat) {
+	case MESA_FORMAT_RGBA_UNORM8:
+		return img->_BaseFormat == GL_RGBA || img->_BaseFormat == GL_RGB;
+	case AFB_TEXFMT_RGBX:
+		return img->_BaseFormat == GL_RGB;
+	case MESA_FORMAT_L_UNORM8:
+		return img->_BaseFormat == GL_LUMINANCE;
+	case MESA_FORMAT_A_UNORM8:
+		return img->_BaseFormat == GL_ALPHA;
+	case MESA_FORMAT_I_UNORM8:
+		return img->_BaseFormat == GL_INTENSITY;
+	case MESA_FORMAT_LA_UNORM8:
+		return img->_BaseFormat == GL_LUMINANCE_ALPHA;
+	default:
+		return false;
+	}
 }
 
 /*
@@ -871,6 +891,9 @@ static bool afb_tex_state_ok(struct gl_context *ctx)
 	    env != GL_DECAL)
 		return false;
 	if (lm && ((env != GL_REPLACE && env != GL_MODULATE) || !afb_lightmap_ok(ctx)))
+		return false;
+	if (env == GL_DECAL && obj->Image[0][obj->Attrib.BaseLevel]->_BaseFormat != GL_RGB &&
+	    obj->Image[0][obj->Attrib.BaseLevel]->_BaseFormat != GL_RGBA)
 		return false;
 	samp = afb_tex_samp(ctx);
 	if (!afb_tex_wrap_ok(samp->Attrib.WrapS) ||
@@ -940,10 +963,22 @@ static inline uint32_t afb_texel(const struct gl_texture_image *img, GLint i,
 		j = CLAMP(j, 0, h - 1);
 	else if (j < 0 || j >= h)
 		return border;
-	p = (const GLubyte *) swi->ImageSlices[0] + j * swi->RowStride + i * 4;
-	/* RGBA bytes, RGB textures leave the last byte undefined */
-	return (img->_BaseFormat == GL_RGBA ? (uint32_t) p[3] << 24 : 0xff000000) |
-	       (uint32_t) p[2] << 16 | (uint32_t) p[1] << 8 | p[0];
+	p = (const GLubyte *) swi->ImageSlices[0] + j * swi->RowStride;
+	switch (img->_BaseFormat) {
+	case GL_LUMINANCE:
+		return 0xff000000 | p[i] * 0x010101u;
+	case GL_ALPHA:
+		return (uint32_t) p[i] << 24;
+	case GL_INTENSITY:
+		return p[i] * 0x01010101u;
+	case GL_LUMINANCE_ALPHA:
+		return (uint32_t) p[2 * i + 1] << 24 | p[2 * i] * 0x010101u;
+	default:
+		p += i * 4;
+		/* RGBA bytes, RGB textures leave the last byte undefined */
+		return (img->_BaseFormat == GL_RGBA ? (uint32_t) p[3] << 24 : 0xff000000) |
+		       (uint32_t) p[2] << 16 | (uint32_t) p[1] << 8 | p[0];
+	}
 }
 
 /* Level sample at normalized s, t as RGBA 0..1, bilinear or nearest */
@@ -986,18 +1021,40 @@ static void afb_sample(const struct gl_texture_image *img, float s, float t,
  * than a tile are replicated over it.  Returns the words, padded to whole
  * 60 byte lines.
  */
-/* RGB5A1 (0xe00) or RGBA4 (0x1000) from A<<24 | B<<16 | G<<8 | R */
-static inline uint16_t afb_texel16(uint32_t t, uint32_t hwfmt)
+/* 16 bit texels from A<<24 | B<<16 | G<<8 | R */
+static inline uint32_t afb_texel16(uint32_t t, uint32_t code)
 {
-	if (hwfmt == AFB_TEXFMT_RGB5A1)
+	if (code == AFB_TEXFMT_RGB5A1)
 		return 0x8000 | (t >> 9 & 0x7c00) | (t >> 6 & 0x3e0) | (t >> 3 & 0x1f);
+	if (code == AFB_TEXFMT_LA88)
+		return (t >> 16 & 0xff00) | (t & 0xff);
 	return (t >> 16 & 0xf000) | (t >> 12 & 0xf00) | (t >> 8 & 0xf0) | (t >> 4 & 0xf);
+}
+
+/* Tile texel format of an image: 16 bit RGB(A) unless FFB_TEX32 */
+static struct afb_hwfmt afb_tex_hwfmt(const struct gl_texture_image *img, bool tex32)
+{
+	switch (img->_BaseFormat) {
+	case GL_LUMINANCE:
+	case GL_INTENSITY:
+		return (struct afb_hwfmt) { AFB_TEXFMT_L8, 1 };
+	case GL_ALPHA:
+		return (struct afb_hwfmt) { AFB_TEXFMT_A8, 1 };
+	case GL_LUMINANCE_ALPHA:
+		return (struct afb_hwfmt) { AFB_TEXFMT_LA88, 2 };
+	case GL_RGB:
+		return tex32 ? (struct afb_hwfmt) { AFB_TEXFMT_RGBA8888, 4 } :
+			       (struct afb_hwfmt) { AFB_TEXFMT_RGB5A1, 2 };
+	default:
+		return tex32 ? (struct afb_hwfmt) { AFB_TEXFMT_RGBA8888, 4 } :
+			       (struct afb_hwfmt) { AFB_TEXFMT_RGBA4, 2 };
+	}
 }
 
 static unsigned afb_build_tile(const struct gl_texture_object *obj, GLint base,
 			       GLint L, GLint ncoarse, GLint tx, GLint ty,
 			       GLenum ws, GLenum wt, uint32_t border,
-			       uint32_t hwfmt, uint32_t *out)
+			       struct afb_hwfmt hwfmt, uint32_t *out)
 {
 	const struct gl_texture_image *img = obj->Image[0][base + L];
 	const GLint sh_s = img->Width < AFB_TILE ? 4 - util_logbase2(img->Width) : 0;
@@ -1024,18 +1081,24 @@ static unsigned afb_build_tile(const struct gl_texture_object *obj, GLint base,
 				out[n++] = afb_texel(li, (si + c) >> sh_s, (sj + r) >> sh_t,
 						     ws, wt, border);
 	}
-	if (hwfmt == AFB_TEXFMT_RGBA8888) {
-		while (n % AFB_TILE_LINE)
-			out[n++] = 0;
-		return n;
-	}
-	/* 16 bit texels, two per word, the first in the high half */
-	for (r = 0; r < (GLint) n; r += 2) {
-		const uint32_t t0 = out[r], t1 = r + 1 < (GLint) n ? out[r + 1] : 0;
+	/* linear texel stream, the first texel in the most significant bytes */
+	if (hwfmt.bpt == 2) {
+		for (r = 0; r < (GLint) n; r += 2)
+			out[r / 2] = afb_texel16(out[r], hwfmt.code) << 16 |
+				     (r + 1 < (GLint) n ? afb_texel16(out[r + 1], hwfmt.code) : 0);
+		n = (n + 1) / 2;
+	} else if (hwfmt.bpt == 1) {
+		const unsigned sh = hwfmt.code == AFB_TEXFMT_A8 ? 24 : 0;
 
-		out[r / 2] = (uint32_t) afb_texel16(t0, hwfmt) << 16 | afb_texel16(t1, hwfmt);
+		for (r = 0; r < (GLint) n; r += 4) {
+			uint32_t w = 0;
+
+			for (c = 0; c < 4; c++)
+				w |= (r + c < (GLint) n ? out[r + c] >> sh & 0xff : 0) << (24 - 8 * c);
+			out[r / 4] = w;
+		}
+		n = (n + 3) / 4;
 	}
-	n = (n + 1) / 2;
 	while (n % AFB_TILE_LINE)
 		out[n++] = 0;
 	return n;
@@ -1044,15 +1107,18 @@ static unsigned afb_build_tile(const struct gl_texture_object *obj, GLint base,
 /* Number of words a tile download needs at most: 17x17 + six coarser */
 #define AFB_TILE_WORDS_MAX	(289 + 81 + 25 + 9 + 4 + 4 + 4 + AFB_TILE_LINE)
 
+/* Sun's codes: env base 0x20/0x26/0x2c/0x32 + L, A, I, LA, RGB, RGBA */
 static uint32_t afb_tppcr_function(GLenum env, GLenum base)
 {
-	const uint32_t rgba = base == GL_RGBA;
+	const uint32_t f = base == GL_LUMINANCE ? 0 : base == GL_ALPHA ? 1 :
+			   base == GL_INTENSITY ? 2 : base == GL_LUMINANCE_ALPHA ? 3 :
+			   base == GL_RGB ? 4 : 5;
 
 	switch (env) {
-	case GL_REPLACE: return 0x24 + rgba;
-	case GL_MODULATE: return 0x2a + rgba;
-	case GL_BLEND: return 0x30 + rgba;
-	default: return 0x32 + rgba;	/* GL_DECAL */
+	case GL_REPLACE: return 0x20 + f;
+	case GL_MODULATE: return 0x26 + f;
+	case GL_BLEND: return 0x2c + f;
+	default: return 0x32 + f - 4;	/* GL_DECAL, RGB and RGBA only */
 	}
 }
 
@@ -1405,9 +1471,7 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 	uint32_t border, tile[AFB_TILE_WORDS_MAX], w[4];
 	GLint maxlod, nlev;
 	const GLfloat *mvp = ctx->_ModelProjectMatrix.m;
-	const uint32_t hwfmt = fmesa->afb.tex32 ? AFB_TEXFMT_RGBA8888 :
-			       img->_BaseFormat == GL_RGB ? AFB_TEXFMT_RGB5A1 :
-			       AFB_TEXFMT_RGBA4;
+	const struct afb_hwfmt hwfmt = afb_tex_hwfmt(img, fmesa->afb.tex32);
 	unsigned ntris, i, k, t0, c, nv;
 	bool ok = true;
 	GLubyte bc[4];
@@ -1559,7 +1623,7 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 		ffbPrimBegin(fmesa, 16 + nwords + nv * nw);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXLVL, nlev - 1 - L);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_TEXFMT,
-			       hwfmt | (hwfmt == AFB_TEXFMT_RGBA8888 ? 15 : 30) << 2 | 3);
+			       hwfmt.code | (60 / hwfmt.bpt) << 2 | 3);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_DLCTL, 0x02800030);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_INMODE, 0x3e);
 		ffb_cmdbuf_reg(&fmesa->cmdbuf, FFB_REG_AFB_DLADDR, 0);
