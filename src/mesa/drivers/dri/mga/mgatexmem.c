@@ -33,6 +33,8 @@
 #include "main/formats.h"
 #include "main/macros.h"
 #include "main/mtypes.h"
+#include "swrast/swrast.h"
+#include "util/u_math.h"
 
 #include "mgacontext.h"
 #include "mgatex.h"
@@ -161,4 +163,215 @@ int mgaUploadTexImages( mgaContextPtr mmesa, mgaTextureObjectPtr t )
 
    t->dirty = GL_FALSE;
    return 0;
+}
+
+
+/* ================================================================
+ * Mipmap tree: the texture images are stored in the buffer object
+ */
+
+/* The G400 derives level addresses from 32 byte aligned level sizes */
+GLuint mgaTexLevelBytes( mesa_format format, GLuint width, GLuint height )
+{
+   return ALIGN( _mesa_format_row_stride( format, width ) * height, 32 );
+}
+
+static void mga_tree_level_dims( const mgaTextureObjectPtr t, GLuint level,
+				 GLuint *width, GLuint *height )
+{
+   *width = MAX2( t->tree_width >> level, 1 );
+   *height = MAX2( t->tree_height >> level, 1 );
+}
+
+GLboolean mgaTreeFits( mgaTextureObjectPtr t,
+		       const struct gl_texture_image *img )
+{
+   GLuint w, h;
+
+   if ( !t->tree_levels || img->Level >= t->tree_levels ||
+	img->TexFormat != t->tree_format || img->Depth != 1 || img->Face )
+      return GL_FALSE;
+
+   mga_tree_level_dims( t, img->Level, &w, &h );
+   return img->Width == w && img->Height == h;
+}
+
+/* Byte swapping apertures need the staged upload of the system copy */
+GLboolean mgaTreeDirectFormat( mgaContextPtr mmesa, mesa_format format )
+{
+   return !mga_swap_needed( mga_format_elem_size( format ),
+			    mmesa->mgaScreen->aperture_swap );
+}
+
+/* Levels from level 0 down to 1x1, img gives the size of its level */
+static void mga_tree_layout( mgaTextureObjectPtr t,
+			     const struct gl_texture_image *img )
+{
+   GLuint i, size = 0;
+
+   t->tree_format = img->TexFormat;
+   t->tree_width = img->Width << img->Level;
+   t->tree_height = img->Height << img->Level;
+   t->tree_levels = t->base.Target == GL_TEXTURE_RECTANGLE_NV ? 1 :
+      MIN2( util_logbase2( MAX2( t->tree_width, t->tree_height ) ) + 1,
+	    MAX_TEXTURE_LEVELS );
+
+   for ( i = 0 ; i < t->tree_levels ; i++ ) {
+      GLuint w, h;
+
+      mga_tree_level_dims( t, i, &w, &h );
+      t->tree_offsets[i] = size;
+      size += mgaTexLevelBytes( t->tree_format, w, h );
+   }
+   t->tree_size = size;
+}
+
+GLboolean mgaTreeCreate( mgaContextPtr mmesa, mgaTextureObjectPtr t,
+			 const struct gl_texture_image *img )
+{
+   struct mga_bo *bo;
+
+   mga_tree_layout( t, img );
+   bo = mga_bo_create( &mmesa->mgaScreen->bom, ALIGN( t->tree_size, 4096 ),
+		       MGA_GEM_DOMAIN_VRAM );
+   if ( !bo ) {
+      t->tree_levels = 0;
+      return GL_FALSE;
+   }
+
+   mga_bo_reference( &t->bo, NULL );
+   t->bo = bo;
+   return GL_TRUE;
+}
+
+static void mga_copy_rows( GLubyte *dst, GLint dst_stride,
+			   const GLubyte *src, GLint src_stride,
+			   GLuint rows, GLuint row_bytes )
+{
+   GLuint i;
+
+   for ( i = 0 ; i < rows ; i++ )
+      memcpy( dst + i * dst_stride, src + i * src_stride, row_bytes );
+}
+
+/**
+ * Make levels first..last part of one tree.  A level stored elsewhere,
+ * e.g. redefined with another size, moves all images into a new tree
+ * laid out from the first level; images not fitting it keep a system
+ * memory copy.
+ */
+GLboolean mgaTreeValidate( mgaContextPtr mmesa, mgaTextureObjectPtr t,
+			   GLint first, GLint last )
+{
+   struct gl_context *ctx = &mmesa->glCtx;
+   struct gl_texture_image *base = t->base.Image[0][first];
+   GLuint old_offsets[MAX_TEXTURE_LEVELS];
+   const mesa_format old_format = t->tree_format;
+   const GLuint old_width = t->tree_width, old_height = t->tree_height;
+   const GLuint old_levels = t->tree_levels, old_size = t->tree_size;
+   struct mga_bo *old_bo = NULL;
+   GLubyte *old_map = NULL, *map;
+   GLboolean need = GL_FALSE;
+   GLint i;
+
+   for ( i = first ; i <= last ; i++ ) {
+      struct gl_texture_image *img = t->base.Image[0][i];
+
+      if ( img && !mga_tex_image( img )->in_tree )
+	 need = GL_TRUE;
+   }
+   if ( !need )
+      return mga_tex_image( base )->in_tree;
+
+   if ( !mgaTreeDirectFormat( mmesa, base->TexFormat ) )
+      return GL_FALSE;
+
+   /* Keep the old layout for copying the images out of it */
+   memcpy( old_offsets, t->tree_offsets, sizeof( old_offsets ) );
+   if ( t->tree_levels && t->bo ) {
+      mga_bo_reference( &old_bo, t->bo );
+      mga_bo_wait( old_bo, MGA_GEM_WAIT_READ );
+      old_map = mga_bo_map( old_bo );
+   }
+
+   if ( !mgaTreeCreate( mmesa, t, base ) || !(map = mga_bo_map( t->bo )) ) {
+      t->tree_format = old_format;
+      t->tree_width = old_width;
+      t->tree_height = old_height;
+      t->tree_levels = old_levels;
+      t->tree_size = old_size;
+      memcpy( t->tree_offsets, old_offsets, sizeof( old_offsets ) );
+      if ( old_bo )
+	 mga_bo_reference( &t->bo, old_bo );
+      mga_bo_unref( old_bo );
+      return GL_FALSE;
+   }
+
+   for ( i = 0 ; i < MAX_TEXTURE_LEVELS ; i++ ) {
+      struct gl_texture_image *img = t->base.Image[0][i];
+      mga_texture_image *mimg;
+      const GLubyte *src;
+      GLint src_stride, row_bytes;
+      GLubyte *saved = NULL;
+
+      if ( !img )
+	 continue;
+
+      mimg = mga_tex_image( img );
+      row_bytes = _mesa_format_row_stride( img->TexFormat, img->Width );
+
+      /* Current storage of the image */
+      if ( mimg->in_tree ) {
+	 if ( !old_map )
+	    continue;
+	 src = old_map + old_offsets[i];
+	 src_stride = row_bytes;
+      } else {
+	 GLubyte *m;
+
+	 _swrast_map_teximage( ctx, img, 0, 0, 0, img->Width, img->Height,
+			       GL_MAP_READ_BIT, &m, &src_stride );
+	 src = m;
+      }
+
+      if ( mgaTreeFits( t, img ) ) {
+	 if ( src )
+	    mga_copy_rows( map + t->tree_offsets[i], row_bytes, src,
+			   src_stride, img->Height, row_bytes );
+	 if ( !mimg->in_tree ) {
+	    _swrast_unmap_teximage( ctx, img, 0 );
+	    _swrast_free_texture_image_buffer( ctx, img );
+	    _swrast_init_texture_image( img );
+	    mimg->in_tree = GL_TRUE;
+	 }
+      } else if ( mimg->in_tree ) {
+	 /* Does not fit the new tree, back to a system memory copy */
+	 const GLuint bytes = row_bytes * img->Height;
+
+	 saved = malloc( bytes );
+	 if ( saved )
+	    mga_copy_rows( saved, row_bytes, src, src_stride, img->Height,
+			   row_bytes );
+	 _swrast_free_texture_image_buffer( ctx, img );
+	 mimg->in_tree = GL_FALSE;
+	 if ( _swrast_alloc_texture_image_buffer( ctx, img ) && saved ) {
+	    GLubyte *dst;
+	    GLint dst_stride;
+
+	    _swrast_map_teximage( ctx, img, 0, 0, 0, img->Width, img->Height,
+				  GL_MAP_WRITE_BIT, &dst, &dst_stride );
+	    if ( dst )
+	       mga_copy_rows( dst, dst_stride, saved, row_bytes, img->Height,
+			      row_bytes );
+	    _swrast_unmap_teximage( ctx, img, 0 );
+	 }
+	 free( saved );
+      } else {
+	 _swrast_unmap_teximage( ctx, img, 0 );
+      }
+   }
+
+   if ( old_bo )
+      mga_bo_unref( old_bo );
+   return mga_tex_image( base )->in_tree;
 }

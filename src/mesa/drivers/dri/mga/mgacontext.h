@@ -154,6 +154,14 @@ typedef struct mga_texture_object_s
    GLboolean          dirty;		/* system images changed */
    GLuint             reloc_mask;
 
+   /* Images stored in bo itself, laid out as a mipmap tree from level 0,
+    * tree_levels is 0 without a tree
+    */
+   mesa_format        tree_format;
+   GLuint             tree_width, tree_height, tree_levels;
+   GLuint             tree_offsets[MAX_TEXTURE_LEVELS];
+   GLuint             tree_size;
+
    mga_texture_regs_t setup;
 
    /* If one texture dimension wraps with GL_CLAMP and the other with

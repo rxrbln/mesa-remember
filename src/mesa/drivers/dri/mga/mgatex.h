@@ -30,8 +30,23 @@
 #define MGATEX_INC
 
 #include "mgacontext.h"
+#include "swrast/s_context.h"
 
 typedef struct mga_texture_object_s *mgaTextureObjectPtr;
+
+/* A texture image in the mipmap tree of its texture object's buffer
+ * object, or with a system memory copy like swrast keeps
+ */
+typedef struct mga_texture_image {
+   struct swrast_texture_image base;
+   GLboolean in_tree;
+} mga_texture_image;
+
+static inline mga_texture_image *
+mga_tex_image( struct gl_texture_image *img )
+{
+   return (mga_texture_image *) img;
+}
 
 static inline mgaTextureObjectPtr
 mga_tex_obj( struct gl_texture_object *tObj )
@@ -45,6 +60,15 @@ mga_tex_obj( struct gl_texture_object *tObj )
 void mgaUpdateTextureState( struct gl_context *ctx );
 
 int mgaUploadTexImages( mgaContextPtr mmesa, mgaTextureObjectPtr t );
+
+GLuint mgaTexLevelBytes( mesa_format format, GLuint width, GLuint height );
+GLboolean mgaTreeFits( mgaTextureObjectPtr t,
+                       const struct gl_texture_image *img );
+GLboolean mgaTreeDirectFormat( mgaContextPtr mmesa, mesa_format format );
+GLboolean mgaTreeCreate( mgaContextPtr mmesa, mgaTextureObjectPtr t,
+                         const struct gl_texture_image *img );
+GLboolean mgaTreeValidate( mgaContextPtr mmesa, mgaTextureObjectPtr t,
+                           GLint first, GLint last );
 
 void mgaDestroyTexObj( mgaContextPtr mmesa, mgaTextureObjectPtr t );
 

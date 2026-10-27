@@ -365,31 +365,132 @@ static void mgaTexEnv( struct gl_context *ctx, GLenum target,
 }
 
 
-/* Every write to a texture image goes through here, the video memory
- * copy is refreshed before the texture is used next.
+static struct gl_texture_image *
+mgaNewTextureImage( struct gl_context *ctx )
+{
+   return calloc( 1, sizeof( mga_texture_image ) );
+}
+
+
+static void
+mgaFreeTextureImageBuffer( struct gl_context *ctx,
+                           struct gl_texture_image *texImage )
+{
+   mga_tex_image( texImage )->in_tree = GL_FALSE;
+   _swrast_free_texture_image_buffer( ctx, texImage );
+}
+
+
+static GLuint
+mga_tree_images( mgaTextureObjectPtr t )
+{
+   GLuint i, n = 0;
+
+   for ( i = 0 ; i < MAX_TEXTURE_LEVELS ; i++ )
+      if ( t->base.Image[0][i] && mga_tex_image( t->base.Image[0][i] )->in_tree )
+         n++;
+   return n;
+}
+
+
+/* Images are stored in the mipmap tree of the buffer object when they fit
+ * it, a new tree replaces one without images.  Others keep a system copy
+ * and are moved into a tree when the texture is validated.
  */
+static GLboolean
+mgaAllocTextureImageBuffer( struct gl_context *ctx,
+                            struct gl_texture_image *texImage )
+{
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   mgaTextureObjectPtr t = mga_tex_obj( texImage->TexObject );
+
+   /* Queued vertices still use the current buffer object */
+   FLUSH_BATCH( mmesa );
+
+   ctx->Driver.FreeTextureImageBuffer( ctx, texImage );
+   t->dirty = GL_TRUE;
+   mmesa->NewGLState |= _NEW_TEXTURE;
+
+   if ( texImage->Depth == 1 && !texImage->Face &&
+        mgaTreeDirectFormat( mmesa, texImage->TexFormat ) &&
+        (mgaTreeFits( t, texImage ) ||
+         (!mga_tree_images( t ) && mgaTreeCreate( mmesa, t, texImage ))) ) {
+      if ( !_swrast_init_texture_image( texImage ) )
+         return GL_FALSE;
+      mga_tex_image( texImage )->in_tree = GL_TRUE;
+      return GL_TRUE;
+   }
+
+   return _swrast_alloc_texture_image_buffer( ctx, texImage );
+}
+
+
+/* A busy buffer object is replaced instead of waited for when the only
+ * image in it is completely overwritten.
+ */
+static void
+mga_tree_prepare_access( mgaContextPtr mmesa, mgaTextureObjectPtr t,
+                         struct gl_texture_image *texImage, GLbitfield mode,
+                         GLuint x, GLuint y, GLuint w, GLuint h )
+{
+   FLUSH_BATCH( mmesa );
+   if ( mga_cmdbuf_references( &mmesa->cmdbuf, t->bo ) )
+      mgaFlushCmdBuf( mmesa );
+
+   if ( !(mode & GL_MAP_WRITE_BIT) ) {
+      mga_bo_wait( t->bo, MGA_GEM_WAIT_READ );
+      return;
+   }
+
+   if ( !mga_bo_busy( t->bo ) )
+      return;
+
+   if ( x == 0 && y == 0 && w == texImage->Width && h == texImage->Height &&
+        mga_tree_images( t ) == 1 ) {
+      struct mga_bo *bo = mga_bo_create( &mmesa->mgaScreen->bom,
+                                         t->bo->size, MGA_GEM_DOMAIN_VRAM );
+
+      if ( bo ) {
+         mga_bo_reference( &t->bo, NULL );
+         t->bo = bo;
+         return;
+      }
+   }
+   mga_bo_wait( t->bo, 0 );
+}
+
+
 static void
 mgaMapTextureImage( struct gl_context *ctx, struct gl_texture_image *texImage,
                     GLuint slice, GLuint x, GLuint y, GLuint w, GLuint h,
                     GLbitfield mode, GLubyte **map, GLint *stride )
 {
-   if (mode & GL_MAP_WRITE_BIT) {
-      mga_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
-      MGA_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   mgaTextureObjectPtr t = mga_tex_obj( texImage->TexObject );
+   GLubyte *base;
+
+   /* A system copy is uploaded before the texture is used next */
+   if ( !mga_tex_image( texImage )->in_tree ) {
+      if ( mode & GL_MAP_WRITE_BIT ) {
+         t->dirty = GL_TRUE;
+         mmesa->NewGLState |= _NEW_TEXTURE;
+      }
+      _swrast_map_teximage( ctx, texImage, slice, x, y, w, h, mode, map,
+                            stride );
+      return;
    }
 
-   _swrast_map_teximage( ctx, texImage, slice, x, y, w, h, mode, map, stride );
-}
+   mga_tree_prepare_access( mmesa, t, texImage, mode, x, y, w, h );
+   base = mga_bo_map( t->bo );
+   if ( !base ) {
+      *map = NULL;
+      *stride = 0;
+      return;
+   }
 
-
-static GLboolean
-mgaAllocTextureImageBuffer( struct gl_context *ctx,
-                            struct gl_texture_image *texImage )
-{
-   mga_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
-   MGA_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
-
-   return _swrast_alloc_texture_image_buffer( ctx, texImage );
+   *stride = _mesa_format_row_stride( texImage->TexFormat, texImage->Width );
+   *map = base + t->tree_offsets[texImage->Level] + y * *stride +
+          x * _mesa_get_format_bytes( texImage->TexFormat );
 }
 
 
@@ -400,6 +501,8 @@ mgaInitTextureFuncs( struct dd_function_table *functions )
    functions->NewTextureObject		= mgaNewTextureObject;
    functions->DeleteTexture		= mgaDeleteTexture;
    functions->TexEnv			= mgaTexEnv;
+   functions->NewTextureImage		= mgaNewTextureImage;
+   functions->FreeTextureImageBuffer	= mgaFreeTextureImageBuffer;
    functions->MapTextureImage		= mgaMapTextureImage;
    functions->AllocTextureImageBuffer	= mgaAllocTextureImageBuffer;
    functions->GenerateMipmap		= _mesa_generate_mipmap;

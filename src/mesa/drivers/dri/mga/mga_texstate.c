@@ -80,6 +80,7 @@ mgaSetTexImages( mgaContextPtr mmesa,
     GLint log2Width, log2Height;
     GLuint txformat;
     GLint ofs;
+    GLboolean direct;
 
    /* No LOD clamp registers: the LOD range selects the levels, exact for
     * integer limits like the radeon driver does
@@ -103,6 +104,9 @@ mgaSetTexImages( mgaContextPtr mmesa,
    txformat = mgaTexFormat( baseImage->TexFormat );
    if ( txformat == ~0u )
       return GL_FALSE;
+
+   /* Images stored in the buffer object need no upload */
+   direct = mgaTreeValidate( mmesa, t, firstLevel, lastLevel );
 
    if (tObj->Target == GL_TEXTURE_RECTANGLE_NV) {
       log2Width = 0;
@@ -131,7 +135,9 @@ mgaSetTexImages( mgaContextPtr mmesa,
       size = _mesa_format_row_stride( texImage->TexFormat, texImage->Width ) *
 	 texImage->Height;
 
-      t->offsets[i] = totalSize;
+      if ( direct && !mga_tex_image( (struct gl_texture_image *) texImage )->in_tree )
+	 break;
+      t->offsets[i] = direct ? t->tree_offsets[i + firstLevel] : totalSize;
 
       /* All mipmaps must be 32-byte aligned */
       totalSize += (size + 31) & ~31;
@@ -208,14 +214,18 @@ mgaSetTexImages( mgaContextPtr mmesa,
    else {
       /* texorg1 is the size of the base level */
       t->setup.texorg  = t->offsets[0] | TO_texorgoffsetsel;
-      t->setup.texorg1 = t->lastLevel > t->firstLevel ? t->offsets[1]
-						      : t->totalSize;
+      t->setup.texorg1 = mgaTexLevelBytes( baseImage->TexFormat,
+					   baseImage->Width, baseImage->Height );
       t->setup.texorg2 = 0;
       t->setup.texorg3 = 0;
       t->setup.texorg4 = 0;
       t->reloc_mask = 0x1;
    }
 
+   if ( direct ) {
+      t->dirty = GL_FALSE;
+      return GL_TRUE;
+   }
    return mgaUploadTexImages( mmesa, t ) == 0;
 }
 
