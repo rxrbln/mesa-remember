@@ -42,6 +42,8 @@
 #include "util/xmlconfig.h"
 #include "drm-uapi/tdfx_drm.h"
 #include "tdfx_bo.h"
+#include "util/list.h"
+#include "util/simple_mtx.h"
 
 typedef struct {
    unsigned chip;		/* TDFX_CHIP_* */
@@ -53,6 +55,12 @@ typedef struct {
    uint64_t vram_avail;		/* of it left beside pinned buffers */
    unsigned max_submit;		/* bytes of one command stream */
    uint32_t aux_domain;		/* GEM flags of depth and alpha buffers */
+   uint32_t buf_domain;		/* GEM flags of small engine buffers */
+   uint64_t tmu_size[2];	/* Voodoo2: texture memory of each TMU */
+
+   /* Voodoo2: textures resident in each TMU, least recently used first */
+   simple_mtx_t tex_lock;
+   struct list_head tex_lru[2];
 
    __DRIscreen *driScrnPriv;
    struct tdfx_bo_manager bom;
@@ -61,6 +69,7 @@ typedef struct {
    driOptionCache optionCache;
 } tdfxScreenPrivate;
 
+int tdfxGetParam( int fd, uint32_t param, uint64_t *value );
 const __DRIextension **__driDriverGetExtensions_tdfx(void);
 
 #endif

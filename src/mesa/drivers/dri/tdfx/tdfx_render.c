@@ -39,7 +39,10 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/uio.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "main/framebuffer.h"
@@ -59,6 +62,31 @@
  * Command submission
  */
 
+/*
+ * Appends the stream (dword count, dwords) to TDFX_DUMP_FILE in one write,
+ * other processes may append theirs in submission order
+ */
+static void
+tdfx_dump_stream( const struct tdfx_cmdbuf *cb )
+{
+   static int fd = -1;
+   struct iovec iov[2] = {
+      { (void *) &cb->used, sizeof(uint32_t) },
+      { cb->buf, cb->used * sizeof(uint32_t) },
+   };
+
+   if (fd < 0) {
+      const char *name = getenv("TDFX_DUMP_FILE");
+
+      fd = open(name ? name : "tdfx-dump.bin",
+                O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+      if (fd < 0)
+         return;
+   }
+   if (writev(fd, iov, 2) < 0)
+      fprintf(stderr, "tdfx: stream dump failed\n");
+}
+
 void
 tdfxFlushCmdBuf( tdfxContextPtr fxMesa )
 {
@@ -74,6 +102,9 @@ tdfxFlushCmdBuf( tdfxContextPtr fxMesa )
       fprintf(stderr, "%s: %u dwords, %u relocs, %u bos\n", __func__,
               fxMesa->cmdbuf.used, fxMesa->cmdbuf.nr_relocs,
               fxMesa->cmdbuf.nr_bos);
+
+   if (TDFX_DEBUG & DEBUG_DUMP)
+      tdfx_dump_stream(&fxMesa->cmdbuf);
 
    tdfx_cmdbuf_submit(&fxMesa->cmdbuf, fxMesa->fxScreen->driScrnPriv->fd);
 
@@ -97,7 +128,7 @@ tdfxFlushFrame( tdfxContextPtr fxMesa )
    if (fxMesa->cmdbuf.used) {
       if (!*bo)
          *bo = tdfx_bo_create(&fxMesa->fxScreen->bom, 4096,
-                              TDFX_GEM_DOMAIN_VRAM);
+                              fxMesa->fxScreen->buf_domain);
       if (*bo)
          tdfx_cmdbuf_add_bo(&fxMesa->cmdbuf, *bo, TDFX_SUBMIT_BO_READ);
       tdfxFlushCmdBuf(fxMesa);
@@ -133,6 +164,76 @@ tdfxWaitRenderbuffer( tdfxContextPtr fxMesa, struct tdfx_renderbuffer *rb,
  * Buffer clears
  */
 
+/*
+ * Voodoo2: one fastfill per color buffer, the first one also fills the
+ * fixed aux buffer with depth.
+ */
+static void tdfxClearCVG( struct gl_context *ctx, GLbitfield mask,
+			  GLbitfield softwareMask )
+{
+   tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   const GLuint rgb = SST_RM_RED_WMASK | SST_RM_GREEN_WMASK |
+		      SST_RM_BLUE_WMASK;
+   GLuint cmask = 0, color, depth = 0, zmask = 0;
+   GLubyte c[4];
+   GLuint i;
+
+   /* stencil is in software */
+   softwareMask |= mask & BUFFER_BIT_STENCIL;
+   mask &= ~BUFFER_BIT_STENCIL;
+   if (!ctx->Depth.Mask)
+      mask &= ~BUFFER_BIT_DEPTH;
+   if ((mask & BUFFER_BIT_DEPTH) &&
+       (!fxMesa->depth_rb || fxMesa->depth_rb->cvg_buffer != TDFX_CVG_AUX)) {
+      softwareMask |= BUFFER_BIT_DEPTH;
+      mask &= ~BUFFER_BIT_DEPTH;
+   }
+   if (mask & BUFFER_BIT_DEPTH) {
+      depth = (GLuint) (fb->_DepthMaxF * ctx->Depth.Clear) & 0xffff;
+      zmask = SST_ZAWRMASK;
+   }
+
+   CLAMPED_FLOAT_TO_UBYTE(c[0], ctx->Color.ClearColor.f[0]);
+   CLAMPED_FLOAT_TO_UBYTE(c[1], ctx->Color.ClearColor.f[1]);
+   CLAMPED_FLOAT_TO_UBYTE(c[2], ctx->Color.ClearColor.f[2]);
+   for (i = 0; i < 3; i++)
+      if (GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, i))
+	 cmask |= SST_RM_RED_WMASK << i;
+   color = TDFX_PACK_ARGB(c[0], c[1], c[2], 0);
+
+   for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
+      gl_buffer_index idx = fb->_ColorDrawBufferIndexes[i];
+      struct gl_renderbuffer *rb = fb->_ColorDrawBuffers[i];
+      struct tdfx_renderbuffer *trb;
+
+      if (idx == BUFFER_NONE || !rb || !(mask & BITFIELD_BIT(idx)))
+	 continue;
+      trb = tdfx_renderbuffer(rb);
+      /* the color mask is all or nothing in 16 bpp */
+      if (trb->cvg_buffer < 0 || trb->cvg_buffer > TDFX_CVG_BACK ||
+	  ((cmask & rgb) != rgb && cmask))
+	 continue;
+      if (cmask || zmask)
+	 tdfx_hw_fill_cvg(fxMesa, trb->cvg_buffer, color, depth,
+			  (cmask ? SST_RGBWRMASK : 0) | zmask);
+      zmask = 0;
+      mask &= ~(BITFIELD_BIT(idx) | BUFFER_BIT_DEPTH);
+      if (idx == BUFFER_FRONT_LEFT)
+	 fxMesa->front_buffer_dirty = GL_TRUE;
+   }
+
+   /* depth alone fills the back buffer clip rectangle without color */
+   if (zmask) {
+      tdfx_hw_fill_cvg(fxMesa, TDFX_CVG_BACK, 0, depth, zmask);
+      mask &= ~BUFFER_BIT_DEPTH;
+   }
+
+   softwareMask |= mask;
+   if (softwareMask)
+      _swrast_Clear(ctx, softwareMask);
+}
+
 static void tdfxClear( struct gl_context *ctx, GLbitfield mask )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
@@ -158,6 +259,11 @@ static void tdfxClear( struct gl_context *ctx, GLbitfield mask )
    /* the fill covers the clip rectangle of the current state */
    tdfxDDUpdateHwState(ctx);
    mask &= ~BUFFER_BIT_ACCUM;
+
+   if (TDFX_IS_CVG(fxMesa)) {
+      tdfxClearCVG(ctx, mask, softwareMask);
+      return;
+   }
 
    /* only whole stencil bytes are filled */
    if ((mask & BUFFER_BIT_STENCIL) &&

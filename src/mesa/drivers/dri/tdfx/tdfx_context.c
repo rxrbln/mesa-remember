@@ -79,6 +79,7 @@ static const struct debug_control debug_control[] =
     { "api",   DEBUG_VERBOSE_API },
     { "fall",  DEBUG_VERBOSE_FALL },
     { "ioctl", DEBUG_VERBOSE_IOCTL },
+    { "dump",  DEBUG_DUMP },
     { NULL,    0 }
 };
 
@@ -217,8 +218,9 @@ GLboolean tdfxCreateContext( gl_api api,
    tdfx_cmdbuf_init( &fxMesa->cmdbuf, fxScreen->max_submit );
    tdfx_hw_init( fxMesa, fxScreen->num_tmus, TDFX_IS_NAPALM( fxMesa ) );
    fxMesa->sync_bo = tdfx_bo_create( &fxScreen->bom, 4096,
-                                     TDFX_GEM_DOMAIN_VRAM );
-   if (!fxMesa->sync_bo || !fxMesa->hw.null_tex) {
+                                     fxScreen->buf_domain );
+   if (!fxMesa->sync_bo || !fxMesa->hw.null_tex[0] ||
+       !fxMesa->hw.null_tex[1]) {
       *error = __DRI_CTX_ERROR_NO_MEMORY;
       goto fail;
    }
@@ -400,6 +402,11 @@ tdfx_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
       if (rb == NULL)
 	 continue;
 
+      /* Voodoo2 windows render at the origin of the fixed buffers */
+      if (TDFX_IS_CVG(fxMesa))
+	 rb->cvg_buffer = buffers[i].attachment == __DRI_BUFFER_BACK_LEFT ?
+			  TDFX_CVG_BACK : TDFX_CVG_FRONT;
+
       rb->pitch = buffers[i].pitch;
       rb->cpp = buffers[i].cpp;
 
@@ -420,7 +427,17 @@ tdfx_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
     * the color buffer
     */
    crb = tfb->color_rb[1] ? tfb->color_rb[1] : tfb->color_rb[0];
-   if (drb && crb && crb->bo && crb->cpp && drawable->h > 0) {
+   if (TDFX_IS_CVG(fxMesa)) {
+      uint64_t mode = 0;
+
+      tdfxGetParam( screen->fd, TDFX_PARAM_CVG_SCREEN, &mode );
+      fxMesa->cvg_width = mode & 0xffff;
+      fxMesa->cvg_height = (mode >> 16) & 0xffff;
+      if (drb) {
+	 drb->cvg_buffer = TDFX_CVG_AUX;
+	 drb->pitch = crb ? crb->pitch : 0;
+      }
+   } else if (drb && crb && crb->bo && crb->cpp && drawable->h > 0) {
       const unsigned pitch = ALIGN(crb->pitch / crb->cpp * drb->cpp, 16);
       const uint64_t size = (uint64_t) pitch * drawable->h;
 

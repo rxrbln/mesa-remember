@@ -108,7 +108,7 @@ struct tdfx_hw_state {
    unsigned tri_end;			/* stream end after that packet */
    unsigned num_tmus;
    bool napalm;
-   struct tdfx_bo *null_tex;		/* sampled by idle texture units */
+   struct tdfx_bo *null_tex[2];		/* sampled by idle texture units */
 };
 
 /* Registers of other chips are kept in the shadow but never written */
@@ -146,5 +146,8 @@ void tdfx_hw_fill(struct tdfx_context *fx, struct tdfx_bo *bo, uint32_t pitch,
                   uint32_t cpp, uint32_t color, uint32_t wmask);
 void tdfx_hw_fill_alpha(struct tdfx_context *fx, float width, float height,
                         uint8_t alpha);
+void tdfx_hw_fill_cvg(struct tdfx_context *fx, unsigned buffer, uint32_t color,
+                      uint32_t depth, uint32_t wmask);
+void tdfx_hw_tmu_lost(struct tdfx_context *fx, unsigned tmu);
 
 #endif

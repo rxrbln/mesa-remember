@@ -37,6 +37,8 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
+#include <xf86drm.h>
 
 #include "main/mtypes.h"
 #include "main/formats.h"
@@ -98,7 +100,97 @@ tdfx_create_renderbuffer( mesa_format format, __DRIdrawable *driDrawPriv )
 
    mrb->cpp = _mesa_get_format_bytes( format );
    mrb->dPriv = driDrawPriv;
+   mrb->cvg_buffer = -1;
    return mrb;
+}
+
+/*
+ * Voodoo2: a copy of the rows y ... y + h - 1 (top to bottom) and columns
+ * x ... x + w - 1 widened to even columns, read with DRM_TDFX_CVG_READ.
+ * Pixels outside the screen read as zero and are not written back.
+ */
+static GLubyte *
+tdfx_map_cvg( tdfxContextPtr fxMesa, struct tdfx_renderbuffer *mrb,
+	      GLuint x, GLuint y, GLuint w, GLuint h, GLbitfield mode )
+{
+   const GLuint cx = x & ~1u, cw = ALIGN(x + w, 2) - cx;
+   const GLuint sw = MIN2(fxMesa->cvg_width, cx + cw);
+   const GLuint sh = MIN2(fxMesa->cvg_height, y + h);
+   GLubyte *buf;
+
+   tdfxFlushCmdBuf( fxMesa );
+
+   buf = calloc( (size_t) cw * h, 2 );
+   if (!buf)
+      return NULL;
+   mrb->map_x = cx;
+   mrb->map_w = cw;
+
+   if (((mode & GL_MAP_READ_BIT) || cx != x || cw != w) &&
+       sw > cx && sh > y) {
+      struct drm_tdfx_cvg_read r;
+
+      memset( &r, 0, sizeof(r) );
+      r.buffer = mrb->cvg_buffer;
+      r.x = cx;
+      r.y = y;
+      r.width = sw - cx;
+      r.height = sh - y;
+      r.pitch = cw * 2;
+      r.data = (uintptr_t) buf;
+      if (drmCommandWrite( fxMesa->fxScreen->driScrnPriv->fd,
+			   DRM_TDFX_CVG_READ, &r, sizeof(r) ))
+	 fprintf( stderr, "tdfx: CVG_READ of %ux%u failed\n", r.width,
+		  r.height );
+   }
+   return buf;
+}
+
+/* Rows of the mapped copy inside the screen as TDFX_PKT_LFB writes */
+static void
+tdfx_unmap_cvg( tdfxContextPtr fxMesa, struct tdfx_renderbuffer *mrb )
+{
+   struct tdfx_cmdbuf *cb = &fxMesa->cmdbuf;
+   const GLuint cx = mrb->map_x, cw = mrb->map_w;
+   const GLuint sw = MIN2(fxMesa->cvg_width, cx + cw);
+   const GLuint sh = MIN2(fxMesa->cvg_height, mrb->map_row + mrb->map_rows);
+   const GLuint n = (sw - cx) / 2;
+   GLuint y = mrb->map_row;
+
+   if (sw <= cx || sh <= y || !n)
+      return;
+
+   while (y < sh) {
+      const GLuint fit = cb->limit > 16 ? (cb->limit - 16) / n : 0;
+      const GLuint rows = MIN2(sh - y, fit);
+      struct drm_tdfx_pkt_lfb *pkt;
+      uint32_t *dw;
+      GLuint i, j;
+
+      if (!rows)
+	 return;
+      if (!tdfx_cmdbuf_reserve( cb, 6 + rows * n ))
+	 tdfxFlushCmdBuf( fxMesa );
+      dw = tdfx_cmdbuf_packet( cb, TDFX_PKT_LFB, 6 + rows * n );
+      if (!dw)
+	 return;
+      pkt = (struct drm_tdfx_pkt_lfb *) dw;
+      memset( pkt, 0, sizeof(*pkt) );
+      pkt->buffer = mrb->cvg_buffer;
+      pkt->x = cx;
+      pkt->y = y;
+      pkt->width = n * 2;
+      pkt->height = rows;
+      dw += 6;
+      for (j = 0; j < rows; j++) {
+	 const uint16_t *p = (const uint16_t *)
+	    (mrb->map_buffer + (size_t) (y + j - mrb->map_row) * cw * 2);
+
+	 for (i = 0; i < n; i++)
+	    *dw++ = p[2 * i] | (uint32_t) p[2 * i + 1] << 16;
+      }
+      y += rows;
+   }
 }
 
 /*
@@ -206,6 +298,30 @@ tdfxMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
    /* driver does not support GL_FRAMEBUFFER_FLIP_Y_MESA */
    assert((rb->Name == 0) == flip_y);
 
+   if (mrb->cvg_buffer >= 0) {
+      const GLuint row = (rb->Name == 0) ? rb->Height - y - h : y;
+
+      mrb->map_buffer = tdfx_map_cvg( fxMesa, mrb, x, row, w, h, mode );
+      if (!mrb->map_buffer) {
+	 *out_map = NULL;
+	 *out_stride = 0;
+	 return;
+      }
+      mrb->map_mode = mode;
+      mrb->map_row = row;
+      mrb->map_rows = h;
+
+      stride = mrb->map_w * 2;
+      map = mrb->map_buffer + (x - mrb->map_x) * 2;
+      if (rb->Name == 0) {
+	 map += stride * (h - 1);
+	 stride = -stride;
+      }
+      *out_map = map;
+      *out_stride = stride;
+      return;
+   }
+
    if (!mrb->bo) {
       *out_map = NULL;
       *out_stride = 0;
@@ -306,7 +422,10 @@ tdfxUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
    if (!mrb->map_buffer)
       return;
 
-   if (mrb->alpha_rb) {
+   if (mrb->cvg_buffer >= 0) {
+      if (mrb->map_mode & GL_MAP_WRITE_BIT)
+	 tdfx_unmap_cvg( fxMesa, mrb );
+   } else if (mrb->alpha_rb) {
       if (mrb->map_mode & GL_MAP_WRITE_BIT)
 	 tdfx_unmap_alpha( fxMesa, mrb );
    } else if (mrb->map_mode & GL_MAP_WRITE_BIT) {

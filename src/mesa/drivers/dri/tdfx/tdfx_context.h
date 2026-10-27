@@ -103,6 +103,8 @@
 		( fxMesa->fxScreen->chip == TDFX_CHIP_VOODOO3 )
 #define TDFX_IS_NAPALM( fxMesa ) \
 		( fxMesa->fxScreen->chip == TDFX_CHIP_VSA100 )
+#define TDFX_IS_CVG( fxMesa ) \
+		( fxMesa->fxScreen->chip == TDFX_CHIP_VOODOO2 )
 
 
 typedef struct tdfx_context tdfxContextRec;
@@ -142,6 +144,11 @@ typedef struct tdfxTexInfo_t
    GLuint mode;			/* textureMode filter and clamp bits */
    GLuint lod;			/* tLOD mirror bits */
    GLfloat sScale, tScale;	/* texcoord scale factor */
+
+   /* Voodoo2: one copy in the memory of each TMU sampling the texture */
+   struct tdfx_bo *tmu_bo[TDFX_NUM_TMU];
+   GLboolean tmu_stale[TDFX_NUM_TMU];
+   struct list_head tmu_link[TDFX_NUM_TMU];
 }
 tdfxTexInfo;
 
@@ -188,6 +195,7 @@ struct tdfx_renderbuffer {
    GLuint pitch;			/* bytes */
    GLuint cpp;
    __DRIdrawable *dPriv;
+   GLint cvg_buffer;			/* Voodoo2: TDFX_CVG_*, -1 if none */
 
    /* destination alpha planes of a 565 buffer, shared by front and back */
    struct tdfx_renderbuffer *alpha_rb;
@@ -273,6 +281,7 @@ struct tdfx_context {
    struct tdfx_renderbuffer *depth_rb;
    struct tdfx_renderbuffer *alpha_rb;
    GLboolean front_buffer_dirty;
+   GLuint cvg_width, cvg_height;	/* Voodoo2: screen of the video mode */
 
    /* command submission */
    struct tdfx_hw_state hw;
@@ -330,5 +339,6 @@ extern int TDFX_DEBUG;
 #define DEBUG_VERBOSE_DRI	0x04
 #define DEBUG_VERBOSE_FALL	0x08
 #define DEBUG_VERBOSE_IOCTL	0x10
+#define DEBUG_DUMP		0x20	/* streams to TDFX_DUMP_FILE */
 
 #endif /* __TDFX_CONTEXT_H__ */

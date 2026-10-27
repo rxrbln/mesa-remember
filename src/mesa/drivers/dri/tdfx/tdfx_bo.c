@@ -61,8 +61,9 @@ tdfx_bo_manager_fini(struct tdfx_bo_manager *bom)
    simple_mtx_destroy(&bom->lock);
 }
 
+/* Returns NULL without a message, the caller may make room and retry */
 struct tdfx_bo *
-tdfx_bo_create(struct tdfx_bo_manager *bom, uint64_t size, uint32_t domain)
+tdfx_bo_try_create(struct tdfx_bo_manager *bom, uint64_t size, uint32_t domain)
 {
    struct drm_tdfx_gem_create req;
    struct tdfx_bo *bo;
@@ -75,8 +76,6 @@ tdfx_bo_create(struct tdfx_bo_manager *bom, uint64_t size, uint32_t domain)
    req.size = size;
    req.flags = domain;
    if (drmIoctl(bom->fd, DRM_IOCTL_TDFX_GEM_CREATE, &req)) {
-      fprintf(stderr, "tdfx: GEM_CREATE of %llu bytes failed: %s\n",
-              (unsigned long long) size, strerror(errno));
       free(bo);
       return NULL;
    }
@@ -85,6 +84,17 @@ tdfx_bo_create(struct tdfx_bo_manager *bom, uint64_t size, uint32_t domain)
    bo->refcount = 1;
    bo->handle = req.handle;
    bo->size = size;
+   return bo;
+}
+
+struct tdfx_bo *
+tdfx_bo_create(struct tdfx_bo_manager *bom, uint64_t size, uint32_t domain)
+{
+   struct tdfx_bo *bo = tdfx_bo_try_create(bom, size, domain);
+
+   if (!bo)
+      fprintf(stderr, "tdfx: GEM_CREATE of %llu bytes failed: %s\n",
+              (unsigned long long) size, strerror(errno));
    return bo;
 }
 

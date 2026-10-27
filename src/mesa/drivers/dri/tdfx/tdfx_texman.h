@@ -44,7 +44,7 @@ uint64_t tdfx_tex_level_texels(int log2size, int aspect);
 int64_t tdfx_tex_level_offset(int log2size, int aspect);
 
 extern int tdfxTMUploadTexture( tdfxContextPtr fxMesa,
-                                struct gl_texture_object *tObj );
+                                struct gl_texture_object *tObj, GLuint tmu );
 
 extern void tdfxTMFreeTexture( tdfxContextPtr fxMesa,
 			       struct gl_texture_object *tObj );

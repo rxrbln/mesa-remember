@@ -155,6 +155,7 @@
 #define SST_ZAWRMASK			SST_BIT(10)
 #define SST_DITHER2x2			SST_BIT(11)
 #define SST_ENSTIPPLEPATTERN		SST_BIT(12)
+#define SST_DRAWBUFFER_SHIFT		14	/* Voodoo2: front 0, back 1 */
 #define SST_ENALPHABUFFER		SST_BIT(18)	/* aux holds alpha */
 #define SST_ENDITHERSUBTRACT		SST_BIT(19)
 

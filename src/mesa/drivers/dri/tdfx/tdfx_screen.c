@@ -78,7 +78,7 @@ static const __DRIconfigOptionsExtension tdfx_config_options = {
 };
 
 
-static int
+int
 tdfxGetParam( int fd, uint32_t param, uint64_t *value )
 {
    struct drm_tdfx_getparam gp;
@@ -98,6 +98,7 @@ tdfxGetParam( int fd, uint32_t param, uint64_t *value )
  * buffers match the color depth, stencil is in hardware with 24 bit depth.
  * In 16 bpp the aux buffer holds either depth or 8 bit destination alpha
  * (fbzMode bit 18, spec 8.24), the alpha configs have no depth buffer.
+ * The Voodoo2 aux buffer holds 16 bit depth only.
  */
 static const __DRIconfig **
 tdfxFillInModes( const tdfxScreenPrivate *fxScreen )
@@ -134,7 +135,8 @@ tdfxFillInModes( const tdfxScreenPrivate *fxScreen )
       configs = driConcatConfigs(configs, new_configs);
    }
 
-   if (fxScreen->chip != TDFX_CHIP_VSA100) {
+   if (fxScreen->chip != TDFX_CHIP_VSA100 &&
+       fxScreen->chip != TDFX_CHIP_VOODOO2) {
       static const uint8_t none[] = { 0 };
       __DRIconfig **alpha_configs;
 
@@ -253,6 +255,7 @@ tdfxDestroyScreen( __DRIscreen *sPriv )
       return;
 
    tdfx_bo_manager_fini( &fxScreen->bom );
+   simple_mtx_destroy( &fxScreen->tex_lock );
 
    /* free all option information */
    driDestroyOptionInfo( &fxScreen->optionCache );
@@ -286,7 +289,8 @@ tdfxInitScreen( __DRIscreen *sPriv )
    fxScreen->chip = value;
    if (fxScreen->chip != TDFX_CHIP_BANSHEE &&
        fxScreen->chip != TDFX_CHIP_VOODOO3 &&
-       fxScreen->chip != TDFX_CHIP_VSA100) {
+       fxScreen->chip != TDFX_CHIP_VSA100 &&
+       fxScreen->chip != TDFX_CHIP_VOODOO2) {
       fprintf( stderr, "tdfx: unrecognized chip %u\n", fxScreen->chip );
       goto fail;
    }
@@ -302,6 +306,20 @@ tdfxInitScreen( __DRIscreen *sPriv )
 
    if (tdfxGetParam( sPriv->fd, TDFX_PARAM_DEVICE_ID, &value ) == 0)
       fxScreen->device_id = value;
+
+   /* The Voodoo2 engine only uses texture memory buffers */
+   fxScreen->buf_domain = TDFX_GEM_DOMAIN_VRAM;
+   if (fxScreen->chip == TDFX_CHIP_VOODOO2) {
+      if (tdfxGetParam( sPriv->fd, TDFX_PARAM_TMU0_SIZE, &fxScreen->tmu_size[0] ) ||
+	  tdfxGetParam( sPriv->fd, TDFX_PARAM_TMU1_SIZE, &fxScreen->tmu_size[1] ))
+	 goto fail;
+      if (!fxScreen->tmu_size[1])
+	 fxScreen->num_tmus = 1;
+      fxScreen->buf_domain = TDFX_GEM_DOMAIN_TMU0;
+   }
+   simple_mtx_init( &fxScreen->tex_lock, mtx_plain );
+   list_inithead( &fxScreen->tex_lru[0] );
+   list_inithead( &fxScreen->tex_lru[1] );
 
    /* DRM 2.1 places them away from the color buffers */
    fxScreen->aux_domain = TDFX_GEM_DOMAIN_VRAM;

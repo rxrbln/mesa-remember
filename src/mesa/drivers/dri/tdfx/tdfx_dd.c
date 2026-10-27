@@ -55,6 +55,8 @@ tdfxGetHardwareString( const tdfxScreenPrivate *fxScreen )
       return "Voodoo3";
    case TDFX_CHIP_VSA100:
       return fxScreen->num_chips > 1 ? "Voodoo5" : "Voodoo4";
+   case TDFX_CHIP_VOODOO2:
+      return "Voodoo2";
    default:
       return "unknown";
    }

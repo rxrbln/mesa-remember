@@ -747,7 +747,8 @@ setupTMU( tdfxContextPtr fxMesa, GLuint tmu, struct gl_texture_object *tObj,
 	       ((GLuint) ti->format << SST_TFORMAT_SHIFT) | combine);
    tdfx_hw_set(hw, TDFX_R_TMU(tmu, TDFX_T_TLOD), lod);
    tdfx_hw_set(hw, TDFX_R_TMU(tmu, TDFX_T_TDETAIL), 0);
-   tdfx_hw_set_bo(hw, TDFX_R_TMU(tmu, TDFX_T_TEXBASEADDR), ti->bo,
+   tdfx_hw_set_bo(hw, TDFX_R_TMU(tmu, TDFX_T_TEXBASEADDR),
+		  TDFX_IS_CVG(fxMesa) ? ti->tmu_bo[tmu] : ti->bo,
 		  (GLuint) ti->tex_base);
    if (TDFX_IS_NAPALM(fxMesa))
       tdfx_hw_set(hw, TDFX_R_TMU(tmu, TDFX_T_COMBINEMODE), cm);
@@ -769,7 +770,7 @@ idleTMU( tdfxContextPtr fxMesa, GLuint tmu )
 	       TEX_COMBINE(CU_ZERO, CU_ZERO));
    tdfx_hw_set(hw, TDFX_R_TMU(tmu, TDFX_T_TLOD), SST_TLOD_MINMAX_INT(8, 8));
    tdfx_hw_set(hw, TDFX_R_TMU(tmu, TDFX_T_TDETAIL), 0);
-   tdfx_hw_set_bo(hw, TDFX_R_TMU(tmu, TDFX_T_TEXBASEADDR), hw->null_tex,
+   tdfx_hw_set_bo(hw, TDFX_R_TMU(tmu, TDFX_T_TEXBASEADDR), hw->null_tex[tmu],
 		  (GLuint) -(int32_t) (off & ~15));
    if (TDFX_IS_NAPALM(fxMesa))
       tdfx_hw_set(hw, TDFX_R_TMU(tmu, TDFX_T_COMBINEMODE), 0);
@@ -783,13 +784,13 @@ setConstant( tdfxContextPtr fxMesa, GLuint tmu, GLuint color )
 }
 
 static GLboolean
-prepareTexture( struct gl_context *ctx, GLuint unit )
+prepareTexture( struct gl_context *ctx, GLuint unit, GLuint tmu )
 {
    tdfxContextPtr fxMesa = TDFX_CONTEXT(ctx);
    struct gl_texture_object *tObj = ctx->Texture.Unit[unit]._Current;
 
    return tdfxTexValidate(ctx, tObj, unit) &&
-	  tdfxTMUploadTexture(fxMesa, tObj) == 0;
+	  tdfxTMUploadTexture(fxMesa, tObj, tmu) == 0;
 }
 
 static GLenum
@@ -811,7 +812,7 @@ static GLboolean setupTextureSingleTMU( struct gl_context *ctx, GLuint unit )
    GLuint fbzColorPath, combine, cm = 0;
    GLenum format;
 
-   if (!prepareTexture(ctx, unit))
+   if (!prepareTexture(ctx, unit, 0))
       return GL_FALSE;
    format = baseFormat(ctx, unit);
 
@@ -854,7 +855,7 @@ static GLboolean setupTextureDoubleTMU( struct gl_context *ctx )
    GLuint fbzColorPath, combine0, combine1, cm0 = 0, cm1 = 0;
    GLenum format0, format1;
 
-   if (!prepareTexture(ctx, 0) || !prepareTexture(ctx, 1))
+   if (!prepareTexture(ctx, 0, 1) || !prepareTexture(ctx, 1, 0))
       return GL_FALSE;
    format0 = baseFormat(ctx, 0);
    format1 = baseFormat(ctx, 1);

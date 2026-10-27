@@ -314,6 +314,9 @@ void tdfxUpdateFbzMode( struct gl_context *ctx )
    if (ctx->Color.DitherFlag && !cpp4)
       fbzMode |= SST_ENDITHER | SST_DITHER2x2 | SST_ENDITHERSUBTRACT;
 
+   if (crb && crb->cvg_buffer >= 0)
+      fbzMode |= (GLuint) crb->cvg_buffer << SST_DRAWBUFFER_SHIFT;
+
    /* polygon stipple applies to filled polygons only */
    if (ctx->Polygon.StippleFlag && fxMesa->haveHwStipple &&
        fxMesa->stippleNeeded && fxMesa->raster_primitive == GL_TRIANGLES)
@@ -884,14 +887,26 @@ void tdfxUpdateDrawBuffer( struct gl_context *ctx )
       }
    }
 
+   /* Voodoo2 windows render at the origin of the 16 bpp screen buffers */
+   if (rb && TDFX_IS_CVG(fxMesa)) {
+      if (rb->cvg_buffer < 0 || rb->cpp != 2 ||
+	  rb->base.Base.Width > fxMesa->cvg_width ||
+	  rb->base.Base.Height > fxMesa->cvg_height)
+	 fallback = GL_TRUE;
+      if (!fallback && fb->Visual.depthBits) {
+	 drb = ((struct tdfx_framebuffer *) fb)->depth_rb;
+	 if (!drb || drb->cvg_buffer != TDFX_CVG_AUX)
+	    fallback = GL_TRUE;
+      }
+   }
    /* 3D rendering is limited to 2048 pixels and the clip window fields */
-   if (rb && (!rb->bo || (rb->cpp != 2 && rb->cpp != 4) ||
+   else if (rb && (!rb->bo || (rb->cpp != 2 && rb->cpp != 4) ||
 	      (rb->cpp == 4 && !TDFX_IS_NAPALM(fxMesa)) ||
 	      rb->base.Base.Width > 2048 || rb->base.Base.Height > 2048 ||
 	      rb->pitch % 16))
       fallback = GL_TRUE;
 
-   if (rb && !fallback && fb->Visual.depthBits) {
+   if (rb && !fallback && fb->Visual.depthBits && !TDFX_IS_CVG(fxMesa)) {
       drb = ((struct tdfx_framebuffer *) fb)->depth_rb;
       if (!drb || !drb->bo || drb->cpp != rb->cpp)
 	 fallback = GL_TRUE;

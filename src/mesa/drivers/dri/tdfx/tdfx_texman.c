@@ -119,13 +119,196 @@ tdfxTMStageLevel( struct gl_context *ctx, struct gl_texture_image *texImage,
 }
 
 
+/* Voodoo2: marks the copy in a TMU as most recently used */
+static void
+tdfxTMTouchCVG( tdfxScreenPrivate *fxScreen, tdfxTexInfo *ti, GLuint tmu )
+{
+   simple_mtx_lock( &fxScreen->tex_lock );
+   list_del( &ti->tmu_link[tmu] );
+   list_addtail( &ti->tmu_link[tmu], &fxScreen->tex_lru[tmu] );
+   simple_mtx_unlock( &fxScreen->tex_lock );
+}
+
+static void
+tdfxTMReleaseCVG( tdfxScreenPrivate *fxScreen, tdfxTexInfo *ti, GLuint tmu )
+{
+   simple_mtx_lock( &fxScreen->tex_lock );
+   list_delinit( &ti->tmu_link[tmu] );
+   simple_mtx_unlock( &fxScreen->tex_lock );
+   tdfx_bo_reference( &ti->tmu_bo[tmu], NULL );
+   ti->tmu_stale[tmu] = GL_FALSE;
+}
+
 /*
- * Make sure the texture images are current in their buffer object.  A
- * buffer still referenced by pending or queued rendering is replaced
- * instead of waiting for it.  Returns 0 on success.
+ * Voodoo2: a buffer object in the texture memory of a TMU.  While it is
+ * full, the least recently used textures of that TMU are evicted; with
+ * the engine idle their memory is released right away.
+ */
+static struct tdfx_bo *
+tdfxTMAllocCVG( tdfxContextPtr fxMesa, GLuint tmu, GLuint size )
+{
+   tdfxScreenPrivate *fxScreen = fxMesa->fxScreen;
+   const uint32_t domain = tmu ? TDFX_GEM_DOMAIN_TMU1 : TDFX_GEM_DOMAIN_TMU0;
+   struct tdfx_bo *bo;
+
+   while (!(bo = tdfx_bo_try_create( &fxScreen->bom, size, domain ))) {
+      uint64_t freed = 0;
+
+      tdfxFlushCmdBuf( fxMesa );
+      tdfx_bo_wait( fxMesa->sync_bo, 0 );
+
+      simple_mtx_lock( &fxScreen->tex_lock );
+      while (freed < size && !list_is_empty( &fxScreen->tex_lru[tmu] )) {
+	 tdfxTexInfo *ti = list_first_entry( &fxScreen->tex_lru[tmu],
+					     tdfxTexInfo, tmu_link[tmu] );
+
+	 freed += ti->tmu_bo[tmu]->size;
+	 list_delinit( &ti->tmu_link[tmu] );
+	 tdfx_bo_reference( &ti->tmu_bo[tmu], NULL );
+	 ti->tmu_stale[tmu] = GL_FALSE;
+	 fxMesa->stats.texSwaps++;
+      }
+      simple_mtx_unlock( &fxScreen->tex_lock );
+      if (!freed)
+	 return NULL;
+   }
+   return bo;
+}
+
+/* Texels of a staged row as TDFX_PKT_TEXLOAD dwords, first texel lowest */
+static uint32_t *
+tdfxTMPackRow( uint32_t *dw, const GLubyte *row, GLuint w, GLuint bpp,
+	       GLuint words )
+{
+   const GLuint per = 4 / bpp;
+   GLuint i, j;
+
+   for (i = 0; i < words; i++) {
+      uint32_t v = 0;
+
+      for (j = 0; j < per && i * per + j < w; j++) {
+	 const GLuint t = i * per + j;
+
+	 v |= (bpp == 2 ? ((const uint16_t *) row)[t] : row[t]) << (j * 8 * bpp);
+      }
+      *dw++ = v;
+   }
+   return dw;
+}
+
+/*
+ * Voodoo2: the levels into the copy in the memory of a TMU, downloaded by
+ * the engine in stream order with TDFX_PKT_TEXLOAD.  The other TMU's copy
+ * becomes stale when the images changed.
+ */
+static int
+tdfxTMUploadCVG( tdfxContextPtr fxMesa, struct gl_texture_object *tObj,
+		 GLuint tmu, int64_t base, GLuint size )
+{
+   struct gl_context *ctx = &fxMesa->glCtx;
+   tdfxScreenPrivate *fxScreen = fxMesa->fxScreen;
+   struct tdfx_cmdbuf *cb = &fxMesa->cmdbuf;
+   tdfxTexInfo *ti = TDFX_TEXTURE_DATA(tObj);
+   const int aspect = abs(ti->aspect);
+   const GLuint bpp = SST_TEXFMT_BPP(ti->format);
+   const uint32_t tlod = ((uint32_t) aspect << SST_LOD_ASPECT_SHIFT) |
+			 (ti->aspect > 0 ? SST_LOD_S_IS_WIDER : 0);
+   GLubyte *stage;
+   GLuint t;
+   GLint l;
+
+   if (ti->tmu_bo[tmu] && !ti->dirty && !ti->tmu_stale[tmu]) {
+      tdfxTMTouchCVG( fxScreen, ti, tmu );
+      return 0;
+   }
+
+   fxMesa->stats.reqTexUpload++;
+
+   if (!ti->tmu_bo[tmu] || ti->tmu_bo[tmu]->size < size) {
+      tdfxTMReleaseCVG( fxScreen, ti, tmu );
+      ti->tmu_bo[tmu] = tdfxTMAllocCVG( fxMesa, tmu, ALIGN(size, 4096) );
+      if (!ti->tmu_bo[tmu])
+	 return -1;
+   }
+
+   stage = malloc( tdfx_tex_level_texels( ti->largeLog2, aspect ) * bpp );
+   if (!stage)
+      return -1;
+
+   for (l = ti->minLevel; l <= ti->maxLevel; l++) {
+      struct gl_texture_image *texImage = tObj->Image[0][l];
+      const int lod = ti->largeLog2 - (l - ti->minLevel);
+      const int narrow = lod > aspect ? lod - aspect : 0;
+      const GLuint hw_w = 1u << (ti->aspect >= 0 ? lod : narrow);
+      const GLuint hw_h = 1u << (ti->aspect >= 0 ? narrow : lod);
+      const GLuint words = MAX2(1, hw_w * bpp / 4);
+      const unsigned ndw = 6 + hw_h * words;
+      struct drm_tdfx_pkt_texload *pkt;
+      uint32_t *dw;
+      GLuint y;
+      int idx;
+
+      if (!texImage || lod < ti->smallLog2)
+	 break;
+      tdfxTMStageLevel( ctx, texImage, stage, hw_w, hw_h, bpp );
+
+      if (ndw + 1 > cb->limit)
+	 goto fail;
+      if (!tdfx_cmdbuf_reserve( cb, ndw ))
+	 tdfxFlushCmdBuf( fxMesa );
+      idx = tdfx_cmdbuf_add_bo( cb, ti->tmu_bo[tmu], TDFX_SUBMIT_BO_WRITE );
+      dw = idx < 0 ? NULL : tdfx_cmdbuf_packet( cb, TDFX_PKT_TEXLOAD, ndw );
+      if (!dw)
+	 goto fail;
+
+      pkt = (struct drm_tdfx_pkt_texload *) dw;
+      pkt->bo = idx;
+      pkt->base = (int32_t) base;
+      pkt->tlod = tlod;
+      pkt->format = ti->format;
+      pkt->level = lod;
+      pkt->pad = 0;
+      dw += 6;
+      for (y = 0; y < hw_h; y++)
+	 dw = tdfxTMPackRow( dw, stage + (size_t) y * hw_w * bpp, hw_w, bpp,
+			     words );
+   }
+   free( stage );
+
+   /* the download replaced textureMode, tLOD and texBaseAddr of the TMU */
+   tdfx_hw_tmu_lost( fxMesa, tmu );
+
+   if (ti->dirty) {
+      for (t = 0; t < TDFX_NUM_TMU; t++)
+	 if (t != tmu && ti->tmu_bo[t])
+	    ti->tmu_stale[t] = GL_TRUE;
+   }
+   ti->tmu_stale[tmu] = GL_FALSE;
+   ti->tex_base = (int32_t) base;
+   ti->size = size;
+   ti->dirty = GL_FALSE;
+   tdfxTMTouchCVG( fxScreen, ti, tmu );
+   fxMesa->stats.texUpload++;
+   fxMesa->stats.memTexUpload += size;
+   return 0;
+
+fail:
+   free( stage );
+   tdfx_hw_tmu_lost( fxMesa, tmu );
+   tdfxTMReleaseCVG( fxScreen, ti, tmu );
+   return -1;
+}
+
+
+/*
+ * Make sure the texture images are current in their buffer object, on the
+ * Voodoo2 in the memory of the given TMU.  A buffer still referenced by
+ * pending or queued rendering is replaced instead of waiting for it.
+ * Returns 0 on success.
  */
 int
-tdfxTMUploadTexture( tdfxContextPtr fxMesa, struct gl_texture_object *tObj )
+tdfxTMUploadTexture( tdfxContextPtr fxMesa, struct gl_texture_object *tObj,
+		     GLuint tmu )
 {
    struct gl_context *ctx = &fxMesa->glCtx;
    tdfxTexInfo *ti = TDFX_TEXTURE_DATA(tObj);
@@ -142,6 +325,8 @@ tdfxTMUploadTexture( tdfxContextPtr fxMesa, struct gl_texture_object *tObj )
 
    if (ti->minLevel < 0)
       return -1;
+   if (TDFX_IS_CVG(fxMesa))
+      return tdfxTMUploadCVG( fxMesa, tObj, tmu, base, size );
    if (ti->bo && !ti->dirty)
       return 0;
 
@@ -200,6 +385,11 @@ tdfxTMUploadTexture( tdfxContextPtr fxMesa, struct gl_texture_object *tObj )
 void
 tdfxTMFreeTexture( tdfxContextPtr fxMesa, struct gl_texture_object *tObj )
 {
+   tdfxTexInfo *ti = TDFX_TEXTURE_DATA(tObj);
+   GLuint t;
+
    /* pending submissions and the register shadows hold their own reference */
-   tdfx_bo_reference(&TDFX_TEXTURE_DATA(tObj)->bo, NULL);
+   tdfx_bo_reference(&ti->bo, NULL);
+   for (t = 0; t < TDFX_NUM_TMU; t++)
+      tdfxTMReleaseCVG(fxMesa->fxScreen, ti, t);
 }

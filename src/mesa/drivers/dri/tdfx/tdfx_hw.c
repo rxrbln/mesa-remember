@@ -178,7 +178,7 @@ tdfx_hw_set_bo(struct tdfx_hw_state *hw, unsigned r, struct tdfx_bo *bo,
 {
    if (hw->bo[r] != bo) {
       tdfx_bo_reference(&hw->bo[r], bo);
-      hw->dirty |= TDFX_R_BIT(r);
+      hw->dirty |= TDFX_R_BIT(r) & hw->present;
       hw->bos_checked = false;
    }
    tdfx_hw_set(hw, r, offset);
@@ -260,6 +260,9 @@ hw_check_budget(tdfxContextPtr fx, struct tdfx_bo *extra)
                           TDFX_BATCH_VRAM_PERCENT / 100;
    unsigned i;
 
+   /* Voodoo2 buffers never move */
+   if (TDFX_IS_CVG(fx))
+      return;
    for (i = 0; i < ARRAY_SIZE(reloc_regs); i++)
       bos[i] = hw->bo[reloc_regs[i]];
    bos[i] = extra;
@@ -330,8 +333,25 @@ tdfx_hw_init(tdfxContextPtr fx, unsigned num_tmus, bool napalm)
 
    hw->reg[TDFX_R_FBZMODE] = SST_ENRECTCLIP;
 
-   hw->null_tex = tdfx_bo_create(&fx->fxScreen->bom, 4096,
-                                 TDFX_GEM_DOMAIN_VRAM);
+   /* the Voodoo2 draws into the fixed buffers, textures are per TMU */
+   if (TDFX_IS_CVG(fx)) {
+      hw->present &= ~(TDFX_R_BIT(TDFX_R_COLBUFFERADDR) |
+                       TDFX_R_BIT(TDFX_R_COLBUFFERSTRIDE) |
+                       TDFX_R_BIT(TDFX_R_AUXBUFFERADDR) |
+                       TDFX_R_BIT(TDFX_R_AUXBUFFERSTRIDE));
+      hw->null_tex[0] = tdfx_bo_create(&fx->fxScreen->bom, 4096,
+                                       TDFX_GEM_DOMAIN_TMU0);
+      hw->null_tex[1] = hw->num_tmus > 1 ?
+                        tdfx_bo_create(&fx->fxScreen->bom, 4096,
+                                       TDFX_GEM_DOMAIN_TMU1) : NULL;
+      if (hw->num_tmus < 2 && hw->null_tex[0])
+         tdfx_bo_reference(&hw->null_tex[1], hw->null_tex[0]);
+   } else {
+      hw->null_tex[0] = tdfx_bo_create(&fx->fxScreen->bom, 4096,
+                                       TDFX_GEM_DOMAIN_VRAM);
+      if (hw->null_tex[0])
+         tdfx_bo_reference(&hw->null_tex[1], hw->null_tex[0]);
+   }
    tdfx_hw_lost_context(fx);
 }
 
@@ -343,7 +363,8 @@ tdfx_hw_fini(tdfxContextPtr fx)
 
    for (r = 0; r < TDFX_R_COUNT; r++)
       tdfx_bo_reference(&hw->bo[r], NULL);
-   tdfx_bo_reference(&hw->null_tex, NULL);
+   tdfx_bo_reference(&hw->null_tex[0], NULL);
+   tdfx_bo_reference(&hw->null_tex[1], NULL);
 }
 
 /* ================================================================
@@ -745,4 +766,46 @@ tdfx_hw_fill_alpha(tdfxContextPtr fx, float width, float height,
    hw->dirty |= (TDFX_R_BIT(TDFX_R_FBZCOLORPATH) | TDFX_R_BIT(TDFX_R_FOGMODE) |
                  TDFX_R_BIT(TDFX_R_ALPHAMODE) | TDFX_R_BIT(TDFX_R_FBZMODE)) &
                 hw->present;
+}
+
+/*
+ * Voodoo2: fills the clip rectangle of the front (0) or back (1) buffer
+ * with color1 and the aux buffer with the zaColor depth, as selected by
+ * the RGB and depth write masks in wmask (spec 5.24).
+ */
+void
+tdfx_hw_fill_cvg(tdfxContextPtr fx, unsigned buffer, uint32_t color,
+                 uint32_t depth, uint32_t wmask)
+{
+   struct tdfx_hw_state *hw = &fx->hw;
+   uint32_t *dw;
+
+   hw_prepare(fx, 8);
+   dw = hw_space(fx, 8);
+   if (!dw)
+      return;
+
+   dw[0] = pkt1_hdr(0, TDFX_REG_FBZMODE, 1);
+   dw[1] = SST_ENRECTCLIP | (buffer << SST_DRAWBUFFER_SHIFT) | wmask;
+   dw[2] = pkt1_hdr(0, TDFX_REG_COLOR1, 1);
+   dw[3] = color;
+   dw[4] = pkt1_hdr(0, TDFX_REG_ZACOLOR, 1);
+   dw[5] = depth;
+   dw[6] = pkt1_hdr(0, TDFX_REG_FASTFILLCMD, 1);
+   dw[7] = 0;
+
+   hw->dirty |= (TDFX_R_BIT(TDFX_R_FBZMODE) | TDFX_R_BIT(TDFX_R_COLOR1) |
+                 TDFX_R_BIT(TDFX_R_ZACOLOR)) & hw->present;
+}
+
+/* Voodoo2: a texture download replaced the texture state of a TMU */
+void
+tdfx_hw_tmu_lost(tdfxContextPtr fx, unsigned tmu)
+{
+   struct tdfx_hw_state *hw = &fx->hw;
+   unsigned r;
+
+   for (r = TDFX_R_TMU(tmu, 0); r < TDFX_R_TMU(tmu, TDFX_T_COUNT); r++)
+      if (hw->bo[r] || !(reg_desc[r].flags & R_RELOC))
+         hw->dirty |= TDFX_R_BIT(r) & hw->present;
 }

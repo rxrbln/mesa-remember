@@ -55,6 +55,8 @@ void tdfx_bo_manager_fini(struct tdfx_bo_manager *bom);
 
 struct tdfx_bo *tdfx_bo_create(struct tdfx_bo_manager *bom, uint64_t size,
                              uint32_t domain);
+struct tdfx_bo *tdfx_bo_try_create(struct tdfx_bo_manager *bom, uint64_t size,
+                                   uint32_t domain);
 struct tdfx_bo *tdfx_bo_open_name(struct tdfx_bo_manager *bom, uint32_t name);
 void tdfx_bo_ref(struct tdfx_bo *bo);
 void tdfx_bo_unref(struct tdfx_bo *bo);

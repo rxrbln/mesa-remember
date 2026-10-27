@@ -389,6 +389,8 @@ tdfxNewTextureObject( struct gl_context *ctx, GLuint name, GLenum target )
 
    ti->minLevel = ti->maxLevel = -1;
    ti->dirty = GL_TRUE;
+   list_inithead( &ti->tmu_link[0] );
+   list_inithead( &ti->tmu_link[1] );
 
    return &ti->base;
 }
