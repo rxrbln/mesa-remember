@@ -41,6 +41,7 @@ struct ffb_renderbuffer {
 
    uint8_t *shadow;		/* rows top to bottom, Mesa format */
    uint8_t *orig;		/* as read, to find the changes */
+   uint8_t *zlow;		/* depth: the 4 plane C Z bits below Mesa's 24 */
    unsigned shadow_w, shadow_h;
    bool shadow_dirty;
    unsigned cpp;		/* 4, 1 for the stencil (Y) of plane C */
@@ -50,7 +51,7 @@ struct ffb_renderbuffer {
    /* Contents known from a whole buffer clear while hw_gen is clear_gen */
    bool clear_known;
    GLuint clear_gen;
-   uint32_t clear_value;	/* Mesa format */
+   uint32_t clear_value;	/* Mesa format, plane C word for depth */
 };
 
 static inline struct ffb_renderbuffer *

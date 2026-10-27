@@ -177,8 +177,8 @@ void ffbDDClear(struct gl_context *ctx, GLbitfield mask)
 					cx == 0 && cy == 0 && cw == (GLint) fb->Width &&
 					ch == (GLint) fb->Height,
 					(c[0] << 0) | (c[1] << 8) | (c[2] << 16),
-					(Z_FROM_MESA(ctx->Depth.Clear * 4294967295.0) &
-					 0x0fffffff) << 4,
+					Z_FROM_MESA(ctx->Depth.Clear * 4294967295.0) &
+					0x0fffffff,
 					ctx->Stencil.Clear & 0xf);
 
 			/* Restore the rendering state */

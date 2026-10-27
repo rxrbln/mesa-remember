@@ -50,29 +50,35 @@ ffb_is_ffb_renderbuffer(const struct gl_renderbuffer *rb)
    return rb->ClassID == FFB_RB_CLASS;
 }
 
-/* The X byte of color buffers holds the window ID planes */
-static uint32_t
-ffb_cmp_mask(const struct ffb_renderbuffer *frb)
+static bool
+ffb_is_depth(const struct ffb_renderbuffer *frb)
 {
-   return frb->base.Base.Format == MESA_FORMAT_Z_UNORM32 ? ~0u : 0x00ffffffu;
+   return frb->base.Base._BaseFormat == GL_DEPTH_COMPONENT;
 }
 
-/* Plane C words carry Z in bits 0-27 and Y in 28-31, Mesa uses 32 bit Z */
+/*
+ * Plane C words carry Z in bits 0-27 and Y in 28-31.  Mesa sees 24 bit Z
+ * (GL_DEPTH_BITS), the low 4 bits go to zlow when given.
+ */
 static void
 ffb_from_hw(const struct ffb_renderbuffer *frb, const uint32_t *src,
-            uint8_t *dst, size_t n)
+            uint8_t *dst, uint8_t *zlow, size_t n)
 {
    uint32_t *d = (uint32_t *) dst;
    size_t i;
 
-   if (frb->cpp == 1)
+   if (frb->cpp == 1) {
       for (i = 0; i < n; i++)
          dst[i] = src[i] >> 28;
-   else if (frb->base.Base.Format == MESA_FORMAT_Z_UNORM32)
+   } else if (ffb_is_depth(frb)) {
       for (i = 0; i < n; i++)
-         d[i] = (src[i] & 0x0fffffff) << 4;
-   else if (d != src)
+         d[i] = (src[i] & 0x0fffffff) >> 4;
+      if (zlow)
+         for (i = 0; i < n; i++)
+            zlow[i] = src[i] & 0xf;
+   } else if (d != src) {
       memcpy(d, src, n * 4);
+   }
 }
 
 static void
@@ -80,6 +86,8 @@ ffb_free_shadow(struct ffb_renderbuffer *frb)
 {
    free(frb->shadow);
    free(frb->orig);
+   free(frb->zlow);
+   frb->zlow = NULL;
    frb->shadow = NULL;
    frb->orig = NULL;
    frb->shadow_w = frb->shadow_h = 0;
@@ -137,6 +145,8 @@ ffb_fill(const struct ffb_renderbuffer *frb, uint8_t *dst, size_t n, uint32_t v)
       memset(dst, v, n);
       return;
    }
+   if (ffb_is_depth(frb))
+      v = (v & 0x0fffffff) >> 4;
    for (i = 0; i < n; i++)
       p[i] = v;
 }
@@ -146,8 +156,9 @@ static void
 ffb_writeback(struct ffb_renderbuffer *frb)
 {
    const unsigned w = frb->shadow_w, h = frb->shadow_h, cpp = frb->cpp;
-   const uint32_t mask = ffb_cmp_mask(frb);
-   const bool depth = frb->base.Base.Format == MESA_FORMAT_Z_UNORM32;
+   /* the X byte: window IDs of color planes, unused in Z24X8 */
+   const uint32_t mask = 0x00ffffff;
+   const bool depth = ffb_is_depth(frb);
    unsigned x0 = w, x1 = 0, y0 = h, y1 = 0, x, y;
 
    if (!frb->shadow || !frb->shadow_dirty || !frb->bo)
@@ -191,11 +202,25 @@ ffb_writeback(struct ffb_renderbuffer *frb)
       if (!raw)
          return;
       for (y = 0; y < bh; y++) {
-         const uint8_t *row = frb->shadow + ((size_t) (y0 + y) * w + x0) * cpp;
+         const size_t o = (size_t) (y0 + y) * w + x0;
+         const uint8_t *row = frb->shadow + o * cpp;
+         const uint32_t *orow = (const uint32_t *) (frb->orig + o * cpp);
 
-         for (x = 0; x < bw; x++)
-            raw[(size_t) y * bw + x] = cpp == 1 ? (uint32_t) row[x] << 28 :
-                                       ((const uint32_t *) row)[x] >> 4;
+         for (x = 0; x < bw; x++) {
+            uint32_t z;
+
+            if (cpp == 1) {
+               raw[(size_t) y * bw + x] = (uint32_t) row[x] << 28;
+               continue;
+            }
+            /* unchanged Z keeps its low bits, software Z replicates the
+             * top ones so the range ends at 0x0fffffff
+             */
+            z = ((const uint32_t *) row)[x] & 0x00ffffff;
+            if (z != (orow[x] & 0x00ffffff))
+               frb->zlow[o + x] = z >> 20;
+            raw[(size_t) y * bw + x] = z << 4 | frb->zlow[o + x];
+         }
       }
       ffb_bo_pixels(frb->bo, FFB_PIXELS_WRITE, cpp == 1 ? FFB_PIXELS_STENCIL : 0,
                     x0, y0, bw, bh, raw, bw * 4);
@@ -258,7 +283,7 @@ ffb_create_renderbuffer(mesa_format format, __DRIdrawable *dPriv)
 /* Read a rectangle into dst, stride in pixels */
 static bool
 ffb_read(struct ffb_renderbuffer *frb, unsigned x, unsigned y, unsigned w,
-         unsigned h, uint8_t *dst, unsigned stride)
+         unsigned h, uint8_t *dst, uint8_t *zlow, unsigned stride)
 {
    uint32_t *raw = (uint32_t *) dst;
    unsigned row, rstride = stride;
@@ -277,7 +302,8 @@ ffb_read(struct ffb_renderbuffer *frb, unsigned x, unsigned y, unsigned w,
    }
    for (row = 0; row < h; row++)
       ffb_from_hw(frb, raw + (size_t) row * rstride,
-                  dst + (size_t) row * stride * frb->cpp, w);
+                  dst + (size_t) row * stride * frb->cpp,
+                  zlow ? zlow + (size_t) row * stride : NULL, w);
    if (raw != (uint32_t *) dst)
       free(raw);
    return true;
@@ -342,7 +368,7 @@ ffbMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
       frb->tmp = malloc((size_t) w * h * cpp);
       if (frb->tmp && ffb_contents_known(fmesa, frb))
          ffb_fill(frb, frb->tmp, (size_t) w * h, frb->clear_value);
-      else if (!frb->tmp || !ffb_read(frb, x, H - y - h, w, h, frb->tmp, w))
+      else if (!frb->tmp || !ffb_read(frb, x, H - y - h, w, h, frb->tmp, NULL, w))
          return;
       *out_map = frb->tmp + (size_t) (h - 1) * w * cpp;
       *out_stride = -(GLint) (w * cpp);
@@ -352,11 +378,16 @@ ffbMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
    if (!frb->shadow) {
       frb->shadow = malloc((size_t) W * H * cpp);
       frb->orig = malloc((size_t) W * H * cpp);
+      if (ffb_is_depth(frb))
+         frb->zlow = malloc((size_t) W * H);
       /* a cleared buffer is not read back */
-      if (frb->shadow && frb->orig && ffb_contents_known(fmesa, frb)) {
+      if (frb->shadow && frb->orig && (frb->zlow || !ffb_is_depth(frb)) &&
+          ffb_contents_known(fmesa, frb)) {
          ffb_fill(frb, frb->orig, (size_t) W * H, frb->clear_value);
-      } else if (!frb->shadow || !frb->orig ||
-                 !ffb_read(frb, 0, 0, W, H, frb->orig, W)) {
+         if (frb->zlow)
+            memset(frb->zlow, frb->clear_value & 0xf, (size_t) W * H);
+      } else if (!frb->shadow || !frb->orig || (ffb_is_depth(frb) && !frb->zlow) ||
+                 !ffb_read(frb, 0, 0, W, H, frb->orig, frb->zlow, W)) {
          ffb_free_shadow(frb);
          return;
       }

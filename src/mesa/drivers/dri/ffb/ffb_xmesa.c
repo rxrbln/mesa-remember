@@ -110,11 +110,12 @@ ffbFillInModes(const ffbScreenPrivate *ffbScreen)
 	static const GLenum back_buffer_modes[] = {
 		__DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
 	};
-	/* Z is 28 bits in plane C, used as 32 bit by Mesa.  The Elite3D
-	 * has 4 stencil bits on top, otherwise stencil and boards without
-	 * Z buffer are handled in software.
+	/* Z is 28 bits in plane C, Mesa uses the top 24 (Z24X8; GL counts
+	 * on depth bits a 32 bit int can shift).  The Elite3D has 4 stencil
+	 * bits on top, otherwise stencil and boards without Z buffer are
+	 * handled in software.
 	 */
-	static const uint8_t depth_hw[] = { 0, 32, 32 };
+	static const uint8_t depth_hw[] = { 0, 24, 24 };
 	static const uint8_t depth_sw[] = { 0, 24, 24 };
 	static const uint8_t stencil_sw[] = { 0, 0, 8 };
 	static const uint8_t stencil_hw[] = { 0, 0, 4 };
@@ -577,7 +578,7 @@ ffbCreateBuffer(__DRIscreen *driScrnPriv,
 	}
 
 	if (hwDepth) {
-		ffb->depth_rb = ffb_create_renderbuffer(MESA_FORMAT_Z_UNORM32,
+		ffb->depth_rb = ffb_create_renderbuffer(MESA_FORMAT_Z24_UNORM_X8_UINT,
 							driDrawPriv);
 		_mesa_attach_and_own_rb(&ffb->base, BUFFER_DEPTH,
 					&ffb->depth_rb->base.Base);
