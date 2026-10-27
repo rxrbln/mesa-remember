@@ -791,9 +791,11 @@ static const struct {
 #define AFB_TV_T	11
 #define AFB_TV_U1	12		/* lightmap unit s, t */
 #define AFB_TV_V1	13
-#define AFB_TV_CX	14		/* clip coordinates x, y, z, w */
-#define AFB_TV_N	18
+#define AFB_TV_W	14		/* clip w, for the level of detail */
+#define AFB_TV_CX	15		/* clip coordinates x, y, z, w */
+#define AFB_TV_N	19
 #define AFB_TV_K	AFB_TV_CX	/* attributes kept after view clipping */
+#define AFB_POLY_MAX	16		/* a triangle clipped twice by cells */
 
 /* Piece keys: base level, then tile row and column of that level */
 #define AFB_KEY(L, tx, ty)	((uint32_t) (L) << 28 | (uint32_t) (ty) << 14 | (tx))
@@ -1419,6 +1421,9 @@ struct afb_tex_batch {
 	float ts;			/* its tile size in level 0 texel units */
 	GLint nts, ntt;			/* its tiles */
 	GLenum ws, wt;
+	float rk;			/* texel/pixel area ratio per w^2 */
+	GLint maxlod;
+	int bias;
 };
 
 static void afb_tex_level(struct afb_tex_batch *b, GLint L)
@@ -1482,48 +1487,125 @@ static void afb_tex_add(struct afb_tex_batch *b, GLint cs, GLint ct,
 /* Tile cells one triangle may cover before the draw goes to software */
 #define AFB_TEX_MAX_CELLS	65536
 
-/* Split a triangle at the tile boundaries into the cells it covers */
-static bool afb_tex_split(struct afb_tex_batch *b, const float *a0,
-			  const float *a1, const float *a2)
+typedef bool (*afb_cell_fn)(struct afb_tex_batch *b, GLint cs, GLint ct,
+			    float (*cell)[AFB_TV_N], unsigned m);
+
+/* A convex polygon split at the tile cells of the current base level */
+static bool afb_tex_cells(struct afb_tex_batch *b, float (*poly)[AFB_TV_N],
+			  unsigned n, afb_cell_fn fn)
 {
-	float tri[3][AFB_TV_N], col[9][AFB_TV_N], tmp[9][AFB_TV_N], cell[9][AFB_TV_N];
-	float smin, smax, tmin, tmax;
+	float col[AFB_POLY_MAX][AFB_TV_N], tmp[AFB_POLY_MAX][AFB_TV_N];
+	float cell[AFB_POLY_MAX][AFB_TV_N];
+	float smin = poly[0][AFB_TV_S], smax = smin, tmin = poly[0][AFB_TV_T], tmax = tmin;
 	GLint cs0, cs1, ct0, ct1, cs, ct;
-	unsigned n, m;
+	unsigned i, c, m;
+
+	for (i = 1; i < n; i++) {
+		smin = MIN2(smin, poly[i][AFB_TV_S]);
+		smax = MAX2(smax, poly[i][AFB_TV_S]);
+		tmin = MIN2(tmin, poly[i][AFB_TV_T]);
+		tmax = MAX2(tmax, poly[i][AFB_TV_T]);
+	}
+	cs0 = (GLint) floorf(smin / b->ts);
+	cs1 = MAX2((GLint) ceilf(smax / b->ts) - 1, cs0);
+	ct0 = (GLint) floorf(tmin / b->ts);
+	ct1 = MAX2((GLint) ceilf(tmax / b->ts) - 1, ct0);
+	if ((int64_t) (cs1 - cs0 + 1) * (ct1 - ct0 + 1) > AFB_TEX_MAX_CELLS)
+		return false;
+	if (cs0 == cs1 && ct0 == ct1)
+		return fn(b, cs0, ct0, poly, n);
+	for (cs = cs0; cs <= cs1; cs++) {
+		c = afb_clip_poly(poly, n, tmp, AFB_TV_S, cs * b->ts, 1.0f);
+		c = afb_clip_poly(tmp, c, col, AFB_TV_S, (cs + 1) * b->ts, -1.0f);
+		if (c < 3)
+			continue;
+		for (ct = ct0; ct <= ct1; ct++) {
+			m = afb_clip_poly(col, c, tmp, AFB_TV_T, ct * b->ts, 1.0f);
+			m = afb_clip_poly(tmp, m, cell, AFB_TV_T, (ct + 1) * b->ts, -1.0f);
+			if (m >= 3 && !fn(b, cs, ct, cell, m))
+				return false;
+		}
+	}
+	return true;
+}
+
+/* Sun's level from rho^2 (about twice the area ratio), biased if minified */
+static inline GLint afb_tex_level_r(const struct afb_tex_batch *b, float r)
+{
+	if (r < 1.0f)
+		return 0;
+	return MIN2((r < 4.0f ? 0 : ilogbf(r) >> 1) + b->bias, b->maxlod);
+}
+
+static bool afb_cell_add(struct afb_tex_batch *b, GLint cs, GLint ct,
+			 float (*cell)[AFB_TV_N], unsigned m)
+{
+	afb_tex_add(b, cs, ct, cell, m);
+	return true;
+}
+
+/* A cell needing a finer level than the triangle's coarsest is split again */
+static bool afb_cell_refine(struct afb_tex_batch *b, GLint cs, GLint ct,
+			    float (*cell)[AFB_TV_N], unsigned m)
+{
+	const GLint lc = b->L;
+	float rmin = FLT_MAX;
+	unsigned i;
+	GLint L;
+	bool ok;
+
+	for (i = 0; i < m; i++)
+		rmin = MIN2(rmin, b->rk * cell[i][AFB_TV_W] * cell[i][AFB_TV_W]);
+	L = afb_tex_level_r(b, rmin);
+	if (L >= lc) {
+		afb_tex_add(b, cs, ct, cell, m);
+		return true;
+	}
+	afb_tex_level(b, L);
+	ok = afb_tex_cells(b, cell, m, afb_cell_add);
+	afb_tex_level(b, lc);
+	return ok;
+}
+
+/*
+ * The texel/pixel area ratio of a planar triangle grows about with w^2:
+ * the triangle is split at the coarsest level any vertex needs, cells
+ * needing finer levels again at theirs.
+ */
+static bool afb_tex_split_tri(struct gl_context *ctx, struct afb_tex_batch *b,
+			      const float *a0, const float *a1, const float *a2)
+{
+	const float sx = ctx->ViewportArray[0].Width * 0.5f;
+	const float sy = ctx->ViewportArray[0].Height * 0.5f;
+	float tri[3][AFB_TV_N], x[3], y[3], w2[3] = { 0 }, pa, ta, wm2, rmin, rmax;
+	unsigned k;
+	GLint lmin, lmax;
 
 	memcpy(tri[0], a0, sizeof(tri[0]));
 	memcpy(tri[1], a1, sizeof(tri[1]));
 	memcpy(tri[2], a2, sizeof(tri[2]));
-	smin = MIN3(a0[AFB_TV_S], a1[AFB_TV_S], a2[AFB_TV_S]);
-	smax = MAX3(a0[AFB_TV_S], a1[AFB_TV_S], a2[AFB_TV_S]);
-	tmin = MIN3(a0[AFB_TV_T], a1[AFB_TV_T], a2[AFB_TV_T]);
-	tmax = MAX3(a0[AFB_TV_T], a1[AFB_TV_T], a2[AFB_TV_T]);
-	cs0 = (GLint) floorf(smin / b->ts);
-	cs1 = (GLint) ceilf(smax / b->ts) - 1;
-	ct0 = (GLint) floorf(tmin / b->ts);
-	ct1 = (GLint) ceilf(tmax / b->ts) - 1;
-	cs1 = MAX2(cs1, cs0);
-	ct1 = MAX2(ct1, ct0);
-	if ((int64_t) (cs1 - cs0 + 1) * (ct1 - ct0 + 1) > AFB_TEX_MAX_CELLS)
-		return false;
+	b->rk = 0.0f;
+	if (b->maxlod > 0) {
+		for (k = 0; k < 3; k++) {
+			const float iw = 1.0f / tri[k][AFB_TV_W];
 
-	if (cs0 == cs1 && ct0 == ct1) {
-		afb_tex_add(b, cs0, ct0, tri, 3);
-		return true;
-	}
-	for (cs = cs0; cs <= cs1; cs++) {
-		n = afb_clip_poly(tri, 3, tmp, AFB_TV_S, cs * b->ts, 1.0f);
-		n = afb_clip_poly(tmp, n, col, AFB_TV_S, (cs + 1) * b->ts, -1.0f);
-		if (n < 3)
-			continue;
-		for (ct = ct0; ct <= ct1; ct++) {
-			m = afb_clip_poly(col, n, tmp, AFB_TV_T, ct * b->ts, 1.0f);
-			m = afb_clip_poly(tmp, m, cell, AFB_TV_T, (ct + 1) * b->ts, -1.0f);
-			if (m >= 3)
-				afb_tex_add(b, cs, ct, cell, m);
+			x[k] = tri[k][AFB_TV_CX] * iw * sx;
+			y[k] = tri[k][AFB_TV_CX + 1] * iw * sy;
+			w2[k] = tri[k][AFB_TV_W] * tri[k][AFB_TV_W];
 		}
+		pa = fabsf((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
+		ta = fabsf((a1[AFB_TV_S] - a0[AFB_TV_S]) * (a2[AFB_TV_T] - a0[AFB_TV_T]) -
+			   (a2[AFB_TV_S] - a0[AFB_TV_S]) * (a1[AFB_TV_T] - a0[AFB_TV_T]));
+		wm2 = (w2[0] + w2[1] + w2[2]) * (1.0f / 3.0f);
+		if (pa > 0.0f && wm2 > 0.0f)
+			b->rk = 2.0f * ta / (pa * wm2);
 	}
-	return true;
+	rmin = b->rk * MIN3(w2[0], w2[1], w2[2]);
+	rmax = b->rk * MAX3(w2[0], w2[1], w2[2]);
+	lmin = b->rk > 0.0f ? afb_tex_level_r(b, rmin) : 0;
+	lmax = b->rk > 0.0f ? afb_tex_level_r(b, rmax) : 0;
+	afb_tex_level(b, lmax);
+	return afb_tex_cells(b, tri, 3, lmin == lmax ? afb_cell_add : afb_cell_refine);
 }
 
 static int afb_tex_key_cmp(const void *a, const void *b)
@@ -1534,41 +1616,6 @@ static int afb_tex_key_cmp(const void *a, const void *b)
 	return ta < tb ? -1 : ta > tb;
 }
 
-
-/*
- * Base level of a triangle from its texel to pixel area ratio: the finest
- * level its pixels need, the tile pyramid covers the coarser ones.  The
- * vertices are inside the view volume (w > 0).
- */
-static GLint afb_tex_lod(const struct gl_context *ctx, const float *v0,
-			 const float *v1, const float *v2, GLint maxlod)
-{
-	const float sx = ctx->ViewportArray[0].Width * 0.5f;
-	const float sy = ctx->ViewportArray[0].Height * 0.5f;
-	const float *v[3] = { v0, v1, v2 };
-	float x[3], y[3], ta, pa, r;
-	unsigned k;
-
-	if (maxlod <= 0)
-		return 0;
-	for (k = 0; k < 3; k++) {
-		const float iw = 1.0f / v[k][AFB_TV_CX + 3];
-
-		x[k] = v[k][AFB_TV_CX] * iw * sx;
-		y[k] = v[k][AFB_TV_CX + 1] * iw * sy;
-	}
-	pa = fabsf((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
-	ta = fabsf((v1[AFB_TV_S] - v0[AFB_TV_S]) * (v2[AFB_TV_T] - v0[AFB_TV_T]) -
-		   (v2[AFB_TV_S] - v0[AFB_TV_S]) * (v1[AFB_TV_T] - v0[AFB_TV_T]));
-	if (pa <= 0.0f)
-		return 0;
-	/* Sun's rho^2 = sum of the squared derivatives, about twice the ratio */
-	r = 2.0f * ta / pa;
-	/* a bias for minified triangles trades sharpness for fewer pieces */
-	if (r < 1.0f)
-		return 0;
-	return MIN2((r < 4.0f ? 0 : ilogbf(r) >> 1) + FFB_CONTEXT(ctx)->afb.lod_bias, maxlod);
-}
 
 /*
  * Clip a triangle to the view volume on the host: only visible texture
@@ -1775,6 +1822,8 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 			      nlev - 1);
 	b.sw = sw;
 	b.th = th;
+	b.maxlod = maxlod;
+	b.bias = fmesa->afb.lod_bias;
 	b.ws = samp->Attrib.WrapS;
 	b.wt = samp->Attrib.WrapT;
 
@@ -1821,9 +1870,10 @@ static bool afb_emit_textured(struct gl_context *ctx, enum afb_fmt fmt, uint32_t
 						      mvp[8 + c] * a[k][AFB_TV_X + 2] + mvp[12 + c];
 		}
 		n = afb_tex_clip_view(a, ctmp);
+		for (k = 0; k < n; k++)
+			a[k][AFB_TV_W] = a[k][AFB_TV_CX + 3];
 		for (k = 2; k < n; k++) {
-			afb_tex_level(&b, afb_tex_lod(ctx, a[0], a[k - 1], a[k], maxlod));
-			if (!afb_tex_split(&b, a[0], a[k - 1], a[k])) {
+			if (!afb_tex_split_tri(ctx, &b, a[0], a[k - 1], a[k])) {
 				ok = false;
 				goto out;
 			}
@@ -2099,7 +2149,10 @@ void ffbAfbInit(struct gl_context *ctx)
 			 !getenv("FFB_NO_TCL");
 	/* 16 bit tiles halve the downloads, FFB_TEX32 keeps 8 bit channels */
 	fmesa->afb.tex32 = getenv("FFB_TEX32") != NULL;
-	fmesa->afb.lod_bias = getenv("FFB_TEX_LOD_BIAS") ? atoi(getenv("FFB_TEX_LOD_BIAS")) : 0;
+	/* the per vertex estimate is conservative: one level coarser matches
+	 * swrast best, FFB_TEX_LOD_BIAS=0 keeps the finest levels
+	 */
+	fmesa->afb.lod_bias = getenv("FFB_TEX_LOD_BIAS") ? atoi(getenv("FFB_TEX_LOD_BIAS")) : 1;
 	fmesa->afb.dirty = AFB_DIRTY_ALL;
 	fmesa->afb.fmt = -1;
 	fmesa->afb.raster = 0x04000016;	/* kernel context default */
