@@ -1492,6 +1492,7 @@ struct afb_tex_batch {
 	float rk;			/* texel/pixel area ratio per w^2 */
 	GLint maxlod;
 	int bias;
+	int tbias;			/* bias of the current triangle */
 };
 
 static void afb_tex_level(struct afb_tex_batch *b, GLint L)
@@ -1602,7 +1603,7 @@ static inline GLint afb_tex_level_r(const struct afb_tex_batch *b, float r)
 {
 	if (r < 1.0f)
 		return 0;
-	return MIN2((r < 4.0f ? 0 : ilogbf(r) >> 1) + b->bias, b->maxlod);
+	return MIN2((r < 4.0f ? 0 : ilogbf(r) >> 1) + b->tbias, b->maxlod);
 }
 
 static bool afb_cell_add(struct afb_tex_batch *b, GLint cs, GLint ct,
@@ -1670,6 +1671,10 @@ static bool afb_tex_split_tri(struct gl_context *ctx, struct afb_tex_batch *b,
 	}
 	rmin = b->rk * MIN3(w2[0], w2[1], w2[2]);
 	rmax = b->rk * MAX3(w2[0], w2[1], w2[2]);
+	/* the ratio is exact without perspective, the bias offsets the
+	 * conservative per vertex estimate of perspective triangles only
+	 */
+	b->tbias = rmax > rmin * 1.0625f ? b->bias : 0;
 	lmin = b->rk > 0.0f ? afb_tex_level_r(b, rmin) : 0;
 	lmax = b->rk > 0.0f ? afb_tex_level_r(b, rmax) : 0;
 	afb_tex_level(b, lmax);
@@ -2473,8 +2478,8 @@ void ffbAfbInit(struct gl_context *ctx)
 			 !getenv("FFB_NO_TCL");
 	/* 16 bit tiles halve the downloads, FFB_TEX32 keeps 8 bit channels */
 	fmesa->afb.tex32 = getenv("FFB_TEX32") != NULL;
-	/* the per vertex estimate is conservative: one level coarser matches
-	 * swrast best, FFB_TEX_LOD_BIAS=0 keeps the finest levels
+	/* the per vertex estimate of perspective triangles is conservative:
+	 * one level coarser matches swrast best, FFB_TEX_LOD_BIAS=0 keeps them
 	 */
 	fmesa->afb.lod_bias = getenv("FFB_TEX_LOD_BIAS") ? atoi(getenv("FFB_TEX_LOD_BIAS")) : 1;
 	fmesa->afb.batch = !getenv("FFB_NO_BATCH");
