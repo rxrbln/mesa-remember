@@ -476,7 +476,10 @@ static void afb_emit_offset(struct gl_context *ctx)
 	uint32_t w[3];
 
 	w[0] = afb_f(ctx->Polygon.OffsetFactor);
-	w[1] = afb_f(ctx->Polygon.OffsetUnits * 1600.0f / 268435456.0f);
+	/* the floats add this in window Z [0, 1]: two Z24 units per unit like
+	 * the host path (DEPTH_SCALE in ffb_tris.c); Sun's 1600 / 2^28 is 100
+	 */
+	w[1] = afb_f(ctx->Polygon.OffsetUnits * 2.0f / 16777216.0f);
 	switch (ctx->Polygon.FrontMode) {
 	case GL_POINT: w[2] = ctx->Polygon.OffsetPoint; break;
 	case GL_LINE: w[2] = ctx->Polygon.OffsetLine; break;

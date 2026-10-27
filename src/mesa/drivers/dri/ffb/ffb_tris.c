@@ -352,8 +352,12 @@ static struct {
 
 #define UNFILLED_TRI      unfilled_tri
 #define UNFILLED_QUAD     unfilled_quad
-/* vertex Z is in [0,1], the template scales the units by _MRD */
-#define DEPTH_SCALE       1.0
+/* The template adds units * DEPTH_SCALE * _MRD (2^-24) to the vertex Z
+ * before the viewport scales it by VP_SZ: two window units per unit,
+ * software and hardware Z differ by up to one.
+ */
+#define DEPTH_SCALE       (fmesa->hw_viewport[MAT_SZ] != 0.0f ? \
+			   2.0f / fmesa->hw_viewport[MAT_SZ] : 4.0f)
 #define VERT_X(_v)        (_v->x)
 #define VERT_Y(_v)        (_v->y)
 #define VERT_Z(_v)	  (_v->z)
