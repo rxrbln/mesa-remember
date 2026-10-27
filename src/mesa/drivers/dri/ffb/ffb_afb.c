@@ -1487,7 +1487,7 @@ static unsigned afb_clip_poly(float (**poly)[AFB_TV_N], unsigned n,
 		return 0;
 	*poly = out;
 	for (i = 0; i < n; i++) {
-		const float *p = in[i], *q = in[(i + 1) % n];
+		const float *p = in[i], *q = in[i + 1 < n ? i + 1 : 0];
 		const float dp = sign * (p[a] - lim), dq = sign * (q[a] - lim);
 
 		if (dp >= 0.0f)
@@ -1524,11 +1524,18 @@ struct afb_tex_batch {
 
 static void afb_tex_level(struct afb_tex_batch *b, GLint L)
 {
+	/* 1 / (16 << L): powers of two, no division per triangle */
+	static const float inv[] = {
+		1.0f / 16, 1.0f / 32, 1.0f / 64, 1.0f / 128, 1.0f / 256,
+		1.0f / 512, 1.0f / 1024, 1.0f / 2048, 1.0f / 4096, 1.0f / 8192,
+		1.0f / 16384, 1.0f / 32768,
+	};
+
 	b->L = L;
 	b->ts = (float) (AFB_TILE << L);
-	b->its = 1.0f / b->ts;
-	b->nts = MAX2((GLint) (b->sw / b->ts), 1);
-	b->ntt = MAX2((GLint) (b->th / b->ts), 1);
+	b->its = L < (GLint) ARRAY_SIZE(inv) ? inv[L] : 1.0f / (float) (AFB_TILE << L);
+	b->nts = MAX2((GLint) (b->sw * b->its), 1);
+	b->ntt = MAX2((GLint) (b->th * b->its), 1);
 }
 
 /* Tile of a repeated cell: a mask for power of two tile counts */
@@ -1805,7 +1812,7 @@ static unsigned afb_tex_clip_view(float (*poly)[AFB_TV_N], float (*tmp)[AFB_TV_N
 
 		m = 0;
 		for (i = 0; i < n; i++) {
-			const float *a = in[i], *b = in[(i + 1) % n];
+			const float *a = in[i], *b = in[i + 1 < n ? i + 1 : 0];
 			const float da = pl[0] * a[AFB_TV_CX] + pl[1] * a[AFB_TV_CX + 1] +
 					 pl[2] * a[AFB_TV_CX + 2] + pl[3] * a[AFB_TV_CX + 3];
 			const float db = pl[0] * b[AFB_TV_CX] + pl[1] * b[AFB_TV_CX + 1] +
@@ -2030,13 +2037,14 @@ static inline bool afb_vtx_eq(const float *a, const float *b)
 static int afb_strip_next(const struct afb_tex_batch *b, unsigned j,
 			  const float *e0, const float *e1)
 {
+	static const uint8_t next[3] = { 1, 2, 0 }, third[3] = { 2, 0, 1 };
 	const unsigned f = b->key[j].first;
 	int r;
 
 	for (r = 0; r < 3; r++)
 		if (afb_vtx_eq(b->vtx[f + r], e0) &&
-		    afb_vtx_eq(b->vtx[f + (r + 1) % 3], e1))
-			return (r + 2) % 3;
+		    afb_vtx_eq(b->vtx[f + next[r]], e1))
+			return third[r];
 	return -1;
 }
 
