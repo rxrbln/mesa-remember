@@ -55,12 +55,15 @@ nv04_context_engine(struct gl_context *ctx)
 	struct nouveau_pushbuf *push = context_push(ctx);
 	struct nouveau_object *fahrenheit;
 
-	if ((ctx->Texture.Unit[0]._Current &&
-	     texunit_needs_combiners(&ctx->Texture.Unit[0],
-                                     &ctx->Texture.FixedFuncUnit[0])) ||
-	    ctx->Texture.Unit[1]._Current ||
-	    ctx->Stencil.Enabled ||
-	    GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf)
+	/* The multitexture object (eng3dm) is absent on NV03; those cases fall
+	 * back to the single-texture object (swrast handles what it can't do). */
+	if (hw->eng3dm &&
+	    ((ctx->Texture.Unit[0]._Current &&
+	      texunit_needs_combiners(&ctx->Texture.Unit[0],
+                                      &ctx->Texture.FixedFuncUnit[0])) ||
+	     ctx->Texture.Unit[1]._Current ||
+	     ctx->Stencil.Enabled ||
+	     GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf))
 		fahrenheit = hw->eng3dm;
 	else
 		fahrenheit = hw->eng3d;
@@ -96,13 +99,15 @@ nv04_hwctx_init(struct gl_context *ctx)
 	PUSH_DATA (push, fifo->gart);
 	PUSH_DATA (push, hw->surf3d->handle);
 
-	BEGIN_NV04(push, NV01_SUBC(3D, OBJECT), 1);
-	PUSH_DATA (push, hw->eng3dm->handle);
-	BEGIN_NV04(push, NV04_MTRI(DMA_NOTIFY), 4);
-	PUSH_DATA (push, hw->ntfy->handle);
-	PUSH_DATA (push, fifo->vram);
-	PUSH_DATA (push, fifo->gart);
-	PUSH_DATA (push, hw->surf3d->handle);
+	if (hw->eng3dm) {
+		BEGIN_NV04(push, NV01_SUBC(3D, OBJECT), 1);
+		PUSH_DATA (push, hw->eng3dm->handle);
+		BEGIN_NV04(push, NV04_MTRI(DMA_NOTIFY), 4);
+		PUSH_DATA (push, hw->ntfy->handle);
+		PUSH_DATA (push, fifo->vram);
+		PUSH_DATA (push, fifo->gart);
+		PUSH_DATA (push, hw->surf3d->handle);
+	}
 
 	PUSH_KICK (push);
 }
@@ -157,11 +162,14 @@ nv04_context_create(struct nouveau_screen *screen, gl_api api,
 	if (!nouveau_context_init(ctx, api, screen, visual, share_ctx))
 		goto fail;
 
-	/* GL constants. */
+	/* GL constants.  NV03 (RIVA 128) has a single TMU and no multitexture
+	 * object, so it is limited to one texture unit. */
+	const int tex_units = context_chipset(ctx) >= 0x04 ? NV04_TEXTURE_UNITS : 1;
+
 	ctx->Const.MaxTextureSize = 1024;
-	ctx->Const.MaxTextureCoordUnits = NV04_TEXTURE_UNITS;
-	ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = NV04_TEXTURE_UNITS;
-	ctx->Const.MaxTextureUnits = NV04_TEXTURE_UNITS;
+	ctx->Const.MaxTextureCoordUnits = tex_units;
+	ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = tex_units;
+	ctx->Const.MaxTextureUnits = tex_units;
 	ctx->Const.MaxTextureMaxAnisotropy = 2;
 	ctx->Const.MaxTextureLodBias = 15;
 
@@ -177,11 +185,14 @@ nv04_context_create(struct nouveau_screen *screen, gl_api api,
 	if (ret)
 		goto fail;
 
-	ret = nouveau_object_new(context_chan(ctx), 0xbeef0002,
-				 NV04_MULTITEX_TRIANGLE_CLASS, NULL, 0,
-				 &hw->eng3dm);
-	if (ret)
-		goto fail;
+	/* NV03 has no multitexture triangle object; leave eng3dm NULL. */
+	if (context_chipset(ctx) >= 0x04) {
+		ret = nouveau_object_new(context_chan(ctx), 0xbeef0002,
+					 NV04_MULTITEX_TRIANGLE_CLASS, NULL, 0,
+					 &hw->eng3dm);
+		if (ret)
+			goto fail;
+	}
 
 	ret = nouveau_object_new(context_chan(ctx), 0xbeef0003,
 				 NV04_SURFACE_3D_CLASS, NULL, 0,
