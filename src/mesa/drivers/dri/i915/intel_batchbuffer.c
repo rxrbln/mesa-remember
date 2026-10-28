@@ -1,6 +1,7 @@
 /**************************************************************************
  * 
  * Copyright 2006 VMware, Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  * 
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -64,8 +65,13 @@ void
 intel_batchbuffer_free(struct intel_context *intel)
 {
    free(intel->batch.cpu_map);
+   intel->batch.cpu_map = NULL;
+   intel->batch.map = NULL;
    drm_intel_bo_unreference(intel->batch.last_bo);
+   intel->batch.last_bo = NULL;
    drm_intel_bo_unreference(intel->batch.bo);
+   intel->batch.bo = NULL;
+   intel->batch.used = 0;
 }
 
 static void

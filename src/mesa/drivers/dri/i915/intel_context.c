@@ -1,6 +1,7 @@
 /**************************************************************************
  *
  * Copyright 2003 VMware, Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -567,7 +568,13 @@ intelDestroyContext(__DRIcontext * driContextPriv)
 
    assert(intel);               /* should never be null */
    if (intel) {
+      GET_CURRENT_CONTEXT(cur);
+
       INTEL_FIREVERTICES(intel);
+
+      /* unbinding flushes the batch, before it is freed below */
+      if (cur == ctx)
+         _mesa_make_current(NULL, NULL, NULL);
 
       /* Dump a final BMP in case the application doesn't call SwapBuffers */
       if (INTEL_DEBUG & DEBUG_AUB) {
