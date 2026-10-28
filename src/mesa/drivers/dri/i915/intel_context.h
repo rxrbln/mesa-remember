@@ -211,6 +211,7 @@ struct intel_context
 
    bool hw_stipple;
    bool draw_buffer_stale;	/* hw buffers not set up for ctx->DrawBuffer */
+   bool hw_prims;		/* intel_run_render emits the GL primitives */
    bool no_rast;
    bool always_flush_batch;
    bool always_flush_cache;

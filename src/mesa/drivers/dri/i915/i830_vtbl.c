@@ -105,6 +105,7 @@ i830_render_start(struct intel_context *intel)
 
    if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_POINTSIZE)) {
       EMIT_ATTR(_TNL_ATTRIB_POINTSIZE, EMIT_1F, VFT0_POINT_WIDTH);
+      intel->coloroffset++;
    }
 
    EMIT_ATTR(_TNL_ATTRIB_COLOR0, EMIT_4UB_4F_BGRA, VFT0_DIFFUSE);
@@ -173,6 +174,8 @@ i830_render_start(struct intel_context *intel)
 
       v0 |= VFT0_TEX_COUNT(count);
    }
+
+   i830_update_provoking_vertex(ctx);
 
    /* Only need to change the vertex emit code if there has been a
     * statechange to a new hardware vertex format:

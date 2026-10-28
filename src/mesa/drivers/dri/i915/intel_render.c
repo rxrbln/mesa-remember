@@ -1,6 +1,7 @@
 /**************************************************************************
  *
  * Copyright 2003 VMware, Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -158,6 +159,45 @@ do {						\
 #define EMIT_VERTS( ctx, j, nr, buf ) \
   _tnl_emit_vertices_to_buffer(ctx, j, (j)+(nr), buf )
 
+/* gen2 vertex: color right after the position, then spec/fog when present */
+static void
+intel_flat_quad_strip(struct intel_context *intel, GLuint *v, GLuint nr)
+{
+   const GLbitfield64 inputs = TNL_CONTEXT(&intel->ctx)->render_inputs_bitset;
+   const bool spec = inputs & (BITFIELD64_BIT(_TNL_ATTRIB_COLOR1) |
+                               BITFIELD64_BIT(_TNL_ATTRIB_FOG));
+   const GLuint vsz = intel->vertex_size;
+   const GLuint c = intel->coloroffset;
+   GLuint k;
+
+   for (k = 2; k + 1 < nr; k += 2) {
+      v[k * vsz + c] = v[(k + 1) * vsz + c];
+      if (spec)
+         v[k * vsz + c + 1] = v[(k + 1) * vsz + c + 1];
+   }
+}
+
+/* vertices built by intel_run_render for indexed draws */
+static void *
+intel_emit_elt_verts(struct gl_context *ctx, const GLuint *elts,
+                     GLuint start, GLuint count, void *buf)
+{
+   const GLuint vsz = TNL_CONTEXT(ctx)->clipspace.vertex_size;
+   GLubyte *dst = buf;
+   GLuint i;
+
+   for (i = 0; i < count; i++, dst += vsz)
+      memcpy(dst, _tnl_get_vertex(ctx, elts[start + i]), vsz);
+   return dst;
+}
+
+#define HAVE_ELT_GATHER (intel_context(ctx)->gen == 2)
+#define EMIT_ELT_VERTS(ctx, elts, start, count, buf) \
+   intel_emit_elt_verts(ctx, elts, start, count, buf)
+
+#define HAVE_FLAT_QUAD_STRIPS (intel_context(ctx)->gen == 2)
+#define FLAT_QUAD_STRIP_VERTS(buf, nr) intel_flat_quad_strip(intel, buf, nr)
+
 #define TAG(x) intel_##x
 #include "tnl_dd/t_dd_dmatmp.h"
 
@@ -166,7 +206,8 @@ do {						\
 /*                          Render pipeline stage                     */
 /**********************************************************************/
 
-/* Heuristic to choose between the two render paths:
+/* Heuristic to choose between the two render paths; not for inline vertices
+ * (gen2), where the swtnl path emits as many or more vertices per batch.
  */
 static bool
 choose_render(struct intel_context *intel, struct vertex_buffer *VB)
@@ -230,13 +271,18 @@ intel_run_render(struct gl_context * ctx, struct tnl_pipeline_stage *stage)
    /* Don't handle clipping or indexed vertices.
     */
    if (intel->RenderIndex != 0 ||
-       !intel_validate_render(ctx, VB) || !choose_render(intel, VB)) {
+       !intel_validate_render(ctx, VB) ||
+       (!intel->intelScreen->no_vbo && !choose_render(intel, VB))) {
       return true;
    }
 
    tnl->clipspace.new_inputs |= VERT_BIT_POS;
 
+   intel->hw_prims = true;
    tnl->Driver.Render.Start(ctx);
+
+   if (VB->Elts)
+      _tnl_build_vertices(ctx, 0, VB->Count, ~0);
 
    for (i = 0; i < VB->PrimitiveCount; i++) {
       GLuint prim = _tnl_translate_prim(&VB->Primitive[i]);
@@ -253,6 +299,7 @@ intel_run_render(struct gl_context * ctx, struct tnl_pipeline_stage *stage)
    tnl->Driver.Render.Finish(ctx);
 
    INTEL_FIREVERTICES(intel);
+   intel->hw_prims = false;
 
    return false;             /* finished the pipe */
 }

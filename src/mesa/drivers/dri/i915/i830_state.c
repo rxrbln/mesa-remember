@@ -1095,22 +1095,26 @@ void
 i830_update_provoking_vertex(struct gl_context * ctx)
 {
    struct i830_context *i830 = i830_context(ctx);
+   GLuint rules = i830->state.RasterRules[I830_RASTER_RULES] &
+                  ~(LINE_STRIP_PROVOKE_VRTX_MASK | TRI_FAN_PROVOKE_VRTX_MASK |
+                    TRI_STRIP_PROVOKE_VRTX_MASK);
 
-   I830_STATECHANGE(i830, I830_UPLOAD_RASTER_RULES);
-   i830->state.RasterRules[I830_RASTER_RULES] &= ~(LINE_STRIP_PROVOKE_VRTX_MASK |
-						   TRI_FAN_PROVOKE_VRTX_MASK |
-						   TRI_STRIP_PROVOKE_VRTX_MASK);
-
-   /* _NEW_LIGHT */
-   if (ctx->Light.ProvokingVertex == GL_LAST_VERTEX_CONVENTION) {
-      i830->state.RasterRules[I830_RASTER_RULES] |= (LINE_STRIP_PROVOKE_VRTX(1) |
-						     TRI_FAN_PROVOKE_VRTX(2) |
-						     TRI_STRIP_PROVOKE_VRTX(2));
+   /* _NEW_LIGHT; the swtnl templates pass the provoking vertex last */
+   if (ctx->Light.ProvokingVertex == GL_LAST_VERTEX_CONVENTION ||
+       !i830->intel.hw_prims) {
+      rules |= (LINE_STRIP_PROVOKE_VRTX(1) |
+                TRI_FAN_PROVOKE_VRTX(2) |
+                TRI_STRIP_PROVOKE_VRTX(2));
    } else {
-      i830->state.RasterRules[I830_RASTER_RULES] |= (LINE_STRIP_PROVOKE_VRTX(0) |
-						     TRI_FAN_PROVOKE_VRTX(1) |
-						     TRI_STRIP_PROVOKE_VRTX(0));
-    }
+      rules |= (LINE_STRIP_PROVOKE_VRTX(0) |
+                TRI_FAN_PROVOKE_VRTX(1) |
+                TRI_STRIP_PROVOKE_VRTX(0));
+   }
+
+   if (rules != i830->state.RasterRules[I830_RASTER_RULES]) {
+      I830_STATECHANGE(i830, I830_UPLOAD_RASTER_RULES);
+      i830->state.RasterRules[I830_RASTER_RULES] = rules;
+   }
 }
 
 /* Fallback to swrast for select and feedback.

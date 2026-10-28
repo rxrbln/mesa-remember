@@ -2,6 +2,7 @@
  * Mesa 3-D graphics library
  *
  * Copyright (C) 1999-2006  Brian Paul   All Rights Reserved.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -47,6 +48,19 @@
 #error "ELTs, quads, and quad strips not supported by render template"
 #endif
 
+/* Flat quad strips as tri strips in the last vertex convention: the driver
+ * gives vertex 2k+2 the flat attributes of the quad's provoking vertex 2k+3.
+ */
+/* Indexed (display list) draws: EMIT_ELT_VERTS gathers VB vertices by Elts */
+#ifndef HAVE_ELT_GATHER
+#define HAVE_ELT_GATHER 0
+#endif
+
+#ifndef HAVE_FLAT_QUAD_STRIPS
+#define HAVE_FLAT_QUAD_STRIPS 0
+#define FLAT_QUAD_STRIP_VERTS(buf, nr) do { } while (0)
+#endif
+
 
 /**********************************************************************/
 /*                  Render whole begin/end objects                    */
@@ -55,6 +69,12 @@
 static inline void *TAG(emit_verts)(struct gl_context *ctx, GLuint start,
                                     GLuint count, void *buf)
 {
+#ifdef EMIT_ELT_VERTS
+   const GLuint *elts = TNL_CONTEXT(ctx)->vb.Elts;
+
+   if (elts)
+      return EMIT_ELT_VERTS(ctx, elts, start, count, buf);
+#endif
    return EMIT_VERTS(ctx, start, count, buf);
 }
 
@@ -331,8 +351,9 @@ static void TAG(render_quad_strip_verts)(struct gl_context *ctx,
                                          GLuint flags)
 {
    GLuint j, nr;
+   const bool flat = ctx->Light.ShadeModel != GL_SMOOTH;
 
-   if (ctx->Light.ShadeModel == GL_SMOOTH) {
+   if (!flat || HAVE_FLAT_QUAD_STRIPS) {
       LOCAL_VARS;
       const unsigned dmasz = GET_SUBSEQUENT_VB_MAX_VERTS() & ~1;
       unsigned currentsz;
@@ -352,8 +373,13 @@ static void TAG(render_quad_strip_verts)(struct gl_context *ctx,
          currentsz = dmasz;
 
       for (j = 0; j + 3 < count; j += nr - 2) {
+         void *buf;
+
          nr = MIN2(currentsz, count - j);
-         TAG(emit_verts)(ctx, start + j, nr, ALLOC_VERTS(nr));
+         buf = ALLOC_VERTS(nr);
+         TAG(emit_verts)(ctx, start + j, nr, buf);
+         if (flat)
+            FLAT_QUAD_STRIP_VERTS(buf, nr);
          currentsz = dmasz;
       }
 
@@ -388,11 +414,11 @@ static void TAG(render_quads_verts)(struct gl_context *ctx,
          void *tmp = ALLOC_VERTS(6);
          /* Send v0, v1, v3
           */
-         tmp = EMIT_VERTS(ctx, start + j,     2, tmp);
-         tmp = EMIT_VERTS(ctx, start + j + 3, 1, tmp);
+         tmp = TAG(emit_verts)(ctx, start + j,     2, tmp);
+         tmp = TAG(emit_verts)(ctx, start + j + 3, 1, tmp);
          /* Send v1, v2, v3
           */
-         tmp = EMIT_VERTS(ctx, start + j + 1, 3, tmp);
+         tmp = TAG(emit_verts)(ctx, start + j + 1, 3, tmp);
          (void) tmp;
       }
    } else {
@@ -437,7 +463,7 @@ static bool TAG(validate_render)(struct gl_context *ctx,
    if (VB->ClipOrMask & ~CLIP_CULL_BIT)
       return false;
 
-   if (VB->Elts)
+   if (VB->Elts && !HAVE_ELT_GATHER)
       return false;
 
    for (i = 0 ; i < VB->PrimitiveCount ; i++) {
@@ -467,7 +493,9 @@ static bool TAG(validate_render)(struct gl_context *ctx,
               ctx->Light.ProvokingVertex == GL_FIRST_VERTEX_CONVENTION;
          break;
       case GL_QUAD_STRIP:
-         ok = VB->Elts || ctx->Light.ShadeModel == GL_SMOOTH;
+         ok = ctx->Light.ShadeModel == GL_SMOOTH ||
+              (HAVE_FLAT_QUAD_STRIPS &&
+               ctx->Light.ProvokingVertex == GL_LAST_VERTEX_CONVENTION);
          break;
       case GL_QUADS:
          ok = ctx->Light.ShadeModel == GL_SMOOTH ||
