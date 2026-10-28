@@ -393,7 +393,10 @@ static void mystUpdateHwState( struct gl_context *ctx )
 
    FALLBACK( ctx, MYST_FALLBACK_BLEND, !alpha_ok );
    FALLBACK( ctx, MYST_FALLBACK_LOGICOP, logic && !mmesa->logic_dwgctl );
-   FALLBACK( ctx, MYST_FALLBACK_FOG, ctx->Fog.Enabled );
+   /* Vertex fog is folded into the Gouraud color in hardware; only textured
+    * fog must fall back (fog has to apply after the texture modulate). */
+   FALLBACK( ctx, MYST_FALLBACK_FOG, ctx->Fog.Enabled &&
+	     (mmesa->tex_enabled || ctx->Texture._EnabledCoordUnits) );
    FALLBACK( ctx, MYST_FALLBACK_STENCIL, _mesa_stencil_is_enabled( ctx ) );
    FALLBACK( ctx, MYST_FALLBACK_SPECULAR, _mesa_need_secondary_color( ctx ) &&
 	     !mmesa->spec_add );
