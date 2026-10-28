@@ -1,6 +1,7 @@
 /**************************************************************************
  * 
  * Copyright 2003 VMware, Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  * 
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -438,7 +439,9 @@ i830DepthMask(struct gl_context * ctx, GLboolean flag)
 
    DBG("%s flag (%d)\n", __func__, flag);
 
-   if (!ctx->DrawBuffer || !ctx->DrawBuffer->Visual.depthBits)
+   /* gen2 hangs writing depth without a depth buffer set up */
+   if (!ctx->DrawBuffer || !ctx->DrawBuffer->Visual.depthBits ||
+       !i830->state.depth_region)
       flag = false;
 
    I830_STATECHANGE(i830, I830_UPLOAD_CTX);
@@ -804,7 +807,8 @@ i830Enable(struct gl_context * ctx, GLenum cap, GLboolean state)
       I830_STATECHANGE(i830, I830_UPLOAD_CTX);
       i830->state.Ctx[I830_CTXREG_ENABLES_1] &= ~ENABLE_DIS_DEPTH_TEST_MASK;
 
-      if (!ctx->DrawBuffer || !ctx->DrawBuffer->Visual.depthBits)
+      if (!ctx->DrawBuffer || !ctx->DrawBuffer->Visual.depthBits ||
+          !i830->state.depth_region)
 	 state = false;
 
       if (state)
@@ -863,6 +867,9 @@ i830Enable(struct gl_context * ctx, GLenum cap, GLboolean state)
                = intel_get_renderbuffer(ctx->DrawBuffer, BUFFER_STENCIL);
             hw_stencil = (irbStencil && irbStencil->mt);
          }
+         /* stencil lives in the packed depth buffer set up in hw */
+         if (!i830->state.depth_region || i830->state.depth_region->cpp != 4)
+            hw_stencil = false;
          if (hw_stencil) {
             I830_STATECHANGE(i830, I830_UPLOAD_CTX);
 
@@ -880,6 +887,12 @@ i830Enable(struct gl_context * ctx, GLenum cap, GLboolean state)
             }
          }
          else {
+            /* gen2 hangs on stencil without a depth buffer set up */
+            I830_STATECHANGE(i830, I830_UPLOAD_CTX);
+            i830->state.Ctx[I830_CTXREG_ENABLES_1] &= ~ENABLE_STENCIL_TEST;
+            i830->state.Ctx[I830_CTXREG_ENABLES_2] &= ~ENABLE_STENCIL_WRITE;
+            i830->state.Ctx[I830_CTXREG_ENABLES_1] |= DISABLE_STENCIL_TEST;
+            i830->state.Ctx[I830_CTXREG_ENABLES_2] |= DISABLE_STENCIL_WRITE;
             FALLBACK(&i830->intel, I830_FALLBACK_STENCIL, state);
          }
       }

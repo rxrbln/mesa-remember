@@ -236,6 +236,12 @@ intel_prepare_render(struct intel_context *intel)
       driContext->dri2.draw_stamp = drawable->dri2.stamp;
    }
 
+   /* A framebuffer validated after the last draw buffer update, e.g. by
+    * glCheckFramebufferStatus, still has the previous buffers in hw state
+    */
+   if (intel->draw_buffer_stale)
+      intel_draw_buffer(&intel->ctx);
+
    drawable = driContext->driReadablePriv;
    if (drawable && drawable->dri2.stamp != driContext->dri2.read_stamp) {
       if (drawable->lastStamp != drawable->dri2.stamp)

@@ -1,6 +1,7 @@
 /**************************************************************************
  * 
  * Copyright 2003 VMware, Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  * 
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -209,6 +210,7 @@ struct intel_context
    GLfloat polygon_offset_scale;        /* dependent on depth_scale, bpp */
 
    bool hw_stipple;
+   bool draw_buffer_stale;	/* hw buffers not set up for ctx->DrawBuffer */
    bool no_rast;
    bool always_flush_batch;
    bool always_flush_cache;

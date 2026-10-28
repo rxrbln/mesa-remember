@@ -1,6 +1,7 @@
 /**************************************************************************
  *
  * Copyright 2003 VMware, Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -724,11 +725,14 @@ i915_update_draw_buffer(struct intel_context *intel)
 
    if (fb->_Status != GL_FRAMEBUFFER_COMPLETE_EXT) {
       /* this may occur when we're called by glBindFrameBuffer() during
-       * the process of someone setting up renderbuffers, etc.
+       * the process of someone setting up renderbuffers, etc.; the state
+       * is set up again before rendering, see intel_prepare_render
        */
       /*_mesa_debug(ctx, "DrawBuffer: incomplete user FBO\n");*/
+      intel->draw_buffer_stale = true;
       return;
    }
+   intel->draw_buffer_stale = false;
 
    /* How many color buffers are we drawing into?
     *
