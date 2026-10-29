@@ -270,6 +270,12 @@ void tridentQueueMulti(tridentContextPtr tmesa, const uint32_t *w1, unsigned n1,
 	const unsigned n[2] = { ns, nf };
 	unsigned i;
 
+	/* a packet holds at most 0xffff dwords, header struct included */
+	if (tmesa->vb_kind == TRIDENT_VB_MULTI &&
+	    sizeof(struct drm_trident_pkt_multi_tri) / 4 + tmesa->vb_used +
+	    tmesa->vb_pass_used[0] + tmesa->vb_pass_used[1] + n1 + ns + nf >
+	    0xffff)
+		tridentFlushVertices(tmesa);
 	if (!tmesa->draw_rb || !tridentReserveKind(tmesa, TRIDENT_VB_MULTI, n1))
 		return;
 	for (i = 0; i < 2; i++)
