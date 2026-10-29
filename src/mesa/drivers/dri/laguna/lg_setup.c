@@ -334,7 +334,7 @@ lg_setup_triangle(const struct lg_setup *s, const struct lg_vtx *va,
 
    w[0] = ((uint32_t) (lg_fix(p.xs) + LG_X_BIAS) & 0x0fffffff) | LG_X_FLAGS |
           (p.right ? LG_X_RIGHT_MAJOR : 0);
-   w[1] = (uint32_t) p.ys << 16;
+   w[1] = (uint32_t) (int32_t) p.ys << 16;
    w[5] = lg_fix(p.slope);
    w[6] = ((uint32_t) lower << 16) | (uint32_t) upper;
    w[7] = lg_fix(w0);
@@ -412,21 +412,16 @@ lg_setup_triangle(const struct lg_setup *s, const struct lg_vtx *va,
 
       for (i = 0; i < 3; i++)
          a[i] = (f & LAGUNA_PRIM_BLEND) ? v[i]->a : v[i]->sa;
-      /* Blend alpha is interpolated even with flat shading */
-      if (f & (LAGUNA_PRIM_GOURAUD | LAGUNA_PRIM_BLEND)) {
+      /* Interpolated with flat shading too: GL fog does not depend on the
+       * shade model (the HAL flattens it), flat blend alpha comes equal
+       */
+      {
          uint32_t tmp[7];
 
          lg_emit3(tmp, &p, a[0], a[1], a[2], 1.0, 1.0);
          w[0] = tmp[0];
          w[1] = tmp[3];
          w[2] = tmp[6];
-      } else {
-         /* Flat shading covers the fog factor */
-         const double av = vc->sa + 1.0;
-
-         w[0] = lg_fix(av >= 256.0 ? 255.99998 : av);
-         w[1] = 0;
-         w[2] = 0;
       }
       w += 3;
    }
@@ -455,4 +450,46 @@ lg_setup_triangle(const struct lg_setup *s, const struct lg_vtx *va,
 
    out[0] = LAGUNA_PRIM_TRIANGLE | f | lg_words(f);
    return 1 + lg_words(f);
+}
+
+static void
+lg_check_span(int64_t x, int64_t width, int right, int64_t *lo, int64_t *hi)
+{
+   const int64_t first = x >> 16, n = width >> 16 > 1 ? width >> 16 : 1;
+
+   *lo = right ? first - n + 1 : first;
+   *hi = right ? first : first + n - 1;
+}
+
+int
+lg_setup_check(const uint32_t *pkt, unsigned height, int maxx)
+{
+   const uint32_t *w = pkt + 1;
+   const int64_t xs = (int32_t) (w[0] << 4) >> 4, slope = (int32_t) w[5];
+   const int32_t ys = (int32_t) w[1] >> 16;
+   const uint32_t upper = w[6] & 0xffff, lower = w[6] >> 16;
+   int64_t r[4], wd[4], lo, hi;
+   int i, n = 2;
+
+   if (ys < 0 || (uint64_t) ys + upper + 1 + lower > height)
+      return 0;
+   r[0] = 0;
+   wd[0] = (int32_t) w[7];
+   r[1] = upper;
+   wd[1] = wd[0] + (int64_t) upper * (int32_t) w[9];
+   if (lower) {
+      r[2] = upper + 1;
+      wd[2] = (int32_t) w[8];
+      r[3] = upper + lower;
+      wd[3] = wd[2] + (int64_t) (lower - 1) * (int32_t) w[10];
+      n = 4;
+   }
+   for (i = 0; i < n; i++) {
+      if (wd[i] < -0x10000)
+         return 0;
+      lg_check_span(xs + r[i] * slope, wd[i], w[0] >> 31, &lo, &hi);
+      if (lo < 0 || hi > maxx)
+         return 0;
+   }
+   return 1;
 }

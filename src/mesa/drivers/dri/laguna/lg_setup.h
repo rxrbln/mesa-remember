@@ -59,4 +59,10 @@ unsigned lg_setup_triangle(const struct lg_setup *s, const struct lg_vtx *va,
                            const struct lg_vtx *vb, const struct lg_vtx *vc,
                            uint32_t *out);
 
+/**
+ * The kernel's bounds check of a triangle packet (laguna_submit.c
+ * lg_check_tri): rows below height, pixels 0..maxx.
+ */
+int lg_setup_check(const uint32_t *pkt, unsigned height, int maxx);
+
 #endif

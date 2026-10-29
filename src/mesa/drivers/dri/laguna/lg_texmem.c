@@ -31,6 +31,22 @@ lgStoredCode( GLuint size )
 	  LG_MIN_TEXTURE_LEVEL;
 }
 
+/* Colour bits of a format with alpha, for GL_ALPHA textures */
+static GLuint
+lgRGBMask( mesa_format format )
+{
+   switch (format) {
+   case MESA_FORMAT_B8G8R8A8_UNORM:
+      return 0x00ffffff;
+   case MESA_FORMAT_B4G4R4A4_UNORM:
+      return 0x0fff;
+   case MESA_FORMAT_B5G5R5A1_UNORM:
+      return 0x7fff;
+   default:
+      return 0;
+   }
+}
+
 /**
  * Copy a level image into its stored rectangle.  Power of two images
  * smaller than 16 texels are replicated per texel, other images are padded
@@ -46,6 +62,9 @@ lgUploadLevel( lgContextPtr lmesa, struct gl_texture_image *texImage,
    const GLuint sw = 16u << l->wcode, sh = 16u << l->hcode;
    const GLboolean scale_s = util_is_power_of_two_nonzero( w ) && w < sw;
    const GLboolean scale_t = util_is_power_of_two_nonzero( h ) && h < sh;
+   /* GL_ALPHA is stored white: MODULATE then keeps the fragment colour */
+   const GLuint white = texImage->_BaseFormat == GL_ALPHA ?
+			lgRGBMask( texImage->TexFormat ) : 0;
    GLuint bytes, elem, x, y, sy, staged = ~0u;
    GLubyte *src, *row, *buf;
    GLint srcStride;
@@ -79,6 +98,10 @@ lgUploadLevel( lgContextPtr lmesa, struct gl_texture_image *texImage,
 	    else
 	       sx = repeat_s ? x % w : MIN2( x, w - 1 );
 	    memcpy( buf + x * bytes, row + sx * bytes, bytes );
+	    if (white && bytes == 4)
+	       ((GLuint *) buf)[x] |= white;
+	    else if (white)
+	       ((GLushort *) buf)[x] |= white;
 	 }
 	 staged = sy;
       }

@@ -349,6 +349,9 @@ lgCreateContext( gl_api api,
    ctx->Const.MaxCombinedTextureImageUnits = 1;
    ctx->Const.MaxTextureSize = 1 << LG_MAX_TEXTURE_LEVEL;
    ctx->Const.MaxTextureRectSize = 1 << LG_MAX_TEXTURE_LEVEL;
+   /* The 12 bit integer part of the engine x field */
+   ctx->Const.MaxViewportWidth = 2048;
+   ctx->Const.MaxViewportHeight = 2048;
    ctx->Const.Max3DTextureLevels = 9;
    ctx->Const.StripTextureBorder = GL_TRUE;
 

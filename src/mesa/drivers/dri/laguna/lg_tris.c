@@ -114,17 +114,120 @@ lg_convert( const lgContextPtr lmesa, const lgVertex *v, struct lg_vtx *o,
    o->v = lmesa->has_tex ? v->v.t : 0.0f;
 }
 
+/* Point at t from a to b, texture coordinates perspective correct */
+static void
+lg_lerp( struct lg_vtx *o, const struct lg_vtx *a, const struct lg_vtx *b,
+	 float t )
+{
+   const float wa = a->rhw, wb = b->rhw;
+   const float w = wa + (wb - wa) * t;
+
+   o->x = a->x + (b->x - a->x) * t;
+   o->y = a->y + (b->y - a->y) * t;
+   o->z = a->z + (b->z - a->z) * t;
+   o->rhw = w;
+#define LG_LERP_UB(f) o->f = (uint8_t) lrintf( a->f + (b->f - a->f) * t )
+   LG_LERP_UB(r); LG_LERP_UB(g); LG_LERP_UB(b); LG_LERP_UB(a);
+   LG_LERP_UB(sr); LG_LERP_UB(sg); LG_LERP_UB(sb); LG_LERP_UB(sa);
+#undef LG_LERP_UB
+   if (w > 0.0f) {
+      o->u = (a->u * wa + (b->u * wb - a->u * wa) * t) / w;
+      o->v = (a->v * wa + (b->v * wb - a->v * wa) * t) / w;
+   } else {
+      o->u = a->u + (b->u - a->u) * t;
+      o->v = a->v + (b->v - a->v) * t;
+   }
+}
+
+/* Sutherland-Hodgman against one edge: inside where sign * (coord - lim) <= 0 */
+static unsigned
+lg_clip_edge( struct lg_vtx *out, const struct lg_vtx *in, unsigned n,
+	      int axis, float lim, float sign )
+{
+   unsigned i, m = 0;
+
+   for (i = 0; i < n; i++) {
+      const struct lg_vtx *p = &in[i], *q = &in[(i + 1) % n];
+      const float dp = sign * ((axis ? p->y : p->x) - lim);
+      const float dq = sign * ((axis ? q->y : q->x) - lim);
+
+      if (dp <= 0.0f)
+	 out[m++] = *p;
+      if ((dp <= 0.0f) != (dq <= 0.0f))
+	 lg_lerp( &out[m++], p, q, dp / (dp - dq) );
+   }
+   return m;
+}
+
+/* Setup words of a triangle the kernel accepts, 0 if it draws nothing */
+static GLuint
+lg_setup_checked( lgContextPtr lmesa, const struct lg_setup *s,
+		  const struct lg_vtx *a, const struct lg_vtx *b,
+		  const struct lg_vtx *c, GLuint *w )
+{
+   const struct lg_renderbuffer *rb = lmesa->draw_rb;
+   GLuint n = lg_setup_triangle( s, a, b, c, w );
+
+   if (n && !lg_setup_check( w, rb->base.Base.Height,
+			     rb->pitch / MAX2( rb->cpp, 2 ) - 1 ))
+      return ~0u;
+   return n;
+}
+
+/*
+ * The kernel rejects triangles reaching outside the render target, so they
+ * are clipped to it here: pixel centers -0.5..width-1 / height-0.5.  The
+ * right edge is pulled in by 1/16 if fixed point stepping overshoots.
+ */
 static void
 lg_emit_tri( lgContextPtr lmesa, uint32_t flags, const struct lg_vtx *a,
 	     const struct lg_vtx *b, const struct lg_vtx *c )
 {
+   const struct lg_renderbuffer *rb = lmesa->draw_rb;
+   const float xmax = rb->base.Base.Width - 1.0f;
+   const float ymax = rb->base.Base.Height - 0.5f;
    struct lg_setup s = lmesa->setup;
-   GLuint w[LG_TRI_MAX_DWORDS], n;
+   struct lg_vtx p[2][9];
+   /* A triangle clipped by 4 edges is a fan of up to 5 */
+   GLuint w[5 * LG_TRI_MAX_DWORDS], n, i, m, used;
+   int pass;
 
    s.flags = flags;
-   n = lg_setup_triangle( &s, a, b, c, w );
-   if (n)
-      memcpy( lgAllocVerts( lmesa, n ), w, n * 4 );
+   if (MIN3( a->x, b->x, c->x ) >= -0.5f && MAX3( a->x, b->x, c->x ) <= xmax &&
+       MIN3( a->y, b->y, c->y ) >= -0.5f && MAX3( a->y, b->y, c->y ) <= ymax) {
+      n = lg_setup_checked( lmesa, &s, a, b, c, w );
+      if (n != ~0u) {
+	 if (n)
+	    memcpy( lgAllocVerts( lmesa, n ), w, n * 4 );
+	 return;
+      }
+   }
+
+   for (pass = 0; pass < 2; pass++) {
+      GLboolean ok = GL_TRUE;
+
+      p[0][0] = *a;
+      p[0][1] = *b;
+      p[0][2] = *c;
+      m = lg_clip_edge( p[1], p[0], 3, 0, -0.5f, -1.0f );
+      m = lg_clip_edge( p[0], p[1], m, 0, xmax - pass * 0.0625f, 1.0f );
+      m = lg_clip_edge( p[1], p[0], m, 1, -0.5f, -1.0f );
+      m = lg_clip_edge( p[0], p[1], m, 1, ymax, 1.0f );
+
+      for (i = 2, used = 0; ok && i < m; i++) {
+	 n = lg_setup_checked( lmesa, &s, &p[0][0], &p[0][i - 1], &p[0][i],
+			       w + used );
+	 if (n == ~0u)
+	    ok = GL_FALSE;
+	 else
+	    used += n;
+      }
+      if (ok) {
+	 if (used)
+	    memcpy( lgAllocVerts( lmesa, used ), w, used * 4 );
+	 return;
+      }
+   }
 }
 
 /* Screen midpoint, texture coordinates perspective correct */

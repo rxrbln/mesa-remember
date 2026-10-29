@@ -22,8 +22,9 @@ lgTexEnv( GLenum mode, const struct gl_texture_image *img, GLuint *flags )
 {
    switch (mode) {
    case GL_REPLACE:
+      /* GL_ALPHA replaces only alpha, the stored colour is white */
       *flags = 0;
-      return GL_TRUE;
+      return img->_BaseFormat != GL_ALPHA;
    case GL_MODULATE:
       *flags = LAGUNA_PRIM_MODULATE;
       return GL_TRUE;

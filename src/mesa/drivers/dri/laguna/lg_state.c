@@ -170,7 +170,9 @@ static void lgUpdateHwState( struct gl_context *ctx )
 {
    lgContextPtr lmesa = LG_CONTEXT(ctx);
    const GLboolean blend = ctx->Color.BlendEnabled;
-   GLuint render = LAGUNA_RENDER_ZFUNC_LEQUAL, flags, fog;
+   /* Without depth test the engine must neither read nor write Z */
+   GLuint render = LAGUNA_RENDER_ZALWAYS | LAGUNA_RENDER_ZWRITE_DISABLE;
+   GLuint flags, fog;
    GLboolean dither = ctx->Color.DitherFlag;
    GLubyte c[3];
 
