@@ -369,12 +369,10 @@ nv04_surface_copy_cpu(struct gl_context *ctx,
 		      int dx, int dy, int sx, int sy,
 		      int w, int h)
 {
-	int x, y;
-	get_offset_t get_dst = (dst->layout == SWIZZLED ?
-				get_swizzled_offset : get_linear_offset);
-	get_offset_t get_src = (src->layout == SWIZZLED ?
-				get_swizzled_offset : get_linear_offset);
-	void *dp, *sp;
+	struct nouveau_surface *surf[2] = { dst, src };
+	unsigned xmask[2];
+	int x, y, i, cpp = dst->cpp;
+	char *dp, *sp;
 
 	nouveau_bo_map(dst->bo, NOUVEAU_BO_WR, context_client(ctx));
 	nouveau_bo_map(src->bo, NOUVEAU_BO_RD, context_client(ctx));
@@ -382,10 +380,53 @@ nv04_surface_copy_cpu(struct gl_context *ctx,
 	dp = dst->bo->map + dst->offset;
 	sp = src->bo->map + src->offset;
 
+	/* swizzled texel index bits owned by x; a masked increment
+	 * steps x without recomputing the interleave */
+	for (i = 0; i < 2; i++) {
+		struct nouveau_surface *t = surf[i];
+		unsigned k = log2i(MIN2(t->width, t->height));
+		unsigned low = (1u << 2 * k) - 1;
+
+		xmask[i] = (0x55555555 & low) | (t->width > t->height ? ~low : 0);
+	}
+
 	for (y = 0; y < h; y++) {
+		unsigned di, si, ds = cpp, ss = cpp;
+
+		if (dst->layout == SWIZZLED) {
+			di = get_swizzled_offset(dst, dx, dy + y) / cpp;
+			ds = 0;
+		} else {
+			di = get_linear_offset(dst, dx, dy + y);
+		}
+		if (src->layout == SWIZZLED) {
+			si = get_swizzled_offset(src, sx, sy + y) / cpp;
+			ss = 0;
+		} else {
+			si = get_linear_offset(src, sx, sy + y);
+		}
+
 		for (x = 0; x < w; x++) {
-			memcpy(dp + get_dst(dst, dx + x, dy + y),
-			       sp + get_src(src, sx + x, sy + y), dst->cpp);
+			unsigned d = ds ? di : di * cpp;
+			unsigned s = ss ? si : si * cpp;
+
+			switch (cpp) {
+			case 4:
+				*(uint32_t *)(dp + d) = *(uint32_t *)(sp + s);
+				break;
+			case 2:
+				*(uint16_t *)(dp + d) = *(uint16_t *)(sp + s);
+				break;
+			case 1:
+				dp[d] = sp[s];
+				break;
+			default:
+				memcpy(dp + d, sp + s, cpp);
+			}
+			di = ds ? di + ds : (di & ~xmask[0]) |
+				(((di | ~xmask[0]) + 1) & xmask[0]);
+			si = ss ? si + ss : (si & ~xmask[1]) |
+				(((si | ~xmask[1]) + 1) & xmask[1]);
 		}
 	}
 }
