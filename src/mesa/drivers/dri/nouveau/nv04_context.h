@@ -47,6 +47,8 @@ struct nv04_context {
 	struct nouveau_surface dummy_color;	/* depth-only render target */
 	float viewport[16];
 	unsigned stipple;		/* line stipple counter */
+	int vslot[16];			/* vertex slot -> TNL vertex, or -1 */
+	unsigned vslot_next;
 	bool swrast;			/* primitives go to swrast_setup */
 	void (*swsetup_start)(struct gl_context *ctx);
 

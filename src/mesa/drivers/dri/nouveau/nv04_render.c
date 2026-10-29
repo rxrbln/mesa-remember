@@ -298,7 +298,9 @@ swtnl_restart(struct gl_context *ctx, int multi, unsigned vertex_size)
 	    nouveau_pushbuf_refn (push, refs, multi ? 2 : 1))
 		return false;
 
-	/* emit engine state */
+	/* emit engine state; a kick lets other channels run, the vertex slots
+	 * are lost */
+	memset(nv04->vslot, 0xff, sizeof(nv04->vslot));
 	if (multi)
 		swtnl_restart_mtri(nv04, push);
 	else
@@ -443,6 +445,16 @@ swtnl_reset_stipple(struct gl_context *ctx)
 
 /* Primitive rendering */
 
+/* contiguous vertex writes overwrite slots 0..n-1 */
+static inline void
+vslot_clobber(struct nv04_context *nv04, int n)
+{
+	int i;
+
+	for (i = 0; i < n; i++)
+		nv04->vslot[i] = -1;
+}
+
 #define BEGIN_PRIMITIVE(n)						\
 	struct nouveau_object *eng3d = to_nv04_context(ctx)->eng3d;	\
 	struct nouveau_pushbuf *push = context_push(ctx);		\
@@ -453,6 +465,7 @@ swtnl_reset_stipple(struct gl_context *ctx)
 		if (!swtnl_restart(ctx, multi, vertex_size))		\
 			return;						\
 	}								\
+	vslot_clobber(to_nv04_context(ctx), n);				\
 									\
 	BEGIN_NV04(push, NV04_TTRI(TLVERTEX_SX(0)), n * vertex_size);
 
@@ -1198,6 +1211,110 @@ swtnl_offset(struct gl_context *ctx, const float *a, const float *b,
 	return dz / max;
 }
 
+/* slot of TNL vertex v among nslots; a new slot (not in busy) when the
+ * vertex is not resident, *upload set */
+static int
+swtnl_slot(struct nv04_context *nv04, GLuint v, unsigned nslots,
+	   unsigned *busy, bool *upload)
+{
+	unsigned s;
+
+	for (s = 0; s < nslots; s++) {
+		if (nv04->vslot[s] == (int)v) {
+			*busy |= 1 << s;
+			*upload = false;
+			return s;
+		}
+	}
+	do
+		s = nv04->vslot_next++ % nslots;
+	while (*busy & 1 << s);
+	*busy |= 1 << s;
+	nv04->vslot[s] = -1;
+	*upload = true;
+	return s;
+}
+
+/* a triangle or quad through the vertex slots: strips and fans upload one
+ * vertex per triangle; I0 is the provoking vertex.  Clip vertices are
+ * never cached, their TNL indices are reused per clipped polygon. */
+static void
+swtnl_cached(struct gl_context *ctx, const GLuint *v, int n)
+{
+	struct nv04_context *nv04 = to_nv04_context(ctx);
+	struct nouveau_pushbuf *push = context_push(ctx);
+	int vertex_size = TNL_CONTEXT(ctx)->clipspace.vertex_size / 4;
+	int multi = nv04->eng3d->oclass == NV04_MULTITEX_TRIANGLE_CLASS;
+	unsigned nslots = multi ? 8 : 16, busy = 0, count;
+	unsigned s[4];
+	bool up;
+	int i;
+
+	if (PUSH_AVAIL(push) < 32 + n * (vertex_size + 1) &&
+	    !swtnl_restart(ctx, multi, vertex_size))
+		return;
+
+	count = TNL_CONTEXT(ctx)->vb.Count;
+
+	/* nothing resident (separate triangles): consecutive slots in one
+	 * burst, the slot stride is the vertex size on both objects */
+	for (i = 0; i < n; i++) {
+		unsigned k;
+
+		for (k = 0; k < nslots; k++)
+			if (nv04->vslot[k] == (int)v[i])
+				break;
+		if (k < nslots)
+			break;
+	}
+	if (i == n) {
+		unsigned base = nv04->vslot_next % nslots;
+
+		if (base + n > nslots)
+			base = 0;
+		nv04->vslot_next = base + n;
+		if (multi)
+			BEGIN_NV04(push, NV04_MTRI(TLMTVERTEX_SX(base)),
+				   n * vertex_size);
+		else
+			BEGIN_NV04(push, NV04_TTRI(TLVERTEX_SX(base)),
+				   n * vertex_size);
+		for (i = 0; i < n; i++) {
+			s[i] = base + i;
+			PUSH_DATAp(push, _tnl_get_vertex(ctx, v[i]), vertex_size);
+			nv04->vslot[s[i]] = v[i] < count ? (int)v[i] : -1;
+		}
+		goto draw;
+	}
+
+	for (i = 0; i < n; i++) {
+		s[i] = swtnl_slot(nv04, v[i], nslots, &busy, &up);
+		if (!up)
+			continue;
+		if (multi)
+			BEGIN_NV04(push, NV04_MTRI(TLMTVERTEX_SX(s[i])),
+				   vertex_size);
+		else
+			BEGIN_NV04(push, NV04_TTRI(TLVERTEX_SX(s[i])),
+				   vertex_size);
+		PUSH_DATAp(push, _tnl_get_vertex(ctx, v[i]), vertex_size);
+		if (v[i] < count)
+			nv04->vslot[s[i]] = v[i];
+	}
+
+draw:
+	if (multi)
+		BEGIN_NV04(push, NV04_MTRI(DRAWPRIMITIVE(0)), 1);
+	else
+		BEGIN_NV04(push, NV04_TTRI(DRAWPRIMITIVE(0)), 1);
+	if (n == 3)
+		PUSH_DATA (push, s[2] | s[0] << 4 | s[1] << 8 |
+				 s[2] << 12 | s[2] << 16 | s[2] << 20);
+	else
+		PUSH_DATA (push, s[3] | s[0] << 4 | s[1] << 8 |
+				 s[3] << 12 | s[1] << 16 | s[2] << 20);
+}
+
 static void
 swtnl_polygon(struct gl_context *ctx, const GLuint *v, int n, uint32_t draw)
 {
@@ -1221,10 +1338,7 @@ swtnl_polygon(struct gl_context *ctx, const GLuint *v, int n, uint32_t draw)
 		return;
 
 	if (!(back && twoside) && !offset && mode == GL_FILL) {
-		BEGIN_PRIMITIVE(n);
-		for (i = 0; i < n; i++)
-			OUT_VERTEX(v[i]);
-		END_PRIMITIVE(draw);
+		swtnl_cached(ctx, v, n);
 		return;
 	}
 
