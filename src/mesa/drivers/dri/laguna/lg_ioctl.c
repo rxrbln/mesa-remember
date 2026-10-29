@@ -45,9 +45,6 @@
 #include "lg_ioctl.h"
 #include "lg_state.h"
 
-/* Share of video memory referenced by one submission */
-#define LG_BATCH_VRAM_PERCENT	70
-
 static void
 lgSubmit( lgContextPtr lmesa )
 {
@@ -77,15 +74,20 @@ GLboolean
 lgReserveBatch( lgContextPtr lmesa, struct lg_bo *const *bos,
                  unsigned nr_bos, unsigned ndw )
 {
-   const uint64_t limit = lmesa->lgScreen->vram_avail *
-                          LG_BATCH_VRAM_PERCENT / 100;
+   const uint64_t vram = lmesa->lgScreen->vram_avail;
+   const uint64_t gtt = lmesa->lgScreen->gtt_size;
    struct lg_cmdbuf *cb = &lmesa->cmdbuf;
 
-   if (cb->bo_size + lg_cmdbuf_extra_size(cb, bos, nr_bos) > limit ||
+   /* Batches keep a margin for placement, one set of buffers may use all */
+   if (cb->bo_size + lg_cmdbuf_extra_size(cb, bos, nr_bos, false) >
+       vram * LG_BATCH_VRAM_PERCENT / 100 ||
+       cb->gtt_size + lg_cmdbuf_extra_size(cb, bos, nr_bos, true) >
+       gtt * LG_BATCH_VRAM_PERCENT / 100 ||
        cb->used + ndw > LG_CMDBUF_FLUSH_DWORDS)
       lgSubmit(lmesa);
 
-   return lg_cmdbuf_extra_size(cb, bos, nr_bos) <= limit;
+   return lg_cmdbuf_extra_size(cb, bos, nr_bos, false) <= vram &&
+          lg_cmdbuf_extra_size(cb, bos, nr_bos, true) <= gtt;
 }
 
 /* The vendor HAL's ordered dither matrix (CLVMD3D state upload) */
@@ -133,6 +135,8 @@ lgEmitHwState( lgContextPtr lmesa, unsigned ndw )
 
       c->color_bo = lg_cmdbuf_add_bo( &lmesa->cmdbuf, rb->bo,
 				      LAGUNA_SUBMIT_BO_WRITE );
+      if ((int) c->color_bo < 0)
+	 return GL_FALSE;
       c->color_offset = 0;
       c->width = rb->base.Base.Width;
       c->height = rb->base.Base.Height;
@@ -141,6 +145,8 @@ lgEmitHwState( lgContextPtr lmesa, unsigned ndw )
 	 c->depth_bo = lg_cmdbuf_add_bo( &lmesa->cmdbuf, drb->bo,
 					 LAGUNA_SUBMIT_BO_READ |
 					 LAGUNA_SUBMIT_BO_WRITE );
+      if ((int) c->depth_bo < 0)
+	 return GL_FALSE;
       else
 	 c->depth_bo = LAGUNA_NO_BO;
       c->depth_offset = 0;
@@ -179,6 +185,8 @@ lgEmitHwState( lgContextPtr lmesa, unsigned ndw )
 	 return GL_FALSE;
       t->bo = lg_cmdbuf_add_bo( &lmesa->cmdbuf, lmesa->tex_bo,
 				LAGUNA_SUBMIT_BO_READ );
+      if ((int) t->bo < 0)
+	 return GL_FALSE;
       t->offset = lmesa->tex_offset;
       t->control = lmesa->tex_control;
       t->pad = 0;

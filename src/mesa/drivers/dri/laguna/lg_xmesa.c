@@ -54,6 +54,9 @@ static const driOptionDescription lg_driconf[] = {
     DRI_CONF_SECTION_QUALITY
         DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
     DRI_CONF_SECTION_END
+    DRI_CONF_SECTION_PERFORMANCE
+        DRI_CONF_TEXTURE_HEAPS(DRI_CONF_TEXTURE_HEAPS_ALL)
+    DRI_CONF_SECTION_END
     DRI_CONF_SECTION_DEBUG
         DRI_CONF_NO_RAST(false)
     DRI_CONF_SECTION_END
@@ -262,6 +265,10 @@ lgInitScreen( __DRIscreen *sPriv )
    if (lgGetParam( sPriv->fd, LAGUNA_PARAM_PITCH, &value ) == 0)
       lgScreen->pitch = value;
 
+   /* Older kernels have no AGP support */
+   if (lgGetParam( sPriv->fd, LAGUNA_PARAM_GTT_SIZE, &lgScreen->gtt_size ))
+      lgScreen->gtt_size = 0;
+
    if (!lg_bo_manager_init( &lgScreen->bom, sPriv->fd ))
       goto fail;
 
@@ -365,6 +372,8 @@ lgCreateContext( gl_api api,
    ctx->Const.MaxColorAttachments = 1;
    ctx->Const.MaxRenderbufferSize = 2048;
 
+   lmesa->texture_heaps = driQueryOptioni( &lmesa->optionCache,
+					   "texture_heaps" );
    lmesa->texture_depth = driQueryOptioni( &lmesa->optionCache,
 					   "texture_depth" );
    if (lmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_FB)
@@ -554,6 +563,7 @@ lg_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
    struct lg_renderbuffer *drb = sfb->depth_rb;
    unsigned int attachments[2 * 2];
    __DRIbuffer *buffers;
+   GLboolean want_front = GL_FALSE, fake_front = GL_FALSE;
    int i = 0, count;
 
    /* Set this up front, so that in case our buffers get invalidated
@@ -579,6 +589,7 @@ lg_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
 	_mesa_is_front_buffer_reading(&sfb->base) || !sfb->color_rb[1])) {
       attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
       attachments[i++] = sfb->color_rb[0]->cpp * 8;
+      want_front = GL_TRUE;
    }
 
    if (sfb->color_rb[1]) {
@@ -595,12 +606,22 @@ lg_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
    if (buffers == NULL)
       return;
 
+   for (i = 0; i < count; i++)
+      fake_front |= buffers[i].attachment == __DRI_BUFFER_FAKE_FRONT_LEFT;
+
    for (i = 0; i < count; i++) {
       struct lg_renderbuffer *rb;
       struct lg_bo *bo;
 
       switch (buffers[i].attachment) {
       case __DRI_BUFFER_FRONT_LEFT:
+	 /* The real front of a window is the screen: windows render to
+	  * the fake front, only pixmaps to their front
+	  */
+	 if (!want_front || fake_front)
+	    continue;
+	 rb = sfb->color_rb[0];
+	 break;
       case __DRI_BUFFER_FAKE_FRONT_LEFT:
 	 rb = sfb->color_rb[0];
 	 break;

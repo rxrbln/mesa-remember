@@ -47,6 +47,7 @@ struct lg_bo {
    uint32_t handle;
    uint32_t name;		/* flink name, 0 for local objects */
    uint64_t size;
+   bool gtt;			/* in AGP memory */
    void *map;
 };
 

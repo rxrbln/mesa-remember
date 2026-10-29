@@ -32,6 +32,12 @@
 
 #include "lg_context.h"
 
+/* Share of video and AGP memory a batch fills before it is submitted, and
+ * of video memory for textures beside the buffers drawn
+ */
+#define LG_BATCH_VRAM_PERCENT	70
+#define LG_TEX_VRAM_PERCENT	70
+
 void lgFlushVertices( lgContextPtr lmesa );
 void lgFlushCmdBuf( lgContextPtr lmesa );
 void lgFlushFrame( lgContextPtr lmesa );

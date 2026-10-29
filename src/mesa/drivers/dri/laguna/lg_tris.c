@@ -114,6 +114,26 @@ lg_convert( const lgContextPtr lmesa, const lgVertex *v, struct lg_vtx *o,
    o->v = lmesa->has_tex ? v->v.t : 0.0f;
 }
 
+/*
+ * Flat shading: the provoking vertex's specular colour on every vertex, the
+ * render templates copy only the primary colour and clipping interpolates
+ */
+static void
+lg_flat_specular( const lgContextPtr lmesa, struct lg_vtx *a,
+		  struct lg_vtx *b, struct lg_vtx *c )
+{
+   const struct lg_vtx *pv = lmesa->glCtx.Light.ProvokingVertex ==
+      GL_FIRST_VERTEX_CONVENTION ? a : c ? c : b;
+   struct lg_vtx *v[3] = { a, b, c };
+   int i;
+
+   for (i = 0; i < 3 && v[i]; i++) {
+      v[i]->sr = pv->sr;
+      v[i]->sg = pv->sg;
+      v[i]->sb = pv->sb;
+   }
+}
+
 /* Point at t from a to b, texture coordinates perspective correct */
 static void
 lg_lerp( struct lg_vtx *o, const struct lg_vtx *a, const struct lg_vtx *b,
@@ -159,6 +179,23 @@ lg_clip_edge( struct lg_vtx *out, const struct lg_vtx *in, unsigned n,
    return m;
 }
 
+/*
+ * Pixels primitives may cover: the scissor rectangle inside the render
+ * target.  Returns GL_FALSE if it is empty.
+ */
+static GLboolean
+lg_clip_rect( const lgContextPtr lmesa, GLint *x0, GLint *x1, GLint *y0,
+	      GLint *y1 )
+{
+   const struct lg_renderbuffer *rb = lmesa->draw_rb;
+
+   *x0 = MAX2( lmesa->clip_x0, 0 );
+   *x1 = MIN2( lmesa->clip_x1, (GLint) rb->base.Base.Width );
+   *y0 = MAX2( lmesa->clip_y0, 0 );
+   *y1 = MIN2( lmesa->clip_y1, (GLint) rb->base.Base.Height );
+   return *x0 < *x1 && *y0 < *y1;
+}
+
 /* Setup words of a triangle the kernel accepts, 0 if it draws nothing */
 static GLuint
 lg_setup_checked( lgContextPtr lmesa, const struct lg_setup *s,
@@ -169,32 +206,39 @@ lg_setup_checked( lgContextPtr lmesa, const struct lg_setup *s,
    GLuint n = lg_setup_triangle( s, a, b, c, w );
 
    if (n && !lg_setup_check( w, rb->base.Base.Height,
-			     rb->pitch / MAX2( rb->cpp, 2 ) - 1 ))
+			     rb->base.Base.Width - 1 ))
       return ~0u;
    return n;
 }
 
 /*
  * The kernel rejects triangles reaching outside the render target, so they
- * are clipped to it here: pixel centers -0.5..width-1 / height-0.5.  The
- * right edge is pulled in by 1/16 if fixed point stepping overshoots.
+ * are clipped to it and the scissor rectangle here: pixel centers x0-0.5 ..
+ * x1-1 / y1-0.5.  The right edge is pulled in by 1/16 if fixed point
+ * stepping overshoots.
  */
 static void
 lg_emit_tri( lgContextPtr lmesa, uint32_t flags, const struct lg_vtx *a,
 	     const struct lg_vtx *b, const struct lg_vtx *c )
 {
-   const struct lg_renderbuffer *rb = lmesa->draw_rb;
-   const float xmax = rb->base.Base.Width - 1.0f;
-   const float ymax = rb->base.Base.Height - 0.5f;
    struct lg_setup s = lmesa->setup;
    struct lg_vtx p[2][9];
    /* A triangle clipped by 4 edges is a fan of up to 5 */
    GLuint w[5 * LG_TRI_MAX_DWORDS], n, i, m, used;
+   GLint cx0, cx1, cy0, cy1;
+   float xmin, xmax, ymin, ymax;
    int pass;
 
+   if (!lg_clip_rect( lmesa, &cx0, &cx1, &cy0, &cy1 ))
+      return;
+   xmin = cx0 - 0.5f;
+   xmax = cx1 - 1.0f;
+   ymin = cy0 - 0.5f;
+   ymax = cy1 - 0.5f;
+
    s.flags = flags;
-   if (MIN3( a->x, b->x, c->x ) >= -0.5f && MAX3( a->x, b->x, c->x ) <= xmax &&
-       MIN3( a->y, b->y, c->y ) >= -0.5f && MAX3( a->y, b->y, c->y ) <= ymax) {
+   if (MIN3( a->x, b->x, c->x ) >= xmin && MAX3( a->x, b->x, c->x ) <= xmax &&
+       MIN3( a->y, b->y, c->y ) >= ymin && MAX3( a->y, b->y, c->y ) <= ymax) {
       n = lg_setup_checked( lmesa, &s, a, b, c, w );
       if (n != ~0u) {
 	 if (n)
@@ -209,9 +253,9 @@ lg_emit_tri( lgContextPtr lmesa, uint32_t flags, const struct lg_vtx *a,
       p[0][0] = *a;
       p[0][1] = *b;
       p[0][2] = *c;
-      m = lg_clip_edge( p[1], p[0], 3, 0, -0.5f, -1.0f );
+      m = lg_clip_edge( p[1], p[0], 3, 0, xmin, -1.0f );
       m = lg_clip_edge( p[0], p[1], m, 0, xmax - pass * 0.0625f, 1.0f );
-      m = lg_clip_edge( p[1], p[0], m, 1, -0.5f, -1.0f );
+      m = lg_clip_edge( p[1], p[0], m, 1, ymin, -1.0f );
       m = lg_clip_edge( p[0], p[1], m, 1, ymax, 1.0f );
 
       for (i = 2, used = 0; ok && i < m; i++) {
@@ -228,6 +272,8 @@ lg_emit_tri( lgContextPtr lmesa, uint32_t flags, const struct lg_vtx *a,
 	 return;
       }
    }
+   if (LG_DEBUG & DEBUG_VERBOSE_FALLBACK)
+      fprintf( stderr, "laguna: triangle outside the kernel bounds dropped\n" );
 }
 
 /* Screen midpoint, texture coordinates perspective correct */
@@ -296,6 +342,8 @@ lg_draw_triangle( lgContextPtr lmesa, lgVertex *v0, lgVertex *v1,
    lg_convert( lmesa, v0, &a, h );
    lg_convert( lmesa, v1, &b, h );
    lg_convert( lmesa, v2, &c, h );
+   if (!(lmesa->setup.flags & LAGUNA_PRIM_GOURAUD))
+      lg_flat_specular( lmesa, &a, &b, &c );
 
    if (lmesa->setup.flags & LAGUNA_PRIM_TEXTURE)
       lg_tri_textured( lmesa, &a, &b, &c, 0 );
@@ -320,7 +368,109 @@ lg_offset_vertex( lgVertex *dst, const lgVertex *src, GLfloat dx,
    dst->v.y += dy;
 }
 
-/* Points and lines are drawn as quads, the engine line mode is not used */
+/* Liang-Barsky against the box of pixel centers, attributes interpolated */
+static GLboolean
+lg_clip_line( struct lg_vtx *a, struct lg_vtx *b, float xmin, float xmax,
+	      float ymin, float ymax )
+{
+   const struct lg_vtx a0 = *a, b0 = *b;
+   const float dx = b0.x - a0.x, dy = b0.y - a0.y;
+   const float p[4] = { -dx, dx, -dy, dy };
+   const float q[4] = { a0.x - xmin, xmax - a0.x, a0.y - ymin, ymax - a0.y };
+   float t0 = 0.0f, t1 = 1.0f;
+   int i;
+
+   for (i = 0; i < 4; i++) {
+      float t;
+
+      if (p[i] == 0.0f) {
+	 if (q[i] < 0.0f)
+	    return GL_FALSE;
+	 continue;
+      }
+      t = q[i] / p[i];
+      if (p[i] < 0.0f)
+	 t0 = MAX2( t0, t );
+      else
+	 t1 = MIN2( t1, t );
+      if (t0 > t1)
+	 return GL_FALSE;
+   }
+   if (t0 > 0.0f)
+      lg_lerp( a, &a0, &b0, t0 );
+   if (t1 < 1.0f)
+      lg_lerp( b, &a0, &b0, t1 );
+   return GL_TRUE;
+}
+
+/*
+ * One pixel wide line clipped to the scissor rectangle, ends in its outer
+ * half pixel moved onto the edge pixel centers; the kernel bounds every
+ * step position inside the render target, the box shrinks by 1/16 if
+ * fixed point stepping overshoots.
+ */
+static void
+lg_emit_line( lgContextPtr lmesa, uint32_t flags, const struct lg_vtx *a,
+	      const struct lg_vtx *b )
+{
+   const struct lg_renderbuffer *rb = lmesa->draw_rb;
+   const int maxx = rb->base.Base.Width - 1;
+   struct lg_setup s = lmesa->setup;
+   GLuint w[LG_LINE_MAX_DWORDS], n;
+   GLint x0, x1, y0, y1;
+   int pass;
+
+   if (!lg_clip_rect( lmesa, &x0, &x1, &y0, &y1 ))
+      return;
+
+   s.flags = flags;
+   for (pass = 0; pass < 2; pass++) {
+      const float in = pass * 0.0625f;
+      struct lg_vtx p = *a, q = *b;
+
+      if (!lg_clip_line( &p, &q, x0 - 0.5f, x1 - 0.5f, y0 - 0.5f, y1 - 0.5f ))
+	 return;
+      p.x = CLAMP( p.x, x0 + in, x1 - 1 - in );
+      q.x = CLAMP( q.x, x0 + in, x1 - 1 - in );
+      p.y = CLAMP( p.y, y0 + in, y1 - 1 - in );
+      q.y = CLAMP( q.y, y0 + in, y1 - 1 - in );
+      n = lg_setup_line( &s, &p, &q, w );
+      if (!n)
+	 return;
+      if (lg_setup_check_line( w, rb->base.Base.Height, maxx )) {
+	 memcpy( lgAllocVerts( lmesa, n ), w, n * 4 );
+	 return;
+      }
+   }
+   if (LG_DEBUG & DEBUG_VERBOSE_FALLBACK)
+      fprintf( stderr, "laguna: line outside the kernel bounds dropped\n" );
+}
+
+static void
+lg_line_textured( lgContextPtr lmesa, const struct lg_vtx *a,
+		  const struct lg_vtx *b, int depth )
+{
+   const float wmin = MIN2( a->rhw, b->rhw ), wmax = MAX2( a->rhw, b->rhw );
+   uint32_t flags = lmesa->setup.flags;
+
+   if (!lmesa->tex_persp || !(wmin > 0.0f) || wmax <= wmin * LG_LINEAR_RATIO) {
+      flags &= ~LAGUNA_PRIM_PERSPECTIVE;
+   } else if (wmax > wmin * LG_MAX_W_RATIO && depth < LG_MAX_SUBDIV) {
+      struct lg_vtx m;
+
+      lg_mid( &m, a, b );
+      lg_line_textured( lmesa, a, &m, depth + 1 );
+      lg_line_textured( lmesa, &m, b, depth + 1 );
+      return;
+   } else {
+      flags |= LAGUNA_PRIM_PERSPECTIVE;
+   }
+   lg_emit_line( lmesa, flags, a, b );
+}
+
+/* Points of one pixel and lines of one pixel width are engine primitives,
+ * larger ones quads
+ */
 static void
 lg_draw_point( lgContextPtr lmesa, lgVertex *tmp )
 {
@@ -328,6 +478,35 @@ lg_draw_point( lgContextPtr lmesa, lgVertex *tmp )
 				  lmesa->glCtx.Const.MinPointSize,
 				  lmesa->glCtx.Const.MaxPointSize);
    lgVertex q[4];
+
+   if (sz < 0.75f) {
+      const struct lg_renderbuffer *rb = lmesa->draw_rb;
+      struct lg_vtx v;
+      GLuint w[LG_POINT_MAX_DWORDS], n;
+      GLint x0, x1, y0, y1, px, py;
+
+      if (!lg_clip_rect( lmesa, &x0, &x1, &y0, &y1 ))
+	 return;
+      /* No derivatives: the base level */
+      if (lmesa->tex_lod)
+	 lgSelectTexLevel( lmesa, 0.0f );
+      lg_convert( lmesa, tmp, &v, rb->base.Base.Height );
+      /* Window x on a pixel border belongs to the right pixel as in GL */
+      v.x += 1.0f / 65536.0f;
+      n = lg_setup_point( &lmesa->setup, &v, w );
+      px = (int32_t) w[1] >> 16;
+      py = (int32_t) w[2] >> 16;
+      if (px < x0 || px >= x1 || py < y0 || py >= y1)
+	 return;
+      /* A rounding engine could step past the last column or row:
+       * those points are drawn as quads
+       */
+      if (lg_setup_check_point( w, rb->base.Base.Height,
+				rb->base.Base.Width - 1 )) {
+	 memcpy( lgAllocVerts( lmesa, n ), w, n * 4 );
+	 return;
+      }
+   }
 
    lg_offset_vertex( &q[0], tmp, -sz, -sz );
    lg_offset_vertex( &q[1], tmp, sz, -sz );
@@ -345,6 +524,32 @@ lg_draw_line( lgContextPtr lmesa, lgVertex *v0, lgVertex *v1 )
    GLfloat dx = v0->v.x - v1->v.x, dy = v0->v.y - v1->v.y;
    GLfloat ix = width * 0.5f, iy = 0;
    lgVertex q[4];
+
+   if (width < 1.5f) {
+      const GLfloat h = lmesa->draw_rb->base.Base.Height;
+      struct lg_vtx a, b;
+
+      /* GL 1.2 3.4.1 lambda along the line */
+      if (lmesa->tex_lod && lmesa->has_tex) {
+	 const struct lg_tex_level *base = &lmesa->CurrentTexObj->levels[0];
+	 const GLfloat len = MAX2( fabsf( dx ), fabsf( dy ) );
+	 const GLfloat du = (v0->v.s - v1->v.s) * base->width;
+	 const GLfloat dv = (v0->v.t - v1->v.t) * base->height;
+
+	 if (len > 0.0f)
+	    lgSelectTexLevel( lmesa, 0.5f * log2f( (du * du + dv * dv) /
+						   (len * len) ) );
+      }
+      lg_convert( lmesa, v0, &a, h );
+      lg_convert( lmesa, v1, &b, h );
+      if (!(lmesa->setup.flags & LAGUNA_PRIM_GOURAUD))
+	 lg_flat_specular( lmesa, &a, &b, NULL );
+      if (lmesa->setup.flags & LAGUNA_PRIM_TEXTURE)
+	 lg_line_textured( lmesa, &a, &b, 0 );
+      else
+	 lg_emit_line( lmesa, lmesa->setup.flags, &a, &b );
+      return;
+   }
 
    if (dx * dx > dy * dy) {
       iy = ix;
@@ -865,7 +1070,7 @@ static const GLenum reduced_prim[GL_POLYGON+1] = {
    GL_TRIANGLES
 };
 
-/* All primitives become triangles, nothing to switch in the hardware */
+/* Every primitive packet carries its type, nothing to switch in the hardware */
 void lgRasterPrimitive( struct gl_context *ctx, GLenum prim )
 {
    LG_CONTEXT( ctx )->raster_primitive = prim;
@@ -917,8 +1122,7 @@ static const char * const fallbackStrings[] = {
    "Fog",
    "Stencil",
    "rasterization fallback option",
-   "Depth test GL_NEVER",
-   "Scissor rectangle"
+   "Depth test GL_NEVER"
 };
 
 static const char *getFallbackString( GLuint bit )

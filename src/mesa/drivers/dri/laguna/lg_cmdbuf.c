@@ -53,6 +53,7 @@ lg_cmdbuf_reset(struct lg_cmdbuf *cb)
    cb->used = 0;
    cb->nr_bos = 0;
    cb->bo_size = 0;
+   cb->gtt_size = 0;
 }
 
 void
@@ -122,7 +123,10 @@ lg_cmdbuf_add_bo(struct lg_cmdbuf *cb, struct lg_bo *bo, uint32_t flags)
    cb->bo_list[i].handle = bo->handle;
    cb->bo_list[i].flags = flags;
    cb->nr_bos++;
-   cb->bo_size += bo->size;
+   if (bo->gtt)
+      cb->gtt_size += bo->size;
+   else
+      cb->bo_size += bo->size;
    return i;
 }
 
@@ -137,16 +141,16 @@ lg_cmdbuf_references(const struct lg_cmdbuf *cb, const struct lg_bo *bo)
    return false;
 }
 
-/* Size the given buffers would add to the batch. */
+/* Video or AGP memory the given buffers would add to the batch. */
 uint64_t
 lg_cmdbuf_extra_size(const struct lg_cmdbuf *cb,
-                      struct lg_bo *const *bos, unsigned n)
+                      struct lg_bo *const *bos, unsigned n, bool gtt)
 {
    uint64_t size = 0;
    unsigned i, j;
 
    for (i = 0; i < n; i++) {
-      if (!bos[i] || lg_cmdbuf_references(cb, bos[i]))
+      if (!bos[i] || bos[i]->gtt != gtt || lg_cmdbuf_references(cb, bos[i]))
          continue;
       for (j = 0; j < i; j++)
          if (bos[j] == bos[i])

@@ -35,6 +35,16 @@
                   DRI_CONF_ENUM(2, "Prefer 16 bits per texel") \
                   DRI_CONF_ENUM(3, "Force 16 bits per texel"))
 
+#define DRI_CONF_TEXTURE_HEAPS_ALL      0
+#define DRI_CONF_TEXTURE_HEAPS_CARD     1
+#define DRI_CONF_TEXTURE_HEAPS_GART     2
+#define DRI_CONF_TEXTURE_HEAPS(def) \
+   DRI_CONF_OPT_E(texture_heaps, def, 0, 2, \
+                  "Used types of texture memory", \
+                  DRI_CONF_ENUM(0, "Video and AGP memory, video memory first") \
+                  DRI_CONF_ENUM(1, "Only video memory") \
+                  DRI_CONF_ENUM(2, "Only AGP memory, if available"))
+
 #define DRI_CONF_NO_RAST(def) \
    DRI_CONF_OPT_B(no_rast, def, "Disable 3D acceleration")
 
@@ -49,7 +59,6 @@
 #define LG_FALLBACK_STENCIL		0x100
 #define LG_FALLBACK_DISABLE		0x200
 #define LG_FALLBACK_DEPTH_NEVER		0x400
-#define LG_FALLBACK_SCISSOR		0x800
 
 #define LG_UPLOAD_CONTEXT		0x1	/* render target, depth buffer */
 #define LG_UPLOAD_STATE			0x2	/* render control, fog, dither */
@@ -87,6 +96,8 @@ typedef struct lg_screen_private {
    unsigned rev;
    uint64_t vram_size;		/* video memory for buffer objects */
    uint64_t vram_avail;		/* of it left beside the scanout reservation */
+   uint64_t gtt_size;		/* AGP memory for textures, 0 without */
+   int64_t vram_tex;		/* bytes of video memory textures */
    unsigned pitch;		/* global tiled pitch at screen creation */
 
    __DRIscreen *sPriv;
@@ -117,6 +128,8 @@ typedef struct lg_texture_object {
    GLint firstLevel;
    GLuint control;		/* LAGUNA_TEX_FORMAT_* | CLAMP | BILINEAR */
    GLboolean repeat_s, repeat_t;	/* the padding repeats the image */
+   GLboolean gtt;		/* bo in AGP memory, levels linear */
+   GLuint vram_bytes;		/* of bo counted in vram_tex */
    GLboolean fallback;		/* sampler state not expressible */
    GLboolean dirty;		/* system images changed */
 } lgTextureObject, *lgTextureObjectPtr;
@@ -184,11 +197,15 @@ struct lg_context {
    GLfloat tex_lod_thresh;	/* lambda above it minifies */
    GLuint tex_min_filter, tex_mag_filter;	/* LAGUNA_TEX_BILINEAR or 0 */
 
+   /* Scissor rectangle in buffer rows top to bottom, x0 <= x < x1 */
+   GLint clip_x0, clip_x1, clip_y0, clip_y1;
+
    struct lg_renderbuffer *draw_rb;
    struct lg_renderbuffer *depth_rb;
    GLboolean ctx_depth;		/* the last context packet bound depth */
    GLboolean front_buffer_dirty;
    int texture_depth;
+   int texture_heaps;
 
    /* Hardware primitive packets of the next LAGUNA_PKT_PRIM */
    GLuint *vb;

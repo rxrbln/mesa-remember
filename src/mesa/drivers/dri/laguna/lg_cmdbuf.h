@@ -48,6 +48,7 @@ struct lg_cmdbuf {
    unsigned nr_bos;
    unsigned max_bos;
    uint64_t bo_size;		/* video memory referenced by the batch */
+   uint64_t gtt_size;		/* AGP memory referenced by the batch */
 };
 
 void lg_cmdbuf_init(struct lg_cmdbuf *cb);
@@ -59,7 +60,8 @@ int lg_cmdbuf_add_bo(struct lg_cmdbuf *cb, struct lg_bo *bo,
 bool lg_cmdbuf_references(const struct lg_cmdbuf *cb,
                            const struct lg_bo *bo);
 uint64_t lg_cmdbuf_extra_size(const struct lg_cmdbuf *cb,
-                               struct lg_bo *const *bos, unsigned n);
+                               struct lg_bo *const *bos, unsigned n,
+                               bool gtt);
 int lg_cmdbuf_submit(struct lg_cmdbuf *cb, int fd);
 
 #endif

@@ -50,6 +50,9 @@ struct lg_setup {
 
 /* Words of the largest triangle: header and 11 + 6 + 3 + 12 + 3 + 10 */
 #define LG_TRI_MAX_DWORDS	46
+/* Line: header and 8 + 3 + 2 + 6 + 3 + 10, point: header and 5 + 1 + 2 + 3 + 10 */
+#define LG_LINE_MAX_DWORDS	33
+#define LG_POINT_MAX_DWORDS	22
 
 /**
  * Setup words of one triangle including the header, 0 when it covers no
@@ -60,9 +63,23 @@ unsigned lg_setup_triangle(const struct lg_setup *s, const struct lg_vtx *va,
                            uint32_t *out);
 
 /**
- * The kernel's bounds check of a triangle packet (laguna_submit.c
- * lg_check_tri): rows below height, pixels 0..maxx.
+ * Setup words of one line from va to vb including the header, 0 for a zero
+ * length; flat shading takes the colours of vb.
+ */
+unsigned lg_setup_line(const struct lg_setup *s, const struct lg_vtx *va,
+                       const struct lg_vtx *vb, uint32_t *out);
+
+/** Setup words of a one pixel point including the header */
+unsigned lg_setup_point(const struct lg_setup *s, const struct lg_vtx *v,
+                        uint32_t *out);
+
+/**
+ * The kernel's bounds checks of primitive packets (laguna_submit.c
+ * lg_check_tri, lg_check_line, lg_check_point): rows below height, pixels
+ * 0..maxx.
  */
 int lg_setup_check(const uint32_t *pkt, unsigned height, int maxx);
+int lg_setup_check_line(const uint32_t *pkt, unsigned height, int maxx);
+int lg_setup_check_point(const uint32_t *pkt, unsigned height, int maxx);
 
 #endif

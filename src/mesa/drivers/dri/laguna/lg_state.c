@@ -42,16 +42,18 @@ void lgCalcViewport( struct gl_context *ctx )
    _math_matrix_viewport(&lmesa->ViewportMatrix, scale, translate, 1.0);
 }
 
-/* The engine clips to the render target only, a smaller scissor
- * rectangle needs the software rasterizer
+/* The engine clips to the render target only, primitives are clipped to
+ * the scissor rectangle on the CPU
  */
 static void lgUpdateClipping( struct gl_context *ctx )
 {
+   lgContextPtr lmesa = LG_CONTEXT(ctx);
    const struct gl_framebuffer *fb = ctx->DrawBuffer;
 
-   FALLBACK( ctx, LG_FALLBACK_SCISSOR, ctx->Scissor.EnableFlags &&
-	     (fb->_Xmin > 0 || fb->_Ymin > 0 ||
-	      fb->_Xmax < (GLint) fb->Width || fb->_Ymax < (GLint) fb->Height) );
+   lmesa->clip_x0 = fb->_Xmin;
+   lmesa->clip_x1 = fb->_Xmax;
+   lmesa->clip_y0 = (GLint) fb->Height - fb->_Ymax;
+   lmesa->clip_y1 = (GLint) fb->Height - fb->_Ymin;
 }
 
 /* Render target limits of the kernel interface */
@@ -105,6 +107,12 @@ void lgUpdateDrawBuffer( struct gl_context *ctx )
 	  drb->base.Base.Height < rb->base.Base.Height)
 	 fallback = GL_TRUE;
    }
+
+   /* Colour and depth buffer of every batch together in video memory */
+   if (rb && !fallback &&
+       rb->bo->size + (drb && drb->bo ? drb->bo->size : 0) >
+       lmesa->lgScreen->vram_avail)
+      fallback = GL_TRUE;
 
    if (fallback) {
       rb = NULL;

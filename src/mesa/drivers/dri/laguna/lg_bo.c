@@ -85,6 +85,7 @@ lg_bo_create(struct lg_bo_manager *bom, uint64_t size, uint32_t domain)
    bo->refcount = 1;
    bo->handle = req.handle;
    bo->size = size;
+   bo->gtt = domain & LAGUNA_GEM_DOMAIN_GTT;
    return bo;
 }
 
