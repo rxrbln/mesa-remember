@@ -14,6 +14,8 @@
  * leaving it are drawn by swrast as well.  The decisions are re-made on
  * every validation, so a fallback ends as soon as its state does.
  */
+#include <stdlib.h>
+
 #include "main/glheader.h"
 #include "main/context.h"
 #include "main/macros.h"
@@ -497,7 +499,8 @@ void tridentUpdateHwState(struct gl_context *ctx)
 
 	/* the vendor's vertex setup path: single pass, no constant alpha, no
 	 * texture key, filtering or mipmaps (no LOD word) */
-	tmesa->vtx_ok = !tmesa->two_pass && !tmesa->pass_specular &&
+	tmesa->vtx_ok = !getenv("TRIDENT_NO_VTX") &&
+			!tmesa->two_pass && !tmesa->pass_specular &&
 			!tmesa->pass_fog && !tmesa->const_alpha &&
 			!(tex && (tmesa->tex_keyed ||
 				  (tmesa->ctx_flags & (TRIDENT_CTX_BILINEAR |
