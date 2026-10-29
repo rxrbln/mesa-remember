@@ -45,7 +45,7 @@ lgBindTexLevel( lgContextPtr lmesa, GLuint i, GLuint filter )
    const struct lg_tex_level *l = &t->levels[i];
 
    lmesa->tex_cur = i;
-   lmesa->tex_offset = l->offset;
+   lmesa->tex_offset = t->origin + l->offset;
    lmesa->tex_control = (t->control & ~LAGUNA_TEX_BILINEAR) | filter |
 			(l->wcode << LAGUNA_TEX_WIDTH_SHIFT) |
 			(l->hcode << LAGUNA_TEX_HEIGHT_SHIFT);

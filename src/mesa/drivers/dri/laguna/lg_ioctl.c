@@ -201,6 +201,8 @@ lgEmitHwState( lgContextPtr lmesa, unsigned ndw )
       t->offset = lmesa->tex_offset;
       t->control = lmesa->tex_control;
       t->pad = 0;
+      if (lmesa->CurrentTexObj)
+	 lmesa->CurrentTexObj->used_frame = lmesa->frame + 1;
    }
 
    lmesa->dirty = 0;
@@ -273,8 +275,10 @@ lgFlushFrame( lgContextPtr lmesa )
       lmesa->frame++;
    }
 
-   if (prev)
+   if (prev) {
       lg_bo_wait(prev, 0);
+      lgTexHeapFrame(&lmesa->lgScreen->texheap);
+   }
 }
 
 /**

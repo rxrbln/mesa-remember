@@ -1,8 +1,9 @@
 /*
  * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * Texture memory of the CL-GD5465 DRI2 driver: in video memory the levels
- * are tiled rectangles at the global pitch, packed on shelves in a buffer
- * object; in AGP memory they follow each other linear with packed rows.
+ * are tiled rectangles at the global pitch, packed into one box per texture
+ * in the shared pages of the texture heap (lg_texheap.c); in AGP or PCI pool
+ * memory they follow each other linear with packed rows.
  * After the s3v driver by Max Lingua <sunmax@libero.it>.
  */
 
@@ -60,8 +61,9 @@ lgStoredFormat( const lgContextPtr lmesa, mesa_format format, GLuint variant )
 {
    switch (variant) {
    case LG_TEX_INVLUM:
-      return lmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_FORCE_16 ?
-	     MESA_FORMAT_B4G4R4A4_UNORM : MESA_FORMAT_B8G8R8A8_UNORM;
+      /* 16 alpha levels unless 32 bit textures are preferred */
+      return lmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_32 ?
+	     MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
    case LG_TEX_COLORKEY:
       /* The 4444 key is not expanded like the others by the vendor */
       return format == MESA_FORMAT_B8G8R8A8_UNORM ? format :
@@ -288,48 +290,59 @@ lgGlobalPitch( lgContextPtr lmesa )
 }
 
 void
-lgTexReleaseBo( lgScreenPrivate *screen, lgTextureObjectPtr t )
+lgTexRelease( lgContextPtr lmesa, lgTextureObjectPtr t )
 {
-   p_atomic_add( &screen->vram_tex, -(int64_t) t->vram_bytes );
-   t->vram_bytes = 0;
+   lgTexHeapFree( lmesa, &t->rect );
    lg_bo_reference( &t->bo, NULL );
+   t->origin = 0;
 }
 
-/*
- * AGP memory for a texture of about size bytes: with both heaps when video
- * memory textures would not fit beside the buffers being drawn in what a
- * batch may reference.
+/* Video memory for texture pages beside the buffers being drawn, of what a
+ * batch may reference; unlimited with video memory only
  */
+static uint64_t
+lgTexVramBudget( lgContextPtr lmesa )
+{
+   lgScreenPrivate *screen = lmesa->lgScreen;
+   uint64_t budget = screen->vram_avail * LG_TEX_VRAM_PERCENT / 100;
+   uint64_t used = 0;
+
+   if (!screen->gtt_size || lmesa->texture_heaps == DRI_CONF_TEXTURE_HEAPS_CARD)
+      return UINT64_MAX;
+   if (lmesa->draw_rb && lmesa->draw_rb->bo)
+      used += lmesa->draw_rb->bo->size;
+   if (lmesa->depth_rb && lmesa->depth_rb->bo)
+      used += lmesa->depth_rb->bo->size;
+   return budget > used ? budget - used : 0;
+}
+
+/* AGP / pool memory for a new texture: forced, or the heap is used up */
 static GLboolean
 lgTexUseGTT( lgContextPtr lmesa, GLuint size )
 {
    lgScreenPrivate *screen = lmesa->lgScreen;
-   uint64_t budget = screen->vram_avail * LG_TEX_VRAM_PERCENT / 100;
-   uint64_t used = p_atomic_read( &screen->vram_tex ) + size;
 
    if (!screen->gtt_size || lmesa->texture_heaps == DRI_CONF_TEXTURE_HEAPS_CARD)
       return GL_FALSE;
    if (lmesa->texture_heaps == DRI_CONF_TEXTURE_HEAPS_GART)
       return GL_TRUE;
-
-   if (lmesa->draw_rb && lmesa->draw_rb->bo)
-      used += lmesa->draw_rb->bo->size;
-   if (lmesa->depth_rb && lmesa->depth_rb->bo)
-      used += lmesa->depth_rb->bo->size;
-   return used > budget;
+   return (uint64_t) p_atomic_read( &screen->vram_tex ) + size >
+	  lgTexVramBudget( lmesa );
 }
 
 /*
- * Level layout in one heap: tiled shelves at the global pitch in video
- * memory, linear in AGP memory.  Returns GL_FALSE if a level does not fit.
+ * Level layout in one heap: a box at the global pitch in video memory
+ * (offsets relative to the box), level 0 with the smaller levels in columns
+ * beside it or, too wide for that, rows of levels; linear in AGP / pool
+ * memory.  Returns GL_FALSE if a level does not fit.
  */
 static GLboolean
-lgLayoutLevels( lgTextureObjectPtr t, GLuint nr, GLuint bytes, GLuint pitch,
-		GLboolean gtt )
+lgLayoutBox( lgTextureObjectPtr t, GLuint nr, GLuint bytes, GLuint pitch,
+	     GLboolean gtt, GLboolean rows )
 {
    struct gl_texture_object *tObj = &t->base;
    const GLint first = tObj->Attrib.BaseLevel;
-   GLuint i, x = 0, y = 0, shelf = 0, linear = 0;
+   GLuint i, x = 0, y = 0, shelf = 0, linear = 0, box_w = 0, col = 0;
 
    for (i = 0; i < nr; i++) {
       const struct gl_texture_image *li = tObj->Image[0][first + i];
@@ -347,17 +360,42 @@ lgLayoutLevels( lgTextureObjectPtr t, GLuint nr, GLuint bytes, GLuint pitch,
 	 offset = ALIGN( linear, LG_TEX_LINEAR_ALIGN );
 	 linear = offset + row * (16u << hcode);
       } else {
+	 /* Level 0, then the smaller levels in columns beside it */
+	 const GLuint h = ALIGN( 16u << hcode, LG_TEX_Y_ALIGN );
+
 	 row = ALIGN( (16u << wcode) * bytes, LG_TEX_X_ALIGN );
-	 if (row > pitch)
-	    return GL_FALSE;
-	 if (x + row > pitch) {
-	    y += shelf;
-	    x = 0;
-	    shelf = 0;
+	 if (rows) {
+	    if (row > pitch)
+	       return GL_FALSE;
+	    if (x + row > pitch) {
+	       y += shelf;
+	       x = 0;
+	       shelf = 0;
+	    }
+	    offset = y * pitch + x;
+	    shelf = MAX2( shelf, h );
+	    x += row;
+	    box_w = MAX2( box_w, x );
+	 } else if (i == 0) {
+	    shelf = h;
+	    x = row;
+	    y = 0;
+	    offset = 0;
+	    col = 0;
+	 } else {
+	    if (y + h > shelf) {
+	       x += col;
+	       y = 0;
+	       col = 0;
+	    }
+	    offset = y * pitch + x;
+	    y += h;
+	    col = MAX2( col, row );
 	 }
-	 offset = y * pitch + x;
-	 shelf = MAX2( shelf, ALIGN( 16u << hcode, LG_TEX_Y_ALIGN ) );
-	 x += row;
+	 if (!rows)
+	    box_w = MAX2( box_w, x + (i ? col : 0) );
+	 if (box_w > pitch)
+	    return GL_FALSE;
       }
 
       if (l->offset != offset || l->wcode != wcode || l->hcode != hcode ||
@@ -371,27 +409,74 @@ lgLayoutLevels( lgTextureObjectPtr t, GLuint nr, GLuint bytes, GLuint pitch,
       l->height = li->Height;
    }
 
-   t->totalSize = gtt ? linear : (y + shelf) * pitch;
+   t->box_w = box_w;
+   t->box_h = rows ? y + shelf : shelf;
+   t->totalSize = gtt ? linear : t->box_h * pitch;
    return GL_TRUE;
 }
 
-/* Bytes of video memory a texture buffer takes: placed on 32 lines (the
- * pitch is a multiple of 128, not a power of two)
- */
-static uint64_t
-lgTexVramSize( GLuint size, GLuint pitch )
+static GLboolean
+lgLayoutLevels( lgTextureObjectPtr t, GLuint nr, GLuint bytes, GLuint pitch,
+		GLboolean gtt )
 {
-   const uint64_t block = 32 * (uint64_t) pitch;
+   return lgLayoutBox( t, nr, bytes, pitch, gtt, GL_FALSE ) ||
+	  (!gtt && lgLayoutBox( t, nr, bytes, pitch, gtt, GL_TRUE ));
+}
 
-   return DIV_ROUND_UP( (uint64_t) size, block ) * block;
+/* Queued or running rendering may still sample the texture */
+static GLboolean
+lgTexInUse( lgContextPtr lmesa, lgTextureObjectPtr t )
+{
+   return t->used_frame && t->used_frame + 1 > lmesa->frame &&
+	  (lg_cmdbuf_references( &lmesa->cmdbuf, t->bo ) || lg_bo_busy( t->bo ));
+}
+
+/* The texture's storage of the heap and size, renewed if it does not fit */
+static GLboolean
+lgTexStorage( lgContextPtr lmesa, lgTextureObjectPtr t, GLboolean gtt,
+	      GLuint pitch, GLboolean *renewed )
+{
+   lgScreenPrivate *screen = lmesa->lgScreen;
+   const GLboolean fits = t->bo && t->gtt == gtt &&
+      (gtt ? t->bo->size >= t->totalSize :
+       t->rect.page && t->rect.page->pitch == pitch &&
+       t->box_w <= t->rect.w &&
+       t->box_h <= t->rect.page->shelves[t->rect.shelf].h);
+   struct lg_tex_rect rect;
+   struct lg_bo *bo;
+
+   *renewed = GL_FALSE;
+   if (fits && (!t->dirty || !lgTexInUse( lmesa, t )))
+      return GL_TRUE;
+
+   if (gtt) {
+      bo = lg_bo_create( &screen->bom, ALIGN( t->totalSize, 4096 ),
+			 LAGUNA_GEM_DOMAIN_GTT );
+      if (!bo)
+	 return GL_FALSE;
+      lgTexRelease( lmesa, t );
+      t->bo = bo;
+   } else {
+      if (!lgTexHeapAlloc( lmesa, pitch, t->box_w, t->box_h,
+			   lgTexVramBudget( lmesa ), &rect ))
+	 return GL_FALSE;
+      lgTexRelease( lmesa, t );
+      t->rect = rect;
+      lg_bo_reference( &t->bo, rect.page->bo );
+      t->origin = lgTexRectOffset( &rect );
+   }
+   t->gtt = gtt;
+   t->dirty = GL_TRUE;
+   *renewed = GL_TRUE;
+   return GL_TRUE;
 }
 
 /**
- * Lay out the levels the filter samples and make sure the buffer object
- * holds them.  A buffer object still in use by the GPU is replaced instead
- * of waiting for it; the heap is chosen whenever a new buffer is needed,
- * AGP memory also takes levels wider than the pitch.  Returns GL_FALSE if
- * the texture needs software.
+ * Lay out the levels the filter samples and make sure the storage holds
+ * them.  Storage still in use by the GPU is replaced instead of waiting for
+ * it; AGP / pool memory takes levels wider than the pitch and textures the
+ * video memory heap has no room for.  Returns GL_FALSE if the texture needs
+ * software.
  */
 GLboolean
 lgSetupTexture( lgContextPtr lmesa, lgTextureObjectPtr t,
@@ -451,7 +536,9 @@ lgSetupTexture( lgContextPtr lmesa, lgTextureObjectPtr t,
        (t->bo && !t->gtt && t->pitch != pitch))
       t->dirty = GL_TRUE;
 
-   /* Keep the heap of a buffer that holds the layout */
+   /* Keep the heap of the current storage; video memory layouts wider
+    * than the pitch or a full heap go to AGP / pool memory
+    */
    gtt = t->bo ? t->gtt : lgTexUseGTT( lmesa, linear );
    if (!lgLayoutLevels( t, nr, bytes, pitch, gtt )) {
       if (gtt || !gtt_ok)
@@ -460,13 +547,11 @@ lgSetupTexture( lgContextPtr lmesa, lgTextureObjectPtr t,
       if (!lgLayoutLevels( t, nr, bytes, pitch, gtt ))
 	 return GL_FALSE;
    }
-   if (t->bo && t->bo->size < t->totalSize) {
-      const GLboolean want = lgTexUseGTT( lmesa, linear ) && gtt_ok;
-
-      if (want != gtt && lgLayoutLevels( t, nr, bytes, pitch, want ))
-	 gtt = want;
-      else
-	 lgLayoutLevels( t, nr, bytes, pitch, gtt );
+   if (!lgTexStorage( lmesa, t, gtt, pitch, &renew )) {
+      if (gtt || !gtt_ok || !lgLayoutLevels( t, nr, bytes, pitch, GL_TRUE ) ||
+	  !lgTexStorage( lmesa, t, GL_TRUE, pitch, &renew ))
+	 return GL_FALSE;
+      gtt = GL_TRUE;
    }
 
    t->firstLevel = first;
@@ -475,48 +560,28 @@ lgSetupTexture( lgContextPtr lmesa, lgTextureObjectPtr t,
    t->control = (t->control & (LAGUNA_TEX_CLAMP_U | LAGUNA_TEX_CLAMP_V |
 			       LAGUNA_TEX_BILINEAR)) | fmt;
 
-   renew = !t->bo || t->gtt != gtt || t->bo->size < t->totalSize;
-   if (!renew && !t->dirty)
+   if (!t->dirty)
       return GL_TRUE;
-
-   if ( renew || lg_cmdbuf_references( &lmesa->cmdbuf, t->bo ) ||
-	lg_bo_busy( t->bo ) ) {
-      const uint64_t size = gtt ? ALIGN( t->totalSize, 4096 ) :
-	 lgTexVramSize( t->totalSize, pitch );
-      struct lg_bo *bo = lg_bo_create( &screen->bom, size, gtt ?
-				       LAGUNA_GEM_DOMAIN_GTT :
-				       LAGUNA_GEM_DOMAIN_VRAM |
-				       LAGUNA_GEM_CREATE_ALIGN32 );
-      if ( !bo )
-	 return GL_FALSE;
-
-      lgTexReleaseBo( screen, t );
-      t->bo = bo;
-      t->gtt = gtt;
-      t->dirty = GL_TRUE;
-      if (!gtt) {
-	 t->vram_bytes = size;
-	 p_atomic_add( &screen->vram_tex, (int64_t) size );
-      }
-   }
 
    map = lg_bo_map( t->bo );
    if ( !map )
       return GL_FALSE;
 
    if (LG_DEBUG & DEBUG_VERBOSE_TEXTURE)
-      fprintf(stderr, "%s: %ux%u, %u levels, %u bytes %s\n",
-	      __func__, img->Width, img->Height, nr, t->totalSize,
-	      gtt ? "in AGP memory" : "in video memory");
+      fprintf(stderr, "%s: %ux%u, %u levels, %ux%u %s%s\n",
+	      __func__, img->Width, img->Height, nr,
+	      gtt ? t->totalSize : t->box_w, gtt ? 1 : t->box_h,
+	      gtt ? "bytes linear" : "box in a video memory page",
+	      renew ? ", new storage" : "");
 
    t->validLevels = 0;
    for (i = 0; i < nr; i++) {
       const struct lg_tex_level *l = &t->levels[i];
 
       row_pitch = gtt ? (16u << l->wcode) * bytes : pitch;
-      if (!lgUploadLevel( lmesa, tObj->Image[0][first + i], map + l->offset,
-			  row_pitch, l, t->repeat_s, t->repeat_t, variant,
-			  stored ))
+      if (!lgUploadLevel( lmesa, tObj->Image[0][first + i],
+			  map + t->origin + l->offset, row_pitch, l,
+			  t->repeat_s, t->repeat_t, variant, stored ))
 	 return GL_FALSE;
    }
    t->validLevels = nr;

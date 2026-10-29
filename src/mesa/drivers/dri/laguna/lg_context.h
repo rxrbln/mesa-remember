@@ -22,6 +22,7 @@
 #include "lg_bo.h"
 #include "lg_cmdbuf.h"
 #include "lg_setup.h"
+#include "lg_texheap.h"
 
 #define DRI_CONF_TEXTURE_DEPTH_FB       0
 #define DRI_CONF_TEXTURE_DEPTH_32       1
@@ -115,7 +116,8 @@ typedef struct lg_screen_private {
    uint64_t vram_size;		/* video memory for buffer objects */
    uint64_t vram_avail;		/* of it left beside the scanout reservation */
    uint64_t gtt_size;		/* AGP memory for textures, 0 without */
-   int64_t vram_tex;		/* bytes of video memory textures */
+   int64_t vram_tex;		/* bytes of video memory texture pages */
+   struct lg_tex_heap texheap;
    unsigned pitch;		/* global tiled pitch at screen creation */
 
    __DRIscreen *sPriv;
@@ -128,7 +130,7 @@ typedef struct lg_screen_private {
  * texture buffer object, at least 16 texels wide and high.
  */
 struct lg_tex_level {
-   GLuint offset;		/* bytes into the buffer object */
+   GLuint offset;		/* bytes into the layout (origin) */
    GLuint wcode, hcode;		/* log2(stored size) - 4 */
    GLuint width, height;	/* of the image, for the coordinates */
 };
@@ -136,7 +138,11 @@ struct lg_tex_level {
 typedef struct lg_texture_object {
    struct gl_texture_object base;
 
-   struct lg_bo *bo;
+   struct lg_bo *bo;		/* own (AGP / pool) or the heap page's */
+   struct lg_tex_rect rect;	/* video memory: in a heap page */
+   GLuint origin;		/* byte offset of the layout in bo */
+   GLuint box_w, box_h;		/* video memory layout: bytes, lines */
+   GLuint used_frame;		/* context frame + 1 of the last batch using it */
    struct lg_tex_level *levels;
    GLuint allocLevels;		/* entries of levels */
    GLuint numLevels;		/* sampled by the filter */
@@ -146,8 +152,7 @@ typedef struct lg_texture_object {
    GLint firstLevel;
    GLuint control;		/* LAGUNA_TEX_FORMAT_* | CLAMP | BILINEAR */
    GLboolean repeat_s, repeat_t;	/* the padding repeats the image */
-   GLboolean gtt;		/* bo in AGP memory, levels linear */
-   GLuint vram_bytes;		/* of bo counted in vram_tex */
+   GLboolean gtt;		/* bo in AGP / pool memory, levels linear */
    GLboolean fallback;		/* sampler state not expressible */
    GLboolean dirty;		/* system images changed */
    GLuint variant;		/* LG_TEX_* of the stored contents */

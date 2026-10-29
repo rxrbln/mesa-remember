@@ -152,7 +152,7 @@ lgDestroyTexObj( lgContextPtr lmesa, lgTextureObjectPtr t )
 
    /* Pending submissions hold their own reference */
    if (lmesa)
-      lgTexReleaseBo( lmesa->lgScreen, t );
+      lgTexRelease( lmesa, t );
    else
       lg_bo_reference( &t->bo, NULL );
    free( t->levels );

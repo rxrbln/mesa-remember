@@ -19,7 +19,7 @@ void lgInitTextureFuncs( struct dd_function_table *functions );
 void lgSetTexSampler( lgTextureObjectPtr t,
 		       const struct gl_sampler_object *samp );
 void lgDestroyTexObj( lgContextPtr lmesa, lgTextureObjectPtr t );
-void lgTexReleaseBo( lgScreenPrivate *screen, lgTextureObjectPtr t );
+void lgTexRelease( lgContextPtr lmesa, lgTextureObjectPtr t );
 GLuint lgTexFormatBits( mesa_format format );
 GLboolean lgSetupTexture( lgContextPtr lmesa, lgTextureObjectPtr t,
 			   const struct gl_sampler_object *samp, GLuint variant );

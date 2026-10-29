@@ -21,6 +21,7 @@
 #include "main/renderbuffer.h"
 #include "main/version.h"
 #include "main/vtxfmt.h"
+#include "util/u_atomic.h"
 #include "util/u_memory.h"
 #include "util/debug.h"
 #include "util/driconf.h"
@@ -226,6 +227,7 @@ lgDestroyScreen( __DRIscreen *sPriv )
    if (!lgScreen)
       return;
 
+   lgTexHeapFini( &lgScreen->texheap );
    lg_bo_manager_fini( &lgScreen->bom );
    driDestroyOptionInfo( &lgScreen->optionCache );
 
@@ -274,6 +276,7 @@ lgInitScreen( __DRIscreen *sPriv )
 
    if (!lg_bo_manager_init( &lgScreen->bom, sPriv->fd ))
       goto fail;
+   lgTexHeapInit( &lgScreen->texheap );
 
    driParseOptionInfo( &lgScreen->optionCache, lg_driconf,
 		       ARRAY_SIZE(lg_driconf) );
@@ -433,6 +436,7 @@ lgCreateContext( gl_api api,
    _mesa_initialize_dispatch_tables( ctx );
    _mesa_initialize_vbo_vtxfmt( ctx );
 
+   p_atomic_inc( &lgScreen->texheap.contexts );
    *error = __DRI_CTX_ERROR_SUCCESS;
    return GL_TRUE;
 
@@ -466,6 +470,7 @@ lgDestroyContext( __DRIcontext *driContextPriv )
    ctx = &lmesa->glCtx;
 
    lgFlushCmdBuf( lmesa );
+   p_atomic_dec( &lmesa->lgScreen->texheap.contexts );
 
    _mesa_meta_free( ctx );
 

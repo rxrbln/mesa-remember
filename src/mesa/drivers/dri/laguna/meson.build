@@ -38,6 +38,8 @@ files_laguna = files(
   'lg_swap.h',
   'lg_tex.c',
   'lg_tex.h',
+  'lg_texheap.c',
+  'lg_texheap.h',
   'lg_texmem.c',
   'lg_texstate.c',
   'lg_tris.c',
