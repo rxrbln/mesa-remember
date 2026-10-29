@@ -464,7 +464,7 @@ tridentUpdateTextureState(struct gl_context *ctx)
 	if (levels > 1)
 		flags |= TRIDENT_CTX_MIPMAP;
 	if (min != GL_NEAREST && min != GL_NEAREST_MIPMAP_NEAREST)
-		flags |= TRIDENT_CTX_BILINEAR;
+		if (!getenv("TRIDENT_EXP_NEAREST")) flags |= TRIDENT_CTX_BILINEAR;
 	if (clamp)
 		flags |= TRIDENT_CTX_CLAMP;
 	return flags;

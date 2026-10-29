@@ -496,16 +496,30 @@ void tridentUpdateHwState(struct gl_context *ctx)
 		const GLboolean passes = tex && (fog || spec) &&
 			!fragment && !tmesa->tex_keyed && !tmesa->two_pass;
 
-		tmesa->untex_fog = !tex && fog;
-		tmesa->add_specular = !tex && spec;
-		tmesa->pass_fog = passes && fog;
-		tmesa->pass_specular = passes && spec;
-		if (fog)
-			tmesa->ctx_flags |= TRIDENT_CTX_FOG;
 		tmesa->fog_color =
 			(GLuint)_mesa_lroundevenf(CLAMP(ctx->Fog.Color[0], 0.0f, 1.0f) * 255.0f) << 16 |
 			(GLuint)_mesa_lroundevenf(CLAMP(ctx->Fog.Color[1], 0.0f, 1.0f) * 255.0f) << 8 |
 			(GLuint)_mesa_lroundevenf(CLAMP(ctx->Fog.Color[2], 0.0f, 1.0f) * 255.0f);
+		/* the kernel packs the fog colour by truncation like the vendor:
+		 * black there, the fog pass only scales by f, as modulating
+		 * with the colour times f does in the textured pass; a colour
+		 * one step from black drops at most that step (fog_fold_dark) */
+		const GLuint dark = tmesa->fog_fold_dark ?
+			(tmesa->cpp == 2 ? 0xf0f8f0 : 0xfefefe) :
+			(tmesa->cpp == 2 ? 0xf8fcf8 : 0xffffff);
+		const GLboolean black = (tmesa->fog_color & dark) == 0;
+
+		tmesa->untex_fog = !tex && fog;
+		tmesa->add_specular = !tex && spec;
+		tmesa->fold_fog = passes && fog && !spec && black;
+		tmesa->fold_white = tmesa->fold_fog &&
+				    !(tmesa->ctx_flags & TRIDENT_CTX_MODULATE);
+		tmesa->pass_fog = passes && fog && !tmesa->fold_fog;
+		tmesa->pass_specular = passes && spec;
+		if (tmesa->fold_fog)
+			tmesa->ctx_flags |= TRIDENT_CTX_MODULATE;
+		else if (fog)
+			tmesa->ctx_flags |= TRIDENT_CTX_FOG;
 		FALLBACK(tmesa, TRIDENT_FALLBACK_FOG, fog &&
 			 (tex ? !passes : fragment));
 		FALLBACK(tmesa, TRIDENT_FALLBACK_SPECULAR, spec && tex && !passes);

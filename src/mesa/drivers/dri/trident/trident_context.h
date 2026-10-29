@@ -183,6 +183,9 @@ struct trident_context {
 	GLboolean two_pass;		/* modulate under blending through the strip */
 	GLboolean pass_specular;	/* textured: extra specular pass */
 	GLboolean pass_fog;		/* textured: extra fog pass */
+	GLboolean fold_fog;		/* textured, black fog: colour times f */
+	GLboolean fold_white;		/* ... of a replace texture, as modulate */
+	GLboolean fog_fold_dark;	/* driconf: fold within one step of black */
 	GLboolean untex_fog;		/* untextured fog, the factor as alpha */
 	GLboolean add_specular;		/* untextured: specular added to the colour */
 	GLboolean vertex_spec, vertex_fog;	/* in the hardware vertex */

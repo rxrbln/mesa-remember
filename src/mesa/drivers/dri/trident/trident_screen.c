@@ -29,6 +29,8 @@ static const driOptionDescription trident_driconf[] = {
 			       "Blended texels with partial alpha drawn opaque (alpha >= 0.5) or not at all, else software")
 		DRI_CONF_OPT_B(vertex_alpha_untextured, true,
 			       "Textures blended by vertex alpha drawn untextured, one alpha per triangle, else software")
+		DRI_CONF_OPT_B(fog_fold_dark, true,
+			       "Textured fog with a fog colour one step from black in one pass, without the fog colour, else two passes")
 	DRI_CONF_SECTION_END
 	DRI_CONF_SECTION_DEBUG
 		DRI_CONF_OPT_B(no_rast, false, "Disable 3D acceleration")

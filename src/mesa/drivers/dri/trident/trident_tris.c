@@ -83,6 +83,17 @@ static void trident_multi_piece(void *data, const struct tr_setup_vertex v[3])
 	tridentQueueMulti(tmesa, w1, n1, ws, ns, wf, nf);
 }
 
+/* The colour scaled by the fog factor f (0..255), alpha kept */
+static uint32_t trident_fold_fog(uint32_t c, uint32_t f)
+{
+	uint32_t r = c & 0xff000000;
+	unsigned k;
+
+	for (k = 0; k < 24; k += 8)
+		r |= ((((c >> k) & 0xff) * f + 127) / 255) << k;
+	return r;
+}
+
 /* Diffuse plus specular per channel, saturated (the colour sum) */
 static uint32_t trident_add_rgb(uint32_t d, uint32_t s)
 {
@@ -127,6 +138,10 @@ static void trident_setup_vertices(tridentContextPtr tmesa,
 						  0xff000000);
 		if (tmesa->add_specular)
 			sv[i].argb = trident_add_rgb(sv[i].argb, sv[i].spec);
+		if (tmesa->fold_fog)
+			sv[i].argb = trident_fold_fog(tmesa->fold_white ?
+						      sv[i].argb | 0xffffff :
+						      sv[i].argb, sv[i].spec >> 24);
 		/* with fog the colour alpha is the fog factor, as the vendor's
 		 * colour masks make it: the untextured lerp reads it */
 		if (tmesa->untex_fog || tmesa->pass_fog)
