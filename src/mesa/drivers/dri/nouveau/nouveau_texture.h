@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -42,6 +43,8 @@ struct nouveau_teximage {
 struct nouveau_texture {
 	struct gl_texture_object base;
 	struct nouveau_surface surfaces[MAX_TEXTURE_LEVELS];
+	/* levels k..last copied to an aligned buffer, for a base at k */
+	struct nouveau_surface tails[MAX_TEXTURE_LEVELS];
 	GLboolean dirty;
 	GLboolean nv03_lum_alpha;	/* NV03 luminance stored as alpha */
 };
@@ -57,6 +60,10 @@ nouveau_set_texbuffer(__DRIcontext *dri_ctx,
 
 GLboolean
 nouveau_texture_validate(struct gl_context *ctx, struct gl_texture_object *t);
+
+struct nouveau_surface *
+nouveau_texture_tail(struct gl_context *ctx, struct gl_texture_object *t,
+		     int level);
 
 void
 nv03_texture_lum_alpha(struct gl_context *ctx, struct gl_texture_object *t,

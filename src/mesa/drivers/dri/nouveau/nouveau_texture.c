@@ -62,10 +62,21 @@ nouveau_texture_free(struct gl_context *ctx, struct gl_texture_object *t)
 	struct nouveau_texture *nt = to_nouveau_texture(t);
 	int i;
 
-	for (i = 0; i < MAX_TEXTURE_LEVELS; i++)
+	for (i = 0; i < MAX_TEXTURE_LEVELS; i++) {
 		nouveau_surface_ref(NULL, &nt->surfaces[i]);
+		nouveau_surface_ref(NULL, &nt->tails[i]);
+	}
 
 	_mesa_delete_texture_object(ctx, t);
+}
+
+static void
+free_tails(struct gl_texture_object *t)
+{
+	int i;
+
+	for (i = 0; i < MAX_TEXTURE_LEVELS; i++)
+		nouveau_surface_ref(NULL, &to_nouveau_texture(t)->tails[i]);
 }
 
 static struct gl_texture_image *
@@ -403,6 +414,7 @@ validate_teximage(struct gl_context *ctx, struct gl_texture_object *t,
 {
 	struct gl_texture_image *ti = t->Image[0][level];
 
+	free_tails(t);
 	if (teximage_fits(ctx, t, level)) {
 		struct nouveau_surface *ss = to_nouveau_texture(t)->surfaces;
 		struct nouveau_surface *s = &to_nouveau_teximage(ti)->surface;
@@ -438,6 +450,8 @@ static void
 relayout_texture(struct gl_context *ctx, struct gl_texture_object *t)
 {
 	struct gl_texture_image *base = t->Image[0][t->Attrib.BaseLevel];
+
+	free_tails(t);
 
 	/* NV03: square power of two levels down to 4x4, packed in VRAM */
 	if (base && context_chipset(ctx) < 0x04) {
@@ -555,6 +569,50 @@ nouveau_texture_validate(struct gl_context *ctx, struct gl_texture_object *t)
 	}
 
 	return GL_TRUE;
+}
+
+/* levels level..last packed from offset 0 like the miptree, for a sampling
+ * base whose miptree offset is not aligned enough for the hardware */
+struct nouveau_surface *
+nouveau_texture_tail(struct gl_context *ctx, struct gl_texture_object *t,
+		     int level)
+{
+	struct nouveau_texture *nt = to_nouveau_texture(t);
+	struct nouveau_surface *ss = nt->surfaces, *tail = &nt->tails[level];
+	int i, last = get_last_level(t);
+	unsigned offset = 0, off[MAX_TEXTURE_LEVELS];
+	struct nouveau_bo *bo = NULL;
+
+	if (tail->bo)
+		return tail;
+
+	for (i = level; i <= last; i++) {
+		unsigned size = get_format_blocksy(ss[i].format, ss[i].height) *
+				ss[i].pitch;
+
+		if (size > 16)
+			offset = align(offset, 64);
+		off[i] = offset;
+		offset += size;
+	}
+	if (nouveau_bo_new(context_dev(ctx), NOUVEAU_BO_MAP | NOUVEAU_BO_VRAM,
+			   0, align(offset, 64), NULL, &bo))
+		return NULL;
+
+	for (i = level; i <= last; i++) {
+		struct nouveau_surface d = ss[i];
+		struct nouveau_surface *src =
+			&to_nouveau_teximage(t->Image[0][i])->surface;
+
+		d.bo = bo;
+		d.offset = off[i];
+		context_drv(ctx)->surface_copy(ctx, &d, src, 0, 0, 0, 0,
+					       d.width, d.height);
+	}
+	*tail = ss[level];
+	tail->bo = bo;
+	tail->offset = 0;
+	return tail;
 }
 
 void

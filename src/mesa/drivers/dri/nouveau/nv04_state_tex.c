@@ -68,22 +68,40 @@ nv04_emit_tex_obj(struct gl_context *ctx, int emit)
 
 	if (ctx->Texture.Unit[i]._Current) {
 		struct gl_texture_object *t = ctx->Texture.Unit[i]._Current;
-		struct gl_texture_image *ti = t->Image[0][t->Attrib.BaseLevel];
 		const struct gl_sampler_object *sa = _mesa_get_samplerobj(ctx, i);
-		int lod_max = 1, lod_bias = 0;
+		int base = t->Attrib.BaseLevel, lod_max = 1, lod_bias = 0;
+		struct gl_texture_image *ti;
 
 		if (!nouveau_texture_validate(ctx, t))
 			return;
 
-		s = &to_nouveau_texture(t)->surfaces[t->Attrib.BaseLevel];
-
 		if (sa->Attrib.MinFilter != GL_NEAREST &&
 		    sa->Attrib.MinFilter != GL_LINEAR) {
-			lod_max = CLAMP(MIN2(sa->Attrib.MaxLod, t->_MaxLambda),
-					0, 15) + 1;
+			/* no MIN_LOD in hardware: start the texture at the
+			 * level it selects, the hardware LOD of the smaller
+			 * base is then lambda - MIN_LOD */
+			int shift = CLAMP((int)floorf(sa->Attrib.MinLod), 0,
+					  (int)t->_MaxLambda);
+			float max = MIN2(sa->Attrib.MaxLod, t->_MaxLambda) - shift;
 
+			base += shift;
+			lod_max = CLAMP(max, 0, 15) + 1;
 			lod_bias = CLAMP(ctx->Texture.Unit[i].LodBias +
 					 sa->Attrib.LodBias, -16, 15) * 8;
+			/* the hardware truncates lambda, GL takes the nearest
+			 * level: +0.5 (bias in 1/8) for the *_MIPMAP_NEAREST
+			 * filters, measured with tools/nv04-miptest */
+			if (sa->Attrib.MinFilter == GL_NEAREST_MIPMAP_NEAREST ||
+			    sa->Attrib.MinFilter == GL_LINEAR_MIPMAP_NEAREST)
+				lod_bias = MIN2(lod_bias + 4, 127);
+		}
+		ti = t->Image[0][base];
+		s = &to_nouveau_texture(t)->surfaces[base];
+		/* the triangle engines take 128 byte aligned offsets only */
+		if (s->offset & 0x7f) {
+			s = nouveau_texture_tail(ctx, t, base);
+			if (!s)
+				return;
 		}
 
 		format |= nvgl_wrap_mode(sa->Attrib.WrapT) << 28 |
