@@ -302,8 +302,8 @@ nv04_surface_copy_m2mf(struct gl_context *ctx,
 		PUSH_RELOC(push, src->bo, 0, NOUVEAU_BO_OR, fifo->vram, fifo->gart);
 		PUSH_RELOC(push, dst->bo, 0, NOUVEAU_BO_OR, fifo->vram, fifo->gart);
 		BEGIN_NV04(push, NV03_M2MF(OFFSET_IN), 8);
-		PUSH_RELOC(push, src->bo, src->offset, NOUVEAU_BO_LOW, 0, 0);
-		PUSH_RELOC(push, dst->bo, dst->offset, NOUVEAU_BO_LOW, 0, 0);
+		PUSH_RELOC(push, src->bo, src_offset, NOUVEAU_BO_LOW, 0, 0);
+		PUSH_RELOC(push, dst->bo, dst_offset, NOUVEAU_BO_LOW, 0, 0);
 		PUSH_DATA (push, src->pitch);
 		PUSH_DATA (push, dst->pitch);
 		PUSH_DATA (push, w * src->cpp);
