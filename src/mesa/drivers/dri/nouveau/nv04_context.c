@@ -67,7 +67,9 @@ nv04_context_engine(struct gl_context *ctx)
 	     ctx->Texture.Unit[1]._Current ||
 	     ctx->Stencil.Enabled ||
 	     GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf ||
-	     !ctx->DrawBuffer->_ColorDrawBuffers[0]))
+	     !ctx->DrawBuffer->_ColorDrawBuffers[0] ||
+	     /* only the multitexture object writes destination alpha */
+	     ctx->DrawBuffer->Visual.alphaBits))
 		fahrenheit = hw->eng3dm;
 	else
 		fahrenheit = hw->eng3d;
@@ -213,6 +215,12 @@ nv04_context_create(struct nouveau_screen *screen, gl_api api,
 	ctx->Driver.GenerateMipmap = _mesa_generate_mipmap;
 	/* no texture borders: Mesa strips them at specification */
 	ctx->Const.StripTextureBorder = GL_TRUE;
+
+	/* separate RGB/alpha blending renders through swrast_setup */
+	if (context_chipset(ctx) >= 0x04) {
+		ctx->Extensions.EXT_blend_equation_separate = true;
+		ctx->Extensions.EXT_blend_func_separate = true;
+	}
 
 	/* GL constants.  NV03 (RIVA 128) has a single TMU and no multitexture
 	 * object, so it is limited to one texture unit. */
