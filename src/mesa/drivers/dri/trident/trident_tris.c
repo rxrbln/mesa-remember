@@ -105,20 +105,15 @@ static void trident_strip_piece(void *data, const struct tr_setup_vertex v[3])
 		tridentEmitStrip(tmesa, &k, w);
 }
 
-static void trident_draw_triangle(tridentContextPtr tmesa,
-				  tridentVertexPtr v0, tridentVertexPtr v1,
-				  tridentVertexPtr v2)
+/* The setup vertices of hardware vertices, specular and fog applied */
+static void trident_setup_vertices(tridentContextPtr tmesa,
+				   const tridentVertex *const *v, unsigned n,
+				   struct tr_setup_vertex *sv)
 {
-	const tridentVertex *v[3] = { v0, v1, v2 };
 	const struct tr_setup_state *st = &tmesa->setup;
-	struct tr_setup_vertex sv[3];
-	GLfloat a = trident_area(v0, v1, v2);
-	GLuint n, i;
+	unsigned i;
 
-	if ((a < 0 && tmesa->cull_neg_area) || (a > 0 && tmesa->cull_pos_area))
-		return;
-
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < n; i++) {
 		sv[i].x = v[i]->v.x;
 		sv[i].y = v[i]->v.y;
 		sv[i].z = CLAMP(v[i]->v.z, 0.0f, 1.0f);
@@ -138,6 +133,22 @@ static void trident_draw_triangle(tridentContextPtr tmesa,
 			sv[i].argb = (sv[i].argb & 0xffffff) |
 				     (sv[i].spec & 0xff000000);
 	}
+}
+
+static void trident_draw_triangle(tridentContextPtr tmesa,
+				  tridentVertexPtr v0, tridentVertexPtr v1,
+				  tridentVertexPtr v2)
+{
+	const tridentVertex *v[3] = { v0, v1, v2 };
+	const struct tr_setup_state *st = &tmesa->setup;
+	struct tr_setup_vertex sv[3];
+	GLfloat a = trident_area(v0, v1, v2);
+	GLuint n, i;
+
+	if ((a < 0 && tmesa->cull_neg_area) || (a > 0 && tmesa->cull_pos_area))
+		return;
+
+	trident_setup_vertices(tmesa, v, 3, sv);
 	/* the engine blends this mode with one alpha per triangle */
 	if (tmesa->const_alpha)
 		for (i = 0; i < 3; i++)
@@ -169,14 +180,51 @@ static inline void trident_draw_quad(tridentContextPtr tmesa,
 	trident_draw_triangle(tmesa, v1, v2, v3);
 }
 
-/* Lines and points: no verified GE path, render via swrast. */
+/* Lines and points in the engine's 3D Bresenham mode where the state
+ * allows (tmesa->hw_lines, hw_points), else swrast */
 static void trident_fallback_line(tridentContextPtr tmesa,
 				  tridentVertexPtr v0, tridentVertexPtr v1);
 static void trident_fallback_point(tridentContextPtr tmesa,
 				   tridentVertexPtr v0);
 
-#define trident_draw_line  trident_fallback_line
-#define trident_draw_point trident_fallback_point
+static void trident_draw_line(tridentContextPtr tmesa,
+			      tridentVertexPtr v0, tridentVertexPtr v1)
+{
+	const tridentVertex *v[2] = { v0, v1 };
+	struct tr_setup_vertex sv[2];
+	uint32_t w[TR_SETUP_MAX_LINE_WORDS];
+	unsigned n;
+
+	if (!tmesa->hw_lines) {
+		trident_fallback_line(tmesa, v0, v1);
+		return;
+	}
+	trident_setup_vertices(tmesa, v, 2, sv);
+	n = tr_setup_line(&tmesa->setup, sv, w);
+	if (!n || !tmesa->draw_rb || !tridentReserveKind(tmesa, TRIDENT_VB_LINES, n))
+		return;
+	memcpy(tmesa->vb + tmesa->vb_used, w, n * 4);
+	tmesa->vb_used += n;
+}
+
+static void trident_draw_point(tridentContextPtr tmesa, tridentVertexPtr v0)
+{
+	const tridentVertex *v[1] = { v0 };
+	struct tr_setup_vertex sv;
+	uint32_t w[TR_SETUP_MAX_LINE_WORDS];
+	unsigned n;
+
+	if (!tmesa->hw_points) {
+		trident_fallback_point(tmesa, v0);
+		return;
+	}
+	trident_setup_vertices(tmesa, v, 1, &sv);
+	n = tr_setup_point(&tmesa->setup, &sv, w);
+	if (!tmesa->draw_rb || !tridentReserveKind(tmesa, TRIDENT_VB_POINTS, n))
+		return;
+	memcpy(tmesa->vb + tmesa->vb_used, w, n * 4);
+	tmesa->vb_used += n;
+}
 
 /***********************************************************************
  *          Macros for t_dd_tritmp.h to draw basic primitives          *

@@ -7,6 +7,7 @@
 
 void tridentInitIoctlFuncs(struct dd_function_table *functions);
 void tridentFlushVertices(tridentContextPtr tmesa);
+GLboolean tridentReserveKind(tridentContextPtr tmesa, GLuint kind, GLuint ndw);
 void tridentEmitMulti(tridentContextPtr tmesa, const uint32_t *w1, unsigned n1,
 		      const uint32_t *ws, unsigned ns, const uint32_t *wf,
 		      unsigned nf);

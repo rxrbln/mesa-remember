@@ -192,7 +192,9 @@ struct trident_context {
 	struct trident_renderbuffer *depth_rb;
 	GLboolean front_buffer_dirty;
 
-	/* setup words of the next triangle packet */
+	/* setup words of the next triangle or line packet */
+	GLuint vb_kind;			/* TRIDENT_VB_* */
+	GLboolean hw_lines, hw_points;	/* the engine draws them in this state */
 	GLuint *vb;
 	GLuint vb_used;			/* dwords */
 	GLuint vb_size;			/* dwords */
@@ -202,6 +204,10 @@ struct trident_context {
 };
 
 #define TRIDENT_CONTEXT(ctx)	((tridentContextPtr)(ctx))
+
+#define TRIDENT_VB_TRI		0
+#define TRIDENT_VB_LINES	1
+#define TRIDENT_VB_POINTS	2
 
 /* Queue the pending triangles before the state they were drawn with changes */
 #define FLUSH_BATCH(tmesa)						\

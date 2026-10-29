@@ -495,6 +495,16 @@ void tridentUpdateHwState(struct gl_context *ctx)
 	if (tmesa->scissor)
 		tmesa->ctx_flags |= TRIDENT_CTX_SCISSOR;
 
+	/* lines and points: one pixel, single pass, no LOD word, points no W */
+	tmesa->hw_lines = !tmesa->two_pass && !tmesa->pass_specular &&
+			  !tmesa->pass_fog && !tmesa->modulate_white &&
+			  !(tmesa->ctx_flags & TRIDENT_CTX_MIPMAP) &&
+			  ctx->Line.Width == 1.0f && !ctx->Line.SmoothFlag &&
+			  !ctx->Line.StippleFlag;
+	tmesa->hw_points = tmesa->hw_lines && ctx->Point.Size == 1.0f &&
+			   !ctx->Point.SmoothFlag && !ctx->Point.PointSprite &&
+			   !(tex && (tmesa->ctx_flags & TRIDENT_CTX_PERSPECTIVE));
+
 	FALLBACK(tmesa, TRIDENT_FALLBACK_ALPHA_TEST, !alpha_ok);
 	FALLBACK(tmesa, TRIDENT_FALLBACK_BLEND, !blend_ok);
 	FALLBACK(tmesa, TRIDENT_FALLBACK_COLORMASK,

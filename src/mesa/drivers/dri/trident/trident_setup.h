@@ -65,6 +65,15 @@ unsigned tr_setup_strip(const struct tr_setup_state *st,
 			const struct tr_setup_vertex v[3],
 			struct tr_setup_strip *k, uint32_t *out);
 
+/* Lines and points in the engine's 3D Bresenham mode, one block each
+ * without the close word; 0 for zero length lines.  No W and no LOD:
+ * perspective and mipmapping need the caller's fallback. */
+#define TR_SETUP_MAX_LINE_WORDS	(4 + 3 + 3 + 5)
+unsigned tr_setup_line(const struct tr_setup_state *st,
+		       const struct tr_setup_vertex v[2], uint32_t *out);
+unsigned tr_setup_point(const struct tr_setup_state *st,
+			const struct tr_setup_vertex *v, uint32_t *out);
+
 /* Calls fn for the pieces no larger than max_extent, split as the vendor
  * splits textured triangles */
 typedef void (*tr_setup_piece_fn)(void *data, const struct tr_setup_vertex v[3]);

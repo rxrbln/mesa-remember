@@ -472,3 +472,101 @@ unsigned tr_setup_strip(const struct tr_setup_state *st,
 	k->n2 = n2;
 	return n1 + n2;
 }
+
+#define HDR_LINE	0x280a0000u
+#define HDR_POINT	0x28020000u
+
+/*
+ * The attribute words of a line or point (docs/trident-3d/LINE-POINT-NOTES.md):
+ * start values of the first vertex, gradients per step along the major axis
+ * in the high halves, truncating divisions as the vendor's; dmaj 0 for a
+ * point.  The Z start has 3 more fraction bits than the triangles'.
+ */
+static uint32_t *line_attrs(const struct tr_setup_state *st,
+			    const struct tr_setup_vertex v[2], int32_t dmaj,
+			    uint32_t *flags, uint32_t *a)
+{
+	const struct tr_setup_vertex *c = st->flat ? &v[st->provoking ? 1 : 0] : &v[0];
+	unsigned k;
+
+	*flags = 0;
+	if (st->z) {
+		const int32_t z0 = (int32_t)(v[0].z * (double)(1 << 23));
+		const int32_t z1 = (int32_t)(v[1].z * (double)(1 << 23));
+
+		*flags |= HDR_Z;
+		*a++ = (uint32_t)z0 << 3;
+		*a++ = dmaj ? (uint32_t)(2 * (z1 - z0) / dmaj) : 0;
+		*a++ = 0;
+	}
+	if (st->tex) {
+		const double su = (double)(1 << (4 + st->log2w));
+		const double sv = (double)(1 << (4 + st->log2h));
+		const int32_t u0 = (int32_t)(v[0].u * su), u1 = (int32_t)(v[1].u * su);
+		const int32_t v0 = (int32_t)(v[0].v * sv), v1 = (int32_t)(v[1].v * sv);
+
+		*flags |= HDR_TEX;
+		*a++ = ((uint32_t)v0 << 16) | ((uint32_t)u0 & 0xffff);
+		*a++ = dmaj ? (uint32_t)((u1 - u0) * 16 / dmaj) << 16 : 0;
+		*a++ = dmaj ? (uint32_t)((v1 - v0) * 16 / dmaj) << 16 : 0;
+	}
+	if (st->color) {
+		static const unsigned shift[4] = { 16, 8, 0, 24 };	/* R G B A */
+
+		*flags |= HDR_COLOR;
+		*a++ = c->argb;
+		for (k = 0; k < 4; k++) {
+			const int32_t c0 = (v[0].argb >> shift[k]) & 0xff;
+			const int32_t c1 = (v[1].argb >> shift[k]) & 0xff;
+
+			*a++ = dmaj && !st->flat ?
+			       (uint32_t)((c1 - c0) * 256 / dmaj) << 16 : 0;
+		}
+	}
+	return a;
+}
+
+unsigned tr_setup_line(const struct tr_setup_state *st,
+		       const struct tr_setup_vertex v[2], uint32_t *out)
+{
+	const int32_t x0 = (int32_t)v[0].x, y0 = (int32_t)v[0].y;
+	const int32_t x1 = (int32_t)v[1].x, y1 = (int32_t)v[1].y;
+	const bool xmaj = abs(y1 - y0) < abs(x1 - x0);
+	const int32_t maj0 = xmaj ? x0 : y0, maj1 = xmaj ? x1 : y1;
+	const int32_t min0 = xmaj ? y0 : x0, min1 = xmaj ? y1 : x1;
+	const int32_t dmaj = abs(maj1 - maj0), dmin = abs(min1 - min0);
+	const bool majdec = maj1 < maj0, mindec = min1 < min0;
+	/* the last pixel is not drawn */
+	const int32_t end = maj1 + (majdec ? 1 : -1);
+	const int32_t err = mindec ? 2 * (dmaj - dmin) - 1 : 1 - 2 * dmin;
+	uint32_t flags, *a;
+
+	if (!dmaj)
+		return 0;
+	a = line_attrs(st, v, dmaj, &flags, out + 4);
+	out[0] = HDR_LINE | flags | ((uint32_t)end & 0xfff);
+	out[1] = (xmaj ? 0x40000000u : 0) | ((uint32_t)maj0 & 0xfff) << 16 |
+		 ((uint32_t)min0 & 0xfff);
+	out[2] = (majdec ? 0x80000000u : 0) | (mindec ? 0x40000000u : 0) |
+		 ((uint32_t)(2 * (dmaj - dmin)) & 0xfff) << 16 |
+		 ((uint32_t)(-2 * dmin) & 0xfff);
+	out[3] = ((uint32_t)err & 0xfff) << 16;
+	return (unsigned)(a - out);
+}
+
+unsigned tr_setup_point(const struct tr_setup_state *st,
+			const struct tr_setup_vertex *v, uint32_t *out)
+{
+	const struct tr_setup_vertex p[2] = { *v, *v };
+	const int32_t x = (int32_t)v->x, y = (int32_t)v->y;
+	struct tr_setup_state s = *st;
+	uint32_t flags, *a;
+
+	s.flat = false;
+	a = line_attrs(&s, p, 0, &flags, out + 4);
+	out[0] = HDR_POINT | flags | ((uint32_t)y & 0xfff);
+	out[1] = ((uint32_t)y & 0xfff) << 16 | ((uint32_t)x & 0xfff);
+	out[2] = 0;
+	out[3] = 0;
+	return (unsigned)(a - out);
+}
