@@ -420,7 +420,7 @@ lg_clip_line( struct lg_vtx *a, struct lg_vtx *b, float xmin, float xmax,
 
 /*
  * One pixel wide line clipped to the scissor rectangle, ends in its outer
- * half pixel moved onto the edge pixel centers; the kernel bounds every
+ * half pixel moved onto the edge pixels; the kernel bounds every
  * step position inside the render target, the box shrinks by 1/16 if
  * fixed point stepping overshoots.
  */
@@ -445,10 +445,14 @@ lg_emit_line( lgContextPtr lmesa, uint32_t flags, const struct lg_vtx *a,
 
       if (!lg_clip_line( &p, &q, x0 - 0.5f, x1 - 0.5f, y0 - 0.5f, y1 - 0.5f ))
 	 return;
-      p.x = CLAMP( p.x, x0 + in, x1 - 1 - in );
-      q.x = CLAMP( q.x, x0 + in, x1 - 1 - in );
-      p.y = CLAMP( p.y, y0 + in, y1 - 1 - in );
-      q.y = CLAMP( q.y, y0 + in, y1 - 1 - in );
+      /* The engine truncates positions (gl-line-pos-probe): +0.5 lights
+       * the pixel holding the GL coordinate, y ties stay with the upper
+       * GL row like points; ends on the edge pixels
+       */
+      p.x = CLAMP( p.x + 0.5f, x0 + in, x1 - 1 - in );
+      q.x = CLAMP( q.x + 0.5f, x0 + in, x1 - 1 - in );
+      p.y = CLAMP( p.y + 0.5f - 1.0f / 65536.0f, y0 + in, y1 - 1 - in );
+      q.y = CLAMP( q.y + 0.5f - 1.0f / 65536.0f, y0 + in, y1 - 1 - in );
       n = lg_setup_line( &s, &p, &q, w );
       if (!n)
 	 return;
