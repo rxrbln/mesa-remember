@@ -1010,8 +1010,10 @@ back_colors(struct gl_context *ctx, float *v, GLuint i)
 	memcpy(&v[4], c, 8);
 }
 
-/* polygon offset in software like the vendor and swrast: window depth
- * units + factor * max depth slope, normalized like the emitted z */
+/* polygon offset in software like the vendor and swrast: units of the
+ * minimum resolvable difference + factor * max depth slope, normalized like
+ * the emitted z; the engines resolve two depth steps (piglit
+ * gl-1.4-polygon-offset), so a unit is two steps */
 static float
 swtnl_offset(struct gl_context *ctx, const float *a, const float *b,
 	     const float *c)
@@ -1019,7 +1021,7 @@ swtnl_offset(struct gl_context *ctx, const float *a, const float *b,
 	float ex = a[0] - c[0], ey = a[1] - c[1], ez = a[2] - c[2];
 	float fx = b[0] - c[0], fy = b[1] - c[1], fz = b[2] - c[2];
 	float cc = ex * fy - ey * fx, max = ctx->DrawBuffer->_DepthMaxF;
-	float dz = ctx->Polygon.OffsetUnits;
+	float dz = ctx->Polygon.OffsetUnits * 2;
 
 	if (cc * cc > 1e-16f)
 		dz += MAX2(fabsf((ey * fz - ez * fy) / cc),
