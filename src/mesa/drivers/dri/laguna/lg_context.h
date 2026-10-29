@@ -269,6 +269,7 @@ extern int LG_DEBUG;
 #define DEBUG_VERBOSE_IOCTL	0x2
 #define DEBUG_VERBOSE_TEXTURE	0x4
 #define DEBUG_VERBOSE_DRI	0x8
+#define DEBUG_VERBOSE_PRIM	0x10
 
 void lgFallback( struct gl_context *ctx, GLuint bit, GLboolean mode );
 #define FALLBACK( ctx, bit, mode ) lgFallback( ctx, bit, mode )

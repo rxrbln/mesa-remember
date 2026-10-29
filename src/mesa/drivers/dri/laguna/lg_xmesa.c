@@ -84,6 +84,7 @@ static const struct debug_control debug_control[] =
     { "ioctl", DEBUG_VERBOSE_IOCTL },
     { "tex",   DEBUG_VERBOSE_TEXTURE },
     { "dri",   DEBUG_VERBOSE_DRI },
+    { "prim",  DEBUG_VERBOSE_PRIM },
     { NULL,    0 }
 };
 

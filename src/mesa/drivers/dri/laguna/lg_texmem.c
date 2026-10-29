@@ -375,11 +375,15 @@ lgLayoutLevels( lgTextureObjectPtr t, GLuint nr, GLuint bytes, GLuint pitch,
    return GL_TRUE;
 }
 
-/* Bytes of video memory a texture buffer takes: placed on 32 lines */
+/* Bytes of video memory a texture buffer takes: placed on 32 lines (the
+ * pitch is a multiple of 128, not a power of two)
+ */
 static uint64_t
 lgTexVramSize( GLuint size, GLuint pitch )
 {
-   return ALIGN( (uint64_t) size, 32 * (uint64_t) pitch );
+   const uint64_t block = 32 * (uint64_t) pitch;
+
+   return DIV_ROUND_UP( (uint64_t) size, block ) * block;
 }
 
 /**

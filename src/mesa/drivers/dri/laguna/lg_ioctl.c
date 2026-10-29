@@ -55,9 +55,17 @@ lgSubmit( lgContextPtr lmesa )
    if (lmesa->sync_bo)
       lg_cmdbuf_add_bo(&lmesa->cmdbuf, lmesa->sync_bo, LAGUNA_SUBMIT_BO_READ);
 
-   if (LG_DEBUG & DEBUG_VERBOSE_IOCTL)
-      fprintf(stderr, "%s: %u dwords, %u bos\n", __func__,
+   if (LG_DEBUG & DEBUG_VERBOSE_IOCTL) {
+      unsigned i;
+
+      fprintf(stderr, "%s: %u dwords, %u bos, packets", __func__,
               lmesa->cmdbuf.used, lmesa->cmdbuf.nr_bos);
+      for (i = 0; i < lmesa->cmdbuf.used;
+           i += 1 + LAGUNA_PKT_NDW(lmesa->cmdbuf.buf[i]))
+         fprintf(stderr, " %u/%u", LAGUNA_PKT_TYPE(lmesa->cmdbuf.buf[i]),
+                 LAGUNA_PKT_NDW(lmesa->cmdbuf.buf[i]));
+      fprintf(stderr, "\n");
+   }
 
    lg_cmdbuf_submit(&lmesa->cmdbuf, lmesa->lgScreen->sPriv->fd);
 
@@ -141,14 +149,15 @@ lgEmitHwState( lgContextPtr lmesa, unsigned ndw )
       c->width = rb->base.Base.Width;
       c->height = rb->base.Base.Height;
       c->cpp = rb->cpp;
-      if (zbuf)
+      if (zbuf) {
 	 c->depth_bo = lg_cmdbuf_add_bo( &lmesa->cmdbuf, drb->bo,
 					 LAGUNA_SUBMIT_BO_READ |
 					 LAGUNA_SUBMIT_BO_WRITE );
-      if ((int) c->depth_bo < 0)
-	 return GL_FALSE;
-      else
+	 if ((int) c->depth_bo < 0)
+	    return GL_FALSE;
+      } else {
 	 c->depth_bo = LAGUNA_NO_BO;
+      }
       c->depth_offset = 0;
       c->pad = 0;
       lmesa->ctx_depth = zbuf;
@@ -218,6 +227,9 @@ lgFlushVertices( lgContextPtr lmesa )
 
    lmesa->vb_used = 0;
 
+   if (LG_DEBUG & DEBUG_VERBOSE_PRIM)
+      fprintf(stderr, "%s: %u dwords of primitives%s\n", __func__, ndw,
+	      lmesa->draw_rb && lmesa->draw_rb->bo ? "" : ", no render target");
    if (!lmesa->draw_rb || !lmesa->draw_rb->bo)
       return;
 

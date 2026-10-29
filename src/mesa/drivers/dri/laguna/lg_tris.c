@@ -202,6 +202,10 @@ lg_clip_rect( const lgContextPtr lmesa, GLint *x0, GLint *x1, GLint *y0,
    *x1 = MIN2( lmesa->clip_x1, (GLint) rb->base.Base.Width );
    *y0 = MAX2( lmesa->clip_y0, 0 );
    *y1 = MIN2( lmesa->clip_y1, (GLint) rb->base.Base.Height );
+   if ((LG_DEBUG & DEBUG_VERBOSE_PRIM) && !(*x0 < *x1 && *y0 < *y1))
+      fprintf( stderr, "laguna: empty clip %d..%d x %d..%d (buffer %ux%u)\n",
+	       lmesa->clip_x0, lmesa->clip_x1, lmesa->clip_y0, lmesa->clip_y1,
+	       rb->base.Base.Width, rb->base.Base.Height );
    return *x0 < *x1 && *y0 < *y1;
 }
 
