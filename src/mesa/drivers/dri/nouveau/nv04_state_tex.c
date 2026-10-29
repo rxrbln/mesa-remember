@@ -88,6 +88,10 @@ nv04_emit_tex_obj(struct gl_context *ctx, int emit)
 			lod_max = CLAMP(max, 0, 15) + 1;
 			lod_bias = CLAMP(ctx->Texture.Unit[i].LodBias +
 					 sa->Attrib.LodBias, -16, 15) * 8;
+			/* a fractional MIN_LOD as bias: exact up to MIN_LOD,
+			 * up to its fraction too coarse above */
+			if (sa->Attrib.MinLod > shift)
+				lod_bias += (int)((sa->Attrib.MinLod - shift) * 8);
 			/* the hardware truncates lambda, GL takes the nearest
 			 * level: +0.5 (bias in 1/8) for the *_MIPMAP_NEAREST
 			 * filters, measured with tools/nv04-miptest */

@@ -211,6 +211,8 @@ nv04_context_create(struct nouveau_screen *screen, gl_api api,
 	/* the engines cannot render into the swizzled miptree: generate
 	 * mipmaps with the CPU box filter instead of meta render passes */
 	ctx->Driver.GenerateMipmap = _mesa_generate_mipmap;
+	/* no texture borders: Mesa strips them at specification */
+	ctx->Const.StripTextureBorder = GL_TRUE;
 
 	/* GL constants.  NV03 (RIVA 128) has a single TMU and no multitexture
 	 * object, so it is limited to one texture unit. */

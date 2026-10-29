@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -245,7 +246,9 @@ get_texenv_mode(unsigned mode)
 	case GL_MODULATE:
 		return 0x4;
 	default:
-		assert(0);
+		/* the other modes take the multitexture object, whose blend
+		 * word masks this field */
+		return 0x4;
 	}
 }
 

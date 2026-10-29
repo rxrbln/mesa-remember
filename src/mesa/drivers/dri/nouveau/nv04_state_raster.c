@@ -113,7 +113,8 @@ get_blend_func(unsigned func)
 	case GL_SRC_ALPHA_SATURATE:
 		return 0xb;
 	default:
-		assert(0);
+		/* constant colour factors render through swrast */
+		return 0x2;
 	}
 }
 

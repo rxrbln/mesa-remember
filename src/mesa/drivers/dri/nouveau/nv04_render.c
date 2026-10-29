@@ -308,14 +308,26 @@ swtnl_restart(struct gl_context *ctx, int multi, unsigned vertex_size)
 
 static void swtnl_install_hooks(struct gl_context *ctx);
 
-/* state the triangle engines cannot render: logic ops and more than one
- * colour draw buffer (GL_FRONT_AND_BACK) */
+static bool
+constant_blend_factor(GLenum f)
+{
+	return f == GL_CONSTANT_COLOR || f == GL_ONE_MINUS_CONSTANT_COLOR ||
+	       f == GL_CONSTANT_ALPHA || f == GL_ONE_MINUS_CONSTANT_ALPHA;
+}
+
+/* state the triangle engines cannot render: logic ops, more than one
+ * colour draw buffer (GL_FRONT_AND_BACK), blend equations other than add
+ * and constant colour blend factors (EXT_blend_minmax/_color) */
 static bool
 swtnl_needs_swrast(struct gl_context *ctx)
 {
 	return (ctx->Color.ColorLogicOpEnabled &&
 		ctx->Color._LogicOp != COLOR_LOGICOP_COPY) ||
-	       ctx->DrawBuffer->_NumColorDrawBuffers > 1;
+	       ctx->DrawBuffer->_NumColorDrawBuffers > 1 ||
+	       (ctx->Color.BlendEnabled &&
+		(ctx->Color.Blend[0].EquationRGB != GL_FUNC_ADD ||
+		 constant_blend_factor(ctx->Color.Blend[0].SrcRGB) ||
+		 constant_blend_factor(ctx->Color.Blend[0].DstRGB)));
 }
 
 static void
@@ -1089,12 +1101,35 @@ swtnl_quad(struct gl_context *ctx, GLuint v1, GLuint v2, GLuint v3, GLuint v4)
 }
 
 /* TnL initialization. */
+/* clipping interpolates the emitted vertex, whose fog factor byte is
+ * clamped: interpolate the fog stage's unclamped factor instead, which is
+ * exact for linear fog across the eye plane (specular dword 5, byte 3) */
+static void
+swtnl_interp(struct gl_context *ctx, GLfloat t, GLuint edst, GLuint eout,
+	     GLuint ein, GLboolean force_boundary)
+{
+	struct vertex_buffer *vb = &TNL_CONTEXT(ctx)->vb;
+	GLvector4f *fog = vb->AttribPtr[_TNL_ATTRIB_FOG];
+	float f;
+	uint8_t *v;
+
+	_tnl_interp(ctx, t, edst, eout, ein, force_boundary);
+	if (!ctx->Fog.Enabled || !fog || fog->stride != 4 * sizeof(GLfloat))
+		return;
+
+	f = LINTERP(t, fog->data[eout][0], fog->data[ein][0]);
+	fog->data[edst][0] = f;
+	v = (uint8_t *)_tnl_get_vertex(ctx, edst);
+	v[5 * 4 + 3] = (uint8_t)(CLAMP(f, 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+
 static void
 swtnl_install_hooks(struct gl_context *ctx)
 {
 	TNLcontext *tnl = TNL_CONTEXT(ctx);
 
-	tnl->Driver.Render.Interp = _tnl_interp;
+	tnl->Driver.Render.Interp = context_chipset(ctx) < 0x04 ? _tnl_interp :
+				    swtnl_interp;
 	tnl->Driver.Render.CopyPV = _tnl_copy_pv;
 	tnl->Driver.Render.ClippedPolygon = _tnl_RenderClippedPolygon;
 	tnl->Driver.Render.ClippedLine = _tnl_RenderClippedLine;
