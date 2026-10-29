@@ -29,12 +29,15 @@
 #define TGE_P3		0x2154
 #define TGE_SRC_BASE	0x216C
 #define TGE_DST_BASE	0x217C
-#define TGE_V_MODE	0x21C0
-#define TGE_V_P0	0x21C4
-#define TGE_V_P1	0x21C8
-#define TGE_V_UV	0x21CC
-#define TGE_V_W		0x21D0
-#define TGE_V_XY	0x21D4
+/* per-vertex attribute registers, verified [V] in docs/trident-3d/3D-NOTES §1.2
+ * (gates in parentheses): */
+#define TGE_V_MODE	0x21C0	/* setup/slope mode word, once per triangle	*/
+#define TGE_V_Z		0x21C4	/* Z/depth interpolant		(ZENABLE)	*/
+#define TGE_V_CSPEC	0x21C8	/* colour: specular when textured, diffuse on	*/
+				/* the no-texture short path			*/
+#define TGE_V_UV	0x21CC	/* texcoord/colour interp 16.16	(textured)	*/
+#define TGE_V_W		0x21D0	/* W/RHW			(PERSPECTIVE)	*/
+#define TGE_V_XY	0x21D4	/* (Y<<16)|X screen pos 16.16	(always)	*/
 #define TGE_TEX_SETUP	0x2340
 #define TGE_TEX_STRIDE8	0x2344
 #define TGE_TEX_ADDR	0x2348
@@ -70,6 +73,7 @@ struct tr_vertex {
 	uint32_t argb;		/* packed diffuse colour		*/
 	int32_t u, v;		/* 16.16 texcoords (if textured)	*/
 	int32_t w;		/* 16.16 1/w (if perspective)		*/
+	int32_t z;		/* depth interpolant (if zenable)	*/
 };
 
 static inline void tr_begin(struct tr_cmd *c, uint32_t *buf, unsigned max)
@@ -92,6 +96,6 @@ void tr_2d_copy(struct tr_cmd *c, uint32_t src_base, uint32_t dst_base,
 /* 3D (docs/trident-3d/3D-NOTES.md) - rasterizer only; caller does T&L */
 void tr_3d_target(struct tr_cmd *c, uint32_t rt_base, int bpp_sel);
 void tr_3d_triangle(struct tr_cmd *c, const struct tr_vertex v[3],
-		    int textured, int perspective);
+		    int textured, int perspective, int zenable);
 
 #endif /* TRIDENT_CMD_H */

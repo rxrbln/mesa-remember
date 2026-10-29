@@ -60,6 +60,7 @@ static inline void trident_fill_vertex(const tridentVertex *s,
 	d->x = f_16_16(s->v.x);
 	d->y = f_16_16(s->v.y);
 	d->argb = s->v.color;
+	d->z = f_16_16(s->v.z);
 	if (textured) {
 		d->u = f_16_16(s->v.u);
 		d->v = f_16_16(s->v.v);
@@ -106,7 +107,8 @@ static inline void trident_draw_triangle(tridentContextPtr tmesa,
 	trident_fill_vertex(v2, &tv[2], tex);
 
 	tr_begin(&tc, buf, 3 * 8);
-	tr_3d_triangle(&tc, tv, tex, tex);
+	/* depth-test draws are swrast-gated (no HW Z), so zenable=0 here */
+	tr_3d_triangle(&tc, tv, tex, tex, 0);
 	trident_emit(tmesa, &tc);
 }
 

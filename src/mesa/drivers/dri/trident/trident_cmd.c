@@ -68,30 +68,44 @@ void tr_3d_target(struct tr_cmd *c, uint32_t rt_base, int bpp_sel)
 }
 
 /*
- * CPU-push triangle (<=3 vertices), the immediate path of docs/3D-NOTES.md
- * section on the 0x21C0-0x21D4 vertex record.  The per-vertex group is written
- * once per vertex; 0x21D4 = (Y<<16)|X and 0x21CC = (V<<16)|U are the always-on
- * registers.  OPEN (needs an on-hw trace, see 3D-NOTES): the exact diffuse-
- * colour vs u/v split of 0x21CC/0x21D0 and the 0x21C0 setup-mode bits for a
- * given topology.  The encoding below is the best-known layout and is expected
- * to need tuning on hardware; it is isolated here so only this function moves.
+ * CPU-push triangle, the immediate path of the verified [V] per-vertex
+ * register map in docs/trident-3d/3D-NOTES §1.2/1.3.  Per-vertex writes and
+ * their gates:
+ *   0x21C4 Z/depth       when zenable (GL depth test)
+ *   0x21C8 colour        specular when textured, diffuse on the no-texture
+ *                        short path (§1.2 0xB00CD4B9: untextured emits only
+ *                        0x21C8 then 0x21D4)
+ *   0x21CC texcoord/colour interp 16.16   when textured (always-on in the
+ *                        textured path; the exact diffuse-vs-u/v split is the
+ *                        one [O] item - the vendor repacks it through FPU math)
+ *   0x21D0 W/RHW         when perspective
+ *   0x21D4 (Y<<16)|X     always
+ * 0x21C0 carries the verified forced bits 0x300; the slope-ordering class the
+ * vendor ORs in (§1.4) is a HW-setup refinement left for an on-card trace.
  */
 void tr_3d_triangle(struct tr_cmd *c, const struct tr_vertex v[3],
-		    int textured, int perspective)
+		    int textured, int perspective, int zenable)
 {
 	int i;
 
-	tr_emit(c, TGE_V_MODE, 0x00000000u);	/* setup mode word (topology) TODO */
+	tr_emit(c, TGE_V_MODE, 0x00000300u);
 	for (i = 0; i < 3; i++) {
-		tr_emit(c, TGE_V_P0, (uint32_t)v[i].argb);	/* z/colour param, gated */
-		if (textured)
-			tr_emit(c, TGE_V_P1, 0);
+		uint32_t xy = ((uint32_t)(v[i].y & 0xffff) << 16) |
+			      (v[i].x & 0xffff);
+
+		if (!textured) {
+			/* verified short path: colour then position only */
+			tr_emit(c, TGE_V_CSPEC, (uint32_t)v[i].argb);
+			tr_emit(c, TGE_V_XY, xy);
+			continue;
+		}
+		if (zenable)
+			tr_emit(c, TGE_V_Z, (uint32_t)v[i].z);
 		tr_emit(c, TGE_V_UV,
 			((uint32_t)(v[i].v & 0xffff) << 16) | (v[i].u & 0xffff));
 		if (perspective)
 			tr_emit(c, TGE_V_W, (uint32_t)v[i].w);
-		tr_emit(c, TGE_V_XY,
-			((uint32_t)(v[i].y & 0xffff) << 16) | (v[i].x & 0xffff));
+		tr_emit(c, TGE_V_XY, xy);
 	}
 	tr_emit(c, TGE_MODE, TGE_FIRE_PRIM);	/* fire the primitive */
 }
