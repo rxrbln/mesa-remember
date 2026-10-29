@@ -200,6 +200,10 @@ lgEmitHwState( lgContextPtr lmesa, unsigned ndw )
 	 return GL_FALSE;
       t->offset = lmesa->tex_offset;
       t->control = lmesa->tex_control;
+      if ((lmesa->render & LAGUNA_RENDER_BLEND_MASK) ==
+	  LAGUNA_RENDER_BLEND_SRCALPHA &&
+	  (t->control & LAGUNA_TEX_FORMAT_MASK) == LAGUNA_TEX_FORMAT_ARGB1555)
+	 t->control |= LAGUNA_TEX_ALPHA1;
       t->pad = 0;
       if (lmesa->CurrentTexObj)
 	 lmesa->CurrentTexObj->used_frame = lmesa->frame + 1;

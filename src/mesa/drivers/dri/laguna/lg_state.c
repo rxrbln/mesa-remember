@@ -217,7 +217,15 @@ static void lgUpdateHwState( struct gl_context *ctx )
 	     ctx->Depth.Func == GL_NEVER );
 
    if (blend) {
-      render |= LAGUNA_RENDER_BLEND_SRCALPHA;
+      /* The HAL blends by the texture alpha with 4444 / 8888 textures, by
+       * the iterated alpha otherwise, 1555 alpha with LAGUNA_TEX_ALPHA1
+       */
+      const GLuint fmt = (flags & LAGUNA_PRIM_TEXTURE) ?
+	 lmesa->tex_control & LAGUNA_TEX_FORMAT_MASK : ~0u;
+
+      render |= (fmt == LAGUNA_TEX_FORMAT_ARGB4444 ||
+		 fmt == LAGUNA_TEX_FORMAT_ARGB8888) ?
+		LAGUNA_RENDER_BLEND_TEXALPHA : LAGUNA_RENDER_BLEND_SRCALPHA;
       flags |= LAGUNA_PRIM_ALPHA | LAGUNA_PRIM_BLEND;
    } else if (ctx->Fog.Enabled) {
       /* The fog factor of the vertices takes the alpha interpolator */
@@ -250,6 +258,9 @@ static void lgUpdateHwState( struct gl_context *ctx )
 
    if (render != lmesa->render || fog != lmesa->fog_color ||
        dither != lmesa->dither || colorkey != lmesa->colorkey) {
+      /* The texture packet carries the 1555 blend alpha bit */
+      if ((render ^ lmesa->render) & LAGUNA_RENDER_BLEND_MASK)
+	 lmesa->dirty |= LG_UPLOAD_TEXTURE;
       lmesa->render = render;
       lmesa->fog_color = fog;
       lmesa->dither = dither;
