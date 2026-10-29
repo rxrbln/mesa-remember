@@ -3,11 +3,10 @@
  * Texture support of the Trident classic DRI driver.
  * Copyright 2026 René Rebe <rene@exactco.de>  (after the s3v driver)
  *
- * The engine samples one 2^n x 2^m level from video memory.  RGB textures
- * carry no format selector in the vendor driver (3D-NOTES §2: control word
- * 0, descriptor without a format field), so texels are stored in the render
- * target's format.  Mipmapped textures sample their base level; the mip
- * chain registers (0x2180 + 4i) are not traced yet.
+ * The engine samples 2^n x 2^m textures with their mipmaps from video
+ * memory, the levels one after the other (0x2180 + 4i).  No register
+ * selects an RGB texel format (SETUP-NOTES), texels are stored in the
+ * render target's format.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +17,7 @@
 #include "main/formats.h"
 #include "main/mipmap.h"
 #include "main/samplerobj.h"
+#include "main/texstate.h"
 #include "main/teximage.h"
 #include "main/texobj.h"
 #include "swrast/swrast.h"
@@ -93,21 +93,26 @@ tridentAllocTextureImageBuffer(struct gl_context *ctx,
 	return _swrast_alloc_texture_image_buffer(ctx, texImage);
 }
 
-/* Copy the base level into video memory if it changed */
+/* Copy the levels into video memory, one after the other, if they changed */
 static GLboolean
 tridentUploadTexture(tridentContextPtr tmesa, struct trident_texture_object *t,
-		     struct gl_texture_image *img)
+		     GLuint levels)
 {
 	struct gl_context *ctx = &tmesa->glCtx;
+	struct gl_texture_object *tObj = &t->base;
+	const GLuint base = tObj->Attrib.BaseLevel;
+	struct gl_texture_image *img = tObj->Image[0][base];
 	const GLuint cpp = _mesa_get_format_bytes(img->TexFormat);
-	const GLuint pitch = img->Width * cpp;
-	const uint64_t size = (uint64_t)pitch * img->Height;
-	GLubyte *src, *dst;
-	GLint sstride;
-	GLuint row;
+	uint64_t size = 0, off = 0;
+	GLubyte *dst;
+	GLuint i;
 
-	if (t->bo && !t->dirty)
+	if (t->bo && !t->dirty && t->levels == levels)
 		return GL_TRUE;
+
+	for (i = 0; i < levels; i++)
+		size += (uint64_t)cpp * MAX2(img->Width >> i, 1) *
+			MAX2(img->Height >> i, 1);
 
 	/* the pending batch samples the old contents */
 	if (!t->bo || t->bo->size < size ||
@@ -125,19 +130,44 @@ tridentUploadTexture(tridentContextPtr tmesa, struct trident_texture_object *t,
 		return GL_FALSE;
 	trident_bo_wait(t->bo, 0);
 
-	ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, img->Width, img->Height,
-				    GL_MAP_READ_BIT, &src, &sstride);
-	if (!src)
-		return GL_FALSE;
-	for (row = 0; row < img->Height; row++)
-		trident_copy_swapped(dst + row * pitch, src + row * sstride,
-				     pitch, cpp);
-	ctx->Driver.UnmapTextureImage(ctx, img, 0);
+	for (i = 0; i < levels; i++) {
+		struct gl_texture_image *li = tObj->Image[0][base + i];
+		const GLuint pitch = li->Width * cpp;
+		GLubyte *src;
+		GLint sstride;
+		GLuint row;
+
+		ctx->Driver.MapTextureImage(ctx, li, 0, 0, 0, li->Width,
+					    li->Height, GL_MAP_READ_BIT, &src,
+					    &sstride);
+		if (!src)
+			return GL_FALSE;
+		for (row = 0; row < li->Height; row++)
+			trident_copy_swapped(dst + off + row * pitch,
+					     src + row * sstride, pitch, cpp);
+		ctx->Driver.UnmapTextureImage(ctx, li, 0);
+		off += (uint64_t)pitch * li->Height;
+	}
 
 	t->cpp = cpp;
 	t->log2w = util_logbase2(img->Width);
 	t->log2h = util_logbase2(img->Height);
+	t->levels = levels;
 	t->dirty = GL_FALSE;
+	return GL_TRUE;
+}
+
+/* GL_REPEAT or clamping on both axes, the engine has one address mode */
+static GLboolean
+trident_tex_clamp(const struct gl_sampler_object *samp, GLboolean *clamp)
+{
+	const GLenum s = samp->Attrib.WrapS, t = samp->Attrib.WrapT;
+	const GLboolean cs = s == GL_CLAMP || s == GL_CLAMP_TO_EDGE;
+	const GLboolean ct = t == GL_CLAMP || t == GL_CLAMP_TO_EDGE;
+
+	if ((s != GL_REPEAT && !cs) || (t != GL_REPEAT && !ct) || cs != ct)
+		return GL_FALSE;
+	*clamp = cs;
 	return GL_TRUE;
 }
 
@@ -159,20 +189,24 @@ trident_tex_env(GLenum mode, GLenum base_format)
 
 /*
  * Validate texture unit 0, the only one of the hardware.  Returns the
- * texture bits of the context packet, called with no triangles pending.
+ * texture bits of the context packet, called with no triangles pending and
+ * the blend and alpha test bits already in tmesa->ctx_flags.
  */
 GLuint
 tridentUpdateTextureState(struct gl_context *ctx)
 {
 	tridentContextPtr tmesa = TRIDENT_CONTEXT(ctx);
 	struct gl_texture_object *tObj = ctx->Texture.Unit[0]._Current;
+	const struct gl_sampler_object *samp;
 	struct gl_texture_image *img;
 	struct trident_texture_object *t;
-	GLuint env;
-	GLboolean ok;
+	GLuint env, flags, levels = 1;
+	GLboolean ok, clamp = GL_FALSE, mip;
+	GLenum min;
 
 	tmesa->CurrentTexObj = NULL;
 	tmesa->tex_bo = NULL;
+	tmesa->modulate_white = GL_FALSE;
 
 	if (!ctx->Texture._EnabledCoordUnits) {
 		FALLBACK(tmesa, TRIDENT_FALLBACK_TEXTURE, GL_FALSE);
@@ -181,8 +215,11 @@ tridentUpdateTextureState(struct gl_context *ctx)
 
 	t = tObj ? trident_tex_obj(tObj) : NULL;
 	img = tObj ? tObj->Image[0][tObj->Attrib.BaseLevel] : NULL;
+	samp = tObj ? _mesa_get_samplerobj(ctx, 0) : NULL;
 	env = img ? trident_tex_env(ctx->Texture.FixedFuncUnit[0].EnvMode,
 				    img->_BaseFormat) : ~0u;
+	min = samp ? samp->Attrib.MinFilter : GL_NEAREST;
+	mip = min != GL_NEAREST && min != GL_LINEAR;
 
 	ok = ctx->Texture._EnabledCoordUnits == 0x1 && img &&
 	     tObj->Target == GL_TEXTURE_2D && env != ~0u && !img->Border &&
@@ -191,7 +228,14 @@ tridentUpdateTextureState(struct gl_context *ctx)
 	     util_logbase2(img->Width) <= TRIDENT_MAX_TEX_LOG2 &&
 	     util_logbase2(img->Height) <= TRIDENT_MAX_TEX_LOG2 &&
 	     tmesa->draw_rb && img->TexFormat == tmesa->draw_rb->base.Base.Format &&
-	     tridentUploadTexture(tmesa, t, img);
+	     trident_tex_clamp(samp, &clamp);
+
+	/* the complete chain down to 1 x 1, else the base level only */
+	if (ok && mip && tObj->_MipmapComplete)
+		levels = MIN2(tObj->_MaxLevel - tObj->Attrib.BaseLevel + 1,
+			      MAX2(util_logbase2(img->Width),
+				   util_logbase2(img->Height)) + 1);
+	ok = ok && tridentUploadTexture(tmesa, t, levels);
 
 	FALLBACK(tmesa, TRIDENT_FALLBACK_TEXTURE, !ok);
 	if (!ok)
@@ -199,9 +243,25 @@ tridentUpdateTextureState(struct gl_context *ctx)
 
 	tmesa->CurrentTexObj = t;
 	tmesa->tex_bo = t->bo;
-	if (ctx->Hint.PerspectiveCorrection != GL_FASTEST)
-		env |= TRIDENT_CTX_PERSPECTIVE;
-	return env;
+	tmesa->tex_levels = levels;
+
+	/* the combine shares its word with blending and alpha test: modulate
+	 * then only works as replace, for white vertex colours */
+	flags = env;
+	if ((env & TRIDENT_CTX_MODULATE) &&
+	    (tmesa->ctx_flags & (TRIDENT_CTX_BLEND | TRIDENT_CTX_ALPHA_TEST))) {
+		flags &= ~TRIDENT_CTX_MODULATE;
+		tmesa->modulate_white = GL_TRUE;
+	}
+	if (ctx->Hint.PerspectiveCorrection != GL_FASTEST || levels > 1)
+		flags |= TRIDENT_CTX_PERSPECTIVE;
+	if (levels > 1)
+		flags |= TRIDENT_CTX_MIPMAP;
+	if (min != GL_NEAREST && min != GL_NEAREST_MIPMAP_NEAREST)
+		flags |= TRIDENT_CTX_BILINEAR;
+	if (clamp)
+		flags |= TRIDENT_CTX_CLAMP;
+	return flags;
 }
 
 void

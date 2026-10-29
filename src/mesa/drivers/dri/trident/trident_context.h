@@ -24,6 +24,7 @@
 #include "drm-uapi/trident_drm.h"
 #include "trident_bo.h"
 #include "trident_cmdbuf.h"
+#include "trident_setup.h"
 
 struct trident_context;
 typedef struct trident_context trident_context, *tridentContextPtr;
@@ -39,8 +40,8 @@ typedef struct trident_context trident_context, *tridentContextPtr;
 #define TRIDENT_FALLBACK_STENCIL	0x0004
 #define TRIDENT_FALLBACK_RENDER_MODE	0x0008
 #define TRIDENT_FALLBACK_LOGICOP	0x0010
-#define TRIDENT_FALLBACK_BLEND		0x0020	/* no traced blend path */
-#define TRIDENT_FALLBACK_ALPHA_TEST	0x0040
+#define TRIDENT_FALLBACK_BLEND		0x0020	/* blend the engine lacks */
+#define TRIDENT_FALLBACK_ALPHA_TEST	0x0040	/* alpha test the engine lacks */
 #define TRIDENT_FALLBACK_FOG		0x0080
 #define TRIDENT_FALLBACK_COLORMASK	0x0100
 #define TRIDENT_FALLBACK_SPECULAR	0x0200
@@ -92,8 +93,9 @@ struct trident_framebuffer {
 
 struct trident_texture_object {
 	struct gl_texture_object base;
-	struct trident_bo *bo;		/* the base level, texels of the target format */
+	struct trident_bo *bo;		/* the levels one after the other, target format */
 	GLuint log2w, log2h;
+	GLuint levels;			/* in bo */
 	GLuint cpp;
 	GLboolean dirty;		/* system image changed */
 };
@@ -141,7 +143,13 @@ struct trident_context {
 	/* state latched for the pending triangles (context packet) */
 	GLuint zfunc;			/* TRIDENT_ZCMP_* */
 	GLuint ctx_flags;		/* TRIDENT_CTX_* */
+	GLuint blend_src, blend_dst;	/* TRIDENT_BLEND_* */
+	GLuint alpha_func, alpha_ref;
+	GLuint tex_levels;
 	GLboolean depth_test;
+	GLboolean const_alpha;		/* one alpha per triangle, see tris */
+	GLboolean modulate_white;	/* modulate drawn as replace: white colours only */
+	struct tr_setup_state setup;
 	struct trident_texture_object *CurrentTexObj;
 	struct trident_bo *tex_bo;	/* of CurrentTexObj when latched */
 
@@ -149,7 +157,7 @@ struct trident_context {
 	struct trident_renderbuffer *depth_rb;
 	GLboolean front_buffer_dirty;
 
-	/* vertices of the next triangle packet, struct drm_trident_vertex */
+	/* setup words of the next triangle packet */
 	GLuint *vb;
 	GLuint vb_used;			/* dwords */
 	GLuint vb_size;			/* dwords */

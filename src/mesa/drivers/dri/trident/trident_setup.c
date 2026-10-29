@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: MIT
+/*
+ * Edge triangle setup of the Trident 3DImage 9750/9850.
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * A port of tools/trident/trsetup.py, which reproduces the vendor HAL's
+ * setup blocks (flat and gouraud bit exact, Z and texture words within a
+ * few LSB of its float math).
+ */
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "trident_setup.h"
+
+#define HDR_FIRST	0x68120000u
+#define HDR_NEXT	0x60100000u
+#define HDR_Z		0x04000000u
+#define HDR_TEX		0x02000000u
+#define HDR_W		0x01800000u
+#define HDR_COLOR	0x00600000u
+#define HDR_RIGHT	0x00040000u
+#define HDR_CLOSE	0x000a0000u
+
+/* Round half to even, as the vendor's 1.5 * 2^52 addition */
+static int32_t tr_rint(double x)
+{
+	return (int32_t)nearbyint(x);
+}
+
+static uint32_t s16(int32_t v)
+{
+	return (uint32_t)v & 0xffff;
+}
+
+static uint32_t grad_word(double dy, double dx)
+{
+	return (s16(tr_rint(dy)) << 16) | s16(tr_rint(dx));
+}
+
+/* Top, middle, bottom: the vendor's compare-exchange order fixes ties */
+static void sort3(const int32_t y[3], unsigned o[3])
+{
+	unsigned t;
+
+	o[0] = 0;
+	o[1] = 1;
+	o[2] = 2;
+	if (y[o[0]] > y[o[2]]) {
+		t = o[0]; o[0] = o[2]; o[2] = t;
+	}
+	if (y[o[0]] >= y[o[1]]) {
+		t = o[0]; o[0] = o[1]; o[1] = t;
+	}
+	if (y[o[1]] >= y[o[2]]) {
+		t = o[1]; o[1] = o[2]; o[2] = t;
+	}
+}
+
+/* Bresenham edge from the 16.16 reciprocal of its height */
+static uint32_t *edge(uint32_t *w, int32_t x0, int32_t y0, int32_t x1,
+		      int32_t y1)
+{
+	int32_t dx = x1 - x0, dy = y1 - y0;
+	uint32_t s, b = 0, i = 0;
+
+	if (dy) {
+		s = (0x10000u / (uint32_t)dy) * (uint32_t)abs(dx);
+		b = (s >> 5) & 0x7f8;
+		i = s >> 16;
+	}
+	w[0] = ((uint32_t)(y0 & 0xfff) << 16) | (uint32_t)(x0 & 0xfff);
+	w[1] = 0x08000000u | (dx < 0 ? 0x40000000u : 0) | (b << 16) | b;
+	w[2] = (b << 16) | i;
+	return w + 3;
+}
+
+/* Signed whole pixel x step per row of an edge */
+static int32_t major_step(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
+{
+	int32_t dx = x1 - x0, i;
+
+	i = (int32_t)(((0x10000u / (uint32_t)(y1 - y0)) * (uint32_t)abs(dx)) >> 16);
+	return dx < 0 ? -i : i;
+}
+
+/* Gradients of a over the rounded vertex positions */
+static void plane(const int32_t x[3], const int32_t y[3], const double a[3],
+		  double *gx, double *gy)
+{
+	double det = (double)(x[1] - x[0]) * (y[2] - y[0]) -
+		     (double)(x[2] - x[0]) * (y[1] - y[0]);
+	double da1 = a[1] - a[0], da2 = a[2] - a[0];
+
+	if (det == 0.0) {
+		*gx = *gy = 0.0;
+		return;
+	}
+	*gx = (da1 * (y[2] - y[0]) - da2 * (y[1] - y[0])) / det;
+	*gy = ((x[1] - x[0]) * da2 - (x[2] - x[0]) * da1) / det;
+}
+
+static uint32_t f32bits(float f)
+{
+	uint32_t u;
+
+	memcpy(&u, &f, 4);
+	return u;
+}
+
+/* Texture footprint for mip selection, high word of the W start */
+static uint32_t lod_word(const double g[4], unsigned levels)
+{
+	uint32_t m = 0, c, w;
+	int k;
+
+	for (k = 0; k < 4; k++) {
+		uint32_t b = f32bits(fabsf((float)g[k])) & 0x7fffffff;
+
+		if (b > m)
+			m = b;
+	}
+	c = m - 0x41000000u;
+	if (c & 0x80000000u)
+		c = 0;
+	else if ((c & 0xff800000u) > 0x3800000u)
+		c = (c & 0x7fffff) | 0x3800000u;
+	w = ((((c & 0xffc00000u) | 0x400000u) << 1) | (c & 0x7ff000)) << 4;
+	if ((w & 0xf0000000u) > ((uint32_t)levels << 28))
+		w = (w & 0x0fffffffu) | ((uint32_t)levels << 28);
+	return w & 0xffff0000u;
+}
+
+unsigned tr_setup_tri(const struct tr_setup_state *st,
+		      const struct tr_setup_vertex v[3], uint32_t *out)
+{
+	int32_t x[3], y[3], cross, step;
+	uint32_t flags = 0, attrs[16], *w = out, *a = attrs, rbit;
+	unsigned o[3], t, m, b, i, last;
+	double sdir, gx, gy, val[3];
+
+	for (i = 0; i < 3; i++) {
+		x[i] = tr_rint(v[i].x);
+		y[i] = tr_rint(v[i].y);
+	}
+	sort3(y, o);
+	t = o[0];
+	m = o[1];
+	b = o[2];
+	if (y[t] == y[b])
+		return 0;
+	cross = (x[b] - x[t]) * (y[m] - y[t]) - (x[m] - x[t]) * (y[b] - y[t]);
+	if (!cross)
+		return 0;
+	rbit = cross > 0 ? HDR_RIGHT : 0;
+	sdir = cross > 0 ? -1.0 : 1.0;
+	/* y gradients follow the major edge's whole pixel x step per row */
+	step = major_step(x[t], y[t], x[b], y[b]);
+
+	if (st->z) {
+		flags |= HDR_Z;
+		for (i = 0; i < 3; i++)
+			val[i] = v[i].z;
+		plane(x, y, val, &gx, &gy);
+		*a++ = (uint32_t)tr_rint(v[t].z * (double)(1 << 23));
+		*a++ = (uint32_t)tr_rint((gy + step * gx) * (double)(1 << 24));
+		*a++ = (uint32_t)tr_rint(sdir * gx * (double)(1 << 24));
+	}
+	if (st->tex) {
+		double tw = (double)(1u << st->log2w) * 16.0;
+		double th = (double)(1u << st->log2h) * 16.0;
+		double wn[3] = { 1.0, 1.0, 1.0 }, uu[3], vv[3], ux, uy, vx, vy;
+		float uo = 0.0f, vo = 0.0f;
+
+		flags |= HDR_TEX;
+		/* whole texture repeats keep the 12.4 coordinates small */
+		if (!st->clamp) {
+			uo = truncf(fminf(fminf(v[0].u, v[1].u), v[2].u));
+			vo = truncf(fminf(fminf(v[0].v, v[1].v), v[2].v));
+		}
+		if (st->perspective) {
+			int e;
+			double mant = frexp(fmax(fmax(v[0].rhw, v[1].rhw), v[2].rhw), &e);
+
+			flags |= HDR_W;
+			/* largest 1/w into (0.5, 1] */
+			if (mant == 0.5)
+				e--;
+			for (i = 0; i < 3; i++)
+				wn[i] = ldexp(v[i].rhw, -e);
+		}
+		for (i = 0; i < 3; i++) {
+			uu[i] = tr_rint((v[i].u - uo) * tw * wn[i]);
+			vv[i] = tr_rint((v[i].v - vo) * th * wn[i]);
+		}
+		plane(x, y, uu, &ux, &uy);
+		plane(x, y, vv, &vx, &vy);
+		*a++ = (s16((int32_t)vv[t]) << 16) | s16((int32_t)uu[t]);
+		*a++ = grad_word((uy + step * ux) * 16, sdir * ux * 16);
+		*a++ = grad_word((vy + step * vx) * 16, sdir * vx * 16);
+		if (st->perspective) {
+			double ws[3], wx, wy, g[4] = { ux, uy, vx, vy };
+
+			for (i = 0; i < 3; i++)
+				ws[i] = wn[i] * (double)(1 << 15);
+			plane(x, y, ws, &wx, &wy);
+			*a++ = lod_word(g, st->levels) |
+			       (((uint32_t)tr_rint(ws[t]) >> 1) & 0xffff);
+			*a++ = grad_word(wy + step * wx, sdir * wx);
+		}
+	}
+	if (st->color) {
+		static const unsigned shift[4] = { 16, 8, 0, 24 };	/* R G B A */
+
+		flags |= HDR_COLOR;
+		*a++ = st->flat ? v[st->provoking].argb : v[t].argb;
+		for (i = 0; i < 4; i++) {
+			unsigned k;
+
+			if (st->flat) {
+				*a++ = 0;
+				continue;
+			}
+			for (k = 0; k < 3; k++)
+				val[k] = (v[k].argb >> shift[i]) & 0xff;
+			plane(x, y, val, &gx, &gy);
+			*a++ = grad_word((gy + step * gx) * 256, sdir * gx * 256);
+		}
+	}
+
+	last = (unsigned)((y[m] == y[t] || y[m] >= y[b] ? y[b] : y[m]) - 1);
+	*w++ = HDR_FIRST | flags | rbit | (last & 0xfff);
+	w = edge(w, x[t], y[t], x[b], y[b]);
+	memcpy(w, attrs, (size_t)(a - attrs) * 4);
+	w += a - attrs;
+	if (y[m] == y[t]) {
+		w = edge(w, x[m], y[m], x[b], y[b]);
+	} else {
+		w = edge(w, x[t], y[t], x[m], y[m]);
+		if (y[m] < y[b]) {
+			*w++ = HDR_NEXT | rbit | ((uint32_t)(y[b] - 1) & 0xfff);
+			w = edge(w, x[m], y[m], x[b], y[b]);
+		}
+	}
+	*w++ = HDR_CLOSE;
+	return (unsigned)(w - out);
+}
+
+/* ---- splitting of large textured triangles ---- */
+
+static float extent(const struct tr_setup_vertex v[3])
+{
+	float x0 = fminf(fminf(v[0].x, v[1].x), v[2].x);
+	float x1 = fmaxf(fmaxf(v[0].x, v[1].x), v[2].x);
+	float y0 = fminf(fminf(v[0].y, v[1].y), v[2].y);
+	float y1 = fmaxf(fmaxf(v[0].y, v[1].y), v[2].y);
+
+	return fmaxf(x1 - x0, y1 - y0);
+}
+
+static uint32_t mid_color(uint32_t a, uint32_t b)
+{
+	uint32_t r = 0;
+	unsigned s;
+
+	for (s = 0; s < 32; s += 8)
+		r |= ((((a >> s) & 0xff) + ((b >> s) & 0xff) + 1) / 2) << s;
+	return r;
+}
+
+/* Midpoint of an edge, texture coordinates perspective correct */
+static void midpoint(const struct tr_setup_state *st,
+		     const struct tr_setup_vertex *a,
+		     const struct tr_setup_vertex *b, struct tr_setup_vertex *m)
+{
+	m->x = (a->x + b->x) * 0.5f;
+	m->y = (a->y + b->y) * 0.5f;
+	m->z = (a->z + b->z) * 0.5f;
+	m->rhw = (a->rhw + b->rhw) * 0.5f;
+	m->argb = mid_color(a->argb, b->argb);
+	if (st->perspective && a->rhw + b->rhw > 0.0f) {
+		m->u = (a->u * a->rhw + b->u * b->rhw) / (a->rhw + b->rhw);
+		m->v = (a->v * a->rhw + b->v * b->rhw) / (a->rhw + b->rhw);
+	} else {
+		m->u = (a->u + b->u) * 0.5f;
+		m->v = (a->v + b->v) * 0.5f;
+	}
+}
+
+/* Halves at the midpoint of the longest edge, n[0] and n[1] */
+static void split(const struct tr_setup_state *st,
+		  const struct tr_setup_vertex v[3], struct tr_setup_vertex n[2][3])
+{
+	unsigned i, l = 0;
+	float best = -1.0f;
+
+	for (i = 0; i < 3; i++) {
+		const struct tr_setup_vertex *a = &v[i], *b = &v[(i + 1) % 3];
+		float d = fmaxf(fabsf(a->x - b->x), fabsf(a->y - b->y));
+
+		if (d > best) {
+			best = d;
+			l = i;
+		}
+	}
+	/* edge l..l+1 is split, the winding stays */
+	n[0][0] = v[l];
+	midpoint(st, &v[l], &v[(l + 1) % 3], &n[0][1]);
+	n[0][2] = v[(l + 2) % 3];
+	n[1][0] = n[0][1];
+	n[1][1] = v[(l + 1) % 3];
+	n[1][2] = v[(l + 2) % 3];
+}
+
+static bool needs_split(const struct tr_setup_state *st,
+			const struct tr_setup_vertex v[3])
+{
+	return st->tex && extent(v) > TR_SETUP_MAX_TEX_EXTENT;
+}
+
+static unsigned pieces(const struct tr_setup_state *st,
+		       const struct tr_setup_vertex v[3], unsigned depth)
+{
+	struct tr_setup_vertex n[2][3];
+
+	if (!needs_split(st, v) || depth > 16)
+		return 1;
+	split(st, v, n);
+	return pieces(st, n[0], depth + 1) + pieces(st, n[1], depth + 1);
+}
+
+unsigned tr_setup_max_words(const struct tr_setup_state *st,
+			    const struct tr_setup_vertex v[3])
+{
+	return pieces(st, v, 0) * TR_SETUP_MAX_WORDS;
+}
+
+static unsigned split_tri(const struct tr_setup_state *st,
+			  const struct tr_setup_vertex v[3], uint32_t *out,
+			  unsigned depth)
+{
+	struct tr_setup_vertex n[2][3];
+	unsigned len;
+
+	if (!needs_split(st, v) || depth > 16)
+		return tr_setup_tri(st, v, out);
+	split(st, v, n);
+	len = split_tri(st, n[0], out, depth + 1);
+	return len + split_tri(st, n[1], out + len, depth + 1);
+}
+
+unsigned tr_setup_tri_split(const struct tr_setup_state *st,
+			    const struct tr_setup_vertex v[3], uint32_t *out)
+{
+	struct tr_setup_vertex c[3];
+	unsigned i;
+
+	if (!needs_split(st, v))
+		return tr_setup_tri(st, v, out);
+
+	/* the pieces keep the flat colour of the whole triangle */
+	memcpy(c, v, sizeof(c));
+	if (st->flat)
+		for (i = 0; i < 3; i++)
+			c[i].argb = v[st->provoking].argb;
+	return split_tri(st, c, out, 0);
+}

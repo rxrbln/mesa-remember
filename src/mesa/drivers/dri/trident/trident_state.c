@@ -3,9 +3,12 @@
  * GL state -> Trident hardware state for the classic DRI driver.
  * Copyright 2026 René Rebe <rene@exactco.de>  (after the s3v driver)
  *
- * The engine depth-tests against its own 16 bit buffer and textures from
- * one unit; blending, alpha test, fog, logic ops, stencil, separate specular
- * and partial colour masks have no traced hardware path and go to swrast.
+ * The engine depth-tests against its own 16 bit buffer, textures from one
+ * unit with mipmaps, blends with the classic factors and tests alpha
+ * (docs/trident-3d/SETUP-NOTES.md).  Texture modulate shares its word with
+ * blending and alpha test, and 16 bit texels carry no alpha.  Fog, logic
+ * ops, stencil, separate specular and partial colour masks have no
+ * hardware path and go to swrast.
  * The engine clips only to the render target, so scissors and viewports
  * leaving it are drawn by swrast as well.  The decisions are re-made on
  * every validation, so a fallback ends as soon as its state does.
@@ -16,6 +19,7 @@
 #include "main/mtypes.h"
 #include "main/state.h"
 #include "main/stencil.h"
+#include "main/glformats.h"
 #include "main/fbobject.h"
 #include "main/framebuffer.h"
 #include "main/viewport.h"
@@ -163,28 +167,127 @@ static GLboolean trident_depth_ok(const tridentContextPtr tmesa)
 	       drb->pitch == rb->pitch / rb->cpp * 2;
 }
 
+/* GL blend factor as the engine's D3DBLEND - 1, or ~0 */
+static GLuint trident_blend_factor(GLenum f, GLboolean dst_alpha, GLboolean src)
+{
+	switch (f) {
+	case GL_ZERO:
+		return TRIDENT_BLEND_ZERO;
+	case GL_ONE:
+		return TRIDENT_BLEND_ONE;
+	case GL_SRC_COLOR:
+		return TRIDENT_BLEND_SRC_COLOR;
+	case GL_ONE_MINUS_SRC_COLOR:
+		return TRIDENT_BLEND_INV_SRC_COLOR;
+	case GL_SRC_ALPHA:
+		return TRIDENT_BLEND_SRC_ALPHA;
+	case GL_ONE_MINUS_SRC_ALPHA:
+		return TRIDENT_BLEND_INV_SRC_ALPHA;
+	/* a target without alpha reads 1 */
+	case GL_DST_ALPHA:
+		return dst_alpha ? TRIDENT_BLEND_DST_ALPHA : TRIDENT_BLEND_ONE;
+	case GL_ONE_MINUS_DST_ALPHA:
+		return dst_alpha ? TRIDENT_BLEND_INV_DST_ALPHA : TRIDENT_BLEND_ZERO;
+	case GL_DST_COLOR:
+		return TRIDENT_BLEND_DST_COLOR;
+	case GL_ONE_MINUS_DST_COLOR:
+		return TRIDENT_BLEND_INV_DST_COLOR;
+	case GL_SRC_ALPHA_SATURATE:
+		return src ? TRIDENT_BLEND_SRC_ALPHA_SAT : ~0u;
+	default:
+		return ~0u;
+	}
+}
+
+/* Blending the engine does: one ADD equation, one pair of classic factors */
+static GLboolean trident_update_blend(tridentContextPtr tmesa)
+{
+	struct gl_context *ctx = &tmesa->glCtx;
+	const GLboolean dst_alpha = ctx->DrawBuffer->Visual.alphaBits > 0;
+	GLuint src, dst;
+
+	if (!(ctx->Color.BlendEnabled & 1))
+		return GL_TRUE;
+	if (ctx->Color.Blend[0].EquationRGB != GL_FUNC_ADD ||
+	    ctx->Color.Blend[0].EquationA != GL_FUNC_ADD)
+		return GL_FALSE;
+	/* separate alpha factors only matter with destination alpha */
+	if (dst_alpha &&
+	    (ctx->Color.Blend[0].SrcRGB != ctx->Color.Blend[0].SrcA ||
+	     ctx->Color.Blend[0].DstRGB != ctx->Color.Blend[0].DstA))
+		return GL_FALSE;
+	src = trident_blend_factor(ctx->Color.Blend[0].SrcRGB, dst_alpha, GL_TRUE);
+	dst = trident_blend_factor(ctx->Color.Blend[0].DstRGB, dst_alpha, GL_FALSE);
+	if (src == ~0u || dst == ~0u)
+		return GL_FALSE;
+	tmesa->ctx_flags |= TRIDENT_CTX_BLEND;
+	tmesa->blend_src = src;
+	tmesa->blend_dst = dst;
+	return GL_TRUE;
+}
+
+/* Does the fragment read alpha (blend factors or alpha test)? */
+static GLboolean trident_reads_alpha(const tridentContextPtr tmesa)
+{
+	const GLuint s = tmesa->blend_src, d = tmesa->blend_dst;
+
+	if (tmesa->ctx_flags & TRIDENT_CTX_ALPHA_TEST)
+		return GL_TRUE;
+	if (!(tmesa->ctx_flags & TRIDENT_CTX_BLEND))
+		return GL_FALSE;
+	return s == TRIDENT_BLEND_SRC_ALPHA || s == TRIDENT_BLEND_INV_SRC_ALPHA ||
+	       s == TRIDENT_BLEND_SRC_ALPHA_SAT ||
+	       d == TRIDENT_BLEND_SRC_ALPHA || d == TRIDENT_BLEND_INV_SRC_ALPHA;
+}
+
 /* Recompute the latched hardware state, called with no triangles pending */
 static void tridentUpdateHwState(struct gl_context *ctx)
 {
 	tridentContextPtr tmesa = TRIDENT_CONTEXT(ctx);
+	struct tr_setup_state *st = &tmesa->setup;
 	/* without a depth buffer the test passes (GL 1.5 4.1.5) */
 	const GLboolean ztest = ctx->Depth.Test &&
 				ctx->DrawBuffer->Visual.depthBits > 0;
-	GLuint flags = 0, zfunc = TRIDENT_ZCMP_ALWAYS;
-	GLboolean depth = GL_FALSE;
+	GLuint old_flags = tmesa->ctx_flags, old_zfunc = tmesa->zfunc;
+	GLuint old_blend = (tmesa->blend_src << 4) | tmesa->blend_dst;
+	GLuint old_alpha = (tmesa->alpha_func << 8) | tmesa->alpha_ref;
+	GLboolean depth = GL_FALSE, blend_ok, tex;
 
-	flags |= tridentUpdateTextureState(ctx);
+	/* factors and reference stay latched while switched off, as the vendor's */
+	tmesa->ctx_flags = 0;
+	tmesa->zfunc = TRIDENT_ZCMP_ALWAYS;
 
 	if (ztest) {
 		depth = trident_depth_ok(tmesa);
-		zfunc = trident_zfunc(ctx->Depth.Func);
+		tmesa->zfunc = trident_zfunc(ctx->Depth.Func);
 		if (ctx->Depth.Mask)
-			flags |= TRIDENT_CTX_ZWRITE;
+			tmesa->ctx_flags |= TRIDENT_CTX_ZWRITE;
 	}
 	FALLBACK(tmesa, TRIDENT_FALLBACK_DEPTH, ztest && !depth);
 
-	FALLBACK(tmesa, TRIDENT_FALLBACK_BLEND, ctx->Color.BlendEnabled);
-	FALLBACK(tmesa, TRIDENT_FALLBACK_ALPHA_TEST, ctx->Color.AlphaEnabled);
+	blend_ok = trident_update_blend(tmesa);
+	if (ctx->Color.AlphaEnabled) {
+		tmesa->ctx_flags |= TRIDENT_CTX_ALPHA_TEST;
+		tmesa->alpha_func = trident_zfunc(ctx->Color.AlphaFunc);
+		tmesa->alpha_ref = (GLuint)_mesa_lroundevenf(
+			CLAMP(ctx->Color.AlphaRefUnclamped, 0.0f, 1.0f) * 255.0f);
+	}
+	if (ctx->Color.DitherFlag && tmesa->cpp == 2)
+		tmesa->ctx_flags |= TRIDENT_CTX_DITHER;
+
+	tmesa->ctx_flags |= tridentUpdateTextureState(ctx);
+	tex = tmesa->CurrentTexObj != NULL;
+	tmesa->const_alpha = !tex && (tmesa->ctx_flags & TRIDENT_CTX_BLEND) &&
+			     tmesa->blend_src == TRIDENT_BLEND_SRC_ALPHA &&
+			     tmesa->blend_dst == TRIDENT_BLEND_INV_SRC_ALPHA;
+
+	/* texels in the 16 bit target format have no alpha */
+	FALLBACK(tmesa, TRIDENT_FALLBACK_ALPHA_TEST,
+		 tex && tmesa->cpp == 2 && trident_reads_alpha(tmesa) &&
+		 _mesa_base_format_has_channel(tmesa->CurrentTexObj->base.Image[0][
+			tmesa->CurrentTexObj->base.Attrib.BaseLevel]->_BaseFormat,
+			GL_TEXTURE_ALPHA_TYPE));
+	FALLBACK(tmesa, TRIDENT_FALLBACK_BLEND, !blend_ok);
 	FALLBACK(tmesa, TRIDENT_FALLBACK_LOGICOP,
 		 ctx->Color.ColorLogicOpEnabled && ctx->Color.LogicOp != GL_COPY);
 	FALLBACK(tmesa, TRIDENT_FALLBACK_COLORMASK,
@@ -196,10 +299,24 @@ static void tridentUpdateHwState(struct gl_context *ctx)
 
 	trident_update_cull(ctx);
 
-	if (flags != tmesa->ctx_flags || zfunc != tmesa->zfunc ||
-	    depth != tmesa->depth_test || tmesa->tex_bo) {
-		tmesa->ctx_flags = flags;
-		tmesa->zfunc = zfunc;
+	/* setup words of the triangles */
+	st->z = depth;
+	st->tex = tex;
+	st->perspective = tex && (tmesa->ctx_flags & TRIDENT_CTX_PERSPECTIVE);
+	st->clamp = tex && (tmesa->ctx_flags & TRIDENT_CTX_CLAMP);
+	st->color = !tex || (tmesa->ctx_flags & TRIDENT_CTX_MODULATE);
+	st->flat = ctx->Light.ShadeModel == GL_FLAT;
+	st->provoking = 2;
+	if (tex) {
+		st->log2w = tmesa->CurrentTexObj->log2w;
+		st->log2h = tmesa->CurrentTexObj->log2h;
+		st->levels = tmesa->tex_levels;
+	}
+
+	if (tmesa->ctx_flags != old_flags || tmesa->zfunc != old_zfunc ||
+	    depth != tmesa->depth_test || tmesa->tex_bo ||
+	    old_blend != ((tmesa->blend_src << 4) | tmesa->blend_dst) ||
+	    old_alpha != ((tmesa->alpha_func << 8) | tmesa->alpha_ref)) {
 		tmesa->depth_test = depth;
 		tmesa->dirty |= TRIDENT_UPLOAD_CONTEXT;
 	}
@@ -293,6 +410,10 @@ static void tridentRunPipeline(struct gl_context *ctx)
 void tridentDDInitState(tridentContextPtr tmesa)
 {
 	tmesa->zfunc = TRIDENT_ZCMP_ALWAYS;
+	tmesa->blend_src = TRIDENT_BLEND_ONE;
+	tmesa->blend_dst = TRIDENT_BLEND_ZERO;
+	tmesa->alpha_func = TRIDENT_ZCMP_ALWAYS;
+	tmesa->tex_levels = 1;
 	tmesa->dirty = TRIDENT_UPLOAD_ALL;
 	tmesa->NewGLState = ~0;
 	tmesa->cull_neg_area = tmesa->cull_pos_area = GL_FALSE;

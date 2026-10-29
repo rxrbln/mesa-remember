@@ -15,6 +15,8 @@ files_trident = files(
   'trident_ioctl.c',
   'trident_ioctl.h',
   'trident_screen.c',
+  'trident_setup.c',
+  'trident_setup.h',
   'trident_screen.h',
   'trident_span.c',
   'trident_span.h',

@@ -114,13 +114,21 @@ tridentEmitHwState(tridentContextPtr tmesa, unsigned ndw)
 							  TRIDENT_SUBMIT_BO_READ);
 			c->tex_log2_width = tmesa->CurrentTexObj->log2w;
 			c->tex_log2_height = tmesa->CurrentTexObj->log2h;
+			c->tex_levels = tmesa->tex_levels;
 		} else {
 			c->tex_bo = TRIDENT_NO_BO;
 			c->tex_log2_width = 0;
 			c->tex_log2_height = 0;
-			c->flags &= ~(TRIDENT_CTX_PERSPECTIVE | TRIDENT_CTX_MODULATE);
+			c->tex_levels = 1;
+			c->flags &= ~(TRIDENT_CTX_PERSPECTIVE | TRIDENT_CTX_MODULATE |
+				      TRIDENT_CTX_BILINEAR | TRIDENT_CTX_MIPMAP |
+				      TRIDENT_CTX_CLAMP);
 		}
 		c->tex_offset = 0;
+		c->blend_src = tmesa->blend_src;
+		c->blend_dst = tmesa->blend_dst;
+		c->alpha_func = tmesa->alpha_func;
+		c->alpha_ref = tmesa->alpha_ref;
 	}
 
 	tmesa->dirty = 0;

@@ -32,7 +32,8 @@
 #include "trident_ioctl.h"
 
 /* vertices of one triangle packet, about 3000 triangles */
-#define TRIDENT_VB_DWORDS	(64 * 1024)
+/* one triangle packet, its header holds a 16 bit dword count */
+#define TRIDENT_VB_DWORDS	0xffff
 
 GLboolean tridentCreateContext(gl_api api, const struct gl_config *glVisual,
 			       __DRIcontext *driContextPriv,
@@ -253,7 +254,8 @@ void trident_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable
 			tfb->color_rb[1] : tfb->color_rb[0];
 		const unsigned pitch = crb->cpp ?
 			crb->pitch / crb->cpp * drb->cpp : 0;
-		const uint64_t size = (uint64_t)pitch * drawable->h;
+		/* one pixel after the last row, which the kernel asks for */
+		const uint64_t size = (uint64_t)pitch * drawable->h + drb->cpp;
 
 		if (pitch && (!drb->bo || drb->pitch != pitch ||
 			      drb->bo->size < size)) {
