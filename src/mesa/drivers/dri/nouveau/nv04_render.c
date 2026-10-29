@@ -316,8 +316,9 @@ constant_blend_factor(GLenum f)
 }
 
 /* state the triangle engines cannot render: logic ops, more than one
- * colour draw buffer (GL_FRONT_AND_BACK), blend equations other than add
- * and constant colour blend factors (EXT_blend_minmax/_color) */
+ * colour draw buffer (GL_FRONT_AND_BACK), blend equations other than add,
+ * separate alpha blending and constant colour factors (EXT_blend_minmax/
+ * _color) */
 static bool
 swtnl_needs_swrast(struct gl_context *ctx)
 {
@@ -326,6 +327,9 @@ swtnl_needs_swrast(struct gl_context *ctx)
 	       ctx->DrawBuffer->_NumColorDrawBuffers > 1 ||
 	       (ctx->Color.BlendEnabled &&
 		(ctx->Color.Blend[0].EquationRGB != GL_FUNC_ADD ||
+		 ctx->Color.Blend[0].EquationA != GL_FUNC_ADD ||
+		 ctx->Color.Blend[0].SrcA != ctx->Color.Blend[0].SrcRGB ||
+		 ctx->Color.Blend[0].DstA != ctx->Color.Blend[0].DstRGB ||
 		 constant_blend_factor(ctx->Color.Blend[0].SrcRGB) ||
 		 constant_blend_factor(ctx->Color.Blend[0].DstRGB)));
 }
