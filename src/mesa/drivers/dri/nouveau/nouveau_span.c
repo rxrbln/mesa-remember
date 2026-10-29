@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -37,10 +38,12 @@ static void
 renderbuffer_map_unmap(struct gl_context *ctx, struct gl_renderbuffer *rb,
 		       GLboolean map)
 {
-	struct nouveau_surface *s = &to_nouveau_renderbuffer(rb)->surface;
+	struct nouveau_surface *s;
 
-	if (map)
-		nouveau_bo_map(s->bo, NOUVEAU_BO_RDWR, context_client(ctx));
+	if (!rb || !map)
+		return;
+	s = &to_nouveau_renderbuffer(rb)->surface;
+	nouveau_bo_map(s->bo, NOUVEAU_BO_RDWR, context_client(ctx));
 }
 
 static void
@@ -53,25 +56,29 @@ framebuffer_map_unmap(struct gl_context *ctx, struct gl_framebuffer *fb, GLboole
 
 	renderbuffer_map_unmap(ctx, fb->_ColorReadBuffer, map);
 
-	if (fb->Attachment[BUFFER_DEPTH].Renderbuffer)
-		renderbuffer_map_unmap(ctx, fb->Attachment[BUFFER_DEPTH].Renderbuffer, map);
+	renderbuffer_map_unmap(ctx, fb->Attachment[BUFFER_DEPTH].Renderbuffer, map);
+	if (fb->Attachment[BUFFER_STENCIL].Renderbuffer !=
+	    fb->Attachment[BUFFER_DEPTH].Renderbuffer)
+		renderbuffer_map_unmap(ctx, fb->Attachment[BUFFER_STENCIL].Renderbuffer, map);
 }
 
 static void
 span_map_unmap(struct gl_context *ctx, GLboolean map)
 {
-	int i;
-
 	framebuffer_map_unmap(ctx, ctx->DrawBuffer, map);
 
 	if (ctx->ReadBuffer != ctx->DrawBuffer)
 		framebuffer_map_unmap(ctx, ctx->ReadBuffer, map);
 
-	for (i = 0; i < ctx->Const.MaxTextureUnits; i++)
-		if (map)
-			_swrast_map_texture(ctx, ctx->Texture.Unit[i]._Current);
-		else
-			_swrast_unmap_texture(ctx, ctx->Texture.Unit[i]._Current);
+	/* swrast reads renderbuffers through its own Map pointers: without
+	 * them a depth fallback (DrawPixels) dereferenced NULL */
+	if (map) {
+		_swrast_map_textures(ctx);
+		_swrast_map_renderbuffers(ctx);
+	} else {
+		_swrast_unmap_renderbuffers(ctx);
+		_swrast_unmap_textures(ctx);
+	}
 }
 
 static void

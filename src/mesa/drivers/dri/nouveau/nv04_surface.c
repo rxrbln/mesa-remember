@@ -213,7 +213,10 @@ nv04_surface_copy_swizzle(struct gl_context *ctx,
 	assert(util_is_power_of_two_or_zero(dst->width) &&
 	       util_is_power_of_two_or_zero(dst->height));
 
+	/* an unreserved bind past push->end overwrites the kick suffix */
 	if (context_chipset(ctx) < 0x10) {
+		if (!PUSH_SPACE(push, 2))
+			return;
 		BEGIN_NV04(push, NV01_SUBC(SURF, OBJECT), 1);
 		PUSH_DATA (push, swzsurf->handle);
 	}
@@ -262,9 +265,12 @@ nv04_surface_copy_swizzle(struct gl_context *ctx,
 		}
 	}
 
-	if (context_chipset(ctx) < 0x10) {
+	/* the swizzled surface methods load the PGRAPH surface registers the
+	 * 3D colour target uses, rebinding surf3d does not restore them */
+	if (context_chipset(ctx) < 0x10 && PUSH_SPACE(push, 2)) {
 		BEGIN_NV04(push, NV01_SUBC(SURF, OBJECT), 1);
 		PUSH_DATA (push, hw->surf3d->handle);
+		context_dirty(ctx, FRAMEBUFFER);
 	}
 }
 
@@ -430,8 +436,10 @@ nv04_surface_fill(struct gl_context *ctx,
 		  unsigned mask, unsigned value,
 		  int dx, int dy, int w, int h)
 {
+	/* the 2D surface objects take VRAM only: a GART ctxdma bound to
+	 * SURFACE_2D raises PROTECTION_ERROR and the fill is dropped */
 	struct nouveau_pushbuf_refn refs[] = {
-		{ dst->bo, NOUVEAU_BO_WR | NOUVEAU_BO_VRAM | NOUVEAU_BO_GART },
+		{ dst->bo, NOUVEAU_BO_WR | NOUVEAU_BO_VRAM },
 	};
 	struct nouveau_pushbuf *push = context_push(ctx);
 	struct nouveau_hw_state *hw = &to_nouveau_context(ctx)->hw;

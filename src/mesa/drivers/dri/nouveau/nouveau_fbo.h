@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -27,6 +28,8 @@
 #ifndef __NOUVEAU_FBO_H__
 #define __NOUVEAU_FBO_H__
 
+#include "swrast/s_context.h"
+
 struct nouveau_framebuffer {
 	struct gl_framebuffer base;
 	GLboolean need_front;
@@ -38,8 +41,9 @@ struct nouveau_framebuffer {
 };
 #define to_nouveau_framebuffer(x) ((struct nouveau_framebuffer *)(x))
 
+/* swrast maps renderbuffers as swrast_renderbuffer in span fallbacks */
 struct nouveau_renderbuffer {
-	struct gl_renderbuffer base;
+	struct swrast_renderbuffer base;
 	struct nouveau_surface surface;
 };
 #define to_nouveau_renderbuffer(x) ((struct nouveau_renderbuffer *)(x))

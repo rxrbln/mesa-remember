@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -30,6 +31,7 @@
 #include "nouveau_util.h"
 
 #include "swrast/swrast.h"
+#include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
 #include "util/bitscan.h"
 #include "main/framebuffer.h"
@@ -498,6 +500,8 @@ nouveau_update_state(struct gl_context *ctx)
 	}
 
 	_swrast_InvalidateState(ctx, new_state);
+	if (ctx->swsetup_context)
+		_swsetup_InvalidateState(ctx, new_state);
 	_tnl_InvalidateState(ctx, new_state);
 
 	nouveau_state_emit(ctx);

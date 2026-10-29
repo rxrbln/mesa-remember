@@ -48,6 +48,41 @@ get_rt_format(mesa_format format)
 	}
 }
 
+/* GL_NONE leaves no colour draw buffer, but SURFACES_3D needs a valid colour
+ * surface: keep one of the framebuffer's bound (writes are masked in
+ * CONTROL0), or alias the depth buffer for a depth-only FBO. */
+static struct nouveau_surface *
+nv04_color_surface(struct gl_framebuffer *fb)
+{
+	static const gl_buffer_index idx[] = {
+		BUFFER_BACK_LEFT, BUFFER_FRONT_LEFT, BUFFER_COLOR0, BUFFER_DEPTH,
+		BUFFER_STENCIL,
+	};
+	unsigned i;
+
+	if (fb->_ColorDrawBuffers[0])
+		return &to_nouveau_renderbuffer(fb->_ColorDrawBuffers[0])->surface;
+	for (i = 0; i < ARRAY_SIZE(idx); i++)
+		if (fb->Attachment[idx[i]].Renderbuffer)
+			return &to_nouveau_renderbuffer(
+				fb->Attachment[idx[i]].Renderbuffer)->surface;
+	return NULL;
+}
+
+static unsigned
+nv04_rt_format(struct nouveau_surface *s)
+{
+	switch (s->format) {
+	case MESA_FORMAT_B8G8R8X8_UNORM:
+	case MESA_FORMAT_B8G8R8A8_UNORM:
+	case MESA_FORMAT_B5G6R5_UNORM:
+		return get_rt_format(s->format);
+	default:
+		return s->cpp == 2 ? NV04_CONTEXT_SURFACES_3D_FORMAT_COLOR_R5G6B5 :
+			NV04_CONTEXT_SURFACES_3D_FORMAT_COLOR_X8R8G8B8_X8R8G8B8;
+	}
+}
+
 void
 nv04_emit_framebuffer(struct gl_context *ctx, int emit)
 {
@@ -57,8 +92,12 @@ nv04_emit_framebuffer(struct gl_context *ctx, int emit)
 	uint32_t rt_format = NV04_CONTEXT_SURFACES_3D_FORMAT_TYPE_PITCH;
 	uint32_t rt_pitch = 0, zeta_pitch = 0;
 	unsigned bo_flags = NOUVEAU_BO_VRAM | NOUVEAU_BO_RDWR;
+	struct gl_renderbuffer *zrb;
 
 	if (fb->_Status != GL_FRAMEBUFFER_COMPLETE_EXT)
+		return;
+	/* libdrm keeps only the kick suffix past push->end */
+	if (!PUSH_SPACE(push, 10))
 		return;
 
 	PUSH_RESET(push, BUFCTX_FB);
@@ -90,11 +129,9 @@ nv04_emit_framebuffer(struct gl_context *ctx, int emit)
 	}
 
 	/* Render target */
-	if (fb->_ColorDrawBuffers[0]) {
-		s = &to_nouveau_renderbuffer(
-			fb->_ColorDrawBuffers[0])->surface;
-
-		rt_format |= get_rt_format(s->format);
+	s = nv04_color_surface(fb);
+	if (s) {
+		rt_format |= nv04_rt_format(s);
 		zeta_pitch = rt_pitch = s->pitch;
 
 		BEGIN_NV04(push, NV04_SF3D(OFFSET_COLOR), 1);
@@ -102,10 +139,12 @@ nv04_emit_framebuffer(struct gl_context *ctx, int emit)
 				 s->bo, 0, bo_flags);
 	}
 
-	/* depth/stencil */
-	if (fb->Attachment[BUFFER_DEPTH].Renderbuffer) {
-		s = &to_nouveau_renderbuffer(
-			fb->Attachment[BUFFER_DEPTH].Renderbuffer)->surface;
+	/* depth/stencil; a stencil-only buffer is S8Z24 storage as well */
+	zrb = fb->Attachment[BUFFER_DEPTH].Renderbuffer ?
+	      fb->Attachment[BUFFER_DEPTH].Renderbuffer :
+	      fb->Attachment[BUFFER_STENCIL].Renderbuffer;
+	if (zrb) {
+		s = &to_nouveau_renderbuffer(zrb)->surface;
 
 		zeta_pitch = s->pitch;
 
@@ -131,6 +170,8 @@ nv04_emit_scissor(struct gl_context *ctx, int emit)
 	int x, y, w, h;
 
 	get_scissors(ctx->DrawBuffer, &x, &y, &w, &h);
+	if (!PUSH_SPACE(push, 3))
+		return;
 
 	/* NV03: the clip object clips everything drawn (x low, y high) */
 	if (context_chipset(ctx) < 0x04) {

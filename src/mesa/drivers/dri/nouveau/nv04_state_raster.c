@@ -140,11 +140,10 @@ nv04_emit_control(struct gl_context *ctx, int emit)
 	if (ctx->Color.DitherFlag)
 		nv04->ctrl[0] |= NV04_TEXTURED_TRIANGLE_CONTROL_DITHER_ENABLE;
 
-	/* Cull mode. */
-	if (!ctx->Polygon.CullFlag)
+	/* Cull mode.  The hardware takes no BOTH (0 is BAD_ARGUMENT): front and
+	 * back culling drops the polygons in swtnl_triangle/quad instead. */
+	if (!ctx->Polygon.CullFlag || cull == GL_FRONT_AND_BACK)
 		nv04->ctrl[0] |= NV04_TEXTURED_TRIANGLE_CONTROL_CULL_MODE_NONE;
-	else if (cull == GL_FRONT_AND_BACK)
-		nv04->ctrl[0] |= NV04_TEXTURED_TRIANGLE_CONTROL_CULL_MODE_BOTH;
 	else
 		nv04->ctrl[0] |= (cull == GL_FRONT) ^ (front == GL_CCW) ?
 				 NV04_TEXTURED_TRIANGLE_CONTROL_CULL_MODE_CW :
@@ -165,15 +164,17 @@ nv04_emit_control(struct gl_context *ctx, int emit)
 	nv04->ctrl[0] |= get_comparison_op(ctx->Color.AlphaFunc) << 8 |
 			 FLOAT_TO_UBYTE(ctx->Color.AlphaRef);
 
-	/* Color mask. */
-	if (GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 0))
-		nv04->ctrl[0] |= NV04_MULTITEX_TRIANGLE_CONTROL0_RED_WRITE;
-	if (GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 1))
-		nv04->ctrl[0] |= NV04_MULTITEX_TRIANGLE_CONTROL0_GREEN_WRITE;
-	if (GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 2))
-		nv04->ctrl[0] |= NV04_MULTITEX_TRIANGLE_CONTROL0_BLUE_WRITE;
-	if (GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 3))
-		nv04->ctrl[0] |= NV04_MULTITEX_TRIANGLE_CONTROL0_ALPHA_WRITE;
+	/* Color mask; GL_NONE writes no colour at all. */
+	if (fb->_ColorDrawBuffers[0]) {
+		if (GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 0))
+			nv04->ctrl[0] |= NV04_MULTITEX_TRIANGLE_CONTROL0_RED_WRITE;
+		if (GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 1))
+			nv04->ctrl[0] |= NV04_MULTITEX_TRIANGLE_CONTROL0_GREEN_WRITE;
+		if (GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 2))
+			nv04->ctrl[0] |= NV04_MULTITEX_TRIANGLE_CONTROL0_BLUE_WRITE;
+		if (GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 3))
+			nv04->ctrl[0] |= NV04_MULTITEX_TRIANGLE_CONTROL0_ALPHA_WRITE;
+	}
 
 	/* Stencil test. */
 	if (ctx->Stencil.WriteMask[0])

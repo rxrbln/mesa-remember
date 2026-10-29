@@ -39,6 +39,8 @@
 #include "tnl/tnl.h"
 #include "tnl/t_pipeline.h"
 #include "tnl/t_vertex.h"
+#include "swrast/swrast.h"
+#include "swrast_setup/swrast_setup.h"
 
 #define NUM_VERTEX_ATTRS 6
 
@@ -304,12 +306,44 @@ swtnl_restart(struct gl_context *ctx, int multi, unsigned vertex_size)
 	return true;
 }
 
+static void swtnl_install_hooks(struct gl_context *ctx);
+
+/* state the triangle engines cannot render: logic ops and more than one
+ * colour draw buffer (GL_FRONT_AND_BACK) */
+static bool
+swtnl_needs_swrast(struct gl_context *ctx)
+{
+	return (ctx->Color.ColorLogicOpEnabled &&
+		ctx->Color._LogicOp != COLOR_LOGICOP_COPY) ||
+	       ctx->DrawBuffer->_NumColorDrawBuffers > 1;
+}
+
 static void
 swtnl_start(struct gl_context *ctx)
 {
+	struct nv04_context *nv04 = to_nv04_context(ctx);
 	struct nouveau_object *eng3d = nv04_context_engine(ctx);
 	struct nouveau_pushbuf *push = context_push(ctx);
+	TNLcontext *tnl = TNL_CONTEXT(ctx);
 	unsigned vertex_size;
+
+	if (swtnl_needs_swrast(ctx)) {
+		if (!nv04->swrast) {
+			nv04->swrast = true;
+			_swsetup_Wakeup(ctx);
+			nv04->swsetup_start = tnl->Driver.Render.Start;
+			tnl->Driver.Render.Start = swtnl_start;
+		}
+		nv04->swsetup_start(ctx);
+		return;
+	}
+	if (nv04->swrast) {
+		nv04->swrast = false;
+		_swrast_flush(ctx);
+		swtnl_install_hooks(ctx);
+		_tnl_invalidate_vertex_state(ctx, ~0);
+		_tnl_invalidate_vertices(ctx, ~0);
+	}
 
 	nouveau_pushbuf_bufctx(push, push->user_priv);
 	nouveau_pushbuf_validate(push);
@@ -339,6 +373,7 @@ swtnl_primitive(struct gl_context *ctx, GLenum mode)
 static void
 swtnl_reset_stipple(struct gl_context *ctx)
 {
+	to_nv04_context(ctx)->stipple = 0;
 }
 
 /* Primitive rendering */
@@ -368,14 +403,204 @@ swtnl_reset_stipple(struct gl_context *ctx)
 		PUSH_DATA (push, draw);					\
 	}
 
+/* NV04 rasterizes triangles only: lines and points are quads.  A vertex is
+ * x y z rhw, ARGB, specular BGR + fog, then s t per unit (swtnl_choose_attrs). */
+#define NV04_VERTEX_DWORDS 16
+
+/* emit the quad q (a fan, draw word 0x213103); lines and points are never
+ * culled, so with culling on the quad goes out in both windings */
+static void
+swtnl_emit_quad(struct gl_context *ctx, float q[4][NV04_VERTEX_DWORDS])
+{
+	int i, pass, passes = ctx->Polygon.CullFlag &&
+		ctx->Polygon.CullFaceMode != GL_FRONT_AND_BACK ? 2 : 1;
+
+	for (pass = 0; pass < passes; pass++) {
+		BEGIN_PRIMITIVE(4);
+		for (i = 0; i < 4; i++)
+			PUSH_DATAp(push, q[pass ? 3 - i : i], vertex_size);
+		END_PRIMITIVE(0x213103);
+	}
+}
+
+static uint32_t
+lerp_ubyte4(uint32_t a, uint32_t b, float t)
+{
+	uint32_t r = 0;
+	int i;
+
+	for (i = 0; i < 32; i += 8) {
+		float ca = (a >> i) & 0xff, cb = (b >> i) & 0xff;
+
+		r |= (uint32_t)(ca + (cb - ca) * t + 0.5f) << i;
+	}
+	return r;
+}
+
+/* vertex at t along a..b in screen space: x y z linear, the texture
+ * coordinates perspective correct through rhw */
+static void
+lerp_vertex(float *d, const float *a, const float *b, float t, int n)
+{
+	float qa = a[3], qb = b[3], q = qa + (qb - qa) * t;
+	uint32_t ua[2], ub[2], ud[2];
+	int k;
+
+	for (k = 0; k < 3; k++)
+		d[k] = a[k] + (b[k] - a[k]) * t;
+	d[3] = q;
+	memcpy(ua, &a[4], 8);
+	memcpy(ub, &b[4], 8);
+	ud[0] = lerp_ubyte4(ua[0], ub[0], t);
+	ud[1] = lerp_ubyte4(ua[1], ub[1], t);
+	memcpy(&d[4], ud, 8);
+	for (k = 6; k < n; k++)
+		d[k] = (a[k] * qa + (b[k] * qb - a[k] * qa) * t) / q;
+}
+
+/* flat shading: the provoking vertex's colours, each vertex keeps its fog */
+static void
+flat_colors(float *d, const float *pv)
+{
+	uint32_t c[2], own;
+
+	memcpy(c, &pv[4], 8);
+	memcpy(&own, &d[5], 4);
+	c[1] = (c[1] & 0x00ffffff) | (own & 0xff000000);
+	memcpy(&d[4], c, 8);
+}
+
+/* scale the vertex colour alpha by a coverage c */
+static void
+scale_alpha(float *d, float c)
+{
+	uint32_t argb;
+
+	memcpy(&argb, &d[4], 4);
+	argb = (argb & 0x00ffffff) |
+	       (uint32_t)((argb >> 24) * c + 0.5f) << 24;
+	memcpy(&d[4], &argb, 4);
+}
+
+/* the strip of a line between the offsets o0 and o1 along (nx, ny), with
+ * coverages c0 and c1 at its two long edges */
+static void
+line_strip_quad(struct gl_context *ctx, const float *a, const float *b,
+		const float *pv, float nx, float ny,
+		float o0, float o1, float c0, float c1)
+{
+	int n = TNL_CONTEXT(ctx)->clipspace.vertex_size / 4;
+	float q[4][NV04_VERTEX_DWORDS];
+	int i;
+
+	memcpy(q[0], a, n * 4);
+	memcpy(q[1], b, n * 4);
+	memcpy(q[2], b, n * 4);
+	memcpy(q[3], a, n * 4);
+	for (i = 0; i < 4; i++) {
+		float o = i < 2 ? o0 : o1;
+
+		q[i][0] += nx * o;
+		q[i][1] += ny * o;
+		if (pv)
+			flat_colors(q[i], pv);
+		if ((i < 2 ? c0 : c1) < 1.0f)
+			scale_alpha(q[i], i < 2 ? c0 : c1);
+	}
+	swtnl_emit_quad(ctx, q);
+}
+
+/* the quad of a line from a to b: aliased w/2 wide across the minor axis;
+ * smooth as a full coverage core across the line direction and two fringes
+ * whose alpha falls to zero one pixel out, which Gouraud alpha interpolates
+ * as the box filtered coverage */
+static void
+swtnl_line_quad(struct gl_context *ctx, const float *a, const float *b,
+		const float *pv)
+{
+	float dx = b[0] - a[0], dy = b[1] - a[1], w;
+
+	if (ctx->Line.SmoothFlag) {
+		w = CLAMP(ctx->Line.Width, ctx->Const.MinLineWidthAA,
+				ctx->Const.MaxLineWidthAA) / 2;
+		float len = sqrtf(dx * dx + dy * dy);
+		float nx = -dy / len, ny = dx / len;
+		float in = MAX2(w - 0.5f, 0.0f), out = w + 0.5f;
+		float cin = MIN2(w * 2, 1.0f);
+
+		if (in > 0)
+			line_strip_quad(ctx, a, b, pv, nx, ny, -in, in, 1, 1);
+		line_strip_quad(ctx, a, b, pv, nx, ny, in, out, cin, 0);
+		line_strip_quad(ctx, a, b, pv, nx, ny, -out, -in, 0, cin);
+		return;
+	}
+
+	w = CLAMP(roundf(ctx->Line.Width), 1.0f, ctx->Const.MaxLineWidth) / 2;
+	if (fabsf(dx) >= fabsf(dy))
+		line_strip_quad(ctx, a, b, pv, 0, 1, -w, w, 1, 1);
+	else
+		line_strip_quad(ctx, a, b, pv, 1, 0, -w, w, 1, 1);
+}
+
 static void
 swtnl_points(struct gl_context *ctx, GLuint first, GLuint last)
 {
+	struct vertex_buffer *vb = &TNL_CONTEXT(ctx)->vb;
+	int n = TNL_CONTEXT(ctx)->clipspace.vertex_size / 4;
+	float r = CLAMP(ctx->Point.Size, 1.0f, ctx->Const.MaxPointSize) / 2;
+	float q[4][NV04_VERTEX_DWORDS];
+	GLuint i, k;
+
+	for (i = first; i < last; i++) {
+		GLuint e = vb->Elts ? vb->Elts[i] : i;
+		const float *v;
+
+		if (vb->ClipMask[e])
+			continue;
+		v = _tnl_get_vertex(ctx, e);
+		for (k = 0; k < 4; k++) {
+			memcpy(q[k], v, n * 4);
+			q[k][0] = v[0] + (k == 1 || k == 2 ? r : -r);
+			q[k][1] = v[1] + (k >= 2 ? r : -r);
+		}
+		swtnl_emit_quad(ctx, q);
+	}
 }
 
 static void
 swtnl_line(struct gl_context *ctx, GLuint v1, GLuint v2)
 {
+	struct nv04_context *nv04 = to_nv04_context(ctx);
+	int n = TNL_CONTEXT(ctx)->clipspace.vertex_size / 4;
+	const float *a = _tnl_get_vertex(ctx, v1), *b = _tnl_get_vertex(ctx, v2);
+	const float *pv = ctx->Light.ShadeModel != GL_FLAT ? NULL :
+		ctx->Light.ProvokingVertex == GL_FIRST_VERTEX_CONVENTION ? a : b;
+	float len = MAX2(fabsf(b[0] - a[0]), fabsf(b[1] - a[1]));
+	unsigned npix = (unsigned)(len + 0.5f), i, j;
+	float sa[NV04_VERTEX_DWORDS], sb[NV04_VERTEX_DWORDS];
+
+	if (!npix)
+		return;
+	if (!ctx->Line.StippleFlag) {
+		swtnl_line_quad(ctx, a, b, pv);
+		return;
+	}
+
+	/* stipple: one quad per run of set pattern bits along the major axis */
+	for (i = 0; i < npix; i = j) {
+		unsigned bit = (ctx->Line.StipplePattern >>
+				((nv04->stipple / ctx->Line.StippleFactor) & 15)) & 1;
+
+		for (j = i; j < npix; j++, nv04->stipple++)
+			if (((ctx->Line.StipplePattern >>
+			      ((nv04->stipple / ctx->Line.StippleFactor) & 15)) & 1) != bit)
+				break;
+		if (!bit)
+			continue;
+		lerp_vertex(sa, a, b, (float)i / npix, n);
+		lerp_vertex(sb, a, b, (float)j / npix, n);
+		swtnl_line_quad(ctx, sa, sb, pv);
+	}
 }
 
 /* NV03: a vertex is its slot word then ARGB and x y z rhw s t from TNL; the
@@ -683,6 +908,10 @@ swtnl_quad_nv03(struct gl_context *ctx, GLuint v1, GLuint v2, GLuint v3,
 static void
 swtnl_triangle(struct gl_context *ctx, GLuint v1, GLuint v2, GLuint v3)
 {
+	if (ctx->Polygon.CullFlag &&
+	    ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
+		return;
+
 	BEGIN_PRIMITIVE(3);
 	OUT_VERTEX(v1);
 	OUT_VERTEX(v2);
@@ -693,6 +922,10 @@ swtnl_triangle(struct gl_context *ctx, GLuint v1, GLuint v2, GLuint v3)
 static void
 swtnl_quad(struct gl_context *ctx, GLuint v1, GLuint v2, GLuint v3, GLuint v4)
 {
+	if (ctx->Polygon.CullFlag &&
+	    ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
+		return;
+
 	BEGIN_PRIMITIVE(4);
 	OUT_VERTEX(v1);
 	OUT_VERTEX(v2);
@@ -702,12 +935,11 @@ swtnl_quad(struct gl_context *ctx, GLuint v1, GLuint v2, GLuint v3, GLuint v4)
 }
 
 /* TnL initialization. */
-void
-nv04_render_init(struct gl_context *ctx)
+static void
+swtnl_install_hooks(struct gl_context *ctx)
 {
 	TNLcontext *tnl = TNL_CONTEXT(ctx);
 
-	tnl->Driver.RunPipeline = _tnl_run_pipeline;
 	tnl->Driver.Render.Interp = _tnl_interp;
 	tnl->Driver.Render.CopyPV = _tnl_copy_pv;
 	tnl->Driver.Render.ClippedPolygon = _tnl_RenderClippedPolygon;
@@ -729,6 +961,19 @@ nv04_render_init(struct gl_context *ctx)
 		tnl->Driver.Render.Points = swtnl_points_nv03;
 		tnl->Driver.Render.Line = swtnl_line_nv03;
 	}
+	tnl->Driver.Render.PrimTabVerts = _tnl_render_tab_verts;
+	tnl->Driver.Render.PrimTabElts = _tnl_render_tab_elts;
+	tnl->Driver.Render.Multipass = NULL;
+}
+
+void
+nv04_render_init(struct gl_context *ctx)
+{
+	TNLcontext *tnl = TNL_CONTEXT(ctx);
+
+	tnl->Driver.RunPipeline = _tnl_run_pipeline;
+	_swsetup_CreateContext(ctx);
+	swtnl_install_hooks(ctx);
 
 	_tnl_need_projected_coords(ctx, GL_TRUE);
 	_tnl_init_vertices(ctx, tnl->vb.Size,
@@ -739,4 +984,5 @@ nv04_render_init(struct gl_context *ctx)
 void
 nv04_render_destroy(struct gl_context *ctx)
 {
+	_swsetup_DestroyContext(ctx);
 }

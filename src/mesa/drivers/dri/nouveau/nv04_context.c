@@ -65,7 +65,8 @@ nv04_context_engine(struct gl_context *ctx)
                                       &ctx->Texture.FixedFuncUnit[0])) ||
 	     ctx->Texture.Unit[1]._Current ||
 	     ctx->Stencil.Enabled ||
-	     GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf))
+	     GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf ||
+	     !ctx->DrawBuffer->_ColorDrawBuffers[0]))
 		fahrenheit = hw->eng3dm;
 	else
 		fahrenheit = hw->eng3d;

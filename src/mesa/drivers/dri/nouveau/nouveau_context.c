@@ -232,6 +232,9 @@ nouveau_context_destroy(__DRIcontext *dri_ctx)
 	struct nouveau_context *nctx = dri_ctx->driverPrivate;
 	struct gl_context *ctx = &nctx->base;
 
+	/* the engine may still run this context's queued commands: deleting
+	 * its objects first leaves them unbound (CACHE_ERROR on NV04) */
+	ctx->Driver.Finish(ctx);
 	nouveau_bo_ref(NULL, &nctx->fence);
 	context_drv(ctx)->context_destroy(ctx);
 }
@@ -406,6 +409,15 @@ validate_framebuffer(__DRIcontext *dri_ctx, __DRIdrawable *draw,
 		 fb->_ColorReadBufferIndex == BUFFER_FRONT_LEFT);
 
 	if (nfb->need_front != need_front) {
+		const __DRIdri2LoaderExtension *dri2 =
+			dri_ctx->driScreenPriv->dri2.loader;
+
+		/* the fake front is dropped: copy its rendering to the front */
+		if (nfb->need_front && draw->loaderPrivate) {
+			PUSH_KICK(context_push((struct gl_context *)
+					       dri_ctx->driverPrivate));
+			dri2->flushFrontBuffer(draw, draw->loaderPrivate);
+		}
 		nfb->need_front = need_front;
 		dri2InvalidateDrawable(draw);
 	}

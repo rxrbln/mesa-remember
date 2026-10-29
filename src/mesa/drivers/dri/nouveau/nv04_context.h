@@ -45,6 +45,9 @@ struct nv04_context {
 	bool nv03_repeat;		/* NV03 GL_REPEAT coordinate shift */
 	struct nouveau_surface dummy_texture;
 	float viewport[16];
+	unsigned stipple;		/* line stipple counter */
+	bool swrast;			/* primitives go to swrast_setup */
+	void (*swsetup_start)(struct gl_context *ctx);
 
 	uint32_t colorkey;
 	struct nouveau_surface *texture[2];
