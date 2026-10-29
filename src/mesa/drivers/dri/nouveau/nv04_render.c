@@ -646,13 +646,11 @@ line_point(float *d, const float *a, const float *b, float len, float dist,
 		d[k] = a[k] + (b[k] - a[k]) * t;
 }
 
-/* one on-run [d0, d1) of a smooth stippled line, box filtered like the
- * line's width: alpha ramps over a pixel at both run ends, the full
- * coverage core and two fringes across; Gouraud alpha interpolates the
- * corner products of along and across coverage */
+/* a strip of a smooth line between the along distances e0 and e1 with the
+ * along coverage ca, the core and two fringes across */
 static void
-swtnl_smooth_run(struct gl_context *ctx, const float *a, const float *b,
-		 const float *pv, float len, float d0, float d1)
+smooth_strip(struct gl_context *ctx, const float *a, const float *b,
+	     const float *pv, float len, float e0, float e1, float ca)
 {
 	int n = TNL_CONTEXT(ctx)->clipspace.vertex_size / 4;
 	float w = CLAMP(ctx->Line.Width, ctx->Const.MinLineWidthAA,
@@ -662,45 +660,61 @@ swtnl_smooth_run(struct gl_context *ctx, const float *a, const float *b,
 	float nx = -dy / l, ny = dx / l;
 	float in = MAX2(w - 0.5f, 0.0f), out = w + 0.5f, cin = MIN2(w * 2, 1.0f);
 	float across[4] = { -out, -in, in, out }, cx[4] = { 0, cin, cin, 0 };
-	float along[4], ca[4], peak = MIN2(d1 - d0, 1.0f), mid = (d0 + d1) / 2;
-	float p[4][NV04_VERTEX_DWORDS], q[4][NV04_VERTEX_DWORDS];
-	int i, j, c, na;
+	float p[2][NV04_VERTEX_DWORDS], q[4][NV04_VERTEX_DWORDS];
+	static const int ci[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+	int j, c;
 
-	if (d1 - d0 >= 1.0f) {
-		along[0] = d0 - 0.5f; along[1] = d0 + 0.5f;
-		along[2] = d1 - 0.5f; along[3] = d1 + 0.5f;
-		ca[0] = 0; ca[1] = 1; ca[2] = 1; ca[3] = 0;
-		na = 4;
-	} else {
-		along[0] = mid - 0.5f - (d1 - d0) / 2; along[1] = mid;
-		along[2] = mid + 0.5f + (d1 - d0) / 2;
-		ca[0] = 0; ca[1] = peak; ca[2] = 0;
-		na = 3;
-	}
-	for (i = 0; i < na; i++)
-		line_point(p[i], a, b, len, along[i], n);
+	line_point(p[0], a, b, len, e0, n);
+	line_point(p[1], a, b, len, e1, n);
+	for (j = 0; j < 3; j++) {
+		if (across[j] == across[j + 1])
+			continue;
+		for (c = 0; c < 4; c++) {
+			int u = ci[c][0], v = j + ci[c][1];
 
-	for (i = 0; i + 1 < na; i++) {
-		for (j = 0; j < 3; j++) {
-			static const int ci[4][2] = { { 0, 0 }, { 1, 0 },
-						      { 1, 1 }, { 0, 1 } };
-
-			if (across[j] == across[j + 1])
-				continue;
-			for (c = 0; c < 4; c++) {
-				int u = i + ci[c][0], v = j + ci[c][1];
-
-				memcpy(q[c], p[u], n * 4);
-				q[c][0] += nx * across[v];
-				q[c][1] += ny * across[v];
-				if (pv)
-					flat_colors(q[c], pv);
-				if (ca[u] * cx[v] < 1.0f)
-					scale_alpha(q[c], ca[u] * cx[v]);
-			}
-			swtnl_emit_quad(ctx, q);
+			memcpy(q[c], p[u], n * 4);
+			q[c][0] += nx * across[v];
+			q[c][1] += ny * across[v];
+			if (pv)
+				flat_colors(q[c], pv);
+			if (ca * cx[v] < 1.0f)
+				scale_alpha(q[c], ca * cx[v]);
 		}
+		swtnl_emit_quad(ctx, q);
 	}
+}
+
+/* one on-run [d0, d1) of a smooth stippled line, box filtered like the
+ * line's width: along the major axis each pixel column [c - 0.5, c + 0.5]
+ * around a centre c gets the run's exact coverage as a constant, the
+ * columns of full coverage one strip; no steep alpha gradients */
+static void
+swtnl_smooth_run(struct gl_context *ctx, const float *a, const float *b,
+		 const float *pv, float len, float d0, float d1)
+{
+	int k = fabsf(b[0] - a[0]) >= fabsf(b[1] - a[1]) ? 0 : 1;
+	float s = b[k] >= a[k] ? 1.0f : -1.0f;
+	/* along distance of the pixel centre before d0 - 0.5 */
+	float off = (floorf(a[k] + s * (d0 - 0.5f)) + 0.5f - a[k]) * s;
+	float dc, full0 = -1, full1 = -1;
+
+	if (s < 0)
+		off = (ceilf(a[k] + s * (d0 - 0.5f)) - 0.5f - a[k]) * s;
+	for (dc = off; dc < d1 + 0.5f; dc += 1.0f) {
+		float cov = MIN2(dc + 0.5f, d1) - MAX2(dc - 0.5f, d0);
+
+		if (cov <= 0.0f)
+			continue;
+		if (cov >= 1.0f) {
+			if (full0 < 0)
+				full0 = dc - 0.5f;
+			full1 = dc + 0.5f;
+			continue;
+		}
+		smooth_strip(ctx, a, b, pv, len, dc - 0.5f, dc + 0.5f, cov);
+	}
+	if (full0 >= -0.5f)
+		smooth_strip(ctx, a, b, pv, len, full0, full1, 1.0f);
 }
 
 static void
