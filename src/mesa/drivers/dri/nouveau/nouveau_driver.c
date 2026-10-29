@@ -154,9 +154,19 @@ nouveau_clear(struct gl_context *ctx, GLbitfield buffers)
 					  ctx->Depth.Mask) ? ~0 : 0,
 					 (buffers & BUFFER_BIT_STENCIL ?
 					  ctx->Stencil.WriteMask[0] : 0));
-			value = pack_zs_f(s->format,
-					  ctx->Depth.Clear,
-					  ctx->Stencil.Clear);
+			/* the NV04 engines store round(z * 2^24) (measured
+			 * with tools/nv04-ztest): clear to the same value so
+			 * GL_EQUAL meets drawn depths */
+			if (context_chipset(ctx) >= 0x04 &&
+			    context_chipset(ctx) < 0x10 &&
+			    s->format != MESA_FORMAT_Z_UNORM16)
+				value = pack_zs_i(s->format, MIN2((uint32_t)
+					(ctx->Depth.Clear * 16777216.0 + 0.5),
+					0xffffff) << 8, ctx->Stencil.Clear);
+			else
+				value = pack_zs_f(s->format,
+						  ctx->Depth.Clear,
+						  ctx->Stencil.Clear);
 
 			if (mask)
 				context_drv(ctx)->surface_fill(
