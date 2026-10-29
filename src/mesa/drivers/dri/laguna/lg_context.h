@@ -211,6 +211,7 @@ struct lg_context {
    /* Hardware state latched for the pending primitives */
    GLuint render;		/* LAGUNA_REG_RENDER bits */
    GLuint fog_color;		/* RGB888 */
+   GLuint blend_src, blend_dst;	/* LAGUNA_REG_BLEND_* of BLEND_CONST */
    GLboolean dither;
    struct lg_setup setup;	/* header flags and texture scale */
    lgTextureObjectPtr CurrentTexObj;

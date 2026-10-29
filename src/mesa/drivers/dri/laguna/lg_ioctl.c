@@ -165,7 +165,9 @@ lgEmitHwState( lgContextPtr lmesa, unsigned ndw )
    }
 
    if (lmesa->dirty & LG_UPLOAD_STATE) {
-      GLuint n = lmesa->dither ? 4 + 8 : 4, *p, i;
+      const GLboolean bconst = (lmesa->render & LAGUNA_RENDER_BLEND_MASK) ==
+			       LAGUNA_RENDER_BLEND_CONST;
+      GLuint n = 4 + (lmesa->dither ? 8 : 0) + (bconst ? 2 : 0), *p, i;
 
       p = lg_cmdbuf_packet( &lmesa->cmdbuf, LAGUNA_PKT_STATE, 2 * n );
       if (!p)
@@ -179,6 +181,12 @@ lgEmitHwState( lgContextPtr lmesa, unsigned ndw )
       *p++ = lmesa->colorkey ? 0x0f000000 | LG_COLORKEY : 0;
       *p++ = LAGUNA_REG_COLORKEY_HIGH;
       *p++ = lmesa->colorkey ? LG_COLORKEY : 0;
+      if (bconst) {
+	 *p++ = LAGUNA_REG_BLEND_SRC;
+	 *p++ = lmesa->blend_src;
+	 *p++ = LAGUNA_REG_BLEND_DST;
+	 *p++ = lmesa->blend_dst;
+      }
       if (lmesa->dither) {
 	 for (i = 0; i < 8; i++) {
 	    *p++ = LAGUNA_REG_DITHER + 4 * i;

@@ -190,10 +190,34 @@ lgMultiplyBlend( const struct gl_context *ctx )
 	   (src == GL_DST_COLOR && dst == GL_ZERO));
 }
 
+/*
+ * Constant factor blending of the HAL (CLVMD3D 0xb00b79b6, run-tri.py):
+ * ONE / ONE, ZERO / ONE and ZERO / ZERO as source and destination factors
+ * 0xffffff / 0; ONE / ZERO is no blend.  Returns the factors' GL enums
+ * valid, false for any other function.
+ */
+static GLboolean
+lgConstBlend( const struct gl_context *ctx, GLuint *src, GLuint *dst )
+{
+   const GLenum s = ctx->Color.Blend[0].SrcRGB, d = ctx->Color.Blend[0].DstRGB;
+
+   if (ctx->Color.Blend[0].EquationRGB != GL_FUNC_ADD ||
+       (s != GL_ZERO && s != GL_ONE) || (d != GL_ZERO && d != GL_ONE) ||
+       (ctx->DrawBuffer->Visual.alphaBits &&
+	(ctx->Color.Blend[0].EquationA != GL_FUNC_ADD ||
+	 ctx->Color.Blend[0].SrcA != s || ctx->Color.Blend[0].DstA != d)))
+      return GL_FALSE;
+   *src = s == GL_ONE ? 0xffffff : 0;
+   *dst = d == GL_ONE ? 0xffffff : 0;
+   return GL_TRUE;
+}
+
 static void lgUpdateHwState( struct gl_context *ctx )
 {
    lgContextPtr lmesa = LG_CONTEXT(ctx);
-   const GLboolean blend = ctx->Color.BlendEnabled;
+   GLuint bsrc = 0xffffff, bdst = 0;
+   GLboolean blend = ctx->Color.BlendEnabled;
+   GLboolean const_blend = blend && lgConstBlend( ctx, &bsrc, &bdst );
    const GLboolean colorkey = lmesa->colorkey;
    /* Without depth test the engine must neither read nor write Z */
    GLuint render = LAGUNA_RENDER_ZALWAYS | LAGUNA_RENDER_ZWRITE_DISABLE;
@@ -201,6 +225,8 @@ static void lgUpdateHwState( struct gl_context *ctx )
    GLboolean dither = ctx->Color.DitherFlag;
    GLubyte c[3];
 
+   if (const_blend && bsrc && !bdst)
+      blend = const_blend = GL_FALSE;
    lmesa->mul_blend = blend && lmesa->lightmap_blend && lgMultiplyBlend( ctx );
    flags = lgUpdateTextureState( ctx );
 
@@ -216,7 +242,10 @@ static void lgUpdateHwState( struct gl_context *ctx )
    FALLBACK( ctx, LG_FALLBACK_DEPTH_NEVER, ctx->Depth.Test && lmesa->depth_rb &&
 	     ctx->Depth.Func == GL_NEVER );
 
-   if (blend) {
+   if (const_blend) {
+      render |= LAGUNA_RENDER_BLEND_CONST;
+      flags |= LAGUNA_PRIM_BLEND;
+   } else if (blend) {
       /* The HAL blends by the texture alpha with 4444 / 8888 textures, by
        * the iterated alpha otherwise, 1555 alpha with LAGUNA_TEX_ALPHA1
        */
@@ -233,7 +262,7 @@ static void lgUpdateHwState( struct gl_context *ctx )
       flags |= LAGUNA_PRIM_ALPHA;
    }
    /* The secondary colour would be added before the multiply */
-   FALLBACK( ctx, LG_FALLBACK_BLEND, blend &&
+   FALLBACK( ctx, LG_FALLBACK_BLEND, blend && !const_blend &&
 	     (lmesa->mul_blend ? _mesa_need_secondary_color( ctx ) :
 	      !lgBlendSupported( ctx )) );
    FALLBACK( ctx, LG_FALLBACK_FOG, blend && ctx->Fog.Enabled );
@@ -257,11 +286,14 @@ static void lgUpdateHwState( struct gl_context *ctx )
    fog = (c[0] << 16) | (c[1] << 8) | c[2];
 
    if (render != lmesa->render || fog != lmesa->fog_color ||
-       dither != lmesa->dither || colorkey != lmesa->colorkey) {
+       dither != lmesa->dither || colorkey != lmesa->colorkey ||
+       (const_blend && (bsrc != lmesa->blend_src || bdst != lmesa->blend_dst))) {
       /* The texture packet carries the 1555 blend alpha bit */
       if ((render ^ lmesa->render) & LAGUNA_RENDER_BLEND_MASK)
 	 lmesa->dirty |= LG_UPLOAD_TEXTURE;
       lmesa->render = render;
+      lmesa->blend_src = bsrc;
+      lmesa->blend_dst = bdst;
       lmesa->fog_color = fog;
       lmesa->dither = dither;
       lmesa->dirty |= LG_UPLOAD_STATE;
