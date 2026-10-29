@@ -185,10 +185,14 @@ nouveau_context_init(struct gl_context *ctx, gl_api api,
 	}
 
 	/* Enable any supported extensions. */
-	ctx->Extensions.EXT_blend_color = true;
-	ctx->Extensions.EXT_blend_minmax = true;
-	ctx->Extensions.EXT_texture_filter_anisotropic = true;
-	ctx->Extensions.NV_texture_env_combine4 = true;
+	/* NV03 blends with fixed factor pairs only, has no anisotropic filter
+	 * and no combiners */
+	if (context_chipset(ctx) >= 0x04) {
+		ctx->Extensions.EXT_blend_color = true;
+		ctx->Extensions.EXT_blend_minmax = true;
+		ctx->Extensions.EXT_texture_filter_anisotropic = true;
+		ctx->Extensions.NV_texture_env_combine4 = true;
+	}
 	ctx->Const.MaxDrawBuffers = ctx->Const.MaxColorAttachments = 1;
 
 	/* This effectively disables 3D textures */
