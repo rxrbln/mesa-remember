@@ -694,7 +694,7 @@ static struct {
 #define DO_FULL_QUAD 1
 
 #define HAVE_BACK_COLORS  0
-#define HAVE_SPEC         0
+#define HAVE_SPEC         1
 #define HAVE_HW_FLATSHADE 0
 #define VERTEX lgVertex
 #define TAB rast_tab
@@ -722,10 +722,28 @@ do {								\
 #define VERT_SAVE_RGBA( idx )    color[idx] = v[idx]->ui[4]
 #define VERT_RESTORE_RGBA( idx ) v[idx]->ui[4] = color[idx]
 
+/* Secondary colour RGB, byte 3 is the fog factor */
+#define VERT_SET_SPEC( vtx, c )					\
+do {								\
+   UNCLAMPED_FLOAT_TO_UBYTE((vtx)->v.specular[0], (c)[0]);	\
+   UNCLAMPED_FLOAT_TO_UBYTE((vtx)->v.specular[1], (c)[1]);	\
+   UNCLAMPED_FLOAT_TO_UBYTE((vtx)->v.specular[2], (c)[2]);	\
+} while (0)
+
+#define VERT_COPY_SPEC( v0, v1 )		\
+do {						\
+   v0->v.specular[0] = v1->v.specular[0];	\
+   v0->v.specular[1] = v1->v.specular[1];	\
+   v0->v.specular[2] = v1->v.specular[2];	\
+} while (0)
+
+#define VERT_SAVE_SPEC( idx )    spec[idx] = v[idx]->ui[5]
+#define VERT_RESTORE_SPEC( idx ) v[idx]->ui[5] = spec[idx]
+
 #define LOCAL_VARS(n)					\
    lgContextPtr lmesa = LG_CONTEXT(ctx);		\
-   GLuint color[n] = { 0 };				\
-   (void) color;
+   GLuint color[n] = { 0 }, spec[n] = { 0 };		\
+   (void) color; (void) spec;
 
 /***********************************************************************
  *            Functions to draw basic unfilled primitives              *
