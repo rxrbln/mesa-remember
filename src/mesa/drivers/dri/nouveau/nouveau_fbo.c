@@ -27,6 +27,7 @@
 
 #include "nouveau_driver.h"
 #include "nouveau_fbo.h"
+#include "swrast/s_renderbuffer.h"
 #include "nouveau_context.h"
 #include "nouveau_texture.h"
 
@@ -72,7 +73,10 @@ set_renderbuffer_format(struct gl_renderbuffer *rb, GLenum internalFormat)
 		break;
 	case GL_DEPTH_COMPONENT:
 	case GL_DEPTH_COMPONENT24:
+	case GL_STENCIL_INDEX1_EXT:
+	case GL_STENCIL_INDEX4_EXT:
 	case GL_STENCIL_INDEX8_EXT:
+	case GL_STENCIL_INDEX16_EXT:
 	case GL_DEPTH24_STENCIL8_EXT:
 		rb->_BaseFormat  = GL_DEPTH_STENCIL;
 		rb->Format = MESA_FORMAT_S8_UINT_Z24_UNORM;
@@ -148,6 +152,13 @@ nouveau_renderbuffer_map(struct gl_context *ctx,
 	int stride;
 	int flags = 0;
 
+	/* the accumulation buffer is a swrast malloc renderbuffer */
+	if (swrast_renderbuffer(rb)->Buffer) {
+		_swrast_map_soft_renderbuffer(ctx, rb, x, y, w, h, mode,
+					      out_map, out_stride, flip_y);
+		return;
+	}
+
 	/* driver does not support GL_FRAMEBUFFER_FLIP_Y_MESA */
 	assert((rb->Name == 0) == flip_y);
 
@@ -177,6 +188,8 @@ static void
 nouveau_renderbuffer_unmap(struct gl_context *ctx,
 			   struct gl_renderbuffer *rb)
 {
+	if (swrast_renderbuffer(rb)->Buffer)
+		_swrast_unmap_soft_renderbuffer(ctx, rb);
 }
 
 static GLboolean

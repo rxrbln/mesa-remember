@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include "main/mtypes.h"
 #include "main/fbobject.h"
+#include "main/accum.h"
 
 #include "nouveau_driver.h"
 #include "nouveau_context.h"
@@ -112,6 +113,12 @@ nouveau_clear(struct gl_context *ctx, GLbitfield buffers)
 
 	nouveau_validate_framebuffer(ctx);
 	get_scissors(fb, &x, &y, &w, &h);
+
+	/* the accumulation buffer is a swrast malloc renderbuffer */
+	if (buffers & BUFFER_BIT_ACCUM) {
+		_mesa_clear_accum_buffer(ctx);
+		buffers &= ~BUFFER_BIT_ACCUM;
+	}
 
 	for (i = 0; i < BUFFER_COUNT; i++) {
 		struct nouveau_surface *s;
