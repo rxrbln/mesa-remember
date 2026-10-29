@@ -197,6 +197,8 @@ struct trident_context {
 	GLboolean hw_lines, hw_points;	/* the engine draws them in this state */
 	GLboolean vtx_ok;		/* small triangles may take the vertex setup */
 	GLboolean alpha_threshold;	/* driconf: key partial alpha when blended */
+	GLboolean vertex_alpha_untextured;	/* driconf, see trident_resolve_alpha */
+	GLboolean drop_texture;		/* this state draws untextured */
 	GLuint *vb;
 	GLuint vb_used;			/* dwords */
 	GLuint vb_size;			/* dwords */

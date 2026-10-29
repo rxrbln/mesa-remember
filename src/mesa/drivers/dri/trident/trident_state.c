@@ -335,6 +335,7 @@ static GLboolean trident_resolve_alpha(tridentContextPtr tmesa)
 	GLboolean tex_alpha = GL_FALSE;
 
 	tmesa->vertex_alpha_read = GL_FALSE;
+	tmesa->drop_texture = GL_FALSE;
 	k->on = GL_FALSE;
 	if (!atest && !blend)
 		return GL_TRUE;
@@ -351,8 +352,19 @@ static GLboolean trident_resolve_alpha(tridentContextPtr tmesa)
 	/* REPLACE of an alpha texture is the only state without vertex alpha */
 	if (!t || env != GL_REPLACE || !tex_alpha) {
 		tmesa->vertex_alpha_read = GL_TRUE;
-		if (!tmesa->assume_alpha_one)
+		if (!tmesa->assume_alpha_one) {
+			/* textured and translucent by vertex alpha (particles):
+			 * an approximation untextured with the engine's one
+			 * alpha per triangle (driconf vertex_alpha_untextured) */
+			if (t && tmesa->vertex_alpha_untextured && !atest &&
+			    (tmesa->ctx_flags & TRIDENT_CTX_BLEND) &&
+			    tmesa->blend_src == TRIDENT_BLEND_SRC_ALPHA &&
+			    tmesa->blend_dst == TRIDENT_BLEND_INV_SRC_ALPHA) {
+				tmesa->drop_texture = GL_TRUE;
+				return GL_TRUE;
+			}
 			return !t;
+		}
 	}
 
 	if (tex_alpha && !t->alpha_opaque) {
@@ -432,6 +444,14 @@ void tridentUpdateHwState(struct gl_context *ctx)
 	tmesa->ctx_flags |= tridentUpdateTextureState(ctx);
 	tex = tmesa->CurrentTexObj != NULL;
 	alpha_ok = trident_resolve_alpha(tmesa);
+	if (tmesa->drop_texture) {
+		tmesa->CurrentTexObj = NULL;
+		tmesa->tex_bo = NULL;
+		tmesa->ctx_flags &= ~(TRIDENT_CTX_PERSPECTIVE | TRIDENT_CTX_MODULATE |
+				      TRIDENT_CTX_BILINEAR | TRIDENT_CTX_MIPMAP |
+				      TRIDENT_CTX_CLAMP);
+		tex = GL_FALSE;
+	}
 	if (tex && !tridentUploadCurrentTexture(ctx)) {
 		FALLBACK(tmesa, TRIDENT_FALLBACK_TEXTURE, GL_TRUE);
 		tex = GL_FALSE;
