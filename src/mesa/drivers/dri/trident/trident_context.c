@@ -29,11 +29,10 @@
 #include "drm-uapi/trident_drm.h"
 #include "trident_context.h"
 #include "trident_dd.h"
+#include "trident_ioctl.h"
 
-void tridentFlushCmdBuf(tridentContextPtr tmesa)
-{
-	trident_cmdbuf_flush(&tmesa->cmdbuf);
-}
+/* vertices of one triangle packet, about 3000 triangles */
+#define TRIDENT_VB_DWORDS	(64 * 1024)
 
 GLboolean tridentCreateContext(gl_api api, const struct gl_config *glVisual,
 			       __DRIcontext *driContextPriv,
@@ -70,6 +69,7 @@ GLboolean tridentCreateContext(gl_api api, const struct gl_config *glVisual,
 	_mesa_init_driver_functions(&functions);
 	_tnl_init_driver_draw_function(&functions);
 	tridentInitDriverFuncs(&functions);
+	tridentInitIoctlFuncs(&functions);
 	tridentInitTextureFuncs(&functions);
 	tridentInitRenderbufferFuncs(&functions);
 
@@ -90,7 +90,6 @@ GLboolean tridentCreateContext(gl_api api, const struct gl_config *glVisual,
 	_mesa_meta_init(ctx);
 
 	tmesa->cpp = glVisual->rgbBits > 16 ? 4 : 2;
-	tmesa->new_state = TRIDENT_NEW_ALL;
 
 	ctx->Const.MaxTextureUnits = 1;
 	ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 1;
@@ -118,7 +117,13 @@ GLboolean tridentCreateContext(gl_api api, const struct gl_config *glVisual,
 	tridentDDInitSpanFuncs(ctx);
 	tridentDDInitState(tmesa);
 
-	trident_cmdbuf_init(&tmesa->cmdbuf, &screen->bom);
+	trident_cmdbuf_init(&tmesa->cmdbuf);
+	tmesa->vb_size = TRIDENT_VB_DWORDS;
+	tmesa->vb = malloc(tmesa->vb_size * sizeof(GLuint));
+	if (!tmesa->vb) {
+		*error = __DRI_CTX_ERROR_NO_MEMORY;
+		goto fail;
+	}
 
 	if (driQueryOptionb(&tmesa->optionCache, "no_rast")) {
 		fprintf(stderr, "trident: disabling 3D acceleration\n");
@@ -147,6 +152,7 @@ fail:
 	_mesa_meta_free(ctx);
 	_mesa_free_context_data(ctx, true);
 	trident_cmdbuf_fini(&tmesa->cmdbuf);
+	free(tmesa->vb);
 	driDestroyOptionCache(&tmesa->optionCache);
 	align_free(tmesa);
 	return GL_FALSE;
@@ -174,6 +180,7 @@ void tridentDestroyContext(__DRIcontext *driContextPriv)
 	tridentFreeVB(ctx);
 	_mesa_free_context_data(ctx, true);
 	trident_cmdbuf_fini(&tmesa->cmdbuf);
+	free(tmesa->vb);
 	driDestroyOptionCache(&tmesa->optionCache);
 	align_free(tmesa);
 	driContextPriv->driverPrivate = NULL;
@@ -239,11 +246,17 @@ void trident_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable
 		trident_bo_unref(bo);
 	}
 
-	if (drb && drawable->w > 0 && drawable->h > 0) {
-		const unsigned pitch = ALIGN(drawable->w, 32) * drb->cpp;
+	/* The engine addresses 16 bit depth with the colour buffer's pixel pitch */
+	if (drb && drawable->w > 0 && drawable->h > 0 &&
+	    (tfb->color_rb[1] ? tfb->color_rb[1] : tfb->color_rb[0])) {
+		const struct trident_renderbuffer *crb = tfb->color_rb[1] ?
+			tfb->color_rb[1] : tfb->color_rb[0];
+		const unsigned pitch = crb->cpp ?
+			crb->pitch / crb->cpp * drb->cpp : 0;
 		const uint64_t size = (uint64_t)pitch * drawable->h;
 
-		if (!drb->bo || drb->pitch != pitch || drb->bo->size < size) {
+		if (pitch && (!drb->bo || drb->pitch != pitch ||
+			      drb->bo->size < size)) {
 			struct trident_bo *bo = trident_bo_create(&tscreen->bom,
 				ALIGN(size, 4096), TRIDENT_GEM_DOMAIN_VRAM);
 			trident_bo_reference(&drb->bo, bo);
@@ -252,7 +265,8 @@ void trident_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable
 		}
 	}
 
-	tmesa->new_state |= TRIDENT_NEW_CONTEXT | TRIDENT_NEW_CLIP;
+	tmesa->dirty |= TRIDENT_UPLOAD_ALL;
+	tmesa->NewGLState |= _NEW_BUFFERS;
 	driUpdateFramebufferSize(&tmesa->glCtx, drawable);
 }
 
@@ -309,7 +323,8 @@ GLboolean tridentMakeCurrent(__DRIcontext *driContextPriv,
 		trident_update_renderbuffers(driContextPriv, driReadPriv);
 		driContextPriv->dri2.read_stamp = driReadPriv->dri2.stamp;
 	}
-	tmesa->new_state |= TRIDENT_NEW_CONTEXT | TRIDENT_NEW_CLIP;
+	tmesa->dirty |= TRIDENT_UPLOAD_ALL;
+	tmesa->NewGLState = ~0;
 	_mesa_make_current(&tmesa->glCtx, drfb, readfb);
 	_mesa_update_state(&tmesa->glCtx);
 	tridentUpdateDrawBuffer(&tmesa->glCtx);

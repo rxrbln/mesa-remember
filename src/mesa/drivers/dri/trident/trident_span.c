@@ -3,8 +3,8 @@
  * Software span access to Trident renderbuffers (swrast fallbacks + readback).
  * Copyright 2026 René Rebe <rene@exactco.de>  (adapted from mach64 by G. Hughes)
  *
- * SUBMIT is synchronous, so flushing the command buffer is a full wait for
- * rendering; no separate BO wait is needed before CPU access.
+ * CPU access flushes the batch that references the buffer and waits for it
+ * (tridentWaitRenderbuffer).
  */
 #include <stdlib.h>
 
@@ -19,6 +19,7 @@
 #include "util/u_memory.h"
 
 #include "trident_context.h"
+#include "trident_ioctl.h"
 #include "trident_span.h"
 #include "trident_swap.h"
 
@@ -89,8 +90,7 @@ static void trident_map_renderbuffer(struct gl_context *ctx,
 		return;
 	}
 
-	/* synchronous submit: flushing is a full wait for rendering */
-	tridentFlushCmdBuf(tmesa);
+	tridentWaitRenderbuffer(tmesa, trb, mode);
 
 	map = trident_bo_map(trb->bo);
 	if (!map) {

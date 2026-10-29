@@ -3,6 +3,7 @@
  * Trident classic DRI screen / driver entry points.
  * Copyright 2026 René Rebe <rene@exactco.de>  (adapted from mach64 by G. Hughes)
  */
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <xf86drm.h>
@@ -16,7 +17,9 @@
 #include "utils.h"
 #include "GL/internal/dri_interface.h"
 
+#include "drm-uapi/trident_drm.h"
 #include "trident_context.h"
+#include "trident_ioctl.h"
 #include "trident_span.h"
 #include "trident_dd.h"
 
@@ -46,7 +49,7 @@ static const __DRIconfig **trident_fill_in_modes(void)
 	static const GLenum back_buffer_modes[] = {
 		__DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
 	};
-	/* depth is software; advertise 0/16 bit, stencil in software */
+	/* 16 bit hardware depth, stencil in software */
 	static const uint8_t depth_bits[] = { 0, 16, 16 };
 	static const uint8_t stencil_bits[] = { 0, 0, 8 };
 	uint8_t msaa_samples_array[1] = { 0 };
@@ -150,10 +153,34 @@ static void trident_destroy_screen(__DRIscreen *driScreen)
 	driScreen->driverPrivate = NULL;
 }
 
+static int trident_getparam(int fd, uint32_t param, uint64_t *value)
+{
+	struct drm_trident_getparam gp;
+
+	memset(&gp, 0, sizeof(gp));
+	gp.param = param;
+	if (drmIoctl(fd, DRM_IOCTL_TRIDENT_GETPARAM, &gp))
+		return -errno;
+	*value = gp.value;
+	return 0;
+}
+
 static const __DRIconfig **trident_init_screen(__DRIscreen *driScreen)
 {
 	tridentScreenPtr screen;
-	drmDevicePtr dev;
+	drmVersionPtr version;
+	uint64_t value;
+
+	version = drmGetVersion(driScreen->fd);
+	if (!version || version->version_major != 1) {
+		fprintf(stderr, "trident: kernel driver %d.%d is not supported\n",
+			version ? version->version_major : 0,
+			version ? version->version_minor : 0);
+		if (version)
+			drmFreeVersion(version);
+		return NULL;
+	}
+	drmFreeVersion(version);
 
 	screen = calloc(1, sizeof(*screen));
 	if (!screen)
@@ -161,13 +188,14 @@ static const __DRIconfig **trident_init_screen(__DRIscreen *driScreen)
 	screen->driScreen = driScreen;
 	driScreen->driverPrivate = screen;
 
-	/* no getparam ioctl; read the PCI device id straight from libdrm */
-	screen->chipset = 0x9750;
-	if (drmGetDevice2(driScreen->fd, 0, &dev) == 0) {
-		if (dev->bustype == DRM_BUS_PCI)
-			screen->chipset = dev->deviceinfo.pci->device_id;
-		drmFreeDevice(&dev);
-	}
+	if (trident_getparam(driScreen->fd, TRIDENT_PARAM_CHIP_ID, &value) ||
+	    trident_getparam(driScreen->fd, TRIDENT_PARAM_VRAM_SIZE,
+			     &screen->vram_size))
+		goto fail;
+	screen->chipset = value;
+	if (trident_getparam(driScreen->fd, TRIDENT_PARAM_VRAM_AVAIL,
+			     &screen->vram_avail) || !screen->vram_avail)
+		screen->vram_avail = screen->vram_size;
 
 	if (!trident_bo_manager_init(&screen->bom, driScreen->fd))
 		goto fail;

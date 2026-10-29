@@ -9,7 +9,8 @@
 
 typedef struct trident_screen {
 	int chipset;			/* PCI device ID (0x9750/0x9850)	*/
-	uint64_t vram_size;		/* best-effort, 0 if unknown		*/
+	uint64_t vram_size;		/* video memory for buffer objects	*/
+	uint64_t vram_avail;		/* of it beside the display reservation	*/
 	__DRIscreen *driScreen;
 	struct trident_bo_manager bom;
 	driOptionCache optionCache;

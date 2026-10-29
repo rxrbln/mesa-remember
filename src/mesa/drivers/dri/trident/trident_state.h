@@ -7,9 +7,7 @@
 
 extern void tridentDDInitState(tridentContextPtr tmesa);
 extern void tridentDDInitStateFuncs(struct gl_context *ctx);
-extern void tridentDDUpdateHWState(struct gl_context *ctx);
 extern void tridentCalcViewport(struct gl_context *ctx);
 extern void tridentUpdateDrawBuffer(struct gl_context *ctx);
-extern void tridentEmitRenderTarget(tridentContextPtr tmesa);
 
 #endif

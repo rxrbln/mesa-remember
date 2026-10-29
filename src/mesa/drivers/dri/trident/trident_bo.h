@@ -25,7 +25,6 @@ struct trident_bo {
 	uint32_t handle;
 	uint32_t name;			/* flink name, 0 for local objects */
 	uint64_t size;
-	uint64_t gpu_addr;		/* VRAM offset the engine addresses */
 	void *map;
 };
 
@@ -39,6 +38,8 @@ struct trident_bo *trident_bo_open_name(struct trident_bo_manager *bom,
 void trident_bo_ref(struct trident_bo *bo);
 void trident_bo_unref(struct trident_bo *bo);
 void *trident_bo_map(struct trident_bo *bo);
+int trident_bo_wait(struct trident_bo *bo, uint32_t flags);
+bool trident_bo_busy(struct trident_bo *bo);
 
 static inline void
 trident_bo_reference(struct trident_bo **dst, struct trident_bo *src)

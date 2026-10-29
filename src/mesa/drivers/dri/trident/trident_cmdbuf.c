@@ -1,124 +1,160 @@
 // SPDX-License-Identifier: MIT
 /*
- * Command-stream accumulation and submission for the Trident classic DRI driver.
- * Copyright 2026 René Rebe <rene@exactco.de>
+ * Packet stream and buffer list of a Trident command submission.
+ * Copyright 2026 René Rebe <rene@exactco.de>  (after the s3v driver)
  */
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <xf86drm.h>
 
-#include "drm-uapi/trident_drm.h"
+#include "util/macros.h"
 #include "trident_cmdbuf.h"
 
-#define TRIDENT_CMDBUF_INIT_RECORDS 1024
-
 void
-trident_cmdbuf_init(struct trident_cmdbuf *cb, struct trident_bo_manager *bom)
+trident_cmdbuf_init(struct trident_cmdbuf *cb)
 {
 	memset(cb, 0, sizeof(*cb));
-	cb->bom = bom;
-	cb->size = TRIDENT_CMDBUF_INIT_RECORDS;
-	cb->buf = malloc(cb->size * 2 * sizeof(uint32_t));
+}
+
+static void
+trident_cmdbuf_reset(struct trident_cmdbuf *cb)
+{
+	unsigned i;
+
+	for (i = 0; i < cb->nr_bos; i++)
+		trident_bo_unref(cb->bos[i]);
+
+	cb->used = 0;
+	cb->nr_bos = 0;
+	cb->bo_size = 0;
 }
 
 void
 trident_cmdbuf_fini(struct trident_cmdbuf *cb)
 {
-	unsigned i;
-
-	for (i = 0; i < cb->nr_bos; i++)
-		trident_bo_unref(cb->bos[i]);
-	free(cb->bos);
+	trident_cmdbuf_reset(cb);
 	free(cb->buf);
+	free(cb->bo_list);
+	free(cb->bos);
 	memset(cb, 0, sizeof(*cb));
 }
 
-static void
-cmdbuf_grow(struct trident_cmdbuf *cb, unsigned need)
+/* Returns the payload of a new packet with ndw dwords */
+uint32_t *
+trident_cmdbuf_packet(struct trident_cmdbuf *cb, unsigned type, unsigned ndw)
 {
-	if (cb->used + need <= cb->size)
-		return;
-	while (cb->used + need > cb->size)
-		cb->size *= 2;
-	cb->buf = realloc(cb->buf, cb->size * 2 * sizeof(uint32_t));
+	uint32_t *pkt;
+
+	if (cb->used + 1 + ndw > cb->size) {
+		unsigned size = MAX2(cb->size * 2, cb->used + 1 + ndw);
+		uint32_t *buf = realloc(cb->buf, size * sizeof(uint32_t));
+
+		if (!buf)
+			return NULL;
+		cb->buf = buf;
+		cb->size = size;
+	}
+
+	pkt = cb->buf + cb->used;
+	pkt[0] = TRIDENT_PKT(type, ndw);
+	cb->used += 1 + ndw;
+	return pkt + 1;
 }
 
-void
-trident_cmdbuf_emit(struct trident_cmdbuf *cb, uint32_t reg, uint32_t val)
-{
-	cmdbuf_grow(cb, 1);
-	cb->buf[cb->used * 2 + 0] = reg;
-	cb->buf[cb->used * 2 + 1] = val;
-	cb->used++;
-}
-
-void
-trident_cmdbuf_append(struct trident_cmdbuf *cb, const struct tr_cmd *tc)
-{
-	cmdbuf_grow(cb, tc->n);
-	memcpy(&cb->buf[cb->used * 2], tc->recs, tc->n * 2 * sizeof(uint32_t));
-	cb->used += tc->n;
-}
-
+/* Returns the bo list index of bo, adding it if necessary */
 int
-trident_cmdbuf_add_bo(struct trident_cmdbuf *cb, struct trident_bo *bo)
+trident_cmdbuf_add_bo(struct trident_cmdbuf *cb, struct trident_bo *bo,
+		      uint32_t flags)
+{
+	unsigned i;
+
+	for (i = 0; i < cb->nr_bos; i++) {
+		if (cb->bos[i] == bo) {
+			cb->bo_list[i].flags |= flags;
+			return i;
+		}
+	}
+
+	if (cb->nr_bos == cb->max_bos) {
+		unsigned max = MAX2(cb->max_bos * 2, 16);
+		struct drm_trident_submit_bo *list;
+		struct trident_bo **bos;
+
+		list = realloc(cb->bo_list, max * sizeof(*list));
+		if (!list)
+			return -ENOMEM;
+		cb->bo_list = list;
+
+		bos = realloc(cb->bos, max * sizeof(*bos));
+		if (!bos)
+			return -ENOMEM;
+		cb->bos = bos;
+		cb->max_bos = max;
+	}
+
+	trident_bo_ref(bo);
+	cb->bos[i] = bo;
+	cb->bo_list[i].handle = bo->handle;
+	cb->bo_list[i].flags = flags;
+	cb->nr_bos++;
+	cb->bo_size += bo->size;
+	return i;
+}
+
+bool
+trident_cmdbuf_references(const struct trident_cmdbuf *cb,
+			  const struct trident_bo *bo)
 {
 	unsigned i;
 
 	for (i = 0; i < cb->nr_bos; i++)
 		if (cb->bos[i] == bo)
-			return 0;
-	if (cb->nr_bos >= cb->max_bos) {
-		cb->max_bos = cb->max_bos ? cb->max_bos * 2 : 16;
-		cb->bos = realloc(cb->bos, cb->max_bos * sizeof(*cb->bos));
+			return true;
+	return false;
+}
+
+/* Size the given buffers would add to the batch */
+uint64_t
+trident_cmdbuf_extra_size(const struct trident_cmdbuf *cb,
+			  struct trident_bo *const *bos, unsigned n)
+{
+	uint64_t size = 0;
+	unsigned i, j;
+
+	for (i = 0; i < n; i++) {
+		if (!bos[i] || trident_cmdbuf_references(cb, bos[i]))
+			continue;
+		for (j = 0; j < i; j++)
+			if (bos[j] == bos[i])
+				break;
+		if (j == i)
+			size += bos[i]->size;
 	}
-	trident_bo_ref(bo);
-	cb->bos[cb->nr_bos++] = bo;
-	return 0;
+	return size;
 }
 
 int
-trident_cmdbuf_flush(struct trident_cmdbuf *cb)
+trident_cmdbuf_submit(struct trident_cmdbuf *cb, int fd)
 {
-	struct drm_trident_submit sub;
-	struct trident_bo *cmdbo;
-	uint32_t *handles = NULL;
-	void *map;
-	unsigned i;
+	struct drm_trident_submit req;
 	int ret = 0;
 
-	if (!cb->used)
-		goto reset;
+	if (cb->used) {
+		memset(&req, 0, sizeof(req));
+		req.bos = (uintptr_t)cb->bo_list;
+		req.cmds = (uintptr_t)cb->buf;
+		req.nr_bos = cb->nr_bos;
+		req.cmds_size = cb->used * sizeof(uint32_t);
 
-	/* stage the record stream in a VRAM command BO (SUBMIT reads it there) */
-	cmdbo = trident_bo_create(cb->bom, cb->used * 2 * sizeof(uint32_t),
-				  TRIDENT_GEM_DOMAIN_VRAM);
-	if (!cmdbo)
-		return -ENOMEM;
-	map = trident_bo_map(cmdbo);
-	if (!map) { ret = -ENOMEM; goto out; }
-	memcpy(map, cb->buf, cb->used * 2 * sizeof(uint32_t));
-
-	if (cb->nr_bos) {
-		handles = malloc(cb->nr_bos * sizeof(uint32_t));
-		for (i = 0; i < cb->nr_bos; i++)
-			handles[i] = cb->bos[i]->handle;
+		if (drmIoctl(fd, DRM_IOCTL_TRIDENT_SUBMIT, &req)) {
+			ret = -errno;
+			fprintf(stderr, "trident: command submission failed: %s\n",
+				strerror(errno));
+		}
 	}
 
-	memset(&sub, 0, sizeof(sub));
-	sub.cmd_handle = cmdbo->handle;
-	sub.nr_records = cb->used;
-	sub.bo_count = cb->nr_bos;
-	sub.bo_handles = (uintptr_t)handles;
-	ret = drmIoctl(cb->bom->fd, DRM_IOCTL_TRIDENT_SUBMIT, &sub);
-	free(handles);
-out:
-	trident_bo_unref(cmdbo);
-reset:
-	for (i = 0; i < cb->nr_bos; i++)
-		trident_bo_unref(cb->bos[i]);
-	cb->nr_bos = 0;
-	cb->used = 0;
+	trident_cmdbuf_reset(cb);
 	return ret;
 }

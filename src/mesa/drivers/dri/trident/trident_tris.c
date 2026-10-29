@@ -3,18 +3,21 @@
  * Triangle/line/point rendering for the Trident classic DRI driver.
  * Copyright 2026 René Rebe <rene@exactco.de>  (modeled on i810 by K. Whitwell)
  *
- * Triangles and quads go to the GE via tr_3d_triangle (trident_cmd); lines and
- * points fall back to swrast (no verified GE line/point path yet).  Depth test,
- * blending and texturing fall back to swrast where the chip lacks the hardware
- * (see trident_state.c) - documented limits, never silently wrong output.
+ * Triangles and quads are queued as kernel vertices (struct drm_trident_vertex)
+ * in the engine's fixed point formats, as the vendor driver's setup produces
+ * them (docs/trident-3d/3D-NOTES.md); lines and points have no traced engine
+ * path and go to swrast.
  */
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include "main/glheader.h"
 #include "main/mtypes.h"
 #include "main/macros.h"
 #include "main/colormac.h"
 #include "main/state.h"
+#include "util/rounding.h"
 
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
@@ -24,22 +27,9 @@
 #include "tnl/t_vertex.h"
 
 #include "trident_context.h"
+#include "trident_ioctl.h"
 #include "trident_tris.h"
 #include "trident_vb.h"
-#include "trident_state.h"
-#include "trident_tex.h"
-
-/* GE primitive classes (reduced) */
-#define TRIDENT_PRIM_POINTS	0
-#define TRIDENT_PRIM_LINES	1
-#define TRIDENT_PRIM_TRIANGLES	2
-
-static const GLuint hw_prim[GL_POLYGON + 1] = {
-	TRIDENT_PRIM_POINTS, TRIDENT_PRIM_LINES, TRIDENT_PRIM_LINES,
-	TRIDENT_PRIM_LINES, TRIDENT_PRIM_TRIANGLES, TRIDENT_PRIM_TRIANGLES,
-	TRIDENT_PRIM_TRIANGLES, TRIDENT_PRIM_TRIANGLES, TRIDENT_PRIM_TRIANGLES,
-	TRIDENT_PRIM_TRIANGLES,
-};
 
 static const GLenum reduced_prim[GL_POLYGON + 1] = {
 	GL_POINTS, GL_LINES, GL_LINES, GL_LINES, GL_TRIANGLES, GL_TRIANGLES,
@@ -47,39 +37,10 @@ static const GLenum reduced_prim[GL_POLYGON + 1] = {
 };
 
 /***********************************************************************
- *                 Emit primitives to the GE                           *
+ *                 Queue triangles for the kernel                      *
  ***********************************************************************/
 
-static inline int32_t f_16_16(GLfloat v)
-{
-	return (int32_t)lroundf(v * 65536.0f);
-}
-
-static inline void trident_fill_vertex(const tridentVertex *s,
-				       struct tr_vertex *d, int textured)
-{
-	d->x = f_16_16(s->v.x);
-	d->y = f_16_16(s->v.y);
-	d->argb = s->v.color;
-	d->z = f_16_16(s->v.z);
-	if (textured) {
-		d->u = f_16_16(s->v.u);
-		d->v = f_16_16(s->v.v);
-		d->w = f_16_16(s->v.w);	/* EMIT_4F_VIEWPORT w (1/clipw) */
-	} else {
-		d->u = d->v = 0;
-		d->w = 0;
-	}
-}
-
-static void trident_emit(tridentContextPtr tmesa, struct tr_cmd *tc)
-{
-	if (tmesa->draw_rb && tmesa->draw_rb->bo)
-		trident_cmdbuf_add_bo(&tmesa->cmdbuf, tmesa->draw_rb->bo);
-	trident_cmdbuf_append(&tmesa->cmdbuf, tc);
-}
-
-/* signed area*2 in screen space, 16.16 collapsed to float for the sign only */
+/* signed area*2 in the flipped window space */
 static inline GLfloat trident_area(const tridentVertex *v0,
 				   const tridentVertex *v1,
 				   const tridentVertex *v2)
@@ -89,35 +50,64 @@ static inline GLfloat trident_area(const tridentVertex *v0,
 	return ex * fy - ey * fx;
 }
 
-static inline void trident_draw_triangle(tridentContextPtr tmesa,
-					 tridentVertexPtr v0,
-					 tridentVertexPtr v1,
-					 tridentVertexPtr v2)
+/* Whole pixel in 12.4, on the render target (the vendor snaps likewise) */
+static inline GLuint trident_coord(GLfloat c, GLuint max)
 {
-	uint32_t buf[3 * 8 * 2];
-	struct tr_cmd tc;
-	struct tr_vertex tv[3];
-	int tex = tmesa->vertex_size > 5;
+	GLint i = (GLint)_mesa_lroundevenf(c);
+
+	return (GLuint)CLAMP(i, 0, (GLint)max) << 4;
+}
+
+static void trident_draw_triangle(tridentContextPtr tmesa,
+				  tridentVertexPtr v0, tridentVertexPtr v1,
+				  tridentVertexPtr v2)
+{
+	const tridentVertex *v[3] = { v0, v1, v2 };
+	const struct trident_renderbuffer *rb = tmesa->draw_rb;
+	const GLboolean tex = tmesa->vertex_tex && tmesa->CurrentTexObj;
+	const GLboolean persp = tex &&
+		(tmesa->ctx_flags & TRIDENT_CTX_PERSPECTIVE);
+	struct drm_trident_vertex *out;
+	GLfloat scale = 1.0f, soff = 0.0f, toff = 0.0f, tw = 0.0f, th = 0.0f;
 	GLfloat a = trident_area(v0, v1, v2);
+	GLuint argb = v2->v.color;
+	GLboolean flat = tmesa->glCtx.Light.ShadeModel == GL_FLAT;
+	int i;
 
 	if ((a < 0 && tmesa->cull_neg_area) || (a > 0 && tmesa->cull_pos_area))
 		return;
+	if (!rb || !tridentReserveVertices(tmesa, TRIDENT_TRI_DWORDS))
+		return;
 
-	trident_fill_vertex(v0, &tv[0], tex);
-	trident_fill_vertex(v1, &tv[1], tex);
-	trident_fill_vertex(v2, &tv[2], tex);
+	if (tex) {
+		tw = (GLfloat)(1 << tmesa->CurrentTexObj->log2w) * 16.0f;
+		th = (GLfloat)(1 << tmesa->CurrentTexObj->log2h) * 16.0f;
+		/* integer wrap offset keeps the 12.4 texel coordinates small */
+		soff = floorf(MIN3(v0->v.s, v1->v.s, v2->v.s));
+		toff = floorf(MIN3(v0->v.t, v1->v.t, v2->v.t));
+	}
+	if (persp) {
+		int e;
 
-	/* No verified HW shade-mode flush (3D-NOTES §5 [O]); the GE gouraud-
-	 * interpolates, so force GL_FLAT by replicating the provoking (last)
-	 * vertex colour - correct without the open mode-word transport.
-	 */
-	if (tmesa->glCtx.Light.ShadeModel == GL_FLAT)
-		tv[0].argb = tv[1].argb = tv[2].argb;
+		/* 1/w normalised so the largest lands in [0.5, 1) */
+		frexpf(MAX3(v0->v.w, v1->v.w, v2->v.w), &e);
+		scale = ldexpf(1.0f, -e);
+	}
 
-	tr_begin(&tc, buf, 3 * 8);
-	/* depth-test draws are swrast-gated (no HW Z), so zenable=0 here */
-	tr_3d_triangle(&tc, tv, tex, tex, 0);
-	trident_emit(tmesa, &tc);
+	out = (struct drm_trident_vertex *)(tmesa->vb + tmesa->vb_used);
+	for (i = 0; i < 3; i++) {
+		const GLfloat rhw = persp ? v[i]->v.w * scale : 1.0f;
+
+		out[i].x = trident_coord(v[i]->v.x, rb->base.Base.Width);
+		out[i].y = trident_coord(v[i]->v.y, rb->base.Base.Height);
+		out[i].z = (GLuint)(CLAMP(v[i]->v.z, 0.0f, 1.0f) * 1048576.0f);
+		/* GL_FLAT takes the provoking (last) vertex colour */
+		out[i].argb = flat ? argb : v[i]->v.color;
+		out[i].u = tex ? (GLint)_mesa_lroundevenf((v[i]->v.s - soff) * tw * rhw) : 0;
+		out[i].v = tex ? (GLint)_mesa_lroundevenf((v[i]->v.t - toff) * th * rhw) : 0;
+		out[i].w = persp ? (GLuint)(rhw * 32768.0f) : 0;
+	}
+	tmesa->vb_used += TRIDENT_TRI_DWORDS;
 }
 
 static inline void trident_draw_quad(tridentContextPtr tmesa,
@@ -217,13 +207,16 @@ static struct {
 #define AREA_IS_CCW(a) ((a) > 0)
 #define GET_VERTEX(e) (tmesa->verts + ((e) * tmesa->vertex_size * sizeof(int)))
 
+/* the colour dword holds 0xAARRGGBB as a host value on any byte order */
 #define VERT_SET_RGBA(v, c)					\
 do {								\
-	GLubyte *vc = v->ub4[4];				\
-	UNCLAMPED_FLOAT_TO_UBYTE(vc[2], (c)[0]); /* R -> byte2 */\
-	UNCLAMPED_FLOAT_TO_UBYTE(vc[1], (c)[1]); /* G -> byte1 */\
-	UNCLAMPED_FLOAT_TO_UBYTE(vc[0], (c)[2]); /* B -> byte0 */\
-	UNCLAMPED_FLOAT_TO_UBYTE(vc[3], (c)[3]); /* A -> byte3 */\
+	GLubyte _r, _g, _b, _a;					\
+	UNCLAMPED_FLOAT_TO_UBYTE(_r, (c)[0]);			\
+	UNCLAMPED_FLOAT_TO_UBYTE(_g, (c)[1]);			\
+	UNCLAMPED_FLOAT_TO_UBYTE(_b, (c)[2]);			\
+	UNCLAMPED_FLOAT_TO_UBYTE(_a, (c)[3]);			\
+	v->ui[4] = ((GLuint)_a << 24) | ((GLuint)_r << 16) |	\
+		   ((GLuint)_g << 8) | _b;			\
 } while (0)
 
 #define VERT_COPY_RGBA(v0, v1) v0->ui[4] = v1->ui[4]
@@ -514,11 +507,6 @@ void tridentRasterPrimitive(struct gl_context *ctx, GLenum rprim)
 	tridentContextPtr tmesa = TRIDENT_CONTEXT(ctx);
 
 	tmesa->reduced_primitive = rprim;
-	tmesa->hw_primitive = hw_prim[rprim];
-
-	/* (re)assert the render target before a batch of GE primitives */
-	if (rprim == GL_TRIANGLES)
-		tridentEmitRenderTarget(tmesa);
 }
 
 void tridentRenderPrimitive(struct gl_context *ctx, GLenum prim)
@@ -536,58 +524,14 @@ void tridentRenderPrimitive(struct gl_context *ctx, GLenum prim)
 		tridentRasterPrimitive(ctx, rprim);
 }
 
-static void tridentRunPipeline(struct gl_context *ctx)
-{
-	tridentContextPtr tmesa = TRIDENT_CONTEXT(ctx);
-
-	tridentPrepareRender(tmesa);
-	if (tmesa->new_state)
-		tridentDDUpdateHWState(ctx);
-
-	if (!tmesa->Fallback && tmesa->NewGLState) {
-		if (tmesa->NewGLState & _TRIDENT_NEW_VERTEX)
-			tridentChooseVertexState(ctx);
-		if (tmesa->NewGLState & _TRIDENT_NEW_RENDER)
-			tridentChooseRenderState(ctx);
-		tmesa->NewGLState = 0;
-	}
-	_tnl_run_pipeline(ctx);
-}
-
+/* Projective texture coordinates need the software rasterizer */
 static void tridentRenderStart(struct gl_context *ctx)
 {
-	tridentContextPtr tmesa = TRIDENT_CONTEXT(ctx);
 	TNLcontext *tnl = TNL_CONTEXT(ctx);
-	GLboolean tex = ctx->Texture._EnabledCoordUnits != 0;
-	GLboolean tex_ok = GL_FALSE;
 
 	if (!tridentSetVertexFormat(ctx)) {
-		FALLBACK(tmesa, TRIDENT_FALLBACK_TEXTURE, GL_TRUE);
+		FALLBACK(TRIDENT_CONTEXT(ctx), TRIDENT_FALLBACK_TEXTURE, GL_TRUE);
 		tnl->Driver.Render.Start(ctx);
-		return;
-	}
-
-	/* HW texture: single unit 0, supported format -> bind; else swrast */
-	if (tex)
-		tex_ok = !(ctx->Texture._EnabledCoordUnits & ~1u) &&
-			 trident_update_texture(ctx, 0);
-	FALLBACK(tmesa, TRIDENT_FALLBACK_TEXTURE, tex && !tex_ok);
-	if (tmesa->Fallback) {
-		tnl->Driver.Render.Start(ctx);
-		return;
-	}
-
-	tridentEmitRenderTarget(tmesa);
-	if (tex_ok) {
-		struct trident_texture_object *tObj =
-			trident_tex_obj(ctx->Texture.Unit[0]._Current);
-		uint32_t buf[8 * 2];
-		struct tr_cmd tc;
-
-		tr_begin(&tc, buf, 8);
-		tr_3d_tex(&tc, &tObj->hwdesc);
-		trident_cmdbuf_add_bo(&tmesa->cmdbuf, tObj->bo);
-		trident_cmdbuf_append(&tmesa->cmdbuf, &tc);
 	}
 }
 
@@ -601,10 +545,12 @@ static void tridentRenderFinish(struct gl_context *ctx)
 /*           Transition to/from hardware rasterization.               */
 /**********************************************************************/
 
+/* indexed by the bit numbers of TRIDENT_FALLBACK_* */
 static const char * const fallbackStrings[] = {
-	"Texture", "glDrawBuffer(FRONT_AND_BACK)", "glReadBuffer",
-	"Stencil", "glRenderMode", "glLogicOp", "Depth test",
-	"Blend", "Rasterization disabled",
+	"Texture", "Draw buffer", "Stencil", "glRenderMode", "glLogicOp",
+	"Blend", "Alpha test", "Fog", "Colour mask", "Separate specular",
+	"Scissor or viewport outside the target", "Depth buffer",
+	"Rasterization disabled",
 };
 
 static const char *getFallbackString(GLuint bit)
@@ -626,6 +572,9 @@ void tridentFallback(tridentContextPtr tmesa, GLuint bit, GLboolean mode)
 			tridentFlushCmdBuf(tmesa);
 			_swsetup_Wakeup(ctx);
 			tmesa->RenderIndex = ~0;
+			if (getenv("TRIDENT_DEBUG_FALLBACK"))
+				fprintf(stderr, "trident: fallback %s\n",
+					getFallbackString(bit));
 		}
 	} else {
 		tmesa->Fallback &= ~bit;
@@ -640,8 +589,7 @@ void tridentFallback(tridentContextPtr tmesa, GLuint bit, GLboolean mode)
 			_tnl_invalidate_vertex_state(ctx, ~0);
 			_tnl_invalidate_vertices(ctx, ~0);
 			tmesa->vertex_size = 0;
-			tmesa->NewGLState |= (_TRIDENT_NEW_RENDER | _TRIDENT_NEW_VERTEX);
-			(void)getFallbackString;
+			tmesa->NewGLState |= _TRIDENT_NEW_RENDER;
 		}
 	}
 }
@@ -658,7 +606,6 @@ void tridentInitTriFuncs(struct gl_context *ctx)
 
 	TRIDENT_CONTEXT(ctx)->RenderIndex = ~0;
 
-	tnl->Driver.RunPipeline = tridentRunPipeline;
 	tnl->Driver.Render.Start = tridentRenderStart;
 	tnl->Driver.Render.Finish = tridentRenderFinish;
 	tnl->Driver.Render.PrimitiveNotify = tridentRenderPrimitive;

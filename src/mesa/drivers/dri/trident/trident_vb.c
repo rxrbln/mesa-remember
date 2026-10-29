@@ -5,7 +5,7 @@
  *
  * The chip rasterizes with software T&L (tnl + swrast_setup), so the vertex is
  * window-space position + packed diffuse + one texcoord set; trident_tris.c
- * converts each built vertex to struct tr_vertex for the GE.
+ * converts each built vertex to the kernel's struct drm_trident_vertex.
  */
 #include "main/glheader.h"
 #include "main/mtypes.h"
@@ -60,7 +60,7 @@ GLboolean tridentSetVertexFormat(struct gl_context *ctx)
 
 	EMIT_ATTR(_TNL_ATTRIB_POS, EMIT_4F_VIEWPORT);
 
-	/* packed diffuse: the in-memory dword must read 0xAARRGGBB on the bus */
+	/* packed diffuse: the dword holds 0xAARRGGBB as a host value */
 #if UTIL_ARCH_LITTLE_ENDIAN
 	EMIT_ATTR(_TNL_ATTRIB_COLOR0, EMIT_4UB_4F_BGRA);
 #else
@@ -68,21 +68,19 @@ GLboolean tridentSetVertexFormat(struct gl_context *ctx)
 #endif
 
 	/* single TMU, non-projective only (projective -> software) */
+	tmesa->vertex_tex = GL_FALSE;
 	if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_TEX0)) {
 		if (VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 2)
 			return GL_FALSE;
 		EMIT_ATTR(_TNL_ATTRIB_TEX0, EMIT_2F);
+		tmesa->vertex_tex = GL_TRUE;
 	}
 
 	size = _tnl_install_attrs(ctx, tmesa->vertex_attrs,
 				  tmesa->vertex_attr_count,
 				  tmesa->ViewportMatrix, 0) / 4;
 
-	if (size != tmesa->vertex_size)
-		tridentFlushCmdBuf(tmesa);
-
 	tmesa->vertex_size = size;
-	tmesa->tnl_index_bitset = index_bitset;
 	tmesa->verts = (GLubyte *)tnl->clipspace.vertex_buf;
 	return GL_TRUE;
 }

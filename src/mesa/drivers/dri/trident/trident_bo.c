@@ -40,7 +40,7 @@ trident_bo_manager_fini(struct trident_bo_manager *bom)
 struct trident_bo *
 trident_bo_create(struct trident_bo_manager *bom, uint64_t size, uint32_t domain)
 {
-	struct drm_trident_gem_new req;
+	struct drm_trident_gem_create req;
 	struct trident_bo *bo;
 
 	bo = calloc(1, sizeof(*bo));
@@ -49,9 +49,9 @@ trident_bo_create(struct trident_bo_manager *bom, uint64_t size, uint32_t domain
 
 	memset(&req, 0, sizeof(req));
 	req.size = size;
-	req.domain = domain ? domain : TRIDENT_GEM_DOMAIN_VRAM;
-	if (drmIoctl(bom->fd, DRM_IOCTL_TRIDENT_GEM_NEW, &req)) {
-		fprintf(stderr, "trident: GEM_NEW of %llu bytes failed: %s\n",
+	req.flags = domain;
+	if (drmIoctl(bom->fd, DRM_IOCTL_TRIDENT_GEM_CREATE, &req)) {
+		fprintf(stderr, "trident: GEM_CREATE of %llu bytes failed: %s\n",
 			(unsigned long long)size, strerror(errno));
 		free(bo);
 		return NULL;
@@ -61,7 +61,6 @@ trident_bo_create(struct trident_bo_manager *bom, uint64_t size, uint32_t domain
 	bo->refcount = 1;
 	bo->handle = req.handle;
 	bo->size = size;
-	bo->gpu_addr = req.gpu_addr;
 	return bo;
 }
 
@@ -69,7 +68,6 @@ struct trident_bo *
 trident_bo_open_name(struct trident_bo_manager *bom, uint32_t name)
 {
 	struct drm_gem_open req;
-	struct drm_trident_gem_info info;
 	struct hash_entry *entry;
 	struct trident_bo *bo;
 
@@ -101,11 +99,6 @@ trident_bo_open_name(struct trident_bo_manager *bom, uint32_t name)
 	bo->handle = req.handle;
 	bo->name = name;
 	bo->size = req.size;
-
-	memset(&info, 0, sizeof(info));
-	info.handle = req.handle;
-	if (!drmIoctl(bom->fd, DRM_IOCTL_TRIDENT_GEM_INFO, &info))
-		bo->gpu_addr = info.gpu_addr;
 
 	_mesa_hash_table_insert(bom->names, (void *)(uintptr_t)name, bo);
 out:
@@ -183,4 +176,23 @@ trident_bo_map(struct trident_bo *bo)
 		munmap(map, bo->size);
 
 	return bo->map;
+}
+
+int
+trident_bo_wait(struct trident_bo *bo, uint32_t flags)
+{
+	struct drm_trident_gem_wait req;
+
+	memset(&req, 0, sizeof(req));
+	req.handle = bo->handle;
+	req.flags = flags;
+	if (drmIoctl(bo->bom->fd, DRM_IOCTL_TRIDENT_GEM_WAIT, &req))
+		return -errno;
+	return 0;
+}
+
+bool
+trident_bo_busy(struct trident_bo *bo)
+{
+	return trident_bo_wait(bo, TRIDENT_GEM_WAIT_NOWAIT) == -EBUSY;
 }

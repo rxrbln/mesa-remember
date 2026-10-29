@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright 2026 René Rebe <rene@exactco.de> */
+#ifndef __TRIDENT_IOCTL_H__
+#define __TRIDENT_IOCTL_H__
+
+#include "trident_context.h"
+
+void tridentInitIoctlFuncs(struct dd_function_table *functions);
+void tridentFlushVertices(tridentContextPtr tmesa);
+void tridentFlushCmdBuf(tridentContextPtr tmesa);
+GLboolean tridentReserveVertices(tridentContextPtr tmesa, GLuint ndw);
+void tridentWaitRenderbuffer(tridentContextPtr tmesa,
+			     struct trident_renderbuffer *rb, GLbitfield mode);
+
+#endif
