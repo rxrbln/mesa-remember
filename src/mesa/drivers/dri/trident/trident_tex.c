@@ -3,10 +3,14 @@
  * Texture support for the Trident classic DRI driver.
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
- * Hardware texturing (GE 0x2340-0x2368 block, formats in docs/trident-3d/
- * 3D-NOTES) is a later milestone; until then textured rendering drops to
- * swrast (see TRIDENT_FALLBACK_TEXTURE in trident_state.c), so the standard
- * Mesa texture image path is all that is needed here.
+ * The HW texture-bind register emission is now RE'd and implemented in
+ * trident_cmd.c:tr_3d_tex() (base/control/format/dims, from vendor fn
+ * 0xB00C6F00 + the §2 object layout), and the texcoord register 0x21CC is
+ * resolved.  Textured rendering is still swrast-gated (TRIDENT_FALLBACK_TEXTURE
+ * in trident_state.c) because the second-texcoord feed, the mip chain and the
+ * palette upload need an on-card trace; this file will build struct tr_texture
+ * from the GL texture and lift the fallback once that trace lands.  Until then
+ * the standard Mesa texture-image path (swrast) is used.
  */
 #include "main/mtypes.h"
 #include "trident_context.h"

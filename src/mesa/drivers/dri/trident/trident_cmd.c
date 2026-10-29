@@ -68,6 +68,24 @@ void tr_3d_target(struct tr_cmd *c, uint32_t rt_base, int bpp_sel)
 }
 
 /*
+ * Bind a texture.  The register order and sources are RE'd from the vendor
+ * bind path (fn 0xB00C6F00): base->0x217C, control->0x2128, format->0x2120
+ * (state-load), dims->0x2130; the object fields are the verified [V] §2.1-2.3
+ * layout, so the caller builds struct tr_texture from the GL texture.  Trace-
+ * still-needed: the mip chain (0x2180 levels), palette upload (0x2170/74/78)
+ * and the 0x2110 scale - and texturing overall waits on the second-texcoord
+ * feed (see tr_3d_triangle), so the Mesa driver keeps texture on swrast until
+ * an on-card trace; this emitter is the ready HW path for that bring-up.
+ */
+void tr_3d_tex(struct tr_cmd *c, const struct tr_texture *t)
+{
+	tr_emit(c, TGE_TEX_BASE, t->base);
+	tr_emit(c, TGE_TEX_CTRL, t->control);
+	tr_emit(c, TGE_TEX_FMT, t->format_desc);	/* 0x2120 state-load */
+	tr_emit(c, TGE_TEX_DIM, t->dims);
+}
+
+/*
  * CPU-push triangle, the immediate path of the verified [V] per-vertex
  * register map in docs/trident-3d/3D-NOTES §1.2/1.3.  Per-vertex writes and
  * their gates:
