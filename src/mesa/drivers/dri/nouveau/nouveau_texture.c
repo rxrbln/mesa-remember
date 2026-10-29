@@ -129,7 +129,10 @@ nouveau_map_texture_image(struct gl_context *ctx,
 	assert(slice == 0);
 
 	if (s->bo) {
-		if (!(mode & GL_MAP_READ_BIT) &&
+		/* NV04/NV05 on PCI: the bounce copy doubles the bus traffic
+		 * and its scratch waits too; waiting for the image and
+		 * writing it directly is 2.4x faster (tools/nv04-upload-loop) */
+		if (!(mode & GL_MAP_READ_BIT) && context_chipset(ctx) >= 0x10 &&
 		    nouveau_pushbuf_refd(context_push(ctx), s->bo)) {
 			unsigned size;
 			/*
@@ -157,10 +160,9 @@ nouveau_map_texture_image(struct gl_context *ctx,
 			if (mode & GL_MAP_WRITE_BIT)
 				flags |= NOUVEAU_BO_WR;
 
-			if (!s->bo->map) {
-				ret = nouveau_bo_map(s->bo, flags, client);
-				assert(!ret);
-			}
+			/* maps once, and waits for pending GPU use every time */
+			ret = nouveau_bo_map(s->bo, flags, client);
+			assert(!ret);
 
 			*map = s->bo->map +
 				get_format_blocksy(s->format, y) * s->pitch +

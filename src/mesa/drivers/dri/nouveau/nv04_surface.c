@@ -419,9 +419,13 @@ nv04_surface_copy(struct gl_context *ctx,
 		return;
 	}
 
-	/* Swizzle using sifm+swzsurf. */
+	/* Swizzle using sifm+swzsurf.  The swizzled surface writes VRAM
+	 * only: a miptree TTM placed in GART is swizzled by the CPU into its
+	 * cached pages instead of being moved to VRAM with a copy of its old
+	 * contents (2x the upload rate, tools/nv04-upload-loop). */
         if (src->layout == LINEAR && dst->layout == SWIZZLED &&
-	    dst->cpp != 1 && !(dst->offset & 63)) {
+	    dst->cpp != 1 && !(dst->offset & 63) &&
+	    !(dst->bo->flags & NOUVEAU_BO_GART)) {
 		nv04_surface_copy_swizzle(ctx, dst, src, dx, dy, sx, sy, w, h);
 		return;
 	}
