@@ -543,42 +543,67 @@ swtnl_line_quad(struct gl_context *ctx, const float *a, const float *b,
 }
 
 static void
-swtnl_points(struct gl_context *ctx, GLuint first, GLuint last)
+swtnl_point_v(struct gl_context *ctx, const float *v)
 {
-	struct vertex_buffer *vb = &TNL_CONTEXT(ctx)->vb;
 	int n = TNL_CONTEXT(ctx)->clipspace.vertex_size / 4;
 	float r = CLAMP(ctx->Point.Size, 1.0f, ctx->Const.MaxPointSize) / 2;
 	float q[4][NV04_VERTEX_DWORDS];
-	GLuint i, k;
+	int k;
 
-	for (i = first; i < last; i++) {
-		GLuint e = vb->Elts ? vb->Elts[i] : i;
-		const float *v;
-
-		if (vb->ClipMask[e])
-			continue;
-		v = _tnl_get_vertex(ctx, e);
-		for (k = 0; k < 4; k++) {
-			memcpy(q[k], v, n * 4);
-			q[k][0] = v[0] + (k == 1 || k == 2 ? r : -r);
-			q[k][1] = v[1] + (k >= 2 ? r : -r);
-		}
-		swtnl_emit_quad(ctx, q);
+	for (k = 0; k < 4; k++) {
+		memcpy(q[k], v, n * 4);
+		q[k][0] = v[0] + (k == 1 || k == 2 ? r : -r);
+		q[k][1] = v[1] + (k >= 2 ? r : -r);
 	}
+	swtnl_emit_quad(ctx, q);
 }
 
 static void
-swtnl_line(struct gl_context *ctx, GLuint v1, GLuint v2)
+swtnl_points(struct gl_context *ctx, GLuint first, GLuint last)
+{
+	struct vertex_buffer *vb = &TNL_CONTEXT(ctx)->vb;
+	GLuint i;
+
+	for (i = first; i < last; i++) {
+		GLuint e = vb->Elts ? vb->Elts[i] : i;
+
+		if (!vb->ClipMask[e])
+			swtnl_point_v(ctx, _tnl_get_vertex(ctx, e));
+	}
+}
+
+/* the line a..b, pv the flat shading provoking vertex or NULL */
+static void
+swtnl_line_v(struct gl_context *ctx, const float *a, const float *b,
+	     const float *pv)
 {
 	struct nv04_context *nv04 = to_nv04_context(ctx);
 	int n = TNL_CONTEXT(ctx)->clipspace.vertex_size / 4;
-	const float *a = _tnl_get_vertex(ctx, v1), *b = _tnl_get_vertex(ctx, v2);
-	const float *pv = ctx->Light.ShadeModel != GL_FLAT ? NULL :
-		ctx->Light.ProvokingVertex == GL_FIRST_VERTEX_CONVENTION ? a : b;
-	float len = MAX2(fabsf(b[0] - a[0]), fabsf(b[1] - a[1]));
-	unsigned npix = (unsigned)(len + 0.5f), i, j;
+	float dx = b[0] - a[0], dy = b[1] - a[1];
+	float len = MAX2(fabsf(dx), fabsf(dy));
+	unsigned npix = (unsigned)(len + 0.5f), i, j, k;
 	float sa[NV04_VERTEX_DWORDS], sb[NV04_VERTEX_DWORDS];
+	float ha[NV04_VERTEX_DWORDS], hb[NV04_VERTEX_DWORDS];
 
+	if (len == 0.0f)
+		return;
+	if (ctx->Line.SmoothFlag && !ctx->Line.StippleFlag) {
+		swtnl_line_quad(ctx, a, b, pv);
+		return;
+	}
+
+	/* aliased lines cover the pixel centres in [start, end) along the major
+	 * axis: an eighth pixel back keeps a centre on the start inside the
+	 * quad and one on the end outside, on a 1/8 or 1/16 subpixel grid */
+	if (!ctx->Line.SmoothFlag) {
+		k = fabsf(dx) >= fabsf(dy) ? 0 : 1;
+		memcpy(ha, a, n * 4);
+		memcpy(hb, b, n * 4);
+		ha[k] -= copysignf(0.125f, k ? dy : dx);
+		hb[k] -= copysignf(0.125f, k ? dy : dx);
+		a = ha;
+		b = hb;
+	}
 	if (!npix)
 		return;
 	if (!ctx->Line.StippleFlag) {
@@ -601,6 +626,16 @@ swtnl_line(struct gl_context *ctx, GLuint v1, GLuint v2)
 		lerp_vertex(sb, a, b, (float)j / npix, n);
 		swtnl_line_quad(ctx, sa, sb, pv);
 	}
+}
+
+static void
+swtnl_line(struct gl_context *ctx, GLuint v1, GLuint v2)
+{
+	const float *a = _tnl_get_vertex(ctx, v1), *b = _tnl_get_vertex(ctx, v2);
+
+	swtnl_line_v(ctx, a, b, ctx->Light.ShadeModel != GL_FLAT ? NULL :
+		     ctx->Light.ProvokingVertex == GL_FIRST_VERTEX_CONVENTION ?
+		     a : b);
 }
 
 /* NV03: a vertex is its slot word then ARGB and x y z rhw s t from TNL; the
@@ -905,33 +940,149 @@ swtnl_quad_nv03(struct gl_context *ctx, GLuint v1, GLuint v2, GLuint v3,
 	nv03_triangle(ctx, b);
 }
 
+static inline uint32_t
+pack_float_bgr(const float *c, uint32_t high)
+{
+	return high |
+	       (uint32_t)(CLAMP(c[0], 0.0f, 1.0f) * 255.0f + 0.5f) << 16 |
+	       (uint32_t)(CLAMP(c[1], 0.0f, 1.0f) * 255.0f + 0.5f) << 8 |
+	       (uint32_t)(CLAMP(c[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+
+/* two-sided lighting: the polygon v[0..n-1] faces back, by the diagonals'
+ * cross product in GL window orientation */
+static bool
+swtnl_back_facing(struct gl_context *ctx, const GLuint *v, int n)
+{
+	const float *a = _tnl_get_vertex(ctx, v[0]);
+	const float *b = _tnl_get_vertex(ctx, v[1]);
+	const float *c = _tnl_get_vertex(ctx, v[2]);
+	const float *d = _tnl_get_vertex(ctx, v[n - 1]);
+	float area = n == 3 ?
+		(b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]) :
+		(c[0] - a[0]) * (d[1] - b[1]) - (d[0] - b[0]) * (c[1] - a[1]);
+
+	if (to_nv04_context(ctx)->viewport[MAT_SY] < 0)
+		area = -area;
+	return (area > 0) != (ctx->Polygon.FrontFace == GL_CCW);
+}
+
+/* replace the colours of v, a copy of vertex i, by the lighting stage's
+ * back face colours */
+static void
+back_colors(struct gl_context *ctx, float *v, GLuint i)
+{
+	struct vertex_buffer *vb = &TNL_CONTEXT(ctx)->vb;
+	uint32_t c[2];
+	const float *col = (const float *)((const char *)vb->BackfaceColorPtr->data +
+					   i * vb->BackfaceColorPtr->stride);
+
+	memcpy(c, &v[4], 8);
+	c[0] = pack_float_bgr(col, (uint32_t)(CLAMP(col[3], 0.0f, 1.0f) *
+					       255.0f + 0.5f) << 24);
+	if (vb->BackfaceSecondaryColorPtr)
+		c[1] = pack_float_bgr((const float *)
+			((const char *)vb->BackfaceSecondaryColorPtr->data +
+			 i * vb->BackfaceSecondaryColorPtr->stride),
+			c[1] & 0xff000000);
+	memcpy(&v[4], c, 8);
+}
+
+/* polygon offset in software like the vendor and swrast: window depth
+ * units + factor * max depth slope, normalized like the emitted z */
+static float
+swtnl_offset(struct gl_context *ctx, const float *a, const float *b,
+	     const float *c)
+{
+	float ex = a[0] - c[0], ey = a[1] - c[1], ez = a[2] - c[2];
+	float fx = b[0] - c[0], fy = b[1] - c[1], fz = b[2] - c[2];
+	float cc = ex * fy - ey * fx, max = ctx->DrawBuffer->_DepthMaxF;
+	float dz = ctx->Polygon.OffsetUnits;
+
+	if (cc * cc > 1e-16f)
+		dz += MAX2(fabsf((ey * fz - ez * fy) / cc),
+			   fabsf((ez * fx - ex * fz) / cc)) * max *
+		      ctx->Polygon.OffsetFactor;
+	return dz / max;
+}
+
+static void
+swtnl_polygon(struct gl_context *ctx, const GLuint *v, int n, uint32_t draw)
+{
+	struct vertex_buffer *vb = &TNL_CONTEXT(ctx)->vb;
+	bool twoside = ctx->Light.Enabled && ctx->Light.Model.TwoSide &&
+		       vb->BackfaceColorPtr;
+	bool unfilled = ctx->Polygon.FrontMode != GL_FILL ||
+			ctx->Polygon.BackMode != GL_FILL;
+	bool back = (twoside || unfilled) && swtnl_back_facing(ctx, v, n);
+	GLenum mode = back ? ctx->Polygon.BackMode : ctx->Polygon.FrontMode;
+	bool offset = mode == GL_FILL ? ctx->Polygon.OffsetFill :
+		      mode == GL_LINE ? ctx->Polygon.OffsetLine :
+		      ctx->Polygon.OffsetPoint;
+	int vsize = TNL_CONTEXT(ctx)->clipspace.vertex_size / 4;
+	float q[4][NV04_VERTEX_DWORDS];
+	int i;
+
+	if (ctx->Polygon.CullFlag &&
+	    (ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK ||
+	     (unfilled && (ctx->Polygon.CullFaceMode == GL_BACK) == back)))
+		return;
+
+	if (!(back && twoside) && !offset && mode == GL_FILL) {
+		BEGIN_PRIMITIVE(n);
+		for (i = 0; i < n; i++)
+			OUT_VERTEX(v[i]);
+		END_PRIMITIVE(draw);
+		return;
+	}
+
+	for (i = 0; i < n; i++) {
+		memcpy(q[i], _tnl_get_vertex(ctx, v[i]), vsize * 4);
+		if (back && twoside)
+			back_colors(ctx, q[i], v[i]);
+	}
+	if (offset) {
+		float dz = swtnl_offset(ctx, q[0], q[1], q[2]);
+
+		for (i = 0; i < n; i++)
+			q[i][2] += dz;
+	}
+
+	if (mode == GL_FILL) {
+		BEGIN_PRIMITIVE(n);
+		for (i = 0; i < n; i++)
+			PUSH_DATAp(push, q[i], vertex_size);
+		END_PRIMITIVE(draw);
+		return;
+	}
+
+	/* unfilled: the edges or vertices with their edge flags set */
+	for (i = 0; i < n; i++) {
+		if (vb->EdgeFlag && !vb->EdgeFlag[v[i]])
+			continue;
+		if (mode == GL_LINE)
+			swtnl_line_v(ctx, q[i], q[(i + 1) % n],
+				     ctx->Light.ShadeModel == GL_FLAT ?
+				     q[n - 1] : NULL);
+		else
+			swtnl_point_v(ctx, q[i]);
+	}
+}
+
 static void
 swtnl_triangle(struct gl_context *ctx, GLuint v1, GLuint v2, GLuint v3)
 {
-	if (ctx->Polygon.CullFlag &&
-	    ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
-		return;
+	const GLuint v[3] = { v1, v2, v3 };
 
-	BEGIN_PRIMITIVE(3);
-	OUT_VERTEX(v1);
-	OUT_VERTEX(v2);
-	OUT_VERTEX(v3);
-	END_PRIMITIVE(0x102);
+	swtnl_polygon(ctx, v, 3, 0x102);
 }
 
 static void
 swtnl_quad(struct gl_context *ctx, GLuint v1, GLuint v2, GLuint v3, GLuint v4)
 {
-	if (ctx->Polygon.CullFlag &&
-	    ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
-		return;
+	const GLuint v[4] = { v1, v2, v3, v4 };
 
-	BEGIN_PRIMITIVE(4);
-	OUT_VERTEX(v1);
-	OUT_VERTEX(v2);
-	OUT_VERTEX(v3);
-	OUT_VERTEX(v4);
-	END_PRIMITIVE(0x213103);
+	swtnl_polygon(ctx, v, 4, 0x213103);
 }
 
 /* TnL initialization. */
