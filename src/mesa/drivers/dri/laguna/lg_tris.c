@@ -211,6 +211,16 @@ lg_clip_rect( const lgContextPtr lmesa, GLint *x0, GLint *x1, GLint *y0,
    return *x0 < *x1 && *y0 < *y1;
 }
 
+/*
+ * Right clip edge relative to the last pixel center: the engine leaves out
+ * a pixel whose center is on the right edge (top-left rule, gl-tex-probe
+ * RECT=31 lost its last column), 1/256 past it draws the column; the
+ * kernel's span bound overestimates by a pixel when the left edge
+ * fraction is below that, then the center itself, last a 1/16 pullback
+ * for fixed point overshoot.
+ */
+static const float lg_right_edge[] = { 1.0f / 256.0f, 0.0f, -0.0625f };
+
 /* Setup words of a triangle the kernel accepts, 0 if it draws nothing */
 static GLuint
 lg_setup_checked( lgContextPtr lmesa, const struct lg_setup *s,
@@ -228,9 +238,8 @@ lg_setup_checked( lgContextPtr lmesa, const struct lg_setup *s,
 
 /*
  * The kernel rejects triangles reaching outside the render target, so they
- * are clipped to it and the scissor rectangle here: pixel centers x0-0.5 ..
- * x1-1 / y1-0.5.  The right edge is pulled in by 1/16 if fixed point
- * stepping overshoots.
+ * are clipped to it and the scissor rectangle here: x0-0.5 .. just past
+ * the last pixel center x1-1 (lg_right_edge), y0-0.5 .. y1-0.5.
  */
 static void
 lg_emit_tri( lgContextPtr lmesa, uint32_t flags, const struct lg_vtx *a,
@@ -262,14 +271,14 @@ lg_emit_tri( lgContextPtr lmesa, uint32_t flags, const struct lg_vtx *a,
       }
    }
 
-   for (pass = 0; pass < 2; pass++) {
+   for (pass = 0; pass < ARRAY_SIZE(lg_right_edge); pass++) {
       GLboolean ok = GL_TRUE;
 
       p[0][0] = *a;
       p[0][1] = *b;
       p[0][2] = *c;
       m = lg_clip_edge( p[1], p[0], 3, 0, xmin, -1.0f );
-      m = lg_clip_edge( p[0], p[1], m, 0, xmax - pass * 0.0625f, 1.0f );
+      m = lg_clip_edge( p[0], p[1], m, 0, xmax + lg_right_edge[pass], 1.0f );
       m = lg_clip_edge( p[1], p[0], m, 1, ymin, -1.0f );
       m = lg_clip_edge( p[0], p[1], m, 1, ymax, 1.0f );
 
