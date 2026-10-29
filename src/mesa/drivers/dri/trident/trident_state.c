@@ -6,9 +6,10 @@
  * The engine depth-tests against its own 16 bit buffer, textures from one
  * unit with mipmaps, blends with the classic factors and tests alpha
  * (docs/trident-3d/SETUP-NOTES.md).  Texture modulate shares its word with
- * blending and alpha test, and 16 bit texels carry no alpha.  Fog, logic
- * ops, stencil, separate specular and partial colour masks have no
- * hardware path and go to swrast.
+ * blending and alpha test, and 16 bit texels carry no alpha: the alpha
+ * resolution below turns texel alpha into a colour key.  Fog, logic ops,
+ * stencil, separate specular and partial colour masks have no hardware
+ * path and go to swrast.
  * The engine clips only to the render target, so scissors and viewports
  * leaving it are drawn by swrast as well.  The decisions are re-made on
  * every validation, so a fallback ends as soon as its state does.
@@ -226,13 +227,11 @@ static GLboolean trident_update_blend(tridentContextPtr tmesa)
 	return GL_TRUE;
 }
 
-/* Does the fragment read alpha (blend factors or alpha test)? */
-static GLboolean trident_reads_alpha(const tridentContextPtr tmesa)
+/* Do the blend factors read the source alpha? */
+static GLboolean trident_blend_reads_alpha(const tridentContextPtr tmesa)
 {
 	const GLuint s = tmesa->blend_src, d = tmesa->blend_dst;
 
-	if (tmesa->ctx_flags & TRIDENT_CTX_ALPHA_TEST)
-		return GL_TRUE;
 	if (!(tmesa->ctx_flags & TRIDENT_CTX_BLEND))
 		return GL_FALSE;
 	return s == TRIDENT_BLEND_SRC_ALPHA || s == TRIDENT_BLEND_INV_SRC_ALPHA ||
@@ -240,8 +239,104 @@ static GLboolean trident_reads_alpha(const tridentContextPtr tmesa)
 	       d == TRIDENT_BLEND_SRC_ALPHA || d == TRIDENT_BLEND_INV_SRC_ALPHA;
 }
 
+/* Blend factors for a source alpha of 1, no blending when they cancel */
+static void trident_blend_alpha_one(tridentContextPtr tmesa)
+{
+	const GLboolean dst_alpha =
+		tmesa->glCtx.DrawBuffer->Visual.alphaBits > 0;
+	GLuint *f[2] = { &tmesa->blend_src, &tmesa->blend_dst };
+	GLuint i;
+
+	for (i = 0; i < 2; i++) {
+		if (*f[i] == TRIDENT_BLEND_SRC_ALPHA)
+			*f[i] = TRIDENT_BLEND_ONE;
+		else if (*f[i] == TRIDENT_BLEND_INV_SRC_ALPHA)
+			*f[i] = TRIDENT_BLEND_ZERO;
+	}
+	/* min(As, 1 - Ad) */
+	if (tmesa->blend_src == TRIDENT_BLEND_SRC_ALPHA_SAT)
+		tmesa->blend_src = dst_alpha ? TRIDENT_BLEND_INV_DST_ALPHA :
+					       TRIDENT_BLEND_ZERO;
+	if (tmesa->blend_src == TRIDENT_BLEND_ONE &&
+	    tmesa->blend_dst == TRIDENT_BLEND_ZERO)
+		tmesa->ctx_flags &= ~TRIDENT_CTX_BLEND;
+}
+
+/*
+ * Fragment alpha the engine has: none from 16 bpp texels and, besides the
+ * untextured constant alpha, none from the vertices next to a texture.
+ * With a vertex alpha of 1 (checked per draw, assume_alpha_one) and texels
+ * that are opaque, the alpha test and the alpha blend factors are resolved
+ * here; texels with alpha become a colour key (exact for alpha test, and
+ * for blending with alpha 0 or 1 only).  Returns GL_FALSE for swrast.
+ */
+static GLboolean trident_resolve_alpha(tridentContextPtr tmesa)
+{
+	struct gl_context *ctx = &tmesa->glCtx;
+	struct trident_texture_object *t = tmesa->CurrentTexObj;
+	struct trident_key_req *k = &tmesa->key_req;
+	const GLboolean atest = tmesa->ctx_flags & TRIDENT_CTX_ALPHA_TEST;
+	const GLboolean blend = trident_blend_reads_alpha(tmesa);
+	const GLenum env = ctx->Texture.FixedFuncUnit[0].EnvMode;
+	const GLfloat ref = CLAMP(ctx->Color.AlphaRefUnclamped, 0.0f, 1.0f);
+	GLboolean tex_alpha = GL_FALSE;
+
+	tmesa->vertex_alpha_read = GL_FALSE;
+	k->on = GL_FALSE;
+	if (!atest && !blend)
+		return GL_TRUE;
+
+	if (t) {
+		const struct gl_texture_image *img =
+			t->base.Image[0][t->base.Attrib.BaseLevel];
+
+		tex_alpha = _mesa_base_format_has_channel(img->_BaseFormat,
+							  GL_TEXTURE_ALPHA_TYPE) &&
+			    (env == GL_REPLACE || env == GL_MODULATE);
+	}
+
+	/* REPLACE of an alpha texture is the only state without vertex alpha */
+	if (!t || env != GL_REPLACE || !tex_alpha) {
+		tmesa->vertex_alpha_read = GL_TRUE;
+		if (!tmesa->assume_alpha_one)
+			return !t;
+	}
+
+	if (tex_alpha && !t->alpha_opaque) {
+		/* 32 bpp texels carry their alpha */
+		if (tmesa->cpp != 2)
+			return GL_TRUE;
+		if (blend && !t->alpha_binary)
+			return GL_FALSE;
+		k->on = GL_TRUE;
+		k->func = atest ? ctx->Color.AlphaFunc : GL_ALWAYS;
+		k->ref = ref;
+		k->cut = blend;
+		tmesa->ctx_flags &= ~TRIDENT_CTX_ALPHA_TEST;
+		/* the drawn texels have alpha 1, or blending reads none */
+		if (blend)
+			trident_blend_alpha_one(tmesa);
+		return GL_TRUE;
+	}
+
+	/* the fragment alpha is 1 */
+	if (atest) {
+		if (!((ctx->Color.AlphaFunc == GL_ALWAYS) ||
+		      (ctx->Color.AlphaFunc == GL_GREATER && ref < 1.0f) ||
+		      (ctx->Color.AlphaFunc == GL_GEQUAL) ||
+		      (ctx->Color.AlphaFunc == GL_LEQUAL && ref >= 1.0f) ||
+		      (ctx->Color.AlphaFunc == GL_EQUAL && ref >= 1.0f) ||
+		      (ctx->Color.AlphaFunc == GL_NOTEQUAL && ref < 1.0f)))
+			return GL_FALSE;
+		tmesa->ctx_flags &= ~TRIDENT_CTX_ALPHA_TEST;
+	}
+	if (blend)
+		trident_blend_alpha_one(tmesa);
+	return GL_TRUE;
+}
+
 /* Recompute the latched hardware state, called with no triangles pending */
-static void tridentUpdateHwState(struct gl_context *ctx)
+void tridentUpdateHwState(struct gl_context *ctx)
 {
 	tridentContextPtr tmesa = TRIDENT_CONTEXT(ctx);
 	struct tr_setup_state *st = &tmesa->setup;
@@ -251,11 +346,14 @@ static void tridentUpdateHwState(struct gl_context *ctx)
 	GLuint old_flags = tmesa->ctx_flags, old_zfunc = tmesa->zfunc;
 	GLuint old_blend = (tmesa->blend_src << 4) | tmesa->blend_dst;
 	GLuint old_alpha = (tmesa->alpha_func << 8) | tmesa->alpha_ref;
-	GLboolean depth = GL_FALSE, blend_ok, tex;
+	GLuint old_key = tmesa->tex_keyed ? tmesa->tex_key : ~0u;
+	GLboolean depth = GL_FALSE, blend_ok, alpha_ok, tex;
 
 	/* factors and reference stay latched while switched off, as the vendor's */
 	tmesa->ctx_flags = 0;
 	tmesa->zfunc = TRIDENT_ZCMP_ALWAYS;
+	tmesa->modulate_white = GL_FALSE;
+	tmesa->tex_keyed = GL_FALSE;
 
 	if (ztest) {
 		depth = trident_depth_ok(tmesa);
@@ -277,16 +375,27 @@ static void tridentUpdateHwState(struct gl_context *ctx)
 
 	tmesa->ctx_flags |= tridentUpdateTextureState(ctx);
 	tex = tmesa->CurrentTexObj != NULL;
+	alpha_ok = trident_resolve_alpha(tmesa);
+	if (tex && !tridentUploadCurrentTexture(ctx)) {
+		FALLBACK(tmesa, TRIDENT_FALLBACK_TEXTURE, GL_TRUE);
+		tex = GL_FALSE;
+		tmesa->CurrentTexObj = NULL;
+	}
+
+	/* the combine shares its word with blending and alpha test: modulate
+	 * then only works as replace, for white vertex colours */
+	if ((tmesa->ctx_flags & TRIDENT_CTX_MODULATE) &&
+	    (tmesa->ctx_flags & (TRIDENT_CTX_BLEND | TRIDENT_CTX_ALPHA_TEST))) {
+		tmesa->ctx_flags &= ~TRIDENT_CTX_MODULATE;
+		tmesa->modulate_white = GL_TRUE;
+	}
+	if (tex && tmesa->tex_keyed)
+		tmesa->ctx_flags |= TRIDENT_CTX_TEX_KEY;
 	tmesa->const_alpha = !tex && (tmesa->ctx_flags & TRIDENT_CTX_BLEND) &&
 			     tmesa->blend_src == TRIDENT_BLEND_SRC_ALPHA &&
 			     tmesa->blend_dst == TRIDENT_BLEND_INV_SRC_ALPHA;
 
-	/* texels in the 16 bit target format have no alpha */
-	FALLBACK(tmesa, TRIDENT_FALLBACK_ALPHA_TEST,
-		 tex && tmesa->cpp == 2 && trident_reads_alpha(tmesa) &&
-		 _mesa_base_format_has_channel(tmesa->CurrentTexObj->base.Image[0][
-			tmesa->CurrentTexObj->base.Attrib.BaseLevel]->_BaseFormat,
-			GL_TEXTURE_ALPHA_TYPE));
+	FALLBACK(tmesa, TRIDENT_FALLBACK_ALPHA_TEST, !alpha_ok);
 	FALLBACK(tmesa, TRIDENT_FALLBACK_BLEND, !blend_ok);
 	FALLBACK(tmesa, TRIDENT_FALLBACK_LOGICOP,
 		 ctx->Color.ColorLogicOpEnabled && ctx->Color.LogicOp != GL_COPY);
@@ -315,6 +424,7 @@ static void tridentUpdateHwState(struct gl_context *ctx)
 
 	if (tmesa->ctx_flags != old_flags || tmesa->zfunc != old_zfunc ||
 	    depth != tmesa->depth_test || tmesa->tex_bo ||
+	    old_key != (tmesa->tex_keyed ? tmesa->tex_key : ~0u) ||
 	    old_blend != ((tmesa->blend_src << 4) | tmesa->blend_dst) ||
 	    old_alpha != ((tmesa->alpha_func << 8) | tmesa->alpha_ref)) {
 		tmesa->depth_test = depth;
@@ -414,6 +524,7 @@ void tridentDDInitState(tridentContextPtr tmesa)
 	tmesa->blend_dst = TRIDENT_BLEND_ZERO;
 	tmesa->alpha_func = TRIDENT_ZCMP_ALWAYS;
 	tmesa->tex_levels = 1;
+	tmesa->assume_alpha_one = GL_TRUE;
 	tmesa->dirty = TRIDENT_UPLOAD_ALL;
 	tmesa->NewGLState = ~0;
 	tmesa->cull_neg_area = tmesa->cull_pos_area = GL_FALSE;

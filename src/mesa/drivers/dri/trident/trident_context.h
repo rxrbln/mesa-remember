@@ -41,13 +41,14 @@ typedef struct trident_context trident_context, *tridentContextPtr;
 #define TRIDENT_FALLBACK_RENDER_MODE	0x0008
 #define TRIDENT_FALLBACK_LOGICOP	0x0010
 #define TRIDENT_FALLBACK_BLEND		0x0020	/* blend the engine lacks */
-#define TRIDENT_FALLBACK_ALPHA_TEST	0x0040	/* alpha test the engine lacks */
+#define TRIDENT_FALLBACK_ALPHA_TEST	0x0040	/* fragment alpha the engine lacks */
 #define TRIDENT_FALLBACK_FOG		0x0080
 #define TRIDENT_FALLBACK_COLORMASK	0x0100
 #define TRIDENT_FALLBACK_SPECULAR	0x0200
 #define TRIDENT_FALLBACK_CLIP		0x0400	/* scissor, viewport off target */
 #define TRIDENT_FALLBACK_DEPTH		0x0800	/* depth test without buffer */
 #define TRIDENT_FALLBACK_DISABLE	0x1000
+#define TRIDENT_FALLBACK_VERTEX		0x2000	/* vertex colours of this draw */
 
 /* GL state groups that invalidate vertex/render choices */
 #define _TRIDENT_NEW_RENDER (_NEW_LINE | _NEW_POINT | _NEW_POLYGON |	\
@@ -91,6 +92,14 @@ struct trident_framebuffer {
 	struct trident_renderbuffer *depth_rb;
 };
 
+/* Texels drawn: alpha test (func, ref) and, with cut, alpha >= 0.5 */
+struct trident_key_req {
+	GLboolean on;
+	GLenum func;
+	GLfloat ref;
+	GLboolean cut;
+};
+
 struct trident_texture_object {
 	struct gl_texture_object base;
 	struct trident_bo *bo;		/* the levels one after the other, target format */
@@ -98,6 +107,14 @@ struct trident_texture_object {
 	GLuint levels;			/* in bo */
 	GLuint cpp;
 	GLboolean dirty;		/* system image changed */
+	/* texel alpha of the levels last scanned (8888 images) */
+	GLboolean scanned;
+	GLuint scan_levels;
+	GLboolean alpha_opaque, alpha_binary;
+	/* texels failing the key request were written as key */
+	struct trident_key_req key_req;
+	GLboolean keyed;
+	GLuint key;
 };
 
 static inline struct trident_renderbuffer *
@@ -118,6 +135,7 @@ struct trident_context {
 	tridentScreenPtr screen;
 
 	GLuint Fallback;
+	void (*swsetup_start)(struct gl_context *ctx);	/* Render.Start in fallback */
 	GLuint NewGLState;
 	GLuint dirty;			/* TRIDENT_UPLOAD_* */
 	GLuint RenderIndex;
@@ -149,6 +167,11 @@ struct trident_context {
 	GLboolean depth_test;
 	GLboolean const_alpha;		/* one alpha per triangle, see tris */
 	GLboolean modulate_white;	/* modulate drawn as replace: white colours only */
+	GLboolean vertex_alpha_read;	/* the state depends on the vertex alpha */
+	GLboolean assume_alpha_one;	/* state built for vertex alpha 1 */
+	struct trident_key_req key_req;	/* of the current texture */
+	GLboolean tex_keyed;
+	GLuint tex_key;
 	struct tr_setup_state setup;
 	struct trident_texture_object *CurrentTexObj;
 	struct trident_bo *tex_bo;	/* of CurrentTexObj when latched */
@@ -193,6 +216,7 @@ void tridentInitVB(struct gl_context *ctx);
 void tridentFreeVB(struct gl_context *ctx);
 void tridentInitTriFuncs(struct gl_context *ctx);
 void tridentChooseRenderState(struct gl_context *ctx);
+void tridentUpdateHwState(struct gl_context *ctx);
 void tridentDDInitStateFuncs(struct gl_context *ctx);
 void tridentDDInitState(tridentContextPtr tmesa);
 void tridentCalcViewport(struct gl_context *ctx);

@@ -5,8 +5,12 @@
  *
  * The engine samples 2^n x 2^m textures with their mipmaps from video
  * memory, the levels one after the other (0x2180 + 4i).  No register
- * selects an RGB texel format (SETUP-NOTES), texels are stored in the
- * render target's format.
+ * selects a texel format (SETUP-NOTES), texels are stored in the render
+ * target's format.  At 16 bpp textures with alpha are kept as 8888 and
+ * converted on upload, the texels failing the alpha test (or below half
+ * alpha when blended) written as a colour key the engine does not draw,
+ * as the vendor driver converts 1555 and 4444 textures.  Textures below 16
+ * texels are enlarged, like the vendor driver does.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +19,7 @@
 #include "main/mtypes.h"
 #include "main/macros.h"
 #include "main/formats.h"
+#include "main/glformats.h"
 #include "main/mipmap.h"
 #include "main/samplerobj.h"
 #include "main/texstate.h"
@@ -31,14 +36,19 @@
 #include "trident_tex.h"
 
 #define TRIDENT_MAX_TEX_LOG2	10
+#define TRIDENT_MIN_TEX_LOG2	4	/* of the larger side */
 
-/* Texels in the render target format of the context */
+/* Texels in the render target format, with alpha 8888 for the key */
 static mesa_format
 tridentChooseTextureFormat(struct gl_context *ctx, GLenum target,
 			   GLint internalFormat, GLenum format, GLenum type)
 {
-	return TRIDENT_CONTEXT(ctx)->cpp == 4 ? MESA_FORMAT_B8G8R8A8_UNORM :
-						MESA_FORMAT_B5G6R5_UNORM;
+	const GLenum base = _mesa_base_tex_format(ctx, internalFormat);
+
+	if (TRIDENT_CONTEXT(ctx)->cpp == 4 ||
+	    (base > 0 && _mesa_base_format_has_channel(base, GL_TEXTURE_ALPHA_TYPE)))
+		return MESA_FORMAT_B8G8R8A8_UNORM;
+	return MESA_FORMAT_B5G6R5_UNORM;
 }
 
 static struct gl_texture_object *
@@ -78,6 +88,7 @@ tridentMapTextureImage(struct gl_context *ctx,
 {
 	if (mode & GL_MAP_WRITE_BIT) {
 		trident_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+		trident_tex_obj(texImage->TexObject)->scanned = GL_FALSE;
 		TRIDENT_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
 	}
 	_swrast_map_teximage(ctx, texImage, slice, x, y, w, h, mode, map,
@@ -89,11 +100,161 @@ tridentAllocTextureImageBuffer(struct gl_context *ctx,
 			       struct gl_texture_image *texImage)
 {
 	trident_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+	trident_tex_obj(texImage->TexObject)->scanned = GL_FALSE;
 	TRIDENT_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
 	return _swrast_alloc_texture_image_buffer(ctx, texImage);
 }
 
-/* Copy the levels into video memory, one after the other, if they changed */
+/* Alpha of the 8888 levels: all opaque, or all 0 / 1 */
+static GLboolean
+tridentScanAlpha(struct gl_context *ctx, struct trident_texture_object *t,
+		 GLuint levels)
+{
+	struct gl_texture_object *tObj = &t->base;
+	const GLuint base = tObj->Attrib.BaseLevel;
+	GLboolean opaque = GL_TRUE, binary = GL_TRUE;
+	GLuint i, x, y;
+
+	if (t->scanned && t->scan_levels == levels)
+		return GL_TRUE;
+
+	for (i = 0; i < levels; i++) {
+		struct gl_texture_image *li = tObj->Image[0][base + i];
+		GLubyte *src;
+		GLint stride;
+
+		ctx->Driver.MapTextureImage(ctx, li, 0, 0, 0, li->Width,
+					    li->Height, GL_MAP_READ_BIT, &src,
+					    &stride);
+		if (!src)
+			return GL_FALSE;
+		for (y = 0; y < li->Height; y++) {
+			const GLubyte *p = src + y * stride;
+
+			/* B, G, R, A bytes */
+			for (x = 0; x < li->Width; x++) {
+				const GLubyte a = p[4 * x + 3];
+
+				opaque &= a == 0xff;
+				binary &= a == 0xff || a == 0;
+			}
+		}
+		ctx->Driver.UnmapTextureImage(ctx, li, 0);
+	}
+	t->alpha_opaque = opaque;
+	t->alpha_binary = binary;
+	t->scan_levels = levels;
+	t->scanned = GL_TRUE;
+	return GL_TRUE;
+}
+
+static GLboolean
+trident_alpha_pass(GLenum func, GLfloat ref, GLfloat a)
+{
+	switch (func) {
+	case GL_NEVER:
+		return GL_FALSE;
+	case GL_LESS:
+		return a < ref;
+	case GL_EQUAL:
+		return a == ref;
+	case GL_LEQUAL:
+		return a <= ref;
+	case GL_GREATER:
+		return a > ref;
+	case GL_NOTEQUAL:
+		return a != ref;
+	case GL_GEQUAL:
+		return a >= ref;
+	default:
+		return GL_TRUE;
+	}
+}
+
+/* Is a texel of this alpha drawn under the key request? */
+static GLboolean
+trident_key_pass(const struct trident_key_req *k, GLubyte a)
+{
+	return trident_alpha_pass(k->func, k->ref, a / 255.0f) &&
+	       (!k->cut || a >= 0x80);
+}
+
+static GLuint
+trident_pack565(const GLubyte *bgra)
+{
+	return ((bgra[2] * 31 + 127) / 255) << 11 |
+	       ((bgra[1] * 63 + 127) / 255) << 5 |
+	       ((bgra[0] * 31 + 127) / 255);
+}
+
+static GLboolean
+trident_key_same(const struct trident_key_req *a, const struct trident_key_req *b)
+{
+	return a->on == b->on && (!a->on || (a->func == b->func &&
+		a->ref == b->ref && a->cut == b->cut));
+}
+
+/*
+ * The key: the colour of the first texel not drawn (the vendor's choice),
+ * moved to a colour no drawn texel has.  Returns 1 with a key, 0 when
+ * every texel is drawn, -1 when all colours are taken.
+ */
+static int
+tridentChooseKey(struct gl_context *ctx, struct trident_texture_object *t,
+		 GLuint levels, const struct trident_key_req *k, GLuint *key)
+{
+	struct gl_texture_object *tObj = &t->base;
+	const GLuint base = tObj->Attrib.BaseLevel;
+	GLuint *used = calloc(65536 / 32, sizeof(GLuint));
+	GLint first = -1;
+	GLuint i, x, y, c;
+
+	if (!used)
+		return -1;
+	for (i = 0; i < levels; i++) {
+		struct gl_texture_image *li = tObj->Image[0][base + i];
+		GLubyte *src;
+		GLint stride;
+
+		ctx->Driver.MapTextureImage(ctx, li, 0, 0, 0, li->Width,
+					    li->Height, GL_MAP_READ_BIT, &src,
+					    &stride);
+		if (!src) {
+			free(used);
+			return -1;
+		}
+		for (y = 0; y < li->Height; y++) {
+			const GLubyte *p = src + y * stride;
+
+			for (x = 0; x < li->Width; x++, p += 4) {
+				c = trident_pack565(p);
+				if (trident_key_pass(k, p[3]))
+					used[c / 32] |= 1u << (c % 32);
+				else if (first < 0)
+					first = c;
+			}
+		}
+		ctx->Driver.UnmapTextureImage(ctx, li, 0);
+	}
+
+	for (i = 0; first >= 0 && i < 65536; i++) {
+		c = (first + i) & 0xffff;
+		if (!(used[c / 32] & (1u << (c % 32)))) {
+			*key = c;
+			break;
+		}
+	}
+	free(used);
+	if (first < 0)
+		return 0;
+	return i < 65536 ? 1 : -1;
+}
+
+/*
+ * Copy the levels into video memory, one after the other, if they or the
+ * key request changed.  8888 levels at 16 bpp are converted to 565 with the
+ * texels the key request rejects set to the key.
+ */
 static GLboolean
 tridentUploadTexture(tridentContextPtr tmesa, struct trident_texture_object *t,
 		     GLuint levels)
@@ -102,17 +263,41 @@ tridentUploadTexture(tridentContextPtr tmesa, struct trident_texture_object *t,
 	struct gl_texture_object *tObj = &t->base;
 	const GLuint base = tObj->Attrib.BaseLevel;
 	struct gl_texture_image *img = tObj->Image[0][base];
-	const GLuint cpp = _mesa_get_format_bytes(img->TexFormat);
+	const GLuint scpp = _mesa_get_format_bytes(img->TexFormat);
+	const GLuint cpp = tmesa->cpp;
+	const GLboolean convert = scpp == 4 && cpp == 2;
+	const GLuint big = MAX2(util_logbase2(img->Width),
+				util_logbase2(img->Height));
+	/* small textures: the base level, every texel repeated */
+	const GLuint scale = big < TRIDENT_MIN_TEX_LOG2 ?
+			     TRIDENT_MIN_TEX_LOG2 - big : 0;
+	struct trident_key_req k = tmesa->key_req;
+	GLboolean keyed = GL_FALSE;
 	uint64_t size = 0, off = 0;
+	GLuint key = 0, i;
 	GLubyte *dst;
-	GLuint i;
 
-	if (t->bo && !t->dirty && t->levels == levels)
+	if (scale)
+		levels = 1;
+	if (!convert)
+		k.on = GL_FALSE;
+	if (t->bo && !t->dirty && t->levels == levels && t->cpp == cpp &&
+	    trident_key_same(&t->key_req, &k)) {
+		tmesa->tex_levels = levels;
 		return GL_TRUE;
+	}
+
+	if (k.on) {
+		const int ret = tridentChooseKey(ctx, t, levels, &k, &key);
+
+		if (ret < 0)
+			return GL_FALSE;
+		keyed = ret > 0;
+	}
 
 	for (i = 0; i < levels; i++)
-		size += (uint64_t)cpp * MAX2(img->Width >> i, 1) *
-			MAX2(img->Height >> i, 1);
+		size += ((uint64_t)cpp * MAX2(img->Width >> i, 1) *
+			 MAX2(img->Height >> i, 1)) << (2 * scale);
 
 	/* the pending batch samples the old contents */
 	if (!t->bo || t->bo->size < size ||
@@ -132,28 +317,52 @@ tridentUploadTexture(tridentContextPtr tmesa, struct trident_texture_object *t,
 
 	for (i = 0; i < levels; i++) {
 		struct gl_texture_image *li = tObj->Image[0][base + i];
-		const GLuint pitch = li->Width * cpp;
+		const GLuint w = li->Width << scale, pitch = w * cpp;
 		GLubyte *src;
 		GLint sstride;
-		GLuint row;
+		GLuint row, x;
 
 		ctx->Driver.MapTextureImage(ctx, li, 0, 0, 0, li->Width,
 					    li->Height, GL_MAP_READ_BIT, &src,
 					    &sstride);
 		if (!src)
 			return GL_FALSE;
-		for (row = 0; row < li->Height; row++)
-			trident_copy_swapped(dst + off + row * pitch,
-					     src + row * sstride, pitch, cpp);
+		for (row = 0; row < li->Height << scale; row++) {
+			const GLubyte *s = src + (row >> scale) * sstride;
+			GLubyte *d = dst + off + row * pitch;
+
+			if (convert) {
+				/* little endian texels for the engine */
+				for (x = 0; x < w; x++) {
+					const GLubyte *p = s + 4 * (x >> scale);
+					const GLuint c = keyed &&
+						!trident_key_pass(&k, p[3]) ?
+						key : trident_pack565(p);
+
+					d[2 * x] = c;
+					d[2 * x + 1] = c >> 8;
+				}
+			} else if (scale) {
+				for (x = 0; x < w; x++)
+					trident_copy_swapped(d + x * cpp,
+						s + (x >> scale) * cpp, cpp, cpp);
+			} else {
+				trident_copy_swapped(d, s, pitch, cpp);
+			}
+		}
 		ctx->Driver.UnmapTextureImage(ctx, li, 0);
-		off += (uint64_t)pitch * li->Height;
+		off += (uint64_t)pitch * (li->Height << scale);
 	}
 
 	t->cpp = cpp;
-	t->log2w = util_logbase2(img->Width);
-	t->log2h = util_logbase2(img->Height);
+	t->log2w = util_logbase2(img->Width) + scale;
+	t->log2h = util_logbase2(img->Height) + scale;
 	t->levels = levels;
+	t->key_req = k;
+	t->keyed = keyed;
+	t->key = key;
 	t->dirty = GL_FALSE;
+	tmesa->tex_levels = levels;
 	return GL_TRUE;
 }
 
@@ -189,8 +398,8 @@ trident_tex_env(GLenum mode, GLenum base_format)
 
 /*
  * Validate texture unit 0, the only one of the hardware.  Returns the
- * texture bits of the context packet, called with no triangles pending and
- * the blend and alpha test bits already in tmesa->ctx_flags.
+ * texture bits of the context packet and sets CurrentTexObj and tex_levels;
+ * tridentUploadCurrentTexture() follows once the key request is known.
  */
 GLuint
 tridentUpdateTextureState(struct gl_context *ctx)
@@ -206,7 +415,6 @@ tridentUpdateTextureState(struct gl_context *ctx)
 
 	tmesa->CurrentTexObj = NULL;
 	tmesa->tex_bo = NULL;
-	tmesa->modulate_white = GL_FALSE;
 
 	if (!ctx->Texture._EnabledCoordUnits) {
 		FALLBACK(tmesa, TRIDENT_FALLBACK_TEXTURE, GL_FALSE);
@@ -221,13 +429,16 @@ tridentUpdateTextureState(struct gl_context *ctx)
 	min = samp ? samp->Attrib.MinFilter : GL_NEAREST;
 	mip = min != GL_NEAREST && min != GL_LINEAR;
 
+	/* target format texels, or 8888 converted for 16 bpp */
 	ok = ctx->Texture._EnabledCoordUnits == 0x1 && img &&
 	     tObj->Target == GL_TEXTURE_2D && env != ~0u && !img->Border &&
 	     util_is_power_of_two_nonzero(img->Width) &&
 	     util_is_power_of_two_nonzero(img->Height) &&
 	     util_logbase2(img->Width) <= TRIDENT_MAX_TEX_LOG2 &&
 	     util_logbase2(img->Height) <= TRIDENT_MAX_TEX_LOG2 &&
-	     tmesa->draw_rb && img->TexFormat == tmesa->draw_rb->base.Base.Format &&
+	     tmesa->draw_rb &&
+	     (img->TexFormat == tmesa->draw_rb->base.Base.Format ||
+	      img->TexFormat == MESA_FORMAT_B8G8R8A8_UNORM) &&
 	     trident_tex_clamp(samp, &clamp);
 
 	/* the complete chain down to 1 x 1, else the base level only */
@@ -235,24 +446,19 @@ tridentUpdateTextureState(struct gl_context *ctx)
 		levels = MIN2(tObj->_MaxLevel - tObj->Attrib.BaseLevel + 1,
 			      MAX2(util_logbase2(img->Width),
 				   util_logbase2(img->Height)) + 1);
-	ok = ok && tridentUploadTexture(tmesa, t, levels);
+	if (ok && img->TexFormat == MESA_FORMAT_B8G8R8A8_UNORM)
+		ok = tridentScanAlpha(ctx, t, levels);
+	else if (ok)
+		t->alpha_opaque = t->alpha_binary = GL_TRUE;
 
 	FALLBACK(tmesa, TRIDENT_FALLBACK_TEXTURE, !ok);
 	if (!ok)
 		return 0;
 
 	tmesa->CurrentTexObj = t;
-	tmesa->tex_bo = t->bo;
 	tmesa->tex_levels = levels;
 
-	/* the combine shares its word with blending and alpha test: modulate
-	 * then only works as replace, for white vertex colours */
 	flags = env;
-	if ((env & TRIDENT_CTX_MODULATE) &&
-	    (tmesa->ctx_flags & (TRIDENT_CTX_BLEND | TRIDENT_CTX_ALPHA_TEST))) {
-		flags &= ~TRIDENT_CTX_MODULATE;
-		tmesa->modulate_white = GL_TRUE;
-	}
 	if (ctx->Hint.PerspectiveCorrection != GL_FASTEST || levels > 1)
 		flags |= TRIDENT_CTX_PERSPECTIVE;
 	if (levels > 1)
@@ -262,6 +468,24 @@ tridentUpdateTextureState(struct gl_context *ctx)
 	if (clamp)
 		flags |= TRIDENT_CTX_CLAMP;
 	return flags;
+}
+
+/* Video memory copy of CurrentTexObj for tmesa->key_req */
+GLboolean
+tridentUploadCurrentTexture(struct gl_context *ctx)
+{
+	tridentContextPtr tmesa = TRIDENT_CONTEXT(ctx);
+	struct trident_texture_object *t = tmesa->CurrentTexObj;
+
+	if (!tridentUploadTexture(tmesa, t, tmesa->tex_levels))
+		return GL_FALSE;
+	tmesa->tex_bo = t->bo;
+	tmesa->tex_keyed = t->keyed;
+	tmesa->tex_key = t->key;
+	/* enlarged textures lose their mipmaps */
+	if (t->levels == 1)
+		tmesa->ctx_flags &= ~TRIDENT_CTX_MIPMAP;
+	return GL_TRUE;
 }
 
 void

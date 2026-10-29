@@ -14,6 +14,7 @@
 
 #include "main/glheader.h"
 #include "main/mtypes.h"
+#include "main/enums.h"
 #include "main/macros.h"
 #include "main/colormac.h"
 #include "main/state.h"
@@ -498,26 +499,53 @@ void tridentRenderPrimitive(struct gl_context *ctx, GLenum prim)
 		tridentRasterPrimitive(ctx, rprim);
 }
 
-/* Are all vertex colours of the pending primitives white? */
-static GLboolean trident_white_colors(struct gl_context *ctx)
+/* Are all vertex colours of the draw white, or only their alpha 1? */
+static GLboolean trident_vertex_colors(struct gl_context *ctx, GLboolean rgb)
 {
 	const struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
 	const GLvector4f *c = VB->AttribPtr[_TNL_ATTRIB_COLOR0];
 	GLuint i, n = c->stride ? VB->Count : 1;
 
+	if (!rgb && c->size < 4)
+		return GL_TRUE;
 	for (i = 0; i < n; i++) {
 		const GLfloat *f = (const GLfloat *)((const GLubyte *)c->data +
 						     i * c->stride);
 
-		if (f[0] < 1.0f || f[1] < 1.0f || f[2] < 1.0f ||
-		    (c->size > 3 && f[3] < 1.0f))
+		if (rgb && (f[0] < 1.0f || f[1] < 1.0f || f[2] < 1.0f))
+			return GL_FALSE;
+		if (c->size > 3 && f[3] < 1.0f)
 			return GL_FALSE;
 	}
 	return GL_TRUE;
 }
 
-/* Projective texture coordinates and coloured modulate under blending or
- * alpha test need the software rasterizer
+/*
+ * The state may depend on the vertex colours: built for a vertex alpha of
+ * 1 (trident_resolve_alpha) and modulate drawn as replace for white.  The
+ * state is rebuilt when the alpha assumption changes; returns whether the
+ * engine draws this primitive.
+ */
+static GLboolean trident_check_vertices(struct gl_context *ctx)
+{
+	tridentContextPtr tmesa = TRIDENT_CONTEXT(ctx);
+
+	if (tmesa->vertex_alpha_read) {
+		const GLboolean one = trident_vertex_colors(ctx, GL_FALSE);
+
+		if (one != tmesa->assume_alpha_one) {
+			tridentFlushVertices(tmesa);
+			tmesa->assume_alpha_one = one;
+			tridentUpdateHwState(ctx);
+		}
+	}
+	FALLBACK(tmesa, TRIDENT_FALLBACK_VERTEX, tmesa->modulate_white &&
+		 !trident_vertex_colors(ctx, GL_TRUE));
+	return !tmesa->Fallback;
+}
+
+/* Projective texture coordinates and vertex colours the state cannot draw
+ * need the software rasterizer
  */
 static void tridentRenderStart(struct gl_context *ctx)
 {
@@ -529,10 +557,23 @@ static void tridentRenderStart(struct gl_context *ctx)
 		tnl->Driver.Render.Start(ctx);
 		return;
 	}
-	if (tmesa->modulate_white && !trident_white_colors(ctx)) {
-		FALLBACK(tmesa, TRIDENT_FALLBACK_BLEND, GL_TRUE);
+	if (!trident_check_vertices(ctx))
 		tnl->Driver.Render.Start(ctx);
+}
+
+/* Render.Start in fallback: back to the engine once the colours allow */
+static void tridentRenderStartFallback(struct gl_context *ctx)
+{
+	tridentContextPtr tmesa = TRIDENT_CONTEXT(ctx);
+
+	if (!(tmesa->Fallback & ~(TRIDENT_FALLBACK_VERTEX |
+				  TRIDENT_FALLBACK_ALPHA_TEST)) &&
+	    trident_check_vertices(ctx)) {
+		tridentChooseRenderState(ctx);
+		tridentRenderStart(ctx);
+		return;
 	}
+	tmesa->swsetup_start(ctx);
 }
 
 static void tridentRenderFinish(struct gl_context *ctx)
@@ -550,7 +591,7 @@ static const char * const fallbackStrings[] = {
 	"Texture", "Draw buffer", "Stencil", "glRenderMode", "glLogicOp",
 	"Blend", "Alpha test", "Fog", "Colour mask", "Separate specular",
 	"Scissor or viewport outside the target", "Depth buffer",
-	"Rasterization disabled",
+	"Rasterization disabled", "Vertex colours",
 };
 
 static const char *getFallbackString(GLuint bit)
@@ -571,10 +612,29 @@ void tridentFallback(tridentContextPtr tmesa, GLuint bit, GLboolean mode)
 		if (oldfallback == 0) {
 			tridentFlushCmdBuf(tmesa);
 			_swsetup_Wakeup(ctx);
+			tmesa->swsetup_start = tnl->Driver.Render.Start;
+			tnl->Driver.Render.Start = tridentRenderStartFallback;
 			tmesa->RenderIndex = ~0;
-			if (getenv("TRIDENT_DEBUG_FALLBACK"))
-				fprintf(stderr, "trident: fallback %s\n",
-					getFallbackString(bit));
+			if (getenv("TRIDENT_DEBUG_FALLBACK")) {
+				const struct gl_texture_object *t =
+					ctx->Texture.Unit[0]._Current;
+				const struct gl_texture_image *img = t ?
+					t->Image[0][t->Attrib.BaseLevel] : NULL;
+
+				fprintf(stderr, "trident: fallback %s (blend %d %s/%s, "
+					"atest %d %s, env %s, tex %s, shade %s)\n",
+					getFallbackString(bit),
+					ctx->Color.BlendEnabled & 1,
+					_mesa_enum_to_string(ctx->Color.Blend[0].SrcRGB),
+					_mesa_enum_to_string(ctx->Color.Blend[0].DstRGB),
+					ctx->Color.AlphaEnabled,
+					_mesa_enum_to_string(ctx->Color.AlphaFunc),
+					_mesa_enum_to_string(
+						ctx->Texture.FixedFuncUnit[0].EnvMode),
+					img && ctx->Texture._EnabledCoordUnits ?
+					_mesa_enum_to_string(img->_BaseFormat) : "off",
+					_mesa_enum_to_string(ctx->Light.ShadeModel));
+			}
 		}
 	} else {
 		tmesa->Fallback &= ~bit;

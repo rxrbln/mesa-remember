@@ -122,13 +122,14 @@ tridentEmitHwState(tridentContextPtr tmesa, unsigned ndw)
 			c->tex_levels = 1;
 			c->flags &= ~(TRIDENT_CTX_PERSPECTIVE | TRIDENT_CTX_MODULATE |
 				      TRIDENT_CTX_BILINEAR | TRIDENT_CTX_MIPMAP |
-				      TRIDENT_CTX_CLAMP);
+				      TRIDENT_CTX_CLAMP | TRIDENT_CTX_TEX_KEY);
 		}
 		c->tex_offset = 0;
 		c->blend_src = tmesa->blend_src;
 		c->blend_dst = tmesa->blend_dst;
 		c->alpha_func = tmesa->alpha_func;
 		c->alpha_ref = tmesa->alpha_ref;
+		c->tex_key = (c->flags & TRIDENT_CTX_TEX_KEY) ? tmesa->tex_key : 0;
 	}
 
 	tmesa->dirty = 0;

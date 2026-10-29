@@ -7,5 +7,6 @@
 
 extern void tridentInitTextureFuncs(struct dd_function_table *functions);
 extern GLuint tridentUpdateTextureState(struct gl_context *ctx);
+extern GLboolean tridentUploadCurrentTexture(struct gl_context *ctx);
 
 #endif
