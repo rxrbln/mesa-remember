@@ -43,6 +43,7 @@ struct nouveau_texture {
 	struct gl_texture_object base;
 	struct nouveau_surface surfaces[MAX_TEXTURE_LEVELS];
 	GLboolean dirty;
+	GLboolean nv03_lum_alpha;	/* NV03 luminance stored as alpha */
 };
 #define to_nouveau_texture(x) ((struct nouveau_texture *)(x))
 
@@ -56,6 +57,10 @@ nouveau_set_texbuffer(__DRIcontext *dri_ctx,
 
 GLboolean
 nouveau_texture_validate(struct gl_context *ctx, struct gl_texture_object *t);
+
+void
+nv03_texture_lum_alpha(struct gl_context *ctx, struct gl_texture_object *t,
+		       GLboolean alpha);
 
 void
 nouveau_texture_reallocate(struct gl_context *ctx, struct gl_texture_object *t);

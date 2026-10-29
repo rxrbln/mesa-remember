@@ -32,6 +32,7 @@
 #include "nv04_3d.xml.h"
 #include "nv04_driver.h"
 #include "nv03_3d.h"
+#include "nouveau_texture.h"
 #include "main/samplerobj.h"
 #include "main/stencil.h"
 
@@ -228,6 +229,9 @@ nv04_emit_blend(struct gl_context *ctx, int emit)
 		nv04->blend |= NV04_TEXTURED_TRIANGLE_BLEND_FOG_ENABLE;
 		nv04->fog = pack_rgba_f(MESA_FORMAT_B8G8R8A8_UNORM, ctx->Fog.Color);
 	}
+
+	if (context_chipset(ctx) < 0x04)
+		nv03_update_lightmap(ctx);
 }
 
 /* NV03 blend: nv3ogl.dll table 0x695a7b88, [src][dst] = control bits and the
@@ -354,4 +358,27 @@ nv03_get_control(struct gl_context *ctx, uint32_t *pass2, uint32_t *alpha)
 	}
 
 	return ctl;
+}
+
+/* the vendor lightmap trick applies to luminance textures blended with
+ * (ZERO, ONE_MINUS_SRC_COLOR) (nv3ogl.dll 0x6958e7c5) */
+bool
+nv03_lightmap_blend(struct gl_context *ctx)
+{
+	return ctx->Color.BlendEnabled &&
+	       ctx->Color.Blend[0].SrcRGB == GL_ZERO &&
+	       ctx->Color.Blend[0].DstRGB == GL_ONE_MINUS_SRC_COLOR;
+}
+
+void
+nv03_update_lightmap(struct gl_context *ctx)
+{
+	struct gl_texture_object *t = ctx->Texture.Unit[0]._Current;
+	struct gl_texture_image *base;
+
+	if (!t)
+		return;
+	base = t->Image[0][t->Attrib.BaseLevel];
+	if (base && base->_BaseFormat == GL_LUMINANCE)
+		nv03_texture_lum_alpha(ctx, t, nv03_lightmap_blend(ctx));
 }

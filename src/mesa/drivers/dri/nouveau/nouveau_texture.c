@@ -296,6 +296,21 @@ nv03_morton(unsigned x, unsigned y)
 	return m;
 }
 
+/* luminance texel <-> alpha texel (nv3ogl.dll 0x6958eaa0 / 0x6958eb50) */
+static inline uint16_t
+nv03_lum_to_alpha(uint16_t w)
+{
+	return w << 1 | 0x0fff;
+}
+
+static inline uint16_t
+nv03_alpha_to_lum(uint16_t w)
+{
+	unsigned l = (w >> 12) << 1 | w >> 15;
+
+	return 0x8000 | l << 10 | l << 5 | l;
+}
+
 /* stretch the image over the square level by texel repetition, as the
  * vendor does, so normalized coordinates need no rescale */
 static void
@@ -317,6 +332,43 @@ nv03_copy_level(struct gl_context *ctx, struct nouveau_surface *dst,
 			memcpy(d + nv03_morton(x, y) * dst->cpp,
 			       row + (x * src->width / side) * src->cpp, dst->cpp);
 	}
+
+	if (dst->format != src->format) {	/* luminance held as alpha */
+		uint16_t *p = (uint16_t *)d;
+		unsigned n;
+
+		for (n = 0; n < side * side; n++)
+			p[n] = nv03_lum_to_alpha(p[n]);
+	}
+}
+
+/* The vendor lightmap trick: luminance textures blended with (ZERO,
+ * ONE_MINUS_SRC_COLOR) are converted in place to A4R4G4B4 alpha = L, RGB
+ * white, so (ZERO, ONE_MINUS_SRC_ALPHA) blends them in one pass. */
+void
+nv03_texture_lum_alpha(struct gl_context *ctx, struct gl_texture_object *t,
+		       GLboolean alpha)
+{
+	struct nouveau_texture *nt = to_nouveau_texture(t);
+	int i, n;
+
+	if (nt->nv03_lum_alpha == alpha)
+		return;
+	nt->nv03_lum_alpha = alpha;
+
+	for (i = t->Attrib.BaseLevel; i < MAX_TEXTURE_LEVELS; i++) {
+		struct nouveau_surface *s = &nt->surfaces[i];
+		uint16_t *p;
+
+		if (!s->bo)
+			break;
+		nouveau_bo_map(s->bo, NOUVEAU_BO_RDWR, context_client(ctx));
+		p = (uint16_t *)((char *)s->bo->map + s->offset);
+		for (n = 0; n < s->width * s->height; n++)
+			p[n] = alpha ? nv03_lum_to_alpha(p[n]) : nv03_alpha_to_lum(p[n]);
+		s->format = alpha ? MESA_FORMAT_B4G4R4A4_UNORM :
+				    MESA_FORMAT_B5G5R5A1_UNORM;
+	}
 }
 
 static GLboolean
@@ -334,7 +386,8 @@ teximage_fits(struct gl_context *ctx, struct gl_texture_object *t, int level)
 	/* NV03: square level of the base's power of two */
 	if (context_chipset(ctx) < 0x04)
 		return t->Image[0][t->Attrib.BaseLevel] &&
-		       s->bo && s->format == ti->TexFormat &&
+		       s->bo && (s->format == ti->TexFormat ||
+				 to_nouveau_texture(t)->nv03_lum_alpha) &&
 		       s->width == 1u << nv03_tex_log2(t, level) &&
 		       s->height == s->width;
 
@@ -401,7 +454,8 @@ relayout_texture(struct gl_context *ctx, struct gl_texture_object *t)
 			ss[i] = (struct nouveau_surface) {
 				.offset = offset,
 				.layout = SWIZZLED,
-				.format = base->TexFormat,
+				.format = to_nouveau_texture(t)->nv03_lum_alpha ?
+					  MESA_FORMAT_B4G4R4A4_UNORM : base->TexFormat,
 				.width = side,
 				.height = side,
 				.cpp = 2,

@@ -41,6 +41,7 @@ struct nv04_context {
 	unsigned nv03_next;
 	int nv03_env;			/* NV03 texture env colour mode */
 	float nv03_texbias;		/* NV03 bilinear texel origin */
+	float nv03_screen_k;		/* NV03 screen-aligned sample shift */
 	bool nv03_repeat;		/* NV03 GL_REPEAT coordinate shift */
 	struct nouveau_surface dummy_texture;
 	float viewport[16];

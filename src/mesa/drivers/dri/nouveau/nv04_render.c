@@ -31,6 +31,7 @@
 #include "nv04_3d.xml.h"
 #include "nv04_driver.h"
 #include "nv03_3d.h"
+#include "nouveau_texture.h"
 #include "main/state.h"
 #include "main/samplerobj.h"
 #include "util/u_math.h"
@@ -170,22 +171,24 @@ enum {
 	NV03_ENV_OPAQUE,	/* vertex colour, texel alpha */
 };
 
+/* vendor environment table (nv3ogl.dll 0x6958e8dc, agent-nv3-textures.md
+ * 3.2); DECAL on RGBA and BLEND are software there, approximated here */
 static int
 nv03_tex_env(struct gl_context *ctx, struct gl_texture_image *base)
 {
 	switch (ctx->Texture.FixedFuncUnit[0].EnvMode) {
+	case GL_MODULATE:
+		return NV03_ENV_LIT;
 	case GL_REPLACE:
-		if (base->_BaseFormat == GL_RGB || base->_BaseFormat == GL_LUMINANCE)
+		if (base->_BaseFormat == GL_RGB)
 			return NV03_ENV_WHITE_RGB;
 		if (base->_BaseFormat == GL_ALPHA)
 			return NV03_ENV_OPAQUE;
 		return NV03_ENV_WHITE;
-	case GL_DECAL:
-		if (base->_BaseFormat == GL_RGB || base->_BaseFormat == GL_LUMINANCE)
-			return NV03_ENV_WHITE;
+	case GL_BLEND:
 		return NV03_ENV_LIT;
-	default:
-		return NV03_ENV_LIT;
+	default:	/* DECAL, ADD, COMBINE */
+		return NV03_ENV_WHITE;
 	}
 }
 
@@ -202,6 +205,7 @@ swtnl_restart_nv03(struct gl_context *ctx, struct nouveau_pushbuf *push,
 	nv04->nv03_ctl = nv03_get_control(ctx, &nv04->nv03_pass2, &alpha);
 	nv04->nv03_env = NV03_ENV_LIT;
 	nv04->nv03_texbias = 0.0f;
+	nv04->nv03_screen_k = 0.0f;
 	nv04->nv03_repeat = false;
 
 	if (tex != &nv04->dummy_texture) {
@@ -223,6 +227,8 @@ swtnl_restart_nv03(struct gl_context *ctx, struct nouveau_pushbuf *push,
 		 * shifted per triangle */
 		if (nv04->nv03_ctl & NV03_D3D_CONTROL_LINEAR)
 			nv04->nv03_texbias = -0.4375f / tex->width;
+		nv04->nv03_screen_k = (nv04->nv03_ctl & NV03_D3D_CONTROL_LINEAR) ?
+				      0.8f : 0.575f;
 		nv04->nv03_repeat = sa->Attrib.WrapS == GL_REPEAT ||
 				    sa->Attrib.WrapT == GL_REPEAT;
 		nv04->nv03_env = nv03_tex_env(ctx, base);
@@ -235,6 +241,14 @@ swtnl_restart_nv03(struct gl_context *ctx, struct nouveau_pushbuf *push,
 	if (ctx->Fog.Enabled)
 		fog = 0xff000000 | pack_rgba_f(MESA_FORMAT_B8G8R8A8_UNORM,
 					       ctx->Fog.Color);
+
+	/* luminance lightmap held as alpha: (ZERO, ONE_MINUS_SRC_ALPHA) in one
+	 * pass (vendor 0x6958e7c5) */
+	if (tex != &nv04->dummy_texture && to_nouveau_texture(t)->nv03_lum_alpha &&
+	    nv03_lightmap_blend(ctx)) {
+		nv04->nv03_ctl = (nv04->nv03_ctl & 0x0ffff2ff) | 0x80000100;
+		nv04->nv03_pass2 = 0;
+	}
 
 	BEGIN_NV04(push, NV03_D3D(TEXTURE_OFFSET), 6);
 	PUSH_RELOC(push, tex->bo, tex->offset, NOUVEAU_BO_LOW, 0, 0);
@@ -424,6 +438,11 @@ nv03_culled(struct gl_context *ctx, const GLuint *v)
 	float cc = (a[0] - c[0]) * (b[1] - c[1]) - (a[1] - c[1]) * (b[0] - c[0]);
 	bool back;
 
+	/* the vendor never sends exactly zero area triangles (nv3ogl.dll
+	 * 0x69591a72), they trap in PGRAPH setup */
+	if (cc == 0.0f)
+		return true;
+
 	if (!ctx->Polygon.CullFlag)
 		return false;
 	if (ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
@@ -480,6 +499,31 @@ nv03_triangle(struct gl_context *ctx, const GLuint *v)
 
 		ds = floorf(MIN3(a[5], b[5], c[5]));
 		dt = floorf(MIN3(a[6], b[6], c[6]));
+	}
+
+	/* screen-aligned triangles (all rhw 1, 2D overlays) sample further
+	 * along +x/+y: 0.575 (nearest) / 0.8 (bilinear) of the coordinate
+	 * gradients (vendor 0x69591edb) */
+	if (nv04->nv03_screen_k != 0.0f) {
+		const float *a = (const float *)_tnl_get_vertex(ctx, v[0]);
+		const float *b = (const float *)_tnl_get_vertex(ctx, v[1]);
+		const float *c = (const float *)_tnl_get_vertex(ctx, v[2]);
+
+		if (a[3] == 1.0f && b[3] == 1.0f && c[3] == 1.0f) {
+			float ex = a[0] - c[0], ey = a[1] - c[1];
+			float fx = b[0] - c[0], fy = b[1] - c[1];
+			float cc = ex * fy - ey * fx;
+
+			if (cc != 0.0f) {
+				float es = a[5] - c[5], fs = b[5] - c[5];
+				float et = a[6] - c[6], ft = b[6] - c[6];
+
+				ds -= nv04->nv03_screen_k *
+				      ((es * fy - ey * fs) + (ex * fs - es * fx)) / cc;
+				dt -= nv04->nv03_screen_k *
+				      ((et * fy - ey * ft) + (ex * ft - et * fx)) / cc;
+			}
+		}
 	}
 
 	/* flat shading puts the provoking colour into all three vertices and a

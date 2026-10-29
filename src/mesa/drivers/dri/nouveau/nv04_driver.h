@@ -86,6 +86,12 @@ nv04_emit_blend(struct gl_context *ctx, int emit);
 uint32_t
 nv03_get_control(struct gl_context *ctx, uint32_t *pass2, uint32_t *alpha);
 
+bool
+nv03_lightmap_blend(struct gl_context *ctx);
+
+void
+nv03_update_lightmap(struct gl_context *ctx);
+
 /* nv04_state_frag.c */
 void
 nv04_emit_tex_env(struct gl_context *ctx, int emit);
