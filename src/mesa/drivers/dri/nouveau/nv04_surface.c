@@ -441,6 +441,31 @@ nv04_surface_fill(struct gl_context *ctx,
 	    nouveau_pushbuf_refn (push, refs, 1))
 		return;
 
+	/* NV03 depth clear as the vendor (nv3ogl.dll 0x69588ece): the depth
+	 * buffer aliased as the slot 2 colour surface in the raw 16 bit
+	 * format, filled by the rect object, framebuffer state re-emitted */
+	if (context_chipset(ctx) < 0x04 && dst->format == MESA_FORMAT_Z_UNORM16) {
+		BEGIN_NV04(push, NV03_SF3D(COLOR_FORMAT), 1);
+		PUSH_DATA (push, NV03_SURFACE_COLOR_FORMAT_Z16);
+		BEGIN_NV04(push, NV03_SF3D(PITCH), 2);
+		PUSH_DATA (push, dst->pitch);
+		PUSH_RELOC(push, dst->bo, dst->offset, NOUVEAU_BO_LOW, 0, 0);
+		BEGIN_NV04(push, NV01_SUBC(PATT, OBJECT), 1);
+		PUSH_DATA (push, hw->zrect->handle);
+		BEGIN_NV04(push, SUBC_PATT(NV03_RECT_COLOR_FORMAT), 2);
+		PUSH_DATA (push, NV03_SURFACE_COLOR_FORMAT_Z16);
+		PUSH_DATA (push, value & 0xffff);
+		BEGIN_NV04(push, SUBC_PATT(NV03_RECT_POINT), 2);
+		PUSH_DATA (push, (dy << 16) | dx);
+		PUSH_DATA (push, ( h << 16) |  w);
+		BEGIN_NV04(push, NV01_SUBC(PATT, OBJECT), 1);
+		PUSH_DATA (push, hw->patt->handle);
+		BEGIN_NV04(push, NV03_SF3D(COLOR_FORMAT), 1);
+		PUSH_DATA (push, NV03_SURFACE_COLOR_FORMAT_X1R5G5B5);
+		context_dirty(ctx, FRAMEBUFFER);
+		return;
+	}
+
 	/* NV03: 16 bit fills only (X1R5G5B5 and Z16), the hw sets bit 15 */
 	if (context_chipset(ctx) < 0x04) {
 		BEGIN_NV04(push, NV03_SDST(PITCH), 2);
@@ -485,6 +510,7 @@ nv04_surface_takedown(struct gl_context *ctx)
 	struct nouveau_hw_state *hw = &to_nouveau_context(ctx)->hw;
 
 	nouveau_object_del(&hw->swzsurf);
+	nouveau_object_del(&hw->zrect);
 	nouveau_object_del(&hw->sifm);
 	nouveau_object_del(&hw->rect);
 	nouveau_object_del(&hw->rop);
@@ -510,7 +536,9 @@ nv03_surface_init(struct gl_context *ctx, unsigned handle)
 	    nouveau_object_new(chan, handle++, NV01_PATTERN_CLASS,
 			       NULL, 0, &hw->patt) ||
 	    nouveau_object_new(chan, handle++, NV03_GDI_CLASS,
-			       NULL, 0, &hw->rect)) {
+			       NULL, 0, &hw->rect) ||
+	    nouveau_object_new(chan, handle++, NV01_RECT_CLASS,
+			       NULL, 0, &hw->zrect)) {
 		nv04_surface_takedown(ctx);
 		return GL_FALSE;
 	}

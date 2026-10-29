@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -62,6 +63,7 @@ struct nouveau_hw_state {
 	struct nouveau_object *rect;
 	struct nouveau_object *swzsurf;
 	struct nouveau_object *sifm;
+	struct nouveau_object *zrect;	/* NV03 depth clear rect */
 };
 
 struct nouveau_context {

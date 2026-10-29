@@ -20,6 +20,12 @@
 #define NV03_CLIP_POINT					0x00000300
 #define NV03_CLIP_SIZE					0x00000304
 
+/* rect 0x1e: x low, y high (unlike the GDI rect) */
+#define NV03_RECT_COLOR_FORMAT				0x00000300
+#define NV03_RECT_COLOR					0x00000304
+#define NV03_RECT_POINT					0x00000400
+#define NV03_RECT_SIZE					0x00000404
+
 /* colour format software method of the drawing classes (format index) */
 #define NV03_GDI_COLOR_FORMAT_X1R5G5B5			0x00000000
 #define NV03_PATTERN_COLOR_FORMAT_X1R5G5B5		0x00100000
