@@ -235,19 +235,14 @@ nouveau_choose_tex_format(struct gl_context *ctx, GLenum target,
 			return MESA_FORMAT_B8G8R8A8_UNORM;
 		return MESA_FORMAT_B5G5R5A1_UNORM;
 
-	case 3:
 	case GL_RGB:
-	case GL_COMPRESSED_RGB:
-		return to_nouveau_context(ctx)->texture_depth ==
-		       DRI_CONF_TEXTURE_DEPTH_32 ?
-		       MESA_FORMAT_B8G8R8X8_UNORM : MESA_FORMAT_B5G6R5_UNORM;
 	case GL_RGB8:
 	case GL_RGB10:
 	case GL_RGB12:
 	case GL_RGB16:
-		return to_nouveau_context(ctx)->texture_depth ==
-		       DRI_CONF_TEXTURE_DEPTH_FORCE_16 ?
-		       MESA_FORMAT_B5G6R5_UNORM : MESA_FORMAT_B8G8R8X8_UNORM;
+	case GL_COMPRESSED_RGB:
+		return MESA_FORMAT_B8G8R8X8_UNORM;
+	case 3:
 	case GL_R3_G3_B2:
 	case GL_RGB4:
 	case GL_RGB5:

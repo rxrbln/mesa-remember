@@ -118,16 +118,6 @@ nouveau_context_init(struct gl_context *ctx, gl_api api,
 	nctx->screen = screen;
 	nctx->fallback = HWTNL;
 
-	driParseConfigFiles(&nctx->optionCache, &screen->optionCache,
-			    screen->dri_screen->myNum, "nouveau_vieux", NULL,
-			    NULL, NULL, 0, NULL, 0);
-	nctx->texture_depth = driQueryOptioni(&nctx->optionCache,
-					      "texture_depth");
-	if (nctx->texture_depth == DRI_CONF_TEXTURE_DEPTH_FB)
-		nctx->texture_depth = visual && visual->redBits > 5 ?
-				      DRI_CONF_TEXTURE_DEPTH_32 :
-				      DRI_CONF_TEXTURE_DEPTH_16;
-
 	/* Initialize the function pointers. */
 	_mesa_init_driver_functions(&functions);
 	_tnl_init_driver_draw_function(&functions);
@@ -234,7 +224,6 @@ nouveau_context_deinit(struct gl_context *ctx)
 
 	nouveau_scratch_destroy(ctx);
 	_mesa_free_context_data(ctx, true);
-	driDestroyOptionCache(&nctx->optionCache);
 }
 
 void

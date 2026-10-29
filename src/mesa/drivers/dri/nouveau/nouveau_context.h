@@ -84,23 +84,7 @@ struct nouveau_context {
 		GLboolean clear_blocked;
 		int clear_seq;
 	} hierz;
-
-	driOptionCache optionCache;
-	int texture_depth;
 };
-
-/* opaque RGB storage; RGBA stays 8888 as NV04 renders no 4444 */
-#define DRI_CONF_TEXTURE_DEPTH_FB       0
-#define DRI_CONF_TEXTURE_DEPTH_32       1
-#define DRI_CONF_TEXTURE_DEPTH_16       2
-#define DRI_CONF_TEXTURE_DEPTH_FORCE_16 3
-#define DRI_CONF_TEXTURE_DEPTH(def) \
-   DRI_CONF_OPT_E(texture_depth, def, 0, 3, \
-                  "Opaque RGB texture color depth", \
-                  DRI_CONF_ENUM(0, "Unsized formats follow the frame buffer depth") \
-                  DRI_CONF_ENUM(1, "Unsized formats at 32 bits per texel") \
-                  DRI_CONF_ENUM(2, "Unsized formats at 16 bits per texel") \
-                  DRI_CONF_ENUM(3, "All RGB formats at 16 bits per texel"))
 
 #define to_nouveau_context(ctx)	((struct nouveau_context *)(ctx))
 
