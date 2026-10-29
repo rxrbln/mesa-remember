@@ -80,7 +80,7 @@ static void trident_multi_piece(void *data, const struct tr_setup_vertex v[3])
 			c[i].argb = (v[i].argb & 0xffffff) | (v[i].spec & 0xff000000);
 		nf = tr_setup_tri(&sp, c, wf);
 	}
-	tridentEmitMulti(tmesa, w1, n1, ws, ns, wf, nf);
+	tridentQueueMulti(tmesa, w1, n1, ws, ns, wf, nf);
 }
 
 /* Diffuse plus specular per channel, saturated (the colour sum) */

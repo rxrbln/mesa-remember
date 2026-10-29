@@ -161,8 +161,32 @@ tridentFlushVertices(tridentContextPtr tmesa)
 
 	tmesa->vb_used = 0;
 
-	if (!tmesa->draw_rb || !tmesa->draw_rb->bo)
+	if (!tmesa->draw_rb || !tmesa->draw_rb->bo) {
+		tmesa->vb_pass_used[0] = tmesa->vb_pass_used[1] = 0;
 		return;
+	}
+
+	if (tmesa->vb_kind == TRIDENT_VB_MULTI) {
+		const unsigned head = sizeof(struct drm_trident_pkt_multi_tri) / 4;
+		const GLuint ns = tmesa->vb_pass_used[0], nf = tmesa->vb_pass_used[1];
+		struct drm_trident_pkt_multi_tri *p;
+
+		tmesa->vb_pass_used[0] = tmesa->vb_pass_used[1] = 0;
+		if (!tridentEmitHwState(tmesa, 1 + head + ndw + ns + nf))
+			return;
+		pkt = trident_cmdbuf_packet(&tmesa->cmdbuf, TRIDENT_PKT_MULTI_TRI,
+					    head + ndw + ns + nf);
+		if (!pkt)
+			return;
+		p = (struct drm_trident_pkt_multi_tri *)pkt;
+		p->tri_dwords = ndw;
+		p->specular_dwords = ns;
+		p->fog_dwords = nf;
+		memcpy(pkt + head, tmesa->vb, ndw * 4);
+		memcpy(pkt + head + ndw, tmesa->vb_pass[0], ns * 4);
+		memcpy(pkt + head + ndw + ns, tmesa->vb_pass[1], nf * 4);
+		return;
+	}
 
 	if (!tridentEmitHwState(tmesa, ndw + 1))
 		return;
@@ -220,30 +244,44 @@ void tridentEmitStrip(tridentContextPtr tmesa, const struct tr_setup_strip *k,
 	memcpy(pkt + head, w, (k->n1 + k->n2) * 4);
 }
 
-/* One textured triangle with its specular and fog passes */
-void tridentEmitMulti(tridentContextPtr tmesa, const uint32_t *w1, unsigned n1,
-		      const uint32_t *ws, unsigned ns, const uint32_t *wf,
-		      unsigned nf)
+/* Room for n more dwords in a growing pass buffer */
+static GLboolean
+trident_pass_room(GLuint **buf, GLuint *size, GLuint used, GLuint n)
 {
-	const unsigned head = sizeof(struct drm_trident_pkt_multi_tri) / 4;
-	struct drm_trident_pkt_multi_tri *p;
-	uint32_t *pkt;
+	GLuint want = MAX2(*size * 2, used + n);
+	GLuint *p;
 
-	tridentFlushVertices(tmesa);
-	if (!tmesa->draw_rb || !tmesa->draw_rb->bo ||
-	    !tridentEmitHwState(tmesa, 1 + head + n1 + ns + nf))
+	if (used + n <= *size)
+		return GL_TRUE;
+	p = realloc(*buf, want * sizeof(GLuint));
+	if (!p)
+		return GL_FALSE;
+	*buf = p;
+	*size = want;
+	return GL_TRUE;
+}
+
+/* A textured triangle with its specular and fog passes into the batch */
+void tridentQueueMulti(tridentContextPtr tmesa, const uint32_t *w1, unsigned n1,
+		       const uint32_t *ws, unsigned ns, const uint32_t *wf,
+		       unsigned nf)
+{
+	const uint32_t *w[2] = { ws, wf };
+	const unsigned n[2] = { ns, nf };
+	unsigned i;
+
+	if (!tmesa->draw_rb || !tridentReserveKind(tmesa, TRIDENT_VB_MULTI, n1))
 		return;
-	pkt = trident_cmdbuf_packet(&tmesa->cmdbuf, TRIDENT_PKT_MULTI_TRI,
-				    head + n1 + ns + nf);
-	if (!pkt)
-		return;
-	p = (struct drm_trident_pkt_multi_tri *)pkt;
-	p->tri_dwords = n1;
-	p->specular_dwords = ns;
-	p->fog_dwords = nf;
-	memcpy(pkt + head, w1, n1 * 4);
-	memcpy(pkt + head + n1, ws, ns * 4);
-	memcpy(pkt + head + n1 + ns, wf, nf * 4);
+	for (i = 0; i < 2; i++)
+		if (!trident_pass_room(&tmesa->vb_pass[i], &tmesa->vb_pass_size[i],
+				       tmesa->vb_pass_used[i], n[i]))
+			return;
+	memcpy(tmesa->vb + tmesa->vb_used, w1, n1 * 4);
+	tmesa->vb_used += n1;
+	for (i = 0; i < 2; i++) {
+		memcpy(tmesa->vb_pass[i] + tmesa->vb_pass_used[i], w[i], n[i] * 4);
+		tmesa->vb_pass_used[i] += n[i];
+	}
 }
 
 /* Room for ndw more vertex dwords, flushing the full buffer */

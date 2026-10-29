@@ -160,6 +160,8 @@ fail:
 	trident_bo_reference(&tmesa->strip_bo, NULL);
 	trident_cmdbuf_fini(&tmesa->cmdbuf);
 	free(tmesa->vb);
+	free(tmesa->vb_pass[0]);
+	free(tmesa->vb_pass[1]);
 	driDestroyOptionCache(&tmesa->optionCache);
 	align_free(tmesa);
 	return GL_FALSE;
@@ -205,6 +207,8 @@ void tridentDestroyContext(__DRIcontext *driContextPriv)
 	trident_bo_reference(&tmesa->strip_bo, NULL);
 	trident_cmdbuf_fini(&tmesa->cmdbuf);
 	free(tmesa->vb);
+	free(tmesa->vb_pass[0]);
+	free(tmesa->vb_pass[1]);
 	driDestroyOptionCache(&tmesa->optionCache);
 	align_free(tmesa);
 	driContextPriv->driverPrivate = NULL;

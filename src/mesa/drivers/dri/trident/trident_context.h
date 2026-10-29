@@ -214,6 +214,10 @@ struct trident_context {
 	GLuint *vb;
 	GLuint vb_used;			/* dwords */
 	GLuint vb_size;			/* dwords */
+	/* specular and fog pass words of a TRIDENT_VB_MULTI batch */
+	GLuint *vb_pass[2];
+	GLuint vb_pass_used[2];
+	GLuint vb_pass_size[2];
 
 	struct trident_cmdbuf cmdbuf;
 	driOptionCache optionCache;
@@ -225,6 +229,7 @@ struct trident_context {
 #define TRIDENT_VB_LINES	1
 #define TRIDENT_VB_POINTS	2
 #define TRIDENT_VB_VTX		3	/* small triangles, vertex setup */
+#define TRIDENT_VB_MULTI	4	/* textured with specular or fog passes */
 
 /* Queue the pending triangles before the state they were drawn with changes */
 #define FLUSH_BATCH(tmesa)						\
