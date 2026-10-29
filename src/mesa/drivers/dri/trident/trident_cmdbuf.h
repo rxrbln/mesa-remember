@@ -24,6 +24,7 @@ struct trident_cmdbuf {
 	unsigned nr_bos;
 	unsigned max_bos;
 	uint64_t bo_size;		/* video memory referenced by the batch */
+	unsigned pkt_count[16];		/* packets per type, TRIDENT_DEBUG_STATS */
 };
 
 void trident_cmdbuf_init(struct trident_cmdbuf *cb);

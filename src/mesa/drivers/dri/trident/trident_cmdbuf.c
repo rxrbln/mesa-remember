@@ -59,6 +59,7 @@ trident_cmdbuf_packet(struct trident_cmdbuf *cb, unsigned type, unsigned ndw)
 
 	pkt = cb->buf + cb->used;
 	pkt[0] = TRIDENT_PKT(type, ndw);
+	cb->pkt_count[type & 15]++;
 	cb->used += 1 + ndw;
 	return pkt + 1;
 }

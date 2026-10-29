@@ -218,6 +218,7 @@ static void trident_draw_line(tridentContextPtr tmesa,
 	n = tr_setup_line(&tmesa->setup, sv, w);
 	if (!n || !tmesa->draw_rb || !tridentReserveKind(tmesa, TRIDENT_VB_LINES, n))
 		return;
+	tmesa->stat[TRIDENT_STAT_HW_LINE]++;
 	memcpy(tmesa->vb + tmesa->vb_used, w, n * 4);
 	tmesa->vb_used += n;
 }
@@ -237,6 +238,7 @@ static void trident_draw_point(tridentContextPtr tmesa, tridentVertexPtr v0)
 	n = tr_setup_point(&tmesa->setup, &sv, w);
 	if (!tmesa->draw_rb || !tridentReserveKind(tmesa, TRIDENT_VB_POINTS, n))
 		return;
+	tmesa->stat[TRIDENT_STAT_HW_POINT]++;
 	memcpy(tmesa->vb + tmesa->vb_used, w, n * 4);
 	tmesa->vb_used += n;
 }
@@ -458,6 +460,7 @@ static void trident_fallback_tri(tridentContextPtr tmesa, tridentVertex *v0,
 	struct gl_context *ctx = &tmesa->glCtx;
 	SWvertex v[3];
 
+	tmesa->stat[TRIDENT_STAT_SW_TRI]++;
 	tridentFlushCmdBuf(tmesa);
 	_swsetup_Translate(ctx, v0, &v[0]);
 	_swsetup_Translate(ctx, v1, &v[1]);
@@ -473,6 +476,7 @@ static void trident_fallback_line(tridentContextPtr tmesa,
 	struct gl_context *ctx = &tmesa->glCtx;
 	SWvertex v[2];
 
+	tmesa->stat[TRIDENT_STAT_SW_LINE]++;
 	tridentFlushCmdBuf(tmesa);
 	_swsetup_Translate(ctx, v0, &v[0]);
 	_swsetup_Translate(ctx, v1, &v[1]);
@@ -486,6 +490,7 @@ static void trident_fallback_point(tridentContextPtr tmesa, tridentVertexPtr v0)
 	struct gl_context *ctx = &tmesa->glCtx;
 	SWvertex v[1];
 
+	tmesa->stat[TRIDENT_STAT_SW_POINT]++;
 	tridentFlushCmdBuf(tmesa);
 	_swsetup_Translate(ctx, v0, &v[0]);
 	_swrast_render_start(ctx);
@@ -749,6 +754,7 @@ void tridentFallback(tridentContextPtr tmesa, GLuint bit, GLboolean mode)
 	if (mode) {
 		tmesa->Fallback |= bit;
 		if (oldfallback == 0) {
+			tmesa->stat[TRIDENT_STAT_FALLBACK]++;
 			tridentFlushCmdBuf(tmesa);
 			_swsetup_Wakeup(ctx);
 			tmesa->swsetup_start = tnl->Driver.Render.Start;

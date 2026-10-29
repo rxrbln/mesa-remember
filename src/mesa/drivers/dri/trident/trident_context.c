@@ -3,6 +3,7 @@
  * Trident 3DImage 9750/9850 classic DRI context.
  * Copyright 2026 René Rebe <rene@exactco.de>  (adapted from mach64 by G. Hughes)
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -175,6 +176,22 @@ void tridentDestroyContext(__DRIcontext *driContextPriv)
 	ctx = &tmesa->glCtx;
 
 	tridentFlushCmdBuf(tmesa);
+	if (getenv("TRIDENT_DEBUG_STATS")) {
+		const unsigned *p = tmesa->cmdbuf.pkt_count;
+
+		fprintf(stderr, "trident: packets context %u tri %u vtx %u strip %u "
+			"multi %u lines %u fill %u blit %u, hw lines %u points %u, "
+			"sw tris %u lines %u points %u, fallbacks %u\n",
+			p[TRIDENT_PKT_CONTEXT], p[TRIDENT_PKT_TRI], p[TRIDENT_PKT_VTX],
+			p[TRIDENT_PKT_STRIP_TRI], p[TRIDENT_PKT_MULTI_TRI],
+			p[TRIDENT_PKT_LINES], p[TRIDENT_PKT_FILL], p[TRIDENT_PKT_BLIT],
+			tmesa->stat[TRIDENT_STAT_HW_LINE],
+			tmesa->stat[TRIDENT_STAT_HW_POINT],
+			tmesa->stat[TRIDENT_STAT_SW_TRI],
+			tmesa->stat[TRIDENT_STAT_SW_LINE],
+			tmesa->stat[TRIDENT_STAT_SW_POINT],
+			tmesa->stat[TRIDENT_STAT_FALLBACK]);
+	}
 	_mesa_meta_free(ctx);
 	if (cur == ctx)
 		_mesa_make_current(NULL, NULL, NULL);

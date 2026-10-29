@@ -35,6 +35,17 @@ typedef struct trident_context trident_context, *tridentContextPtr;
 #define TRIDENT_UPLOAD_CONTEXT		0x1
 #define TRIDENT_UPLOAD_ALL		TRIDENT_UPLOAD_CONTEXT
 
+/* primitive counters printed at context destroy with TRIDENT_DEBUG_STATS */
+enum {
+	TRIDENT_STAT_HW_LINE,
+	TRIDENT_STAT_HW_POINT,
+	TRIDENT_STAT_SW_TRI,
+	TRIDENT_STAT_SW_LINE,
+	TRIDENT_STAT_SW_POINT,
+	TRIDENT_STAT_FALLBACK,
+	TRIDENT_STAT_COUNT
+};
+
 #define TRIDENT_FALLBACK_TEXTURE	0x0001
 #define TRIDENT_FALLBACK_DRAW_BUFFER	0x0002
 #define TRIDENT_FALLBACK_STENCIL	0x0004
@@ -136,6 +147,7 @@ struct trident_context {
 	tridentScreenPtr screen;
 
 	GLuint Fallback;
+	GLuint stat[TRIDENT_STAT_COUNT];	/* TRIDENT_DEBUG_STATS */
 	void (*swsetup_start)(struct gl_context *ctx);	/* Render.Start in fallback */
 	GLuint NewGLState;
 	GLuint dirty;			/* TRIDENT_UPLOAD_* */
