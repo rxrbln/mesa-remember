@@ -344,6 +344,9 @@ swtnl_start(struct gl_context *ctx)
 		_tnl_invalidate_vertex_state(ctx, ~0);
 		_tnl_invalidate_vertices(ctx, ~0);
 	}
+	/* 2D copies since the last state update (texture uploads) leave the
+	 * surface and clip registers dirty */
+	nouveau_state_emit(ctx);
 
 	nouveau_pushbuf_bufctx(push, push->user_priv);
 	nouveau_pushbuf_validate(push);

@@ -262,6 +262,13 @@ nv04_context_create(struct nouveau_screen *screen, gl_api api,
 	if (ret)
 		goto fail;
 
+	/* the surface clip sets only the clip maximum: the scissor minimum
+	 * goes through a clip rectangle object */
+	ret = nouveau_object_new(context_chan(ctx), 0xbeef0005,
+				 NV01_CLIP_CLASS, NULL, 0, &nctx->clip);
+	if (ret)
+		goto fail;
+
 objects_done:
 	init_dummy_texture(ctx);
 	nv04_hwctx_init(ctx);

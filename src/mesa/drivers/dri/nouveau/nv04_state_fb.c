@@ -181,7 +181,19 @@ nv04_emit_scissor(struct gl_context *ctx, int emit)
 		return;
 	}
 
+	if (!PUSH_SPACE(push, 3 + 7))
+		return;
 	BEGIN_NV04(push, NV04_SF3D(CLIP_HORIZONTAL), 2);
 	PUSH_DATA (push, w << 16 | x);
 	PUSH_DATA (push, h << 16 | y);
+
+	/* the surface clip leaves the minimum at 0: set the whole rectangle
+	 * through the clip object on the SIFM subchannel, then restore SIFM */
+	BEGIN_NV04(push, NV01_SUBC(SIFM, OBJECT), 1);
+	PUSH_DATA (push, to_nv04_context(ctx)->clip->handle);
+	BEGIN_NV04(push, NV03_CLIP(POINT), 2);
+	PUSH_DATA (push, y << 16 | x);
+	PUSH_DATA (push, h << 16 | w);
+	BEGIN_NV04(push, NV01_SUBC(SIFM, OBJECT), 1);
+	PUSH_DATA (push, to_nouveau_context(ctx)->hw.sifm->handle);
 }
