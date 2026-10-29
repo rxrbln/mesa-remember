@@ -33,6 +33,7 @@
 #include "nv03_3d.h"
 #include "nv04_driver.h"
 #include "util/u_memory.h"
+#include "main/mipmap.h"
 
 static GLboolean
 texunit_needs_combiners(struct gl_texture_unit *u,
@@ -206,6 +207,10 @@ nv04_context_create(struct nouveau_screen *screen, gl_api api,
 
 	if (!nouveau_context_init(ctx, api, screen, visual, share_ctx))
 		goto fail;
+
+	/* the engines cannot render into the swizzled miptree: generate
+	 * mipmaps with the CPU box filter instead of meta render passes */
+	ctx->Driver.GenerateMipmap = _mesa_generate_mipmap;
 
 	/* GL constants.  NV03 (RIVA 128) has a single TMU and no multitexture
 	 * object, so it is limited to one texture unit. */
