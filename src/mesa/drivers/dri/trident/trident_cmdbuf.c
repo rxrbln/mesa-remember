@@ -35,6 +35,7 @@ void
 trident_cmdbuf_fini(struct trident_cmdbuf *cb)
 {
 	trident_cmdbuf_reset(cb);
+	trident_bo_reference(&cb->last_bo, NULL);
 	free(cb->buf);
 	free(cb->bo_list);
 	free(cb->bos);
@@ -136,6 +137,16 @@ trident_cmdbuf_extra_size(const struct trident_cmdbuf *cb,
 	return size;
 }
 
+/* The engine runs submissions in order: the last one's buffer is enough */
+void
+trident_cmdbuf_finish(struct trident_cmdbuf *cb)
+{
+	if (cb->last_bo) {
+		trident_bo_wait(cb->last_bo, 0);
+		trident_bo_reference(&cb->last_bo, NULL);
+	}
+}
+
 int
 trident_cmdbuf_submit(struct trident_cmdbuf *cb, int fd)
 {
@@ -153,6 +164,8 @@ trident_cmdbuf_submit(struct trident_cmdbuf *cb, int fd)
 			ret = -errno;
 			fprintf(stderr, "trident: command submission failed: %s\n",
 				strerror(errno));
+		} else if (cb->nr_bos) {
+			trident_bo_reference(&cb->last_bo, cb->bos[0]);
 		}
 	}
 

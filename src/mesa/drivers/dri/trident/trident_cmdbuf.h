@@ -25,10 +25,12 @@ struct trident_cmdbuf {
 	unsigned max_bos;
 	uint64_t bo_size;		/* video memory referenced by the batch */
 	unsigned pkt_count[16];		/* packets per type, TRIDENT_DEBUG_STATS */
+	struct trident_bo *last_bo;	/* of the last submission, for finish */
 };
 
 void trident_cmdbuf_init(struct trident_cmdbuf *cb);
 void trident_cmdbuf_fini(struct trident_cmdbuf *cb);
+void trident_cmdbuf_finish(struct trident_cmdbuf *cb);
 uint32_t *trident_cmdbuf_packet(struct trident_cmdbuf *cb, unsigned type,
 				unsigned ndw);
 int trident_cmdbuf_add_bo(struct trident_cmdbuf *cb, struct trident_bo *bo,

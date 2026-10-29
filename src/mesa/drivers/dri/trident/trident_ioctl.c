@@ -451,11 +451,11 @@ tridentFlush(struct gl_context *ctx, unsigned gallium_flush_flags)
 	}
 }
 
-/* Submission waits for the engine, so flushing finishes */
 static void
 tridentFinish(struct gl_context *ctx)
 {
 	ctx->Driver.Flush(ctx, 0);
+	trident_cmdbuf_finish(&TRIDENT_CONTEXT(ctx)->cmdbuf);
 }
 
 /* CopyPixels with the blitter, without zoom, transfer or fragment ops */
