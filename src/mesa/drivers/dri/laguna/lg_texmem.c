@@ -57,7 +57,8 @@ lgRGBMask( mesa_format format )
 
 /* Stored format of a texture variant (LG_TEX_*) */
 static mesa_format
-lgStoredFormat( const lgContextPtr lmesa, mesa_format format, GLuint variant )
+lgStoredFormat( const lgContextPtr lmesa, mesa_format format, GLuint variant,
+		GLboolean partial_alpha )
 {
    switch (variant) {
    case LG_TEX_INVLUM:
@@ -65,9 +66,11 @@ lgStoredFormat( const lgContextPtr lmesa, mesa_format format, GLuint variant )
       return lmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_32 ?
 	     MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
    case LG_TEX_COLORKEY:
-      /* The 4444 key is not expanded like the others by the vendor */
-      return format == MESA_FORMAT_B8G8R8A8_UNORM ? format :
-	     MESA_FORMAT_B5G5R5A1_UNORM;
+      /* The 4444 key is not expanded like the others by the vendor;
+       * partial alpha stays for blending in 8888
+       */
+      return format == MESA_FORMAT_B8G8R8A8_UNORM || partial_alpha ?
+	     MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G5R5A1_UNORM;
    default:
       return format;
    }
@@ -75,10 +78,11 @@ lgStoredFormat( const lgContextPtr lmesa, mesa_format format, GLuint variant )
 
 /*
  * One texel of a converted variant: black with alpha 1 - luminance, or the
- * colour key for transparent texels (opaque ones moved off the key)
+ * colour key for texels failing the alpha test (others moved off the key)
  */
 static GLuint
-lgVariantTexel( GLuint variant, mesa_format format, const GLubyte c[4] )
+lgVariantTexel( GLuint variant, mesa_format format, const GLubyte c[4],
+		GLuint key )
 {
    const GLboolean argb32 = format == MESA_FORMAT_B8G8R8A8_UNORM;
    GLuint r = c[0], g = c[1], b = c[2];
@@ -89,7 +93,7 @@ lgVariantTexel( GLuint variant, mesa_format format, const GLubyte c[4] )
       return argb32 ? a << 24 : (a >> 4) << 12;
    }
 
-   if (!c[3]) {
+   if (!lgAlphaTexelPass( key, c[3] )) {
       r = 0xff;
       g = 0;
       b = 0xff;
@@ -99,7 +103,8 @@ lgVariantTexel( GLuint variant, mesa_format format, const GLubyte c[4] )
    }
    if (argb32)
       return ((GLuint) c[3] << 24) | (r << 16) | (g << 8) | b;
-   return (c[3] ? 0x8000 : 0) | ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+   return (lgAlphaTexelPass( key, c[3] ) ? 0x8000 : 0) |
+	  ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
 }
 
 /**
@@ -171,7 +176,8 @@ lgUploadLevel( lgContextPtr lmesa, struct gl_texture_image *texImage,
 	    else
 	       sx = repeat_s ? x % w : MIN2( x, w - 1 );
 	    if (rgba) {
-	       const GLuint v = lgVariantTexel( variant, stored, rgba[sx] );
+	       const GLuint v = lgVariantTexel( variant, stored, rgba[sx],
+						lmesa->alpha_key );
 
 	       if (bytes == 4)
 		  ((GLuint *) buf)[x] = v;
@@ -514,12 +520,16 @@ lgSetupTexture( lgContextPtr lmesa, lgTextureObjectPtr t,
    if (!img || !pitch)
       return GL_FALSE;
 
-   stored = lgStoredFormat( lmesa, img->TexFormat, variant );
+   stored = lgStoredFormat( lmesa, img->TexFormat, variant,
+			    variant == LG_TEX_COLORKEY &&
+			    !lgTexAlphaBinary( lmesa, t, lgTexLevels( t, samp ) ) );
    fmt = lgTexFormatBits( stored );
    if (fmt == ~0u)
       return GL_FALSE;
-   if (t->variant != variant) {
+   if (t->variant != variant ||
+       (variant == LG_TEX_COLORKEY && t->variant_key != lmesa->alpha_key)) {
       t->variant = variant;
+      t->variant_key = lmesa->alpha_key;
       t->dirty = GL_TRUE;
    }
 

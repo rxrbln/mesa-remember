@@ -163,6 +163,7 @@ typedef struct lg_texture_object {
    GLboolean fallback;		/* sampler state not expressible */
    GLboolean dirty;		/* system images changed */
    GLuint variant;		/* LG_TEX_* of the stored contents */
+   GLuint variant_key;		/* LG_TEX_COLORKEY: lgAlphaTexelKey of it */
    GLuint alpha_state;		/* 0 unknown, 1 alpha only 0 / 1, 2 other */
 } lgTextureObject, *lgTextureObjectPtr;
 
@@ -236,7 +237,8 @@ struct lg_context {
    GLboolean lightmap_blend, alpha_test_colorkey;	/* driconf */
    GLboolean vram_access_idle;	/* driconf */
    GLboolean fog_blend_software;	/* driconf */
-   GLboolean draw_none;		/* depth test GL_NEVER */
+   GLboolean draw_none;		/* depth or alpha test GL_NEVER */
+   GLuint alpha_key;		/* lgAlphaTexelKey of the alpha test */
 
    /* Scissor rectangle in buffer rows top to bottom, x0 <= x < x1 */
    GLint clip_x0, clip_x1, clip_y0, clip_y1;

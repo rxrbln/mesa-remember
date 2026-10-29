@@ -240,8 +240,9 @@ static void lgUpdateHwState( struct gl_context *ctx )
 	 render |= LAGUNA_RENDER_ZWRITE_DISABLE;
    }
    /* Nothing passes GL_NEVER: the HAL draws nothing either */
-   lmesa->draw_none = ctx->Depth.Test && lmesa->depth_rb &&
-		      ctx->Depth.Func == GL_NEVER;
+   lmesa->draw_none = (ctx->Depth.Test && lmesa->depth_rb &&
+		       ctx->Depth.Func == GL_NEVER) ||
+		      (ctx->Color.AlphaEnabled && ctx->Color.AlphaFunc == GL_NEVER);
 
    if (const_blend) {
       render |= LAGUNA_RENDER_BLEND_CONST;
@@ -278,7 +279,7 @@ static void lgUpdateHwState( struct gl_context *ctx )
       flags |= LAGUNA_PRIM_DITHER;
 
    FALLBACK( ctx, LG_FALLBACK_ALPHA_TEST, ctx->Color.AlphaEnabled &&
-	     !lmesa->colorkey && lgAlphaKey( ctx ) != 0 );
+	     !lmesa->colorkey && !lmesa->draw_none && lgAlphaKey( ctx ) != 0 );
    FALLBACK( ctx, LG_FALLBACK_LOGICOP, ctx->Color.ColorLogicOpEnabled &&
 	     ctx->Color.LogicOp != GL_COPY );
    FALLBACK( ctx, LG_FALLBACK_COLORMASK,

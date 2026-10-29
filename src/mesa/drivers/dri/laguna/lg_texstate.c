@@ -134,8 +134,7 @@ lgUpdateTextureState( struct gl_context *ctx )
       variant = LG_TEX_INVLUM;
       ok = tObj->Image[0][tObj->Attrib.BaseLevel]->_BaseFormat != GL_ALPHA;
    } else if (ok && ctx->Color.AlphaEnabled && lmesa->alpha_test_colorkey &&
-	      lgAlphaKey( ctx ) == 1 &&
-	      lgTexAlphaBinary( lmesa, t, lgTexLevels( t, samp ) )) {
+	      lgAlphaTexelKey( ctx, &lmesa->alpha_key )) {
       variant = LG_TEX_COLORKEY;
    }
    ok = ok && lgSetupTexture( lmesa, t, samp, variant );

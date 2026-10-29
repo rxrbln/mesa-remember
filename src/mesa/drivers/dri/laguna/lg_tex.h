@@ -51,6 +51,40 @@ lgAlphaKey( const struct gl_context *ctx )
       return -1;
    }
 }
+/*
+ * Alpha test as a texel threshold: the function (relative to GL_NEVER) and
+ * the 8 bit reference, texels failing it take the colour key.  The texture
+ * alpha stands for the fragment alpha; with bilinear filtering GL tests
+ * the filtered alpha.  Returns false for functions without a threshold.
+ */
+static inline GLboolean
+lgAlphaTexelKey( const struct gl_context *ctx, GLuint *key )
+{
+   GLubyte ref;
+
+   if (ctx->Color.AlphaFunc == GL_NEVER || ctx->Color.AlphaFunc == GL_ALWAYS)
+      return GL_FALSE;
+   UNCLAMPED_FLOAT_TO_UBYTE( ref, ctx->Color.AlphaRef );
+   *key = ((ctx->Color.AlphaFunc - GL_NEVER) << 8) | ref;
+   return GL_TRUE;
+}
+
+static inline GLboolean
+lgAlphaTexelPass( GLuint key, GLubyte a )
+{
+   const GLubyte ref = key & 0xff;
+
+   switch ((key >> 8) + GL_NEVER) {
+   case GL_LESS:     return a < ref;
+   case GL_EQUAL:    return a == ref;
+   case GL_LEQUAL:   return a <= ref;
+   case GL_GREATER:  return a > ref;
+   case GL_NOTEQUAL: return a != ref;
+   case GL_GEQUAL:   return a >= ref;
+   default:          return GL_TRUE;
+   }
+}
+
 GLuint lgUpdateTextureState( struct gl_context *ctx );
 void lgSelectTexLevel( lgContextPtr lmesa, GLfloat lambda );
 
