@@ -113,12 +113,15 @@ lg_convert( const lgContextPtr lmesa, const lgVertex *v, struct lg_vtx *o,
    o->u = lmesa->has_tex ? v->v.s : 0.0f;
    o->v = lmesa->has_tex ? v->v.t : 0.0f;
 
-   /* Multiplying blend: black, alpha 1 - luminance of the fragment colour;
-    * textured the texture carries it (the vertex colour is taken white)
+   /* Multiplying blend: black, alpha 1 - luminance (dst * src) or the
+    * luminance (dst * (1 - src)) of the fragment colour; textured the
+    * texture carries it (the vertex colour is taken white)
     */
    if (lmesa->mul_blend) {
+      const GLuint l = (o->r * 77 + o->g * 151 + o->b * 28) >> 8;
+
       o->a = (lmesa->setup.flags & LAGUNA_PRIM_TEXTURE) ? 255 :
-	     255 - ((o->r * 77 + o->g * 151 + o->b * 28) >> 8);
+	     lmesa->mul_blend == 2 ? l : 255 - l;
       o->r = o->g = o->b = 0;
    }
 }

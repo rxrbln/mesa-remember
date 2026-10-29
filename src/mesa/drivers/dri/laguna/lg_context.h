@@ -88,6 +88,7 @@
 #define LG_TEX_IMAGE			0
 #define LG_TEX_INVLUM			1
 #define LG_TEX_COLORKEY			2
+#define LG_TEX_LUM			3
 
 /* Colour key of LG_TEX_COLORKEY textures, RGB888 */
 #define LG_COLORKEY			0x00ff00ff
@@ -235,7 +236,7 @@ struct lg_context {
    GLuint tex_min_filter, tex_mag_filter;	/* LAGUNA_TEX_BILINEAR or 0 */
 
    /* Blend and alpha test mappings, see lg_state.c */
-   GLboolean mul_blend;		/* dst * src as black blended by 1 - L */
+   GLuint mul_blend;		/* lgMultiplyBlend: black blended by 1 - L / L */
    GLboolean colorkey;		/* alpha test by the texture colour key */
    GLboolean lightmap_blend, alpha_test_colorkey;	/* driconf */
    GLboolean vram_access_idle;	/* driconf */

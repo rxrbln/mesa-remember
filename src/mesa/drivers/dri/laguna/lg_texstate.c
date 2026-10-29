@@ -131,7 +131,7 @@ lgUpdateTextureState( struct gl_context *ctx )
     * must carry the luminance), alpha tests of 0 / 1 alpha the colour key
     */
    if (ok && lmesa->mul_blend) {
-      variant = LG_TEX_INVLUM;
+      variant = lmesa->mul_blend == 2 ? LG_TEX_LUM : LG_TEX_INVLUM;
       ok = tObj->Image[0][tObj->Attrib.BaseLevel]->_BaseFormat != GL_ALPHA;
    } else if (ok && ctx->Color.AlphaEnabled && lmesa->alpha_test_colorkey &&
 	      lgAlphaTexelKey( ctx, &lmesa->alpha_key )) {

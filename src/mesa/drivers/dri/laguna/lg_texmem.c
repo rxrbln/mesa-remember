@@ -62,6 +62,7 @@ lgStoredFormat( const lgContextPtr lmesa, mesa_format format, GLuint variant,
 {
    switch (variant) {
    case LG_TEX_INVLUM:
+   case LG_TEX_LUM:
       /* 16 alpha levels unless 32 bit textures are preferred */
       return lmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_32 ?
 	     MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
@@ -114,8 +115,9 @@ lgVariantTexel( GLuint variant, mesa_format format, const GLubyte c[4],
    const GLboolean argb32 = format == MESA_FORMAT_B8G8R8A8_UNORM;
    GLuint r = c[0], g = c[1], b = c[2];
 
-   if (variant == LG_TEX_INVLUM) {
-      const GLuint a = 255 - ((r * 77 + g * 151 + b * 28) >> 8);
+   if (variant == LG_TEX_INVLUM || variant == LG_TEX_LUM) {
+      const GLuint l = (r * 77 + g * 151 + b * 28) >> 8;
+      const GLuint a = variant == LG_TEX_LUM ? l : 255 - l;
 
       return argb32 ? a << 24 : (a >> 4) << 12;
    }

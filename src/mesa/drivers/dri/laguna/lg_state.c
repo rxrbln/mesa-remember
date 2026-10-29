@@ -5,6 +5,7 @@
  * GL state to 3D command translation of the DRI2 port.
  */
 
+#include "main/enums.h"
 #include "main/glheader.h"
 #include "main/macros.h"
 #include "main/colormac.h"
@@ -183,19 +184,25 @@ lgBlendSupported( const struct gl_context *ctx )
 }
 
 /*
- * dst * src (GL_ZERO, GL_SRC_COLOR or GL_DST_COLOR, GL_ZERO), as lightmaps
- * are applied: blending black by alpha 1 - luminance(src) gives
- * dst * luminance(src), exact for grey sources
+ * Multiplying blends as a black source blended by its alpha: 1 for
+ * dst * src (alpha 1 - luminance), DST_COLOR / SRC_COLOR (2 * dst * src)
+ * approximated by it; 2 for dst * (1 - src) (alpha = luminance).  Exact
+ * for grey sources.
  */
-static GLboolean
+static GLuint
 lgMultiplyBlend( const struct gl_context *ctx )
 {
    const GLenum src = ctx->Color.Blend[0].SrcRGB;
    const GLenum dst = ctx->Color.Blend[0].DstRGB;
 
-   return ctx->Color.Blend[0].EquationRGB == GL_FUNC_ADD &&
-	  ((src == GL_ZERO && dst == GL_SRC_COLOR) ||
-	   (src == GL_DST_COLOR && dst == GL_ZERO));
+   if (ctx->Color.Blend[0].EquationRGB != GL_FUNC_ADD)
+      return 0;
+   if ((src == GL_ZERO && dst == GL_SRC_COLOR) ||
+       (src == GL_DST_COLOR && (dst == GL_ZERO || dst == GL_SRC_COLOR)))
+      return 1;
+   if (src == GL_ZERO && dst == GL_ONE_MINUS_SRC_COLOR)
+      return 2;
+   return 0;
 }
 
 /*
@@ -235,7 +242,7 @@ static void lgUpdateHwState( struct gl_context *ctx )
 
    if (const_blend && bsrc && !bdst)
       blend = const_blend = GL_FALSE;
-   lmesa->mul_blend = blend && lmesa->lightmap_blend && lgMultiplyBlend( ctx );
+   lmesa->mul_blend = blend && lmesa->lightmap_blend ? lgMultiplyBlend( ctx ) : 0;
    flags = lgUpdateTextureState( ctx );
 
    if (ctx->Light.ShadeModel == GL_SMOOTH)
@@ -272,6 +279,15 @@ static void lgUpdateHwState( struct gl_context *ctx )
       flags |= LAGUNA_PRIM_ALPHA;
    }
    /* The secondary colour would be added before the multiply */
+   if ((LG_DEBUG & DEBUG_VERBOSE_FALLBACK) && blend && !const_blend &&
+       !lmesa->mul_blend && !lgBlendSupported( ctx ) &&
+       !(lmesa->Fallback & LG_FALLBACK_BLEND))
+      fprintf( stderr, "laguna: blend %s %s / %s %s eq %s\n",
+	       _mesa_enum_to_string( ctx->Color.Blend[0].SrcRGB ),
+	       _mesa_enum_to_string( ctx->Color.Blend[0].DstRGB ),
+	       _mesa_enum_to_string( ctx->Color.Blend[0].SrcA ),
+	       _mesa_enum_to_string( ctx->Color.Blend[0].DstA ),
+	       _mesa_enum_to_string( ctx->Color.Blend[0].EquationRGB ) );
    FALLBACK( ctx, LG_FALLBACK_BLEND, blend && !const_blend &&
 	     (lmesa->mul_blend ? _mesa_need_secondary_color( ctx ) :
 	      !lgBlendSupported( ctx )) );
