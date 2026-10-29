@@ -169,7 +169,7 @@ static const __DRIconfig **trident_init_screen(__DRIscreen *driScreen)
 {
 	tridentScreenPtr screen;
 	drmVersionPtr version;
-	uint64_t value;
+	uint64_t value = 0;
 
 	version = drmGetVersion(driScreen->fd);
 	if (!version || version->version_major != 1) {
