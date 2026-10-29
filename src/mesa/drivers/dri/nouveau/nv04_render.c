@@ -316,13 +316,15 @@ constant_blend_factor(GLenum f)
 }
 
 /* state the triangle engines cannot render: logic ops, more than one
- * colour draw buffer (GL_FRONT_AND_BACK), blend equations other than add,
+ * colour draw buffer (GL_FRONT_AND_BACK), select and feedback render
+ * modes, blend equations other than add,
  * separate alpha blending and constant colour factors (EXT_blend_minmax/
  * _color) */
 static bool
 swtnl_needs_swrast(struct gl_context *ctx)
 {
-	return (ctx->Color.ColorLogicOpEnabled &&
+	return ctx->RenderMode != GL_RENDER ||
+	       (ctx->Color.ColorLogicOpEnabled &&
 		ctx->Color._LogicOp != COLOR_LOGICOP_COPY) ||
 	       ctx->DrawBuffer->_NumColorDrawBuffers > 1 ||
 	       (ctx->Color.BlendEnabled &&
@@ -1127,6 +1129,48 @@ swtnl_interp(struct gl_context *ctx, GLfloat t, GLuint edst, GLuint eout,
 	v[5 * 4 + 3] = (uint8_t)(CLAMP(f, 0.0f, 1.0f) * 255.0f + 0.5f);
 }
 
+/* projective texture coordinates: the hardware interpolates s, t with
+ * rhw, so s/q, t/q with rhw * q interpolate s/q exactly; the other
+ * unit's coordinates are divided by q to stay unchanged */
+static void
+swtnl_build_vertices(struct gl_context *ctx, GLuint start, GLuint end,
+		     GLuint newinputs)
+{
+	TNLcontext *tnl = TNL_CONTEXT(ctx);
+	struct vertex_buffer *vb = &tnl->vb;
+	int multi = to_nv04_context(ctx)->eng3d->oclass ==
+		    NV04_MULTITEX_TRIANGLE_CLASS;
+	GLvector4f *tc = NULL;
+	GLuint i;
+
+	_tnl_build_vertices(ctx, start, end, newinputs);
+
+	if (ctx->Texture.Unit[0]._Current &&
+	    vb->AttribPtr[_TNL_ATTRIB_TEX0]->size == 4)
+		tc = vb->AttribPtr[_TNL_ATTRIB_TEX0];
+	else if (multi && ctx->Texture.Unit[1]._Current &&
+		 vb->AttribPtr[_TNL_ATTRIB_TEX1]->size == 4)
+		tc = vb->AttribPtr[_TNL_ATTRIB_TEX1];
+	if (!tc)
+		return;
+
+	for (i = start; i < end; i++) {
+		float q = ((const float *)((const char *)tc->data +
+					   i * tc->stride))[3];
+		float *v = (float *)_tnl_get_vertex(ctx, i);
+
+		if (q == 1.0f || q == 0.0f)
+			continue;
+		v[3] *= q;
+		v[6] /= q;
+		v[7] /= q;
+		if (multi) {
+			v[8] /= q;
+			v[9] /= q;
+		}
+	}
+}
+
 static void
 swtnl_install_hooks(struct gl_context *ctx)
 {
@@ -1137,7 +1181,8 @@ swtnl_install_hooks(struct gl_context *ctx)
 	tnl->Driver.Render.CopyPV = _tnl_copy_pv;
 	tnl->Driver.Render.ClippedPolygon = _tnl_RenderClippedPolygon;
 	tnl->Driver.Render.ClippedLine = _tnl_RenderClippedLine;
-	tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
+	tnl->Driver.Render.BuildVertices = context_chipset(ctx) < 0x04 ?
+		_tnl_build_vertices : swtnl_build_vertices;
 
 	tnl->Driver.Render.Start = swtnl_start;
 	tnl->Driver.Render.Finish = swtnl_finish;
