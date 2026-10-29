@@ -534,14 +534,13 @@ void tridentUpdateHwState(struct gl_context *ctx)
 	if (tmesa->scissor)
 		tmesa->ctx_flags |= TRIDENT_CTX_SCISSOR;
 
-	/* the vendor's vertex setup path: single pass, no constant alpha, no
-	 * texture key, filtering or mipmaps (no LOD word) */
+	/* the vendor's vertex setup path: single pass, no constant alpha or
+	 * texture key; filtered and mipmapped textures too, the engine finds
+	 * the level (tools/trident/vsetup-mip-probe.py) */
 	tmesa->vtx_ok = !getenv("TRIDENT_NO_VTX") &&
 			!tmesa->two_pass && !tmesa->pass_specular &&
 			!tmesa->pass_fog && !tmesa->const_alpha &&
-			!(tex && (tmesa->tex_keyed ||
-				  (tmesa->ctx_flags & (TRIDENT_CTX_BILINEAR |
-						       TRIDENT_CTX_MIPMAP))));
+			!(tex && tmesa->tex_keyed);
 
 	/* lines and points: one pixel, single pass, no LOD word, points no W */
 	tmesa->hw_lines = !tmesa->two_pass && !tmesa->pass_specular &&
