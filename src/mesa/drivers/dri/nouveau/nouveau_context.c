@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009-2010 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -174,8 +175,9 @@ nouveau_context_init(struct gl_context *ctx, gl_api api,
 
 	nctx->hw.pushbuf->user_priv = nctx->hw.bufctx;
 
-	/* Allocate NULL object */
-	ret = nouveau_object_new(nctx->hw.chan, 0x00000000, NV01_NULL_CLASS,
+	/* Allocate NULL object (no NV03 class) */
+	ret = context_chipset(ctx) < 0x04 ? 0 :
+	      nouveau_object_new(nctx->hw.chan, 0x00000000, NV01_NULL_CLASS,
 				 NULL, 0, &nctx->hw.null);
 	if (ret) {
 		nouveau_error("Error allocating NULL object\n");

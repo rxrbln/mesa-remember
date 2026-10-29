@@ -1,5 +1,6 @@
 /*
  * Copyright 2007 Nouveau Project
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -182,6 +183,16 @@ BEGIN_NI04(struct nouveau_pushbuf *push, int subc, int mthd, int size)
 #define NV17_3D(mthd)    SUBC_3D(NV17_3D_##mthd)
 #define NV20_3D(mthd)    SUBC_3D(NV20_3D_##mthd)
 #define NV25_3D(mthd)    SUBC_3D(NV25_3D_##mthd)
+
+/* NV03: colour surface (slot 2) on 0, 2D destination surface (slot 0) on 2,
+ * clip on 5, zeta surface (slot 3) on 6, D3D triangle on 7 */
+#define NV03_SF3D(mthd)  SUBC_M2MF(NV03_SURFACE_##mthd)
+#define NV03_SDST(mthd)  SUBC_SF2D(NV03_SURFACE_##mthd)
+#define NV03_PATT(mthd)  SUBC_PATT(NV03_PATTERN_##mthd)
+#define NV03_GDI(mthd)   SUBC_GDI(NV03_GDI_RECTANGLE_TEXT_##mthd)
+#define NV03_CLIP(mthd)  SUBC_SIFM(NV03_CLIP_##mthd)
+#define NV03_SZETA(mthd) SUBC_SURF(NV03_SURFACE_##mthd)
+#define NV03_D3D(mthd)   SUBC_3D(NV03_D3D_##mthd)
 
 #define NV01_SUBC(subc, mthd) SUBC_##subc((NV01_SUBCHAN_##mthd))
 #define NV11_SUBC(subc, mthd) SUBC_##subc((NV11_SUBCHAN_##mthd))

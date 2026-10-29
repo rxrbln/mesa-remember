@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -81,6 +82,9 @@ nv04_defer_blend(struct gl_context *ctx, int emit);
 
 void
 nv04_emit_blend(struct gl_context *ctx, int emit);
+
+uint32_t
+nv03_get_control(struct gl_context *ctx, uint32_t *pass2, uint32_t *alpha);
 
 /* nv04_state_frag.c */
 void

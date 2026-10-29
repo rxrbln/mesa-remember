@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -57,6 +58,11 @@ set_renderbuffer_format(struct gl_renderbuffer *rb, GLenum internalFormat)
 	case GL_RGB5:
 		rb->_BaseFormat  = GL_RGB;
 		rb->Format = MESA_FORMAT_B5G6R5_UNORM;
+		s->cpp = 2;
+		break;
+	case GL_RGB5_A1:
+		rb->_BaseFormat  = GL_RGBA;
+		rb->Format = MESA_FORMAT_B5G5R5A1_UNORM;
 		s->cpp = 2;
 		break;
 	case GL_DEPTH_COMPONENT16:
@@ -283,6 +289,7 @@ validate_format_bpp(mesa_format format)
 	case MESA_FORMAT_S8_UINT_Z24_UNORM:
 		return 32;
 	case MESA_FORMAT_B5G6R5_UNORM:
+	case MESA_FORMAT_B5G5R5A1_UNORM:
 	case MESA_FORMAT_Z_UNORM16:
 		return 16;
 	default:

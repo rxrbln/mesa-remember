@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009-2010 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -29,6 +30,7 @@
 #include "nouveau_fbo.h"
 #include "nouveau_util.h"
 #include "nv04_3d.xml.h"
+#include "nv03_3d.h"
 #include "nv04_driver.h"
 #include "util/u_memory.h"
 
@@ -84,6 +86,33 @@ nv04_hwctx_init(struct gl_context *ctx)
 	struct nouveau_pushbuf *push = context_push(ctx);
 	struct nv04_fifo *fifo = hw->chan->data;
 
+	/* NV03: no object binding methods (patchcords are RM software), the
+	 * surfaces are PGRAPH slots; the triangle reads textures through the
+	 * VRAM ctxdma */
+	if (context_chipset(ctx) < 0x04) {
+		struct nv04_context *nctx = to_nv04_context(ctx);
+
+		BEGIN_NV04(push, NV01_SUBC(M2MF, OBJECT), 1);
+		PUSH_DATA (push, hw->surf3d->handle);
+		BEGIN_NV04(push, NV03_SF3D(COLOR_FORMAT), 1);
+		PUSH_DATA (push, NV03_SURFACE_COLOR_FORMAT_X1R5G5B5);
+		BEGIN_NV04(push, NV01_SUBC(SURF, OBJECT), 1);
+		PUSH_DATA (push, nctx->zeta->handle);
+		BEGIN_NV04(push, NV03_SZETA(COLOR_FORMAT), 1);
+		PUSH_DATA (push, NV03_SURFACE_COLOR_FORMAT_Z16);
+		BEGIN_NV04(push, NV01_SUBC(SIFM, OBJECT), 1);
+		PUSH_DATA (push, nctx->clip->handle);
+		BEGIN_NV04(push, NV03_CLIP(POINT), 2);
+		PUSH_DATA (push, 0);
+		PUSH_DATA (push, 0x7fff7fff);
+		BEGIN_NV04(push, NV01_SUBC(3D, OBJECT), 1);
+		PUSH_DATA (push, hw->eng3d->handle);
+		BEGIN_NV04(push, NV03_D3D(TEXTURE_DMA), 1);
+		PUSH_DATA (push, fifo->vram);
+		PUSH_KICK (push);
+		return;
+	}
+
 	BEGIN_NV04(push, NV01_SUBC(SURF, OBJECT), 1);
 	PUSH_DATA (push, hw->surf3d->handle);
 	BEGIN_NV04(push, NV04_SF3D(DMA_NOTIFY), 3);
@@ -117,6 +146,19 @@ init_dummy_texture(struct gl_context *ctx)
 {
 	struct nouveau_surface *s = &to_nv04_context(ctx)->dummy_texture;
 
+	/* NV03: 16 bit texels only, the vendor ICD's 4x4 white default */
+	if (context_chipset(ctx) < 0x04) {
+		int i;
+
+		nouveau_surface_alloc(ctx, s, LINEAR,
+				      NOUVEAU_BO_MAP | NOUVEAU_BO_VRAM,
+				      MESA_FORMAT_B5G5R5A1_UNORM, 4, 4);
+		nouveau_bo_map(s->bo, NOUVEAU_BO_WR, context_client(ctx));
+		for (i = 0; i < 4; i++)
+			memset((char *)s->bo->map + i * s->pitch, 0xff, 4 * 2);
+		return;
+	}
+
 	nouveau_surface_alloc(ctx, s, SWIZZLED,
 			      NOUVEAU_BO_MAP | NOUVEAU_BO_VRAM,
 			      MESA_FORMAT_B8G8R8A8_UNORM, 1, 1);
@@ -137,6 +179,8 @@ nv04_context_destroy(struct gl_context *ctx)
 	nouveau_object_del(&nctx->hw.eng3d);
 	nouveau_object_del(&nctx->hw.eng3dm);
 	nouveau_object_del(&nctx->hw.surf3d);
+	nouveau_object_del(&to_nv04_context(ctx)->zeta);
+	nouveau_object_del(&to_nv04_context(ctx)->clip);
 
 	nouveau_context_deinit(ctx);
 	align_free(ctx);
@@ -178,7 +222,24 @@ nv04_context_create(struct nouveau_screen *screen, gl_api api,
 	if (!ret)
 		goto fail;
 
-	/* 3D engine. */
+	/* 3D engine.  NV03: D3D triangle 0x48 with the colour and zeta surfaces
+	 * (PGRAPH slots 2/3) and a clip object for the scissor. */
+	if (context_chipset(ctx) < 0x04) {
+		if (nouveau_object_new(context_chan(ctx), 0xbeef0001,
+				       NV03_TEXTURED_TRIANGLE_CLASS, NULL, 0,
+				       &hw->eng3d) ||
+		    nouveau_object_new(context_chan(ctx), 0xbeef0003,
+				       NV03_SURFACE_COLOR_CLASS, NULL, 0,
+				       &hw->surf3d) ||
+		    nouveau_object_new(context_chan(ctx), 0xbeef0004,
+				       NV03_SURFACE_ZETA_CLASS, NULL, 0,
+				       &nctx->zeta) ||
+		    nouveau_object_new(context_chan(ctx), 0xbeef0005,
+				       NV01_CLIP_CLASS, NULL, 0, &nctx->clip))
+			goto fail;
+		goto objects_done;
+	}
+
 	ret = nouveau_object_new(context_chan(ctx), 0xbeef0001,
 				 NV04_TEXTURED_TRIANGLE_CLASS, NULL, 0,
 				 &hw->eng3d);
@@ -200,6 +261,7 @@ nv04_context_create(struct nouveau_screen *screen, gl_api api,
 	if (ret)
 		goto fail;
 
+objects_done:
 	init_dummy_texture(ctx);
 	nv04_hwctx_init(ctx);
 	nv04_render_init(ctx);

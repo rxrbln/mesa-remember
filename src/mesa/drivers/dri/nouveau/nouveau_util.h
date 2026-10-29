@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -48,6 +49,8 @@ pack_rgba_i(mesa_format f, const uint8_t c[])
 		return PACK_COLOR_8888(c[ACOMP], c[BCOMP], c[GCOMP], c[RCOMP]);
 	case MESA_FORMAT_B5G6R5_UNORM:
 		return PACK_COLOR_565(c[RCOMP], c[GCOMP], c[BCOMP]);
+	case MESA_FORMAT_B5G5R5A1_UNORM:
+		return PACK_COLOR_1555(c[ACOMP], c[RCOMP], c[GCOMP], c[BCOMP]);
 	default:
 		assert(0);
 	}

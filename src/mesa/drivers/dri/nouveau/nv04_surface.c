@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2007-2010 The Nouveau Project.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -32,6 +33,7 @@
 #include "nouveau_context.h"
 #include "nouveau_util.h"
 #include "nv04_driver.h"
+#include "nv03_3d.h"
 
 static inline int
 swzsurf_format(mesa_format format)
@@ -398,6 +400,12 @@ nv04_surface_copy(struct gl_context *ctx,
 		h = get_format_blocksy(src->format, h);
 	}
 
+	/* NV03 has no M2MF/SIFM object yet */
+	if (context_chipset(ctx) < 0x04) {
+		nv04_surface_copy_cpu(ctx, dst, src, dx, dy, sx, sy, w, h);
+		return;
+	}
+
 	/* Linear texture copy. */
 	if ((src->layout == LINEAR && dst->layout == LINEAR) ||
 	    dst->width <= 2 || dst->height <= 1) {
@@ -432,6 +440,21 @@ nv04_surface_fill(struct gl_context *ctx,
 	if (nouveau_pushbuf_space(push, 64, 4, 0) ||
 	    nouveau_pushbuf_refn (push, refs, 1))
 		return;
+
+	/* NV03: 16 bit fills only (X1R5G5B5 and Z16), the hw sets bit 15 */
+	if (context_chipset(ctx) < 0x04) {
+		BEGIN_NV04(push, NV03_SDST(PITCH), 2);
+		PUSH_DATA (push, dst->pitch);
+		PUSH_RELOC(push, dst->bo, dst->offset, NOUVEAU_BO_LOW, 0, 0);
+		BEGIN_NV04(push, NV03_PATT(MONO_COLOR(1)), 1);
+		PUSH_DATA (push, mask | ~0ll << (8 * dst->cpp));
+		BEGIN_NV04(push, NV03_GDI(COLOR1_A), 1);
+		PUSH_DATA (push, value);
+		BEGIN_NV04(push, NV03_GDI(UNCLIPPED_RECTANGLE_POINT), 2);
+		PUSH_DATA (push, (dx << 16) | dy);
+		PUSH_DATA (push, ( w << 16) |  h);
+		return;
+	}
 
 	BEGIN_NV04(push, NV04_SF2D(DMA_IMAGE_SOURCE), 2);
 	PUSH_RELOC(push, dst->bo, 0, NOUVEAU_BO_OR, fifo->vram, fifo->gart);
@@ -471,6 +494,52 @@ nv04_surface_takedown(struct gl_context *ctx)
 	nouveau_object_del(&hw->ntfy);
 }
 
+/* NV03 2D: destination surface (PGRAPH slot 0), ROP + pattern for the
+ * planemask (DPSDxax as on NV04), GDI rectangles; no M2MF/SIFM */
+static GLboolean
+nv03_surface_init(struct gl_context *ctx, unsigned handle)
+{
+	struct nouveau_pushbuf *push = context_push(ctx);
+	struct nouveau_hw_state *hw = &to_nouveau_context(ctx)->hw;
+	struct nouveau_object *chan = hw->chan;
+
+	if (nouveau_object_new(chan, handle++, NV03_SURFACE_DST_CLASS,
+			       NULL, 0, &hw->surf2d) ||
+	    nouveau_object_new(chan, handle++, NV03_ROP_CLASS,
+			       NULL, 0, &hw->rop) ||
+	    nouveau_object_new(chan, handle++, NV01_PATTERN_CLASS,
+			       NULL, 0, &hw->patt) ||
+	    nouveau_object_new(chan, handle++, NV03_GDI_CLASS,
+			       NULL, 0, &hw->rect)) {
+		nv04_surface_takedown(ctx);
+		return GL_FALSE;
+	}
+
+	BEGIN_NV04(push, NV01_SUBC(SF2D, OBJECT), 1);
+	PUSH_DATA (push, hw->surf2d->handle);
+	BEGIN_NV04(push, NV03_SDST(COLOR_FORMAT), 1);
+	PUSH_DATA (push, NV03_SURFACE_COLOR_FORMAT_X1R5G5B5);
+
+	BEGIN_NV04(push, NV01_SUBC(PATT, OBJECT), 1);
+	PUSH_DATA (push, hw->rop->handle);
+	BEGIN_NV04(push, NV01_ROP(ROP), 1);
+	PUSH_DATA (push, 0xca); /* DPSDxax in the GDI speech. */
+
+	BEGIN_NV04(push, NV01_SUBC(PATT, OBJECT), 1);
+	PUSH_DATA (push, hw->patt->handle);
+	BEGIN_NV04(push, SUBC_PATT(NV03_PATTERN_SHAPE), 1);
+	PUSH_DATA (push, 0);
+	BEGIN_NV04(push, NV03_PATT(MONO_COLOR(0)), 4);
+	PUSH_DATA (push, 0);
+	PUSH_DATA (push, 0);
+	PUSH_DATA (push, ~0);
+	PUSH_DATA (push, ~0);
+
+	BEGIN_NV04(push, NV01_SUBC(GDI, OBJECT), 1);
+	PUSH_DATA (push, hw->rect->handle);
+	return GL_TRUE;
+}
+
 GLboolean
 nv04_surface_init(struct gl_context *ctx)
 {
@@ -487,6 +556,9 @@ nv04_surface_init(struct gl_context *ctx)
 				 }, sizeof(struct nv04_notify), &hw->ntfy);
 	if (ret)
 		goto fail;
+
+	if (context_chipset(ctx) < 0x04)
+		return nv03_surface_init(ctx, handle);
 
 	/* Memory to memory format. */
 	ret = nouveau_object_new(chan, handle++, NV03_M2MF_CLASS,

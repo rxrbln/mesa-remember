@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -30,6 +31,7 @@
 #include "nouveau_util.h"
 #include "nv04_3d.xml.h"
 #include "nv04_driver.h"
+#include "nv03_3d.h"
 
 static inline unsigned
 get_rt_format(mesa_format format)
@@ -60,6 +62,32 @@ nv04_emit_framebuffer(struct gl_context *ctx, int emit)
 		return;
 
 	PUSH_RESET(push, BUFCTX_FB);
+
+	/* NV03: colour and zeta surfaces are PGRAPH slots 2 and 3 */
+	if (context_chipset(ctx) < 0x04) {
+		if (fb->_ColorDrawBuffers[0]) {
+			s = &to_nouveau_renderbuffer(
+				fb->_ColorDrawBuffers[0])->surface;
+
+			BEGIN_NV04(push, NV03_SF3D(PITCH), 2);
+			PUSH_DATA (push, s->pitch);
+			PUSH_MTHDl(push, NV03_SF3D(OFFSET), BUFCTX_FB,
+					 s->bo, 0, bo_flags);
+		}
+		if (fb->Attachment[BUFFER_DEPTH].Renderbuffer) {
+			s = &to_nouveau_renderbuffer(
+				fb->Attachment[BUFFER_DEPTH].Renderbuffer)->surface;
+
+			BEGIN_NV04(push, NV03_SZETA(PITCH), 2);
+			PUSH_DATA (push, s->pitch);
+			PUSH_MTHDl(push, NV03_SZETA(OFFSET), BUFCTX_FB,
+					 s->bo, 0, bo_flags);
+		}
+
+		context_dirty(ctx, SCISSOR);
+		context_dirty(ctx, CONTROL);
+		return;
+	}
 
 	/* Render target */
 	if (fb->_ColorDrawBuffers[0]) {
@@ -103,6 +131,14 @@ nv04_emit_scissor(struct gl_context *ctx, int emit)
 	int x, y, w, h;
 
 	get_scissors(ctx->DrawBuffer, &x, &y, &w, &h);
+
+	/* NV03: the clip object clips everything drawn (x low, y high) */
+	if (context_chipset(ctx) < 0x04) {
+		BEGIN_NV04(push, NV03_CLIP(POINT), 2);
+		PUSH_DATA (push, y << 16 | x);
+		PUSH_DATA (push, h << 16 | w);
+		return;
+	}
 
 	BEGIN_NV04(push, NV04_SF3D(CLIP_HORIZONTAL), 2);
 	PUSH_DATA (push, w << 16 | x);

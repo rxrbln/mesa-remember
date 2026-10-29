@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -30,6 +31,8 @@
 #include "nv_object.xml.h"
 #include "nv04_3d.xml.h"
 #include "nv04_driver.h"
+#include "nv03_3d.h"
+#include "main/samplerobj.h"
 #include "main/stencil.h"
 
 static unsigned
@@ -225,4 +228,130 @@ nv04_emit_blend(struct gl_context *ctx, int emit)
 		nv04->blend |= NV04_TEXTURED_TRIANGLE_BLEND_FOG_ENABLE;
 		nv04->fog = pack_rgba_f(MESA_FORMAT_B8G8R8A8_UNORM, ctx->Fog.Color);
 	}
+}
+
+/* NV03 blend: nv3ogl.dll table 0x695a7b88, [src][dst] = control bits and the
+ * second pass override (0 = single pass); factor index ZERO, ONE, SRC_COLOR
+ * .. SRC_ALPHA_SATURATE as GL 0x300..0x308 */
+static const uint32_t nv03_blend[11][11][2] = {
+	{ { 0xc0000100 }, { 0x20000100 }, { 0x60000100 }, { 0x60000500 },
+	  { 0x80000900 }, { 0x80000100 }, { 0x60000500, 0x20000100 },
+	  { 0x60000500, 0x20000100 }, { 0x60000100 }, { 0xa0000100 },
+	  { 0x80000500, 0xa0000100 } },
+	{ { 0x40000d00 }, { 0x10000000 }, { 0x60000100, 0x10000000 },
+	  { 0x60000500, 0x10000000 }, { 0x80000900, 0x10000000 },
+	  { 0x80000100, 0x10000000 }, { 0x20000100, 0x10000000 },
+	  { 0x20000100, 0x10000000 }, { 0x60000500, 0x10000000 },
+	  { 0xa0000100, 0x10000000 }, { 0x10000000, 0x00000900 } },
+	{ { 0x00000d00, 0x60000100 }, { 0x60000500, 0x10000000 },
+	  { 0x10000000, 0x60000100 }, { 0x60000500, 0x10000000 },
+	  { 0x10000000, 0x00000900 }, { 0x10000000, 0x00000100 },
+	  { 0x00000900, 0x00000100 }, { 0x00000900, 0x00000100 },
+	  { 0x60000500, 0x10000000 }, { 0x10000000, 0x20000100 },
+	  { 0x10000000, 0x60000100 } },
+	{ { 0x00000d00, 0x60000500 }, { 0x60000500, 0x10000000 },
+	  { 0x10000500, 0x60000100 }, { 0x10000000, 0x60000500 },
+	  { 0x80000500 }, { 0x80000100 }, { 0x20000500, 0x20000100 },
+	  { 0x20000500, 0x20000100 }, { 0x00000100 }, { 0x20000500, 0x20000100 },
+	  { 0x60000500, 0x20000100 } },
+	{ { 0x40000100 }, { 0x00000100 }, { 0x60000100, 0x00000100 },
+	  { 0x60000500, 0x00000100 }, { 0x10000000, 0x80000500 },
+	  { 0x00000100 }, { 0x60000500, 0x00000100 }, { 0x60000500, 0x00000100 },
+	  { 0x00000100 }, { 0xa0000100, 0x00000100 }, { 0x10000000, 0x80000500 } },
+	{ { 0x40000900 }, { 0x60000500, 0x10000000 }, { 0x60000100, 0x00000900 },
+	  { 0x60000500, 0x00000900 }, { 0x00000900 }, { 0x10000000, 0x80000100 },
+	  { 0x60000500, 0x00000900 }, { 0x60000500, 0x00000900 }, { 0x00000900 },
+	  { 0xa0000100, 0x00000900 }, { 0x60000100, 0x00000900 } },
+	{ { 0xa0000100, 0x20000100 }, { 0x60000500, 0x10000000 },
+	  { 0x10000500, 0x20000100 }, { 0x20000500 }, { 0x00000900 },
+	  { 0x00000100 }, { 0x20000100 }, { 0x20000100, 0x20000100 },
+	  { 0x00000100 }, { 0x20000500, 0x20000100 }, { 0x60000100, 0x00000100 } },
+	{ { 0xa0000100, 0x20000100 }, { 0x60000500, 0x10000000 },
+	  { 0x60000500, 0x20000100 }, { 0x20000500 }, { 0x00000900 },
+	  { 0x00000100 }, { 0x20000100, 0x20000100 }, { 0x20000100 },
+	  { 0x00000900 }, { 0x20000500, 0x20000100 }, { 0x10000500, 0x60000100 } },
+	{ { 0x60000100 }, { 0x60000500, 0x10000000 }, { 0x20000100, 0x20000100 },
+	  { 0x20000100 }, { 0x20000100 }, { 0x20000900 }, { 0x20000100 },
+	  { 0x20000100 }, { 0x20000100 }, { 0x20000100 }, { 0x20000100 } },
+	{ { 0x10000500, 0xa0000100 }, { 0x60000500, 0x10000000 }, { 0x40000d00 },
+	  { 0x10000000, 0x60000500 }, { 0x10000000, 0x80000500 },
+	  { 0x10000000, 0x80000100 }, { 0x10000000, 0x20000100 },
+	  { 0x10000000, 0x20000100 }, { 0x60000500, 0x10000000 },
+	  { 0x40000900, 0x00000100 }, { 0xa0000100, 0x00000100 } },
+	{ { 0x40000100, 0xa0000100 }, { 0x00000100 }, { 0x60000100, 0x00000100 },
+	  { 0x20000500 }, { 0x10000000, 0x80000500 }, { 0x00000100 },
+	  { 0x60000500, 0x00000100 }, { 0x60000500, 0x00000100 }, { 0x00000100 },
+	  { 0xa0000100, 0x00000100 }, { 0x80000500, 0x20000100 } },
+};
+
+static unsigned
+nv03_blend_factor(GLenum f)
+{
+	return f == GL_ZERO ? 0 : f == GL_ONE ? 1 : f - GL_SRC_COLOR + 2;
+}
+
+/* NV03 D3D control word as nv3ogl.dll builds it (fcn 0x6958e640): depth,
+ * alpha test, blend, then texture addressing/filter; *pass2 is the blend
+ * second pass override or 0, *alpha the alpha test word */
+uint32_t
+nv03_get_control(struct gl_context *ctx, uint32_t *pass2, uint32_t *alpha)
+{
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	struct gl_texture_object *t = ctx->Texture.Unit[0]._Current;
+	uint32_t ctl;
+
+	if (ctx->Depth.Test && fb->Visual.depthBits > 0) {
+		ctl = NV03_D3D_CONTROL_ZTEST | NV03_D3D_CONTROL_BASE |
+		      get_comparison_op(ctx->Depth.Func) << NV03_D3D_CONTROL_ZFUNC__SHIFT;
+		if (ctx->Depth.Mask)
+			ctl |= ctx->Color.AlphaEnabled ? NV03_D3D_CONTROL_ZWRITE_ALPHA :
+							 NV03_D3D_CONTROL_ZWRITE;
+	} else {
+		ctl = NV03_D3D_CONTROL_NO_ZTEST;
+	}
+
+	if (ctx->Color.AlphaEnabled) {
+		ctl &= 0xfbfffcff;
+		ctl |= NV03_D3D_CONTROL_ALPHA_TEST;
+		ctl ^= 0x01000000;
+		*alpha = FLOAT_TO_UBYTE(ctx->Color.AlphaRef) |
+			 get_comparison_op(ctx->Color.AlphaFunc) << NV03_D3D_ALPHA_FUNC__SHIFT;
+	} else {
+		*alpha = NV03_D3D_ALPHA_OFF;
+	}
+
+	*pass2 = 0;
+	if (ctx->Color.BlendEnabled) {
+		unsigned src = nv03_blend_factor(ctx->Color.Blend[0].SrcRGB);
+		unsigned dst = nv03_blend_factor(ctx->Color.Blend[0].DstRGB);
+
+		if (src < 11 && dst < 11) {
+			ctl |= nv03_blend[src][dst][0];
+			*pass2 = nv03_blend[src][dst][1];
+			if (src == 0 && dst == 1)
+				ctl &= 0xf8ffffff;
+		} else {
+			ctl |= NV03_D3D_CONTROL_BLEND_OFF;
+		}
+	} else {
+		ctl |= NV03_D3D_CONTROL_BLEND_OFF;
+	}
+
+	if (t) {
+		const struct gl_sampler_object *sa = _mesa_get_samplerobj(ctx, 0);
+
+		ctl |= sa->Attrib.WrapS == GL_REPEAT ? NV03_D3D_CONTROL_WRAP_S_REPEAT :
+						      NV03_D3D_CONTROL_WRAP_S_CLAMP;
+		ctl |= sa->Attrib.WrapT == GL_REPEAT ? NV03_D3D_CONTROL_WRAP_T_REPEAT :
+						      NV03_D3D_CONTROL_WRAP_T_CLAMP;
+		if (sa->Attrib.MagFilter != GL_NEAREST ||
+		    (sa->Attrib.MinFilter != GL_NEAREST &&
+		     sa->Attrib.MinFilter != GL_NEAREST_MIPMAP_NEAREST &&
+		     sa->Attrib.MinFilter != GL_NEAREST_MIPMAP_LINEAR))
+			ctl |= NV03_D3D_CONTROL_LINEAR;
+	} else {
+		ctl |= NV03_D3D_CONTROL_WRAP_S_CLAMP | NV03_D3D_CONTROL_WRAP_T_CLAMP;
+	}
+
+	return ctl;
 }

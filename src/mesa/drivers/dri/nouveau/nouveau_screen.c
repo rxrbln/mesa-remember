@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -68,6 +69,24 @@ nouveau_get_configs(uint32_t chipset)
 	const GLenum back_buffer_modes[] = {
 		__DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
 	};
+
+	/* NV03 (RIVA 128) renders X1R5G5B5 with a 16 bit Z only; 15 colour
+	 * bits vs 16 depth bits, so no colour/depth size matching */
+	if (chipset < 0x04) {
+		static const uint8_t nv03_depth_bits[] = { 0, 16 };
+		static const uint8_t nv03_stencil_bits[] = { 0, 0 };
+
+		configs = driCreateConfigs(MESA_FORMAT_B5G5R5X1_UNORM,
+					   nv03_depth_bits, nv03_stencil_bits,
+					   ARRAY_SIZE(nv03_depth_bits),
+					   back_buffer_modes,
+					   ARRAY_SIZE(back_buffer_modes),
+					   msaa_samples,
+					   ARRAY_SIZE(msaa_samples),
+					   GL_TRUE, GL_FALSE);
+		assert(configs);
+		return (const __DRIconfig **)configs;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(formats); i++) {
 		__DRIconfig **config;
@@ -247,7 +266,9 @@ nouveau_create_buffer(__DRIscreen *dri_screen,
 	if (is_pixmap)
 		return GL_FALSE; /* not implemented */
 
-	if (visual->redBits == 5)
+	if (visual->redBits == 5 && visual->greenBits == 5)
+		color_format = GL_RGB5_A1;
+	else if (visual->redBits == 5)
 		color_format = GL_RGB5;
 	else if (visual->alphaBits == 0)
 		color_format = GL_RGB8;

@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -33,6 +34,9 @@
 struct nv04_context {
 	struct nouveau_context base;
 	struct nouveau_object *eng3d;
+	struct nouveau_object *zeta;	/* NV03 zeta surface */
+	struct nouveau_object *clip;	/* NV03 clip (scissor) */
+	uint32_t nv03_ctl, nv03_pass2;	/* NV03 control, blend pass 2 */
 	struct nouveau_surface dummy_texture;
 	float viewport[16];
 
