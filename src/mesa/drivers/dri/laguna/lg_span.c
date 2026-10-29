@@ -29,6 +29,7 @@ static void
 lgDeleteRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
 {
    free( lg_renderbuffer(rb)->map_buffer );
+   free( lg_renderbuffer(rb)->scratch );
    lg_bo_reference( &lg_renderbuffer(rb)->bo, NULL );
    _mesa_delete_renderbuffer( ctx, rb );
 }
@@ -89,9 +90,20 @@ lgMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
    /* driver does not support GL_FRAMEBUFFER_FLIP_Y_MESA */
    assert((rb->Name == 0) == flip_y);
 
+   /* Without a buffer from the X server the fallback draws into a store
+    * nothing displays (no pixels owned)
+    */
    if (!mrb->bo) {
-      *out_map = NULL;
-      *out_stride = 0;
+      const size_t stride = MAX2( rb->Width, 1 ) * MAX2( mrb->cpp, 1 );
+      const size_t size = stride * MAX2( rb->Height, 1 );
+
+      if (mrb->scratch_size < size) {
+	 free( mrb->scratch );
+	 mrb->scratch = calloc( 1, size );
+	 mrb->scratch_size = mrb->scratch ? size : 0;
+      }
+      *out_map = mrb->scratch ? mrb->scratch + y * stride + x * mrb->cpp : NULL;
+      *out_stride = stride;
       return;
    }
 

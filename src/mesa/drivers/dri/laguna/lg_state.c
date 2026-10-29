@@ -114,6 +114,14 @@ void lgUpdateDrawBuffer( struct gl_context *ctx )
        lmesa->lgScreen->vram_avail)
       fallback = GL_TRUE;
 
+   if (fallback && (LG_DEBUG & DEBUG_VERBOSE_FALLBACK))
+      fprintf( stderr, "laguna: draw buffer fallback: %d buffers, index %d, "
+	       "colour bo %p cpp %u pitch %u %ux%u, depth bo %p pitch %u %ux%u\n",
+	       fb->_NumColorDrawBuffers, fb->_ColorDrawBufferIndexes[0],
+	       rb ? (void *) rb->bo : NULL, rb ? rb->cpp : 0, rb ? rb->pitch : 0,
+	       rb ? rb->base.Base.Width : 0, rb ? rb->base.Base.Height : 0,
+	       drb ? (void *) drb->bo : NULL, drb ? drb->pitch : 0,
+	       drb ? drb->base.Base.Width : 0, drb ? drb->base.Base.Height : 0 );
    if (fallback) {
       rb = NULL;
       drb = NULL;

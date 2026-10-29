@@ -657,6 +657,12 @@ lg_update_renderbuffers( __DRIcontext *context, __DRIdrawable *drawable )
 
       rb->pitch = buffers[i].pitch;
       rb->cpp = buffers[i].cpp;
+      /* Windows larger than the global pitch get the part the engine
+       * reaches (the X driver clamps their buffers the same way)
+       */
+      if (buffers[i].cpp)
+	 drawable->w = MIN2( drawable->w, buffers[i].pitch / buffers[i].cpp );
+      drawable->h = MIN2( drawable->h, (int) lmesa->glCtx.Const.MaxRenderbufferSize );
 
       if (rb->bo && rb->bo->name == buffers[i].name)
 	 continue;

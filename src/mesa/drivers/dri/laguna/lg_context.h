@@ -177,6 +177,9 @@ struct lg_renderbuffer {
 
    /* Byte order conversion staging of a mapping, see lg_swap.h */
    GLubyte *map_buffer;
+   /* Software store of a renderbuffer the X server gave no buffer */
+   GLubyte *scratch;
+   size_t scratch_size;
    GLbitfield map_mode;
    GLuint map_row, map_rows;
 };
