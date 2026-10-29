@@ -19,6 +19,7 @@
 #define HDR_TEX		0x02000000u
 #define HDR_W		0x01800000u
 #define HDR_COLOR	0x00600000u
+#define HDR_COLOR_RGB	0x00400000u
 #define HDR_RIGHT	0x00040000u
 #define HDR_CLOSE	0x000a0000u
 
@@ -211,10 +212,11 @@ unsigned tr_setup_tri(const struct tr_setup_state *st,
 	}
 	if (st->color) {
 		static const unsigned shift[4] = { 16, 8, 0, 24 };	/* R G B A */
+		const unsigned n = st->color_rgb ? 3 : 4;
 
-		flags |= HDR_COLOR;
+		flags |= st->color_rgb ? HDR_COLOR_RGB : HDR_COLOR;
 		*a++ = st->flat ? v[st->provoking].argb : v[t].argb;
-		for (i = 0; i < 4; i++) {
+		for (i = 0; i < n; i++) {
 			unsigned k;
 
 			if (st->flat) {
@@ -278,6 +280,7 @@ static void midpoint(const struct tr_setup_state *st,
 	m->z = (a->z + b->z) * 0.5f;
 	m->rhw = (a->rhw + b->rhw) * 0.5f;
 	m->argb = mid_color(a->argb, b->argb);
+	m->spec = mid_color(a->spec, b->spec);
 	if (st->perspective && a->rhw + b->rhw > 0.0f) {
 		m->u = (a->u * a->rhw + b->u * b->rhw) / (a->rhw + b->rhw);
 		m->v = (a->v * a->rhw + b->v * b->rhw) / (a->rhw + b->rhw);
@@ -361,8 +364,10 @@ unsigned tr_setup_tri_split(const struct tr_setup_state *st,
 	/* the pieces keep the flat colour of the whole triangle */
 	memcpy(c, v, sizeof(c));
 	if (st->flat)
-		for (i = 0; i < 3; i++)
+		for (i = 0; i < 3; i++) {
 			c[i].argb = v[st->provoking].argb;
+			c[i].spec = v[st->provoking].spec;
+		}
 	return split_tri(st, c, out, 0);
 }
 
@@ -390,8 +395,10 @@ void tr_setup_pieces(const struct tr_setup_state *st,
 
 	memcpy(c, v, sizeof(c));
 	if (st->flat)
-		for (i = 0; i < 3; i++)
+		for (i = 0; i < 3; i++) {
 			c[i].argb = v[st->provoking].argb;
+			c[i].spec = v[st->provoking].spec;
+		}
 	pieces_of(st, c, max_extent, fn, data, 0);
 }
 

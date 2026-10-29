@@ -18,11 +18,13 @@ struct tr_setup_vertex {
 	float x, y, z, rhw;
 	uint32_t argb;
 	float u, v;
+	uint32_t spec;		/* specular RGB, fog factor in alpha (0xff: none) */
 };
 
 struct tr_setup_state {
 	bool z;
 	bool color;		/* untextured or texture modulate */
+	bool color_rgb;		/* colour without the alpha word (specular pass) */
 	bool flat;		/* colour of provoking, no gradients */
 	unsigned provoking;	/* vertex of the flat colour and constant alpha */
 	bool tex;

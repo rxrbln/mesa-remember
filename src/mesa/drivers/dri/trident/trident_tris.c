@@ -51,6 +51,49 @@ static inline GLfloat trident_area(const tridentVertex *v0,
 	return ex * fy - ey * fx;
 }
 
+/* A piece of a textured triangle with the specular and fog passes */
+static void trident_multi_piece(void *data, const struct tr_setup_vertex v[3])
+{
+	tridentContextPtr tmesa = data;
+	struct tr_setup_state sp = tmesa->setup;
+	struct tr_setup_vertex c[3];
+	uint32_t w1[TR_SETUP_MAX_WORDS], ws[TR_SETUP_MAX_WORDS];
+	uint32_t wf[TR_SETUP_MAX_WORDS];
+	unsigned n1, ns = 0, nf = 0, i;
+
+	n1 = tr_setup_tri(&tmesa->setup, v, w1);
+	if (!n1)
+		return;
+	sp.tex = false;
+	sp.perspective = false;
+	sp.color = true;
+	memcpy(c, v, sizeof(c));
+	if (tmesa->pass_specular) {
+		sp.color_rgb = true;
+		for (i = 0; i < 3; i++)
+			c[i].argb = v[i].spec;
+		ns = tr_setup_tri(&sp, c, ws);
+	}
+	if (tmesa->pass_fog) {
+		sp.color_rgb = false;
+		for (i = 0; i < 3; i++)
+			c[i].argb = (v[i].argb & 0xffffff) | (v[i].spec & 0xff000000);
+		nf = tr_setup_tri(&sp, c, wf);
+	}
+	tridentEmitMulti(tmesa, w1, n1, ws, ns, wf, nf);
+}
+
+/* Diffuse plus specular per channel, saturated (the colour sum) */
+static uint32_t trident_add_rgb(uint32_t d, uint32_t s)
+{
+	uint32_t r = d & 0xff000000;
+	unsigned k;
+
+	for (k = 0; k < 24; k += 8)
+		r |= MIN2(((d >> k) & 0xff) + ((s >> k) & 0xff), 0xff) << k;
+	return r;
+}
+
 /* A piece of a two pass triangle, see tr_setup_strip() */
 static void trident_strip_piece(void *data, const struct tr_setup_vertex v[3])
 {
@@ -83,6 +126,17 @@ static void trident_draw_triangle(tridentContextPtr tmesa,
 		sv[i].argb = v[i]->v.color;
 		sv[i].u = st->tex ? v[i]->v.s : 0.0f;
 		sv[i].v = st->tex ? v[i]->v.t : 0.0f;
+		/* pad bytes of the specular dword are not defined */
+		sv[i].spec = (tmesa->vertex_spec ? v[i]->v.specular & 0xffffff : 0) |
+			     (tmesa->vertex_fog ? v[i]->v.specular & 0xff000000 :
+						  0xff000000);
+		if (tmesa->add_specular)
+			sv[i].argb = trident_add_rgb(sv[i].argb, sv[i].spec);
+		/* with fog the colour alpha is the fog factor, as the vendor's
+		 * colour masks make it: the untextured lerp reads it */
+		if (tmesa->untex_fog || tmesa->pass_fog)
+			sv[i].argb = (sv[i].argb & 0xffffff) |
+				     (sv[i].spec & 0xff000000);
 	}
 	/* the engine blends this mode with one alpha per triangle */
 	if (tmesa->const_alpha)
@@ -93,6 +147,11 @@ static void trident_draw_triangle(tridentContextPtr tmesa,
 	if (tmesa->two_pass) {
 		tr_setup_pieces(st, sv, TR_SETUP_MAX_STRIP_EXTENT,
 				trident_strip_piece, tmesa);
+		return;
+	}
+	if (tmesa->pass_specular || tmesa->pass_fog) {
+		tr_setup_pieces(st, sv, TR_SETUP_MAX_TEX_EXTENT,
+				trident_multi_piece, tmesa);
 		return;
 	}
 

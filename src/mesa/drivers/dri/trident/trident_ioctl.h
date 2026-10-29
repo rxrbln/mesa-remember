@@ -7,6 +7,9 @@
 
 void tridentInitIoctlFuncs(struct dd_function_table *functions);
 void tridentFlushVertices(tridentContextPtr tmesa);
+void tridentEmitMulti(tridentContextPtr tmesa, const uint32_t *w1, unsigned n1,
+		      const uint32_t *ws, unsigned ns, const uint32_t *wf,
+		      unsigned nf);
 void tridentEmitStrip(tridentContextPtr tmesa, const struct tr_setup_strip *k,
 		      const uint32_t *w);
 void tridentFlushCmdBuf(tridentContextPtr tmesa);

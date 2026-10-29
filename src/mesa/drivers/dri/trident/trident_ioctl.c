@@ -132,6 +132,12 @@ tridentEmitHwState(tridentContextPtr tmesa, unsigned ndw)
 		c->alpha_func = tmesa->alpha_func;
 		c->alpha_ref = tmesa->alpha_ref;
 		c->tex_key = (c->flags & TRIDENT_CTX_TEX_KEY) ? tmesa->tex_key : 0;
+		c->fog_color = tmesa->fog_color;
+		c->rop = tmesa->rop;
+		c->clip_x0 = tmesa->clip_x0;
+		c->clip_y0 = tmesa->clip_y0;
+		c->clip_x1 = tmesa->clip_x1;
+		c->clip_y1 = tmesa->clip_y1;
 	}
 
 	tmesa->dirty = 0;
@@ -193,6 +199,32 @@ void tridentEmitStrip(tridentContextPtr tmesa, const struct tr_setup_strip *k,
 	p->pass1_dwords = k->n1;
 	p->pass2_dwords = k->n2;
 	memcpy(pkt + head, w, (k->n1 + k->n2) * 4);
+}
+
+/* One textured triangle with its specular and fog passes */
+void tridentEmitMulti(tridentContextPtr tmesa, const uint32_t *w1, unsigned n1,
+		      const uint32_t *ws, unsigned ns, const uint32_t *wf,
+		      unsigned nf)
+{
+	const unsigned head = sizeof(struct drm_trident_pkt_multi_tri) / 4;
+	struct drm_trident_pkt_multi_tri *p;
+	uint32_t *pkt;
+
+	tridentFlushVertices(tmesa);
+	if (!tmesa->draw_rb || !tmesa->draw_rb->bo ||
+	    !tridentEmitHwState(tmesa, 1 + head + n1 + ns + nf))
+		return;
+	pkt = trident_cmdbuf_packet(&tmesa->cmdbuf, TRIDENT_PKT_MULTI_TRI,
+				    head + n1 + ns + nf);
+	if (!pkt)
+		return;
+	p = (struct drm_trident_pkt_multi_tri *)pkt;
+	p->tri_dwords = n1;
+	p->specular_dwords = ns;
+	p->fog_dwords = nf;
+	memcpy(pkt + head, w1, n1 * 4);
+	memcpy(pkt + head + n1, ws, ns * 4);
+	memcpy(pkt + head + n1 + ns, wf, nf * 4);
 }
 
 /* Room for ndw more vertex dwords, flushing the full buffer */

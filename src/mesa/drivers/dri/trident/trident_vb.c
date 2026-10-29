@@ -4,8 +4,8 @@
  * Copyright 2026 René Rebe <rene@exactco.de>  (modeled on i810 by K. Whitwell)
  *
  * The chip rasterizes with software T&L (tnl + swrast_setup), so the vertex is
- * window-space position + packed diffuse + one texcoord set; trident_tris.c
- * converts each built vertex to the kernel's struct drm_trident_vertex.
+ * window-space position, packed diffuse, packed specular with the vertex fog
+ * factor in its alpha, one texcoord set; trident_tris.c computes the setup.
  */
 #include "main/glheader.h"
 #include "main/mtypes.h"
@@ -22,7 +22,7 @@
 #include "trident_tris.h"
 #include "trident_state.h"
 
-#define TRIDENT_MAX_VERTEX_SIZE (7 * sizeof(GLfloat))
+#define TRIDENT_MAX_VERTEX_SIZE (8 * sizeof(GLfloat))
 
 #define EMIT_ATTR(ATTR, STYLE)						\
 do {									\
@@ -65,6 +65,29 @@ GLboolean tridentSetVertexFormat(struct gl_context *ctx)
 	EMIT_ATTR(_TNL_ATTRIB_COLOR0, EMIT_4UB_4F_BGRA);
 #else
 	EMIT_ATTR(_TNL_ATTRIB_COLOR0, EMIT_4UB_4F_ARGB);
+#endif
+
+	/* the specular dword the same way, the fog factor as its alpha */
+	tmesa->vertex_spec = !!(index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1));
+	tmesa->vertex_fog = !!(index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG));
+#if UTIL_ARCH_LITTLE_ENDIAN
+	if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1))
+		EMIT_ATTR(_TNL_ATTRIB_COLOR1, EMIT_3UB_3F_BGR);
+	else
+		EMIT_PAD(3);
+	if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))
+		EMIT_ATTR(_TNL_ATTRIB_FOG, EMIT_1UB_1F);
+	else
+		EMIT_PAD(1);
+#else
+	if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))
+		EMIT_ATTR(_TNL_ATTRIB_FOG, EMIT_1UB_1F);
+	else
+		EMIT_PAD(1);
+	if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1))
+		EMIT_ATTR(_TNL_ATTRIB_COLOR1, EMIT_3UB_3F_RGB);
+	else
+		EMIT_PAD(3);
 #endif
 
 	/* single TMU, non-projective only (projective -> software) */

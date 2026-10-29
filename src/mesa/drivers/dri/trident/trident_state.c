@@ -98,14 +98,25 @@ static void tridentUpdateClipping(struct gl_context *ctx)
 	tridentContextPtr tmesa = TRIDENT_CONTEXT(ctx);
 	const struct gl_framebuffer *fb = ctx->DrawBuffer;
 	const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
-	GLboolean clip;
+	GLboolean scissor, clip;
 
-	clip = (ctx->Scissor.EnableFlags & 1) &&
-	       (fb->_Xmin > 0 || fb->_Ymin > 0 ||
-		fb->_Xmax < (GLint)fb->Width || fb->_Ymax < (GLint)fb->Height);
+	/* the scissor is the engine's clip window, inclusive and flipped */
+	scissor = (ctx->Scissor.EnableFlags & 1) &&
+		  (fb->_Xmin > 0 || fb->_Ymin > 0 ||
+		   fb->_Xmax < (GLint)fb->Width || fb->_Ymax < (GLint)fb->Height);
+	clip = scissor && (fb->_Xmax <= fb->_Xmin || fb->_Ymax <= fb->_Ymin);
 	clip |= vp->X < 0 || vp->Y < 0 || vp->X + vp->Width > fb->Width ||
 		vp->Y + vp->Height > fb->Height;
 	FALLBACK(tmesa, TRIDENT_FALLBACK_CLIP, clip);
+
+	tmesa->scissor = scissor && !clip;
+	if (tmesa->scissor) {
+		tmesa->clip_x0 = fb->_Xmin;
+		tmesa->clip_x1 = fb->_Xmax - 1;
+		tmesa->clip_y0 = fb->Height - fb->_Ymax;
+		tmesa->clip_y1 = fb->Height - fb->_Ymin - 1;
+	}
+	tmesa->dirty |= TRIDENT_UPLOAD_CONTEXT;
 }
 
 static GLuint trident_zfunc(GLenum func)
@@ -225,6 +236,45 @@ static GLboolean trident_update_blend(tridentContextPtr tmesa)
 	tmesa->blend_src = src;
 	tmesa->blend_dst = dst;
 	return GL_TRUE;
+}
+
+/* GL logic op as the ternary ROP byte, source 0xCC, target 0xAA */
+static GLuint trident_rop(GLenum op)
+{
+	switch (op) {
+	case GL_CLEAR:
+		return 0x00;
+	case GL_AND:
+		return 0x88;
+	case GL_AND_REVERSE:
+		return 0x44;
+	case GL_AND_INVERTED:
+		return 0x22;
+	case GL_NOOP:
+		return 0xaa;
+	case GL_XOR:
+		return 0x66;
+	case GL_OR:
+		return 0xee;
+	case GL_NOR:
+		return 0x11;
+	case GL_EQUIV:
+		return 0x99;
+	case GL_INVERT:
+		return 0x55;
+	case GL_OR_REVERSE:
+		return 0xdd;
+	case GL_COPY_INVERTED:
+		return 0x33;
+	case GL_OR_INVERTED:
+		return 0xbb;
+	case GL_NAND:
+		return 0x77;
+	case GL_SET:
+		return 0xff;
+	default:
+		return 0xcc;
+	}
 }
 
 /* Do the blend factors read the source alpha? */
@@ -347,6 +397,7 @@ void tridentUpdateHwState(struct gl_context *ctx)
 	GLuint old_blend = (tmesa->blend_src << 4) | tmesa->blend_dst;
 	GLuint old_alpha = (tmesa->alpha_func << 8) | tmesa->alpha_ref;
 	GLuint old_key = tmesa->tex_keyed ? tmesa->tex_key : ~0u;
+	GLuint old_fog = tmesa->fog_color, old_rop = tmesa->rop;
 	GLboolean depth = GL_FALSE, blend_ok, alpha_ok, tex;
 
 	/* factors and reference stay latched while switched off, as the vendor's */
@@ -408,16 +459,47 @@ void tridentUpdateHwState(struct gl_context *ctx)
 			     tmesa->blend_src == TRIDENT_BLEND_SRC_ALPHA &&
 			     tmesa->blend_dst == TRIDENT_BLEND_INV_SRC_ALPHA;
 
+	/* the vendor's fog and specular (docs/trident-3d/FOGSPEC-NOTES.md):
+	 * untextured fog lerps by the fog factor in the colour alpha, so no
+	 * blending or alpha test; textured, both are extra passes after the
+	 * texture, none with blending, alpha test or the texture key */
+	{
+		const GLboolean fog = ctx->Fog.Enabled;
+		const GLboolean spec = _mesa_need_secondary_color(ctx);
+		const GLboolean fragment = tmesa->ctx_flags &
+			(TRIDENT_CTX_BLEND | TRIDENT_CTX_ALPHA_TEST);
+		const GLboolean passes = tex && (fog || spec) &&
+			!fragment && !tmesa->tex_keyed && !tmesa->two_pass;
+
+		tmesa->untex_fog = !tex && fog;
+		tmesa->add_specular = !tex && spec;
+		tmesa->pass_fog = passes && fog;
+		tmesa->pass_specular = passes && spec;
+		if (fog)
+			tmesa->ctx_flags |= TRIDENT_CTX_FOG;
+		tmesa->fog_color =
+			(GLuint)_mesa_lroundevenf(CLAMP(ctx->Fog.Color[0], 0.0f, 1.0f) * 255.0f) << 16 |
+			(GLuint)_mesa_lroundevenf(CLAMP(ctx->Fog.Color[1], 0.0f, 1.0f) * 255.0f) << 8 |
+			(GLuint)_mesa_lroundevenf(CLAMP(ctx->Fog.Color[2], 0.0f, 1.0f) * 255.0f);
+		FALLBACK(tmesa, TRIDENT_FALLBACK_FOG, fog &&
+			 (tex ? !passes : fragment));
+		FALLBACK(tmesa, TRIDENT_FALLBACK_SPECULAR, spec && tex && !passes);
+	}
+
+	/* logic ops are the ROP word; GL leaves blending off then */
+	if (ctx->Color.ColorLogicOpEnabled && ctx->Color.LogicOp != GL_COPY) {
+		tmesa->ctx_flags &= ~TRIDENT_CTX_BLEND;
+		tmesa->ctx_flags |= TRIDENT_CTX_LOGIC_OP;
+		tmesa->rop = trident_rop(ctx->Color.LogicOp);
+	}
+	if (tmesa->scissor)
+		tmesa->ctx_flags |= TRIDENT_CTX_SCISSOR;
+
 	FALLBACK(tmesa, TRIDENT_FALLBACK_ALPHA_TEST, !alpha_ok);
 	FALLBACK(tmesa, TRIDENT_FALLBACK_BLEND, !blend_ok);
-	FALLBACK(tmesa, TRIDENT_FALLBACK_LOGICOP,
-		 ctx->Color.ColorLogicOpEnabled && ctx->Color.LogicOp != GL_COPY);
 	FALLBACK(tmesa, TRIDENT_FALLBACK_COLORMASK,
 		 GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf);
-	FALLBACK(tmesa, TRIDENT_FALLBACK_FOG, ctx->Fog.Enabled);
 	FALLBACK(tmesa, TRIDENT_FALLBACK_STENCIL, _mesa_stencil_is_enabled(ctx));
-	FALLBACK(tmesa, TRIDENT_FALLBACK_SPECULAR,
-		 _mesa_need_secondary_color(ctx));
 
 	trident_update_cull(ctx);
 
@@ -438,6 +520,7 @@ void tridentUpdateHwState(struct gl_context *ctx)
 	if (tmesa->ctx_flags != old_flags || tmesa->zfunc != old_zfunc ||
 	    depth != tmesa->depth_test || tmesa->tex_bo ||
 	    old_key != (tmesa->tex_keyed ? tmesa->tex_key : ~0u) ||
+	    old_fog != tmesa->fog_color || old_rop != tmesa->rop ||
 	    old_blend != ((tmesa->blend_src << 4) | tmesa->blend_dst) ||
 	    old_alpha != ((tmesa->alpha_func << 8) | tmesa->alpha_ref)) {
 		tmesa->depth_test = depth;

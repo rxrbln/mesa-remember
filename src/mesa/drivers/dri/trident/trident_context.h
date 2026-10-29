@@ -61,11 +61,12 @@ typedef union {
 	struct {
 		GLfloat x, y, z, w;
 		GLuint color;
+		GLuint specular;	/* 0xAARRGGBB, alpha the fog factor */
 		GLfloat s, t;
 	} v;
-	GLfloat f[7];
-	GLuint ui[7];
-	GLubyte ub4[7][4];
+	GLfloat f[8];
+	GLuint ui[8];
+	GLubyte ub4[8][4];
 } tridentVertex, *tridentVertexPtr;
 
 typedef void (*trident_tri_func)(tridentContextPtr, tridentVertexPtr,
@@ -168,6 +169,15 @@ struct trident_context {
 	GLboolean const_alpha;		/* one alpha per triangle, see tris */
 	GLboolean modulate_white;	/* modulate drawn as replace: white colours only */
 	GLboolean two_pass;		/* modulate under blending through the strip */
+	GLboolean pass_specular;	/* textured: extra specular pass */
+	GLboolean pass_fog;		/* textured: extra fog pass */
+	GLboolean untex_fog;		/* untextured fog, the factor as alpha */
+	GLboolean add_specular;		/* untextured: specular added to the colour */
+	GLboolean vertex_spec, vertex_fog;	/* in the hardware vertex */
+	GLuint fog_color;		/* 0x00RRGGBB */
+	GLuint rop;			/* with TRIDENT_CTX_LOGIC_OP */
+	GLboolean scissor;
+	GLuint clip_x0, clip_y0, clip_x1, clip_y1;
 	struct trident_bo *strip_bo;	/* TRIDENT_STRIP_SIZE scratch of the two passes */
 	GLboolean vertex_alpha_read;	/* the state depends on the vertex alpha */
 	GLboolean assume_alpha_one;	/* state built for vertex alpha 1 */
