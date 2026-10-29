@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -34,6 +35,7 @@
 #include "nouveau_util.h"
 
 #include "drivers/common/meta.h"
+#include "swrast/swrast.h"
 
 const char * const nouveau_vendor_string = "Nouveau";
 
@@ -168,6 +170,35 @@ nouveau_clear(struct gl_context *ctx, GLbitfield buffers)
 		_mesa_meta_Clear(ctx, buffers);
 }
 
+/* GL textures pixel path fragments with the raster texture coordinates;
+ * meta draws them untextured, swrast applies the texture */
+static void
+nouveau_draw_pixels(struct gl_context *ctx, GLint x, GLint y,
+		    GLsizei width, GLsizei height, GLenum format, GLenum type,
+		    const struct gl_pixelstore_attrib *unpack,
+		    const GLvoid *pixels)
+{
+	if (ctx->Texture._MaxEnabledTexImageUnit != -1)
+		_swrast_DrawPixels(ctx, x, y, width, height, format, type,
+				   unpack, pixels);
+	else
+		_mesa_meta_DrawPixels(ctx, x, y, width, height, format, type,
+				      unpack, pixels);
+}
+
+static void
+nouveau_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy,
+		    GLsizei width, GLsizei height, GLint dstx, GLint dsty,
+		    GLenum type)
+{
+	if (ctx->Texture._MaxEnabledTexImageUnit != -1)
+		_swrast_CopyPixels(ctx, srcx, srcy, width, height, dstx, dsty,
+				   type);
+	else
+		_mesa_meta_CopyPixels(ctx, srcx, srcy, width, height, dstx,
+				      dsty, type);
+}
+
 void
 nouveau_driver_functions_init(struct dd_function_table *functions)
 {
@@ -175,8 +206,8 @@ nouveau_driver_functions_init(struct dd_function_table *functions)
 	functions->Flush = nouveau_flush;
 	functions->Finish = nouveau_finish;
 	functions->Clear = nouveau_clear;
-	functions->DrawPixels = _mesa_meta_DrawPixels;
-	functions->CopyPixels = _mesa_meta_CopyPixels;
+	functions->DrawPixels = nouveau_draw_pixels;
+	functions->CopyPixels = nouveau_copy_pixels;
 	functions->Bitmap = _mesa_meta_Bitmap;
 	functions->BlitFramebuffer = _mesa_meta_and_swrast_BlitFramebuffer;
 }
