@@ -369,14 +369,14 @@ swtnl_line(struct gl_context *ctx, GLuint v1, GLuint v2)
  * [3:0], [7:4], [11:8] draws them (vendor 0x000, 0x001, 0x102); a degenerate
  * word only stores (hw verified with tools/nv03-3dtest).  The 16 slots cache TNL vertices within a pipeline run so strips
  * and fans send one vertex per triangle. */
+/* one 8 dword record from TNL vertex data f[] (x y z rhw, ARGB, s t, fog),
+ * position and z possibly replaced */
 static inline void
-nv03_vertex(struct gl_context *ctx, struct nouveau_pushbuf *push, GLuint i,
-	    uint32_t word, const uint32_t *colour, float ds, float dt)
+nv03_record(struct gl_context *ctx, struct nouveau_pushbuf *push,
+	    const float *f, uint32_t word, uint32_t c, float x, float y,
+	    float z, float ds, float dt)
 {
 	struct nv04_context *nv04 = to_nv04_context(ctx);
-	const uint32_t *v = (const uint32_t *)_tnl_get_vertex(ctx, i);
-	const float *f = (const float *)v;
-	uint32_t c = colour ? *colour : v[4];
 
 	switch (nv04->nv03_env) {
 	case NV03_ENV_WHITE:
@@ -397,9 +397,22 @@ nv03_vertex(struct gl_context *ctx, struct nouveau_pushbuf *push, GLuint i,
 
 	PUSH_DATA (push, word);
 	PUSH_DATA (push, c);
-	PUSH_DATAp(push, v, 4);
+	PUSH_DATAf(push, x);
+	PUSH_DATAf(push, y);
+	PUSH_DATAf(push, z);
+	PUSH_DATAf(push, f[3]);
 	PUSH_DATAf(push, f[5] + nv04->nv03_texbias - ds);
 	PUSH_DATAf(push, f[6] + nv04->nv03_texbias - dt);
+}
+
+static inline void
+nv03_vertex(struct gl_context *ctx, struct nouveau_pushbuf *push, GLuint i,
+	    uint32_t word, const uint32_t *colour, float ds, float dt, float dz)
+{
+	const float *f = (const float *)_tnl_get_vertex(ctx, i);
+
+	nv03_record(ctx, push, f, word, colour ? *colour : ((const uint32_t *)f)[4],
+		    f[0], f[1], CLAMP(f[2] + dz, 0.0f, 1.0f), ds, dt);
 }
 
 static bool
@@ -449,7 +462,7 @@ nv03_triangle(struct gl_context *ctx, const GLuint *v)
 	unsigned busy = 0, last = 2;
 	int s[3], i, n = 0;
 	bool uncached = false;
-	float ds = 0.0f, dt = 0.0f;
+	float ds = 0.0f, dt = 0.0f, dz = 0.0f;
 	uint32_t pv;
 
 	if (nv03_culled(ctx, v))
@@ -475,7 +488,25 @@ nv03_triangle(struct gl_context *ctx, const GLuint *v)
 		pv = ((const uint32_t *)_tnl_get_vertex(ctx, v[2]))[4];
 		flat = &pv;
 	}
-	if (flat || ds != 0.0f || dt != 0.0f) {
+	/* polygon offset in software like the vendor and swrast: window depth
+	 * units + factor * max depth slope, normalized like the emitted z */
+	if (ctx->Polygon.OffsetFill) {
+		const float *a = (const float *)_tnl_get_vertex(ctx, v[0]);
+		const float *b = (const float *)_tnl_get_vertex(ctx, v[1]);
+		const float *c = (const float *)_tnl_get_vertex(ctx, v[2]);
+		float ex = a[0] - c[0], ey = a[1] - c[1], ez = a[2] - c[2];
+		float fx = b[0] - c[0], fy = b[1] - c[1], fz = b[2] - c[2];
+		float cc = ex * fy - ey * fx, max = ctx->DrawBuffer->_DepthMaxF;
+
+		dz = ctx->Polygon.OffsetUnits;
+		if (cc * cc > 1e-16f)
+			dz += MAX2(fabsf((ey * fz - ez * fy) / cc),
+				   fabsf((ez * fx - ex * fz) / cc)) * max *
+			      ctx->Polygon.OffsetFactor;
+		dz /= max;
+	}
+
+	if (flat || ds != 0.0f || dt != 0.0f || dz != 0.0f) {
 		uncached = true;
 		nv03_invalidate_slots(nv04);
 	}
@@ -502,10 +533,10 @@ nv03_triangle(struct gl_context *ctx, const GLuint *v)
 		if (i == last)
 			nv03_vertex(ctx, push, v[i], slot |
 				    (s[(i + 1) % 3] & 15) << 4 |
-				    (s[(i + 2) % 3] & 15) << 8, flat, ds, dt);
+				    (s[(i + 2) % 3] & 15) << 8, flat, ds, dt, dz);
 		else
 			nv03_vertex(ctx, push, v[i],
-				    slot | slot << 4 | slot << 8, flat, ds, dt);
+				    slot | slot << 4 | slot << 8, flat, ds, dt, dz);
 		if (!uncached && v[i] < count)
 			nv04->nv03_slot[slot] = v[i];
 	}
@@ -517,9 +548,72 @@ nv03_triangle(struct gl_context *ctx, const GLuint *v)
 		BEGIN_NV04(push, NV03_D3D(TLVERTEX(0)), NV03_D3D_TLVERTEX_SIZE);
 		nv03_vertex(ctx, push, v[last], (s[last] & 15) |
 			    (s[(last + 1) % 3] & 15) << 4 |
-			    (s[(last + 2) % 3] & 15) << 8, flat, ds, dt);
+			    (s[(last + 2) % 3] & 15) << 8, flat, ds, dt, dz);
 		BEGIN_NV04(push, NV03_D3D(CONTROL), 1);
 		PUSH_DATA (push, nv04->nv03_ctl);
+	}
+}
+
+/* NV03 has only the triangle class: the vendor draws points and lines as
+ * quads with the sprite words 0x000, 0x001, 0x102, 0x123 (corners
+ * (x0,y0) (x1,y0) (x0,y1) (x1,y1), triangles (2,0,1) (3,2,1)) */
+static void
+nv03_quad(struct gl_context *ctx, const float *va, const float *vb,
+	  const float x[4], const float y[4])
+{
+	static const uint32_t word[4] = { 0x000, 0x001, 0x102, 0x123 };
+	struct nv04_context *nv04 = to_nv04_context(ctx);
+	struct nouveau_pushbuf *push = context_push(ctx);
+	int i;
+
+	if (PUSH_AVAIL(push) < 32 + 4 * NV03_D3D_TLVERTEX_SIZE &&
+	    !swtnl_restart(ctx, 0, 0))
+		return;
+	nv03_invalidate_slots(nv04);
+
+	BEGIN_NV04(push, NV03_D3D(TLVERTEX(0)), 4 * NV03_D3D_TLVERTEX_SIZE);
+	for (i = 0; i < 4; i++) {
+		const float *f = (i & 1) ? vb : va;
+
+		nv03_record(ctx, push, f, word[i], ((const uint32_t *)f)[4],
+			    x[i], y[i], f[2], 0.0f, 0.0f);
+	}
+}
+
+static void
+swtnl_points_nv03(struct gl_context *ctx, GLuint first, GLuint last)
+{
+	float h = MAX2(ctx->Point.Size, 1.0f) / 2.0f;
+	GLuint i;
+
+	for (i = first; i < last; i++) {
+		const float *f = (const float *)_tnl_get_vertex(ctx, i);
+		const float x[4] = { f[0] - h, f[0] + h, f[0] - h, f[0] + h };
+		const float y[4] = { f[1] - h, f[1] - h, f[1] + h, f[1] + h };
+
+		nv03_quad(ctx, f, f, x, y);
+	}
+}
+
+static void
+swtnl_line_nv03(struct gl_context *ctx, GLuint v1, GLuint v2)
+{
+	const float *a = (const float *)_tnl_get_vertex(ctx, v1);
+	const float *b = (const float *)_tnl_get_vertex(ctx, v2);
+	float dx = b[0] - a[0], dy = b[1] - a[1];
+	float len = sqrtf(dx * dx + dy * dy);
+	float w = MAX2(ctx->Line.Width, 1.0f) / 2.0f, nx, ny;
+
+	if (len == 0.0f)
+		return;
+	nx = -dy / len * w;
+	ny = dx / len * w;
+	{
+		const float x[4] = { a[0] + nx, b[0] + nx, a[0] - nx, b[0] - nx };
+		const float y[4] = { a[1] + ny, b[1] + ny, a[1] - ny, b[1] - ny };
+
+		/* flat lines take the provoking (last) colour */
+		nv03_quad(ctx, ctx->Light.ShadeModel == GL_FLAT ? b : a, b, x, y);
 	}
 }
 
@@ -588,6 +682,8 @@ nv04_render_init(struct gl_context *ctx)
 	if (context_chipset(ctx) < 0x04) {
 		tnl->Driver.Render.Triangle = swtnl_triangle_nv03;
 		tnl->Driver.Render.Quad = swtnl_quad_nv03;
+		tnl->Driver.Render.Points = swtnl_points_nv03;
+		tnl->Driver.Render.Line = swtnl_line_nv03;
 	}
 
 	_tnl_need_projected_coords(ctx, GL_TRUE);
