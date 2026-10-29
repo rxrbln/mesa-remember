@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2009 Francisco Jerez.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -38,6 +39,7 @@
 #include "main/texgetimage.h"
 #include "main/mipmap.h"
 #include "main/teximage.h"
+#include "main/glformats.h"
 #include "util/u_memory.h"
 #include "drivers/common/meta.h"
 #include "swrast/s_texfetch.h"
@@ -168,6 +170,20 @@ nouveau_choose_tex_format(struct gl_context *ctx, GLenum target,
                           GLint internalFormat,
 			  GLenum srcFormat, GLenum srcType)
 {
+	/* NV03 samples A1R5G5B5 and A4R4G4B4 (nv3ogl.dll format choice):
+	 * opaque formats as A1R5G5B5, alpha carrying ones as A4R4G4B4 */
+	if (context_chipset(ctx) < 0x04) {
+		switch (_mesa_base_tex_format(ctx, internalFormat)) {
+		case GL_RGB:
+		case GL_LUMINANCE:
+			return MESA_FORMAT_B5G5R5A1_UNORM;
+		default:
+			return internalFormat == GL_RGB5_A1 ?
+			       MESA_FORMAT_B5G5R5A1_UNORM :
+			       MESA_FORMAT_B4G4R4A4_UNORM;
+		}
+	}
+
 	switch (internalFormat) {
 	case 4:
 	case GL_RGBA:
@@ -252,8 +268,59 @@ nouveau_choose_tex_format(struct gl_context *ctx, GLenum target,
 	}
 }
 
+/* NV03 textures are square, power of two and at least 4x4, stored Morton
+ * swizzled with the mip levels packed largest first, levels below 4x4 are
+ * not stored (nv3ogl.dll uploader 0x6958ac50) */
+static int
+nv03_tex_log2(struct gl_texture_object *t, int level)
+{
+	struct gl_texture_image *base = t->Image[0][t->Attrib.BaseLevel];
+
+	return MAX3(base->WidthLog2, base->HeightLog2, 2) -
+	       (level - t->Attrib.BaseLevel);
+}
+
+static int
+nv03_last_level(struct gl_texture_object *t, int last)
+{
+	return MIN2(last, t->Attrib.BaseLevel + nv03_tex_log2(t, t->Attrib.BaseLevel) - 2);
+}
+
+static unsigned
+nv03_morton(unsigned x, unsigned y)
+{
+	unsigned i, m = 0;
+
+	for (i = 0; i < 12; i++)
+		m |= (x >> i & 1) << (2 * i) | (y >> i & 1) << (2 * i + 1);
+	return m;
+}
+
+/* stretch the image over the square level by texel repetition, as the
+ * vendor does, so normalized coordinates need no rescale */
+static void
+nv03_copy_level(struct gl_context *ctx, struct nouveau_surface *dst,
+		struct nouveau_surface *src)
+{
+	unsigned side = dst->width, x, y;
+	char *d, *sp;
+
+	nouveau_bo_map(dst->bo, NOUVEAU_BO_WR, context_client(ctx));
+	nouveau_bo_map(src->bo, NOUVEAU_BO_RD, context_client(ctx));
+	d = (char *)dst->bo->map + dst->offset;
+	sp = (char *)src->bo->map + src->offset;
+
+	for (y = 0; y < side; y++) {
+		const char *row = sp + (y * src->height / side) * src->pitch;
+
+		for (x = 0; x < side; x++)
+			memcpy(d + nv03_morton(x, y) * dst->cpp,
+			       row + (x * src->width / side) * src->cpp, dst->cpp);
+	}
+}
+
 static GLboolean
-teximage_fits(struct gl_texture_object *t, int level)
+teximage_fits(struct gl_context *ctx, struct gl_texture_object *t, int level)
 {
 	struct nouveau_surface *s = &to_nouveau_texture(t)->surfaces[level];
 	struct gl_texture_image *ti = t->Image[0][level];
@@ -263,6 +330,13 @@ teximage_fits(struct gl_texture_object *t, int level)
 
 	if (level == t->Attrib.BaseLevel && (s->offset & 0x7f))
 		return GL_FALSE;
+
+	/* NV03: square level of the base's power of two */
+	if (context_chipset(ctx) < 0x04)
+		return t->Image[0][t->Attrib.BaseLevel] &&
+		       s->bo && s->format == ti->TexFormat &&
+		       s->width == 1u << nv03_tex_log2(t, level) &&
+		       s->height == s->width;
 
 	return t->Target == GL_TEXTURE_RECTANGLE ||
 		(s->bo && s->format == ti->TexFormat &&
@@ -276,12 +350,14 @@ validate_teximage(struct gl_context *ctx, struct gl_texture_object *t,
 {
 	struct gl_texture_image *ti = t->Image[0][level];
 
-	if (teximage_fits(t, level)) {
+	if (teximage_fits(ctx, t, level)) {
 		struct nouveau_surface *ss = to_nouveau_texture(t)->surfaces;
 		struct nouveau_surface *s = &to_nouveau_teximage(ti)->surface;
 
 		if (t->Target == GL_TEXTURE_RECTANGLE)
 			nouveau_surface_ref(s, &ss[level]);
+		else if (context_chipset(ctx) < 0x04)
+			nv03_copy_level(ctx, &ss[level], s);
 		else
 			context_drv(ctx)->surface_copy(ctx, &ss[level], s,
 						       x, y, x, y,
@@ -309,6 +385,39 @@ static void
 relayout_texture(struct gl_context *ctx, struct gl_texture_object *t)
 {
 	struct gl_texture_image *base = t->Image[0][t->Attrib.BaseLevel];
+
+	/* NV03: square power of two levels down to 4x4, packed in VRAM */
+	if (base && context_chipset(ctx) < 0x04) {
+		struct nouveau_surface *ss = to_nouveau_texture(t)->surfaces;
+		int i, ret, last = nv03_last_level(t, get_last_level(t));
+		unsigned offset = 0;
+
+		for (i = 0; i < MAX_TEXTURE_LEVELS; i++)
+			nouveau_bo_ref(NULL, &ss[i].bo);
+
+		for (i = t->Attrib.BaseLevel; i <= last; i++) {
+			unsigned side = 1 << nv03_tex_log2(t, i);
+
+			ss[i] = (struct nouveau_surface) {
+				.offset = offset,
+				.layout = SWIZZLED,
+				.format = base->TexFormat,
+				.width = side,
+				.height = side,
+				.cpp = 2,
+				.pitch = side * 2,
+			};
+			offset += side * side * 2;
+		}
+
+		ret = nouveau_bo_new(context_dev(ctx), NOUVEAU_BO_MAP |
+				     NOUVEAU_BO_VRAM, 0, align(offset, 256),
+				     NULL, &ss[last].bo);
+		assert(!ret);
+		for (i = t->Attrib.BaseLevel; i < last; i++)
+			nouveau_bo_ref(ss[last].bo, &ss[i].bo);
+		return;
+	}
 
 	if (base && t->Target != GL_TEXTURE_RECTANGLE) {
 		struct nouveau_surface *ss = to_nouveau_texture(t)->surfaces;
@@ -370,8 +479,11 @@ nouveau_texture_validate(struct gl_context *ctx, struct gl_texture_object *t)
 	struct nouveau_texture *nt = to_nouveau_texture(t);
 	int i, last = get_last_level(t);
 
-	if (!teximage_fits(t, t->Attrib.BaseLevel) ||
-	    !teximage_fits(t, last))
+	if (context_chipset(ctx) < 0x04 && t->Image[0][t->Attrib.BaseLevel])
+		last = nv03_last_level(t, last);
+
+	if (!teximage_fits(ctx, t, t->Attrib.BaseLevel) ||
+	    !teximage_fits(ctx, t, last))
 		return GL_FALSE;
 
 	if (nt->dirty) {
@@ -394,8 +506,13 @@ nouveau_texture_validate(struct gl_context *ctx, struct gl_texture_object *t)
 void
 nouveau_texture_reallocate(struct gl_context *ctx, struct gl_texture_object *t)
 {
-	if (!teximage_fits(t, t->Attrib.BaseLevel) ||
-	    !teximage_fits(t, get_last_level(t))) {
+	int last = get_last_level(t);
+
+	if (context_chipset(ctx) < 0x04 && t->Image[0][t->Attrib.BaseLevel])
+		last = nv03_last_level(t, last);
+
+	if (!teximage_fits(ctx, t, t->Attrib.BaseLevel) ||
+	    !teximage_fits(ctx, t, last)) {
 		texture_dirty(t);
 		relayout_texture(ctx, t);
 		nouveau_texture_validate(ctx, t);
@@ -491,6 +608,16 @@ nouveau_teximage(struct gl_context *ctx, GLint dims,
 					     ti->Width, ti->Height, depth,
 					     format, type, pixels, packing);
 			assert(ret);
+
+			/* NV03 modulates the texel: alpha textures are white */
+			if (context_chipset(ctx) < 0x04 &&
+			    ti->_BaseFormat == GL_ALPHA) {
+				int x, y;
+
+				for (y = 0; y < ti->Height; y++)
+					for (x = 0; x < ti->Width; x++)
+						((uint16_t *)(map + y * row_stride))[x] |= 0x0fff;
+			}
 		}
 
 		nouveau_unmap_texture_image(ctx, ti, 0);
@@ -503,7 +630,7 @@ nouveau_teximage(struct gl_context *ctx, GLint dims,
 	}
 
 	if (level == t->Attrib.BaseLevel) {
-		if (!teximage_fits(t, level))
+		if (!teximage_fits(ctx, t, level))
 			relayout_texture(ctx, t);
 		nouveau_texture_validate(ctx, t);
 	}

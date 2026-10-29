@@ -31,6 +31,9 @@
 #include "nv04_3d.xml.h"
 #include "nv04_driver.h"
 #include "nv03_3d.h"
+#include "main/state.h"
+#include "main/samplerobj.h"
+#include "util/u_math.h"
 
 #include "tnl/tnl.h"
 #include "tnl/t_pipeline.h"
@@ -80,11 +83,13 @@ swtnl_choose_attrs(struct gl_context *ctx)
 
 	tnl->vb.AttribPtr[VERT_ATTRIB_POS] = tnl->vb.NdcPtr;
 
-	/* NV03: x y z rhw, ARGB, s t; the emitter adds the slot word */
+	/* NV03: x y z rhw, ARGB, s t, fog factor; the emitter adds the slot
+	 * word */
 	if (context_chipset(ctx) < 0x04) {
 		swtnl_emit_attr(ctx, &map[n++], _TNL_ATTRIB_POS, EMIT_4F_VIEWPORT);
 		swtnl_emit_attr(ctx, &map[n++], _TNL_ATTRIB_COLOR0, EMIT_4UB_4F_BGRA);
 		swtnl_emit_attr(ctx, &map[n++], _TNL_ATTRIB_TEX0, EMIT_2F);
+		swtnl_emit_attr(ctx, &map[n++], _TNL_ATTRIB_FOG, EMIT_1F);
 		swtnl_update_viewport(ctx);
 		_tnl_install_attrs(ctx, map, n, nctx->viewport, 0);
 		return;
@@ -150,24 +155,92 @@ swtnl_restart_mtri(struct nv04_context *nv04, struct nouveau_pushbuf *push)
 	PUSH_DATA (push, nv04->fog);
 }
 
-/* NV03: one state burst as nv3ogl.dll (fcn 0x6958e640); the texture is the
- * vendor's 4x4 white default until the NV3 texel layout is known */
 static void
-swtnl_restart_nv03(struct gl_context *ctx, struct nouveau_pushbuf *push)
+nv03_invalidate_slots(struct nv04_context *nv04)
+{
+	memset(nv04->nv03_slot, 0xff, sizeof(nv04->nv03_slot));
+}
+
+/* NV03 texture environment through the vertex colour (nv3ogl.dll: the
+ * hw modulates texel and colour) */
+enum {
+	NV03_ENV_LIT,		/* modulate */
+	NV03_ENV_WHITE,		/* texel only */
+	NV03_ENV_WHITE_RGB,	/* texel colour, vertex alpha */
+	NV03_ENV_OPAQUE,	/* vertex colour, texel alpha */
+};
+
+static int
+nv03_tex_env(struct gl_context *ctx, struct gl_texture_image *base)
+{
+	switch (ctx->Texture.FixedFuncUnit[0].EnvMode) {
+	case GL_REPLACE:
+		if (base->_BaseFormat == GL_RGB || base->_BaseFormat == GL_LUMINANCE)
+			return NV03_ENV_WHITE_RGB;
+		if (base->_BaseFormat == GL_ALPHA)
+			return NV03_ENV_OPAQUE;
+		return NV03_ENV_WHITE;
+	case GL_DECAL:
+		if (base->_BaseFormat == GL_RGB || base->_BaseFormat == GL_LUMINANCE)
+			return NV03_ENV_WHITE;
+		return NV03_ENV_LIT;
+	default:
+		return NV03_ENV_LIT;
+	}
+}
+
+/* NV03: one state burst as nv3ogl.dll (fcn 0x6958e640); without a texture
+ * the vendor's 4x4 white default */
+static void
+swtnl_restart_nv03(struct gl_context *ctx, struct nouveau_pushbuf *push,
+		   struct nouveau_surface *tex)
 {
 	struct nv04_context *nv04 = to_nv04_context(ctx);
-	struct nouveau_surface *tex = &nv04->dummy_texture;
-	uint32_t alpha;
+	struct gl_texture_object *t = ctx->Texture.Unit[0]._Current;
+	uint32_t alpha, fog = 0xffffffff, fmt;
 
 	nv04->nv03_ctl = nv03_get_control(ctx, &nv04->nv03_pass2, &alpha);
+	nv04->nv03_env = NV03_ENV_LIT;
+	nv04->nv03_texbias = 0.0f;
+	nv04->nv03_repeat = false;
+
+	if (tex != &nv04->dummy_texture) {
+		struct gl_texture_image *base = t->Image[0][t->Attrib.BaseLevel];
+		const struct gl_sampler_object *sa = _mesa_get_samplerobj(ctx, 0);
+		int l = util_logbase2(tex->width), lmin = l;
+
+		if (sa->Attrib.MinFilter != GL_NEAREST &&
+		    sa->Attrib.MinFilter != GL_LINEAR)
+			lmin = MAX2(l - (MIN2(t->Attrib.BaseLevel + base->MaxNumLevels - 1,
+					      t->Attrib.MaxLevel) - t->Attrib.BaseLevel), 2);
+		fmt = l << NV03_D3D_TEXTURE_FORMAT_LEVEL_MAX__SHIFT |
+		      lmin << NV03_D3D_TEXTURE_FORMAT_LEVEL_MIN__SHIFT |
+		      (tex->format == MESA_FORMAT_B4G4R4A4_UNORM ?
+		       NV03_D3D_TEXTURE_FORMAT_A4R4G4B4 :
+		       NV03_D3D_TEXTURE_FORMAT_A1R5G5B5);
+
+		/* vendor: filtered texel origin 0.4375, REPEAT coordinates are
+		 * shifted per triangle */
+		if (nv04->nv03_ctl & NV03_D3D_CONTROL_LINEAR)
+			nv04->nv03_texbias = -0.4375f / tex->width;
+		nv04->nv03_repeat = sa->Attrib.WrapS == GL_REPEAT ||
+				    sa->Attrib.WrapT == GL_REPEAT;
+		nv04->nv03_env = nv03_tex_env(ctx, base);
+	} else {
+		fmt = 2 << NV03_D3D_TEXTURE_FORMAT_LEVEL_MAX__SHIFT |
+		      2 << NV03_D3D_TEXTURE_FORMAT_LEVEL_MIN__SHIFT |
+		      NV03_D3D_TEXTURE_FORMAT_X1R5G5B5;
+	}
+
+	if (ctx->Fog.Enabled)
+		fog = 0xff000000 | pack_rgba_f(MESA_FORMAT_B8G8R8A8_UNORM,
+					       ctx->Fog.Color);
 
 	BEGIN_NV04(push, NV03_D3D(TEXTURE_OFFSET), 6);
 	PUSH_RELOC(push, tex->bo, tex->offset, NOUVEAU_BO_LOW, 0, 0);
-	PUSH_DATA (push, 2 << NV03_D3D_TEXTURE_FORMAT_LEVEL_MAX__SHIFT |
-			 2 << NV03_D3D_TEXTURE_FORMAT_LEVEL_MIN__SHIFT |
-			 NV03_D3D_TEXTURE_FORMAT_X1R5G5B5);
+	PUSH_DATA (push, fmt);
 	PUSH_DATA (push, NV03_D3D_TEXTURE_FILTER_DEFAULT);
-	PUSH_DATA (push, 0xffffffff);
+	PUSH_DATA (push, fog);
 	PUSH_DATA (push, nv04->nv03_ctl);
 	PUSH_DATA (push, alpha);
 }
@@ -181,14 +254,20 @@ swtnl_restart(struct gl_context *ctx, int multi, unsigned vertex_size)
 
 	/* NV03: single texture unit, texture[1] is never set */
 	if (context_chipset(ctx) < 0x04) {
-		struct nouveau_pushbuf_refn ref = {
-			nv04->dummy_texture.bo, NOUVEAU_BO_VRAM | NOUVEAU_BO_RD
-		};
+		struct nouveau_surface *tex = &nv04->dummy_texture;
+		struct nouveau_pushbuf_refn ref;
 
-		if (nouveau_pushbuf_space(push, 64 + 8 * 8, 1, 0) ||
+		if (ctx->Texture.Unit[0]._Current && nv04->texture[0] &&
+		    nv04->texture[0]->bo)
+			tex = nv04->texture[0];
+		ref.bo = tex->bo;
+		ref.flags = NOUVEAU_BO_VRAM | NOUVEAU_BO_RD;
+		if (nouveau_pushbuf_space(push, 256 + 8 * 8, 1, 0) ||
 		    nouveau_pushbuf_refn (push, &ref, 1))
 			return false;
-		swtnl_restart_nv03(ctx, push);
+		/* a kick lets other channels run, slot contents are lost */
+		nv03_invalidate_slots(nv04);
+		swtnl_restart_nv03(ctx, push, tex);
 		return true;
 	}
 
@@ -285,51 +364,160 @@ swtnl_line(struct gl_context *ctx, GLuint v1, GLuint v2)
 {
 }
 
-/* NV03: a vertex is its slot word then x y z rhw from TNL reordered behind
- * the colour; a word naming three slots draws that triangle (vendor uses
- * 0x000, 0x001, 0x102 and 0x203 for the 4th quad vertex) */
+/* NV03: a vertex is its slot word then ARGB and x y z rhw s t from TNL; the
+ * vertex is stored in slot [3:0] of its word, a word naming three slots
+ * [3:0], [7:4], [11:8] draws them (vendor 0x000, 0x001, 0x102); a degenerate
+ * word only stores (hw verified with tools/nv03-3dtest).  The 16 slots cache TNL vertices within a pipeline run so strips
+ * and fans send one vertex per triangle. */
 static inline void
 nv03_vertex(struct gl_context *ctx, struct nouveau_pushbuf *push, GLuint i,
-	    uint32_t word, const uint32_t *colour)
+	    uint32_t word, const uint32_t *colour, float ds, float dt)
 {
+	struct nv04_context *nv04 = to_nv04_context(ctx);
 	const uint32_t *v = (const uint32_t *)_tnl_get_vertex(ctx, i);
+	const float *f = (const float *)v;
+	uint32_t c = colour ? *colour : v[4];
+
+	switch (nv04->nv03_env) {
+	case NV03_ENV_WHITE:
+		c = 0xffffffff;
+		break;
+	case NV03_ENV_WHITE_RGB:
+		c |= 0x00ffffff;
+		break;
+	case NV03_ENV_OPAQUE:
+		c |= 0xff000000;
+		break;
+	}
+
+	/* fog byte = 255 - 255 * fog factor (vendor), 0 is unfogged */
+	if (ctx->Fog.Enabled)
+		word |= (uint32_t)(255.0f - CLAMP(f[7], 0.0f, 1.0f) * 255.0f)
+			<< NV03_D3D_TLVERTEX_FOG__SHIFT;
 
 	PUSH_DATA (push, word);
-	PUSH_DATA (push, colour ? *colour : v[4]);
+	PUSH_DATA (push, c);
 	PUSH_DATAp(push, v, 4);
-	PUSH_DATAp(push, v + 5, 2);
+	PUSH_DATAf(push, f[5] + nv04->nv03_texbias - ds);
+	PUSH_DATAf(push, f[6] + nv04->nv03_texbias - dt);
 }
 
-static void
-nv03_primitive(struct gl_context *ctx, const GLuint *v, int n)
+static bool
+nv03_culled(struct gl_context *ctx, const GLuint *v)
 {
-	static const uint32_t word[4] = { 0x000, 0x001, 0x102, 0x203 };
+	const float *a = (const float *)_tnl_get_vertex(ctx, v[0]);
+	const float *b = (const float *)_tnl_get_vertex(ctx, v[1]);
+	const float *c = (const float *)_tnl_get_vertex(ctx, v[2]);
+	float cc = (a[0] - c[0]) * (b[1] - c[1]) - (a[1] - c[1]) * (b[0] - c[0]);
+	bool back;
+
+	if (!ctx->Polygon.CullFlag)
+		return false;
+	if (ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
+		return true;
+
+	/* window system buffers are drawn y flipped */
+	back = (cc < 0.0f) ^ _mesa_polygon_get_front_bit(ctx) ^
+	       !ctx->DrawBuffer->Name;
+	return back == (ctx->Polygon.CullFaceMode == GL_BACK);
+}
+
+static int
+nv03_find_slot(struct nv04_context *nv04, GLuint v, unsigned busy)
+{
+	int s;
+
+	for (s = 0; s < 16; s++) {
+		if (nv04->nv03_slot[s] == (int)v)
+			return s;
+	}
+	do
+		s = nv04->nv03_next++ & 15;
+	while (busy & 1 << s);
+	nv04->nv03_slot[s] = -1;
+	return s | 0x100;
+}
+
+/* one triangle of TNL vertices v[0..2] */
+static void
+nv03_triangle(struct gl_context *ctx, const GLuint *v)
+{
 	struct nv04_context *nv04 = to_nv04_context(ctx);
 	struct nouveau_pushbuf *push = context_push(ctx);
+	GLuint count = TNL_CONTEXT(ctx)->vb.Count;
 	const uint32_t *flat = NULL;
+	unsigned busy = 0, last = 2;
+	int s[3], i, n = 0;
+	bool uncached = false;
+	float ds = 0.0f, dt = 0.0f;
 	uint32_t pv;
-	int i;
 
-	if (PUSH_AVAIL(push) < 16 + 2 * n * NV03_D3D_TLVERTEX_SIZE &&
+	if (nv03_culled(ctx, v))
+		return;
+
+	if (PUSH_AVAIL(push) < 32 + 4 * NV03_D3D_TLVERTEX_SIZE &&
 	    !swtnl_restart(ctx, 0, 0))
 		return;
 
-	if (ctx->Light.ShadeModel == GL_FLAT) {
-		pv = ((const uint32_t *)_tnl_get_vertex(ctx, v[n - 1]))[4];
-		flat = &pv;
+	/* REPEAT coordinates are shifted towards 0 per triangle (vendor) */
+	if (nv04->nv03_repeat) {
+		const float *a = (const float *)_tnl_get_vertex(ctx, v[0]);
+		const float *b = (const float *)_tnl_get_vertex(ctx, v[1]);
+		const float *c = (const float *)_tnl_get_vertex(ctx, v[2]);
+
+		ds = floorf(MIN3(a[5], b[5], c[5]));
+		dt = floorf(MIN3(a[6], b[6], c[6]));
 	}
 
+	/* flat shading puts the provoking colour into all three vertices and a
+	 * shift makes the coordinates triangle specific: no slot reuse */
+	if (ctx->Light.ShadeModel == GL_FLAT) {
+		pv = ((const uint32_t *)_tnl_get_vertex(ctx, v[2]))[4];
+		flat = &pv;
+	}
+	if (flat || ds != 0.0f || dt != 0.0f) {
+		uncached = true;
+		nv03_invalidate_slots(nv04);
+	}
+
+	for (i = 0; i < 3; i++) {
+		s[i] = nv03_find_slot(nv04, v[i], busy);
+		busy |= 1 << (s[i] & 15);
+		if (s[i] & 0x100) {
+			n++;
+			last = i;
+		}
+	}
+	if (!n)
+		n = 1;	/* all resident: resend one to draw */
+
+	/* the slot is the word's [3:0], the records go to 0x1000.. as the vendor
+	 * burst (hw verified: records above 0x1080 are dropped) */
 	BEGIN_NV04(push, NV03_D3D(TLVERTEX(0)), n * NV03_D3D_TLVERTEX_SIZE);
-	for (i = 0; i < n; i++)
-		nv03_vertex(ctx, push, v[i], word[i], flat);
+	for (i = 0; i < 3; i++) {
+		int slot = s[i] & 15;
+
+		if (i != last && !(s[i] & 0x100))
+			continue;
+		if (i == last)
+			nv03_vertex(ctx, push, v[i], slot |
+				    (s[(i + 1) % 3] & 15) << 4 |
+				    (s[(i + 2) % 3] & 15) << 8, flat, ds, dt);
+		else
+			nv03_vertex(ctx, push, v[i],
+				    slot | slot << 4 | slot << 8, flat, ds, dt);
+		if (!uncached && v[i] < count)
+			nv04->nv03_slot[slot] = v[i];
+	}
 
 	/* blend second pass: redraw with the override (vendor 0x695932..) */
 	if (nv04->nv03_pass2) {
 		BEGIN_NV04(push, NV03_D3D(CONTROL), 1);
 		PUSH_DATA (push, (nv04->nv03_ctl & 0x0ffff2ff) | nv04->nv03_pass2);
-		BEGIN_NV04(push, NV03_D3D(TLVERTEX(0)), (n - 2) * NV03_D3D_TLVERTEX_SIZE);
-		for (i = 2; i < n; i++)
-			nv03_vertex(ctx, push, v[i], word[i], flat);
+		BEGIN_NV04(push, NV03_D3D(TLVERTEX(0)), NV03_D3D_TLVERTEX_SIZE);
+		nv03_vertex(ctx, push, v[last], (s[last] & 15) |
+			    (s[(last + 1) % 3] & 15) << 4 |
+			    (s[(last + 2) % 3] & 15) << 8, flat, ds, dt);
 		BEGIN_NV04(push, NV03_D3D(CONTROL), 1);
 		PUSH_DATA (push, nv04->nv03_ctl);
 	}
@@ -340,16 +528,18 @@ swtnl_triangle_nv03(struct gl_context *ctx, GLuint v1, GLuint v2, GLuint v3)
 {
 	const GLuint v[3] = { v1, v2, v3 };
 
-	nv03_primitive(ctx, v, 3);
+	nv03_triangle(ctx, v);
 }
 
 static void
 swtnl_quad_nv03(struct gl_context *ctx, GLuint v1, GLuint v2, GLuint v3,
 		GLuint v4)
 {
-	const GLuint v[4] = { v1, v2, v3, v4 };
+	const GLuint a[3] = { v1, v2, v4 }, b[3] = { v2, v3, v4 };
 
-	nv03_primitive(ctx, v, 4);
+	/* split as swrast does, both halves keep the provoking v4 */
+	nv03_triangle(ctx, a);
+	nv03_triangle(ctx, b);
 }
 
 static void

@@ -37,6 +37,11 @@ struct nv04_context {
 	struct nouveau_object *zeta;	/* NV03 zeta surface */
 	struct nouveau_object *clip;	/* NV03 clip (scissor) */
 	uint32_t nv03_ctl, nv03_pass2;	/* NV03 control, blend pass 2 */
+	int nv03_slot[16];		/* NV03 vertex slot -> TNL vertex */
+	unsigned nv03_next;
+	int nv03_env;			/* NV03 texture env colour mode */
+	float nv03_texbias;		/* NV03 bilinear texel origin */
+	bool nv03_repeat;		/* NV03 GL_REPEAT coordinate shift */
 	struct nouveau_surface dummy_texture;
 	float viewport[16];
 
