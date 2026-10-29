@@ -223,6 +223,7 @@ with_dri_permedia = dri_drivers.contains('permedia') or dri_drivers.contains('pe
 with_dri_mystique = dri_drivers.contains('mystique')
 with_dri_verite = dri_drivers.contains('verite')
 with_dri_laguna = dri_drivers.contains('laguna')
+with_dri_trident = dri_drivers.contains('trident')
 
 with_dri = dri_drivers.length() != 0
 
