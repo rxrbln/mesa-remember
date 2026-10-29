@@ -104,7 +104,7 @@ lgUpdateTextureState( struct gl_context *ctx )
    struct gl_texture_object *tObj = ctx->Texture.Unit[0]._Current;
    const struct gl_sampler_object *samp = _mesa_get_samplerobj( ctx, 0 );
    lgTextureObjectPtr t;
-   GLuint flags = 0;
+   GLuint flags = 0, variant = LG_TEX_IMAGE;
    GLenum minf, magf;
    GLboolean ok;
 
@@ -113,6 +113,7 @@ lgUpdateTextureState( struct gl_context *ctx )
    lmesa->CurrentTexObj = NULL;
    lmesa->tex_bo = NULL;
    lmesa->tex_lod = GL_FALSE;
+   lmesa->colorkey = GL_FALSE;
 
    if (!ctx->Texture._EnabledCoordUnits) {
       FALLBACK( ctx, LG_FALLBACK_TEXTURE, GL_FALSE );
@@ -124,8 +125,20 @@ lgUpdateTextureState( struct gl_context *ctx )
 	(tObj->Target == GL_TEXTURE_2D || tObj->Target == GL_TEXTURE_RECTANGLE) &&
 	tObj->Image[0][tObj->Attrib.BaseLevel] &&
 	lgTexEnv( ctx->Texture.FixedFuncUnit[0].EnvMode,
-		  tObj->Image[0][tObj->Attrib.BaseLevel], &flags ) &&
-	lgSetupTexture( lmesa, t, samp );
+		  tObj->Image[0][tObj->Attrib.BaseLevel], &flags );
+
+   /* Multiplying blends store 1 - luminance as alpha (the texture colour
+    * must carry the luminance), alpha tests of 0 / 1 alpha the colour key
+    */
+   if (ok && lmesa->mul_blend) {
+      variant = LG_TEX_INVLUM;
+      ok = tObj->Image[0][tObj->Attrib.BaseLevel]->_BaseFormat != GL_ALPHA;
+   } else if (ok && ctx->Color.AlphaEnabled && lmesa->alpha_test_colorkey &&
+	      lgAlphaKey( ctx ) == 1 &&
+	      lgTexAlphaBinary( lmesa, t, lgTexLevels( t, samp ) )) {
+      variant = LG_TEX_COLORKEY;
+   }
+   ok = ok && lgSetupTexture( lmesa, t, samp, variant );
 
    FALLBACK( ctx, LG_FALLBACK_TEXTURE, !ok );
    if (!ok)
@@ -133,6 +146,7 @@ lgUpdateTextureState( struct gl_context *ctx )
 
    lmesa->CurrentTexObj = t;
    lmesa->tex_bo = t->bo;
+   lmesa->colorkey = variant == LG_TEX_COLORKEY;
    lmesa->tex_persp = ctx->Hint.PerspectiveCorrection != GL_FASTEST;
    flags |= LAGUNA_PRIM_TEXTURE;
 

@@ -112,6 +112,15 @@ lg_convert( const lgContextPtr lmesa, const lgVertex *v, struct lg_vtx *o,
    o->sa = v->v.specular[3];
    o->u = lmesa->has_tex ? v->v.s : 0.0f;
    o->v = lmesa->has_tex ? v->v.t : 0.0f;
+
+   /* Multiplying blend: black, alpha 1 - luminance of the fragment colour;
+    * textured the texture carries it (the vertex colour is taken white)
+    */
+   if (lmesa->mul_blend) {
+      o->a = (lmesa->setup.flags & LAGUNA_PRIM_TEXTURE) ? 255 :
+	     255 - ((o->r * 77 + o->g * 151 + o->b * 28) >> 8);
+      o->r = o->g = o->b = 0;
+   }
 }
 
 /*

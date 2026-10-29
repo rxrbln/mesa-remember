@@ -174,16 +174,34 @@ lgBlendSupported( const struct gl_context *ctx )
 	   ctx->Color.Blend[0].DstA == GL_ZERO);
 }
 
+/*
+ * dst * src (GL_ZERO, GL_SRC_COLOR or GL_DST_COLOR, GL_ZERO), as lightmaps
+ * are applied: blending black by alpha 1 - luminance(src) gives
+ * dst * luminance(src), exact for grey sources
+ */
+static GLboolean
+lgMultiplyBlend( const struct gl_context *ctx )
+{
+   const GLenum src = ctx->Color.Blend[0].SrcRGB;
+   const GLenum dst = ctx->Color.Blend[0].DstRGB;
+
+   return ctx->Color.Blend[0].EquationRGB == GL_FUNC_ADD &&
+	  ((src == GL_ZERO && dst == GL_SRC_COLOR) ||
+	   (src == GL_DST_COLOR && dst == GL_ZERO));
+}
+
 static void lgUpdateHwState( struct gl_context *ctx )
 {
    lgContextPtr lmesa = LG_CONTEXT(ctx);
    const GLboolean blend = ctx->Color.BlendEnabled;
+   const GLboolean colorkey = lmesa->colorkey;
    /* Without depth test the engine must neither read nor write Z */
    GLuint render = LAGUNA_RENDER_ZALWAYS | LAGUNA_RENDER_ZWRITE_DISABLE;
    GLuint flags, fog;
    GLboolean dither = ctx->Color.DitherFlag;
    GLubyte c[3];
 
+   lmesa->mul_blend = blend && lmesa->lightmap_blend && lgMultiplyBlend( ctx );
    flags = lgUpdateTextureState( ctx );
 
    if (ctx->Light.ShadeModel == GL_SMOOTH)
@@ -206,7 +224,10 @@ static void lgUpdateHwState( struct gl_context *ctx )
       render |= LAGUNA_RENDER_FOG;
       flags |= LAGUNA_PRIM_ALPHA;
    }
-   FALLBACK( ctx, LG_FALLBACK_BLEND, blend && !lgBlendSupported( ctx ) );
+   /* The secondary colour would be added before the multiply */
+   FALLBACK( ctx, LG_FALLBACK_BLEND, blend &&
+	     (lmesa->mul_blend ? _mesa_need_secondary_color( ctx ) :
+	      !lgBlendSupported( ctx )) );
    FALLBACK( ctx, LG_FALLBACK_FOG, blend && ctx->Fog.Enabled );
 
    if (_mesa_need_secondary_color( ctx ))
@@ -214,7 +235,8 @@ static void lgUpdateHwState( struct gl_context *ctx )
    if (dither)
       flags |= LAGUNA_PRIM_DITHER;
 
-   FALLBACK( ctx, LG_FALLBACK_ALPHA_TEST, ctx->Color.AlphaEnabled );
+   FALLBACK( ctx, LG_FALLBACK_ALPHA_TEST, ctx->Color.AlphaEnabled &&
+	     !lmesa->colorkey && lgAlphaKey( ctx ) != 0 );
    FALLBACK( ctx, LG_FALLBACK_LOGICOP, ctx->Color.ColorLogicOpEnabled &&
 	     ctx->Color.LogicOp != GL_COPY );
    FALLBACK( ctx, LG_FALLBACK_COLORMASK,
@@ -227,7 +249,7 @@ static void lgUpdateHwState( struct gl_context *ctx )
    fog = (c[0] << 16) | (c[1] << 8) | c[2];
 
    if (render != lmesa->render || fog != lmesa->fog_color ||
-       dither != lmesa->dither) {
+       dither != lmesa->dither || colorkey != lmesa->colorkey) {
       lmesa->render = render;
       lmesa->fog_color = fog;
       lmesa->dither = dither;

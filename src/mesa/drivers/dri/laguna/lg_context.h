@@ -45,6 +45,14 @@
                   DRI_CONF_ENUM(1, "Only video memory") \
                   DRI_CONF_ENUM(2, "Only AGP memory, if available"))
 
+#define DRI_CONF_LIGHTMAP_BLEND(def) \
+   DRI_CONF_OPT_B(lightmap_blend, def, \
+                  "Multiplying blend (lightmaps) as alpha blending of black by 1 - luminance")
+
+#define DRI_CONF_ALPHA_TEST_COLORKEY(def) \
+   DRI_CONF_OPT_B(alpha_test_colorkey, def, \
+                  "Alpha test of textures with 0 / 1 alpha by the texture colour key")
+
 #define DRI_CONF_NO_RAST(def) \
    DRI_CONF_OPT_B(no_rast, def, "Disable 3D acceleration")
 
@@ -65,6 +73,16 @@
 #define LG_UPLOAD_TEXTURE		0x4
 #define LG_UPLOAD_ALL			(LG_UPLOAD_CONTEXT | LG_UPLOAD_STATE | \
 					 LG_UPLOAD_TEXTURE)
+
+/* Stored texture contents: the images, black with alpha 1 - luminance for
+ * multiplying blends, transparent texels in the colour key
+ */
+#define LG_TEX_IMAGE			0
+#define LG_TEX_INVLUM			1
+#define LG_TEX_COLORKEY			2
+
+/* Colour key of LG_TEX_COLORKEY textures, RGB888 */
+#define LG_COLORKEY			0x00ff00ff
 
 /* Texture size codes 16..512 texels */
 #define LG_MIN_TEXTURE_LEVEL		4
@@ -132,6 +150,8 @@ typedef struct lg_texture_object {
    GLuint vram_bytes;		/* of bo counted in vram_tex */
    GLboolean fallback;		/* sampler state not expressible */
    GLboolean dirty;		/* system images changed */
+   GLuint variant;		/* LG_TEX_* of the stored contents */
+   GLuint alpha_state;		/* 0 unknown, 1 alpha only 0 / 1, 2 other */
 } lgTextureObject, *lgTextureObjectPtr;
 
 struct lg_renderbuffer {
@@ -196,6 +216,11 @@ struct lg_context {
    GLfloat tex_lod_bias, tex_min_lod, tex_max_lod;
    GLfloat tex_lod_thresh;	/* lambda above it minifies */
    GLuint tex_min_filter, tex_mag_filter;	/* LAGUNA_TEX_BILINEAR or 0 */
+
+   /* Blend and alpha test mappings, see lg_state.c */
+   GLboolean mul_blend;		/* dst * src as black blended by 1 - L */
+   GLboolean colorkey;		/* alpha test by the texture colour key */
+   GLboolean lightmap_blend, alpha_test_colorkey;	/* driconf */
 
    /* Scissor rectangle in buffer rows top to bottom, x0 <= x < x1 */
    GLint clip_x0, clip_x1, clip_y0, clip_y1;

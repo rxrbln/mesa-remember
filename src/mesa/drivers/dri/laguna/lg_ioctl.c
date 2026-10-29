@@ -113,7 +113,7 @@ lgEmitHwState( lgContextPtr lmesa, unsigned ndw )
       bos[nr_bos++] = lmesa->tex_bo;
 
    extra = (1 + sizeof(struct drm_laguna_pkt_context) / 4) +
-	   (1 + 2 * (3 + 8)) +
+	   (1 + 2 * (4 + 8)) +
 	   (1 + sizeof(struct drm_laguna_pkt_texture) / 4) + 1;
 
    if (!lgReserveBatch( lmesa, bos, nr_bos, extra + ndw )) {
@@ -156,7 +156,7 @@ lgEmitHwState( lgContextPtr lmesa, unsigned ndw )
    }
 
    if (lmesa->dirty & LG_UPLOAD_STATE) {
-      GLuint n = lmesa->dither ? 3 + 8 : 3, *p, i;
+      GLuint n = lmesa->dither ? 4 + 8 : 4, *p, i;
 
       p = lg_cmdbuf_packet( &lmesa->cmdbuf, LAGUNA_PKT_STATE, 2 * n );
       if (!p)
@@ -165,9 +165,11 @@ lgEmitHwState( lgContextPtr lmesa, unsigned ndw )
       *p++ = lmesa->render;
       *p++ = LAGUNA_REG_FOG_COLOR;
       *p++ = lmesa->fog_color;
-      /* No colour key compare */
+      /* Alpha tests by the colour key: all four compares, low = high */
       *p++ = LAGUNA_REG_COLORKEY_LOW;
-      *p++ = 0;
+      *p++ = lmesa->colorkey ? 0x0f000000 | LG_COLORKEY : 0;
+      *p++ = LAGUNA_REG_COLORKEY_HIGH;
+      *p++ = lmesa->colorkey ? LG_COLORKEY : 0;
       if (lmesa->dither) {
 	 for (i = 0; i < 8; i++) {
 	    *p++ = LAGUNA_REG_DITHER + 4 * i;

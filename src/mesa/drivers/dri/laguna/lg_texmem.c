@@ -11,6 +11,8 @@
 
 #include "main/glheader.h"
 #include "main/formats.h"
+#include "main/format_unpack.h"
+#include "main/glformats.h"
 #include "main/macros.h"
 #include "main/mtypes.h"
 #include "util/u_atomic.h"
@@ -52,15 +54,63 @@ lgRGBMask( mesa_format format )
    }
 }
 
+/* Stored format of a texture variant (LG_TEX_*) */
+static mesa_format
+lgStoredFormat( const lgContextPtr lmesa, mesa_format format, GLuint variant )
+{
+   switch (variant) {
+   case LG_TEX_INVLUM:
+      return lmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_FORCE_16 ?
+	     MESA_FORMAT_B4G4R4A4_UNORM : MESA_FORMAT_B8G8R8A8_UNORM;
+   case LG_TEX_COLORKEY:
+      /* The 4444 key is not expanded like the others by the vendor */
+      return format == MESA_FORMAT_B8G8R8A8_UNORM ? format :
+	     MESA_FORMAT_B5G5R5A1_UNORM;
+   default:
+      return format;
+   }
+}
+
+/*
+ * One texel of a converted variant: black with alpha 1 - luminance, or the
+ * colour key for transparent texels (opaque ones moved off the key)
+ */
+static GLuint
+lgVariantTexel( GLuint variant, mesa_format format, const GLubyte c[4] )
+{
+   const GLboolean argb32 = format == MESA_FORMAT_B8G8R8A8_UNORM;
+   GLuint r = c[0], g = c[1], b = c[2];
+
+   if (variant == LG_TEX_INVLUM) {
+      const GLuint a = 255 - ((r * 77 + g * 151 + b * 28) >> 8);
+
+      return argb32 ? a << 24 : (a >> 4) << 12;
+   }
+
+   if (!c[3]) {
+      r = 0xff;
+      g = 0;
+      b = 0xff;
+   } else if (r >> 3 == 31 && g >> 3 == 0 && b >> 3 == 31 &&
+	      (!argb32 || (r == 0xff && g == 0 && b == 0xff))) {
+      g = 8;
+   }
+   if (argb32)
+      return ((GLuint) c[3] << 24) | (r << 16) | (g << 8) | b;
+   return (c[3] ? 0x8000 : 0) | ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+}
+
 /**
  * Copy a level image into its stored rectangle.  Power of two images
  * smaller than 16 texels are replicated per texel, other images are padded
- * with the repeated image or the edge texels.
+ * with the repeated image or the edge texels.  Variants other than the
+ * image are converted from RGBA into the stored format.
  */
 static GLboolean
 lgUploadLevel( lgContextPtr lmesa, struct gl_texture_image *texImage,
 	       GLubyte *dst, GLuint pitch, const struct lg_tex_level *l,
-	       GLboolean repeat_s, GLboolean repeat_t )
+	       GLboolean repeat_s, GLboolean repeat_t, GLuint variant,
+	       mesa_format stored )
 {
    struct gl_context *ctx = &lmesa->glCtx;
    const GLuint w = texImage->Width, h = texImage->Height;
@@ -72,21 +122,28 @@ lgUploadLevel( lgContextPtr lmesa, struct gl_texture_image *texImage,
    /* GL_ALPHA is stored white: MODULATE then keeps the fragment colour */
    const GLuint white = texImage->_BaseFormat == GL_ALPHA ?
 			lgRGBMask( texImage->TexFormat ) : 0;
+   const GLuint sbytes = _mesa_get_format_bytes( texImage->TexFormat );
    GLuint bytes, elem, x, y, sy, staged = ~0u;
-   GLubyte *src, *row, *buf;
+   GLubyte *src, *row, *buf, (*rgba)[4] = NULL;
    GLint srcStride;
 
-   bytes = _mesa_get_format_bytes( texImage->TexFormat );
-   elem = lg_format_elem_size( texImage->TexFormat );
+   bytes = _mesa_get_format_bytes( stored );
+   elem = variant == LG_TEX_IMAGE ? lg_format_elem_size( stored ) : bytes;
 
    buf = malloc( sw * bytes );
-   if (!buf)
+   if (variant != LG_TEX_IMAGE)
+      rgba = malloc( w * sizeof(*rgba) );
+   if (!buf || (variant != LG_TEX_IMAGE && !rgba)) {
+      free( buf );
+      free( rgba );
       return GL_FALSE;
+   }
 
    ctx->Driver.MapTextureImage( ctx, texImage, 0, 0, 0, w, h,
 				GL_MAP_READ_BIT, &src, &srcStride );
    if (!src) {
       free( buf );
+      free( rgba );
       return GL_FALSE;
    }
 
@@ -97,6 +154,8 @@ lgUploadLevel( lgContextPtr lmesa, struct gl_texture_image *texImage,
 	 sy = repeat_t ? y % h : MIN2( y, h - 1 );
       if (sy != staged) {
 	 row = src + sy * srcStride;
+	 if (rgba)
+	    _mesa_unpack_ubyte_rgba_row( texImage->TexFormat, w, row, rgba );
 	 for ( x = 0 ; x < sw ; x++ ) {
 	    GLuint sx;
 
@@ -104,7 +163,16 @@ lgUploadLevel( lgContextPtr lmesa, struct gl_texture_image *texImage,
 	       sx = x * w / sw;
 	    else
 	       sx = repeat_s ? x % w : MIN2( x, w - 1 );
-	    memcpy( buf + x * bytes, row + sx * bytes, bytes );
+	    if (rgba) {
+	       const GLuint v = lgVariantTexel( variant, stored, rgba[sx] );
+
+	       if (bytes == 4)
+		  ((GLuint *) buf)[x] = v;
+	       else
+		  ((GLushort *) buf)[x] = v;
+	       continue;
+	    }
+	    memcpy( buf + x * bytes, row + sx * sbytes, bytes );
 	    if (white && bytes == 4)
 	       ((GLuint *) buf)[x] |= white;
 	    else if (white)
@@ -117,7 +185,60 @@ lgUploadLevel( lgContextPtr lmesa, struct gl_texture_image *texImage,
 
    ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
    free( buf );
+   free( rgba );
    return GL_TRUE;
+}
+
+/* Levels the minification filter samples */
+GLuint
+lgTexLevels( const lgTextureObjectPtr t, const struct gl_sampler_object *samp )
+{
+   return lgMipmapFilter( samp->Attrib.MinFilter ) ?
+	  MAX2( t->base._MaxLevel - t->base.Attrib.BaseLevel, 0 ) + 1 : 1;
+}
+
+/* Every sampled texel has alpha 0 or 1 (cached until an image changes) */
+GLboolean
+lgTexAlphaBinary( lgContextPtr lmesa, lgTextureObjectPtr t, GLuint nr )
+{
+   struct gl_context *ctx = &lmesa->glCtx;
+   const GLint first = t->base.Attrib.BaseLevel;
+   GLubyte (*rgba)[4] = NULL;
+   GLuint i, x, y, state = 1;
+
+   if (t->alpha_state)
+      return t->alpha_state == 1;
+
+   for (i = 0; i < nr && state == 1; i++) {
+      struct gl_texture_image *img = t->base.Image[0][first + i];
+      GLubyte *src;
+      GLint stride;
+
+      if (!img || !img->Width || !img->Height)
+	 return GL_FALSE;
+      if (!_mesa_base_format_has_channel( img->_BaseFormat,
+					  GL_TEXTURE_ALPHA_TYPE ))
+	 continue;
+      rgba = realloc( rgba, img->Width * sizeof(*rgba) );
+      if (!rgba)
+	 return GL_FALSE;
+      ctx->Driver.MapTextureImage( ctx, img, 0, 0, 0, img->Width,
+				   img->Height, GL_MAP_READ_BIT, &src,
+				   &stride );
+      if (!src)
+	 break;
+      for (y = 0; y < img->Height && state == 1; y++) {
+	 _mesa_unpack_ubyte_rgba_row( img->TexFormat, img->Width,
+				      src + y * stride, rgba );
+	 for (x = 0; x < img->Width; x++)
+	    if (rgba[x][3] && rgba[x][3] != 0xff)
+	       state = 2;
+      }
+      ctx->Driver.UnmapTextureImage( ctx, img, 0 );
+   }
+   free( rgba );
+   t->alpha_state = state;
+   return state == 1;
 }
 
 GLuint
@@ -270,7 +391,7 @@ lgTexVramSize( GLuint size, GLuint pitch )
  */
 GLboolean
 lgSetupTexture( lgContextPtr lmesa, lgTextureObjectPtr t,
-		const struct gl_sampler_object *samp )
+		const struct gl_sampler_object *samp, GLuint variant )
 {
    struct gl_texture_object *tObj = &t->base;
    lgScreenPrivate *screen = lmesa->lgScreen;
@@ -280,27 +401,32 @@ lgSetupTexture( lgContextPtr lmesa, lgTextureObjectPtr t,
    const GLboolean gtt_ok = screen->gtt_size &&
       lmesa->texture_heaps != DRI_CONF_TEXTURE_HEAPS_CARD;
    GLuint bytes, fmt, nr, i, linear = 0, row_pitch;
+   mesa_format stored;
    GLboolean gtt, renew;
    GLubyte *map;
 
    if (!img || !pitch)
       return GL_FALSE;
 
-   fmt = lgTexFormatBits( img->TexFormat );
+   stored = lgStoredFormat( lmesa, img->TexFormat, variant );
+   fmt = lgTexFormatBits( stored );
    if (fmt == ~0u)
       return GL_FALSE;
+   if (t->variant != variant) {
+      t->variant = variant;
+      t->dirty = GL_TRUE;
+   }
 
    lgSetTexSampler( t, samp );
    if (t->fallback)
       return GL_FALSE;
 
    /* Mesa only binds textures complete for the filter */
-   nr = lgMipmapFilter( samp->Attrib.MinFilter ) ?
-	MAX2( tObj->_MaxLevel - first, 0 ) + 1 : 1;
+   nr = lgTexLevels( t, samp );
    if (!lgAllocLevels( t, nr ))
       return GL_FALSE;
 
-   bytes = _mesa_get_format_bytes( img->TexFormat );
+   bytes = _mesa_get_format_bytes( stored );
    for (i = 0; i < nr; i++) {
       const struct gl_texture_image *li = tObj->Image[0][first + i];
 
@@ -385,7 +511,8 @@ lgSetupTexture( lgContextPtr lmesa, lgTextureObjectPtr t,
 
       row_pitch = gtt ? (16u << l->wcode) * bytes : pitch;
       if (!lgUploadLevel( lmesa, tObj->Image[0][first + i], map + l->offset,
-			  row_pitch, l, t->repeat_s, t->repeat_t ))
+			  row_pitch, l, t->repeat_s, t->repeat_t, variant,
+			  stored ))
 	 return GL_FALSE;
    }
    t->validLevels = nr;

@@ -53,6 +53,8 @@
 static const driOptionDescription lg_driconf[] = {
     DRI_CONF_SECTION_QUALITY
         DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
+        DRI_CONF_LIGHTMAP_BLEND(true)
+        DRI_CONF_ALPHA_TEST_COLORKEY(true)
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_PERFORMANCE
         DRI_CONF_TEXTURE_HEAPS(DRI_CONF_TEXTURE_HEAPS_ALL)
@@ -374,6 +376,10 @@ lgCreateContext( gl_api api,
 
    lmesa->texture_heaps = driQueryOptioni( &lmesa->optionCache,
 					   "texture_heaps" );
+   lmesa->lightmap_blend = driQueryOptionb( &lmesa->optionCache,
+					    "lightmap_blend" );
+   lmesa->alpha_test_colorkey = driQueryOptionb( &lmesa->optionCache,
+						 "alpha_test_colorkey" );
    lmesa->texture_depth = driQueryOptioni( &lmesa->optionCache,
 					   "texture_depth" );
    if (lmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_FB)

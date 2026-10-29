@@ -181,6 +181,7 @@ lgMapTextureImage( struct gl_context *ctx, struct gl_texture_image *texImage,
 {
    if (mode & GL_MAP_WRITE_BIT) {
       lg_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+      lg_tex_obj(texImage->TexObject)->alpha_state = 0;
       LG_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
    }
 
@@ -192,6 +193,7 @@ lgAllocTextureImageBuffer( struct gl_context *ctx,
                             struct gl_texture_image *texImage )
 {
    lg_tex_obj(texImage->TexObject)->dirty = GL_TRUE;
+   lg_tex_obj(texImage->TexObject)->alpha_state = 0;
    LG_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
 
    return _swrast_alloc_texture_image_buffer( ctx, texImage );
