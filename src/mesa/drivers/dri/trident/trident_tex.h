@@ -6,5 +6,6 @@
 #include "main/mtypes.h"
 
 extern void tridentInitTextureFuncs(struct dd_function_table *functions);
+extern GLboolean trident_update_texture(struct gl_context *ctx, GLuint unit);
 
 #endif

@@ -105,9 +105,11 @@ struct trident_texture_object {
 	struct gl_texture_object base;
 	struct trident_bo *bo;
 	GLuint totalSize;
+	GLuint pitch;			/* bytes per row in the VRAM copy	*/
 	GLboolean dirty;
 	GLint widthLog2, heightLog2;
 	GLint textureFormat;
+	struct tr_texture hwdesc;	/* built for tr_3d_tex (trident_tex.c)	*/
 };
 
 static inline struct trident_renderbuffer *

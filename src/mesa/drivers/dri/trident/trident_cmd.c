@@ -115,17 +115,17 @@ void tr_3d_tex(struct tr_cmd *c, const struct tr_texture *t)
  *   0x21C8 colour        specular when textured, diffuse on the no-texture
  *                        short path (§1.2 0xB00CD4B9: untextured emits only
  *                        0x21C8 then 0x21D4)
- *   0x21CC texture coordinate, 16.16   when textured
+ *   0x21CC (V<<16)|U two 16-bit texcoords   when textured
  *   0x21D0 W/RHW         when perspective
  *   0x21D4 (Y<<16)|X     always
  *
- * 0x21CC: RESOLVED by disassembly of the vendor writer (fn 0xB00CD3BB) - it is
- * written ONLY when a texture is bound, as word[v+0x1C]|([v+0x20]<<16), i.e. a
- * single 16.16 coordinate (int<<16|frac); diffuse colour is always 0x21C8
- * ([v+0x14], the sole colour write on the untextured short path).  So 0x21CC
- * is a texcoord, not diffuse (the earlier [O]).  The second-coordinate feed is
- * still unmapped and texturing is swrast-gated in the Mesa driver, so only the
- * primary coord is emitted here.
+ * 0x21CC carries BOTH texture coordinates: the vendor writer (fn 0xB00CD3BB)
+ * packs word[v+0x1C] | ([v+0x20]<<16) from two separate float interpolants the
+ * setup produces at v+0x18 and v+0x1C, and the chip has both WRAPU (id5) and
+ * WRAPV (id6) states - so it takes two coords, and 0x21CC is where u (low) and
+ * v (high) go.  Diffuse colour is always 0x21C8 ([v+0x14], the only colour
+ * write on the untextured short path).  The per-coord 16-bit fixed-point scale
+ * is the on-card tune (here: the low 16 of each 16.16 texcoord).
  * 0x21C0 = ([0xB0107818] & ~0xC00) | 0x300 (verified): the forced 0x300 is
  * emitted; the slope-ordering class the classifier ORs into that global
  * (§1.4) is a HW-setup refinement left for an on-card trace.
@@ -148,7 +148,8 @@ void tr_3d_triangle(struct tr_cmd *c, const struct tr_vertex v[3],
 		}
 		if (zenable)
 			tr_emit(c, TGE_V_Z, (uint32_t)v[i].z);
-		tr_emit(c, TGE_V_UV, (uint32_t)v[i].u);	/* one 16.16 texcoord */
+		tr_emit(c, TGE_V_UV,	/* (V<<16)|U, low 16 of each 16.16 */
+			((uint32_t)(v[i].v & 0xffff) << 16) | (v[i].u & 0xffff));
 		if (perspective)
 			tr_emit(c, TGE_V_W, (uint32_t)v[i].w);
 		tr_emit(c, TGE_V_XY, xy);

@@ -27,6 +27,7 @@
 #include "trident_tris.h"
 #include "trident_vb.h"
 #include "trident_state.h"
+#include "trident_tex.h"
 
 /* GE primitive classes (reduced) */
 #define TRIDENT_PRIM_POINTS	0
@@ -557,13 +558,37 @@ static void tridentRenderStart(struct gl_context *ctx)
 {
 	tridentContextPtr tmesa = TRIDENT_CONTEXT(ctx);
 	TNLcontext *tnl = TNL_CONTEXT(ctx);
+	GLboolean tex = ctx->Texture._EnabledCoordUnits != 0;
+	GLboolean tex_ok = GL_FALSE;
 
 	if (!tridentSetVertexFormat(ctx)) {
 		FALLBACK(tmesa, TRIDENT_FALLBACK_TEXTURE, GL_TRUE);
 		tnl->Driver.Render.Start(ctx);
 		return;
 	}
+
+	/* HW texture: single unit 0, supported format -> bind; else swrast */
+	if (tex)
+		tex_ok = !(ctx->Texture._EnabledCoordUnits & ~1u) &&
+			 trident_update_texture(ctx, 0);
+	FALLBACK(tmesa, TRIDENT_FALLBACK_TEXTURE, tex && !tex_ok);
+	if (tmesa->Fallback) {
+		tnl->Driver.Render.Start(ctx);
+		return;
+	}
+
 	tridentEmitRenderTarget(tmesa);
+	if (tex_ok) {
+		struct trident_texture_object *tObj =
+			trident_tex_obj(ctx->Texture.Unit[0]._Current);
+		uint32_t buf[8 * 2];
+		struct tr_cmd tc;
+
+		tr_begin(&tc, buf, 8);
+		tr_3d_tex(&tc, &tObj->hwdesc);
+		trident_cmdbuf_add_bo(&tmesa->cmdbuf, tObj->bo);
+		trident_cmdbuf_append(&tmesa->cmdbuf, &tc);
+	}
 }
 
 static void tridentRenderFinish(struct gl_context *ctx)

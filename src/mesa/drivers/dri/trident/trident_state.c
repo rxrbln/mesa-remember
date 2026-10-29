@@ -126,9 +126,8 @@ void tridentDDUpdateHWState(struct gl_context *ctx)
 	tridentContextPtr tmesa = TRIDENT_CONTEXT(ctx);
 
 	/* hardware limits -> swrast where needed (documented, not silent) */
-	/* HW texture (0x2340 block) is a later milestone; texture -> swrast */
-	FALLBACK(tmesa, TRIDENT_FALLBACK_TEXTURE,
-		 ctx->Texture._EnabledCoordUnits != 0);
+	/* texture HW path is decided per-render in tridentRenderStart (bind +
+	 * supported-format check), so no blanket texture fallback here */
 	FALLBACK(tmesa, TRIDENT_FALLBACK_DEPTH, ctx->Depth.Test);
 	FALLBACK(tmesa, TRIDENT_FALLBACK_BLEND, ctx->Color.BlendEnabled & 0x1);
 	FALLBACK(tmesa, TRIDENT_FALLBACK_STENCIL, ctx->Stencil.Enabled);
