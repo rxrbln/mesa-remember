@@ -38,8 +38,14 @@ struct dri_depthsort_item {
    unsigned n;			/* 1 point, 2 line, 3 or 4 convex polygon */
 };
 
-/* Writes the drawing order of the n items; false if it is not resolved */
-bool dri_depthsort(const struct dri_depthsort_item *it, unsigned n, bool greater,
-                   uint32_t *order);
+#define DRI_DEPTHSORT_GREATER	0x1	/* GREATER/GEQUAL: larger z is nearer */
+#define DRI_DEPTHSORT_STRICT	0x2	/* LESS/GREATER: equal depth keeps the earlier */
+
+/*
+ * Writes the drawing order of the n items; false if it is not resolved.
+ * Items with non-finite coordinates leave the submission order.
+ */
+bool dri_depthsort(const struct dri_depthsort_item *it, unsigned n,
+                   unsigned flags, uint32_t *order);
 
 #endif

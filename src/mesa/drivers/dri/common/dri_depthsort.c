@@ -23,8 +23,8 @@
  */
 /**
  * \file dri_depthsort.c
- * Painter's order for hardware without a depth buffer (shared by the nv1
- * and trident drivers; design in docs/nv1/MESA-NOTES.md §14K.5): centroid
+ * Painter's order for hardware without a depth buffer (nv1; design in
+ * docs/nv1/MESA-NOTES.md §14K.5): centroid
  * depth order, refined by the exact depth relation of every pair of
  * primitives that overlap on screen.
  * Pairs are found through a grid of screen tiles, related by their depth
@@ -60,6 +60,7 @@ struct ctx {
    const struct dri_depthsort_item *it;
    struct sinfo *si;
    float sign;
+   bool strict;
    struct edge *e;
    size_t ne, maxe;
    bool conflict;
@@ -254,8 +255,9 @@ relate(struct ctx *c, uint32_t p, uint32_t q)
       return 0;
    }
 
+   /* coplanar: the later on top, the earlier with a strict compare */
    if (mx <= EPS_Z && mn >= -EPS_Z)
-      return p < q ? -1 : 1;	/* coplanar: submission order */
+      return (p < q) != c->strict ? -1 : 1;
    if (mn >= -EPS_Z)
       return -1;
    if (mx <= EPS_Z)
@@ -364,13 +366,27 @@ heap_pop(uint32_t *h, unsigned *n, const uint32_t *rank)
    return top;
 }
 
+static bool
+finite_item(const struct dri_depthsort_item *it)
+{
+   unsigned i;
+
+   if (!it->n || it->n > 4)
+      return false;
+   for (i = 0; i < it->n; i++)
+      if (!isfinite(it->x[i]) || !isfinite(it->y[i]) || !isfinite(it->z[i]))
+         return false;
+   return true;
+}
+
 bool
-dri_depthsort(const struct dri_depthsort_item *it, unsigned n, bool greater,
+dri_depthsort(const struct dri_depthsort_item *it, unsigned n, unsigned flags,
               uint32_t *order)
 {
    struct ctx c = { 0 };
    uint32_t *rank = NULL, *cnt = NULL, *list = NULL, *indeg = NULL;
    uint32_t *eoff = NULL, *eto = NULL, *heap = NULL;
+   uint32_t *tx = NULL, *ty = NULL, *stamp = NULL, *start = NULL;
    float gx0 = 0, gy0 = 0, tile;
    unsigned gw, gh, i, j, k, nh = 0, out = 0;
    size_t total = 0;
@@ -380,9 +396,13 @@ dri_depthsort(const struct dri_depthsort_item *it, unsigned n, bool greater,
       order[i] = i;
    if (n < 2)
       return true;
+   for (i = 0; i < n; i++)
+      if (!finite_item(&it[i]))
+         return false;
 
    c.it = it;
-   c.sign = greater ? -1.0f : 1.0f;
+   c.sign = flags & DRI_DEPTHSORT_GREATER ? -1.0f : 1.0f;
+   c.strict = flags & DRI_DEPTHSORT_STRICT;
    c.si = malloc(n * sizeof(*c.si));
    rank = malloc(n * sizeof(*rank));
    if (!c.si || !rank)
@@ -418,7 +438,11 @@ dri_depthsort(const struct dri_depthsort_item *it, unsigned n, bool greater,
 
    /* bin the bounding boxes: counts, offsets, lists */
    cnt = calloc((size_t) gw * gh + 1, sizeof(*cnt));
-   if (!cnt)
+   tx = malloc(n * sizeof(*tx));
+   ty = malloc(n * sizeof(*ty));
+   stamp = calloc(n, sizeof(*stamp));
+   start = malloc(n * sizeof(*start));
+   if (!cnt || !tx || !ty || !stamp || !start)
       goto fail;
    for (i = 0; i < n; i++) {
       const unsigned tx0 = (unsigned) ((c.si[i].xmin - gx0) / tile);
@@ -426,6 +450,8 @@ dri_depthsort(const struct dri_depthsort_item *it, unsigned n, bool greater,
       const unsigned ty0 = (unsigned) ((c.si[i].ymin - gy0) / tile);
       const unsigned ty1 = (unsigned) ((c.si[i].ymax - gy0) / tile);
 
+      tx[i] = tx0;
+      ty[i] = ty0;
       for (j = ty0; j <= ty1; j++)
          for (k = tx0; k <= tx1; k++)
             cnt[j * gw + k + 1]++;
@@ -451,22 +477,37 @@ dri_depthsort(const struct dri_depthsort_item *it, unsigned n, bool greater,
          }
    }
 
-   /* each overlapping pair once: in the tile of its overlap's corner */
+   /*
+    * Each overlapping pair once: in the tile of its overlap's corner, the
+    * start column of one and the start row of one of them.  Only items
+    * starting in the tile's row or column are paired with the others.
+    */
    for (j = 0; j < gh; j++) {
       for (k = 0; k < gw; k++) {
          const unsigned t = j * gw + k;
+         unsigned ns = 0, s;
 
-         for (i = cnt[t]; i < cnt[t + 1]; i++) {
+         for (i = cnt[t]; i < cnt[t + 1]; i++)
+            if (tx[list[i]] == k || ty[list[i]] == j) {
+               stamp[list[i]] = t + 1;
+               start[ns++] = list[i];
+            }
+
+         for (s = 0; s < ns; s++) {
             unsigned m;
 
-            for (m = i + 1; m < cnt[t + 1]; m++) {
-               const uint32_t p = list[i], q = list[m];
+            for (m = cnt[t]; m < cnt[t + 1]; m++) {
+               const uint32_t p = start[s], q = list[m];
                const struct sinfo *a = &c.si[p], *b = &c.si[q];
                const float ox = fmaxf(a->xmin, b->xmin);
                const float oy = fmaxf(a->ymin, b->ymin);
                int r;
 
-               if (ox >= fminf(a->xmax, b->xmax) || oy >= fminf(a->ymax, b->ymax))
+               /* a pair of two starting items is seen from the lower id */
+               if (p == q || (stamp[q] == t + 1 && q < p))
+                  continue;
+               /* lines and points have zero width or height boxes */
+               if (ox > fminf(a->xmax, b->xmax) || oy > fminf(a->ymax, b->ymax))
                   continue;
                if ((unsigned) ((ox - gx0) / tile) != k ||
                    (unsigned) ((oy - gy0) / tile) != j)
@@ -551,6 +592,10 @@ dri_depthsort(const struct dri_depthsort_item *it, unsigned n, bool greater,
    free(eoff);
    free(eto);
    free(heap);
+   free(tx);
+   free(ty);
+   free(stamp);
+   free(start);
    free(c.e);
    return resolved;
 
@@ -566,6 +611,10 @@ fail:
    free(eoff);
    free(eto);
    free(heap);
+   free(tx);
+   free(ty);
+   free(stamp);
+   free(start);
    free(c.e);
    return false;
 }
