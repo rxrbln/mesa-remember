@@ -1,0 +1,97 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Trident 3DImage 9750/9850 graphics-engine command emission.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * Builds the {reg, value} record stream the trident DRM driver's SUBMIT ioctl
+ * replays to the MMIO command FIFO (BAR1 + 0x2100..0x237x).  Dependency-free so
+ * it is shared by the Mesa DRI driver, the DDX, and tools/trident-test.c.
+ * Register semantics are from docs/trident-3d/ (2D-NOTES, 3D-NOTES).
+ */
+#ifndef TRIDENT_CMD_H
+#define TRIDENT_CMD_H
+
+#include <stdint.h>
+
+/* graphics-engine registers (BAR1 offsets) */
+#define TGE_SRC1	0x2100
+#define TGE_SRC2	0x2104
+#define TGE_DST1	0x2108
+#define TGE_DST2	0x210C
+#define TGE_TEXFILTER	0x2110
+#define TGE_CMD		0x2120
+#define TGE_MODE	0x2124
+#define TGE_TEXCTRL	0x2128
+#define TGE_COLOR_FG	0x2144
+#define TGE_COLOR_BG	0x2148
+#define TGE_P2		0x2150
+#define TGE_P3		0x2154
+#define TGE_SRC_BASE	0x216C
+#define TGE_DST_BASE	0x217C
+#define TGE_V_MODE	0x21C0
+#define TGE_V_P0	0x21C4
+#define TGE_V_P1	0x21C8
+#define TGE_V_UV	0x21CC
+#define TGE_V_W		0x21D0
+#define TGE_V_XY	0x21D4
+#define TGE_TEX_SETUP	0x2340
+#define TGE_TEX_STRIDE8	0x2344
+#define TGE_TEX_ADDR	0x2348
+#define TGE_TEX_DIMS	0x234C
+#define TGE_TEX_DESC	0x2350
+#define TGE_TEX_PITCH8	0x2354
+#define TGE_TEX_START	0x2368
+
+/* 0x2120 opcodes / 0x2124 fire bits */
+#define TGE_OP_DSTBPP(b)	(0x40000000u | (b))	/* 0=8 1=16 2=24/32 */
+#define TGE_OP_FILL		0x60000000u
+#define TGE_OP_END		0x70000000u
+#define TGE_OP_STATE		0x80000000u
+#define TGE_OP_ROP(r)		(0x90000000u | (r))
+#define TGE_OP_BLIT		0xB0000000u
+#define TGE_FIRE		0x80400000u
+#define TGE_FIRE_SOLID		0x00000200u
+#define TGE_FIRE_BLIT		0x00000400u
+#define TGE_FIRE_REVERSE	0x00000004u
+#define TGE_FIRE_PRIM		0x80400400u	/* RenderPrimitive base	*/
+#define TGE_ROP_SRCCOPY		0xCC
+#define TGE_ROP_PATCOPY		0xF0
+
+/* record buffer the SUBMIT ioctl consumes: array of (reg,val) u32 pairs */
+struct tr_cmd {
+	uint32_t *recs;		/* caller buffer: 2*max u32		*/
+	unsigned n;		/* records emitted			*/
+	unsigned max;
+};
+
+struct tr_vertex {
+	int32_t x, y;		/* 16.16 screen coords			*/
+	uint32_t argb;		/* packed diffuse colour		*/
+	int32_t u, v;		/* 16.16 texcoords (if textured)	*/
+	int32_t w;		/* 16.16 1/w (if perspective)		*/
+};
+
+static inline void tr_begin(struct tr_cmd *c, uint32_t *buf, unsigned max)
+{
+	c->recs = buf; c->n = 0; c->max = max;
+}
+
+static inline void tr_emit(struct tr_cmd *c, uint32_t reg, uint32_t val)
+{
+	if (c->n < c->max) { c->recs[c->n*2] = reg; c->recs[c->n*2+1] = val; c->n++; }
+}
+
+/* 2D (docs/trident-3d/2D-NOTES.md) */
+void tr_2d_setup(struct tr_cmd *c, uint32_t dst_base, uint32_t pitch, int bpp_sel);
+void tr_2d_fill(struct tr_cmd *c, uint32_t color, int x, int y, int w, int h,
+		uint8_t rop);
+void tr_2d_copy(struct tr_cmd *c, uint32_t src_base, uint32_t dst_base,
+		int sx, int sy, int dx, int dy, int w, int h, uint8_t rop);
+
+/* 3D (docs/trident-3d/3D-NOTES.md) - rasterizer only; caller does T&L */
+void tr_3d_target(struct tr_cmd *c, uint32_t rt_base, int bpp_sel);
+void tr_3d_triangle(struct tr_cmd *c, const struct tr_vertex v[3],
+		    int textured, int perspective);
+
+#endif /* TRIDENT_CMD_H */
