@@ -35,7 +35,7 @@
 #define TGE_V_Z		0x21C4	/* Z/depth interpolant		(ZENABLE)	*/
 #define TGE_V_CSPEC	0x21C8	/* colour: specular when textured, diffuse on	*/
 				/* the no-texture short path			*/
-#define TGE_V_UV	0x21CC	/* texcoord/colour interp 16.16	(textured)	*/
+#define TGE_V_UV	0x21CC	/* texture coord 16.16 (int<<16|frac)(textured)	*/
 #define TGE_V_W		0x21D0	/* W/RHW			(PERSPECTIVE)	*/
 #define TGE_V_XY	0x21D4	/* (Y<<16)|X screen pos 16.16	(always)	*/
 #define TGE_TEX_SETUP	0x2340

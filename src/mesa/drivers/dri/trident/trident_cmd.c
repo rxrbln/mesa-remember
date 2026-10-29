@@ -75,13 +75,20 @@ void tr_3d_target(struct tr_cmd *c, uint32_t rt_base, int bpp_sel)
  *   0x21C8 colour        specular when textured, diffuse on the no-texture
  *                        short path (§1.2 0xB00CD4B9: untextured emits only
  *                        0x21C8 then 0x21D4)
- *   0x21CC texcoord/colour interp 16.16   when textured (always-on in the
- *                        textured path; the exact diffuse-vs-u/v split is the
- *                        one [O] item - the vendor repacks it through FPU math)
+ *   0x21CC texture coordinate, 16.16   when textured
  *   0x21D0 W/RHW         when perspective
  *   0x21D4 (Y<<16)|X     always
- * 0x21C0 carries the verified forced bits 0x300; the slope-ordering class the
- * vendor ORs in (§1.4) is a HW-setup refinement left for an on-card trace.
+ *
+ * 0x21CC: RESOLVED by disassembly of the vendor writer (fn 0xB00CD3BB) - it is
+ * written ONLY when a texture is bound, as word[v+0x1C]|([v+0x20]<<16), i.e. a
+ * single 16.16 coordinate (int<<16|frac); diffuse colour is always 0x21C8
+ * ([v+0x14], the sole colour write on the untextured short path).  So 0x21CC
+ * is a texcoord, not diffuse (the earlier [O]).  The second-coordinate feed is
+ * still unmapped and texturing is swrast-gated in the Mesa driver, so only the
+ * primary coord is emitted here.
+ * 0x21C0 = ([0xB0107818] & ~0xC00) | 0x300 (verified): the forced 0x300 is
+ * emitted; the slope-ordering class the classifier ORs into that global
+ * (§1.4) is a HW-setup refinement left for an on-card trace.
  */
 void tr_3d_triangle(struct tr_cmd *c, const struct tr_vertex v[3],
 		    int textured, int perspective, int zenable)
@@ -101,8 +108,7 @@ void tr_3d_triangle(struct tr_cmd *c, const struct tr_vertex v[3],
 		}
 		if (zenable)
 			tr_emit(c, TGE_V_Z, (uint32_t)v[i].z);
-		tr_emit(c, TGE_V_UV,
-			((uint32_t)(v[i].v & 0xffff) << 16) | (v[i].u & 0xffff));
+		tr_emit(c, TGE_V_UV, (uint32_t)v[i].u);	/* one 16.16 texcoord */
 		if (perspective)
 			tr_emit(c, TGE_V_W, (uint32_t)v[i].w);
 		tr_emit(c, TGE_V_XY, xy);
