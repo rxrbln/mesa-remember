@@ -580,6 +580,77 @@ swtnl_point_v(struct gl_context *ctx, const float *v)
 	swtnl_emit_quad(ctx, q);
 }
 
+/* vertex at distance d (major axis units) along a..b of length len, the
+ * attributes clamped to the segment, the position extended past its ends */
+static void
+line_point(float *d, const float *a, const float *b, float len, float dist,
+	   int n)
+{
+	float t = dist / len;
+	int k;
+
+	lerp_vertex(d, a, b, CLAMP(t, 0.0f, 1.0f), n);
+	for (k = 0; k < 3; k++)
+		d[k] = a[k] + (b[k] - a[k]) * t;
+}
+
+/* one on-run [d0, d1) of a smooth stippled line, box filtered like the
+ * line's width: alpha ramps over a pixel at both run ends, the full
+ * coverage core and two fringes across; Gouraud alpha interpolates the
+ * corner products of along and across coverage */
+static void
+swtnl_smooth_run(struct gl_context *ctx, const float *a, const float *b,
+		 const float *pv, float len, float d0, float d1)
+{
+	int n = TNL_CONTEXT(ctx)->clipspace.vertex_size / 4;
+	float w = CLAMP(ctx->Line.Width, ctx->Const.MinLineWidthAA,
+			ctx->Const.MaxLineWidthAA) / 2;
+	float dx = b[0] - a[0], dy = b[1] - a[1];
+	float l = sqrtf(dx * dx + dy * dy);
+	float nx = -dy / l, ny = dx / l;
+	float in = MAX2(w - 0.5f, 0.0f), out = w + 0.5f, cin = MIN2(w * 2, 1.0f);
+	float across[4] = { -out, -in, in, out }, cx[4] = { 0, cin, cin, 0 };
+	float along[4], ca[4], peak = MIN2(d1 - d0, 1.0f), mid = (d0 + d1) / 2;
+	float p[4][NV04_VERTEX_DWORDS], q[4][NV04_VERTEX_DWORDS];
+	int i, j, c, na;
+
+	if (d1 - d0 >= 1.0f) {
+		along[0] = d0 - 0.5f; along[1] = d0 + 0.5f;
+		along[2] = d1 - 0.5f; along[3] = d1 + 0.5f;
+		ca[0] = 0; ca[1] = 1; ca[2] = 1; ca[3] = 0;
+		na = 4;
+	} else {
+		along[0] = mid - 0.5f - (d1 - d0) / 2; along[1] = mid;
+		along[2] = mid + 0.5f + (d1 - d0) / 2;
+		ca[0] = 0; ca[1] = peak; ca[2] = 0;
+		na = 3;
+	}
+	for (i = 0; i < na; i++)
+		line_point(p[i], a, b, len, along[i], n);
+
+	for (i = 0; i + 1 < na; i++) {
+		for (j = 0; j < 3; j++) {
+			static const int ci[4][2] = { { 0, 0 }, { 1, 0 },
+						      { 1, 1 }, { 0, 1 } };
+
+			if (across[j] == across[j + 1])
+				continue;
+			for (c = 0; c < 4; c++) {
+				int u = i + ci[c][0], v = j + ci[c][1];
+
+				memcpy(q[c], p[u], n * 4);
+				q[c][0] += nx * across[v];
+				q[c][1] += ny * across[v];
+				if (pv)
+					flat_colors(q[c], pv);
+				if (ca[u] * cx[v] < 1.0f)
+					scale_alpha(q[c], ca[u] * cx[v]);
+			}
+			swtnl_emit_quad(ctx, q);
+		}
+	}
+}
+
 static void
 swtnl_points(struct gl_context *ctx, GLuint first, GLuint last)
 {
@@ -611,6 +682,28 @@ swtnl_line_v(struct gl_context *ctx, const float *a, const float *b,
 		return;
 	if (ctx->Line.SmoothFlag && !ctx->Line.StippleFlag) {
 		swtnl_line_quad(ctx, a, b, pv);
+		return;
+	}
+	if (ctx->Line.SmoothFlag) {
+		/* stipple runs over the continuous distance, box filtered */
+		float d0;
+
+		for (d0 = 0; d0 < len; ) {
+			unsigned bit = (ctx->Line.StipplePattern >>
+					((nv04->stipple / ctx->Line.StippleFactor) & 15)) & 1;
+			float d1 = d0;
+
+			while (d1 < len &&
+			       ((ctx->Line.StipplePattern >>
+				 ((nv04->stipple / ctx->Line.StippleFactor) & 15)) & 1) == bit) {
+				d1 += 1.0f;
+				nv04->stipple++;
+			}
+			if (bit)
+				swtnl_smooth_run(ctx, a, b, pv, len, d0,
+						 MIN2(d1, len));
+			d0 = d1;
+		}
 		return;
 	}
 
