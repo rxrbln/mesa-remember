@@ -195,6 +195,7 @@ struct trident_context {
 	/* setup words of the next triangle or line packet */
 	GLuint vb_kind;			/* TRIDENT_VB_* */
 	GLboolean hw_lines, hw_points;	/* the engine draws them in this state */
+	GLboolean vtx_ok;		/* small triangles may take the vertex setup */
 	GLuint *vb;
 	GLuint vb_used;			/* dwords */
 	GLuint vb_size;			/* dwords */
@@ -208,6 +209,7 @@ struct trident_context {
 #define TRIDENT_VB_TRI		0
 #define TRIDENT_VB_LINES	1
 #define TRIDENT_VB_POINTS	2
+#define TRIDENT_VB_VTX		3	/* small triangles, vertex setup */
 
 /* Queue the pending triangles before the state they were drawn with changes */
 #define FLUSH_BATCH(tmesa)						\

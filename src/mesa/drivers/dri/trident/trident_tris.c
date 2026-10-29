@@ -149,6 +149,21 @@ static void trident_draw_triangle(tridentContextPtr tmesa,
 		return;
 
 	trident_setup_vertices(tmesa, v, 3, sv);
+
+	/* small triangles as the vendor sends them, through the vertex setup */
+	if (tmesa->vtx_ok) {
+		uint32_t w[TR_SETUP_MAX_VTX_WORDS];
+
+		n = tr_setup_vtx(st, sv, w);
+		if (n) {
+			if (tmesa->draw_rb &&
+			    tridentReserveKind(tmesa, TRIDENT_VB_VTX, n)) {
+				memcpy(tmesa->vb + tmesa->vb_used, w, n * 4);
+				tmesa->vb_used += n;
+			}
+			return;
+		}
+	}
 	/* the engine blends this mode with one alpha per triangle */
 	if (tmesa->const_alpha)
 		for (i = 0; i < 3; i++)

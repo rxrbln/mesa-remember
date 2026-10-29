@@ -13,6 +13,8 @@
 
 #include "trident_setup.h"
 
+#define MAX2_U(a, b)	((a) > (b) ? (a) : (b))
+
 #define HDR_FIRST	0x68120000u
 #define HDR_NEXT	0x60100000u
 #define HDR_Z		0x04000000u
@@ -569,4 +571,194 @@ unsigned tr_setup_point(const struct tr_setup_state *st,
 	out[2] = 0;
 	out[3] = 0;
 	return (unsigned)(a - out);
+}
+
+#define VTX_FULL	0x8000u
+#define VTX_Z		0x1000u
+#define VTX_W		0x0800u
+#define VTX_TEX		0x0400u
+#define VTX_COLOR	0x0300u
+#define VTX_TIE_TOP	0x0080u
+#define VTX_TIE_BOTTOM	0x0040u
+#define VTX_LIMIT	0x20		/* pixels between vertices */
+#define VTX_RANGE	0x4000		/* Z and texture word spreads */
+
+static uint32_t f32_bits(float f)
+{
+	uint32_t b;
+
+	memcpy(&b, &f, 4);
+	return b;
+}
+
+static float bits_f32(uint32_t b)
+{
+	float f;
+
+	memcpy(&f, &b, 4);
+	return f;
+}
+
+/* x * 2^frac rounded half to even, modulo 2^32 (the vendor's magic add) */
+static uint32_t vtx_magic(double x, int frac)
+{
+	return (uint32_t)(int64_t)nearbyint(x * (double)(1ll << frac));
+}
+
+/* Float times 2^e through the exponent, zero kept */
+static float vtx_exp_add(float f, int e)
+{
+	const uint32_t b = f32_bits(f);
+
+	return (b & 0x7fffffff) ? bits_f32(b + ((uint32_t)e << 23)) : 0.0f;
+}
+
+/* Window coordinate to 12.4 whole pixels, negative ones 0 */
+static uint32_t vtx_pos(float c)
+{
+	return (f32_bits(c) & 0x80000000) ? 0 : vtx_magic(c, 0) << 4;
+}
+
+static int32_t vtx_spread(const uint32_t a[3])
+{
+	const int32_t d0 = abs((int32_t)(a[1] - a[0]));
+	const int32_t d1 = abs((int32_t)(a[2] - a[1]));
+	const int32_t d2 = abs((int32_t)(a[2] - a[0]));
+
+	return d0 > d1 ? (d0 > d2 ? d0 : d2) : (d1 > d2 ? d1 : d2);
+}
+
+/* Mode word bits 7:0: top, middle, bottom vertex and the shared rows */
+static uint32_t vtx_order(const uint32_t y[3])
+{
+	unsigned t, m, b;
+	uint32_t o;
+
+	if (y[0] < y[1]) {
+		if (y[1] < y[2]) {
+			t = 0; m = 1; b = 2;
+		} else if (y[0] < y[2]) {
+			t = 0; m = 2; b = 1;
+		} else {
+			t = 2; m = 0; b = 1;
+		}
+	} else if (y[1] < y[2]) {
+		if (y[0] < y[2]) {
+			t = 1; m = 0; b = 2;
+		} else {
+			t = 1; m = 2; b = 0;
+		}
+	} else {
+		t = 2; m = 1; b = 0;
+	}
+	o = (t << 4) | (m << 2) | b;
+	if (!((y[t] ^ y[m]) & ~0xfu))
+		o |= VTX_TIE_TOP;
+	if (!((y[m] ^ y[b]) & ~0xfu))
+		o |= VTX_TIE_BOTTOM;
+	return o;
+}
+
+/* Single precision rounding of an exact double, also with x87 excess
+ * precision (the vendor rounds every step to a float) */
+static float to_f32(double x)
+{
+	volatile float f = (float)x;
+
+	return f;
+}
+
+/* Texture coordinates rebased by trunc(min) once one reaches |u| >= 2 */
+static void vtx_rebase(float u[3])
+{
+	double k;
+	unsigned i;
+
+	if (!((f32_bits(u[0]) | f32_bits(u[1]) | f32_bits(u[2])) & 0x40000000))
+		return;
+	k = trunc(fmin(u[0], fmin(u[1], u[2])));
+	for (i = 0; i < 3; i++)
+		u[i] = to_f32((double)u[i] - k);
+}
+
+unsigned tr_setup_vtx(const struct tr_setup_state *st,
+		      const struct tr_setup_vertex v[3], uint32_t *out)
+{
+	uint32_t x[3], y[3], z[3], col[3], uu[3], vv[3], w[3];
+	uint32_t mode = VTX_FULL, *o = out + 1;
+	float u[3], tv[3];
+	int32_t cross;
+	unsigned i;
+
+	for (i = 0; i < 3; i++) {
+		x[i] = vtx_pos(v[i].x);
+		y[i] = vtx_pos(v[i].y);
+		z[i] = vtx_magic(v[i].z, 20);
+		col[i] = st->flat ? v[st->provoking].argb : v[i].argb;
+	}
+	cross = (int32_t)((y[2] - y[1]) * (x[1] - x[0]) -
+			  (x[2] - x[1]) * (y[1] - y[0]));
+	if (!cross)
+		return 0;
+
+	/* the decision of the vendor's fn 0xB00D52A0 */
+	for (i = 0; i < 3; i++) {
+		const unsigned j = (i + 1) % 3;
+
+		if (abs((int32_t)(x[j] - x[i])) > VTX_LIMIT << 4 ||
+		    abs((int32_t)(y[j] - y[i])) > VTX_LIMIT << 4)
+			return 0;
+	}
+	if (st->z && vtx_spread(z) > VTX_RANGE)
+		return 0;
+
+	if (st->tex) {
+		uint32_t adj = 0;
+
+		for (i = 0; i < 3; i++) {
+			u[i] = v[i].u;
+			tv[i] = v[i].v;
+		}
+		vtx_rebase(u);
+		vtx_rebase(tv);
+		if (st->perspective) {
+			uint32_t mx = 0;
+
+			for (i = 0; i < 3; i++)
+				mx = MAX2_U(mx, f32_bits(v[i].rhw) & 0x7fffffff);
+			adj = (0x3f800000 - mx) & 0xff800000;
+		}
+		for (i = 0; i < 3; i++) {
+			float uu_ = u[i], vv_ = tv[i];
+
+			if (st->perspective) {
+				const float rhw = bits_f32(f32_bits(v[i].rhw) + adj);
+
+				uu_ = to_f32((double)uu_ * rhw);
+				vv_ = to_f32((double)vv_ * rhw);
+				w[i] = vtx_magic(rhw, 15);
+			}
+			uu[i] = vtx_magic(vtx_exp_add(uu_, st->log2w), 4);
+			vv[i] = vtx_magic(vtx_exp_add(vv_, st->log2h), 4);
+		}
+		if (vtx_spread(uu) + vtx_spread(vv) > VTX_RANGE)
+			return 0;
+	}
+
+	mode |= (st->z ? VTX_Z : 0) | (st->color ? VTX_COLOR : 0) |
+		(st->tex ? VTX_TEX | (st->perspective ? VTX_W : 0) : 0);
+	out[0] = mode | vtx_order(y);
+	for (i = 0; i < 3; i++) {
+		if (st->z)
+			*o++ = z[i];
+		if (st->color)
+			*o++ = col[i];
+		if (st->tex) {
+			*o++ = (vv[i] << 16) | (uu[i] & 0xffff);
+			if (st->perspective)
+				*o++ = w[i];
+		}
+		*o++ = (y[i] << 16) | (x[i] & 0xffff);
+	}
+	return (unsigned)(o - out);
 }

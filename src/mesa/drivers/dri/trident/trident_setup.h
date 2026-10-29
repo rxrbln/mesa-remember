@@ -74,6 +74,13 @@ unsigned tr_setup_line(const struct tr_setup_state *st,
 unsigned tr_setup_point(const struct tr_setup_state *st,
 			const struct tr_setup_vertex *v, uint32_t *out);
 
+/* Small triangles through the vertex setup (0x21C0..0x21D4), as the
+ * vendor sends them (docs/trident-3d/VERTEX-SETUP-NOTES.md): the mode word
+ * and the three vertices.  0 when the vendor would use the edge setup. */
+#define TR_SETUP_MAX_VTX_WORDS	(1 + 3 * 5)
+unsigned tr_setup_vtx(const struct tr_setup_state *st,
+		      const struct tr_setup_vertex v[3], uint32_t *out);
+
 /* Calls fn for the pieces no larger than max_extent, split as the vendor
  * splits textured triangles */
 typedef void (*tr_setup_piece_fn)(void *data, const struct tr_setup_vertex v[3]);

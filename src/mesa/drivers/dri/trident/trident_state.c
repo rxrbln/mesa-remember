@@ -495,6 +495,14 @@ void tridentUpdateHwState(struct gl_context *ctx)
 	if (tmesa->scissor)
 		tmesa->ctx_flags |= TRIDENT_CTX_SCISSOR;
 
+	/* the vendor's vertex setup path: single pass, no constant alpha, no
+	 * texture key, filtering or mipmaps (no LOD word) */
+	tmesa->vtx_ok = !tmesa->two_pass && !tmesa->pass_specular &&
+			!tmesa->pass_fog && !tmesa->const_alpha &&
+			!(tex && (tmesa->tex_keyed ||
+				  (tmesa->ctx_flags & (TRIDENT_CTX_BILINEAR |
+						       TRIDENT_CTX_MIPMAP))));
+
 	/* lines and points: one pixel, single pass, no LOD word, points no W */
 	tmesa->hw_lines = !tmesa->two_pass && !tmesa->pass_specular &&
 			  !tmesa->pass_fog && !tmesa->modulate_white &&

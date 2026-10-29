@@ -168,8 +168,9 @@ tridentFlushVertices(tridentContextPtr tmesa)
 		return;
 
 	pkt = trident_cmdbuf_packet(&tmesa->cmdbuf,
-				    tmesa->vb_kind == TRIDENT_VB_TRI ?
-				    TRIDENT_PKT_TRI : TRIDENT_PKT_LINES, ndw);
+				    tmesa->vb_kind == TRIDENT_VB_TRI ? TRIDENT_PKT_TRI :
+				    tmesa->vb_kind == TRIDENT_VB_VTX ? TRIDENT_PKT_VTX :
+				    TRIDENT_PKT_LINES, ndw);
 	if (pkt)
 		memcpy(pkt, tmesa->vb, ndw * 4);
 }
@@ -183,7 +184,8 @@ tridentReserveKind(tridentContextPtr tmesa, GLuint kind, GLuint ndw)
 	if (tmesa->vb_used + ndw + 1 > tmesa->vb_size)
 		tridentFlushVertices(tmesa);
 	tmesa->vb_kind = kind;
-	if (!tmesa->vb_used && kind != TRIDENT_VB_TRI)
+	if (!tmesa->vb_used &&
+	    (kind == TRIDENT_VB_LINES || kind == TRIDENT_VB_POINTS))
 		tmesa->vb[tmesa->vb_used++] =
 			kind == TRIDENT_VB_POINTS ? TRIDENT_LINES_POINTS : 0;
 	return tmesa->vb_used + ndw <= tmesa->vb_size;
