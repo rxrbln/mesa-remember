@@ -41,6 +41,7 @@
 #include "main/renderbuffer.h"
 #include "util/u_memory.h"
 #include "swrast/s_renderbuffer.h"
+#include "util/driconf.h"
 
 #include <nvif/class.h>
 #include <nvif/cl0080.h>
@@ -49,6 +50,24 @@ static const __DRIextension *nouveau_screen_extensions[];
 
 static void
 nouveau_destroy_screen(__DRIscreen *dri_screen);
+
+static const driOptionDescription nouveau_driconf[] = {
+	DRI_CONF_SECTION_QUALITY
+		DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
+	DRI_CONF_SECTION_END
+};
+
+static char *
+nouveau_driconf_get_xml(const char *driver_name)
+{
+	return driGetOptionsXml(nouveau_driconf, ARRAY_SIZE(nouveau_driconf));
+}
+
+static const __DRIconfigOptionsExtension nouveau_config_options = {
+	.base = { __DRI_CONFIG_OPTIONS, 2 },
+	.xml = NULL,
+	.getXml = nouveau_driconf_get_xml,
+};
 
 static const __DRIconfig **
 nouveau_get_configs(uint32_t chipset)
@@ -163,6 +182,8 @@ nouveau_init_screen2(__DRIscreen *dri_screen)
 
 	dri_screen->extensions = nouveau_screen_extensions;
 	screen->dri_screen = dri_screen;
+	driParseOptionInfo(&screen->optionCache, nouveau_driconf,
+			   ARRAY_SIZE(nouveau_driconf));
 
 	configs = nouveau_get_configs(screen->device->chipset);
 	if (!configs)
@@ -248,6 +269,7 @@ nouveau_destroy_screen(__DRIscreen *dri_screen)
 
 	nouveau_device_del(&screen->device);
 	nouveau_drm_del(&screen->drm);
+	driDestroyOptionInfo(&screen->optionCache);
 
 	free(screen);
 	dri_screen->driverPrivate = NULL;
@@ -371,6 +393,7 @@ static const __DRIextension *nouveau_driver_extensions[] = {
 	&driCoreExtension.base,
 	&driDRI2Extension.base,
 	&nouveau_vtable.base,
+	&nouveau_config_options.base,
 	NULL
 };
 
