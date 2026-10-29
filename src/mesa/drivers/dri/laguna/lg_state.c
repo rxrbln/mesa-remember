@@ -239,8 +239,9 @@ static void lgUpdateHwState( struct gl_context *ctx )
       if (!ctx->Depth.Mask)
 	 render |= LAGUNA_RENDER_ZWRITE_DISABLE;
    }
-   FALLBACK( ctx, LG_FALLBACK_DEPTH_NEVER, ctx->Depth.Test && lmesa->depth_rb &&
-	     ctx->Depth.Func == GL_NEVER );
+   /* Nothing passes GL_NEVER: the HAL draws nothing either */
+   lmesa->draw_none = ctx->Depth.Test && lmesa->depth_rb &&
+		      ctx->Depth.Func == GL_NEVER;
 
    if (const_blend) {
       render |= LAGUNA_RENDER_BLEND_CONST;
@@ -265,7 +266,11 @@ static void lgUpdateHwState( struct gl_context *ctx )
    FALLBACK( ctx, LG_FALLBACK_BLEND, blend && !const_blend &&
 	     (lmesa->mul_blend ? _mesa_need_secondary_color( ctx ) :
 	      !lgBlendSupported( ctx )) );
-   FALLBACK( ctx, LG_FALLBACK_FOG, blend && ctx->Fog.Enabled );
+   /* Fog and blending share the alpha interpolator: the HAL drops the fog
+    * (run-tri.py FOGENABLE with ALPHABLENDENABLE), exact by software
+    */
+   FALLBACK( ctx, LG_FALLBACK_FOG, blend && ctx->Fog.Enabled &&
+	     lmesa->fog_blend_software );
 
    if (_mesa_need_secondary_color( ctx ))
       flags |= LAGUNA_PRIM_SPECULAR;

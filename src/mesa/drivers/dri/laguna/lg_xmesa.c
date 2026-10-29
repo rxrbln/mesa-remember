@@ -57,6 +57,7 @@ static const driOptionDescription lg_driconf[] = {
         DRI_CONF_LIGHTMAP_BLEND(true)
         DRI_CONF_ALPHA_TEST_COLORKEY(true)
         DRI_CONF_VRAM_ACCESS_IDLE(true)
+        DRI_CONF_FOG_BLEND_SOFTWARE(false)
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_PERFORMANCE
         DRI_CONF_TEXTURE_HEAPS(DRI_CONF_TEXTURE_HEAPS_ALL)
@@ -387,6 +388,8 @@ lgCreateContext( gl_api api,
 						 "alpha_test_colorkey" );
    lmesa->vram_access_idle = driQueryOptionb( &lmesa->optionCache,
 					      "vram_access_idle" );
+   lmesa->fog_blend_software = driQueryOptionb( &lmesa->optionCache,
+						"fog_blend_software" );
    lmesa->texture_depth = driQueryOptioni( &lmesa->optionCache,
 					   "texture_depth" );
    if (lmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_FB)

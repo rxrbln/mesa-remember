@@ -54,6 +54,10 @@
    DRI_CONF_OPT_B(alpha_test_colorkey, def, \
                   "Alpha test of textures with 0 / 1 alpha by the texture colour key")
 
+#define DRI_CONF_FOG_BLEND_SOFTWARE(def) \
+   DRI_CONF_OPT_B(fog_blend_software, def, \
+                  "Fog of blended primitives by software rasterization, else blending without fog as the vendor driver")
+
 #define DRI_CONF_VRAM_ACCESS_IDLE(def) \
    DRI_CONF_OPT_B(vram_access_idle, def, \
                   "CPU writes and reads of video memory only with the engine idle")
@@ -71,7 +75,6 @@
 #define LG_FALLBACK_FOG			0x80
 #define LG_FALLBACK_STENCIL		0x100
 #define LG_FALLBACK_DISABLE		0x200
-#define LG_FALLBACK_DEPTH_NEVER		0x400
 
 #define LG_UPLOAD_CONTEXT		0x1	/* render target, depth buffer */
 #define LG_UPLOAD_STATE			0x2	/* render control, fog, dither */
@@ -232,6 +235,8 @@ struct lg_context {
    GLboolean colorkey;		/* alpha test by the texture colour key */
    GLboolean lightmap_blend, alpha_test_colorkey;	/* driconf */
    GLboolean vram_access_idle;	/* driconf */
+   GLboolean fog_blend_software;	/* driconf */
+   GLboolean draw_none;		/* depth test GL_NEVER */
 
    /* Scissor rectangle in buffer rows top to bottom, x0 <= x < x1 */
    GLint clip_x0, clip_x1, clip_y0, clip_y1;
