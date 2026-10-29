@@ -56,10 +56,12 @@
 #define TGE_OP_STATE		0x80000000u
 #define TGE_OP_ROP(r)		(0x90000000u | (r))
 #define TGE_OP_BLIT		0xB0000000u
+#define TGE_OP_MONO		0x84000000u	/* mono/pattern state latch	*/
 #define TGE_FIRE		0x80400000u
 #define TGE_FIRE_SOLID		0x00000200u
 #define TGE_FIRE_BLIT		0x00000400u
 #define TGE_FIRE_REVERSE	0x00000004u
+#define TGE_FIRE_PHASE(p)	(((p) & 7u) << 18)	/* mono src bit phase */
 #define TGE_FIRE_PRIM		0x80400400u	/* RenderPrimitive base	*/
 #define TGE_ROP_SRCCOPY		0xCC
 #define TGE_ROP_PATCOPY		0xF0
@@ -95,6 +97,9 @@ void tr_2d_fill(struct tr_cmd *c, uint32_t color, int x, int y, int w, int h,
 		uint8_t rop);
 void tr_2d_copy(struct tr_cmd *c, uint32_t src_base, uint32_t dst_base,
 		int sx, int sy, int dx, int dy, int w, int h, uint8_t rop);
+void tr_2d_colorexpand(struct tr_cmd *c, uint32_t fg, uint32_t bg,
+		       uint32_t src_base, int src_phase,
+		       int dx, int dy, int w, int h, uint8_t rop);
 
 /* texture binding: fields built from the §2 [V] object layout by the caller */
 struct tr_texture {

@@ -59,6 +59,28 @@ void tr_2d_copy(struct tr_cmd *c, uint32_t src_base, uint32_t dst_base,
 	tr_emit(c, TGE_MODE, cmd);
 }
 
+/*
+ * Mono-to-colour expand (text / image blit) with ROP, the VERIFIED sequence of
+ * docs/trident-3d/2D-NOTES "Color-expand": bg->0x2148, fg->0x2144, the
+ * 0x84000000 mono latch, dst rect, ROP, then fire 0x80400000|0x400 with the
+ * source bit phase in bits 20:18.  The 1bpp source lives at src_base (0x216C);
+ * the exact host-data delivery channel for that bitmap is [OPEN] in the RE
+ * (verify on hw), so a caller must stage the mask in VRAM/AGP for now.
+ */
+void tr_2d_colorexpand(struct tr_cmd *c, uint32_t fg, uint32_t bg,
+		       uint32_t src_base, int src_phase,
+		       int dx, int dy, int w, int h, uint8_t rop)
+{
+	tr_emit(c, TGE_COLOR_BG, bg);
+	tr_emit(c, TGE_COLOR_FG, fg);
+	tr_emit(c, TGE_CMD, TGE_OP_MONO);
+	tr_emit(c, TGE_SRC_BASE, src_base);
+	tr_emit(c, TGE_DST2, ((dy + h - 1) << 16) | (dx + w - 1));
+	tr_emit(c, TGE_DST1, (dy << 16) | dx);
+	tr_emit(c, TGE_CMD, TGE_OP_ROP(rop));
+	tr_emit(c, TGE_MODE, TGE_FIRE | TGE_FIRE_BLIT | TGE_FIRE_PHASE(src_phase));
+}
+
 /* ---------------- 3D (rasterizer only; caller performs T&L) --------------- */
 
 void tr_3d_target(struct tr_cmd *c, uint32_t rt_base, int bpp_sel)

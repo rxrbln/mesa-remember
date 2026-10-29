@@ -106,6 +106,13 @@ static inline void trident_draw_triangle(tridentContextPtr tmesa,
 	trident_fill_vertex(v1, &tv[1], tex);
 	trident_fill_vertex(v2, &tv[2], tex);
 
+	/* No verified HW shade-mode flush (3D-NOTES §5 [O]); the GE gouraud-
+	 * interpolates, so force GL_FLAT by replicating the provoking (last)
+	 * vertex colour - correct without the open mode-word transport.
+	 */
+	if (tmesa->glCtx.Light.ShadeModel == GL_FLAT)
+		tv[0].argb = tv[1].argb = tv[2].argb;
+
 	tr_begin(&tc, buf, 3 * 8);
 	/* depth-test draws are swrast-gated (no HW Z), so zenable=0 here */
 	tr_3d_triangle(&tc, tv, tex, tex, 0);
