@@ -152,6 +152,7 @@ fail:
 	tridentFreeVB(ctx);
 	_mesa_meta_free(ctx);
 	_mesa_free_context_data(ctx, true);
+	trident_bo_reference(&tmesa->strip_bo, NULL);
 	trident_cmdbuf_fini(&tmesa->cmdbuf);
 	free(tmesa->vb);
 	driDestroyOptionCache(&tmesa->optionCache);
@@ -180,6 +181,7 @@ void tridentDestroyContext(__DRIcontext *driContextPriv)
 	_swrast_DestroyContext(ctx);
 	tridentFreeVB(ctx);
 	_mesa_free_context_data(ctx, true);
+	trident_bo_reference(&tmesa->strip_bo, NULL);
 	trident_cmdbuf_fini(&tmesa->cmdbuf);
 	free(tmesa->vb);
 	driDestroyOptionCache(&tmesa->optionCache);

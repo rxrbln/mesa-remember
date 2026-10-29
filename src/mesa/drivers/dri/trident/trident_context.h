@@ -167,6 +167,8 @@ struct trident_context {
 	GLboolean depth_test;
 	GLboolean const_alpha;		/* one alpha per triangle, see tris */
 	GLboolean modulate_white;	/* modulate drawn as replace: white colours only */
+	GLboolean two_pass;		/* modulate under blending through the strip */
+	struct trident_bo *strip_bo;	/* TRIDENT_STRIP_SIZE scratch of the two passes */
 	GLboolean vertex_alpha_read;	/* the state depends on the vertex alpha */
 	GLboolean assume_alpha_one;	/* state built for vertex alpha 1 */
 	struct trident_key_req key_req;	/* of the current texture */

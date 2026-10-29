@@ -48,4 +48,26 @@ unsigned tr_setup_max_words(const struct tr_setup_state *st,
 unsigned tr_setup_tri_split(const struct tr_setup_state *st,
 			    const struct tr_setup_vertex v[3], uint32_t *out);
 
+/* Two pass draws (TRIDENT_PKT_STRIP_TRI): pieces fit the strip window */
+#define TR_SETUP_MAX_STRIP_EXTENT	32
+
+struct tr_setup_strip {
+	unsigned x, y;		/* window origin */
+	unsigned log2w;		/* window 2^log2w x 4096 >> log2w */
+	unsigned n1, n2;	/* words of pass 1 and pass 2 */
+};
+
+/* Pass 1 then pass 2 into out (2 * TR_SETUP_MAX_WORDS); 0 when nothing is
+ * drawn or the triangle does not fit a window */
+unsigned tr_setup_strip(const struct tr_setup_state *st,
+			const struct tr_setup_vertex v[3],
+			struct tr_setup_strip *k, uint32_t *out);
+
+/* Calls fn for the pieces no larger than max_extent, split as the vendor
+ * splits textured triangles */
+typedef void (*tr_setup_piece_fn)(void *data, const struct tr_setup_vertex v[3]);
+void tr_setup_pieces(const struct tr_setup_state *st,
+		     const struct tr_setup_vertex v[3], float max_extent,
+		     tr_setup_piece_fn fn, void *data);
+
 #endif

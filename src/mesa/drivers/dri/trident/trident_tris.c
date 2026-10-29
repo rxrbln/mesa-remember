@@ -51,6 +51,17 @@ static inline GLfloat trident_area(const tridentVertex *v0,
 	return ex * fy - ey * fx;
 }
 
+/* A piece of a two pass triangle, see tr_setup_strip() */
+static void trident_strip_piece(void *data, const struct tr_setup_vertex v[3])
+{
+	tridentContextPtr tmesa = data;
+	uint32_t w[2 * TR_SETUP_MAX_WORDS];
+	struct tr_setup_strip k;
+
+	if (tr_setup_strip(&tmesa->setup, v, &k, w))
+		tridentEmitStrip(tmesa, &k, w);
+}
+
 static void trident_draw_triangle(tridentContextPtr tmesa,
 				  tridentVertexPtr v0, tridentVertexPtr v1,
 				  tridentVertexPtr v2)
@@ -78,6 +89,12 @@ static void trident_draw_triangle(tridentContextPtr tmesa,
 		for (i = 0; i < 3; i++)
 			sv[i].argb = (sv[i].argb & 0xffffff) |
 				     (sv[st->provoking].argb & 0xff000000);
+
+	if (tmesa->two_pass) {
+		tr_setup_pieces(st, sv, TR_SETUP_MAX_STRIP_EXTENT,
+				trident_strip_piece, tmesa);
+		return;
+	}
 
 	n = tr_setup_max_words(st, sv);
 	if (!tmesa->draw_rb || !tridentReserveVertices(tmesa, n))

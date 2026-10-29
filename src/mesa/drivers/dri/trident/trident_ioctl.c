@@ -63,7 +63,7 @@ tridentEmitHwState(tridentContextPtr tmesa, unsigned ndw)
 	struct trident_renderbuffer *rb = tmesa->draw_rb;
 	struct trident_renderbuffer *drb = tmesa->depth_rb;
 	const GLboolean zbuf = tmesa->depth_test && drb && drb->bo;
-	struct trident_bo *bos[3];
+	struct trident_bo *bos[4];
 	unsigned nr_bos = 0;
 
 	bos[nr_bos++] = rb->bo;
@@ -71,6 +71,8 @@ tridentEmitHwState(tridentContextPtr tmesa, unsigned ndw)
 		bos[nr_bos++] = drb->bo;
 	if (tmesa->tex_bo)
 		bos[nr_bos++] = tmesa->tex_bo;
+	if (tmesa->two_pass)
+		bos[nr_bos++] = tmesa->strip_bo;
 
 	if (!tridentReserveBatch(tmesa, bos, nr_bos,
 				 1 + sizeof(struct drm_trident_pkt_context) / 4 +
@@ -162,6 +164,35 @@ tridentFlushVertices(tridentContextPtr tmesa)
 	pkt = trident_cmdbuf_packet(&tmesa->cmdbuf, TRIDENT_PKT_TRI, ndw);
 	if (pkt)
 		memcpy(pkt, tmesa->vb, ndw * 4);
+}
+
+/* One triangle in two passes (TRIDENT_PKT_STRIP_TRI), after the state */
+void tridentEmitStrip(tridentContextPtr tmesa, const struct tr_setup_strip *k,
+		      const uint32_t *w)
+{
+	const unsigned head = sizeof(struct drm_trident_pkt_strip_tri) / 4;
+	struct drm_trident_pkt_strip_tri *p;
+	uint32_t *pkt;
+
+	tridentFlushVertices(tmesa);
+	if (!tmesa->draw_rb || !tmesa->draw_rb->bo ||
+	    !tridentEmitHwState(tmesa, 1 + head + k->n1 + k->n2))
+		return;
+	pkt = trident_cmdbuf_packet(&tmesa->cmdbuf, TRIDENT_PKT_STRIP_TRI,
+				    head + k->n1 + k->n2);
+	if (!pkt)
+		return;
+	p = (struct drm_trident_pkt_strip_tri *)pkt;
+	p->strip_bo = trident_cmdbuf_add_bo(&tmesa->cmdbuf, tmesa->strip_bo,
+					    TRIDENT_SUBMIT_BO_READ |
+					    TRIDENT_SUBMIT_BO_WRITE);
+	p->strip_offset = 0;
+	p->x = k->x;
+	p->y = k->y;
+	p->log2_width = k->log2w;
+	p->pass1_dwords = k->n1;
+	p->pass2_dwords = k->n2;
+	memcpy(pkt + head, w, (k->n1 + k->n2) * 4);
 }
 
 /* Room for ndw more vertex dwords, flushing the full buffer */

@@ -365,3 +365,103 @@ unsigned tr_setup_tri_split(const struct tr_setup_state *st,
 			c[i].argb = v[st->provoking].argb;
 	return split_tri(st, c, out, 0);
 }
+
+static void pieces_of(const struct tr_setup_state *st,
+		      const struct tr_setup_vertex v[3], float max_extent,
+		      tr_setup_piece_fn fn, void *data, unsigned depth)
+{
+	struct tr_setup_vertex n[2][3];
+
+	if (extent(v) <= max_extent || depth > 16) {
+		fn(data, v);
+		return;
+	}
+	split(st, v, n);
+	pieces_of(st, n[0], max_extent, fn, data, depth + 1);
+	pieces_of(st, n[1], max_extent, fn, data, depth + 1);
+}
+
+void tr_setup_pieces(const struct tr_setup_state *st,
+		     const struct tr_setup_vertex v[3], float max_extent,
+		     tr_setup_piece_fn fn, void *data)
+{
+	struct tr_setup_vertex c[3];
+	unsigned i;
+
+	memcpy(c, v, sizeof(c));
+	if (st->flat)
+		for (i = 0; i < 3; i++)
+			c[i].argb = v[st->provoking].argb;
+	pieces_of(st, c, max_extent, fn, data, 0);
+}
+
+/*
+ * The vendor's two pass draw (docs/trident-3d/SETUP-NOTES.md): the window
+ * is the triangle's pixel box, 2^n wide (at least 16) and 4096 >> n high.
+ * Pass 1 is the triangle moved to the window origin.  Pass 2 maps the strip
+ * back as a 16 x 256 texture, u = x - x0, v = (y - y0) * 2^(n-4) +
+ * (x - x0) / 16 at the rounded vertices, the u start kept inside the 16
+ * texel wrap.
+ */
+unsigned tr_setup_strip(const struct tr_setup_state *st,
+			const struct tr_setup_vertex v[3],
+			struct tr_setup_strip *k, uint32_t *out)
+{
+	struct tr_setup_vertex t[3], m[3];
+	struct tr_setup_state s2;
+	int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = INT32_MIN, y1 = INT32_MIN;
+	unsigned i, log2w = 4, n1, n2;
+
+	for (i = 0; i < 3; i++) {
+		const int32_t x = tr_rint(v[i].x), y = tr_rint(v[i].y);
+
+		x0 = x < x0 ? x : x0;
+		x1 = x > x1 ? x : x1;
+		y0 = y < y0 ? y : y0;
+		y1 = y > y1 ? y : y1;
+	}
+	if (x0 < 0 || y0 < 0)
+		return 0;
+	while ((1 << log2w) < x1 - x0 + 1)
+		log2w++;
+	if (y1 - y0 + 1 > (4096 >> log2w))
+		return 0;
+
+	/* the strip mapping from the pixel positions the setup rounds to */
+	for (i = 0; i < 3; i++) {
+		const float xr = (float)(tr_rint(v[i].x) - x0);
+		const float yr = (float)(tr_rint(v[i].y) - y0);
+
+		t[i] = v[i];
+		t[i].x -= x0;
+		t[i].y -= y0;
+		m[i] = v[i];
+		m[i].u = xr / 16.0f;
+		m[i].v = (yr * (float)(1 << (log2w - 4)) + xr / 16.0f) / 256.0f;
+	}
+	n1 = tr_setup_tri(st, t, out);
+	if (!n1)
+		return 0;
+
+	s2 = *st;
+	s2.color = false;
+	s2.flat = false;
+	s2.tex = true;
+	s2.perspective = false;
+	s2.clamp = false;
+	s2.log2w = 4;
+	s2.log2h = 8;
+	s2.levels = 1;
+	n2 = tr_setup_tri(&s2, m, out + n1);
+	if (!n2)
+		return 0;
+	/* texture start after the header, the major edge and Z */
+	out[n1 + 4 + (s2.z ? 3 : 0)] &= 0xffff00ffu;
+
+	k->x = x0;
+	k->y = y0;
+	k->log2w = log2w;
+	k->n1 = n1;
+	k->n2 = n2;
+	return n1 + n2;
+}

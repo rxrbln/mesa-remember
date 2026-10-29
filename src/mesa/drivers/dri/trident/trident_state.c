@@ -383,11 +383,24 @@ void tridentUpdateHwState(struct gl_context *ctx)
 	}
 
 	/* the combine shares its word with blending and alpha test: modulate
-	 * then only works as replace, for white vertex colours */
+	 * under blending takes the vendor's two passes through the strip,
+	 * exact for 16 bpp when the factors read no source alpha (the strip
+	 * has none); else modulate works as replace, for white colours */
+	tmesa->two_pass = GL_FALSE;
 	if ((tmesa->ctx_flags & TRIDENT_CTX_MODULATE) &&
 	    (tmesa->ctx_flags & (TRIDENT_CTX_BLEND | TRIDENT_CTX_ALPHA_TEST))) {
-		tmesa->ctx_flags &= ~TRIDENT_CTX_MODULATE;
-		tmesa->modulate_white = GL_TRUE;
+		if (tex && tmesa->cpp == 2 && !tmesa->tex_keyed &&
+		    !(tmesa->ctx_flags & TRIDENT_CTX_ALPHA_TEST) &&
+		    !trident_blend_reads_alpha(tmesa)) {
+			if (!tmesa->strip_bo)
+				tmesa->strip_bo = trident_bo_create(&tmesa->screen->bom,
+					TRIDENT_STRIP_SIZE, TRIDENT_GEM_DOMAIN_VRAM);
+			tmesa->two_pass = tmesa->strip_bo != NULL;
+		}
+		if (!tmesa->two_pass) {
+			tmesa->ctx_flags &= ~TRIDENT_CTX_MODULATE;
+			tmesa->modulate_white = GL_TRUE;
+		}
 	}
 	if (tex && tmesa->tex_keyed)
 		tmesa->ctx_flags |= TRIDENT_CTX_TEX_KEY;

@@ -7,6 +7,8 @@
 
 void tridentInitIoctlFuncs(struct dd_function_table *functions);
 void tridentFlushVertices(tridentContextPtr tmesa);
+void tridentEmitStrip(tridentContextPtr tmesa, const struct tr_setup_strip *k,
+		      const uint32_t *w);
 void tridentFlushCmdBuf(tridentContextPtr tmesa);
 GLboolean tridentReserveVertices(tridentContextPtr tmesa, GLuint ndw);
 void tridentWaitRenderbuffer(tridentContextPtr tmesa,
