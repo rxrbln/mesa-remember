@@ -320,7 +320,8 @@ static void trident_blend_alpha_one(tridentContextPtr tmesa)
  * With a vertex alpha of 1 (checked per draw, assume_alpha_one) and texels
  * that are opaque, the alpha test and the alpha blend factors are resolved
  * here; texels with alpha become a colour key (exact for alpha test, and
- * for blending with alpha 0 or 1 only).  Returns GL_FALSE for swrast.
+ * for blending with alpha 0 or 1; partial alpha blended is thresholded at
+ * 0.5 with driconf alpha_threshold).  Returns GL_FALSE for swrast.
  */
 static GLboolean trident_resolve_alpha(tridentContextPtr tmesa)
 {
@@ -358,7 +359,9 @@ static GLboolean trident_resolve_alpha(tridentContextPtr tmesa)
 		/* 32 bpp texels carry their alpha */
 		if (tmesa->cpp != 2)
 			return GL_TRUE;
-		if (blend && !t->alpha_binary)
+		/* partial alpha under blending: opaque from 0.5 on, an
+		 * approximation (driconf alpha_threshold), else swrast */
+		if (blend && !t->alpha_binary && !tmesa->alpha_threshold)
 			return GL_FALSE;
 		k->on = GL_TRUE;
 		k->func = atest ? ctx->Color.AlphaFunc : GL_ALWAYS;

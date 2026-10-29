@@ -24,6 +24,10 @@
 #include "trident_dd.h"
 
 static const driOptionDescription trident_driconf[] = {
+	DRI_CONF_SECTION_QUALITY
+		DRI_CONF_OPT_B(alpha_threshold, true,
+			       "Blended texels with partial alpha drawn opaque (alpha >= 0.5) or not at all, else software")
+	DRI_CONF_SECTION_END
 	DRI_CONF_SECTION_DEBUG
 		DRI_CONF_OPT_B(no_rast, false, "Disable 3D acceleration")
 	DRI_CONF_SECTION_END

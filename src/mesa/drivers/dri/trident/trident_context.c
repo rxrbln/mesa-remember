@@ -126,6 +126,8 @@ GLboolean tridentCreateContext(gl_api api, const struct gl_config *glVisual,
 		goto fail;
 	}
 
+	tmesa->alpha_threshold = driQueryOptionb(&tmesa->optionCache,
+						 "alpha_threshold");
 	if (driQueryOptionb(&tmesa->optionCache, "no_rast")) {
 		fprintf(stderr, "trident: disabling 3D acceleration\n");
 		FALLBACK(tmesa, TRIDENT_FALLBACK_DISABLE, 1);

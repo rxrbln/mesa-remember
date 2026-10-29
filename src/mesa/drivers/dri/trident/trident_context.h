@@ -196,6 +196,7 @@ struct trident_context {
 	GLuint vb_kind;			/* TRIDENT_VB_* */
 	GLboolean hw_lines, hw_points;	/* the engine draws them in this state */
 	GLboolean vtx_ok;		/* small triangles may take the vertex setup */
+	GLboolean alpha_threshold;	/* driconf: key partial alpha when blended */
 	GLuint *vb;
 	GLuint vb_used;			/* dwords */
 	GLuint vb_size;			/* dwords */
