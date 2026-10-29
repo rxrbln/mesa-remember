@@ -25,11 +25,11 @@
 #include "lg_tex.h"
 
 /* Engine texture base: 16 line, 32 byte granularity; linear levels at
- * 32 bytes (4 needed)
+ * 64 bytes like the vendor pool (one tile)
  */
 #define LG_TEX_X_ALIGN		32
 #define LG_TEX_Y_ALIGN		16
-#define LG_TEX_LINEAR_ALIGN	32
+#define LG_TEX_LINEAR_ALIGN	64
 
 /* Stored size of an image dimension: a power of two of 16 to 512 */
 static GLuint
@@ -107,12 +107,17 @@ lgVariantTexel( GLuint variant, mesa_format format, const GLubyte c[4] )
  * smaller than 16 texels are replicated per texel, other images are padded
  * with the repeated image or the edge texels.  Variants other than the
  * image are converted from RGBA into the stored format.
+ *
+ * Linear (AGP / pool) levels are stored in 64 byte tiles of TH rows of TW
+ * bytes, TW = bits per texel (8 at most 8 bits), as the vendor's
+ * DirectDraw HAL swizzles them on Unlock (CLGDD32 0xb00bc9e0): bands of
+ * TH rows, tiles left to right in a band.
  */
 static GLboolean
 lgUploadLevel( lgContextPtr lmesa, struct gl_texture_image *texImage,
 	       GLubyte *dst, GLuint pitch, const struct lg_tex_level *l,
 	       GLboolean repeat_s, GLboolean repeat_t, GLuint variant,
-	       mesa_format stored )
+	       mesa_format stored, GLboolean linear )
 {
    struct gl_context *ctx = &lmesa->glCtx;
    const GLuint w = texImage->Width, h = texImage->Height;
@@ -182,7 +187,16 @@ lgUploadLevel( lgContextPtr lmesa, struct gl_texture_image *texImage,
 	 }
 	 staged = sy;
       }
-      lg_copy_swapped( dst + y * pitch, buf, sw * bytes, elem, 0 );
+      if (linear) {
+	 const GLuint tw = MAX2( 8 * bytes, 8 ), th = 64 / tw;
+	 GLubyte *band = dst + (y / th) * th * pitch + (y % th) * tw;
+	 GLuint c;
+
+	 for (c = 0; c < sw * bytes / tw; c++)
+	    lg_copy_swapped( band + c * 64, buf + c * tw, tw, elem, 0 );
+      } else {
+	 lg_copy_swapped( dst + y * pitch, buf, sw * bytes, elem, 0 );
+      }
    }
 
    ctx->Driver.UnmapTextureImage( ctx, texImage, 0 );
@@ -356,6 +370,9 @@ lgLayoutBox( lgTextureObjectPtr t, GLuint nr, GLuint bytes, GLuint pitch,
 	 return GL_FALSE;
 
       if (gtt) {
+	 /* The vendor stores 512 wide 32 bit linear textures as 565 */
+	 if (bytes == 4 && wcode == LG_MAX_TEXTURE_LEVEL - LG_MIN_TEXTURE_LEVEL)
+	    return GL_FALSE;
 	 row = (16u << wcode) * bytes;
 	 offset = ALIGN( linear, LG_TEX_LINEAR_ALIGN );
 	 linear = offset + row * (16u << hcode);
@@ -581,7 +598,7 @@ lgSetupTexture( lgContextPtr lmesa, lgTextureObjectPtr t,
       row_pitch = gtt ? (16u << l->wcode) * bytes : pitch;
       if (!lgUploadLevel( lmesa, tObj->Image[0][first + i],
 			  map + t->origin + l->offset, row_pitch, l,
-			  t->repeat_s, t->repeat_t, variant, stored ))
+			  t->repeat_s, t->repeat_t, variant, stored, gtt ))
 	 return GL_FALSE;
    }
    t->validLevels = nr;
