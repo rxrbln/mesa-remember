@@ -204,7 +204,8 @@ lgEmitHwState( lgContextPtr lmesa, unsigned ndw )
 	  LAGUNA_RENDER_BLEND_SRCALPHA &&
 	  (t->control & LAGUNA_TEX_FORMAT_MASK) == LAGUNA_TEX_FORMAT_ARGB1555)
 	 t->control |= LAGUNA_TEX_ALPHA1;
-      t->pad = 0;
+      t->flags = lmesa->CurrentTexObj && lmesa->CurrentTexObj->numLevels > 1 ?
+		 LAGUNA_TEXPKT_MIPMAP : 0;
       if (lmesa->CurrentTexObj)
 	 lmesa->CurrentTexObj->used_frame = lmesa->frame + 1;
    }
@@ -300,6 +301,25 @@ lgWaitRenderbuffer( lgContextPtr lmesa, struct lg_renderbuffer *rb,
       lgFlushCmdBuf(lmesa);
 
    lg_bo_wait(rb->bo, (mode & GL_MAP_WRITE_BIT) ? 0 : LAGUNA_GEM_WAIT_READ);
+   lgWaitIdle(lmesa);
+}
+
+/*
+ * CPU accesses of video memory with the engine idle (vram_access_idle):
+ * the vendor's DirectDraw Lock waits for the engine before handing out a
+ * frame buffer pointer; Quake 1 locked the board while textures were
+ * written during rendering.  Waits for all work of the context.
+ */
+void
+lgWaitIdle( lgContextPtr lmesa )
+{
+   if (!lmesa->vram_access_idle)
+      return;
+   FLUSH_BATCH(lmesa);
+   if (lmesa->cmdbuf.used)
+      lgFlushCmdBuf(lmesa);
+   if (lmesa->sync_bo)
+      lg_bo_wait(lmesa->sync_bo, 0);
 }
 
 /* Surfaces of the kernel interface: at the global pitch, offset 0 */

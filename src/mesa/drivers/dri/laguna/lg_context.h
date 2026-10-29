@@ -54,6 +54,10 @@
    DRI_CONF_OPT_B(alpha_test_colorkey, def, \
                   "Alpha test of textures with 0 / 1 alpha by the texture colour key")
 
+#define DRI_CONF_VRAM_ACCESS_IDLE(def) \
+   DRI_CONF_OPT_B(vram_access_idle, def, \
+                  "CPU writes and reads of video memory only with the engine idle")
+
 #define DRI_CONF_NO_RAST(def) \
    DRI_CONF_OPT_B(no_rast, def, "Disable 3D acceleration")
 
@@ -226,6 +230,7 @@ struct lg_context {
    GLboolean mul_blend;		/* dst * src as black blended by 1 - L */
    GLboolean colorkey;		/* alpha test by the texture colour key */
    GLboolean lightmap_blend, alpha_test_colorkey;	/* driconf */
+   GLboolean vram_access_idle;	/* driconf */
 
    /* Scissor rectangle in buffer rows top to bottom, x0 <= x < x1 */
    GLint clip_x0, clip_x1, clip_y0, clip_y1;

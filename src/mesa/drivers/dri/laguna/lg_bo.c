@@ -38,6 +38,7 @@
 #include "drm-uapi/drm.h"
 #include "drm-uapi/laguna_drm.h"
 #include "lg_bo.h"
+#include "lg_cmdbuf.h"
 
 #if defined(__GLIBC__)
 #define lg_mmap mmap64
@@ -213,6 +214,8 @@ lg_bo_wait(struct lg_bo *bo, uint32_t flags)
    req.handle = bo->handle;
    req.flags = flags;
    req.timeout_ns = 0;
+   if (!(flags & LAGUNA_GEM_WAIT_NOWAIT))
+      lg_trace("W bo %u %x\n", bo->handle, flags);
    if (drmIoctl(bo->bom->fd, DRM_IOCTL_LAGUNA_GEM_WAIT, &req))
       return -errno;
    return 0;

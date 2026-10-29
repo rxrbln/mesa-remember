@@ -32,6 +32,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "util/macros.h"
 #include "drm-uapi/laguna_drm.h"
 #include "lg_bo.h"
 
@@ -63,5 +64,7 @@ uint64_t lg_cmdbuf_extra_size(const struct lg_cmdbuf *cb,
                                struct lg_bo *const *bos, unsigned n,
                                bool gtt);
 int lg_cmdbuf_submit(struct lg_cmdbuf *cb, int fd);
+bool lg_trace_enabled(void);
+void lg_trace(const char *fmt, ...) PRINTFLIKE(1, 2);
 
 #endif

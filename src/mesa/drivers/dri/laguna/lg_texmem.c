@@ -580,9 +580,14 @@ lgSetupTexture( lgContextPtr lmesa, lgTextureObjectPtr t,
    if (!t->dirty)
       return GL_TRUE;
 
+   if (!gtt)
+      lgWaitIdle( lmesa );
    map = lg_bo_map( t->bo );
    if ( !map )
       return GL_FALSE;
+
+   lg_trace("T bo %u +%u %ux%u %u levels %s fmt %x\n", t->bo->handle,
+	    t->origin, img->Width, img->Height, nr, gtt ? "gtt" : "vram", fmt);
 
    if (LG_DEBUG & DEBUG_VERBOSE_TEXTURE)
       fprintf(stderr, "%s: %ux%u, %u levels, %ux%u %s%s\n",

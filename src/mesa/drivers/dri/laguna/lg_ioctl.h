@@ -45,6 +45,7 @@ GLboolean lgReserveBatch( lgContextPtr lmesa, struct lg_bo *const *bos,
                            unsigned nr_bos, unsigned ndw );
 void lgWaitRenderbuffer( lgContextPtr lmesa, struct lg_renderbuffer *rb,
                           GLbitfield mode );
+void lgWaitIdle( lgContextPtr lmesa );
 void lgInitIoctlFuncs( struct dd_function_table *functions );
 
 #define FLUSH_BATCH(lmesa) do {						\

@@ -96,6 +96,7 @@ lgMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
    }
 
    lgWaitRenderbuffer( lmesa, mrb, mode );
+   lg_trace("M rb %u %ux%u+%u+%u mode %x\n", mrb->bo->handle, w, h, x, y, mode);
 
    map = lg_bo_map( mrb->bo );
    if (!map) {
@@ -156,6 +157,7 @@ lgUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
       return;
    }
 
+   lg_trace("U rb %u\n", mrb->bo ? mrb->bo->handle : 0);
    if (!mrb->map_buffer)
       return;
 

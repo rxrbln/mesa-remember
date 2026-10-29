@@ -1161,6 +1161,7 @@ void lgFallback( struct gl_context *ctx, GLuint bit, GLboolean mode )
 	 FLUSH_BATCH( lmesa );
 	 _swsetup_Wakeup( ctx );
 	 lmesa->RenderIndex = ~0;
+	 lg_trace("F 0x%x %s\n", bit, getFallbackString(bit));
 	 if (LG_DEBUG & DEBUG_VERBOSE_FALLBACK)
 	    fprintf(stderr, "laguna begin rasterization fallback: 0x%x %s\n",
 		    bit, getFallbackString(bit));

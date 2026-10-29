@@ -28,9 +28,12 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <xf86drm.h>
 
 #include "util/macros.h"
@@ -161,6 +164,61 @@ lg_cmdbuf_extra_size(const struct lg_cmdbuf *cb,
    return size;
 }
 
+/*
+ * LG_TRACE=file: synchronous log of submissions and CPU video memory
+ * accesses, the file ends at the last operation issued before a lockup.
+ */
+static int lg_trace_fd = -2;
+
+bool
+lg_trace_enabled(void)
+{
+   if (lg_trace_fd == -2) {
+      const char *path = getenv("LG_TRACE");
+
+      lg_trace_fd = path ? open(path, O_WRONLY | O_CREAT | O_APPEND | O_SYNC,
+                                0644) : -1;
+   }
+   return lg_trace_fd >= 0;
+}
+
+void
+lg_trace(const char *fmt, ...)
+{
+   char line[256];
+   va_list ap;
+   int n;
+
+   if (!lg_trace_enabled())
+      return;
+   va_start(ap, fmt);
+   n = vsnprintf(line, sizeof(line), fmt, ap);
+   va_end(ap);
+   if (n > 0 && write(lg_trace_fd, line, MIN2(n, (int) sizeof(line) - 1)) < 0)
+      lg_trace_fd = -1;
+}
+
+static void
+lg_trace_submit(const struct lg_cmdbuf *cb)
+{
+   static unsigned seq;
+   size_t size = 64 + (size_t) cb->nr_bos * 24 + (size_t) cb->used * 10;
+   char *buf = malloc(size), *p = buf;
+   unsigned i;
+
+   if (!buf)
+      return;
+   p += sprintf(p, "S %u pid %d dw %u bos", ++seq, (int) getpid(), cb->used);
+   for (i = 0; i < cb->nr_bos; i++)
+      p += sprintf(p, " %u/%x", cb->bo_list[i].handle, cb->bo_list[i].flags);
+   for (i = 0; i < cb->used; i++)
+      p += sprintf(p, "%s%08x", (i & 7) ? " " : "\n ", cb->buf[i]);
+   *p++ = '\n';
+   if (write(lg_trace_fd, buf, p - buf) < 0)
+      lg_trace_fd = -1;
+   free(buf);
+}
+
 int
 lg_cmdbuf_submit(struct lg_cmdbuf *cb, int fd)
 {
@@ -174,11 +232,14 @@ lg_cmdbuf_submit(struct lg_cmdbuf *cb, int fd)
       req.nr_bos = cb->nr_bos;
       req.cmds_size = cb->used * sizeof(uint32_t);
 
+      if (lg_trace_enabled())
+         lg_trace_submit(cb);
       if (drmIoctl(fd, DRM_IOCTL_LAGUNA_SUBMIT, &req)) {
          ret = -errno;
          fprintf(stderr, "laguna: command submission failed: %s\n",
                  strerror(errno));
       }
+      lg_trace("D %d\n", ret);
    }
 
    lg_cmdbuf_reset(cb);
