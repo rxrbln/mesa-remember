@@ -41,15 +41,15 @@
 #define LG_X_FLAGS		0x20000000
 #define LG_X_RIGHT_MAJOR	0x80000000
 
+/* 16.16, wrapping modulo 2^32 like the HAL's __ftol: the engine's
+ * accumulators wrap, so sliver gradients stay exact at the sampled pixels */
 static inline int32_t
 lg_fix(double f)
 {
    f *= 65536.0;
-   if (f >= 2147483647.0)
-      return INT32_MAX;
-   if (f <= -2147483648.0)
-      return INT32_MIN;
-   return (int32_t) lrint(f);
+   if (!(fabs(f) < 9.2e18))
+      return f > 0.0 ? INT32_MAX : INT32_MIN;
+   return (int32_t) (uint32_t) (uint64_t) llrint(f);
 }
 
 /* Unsigned 16.16 for depth, z * 65536 in 16.16 */
