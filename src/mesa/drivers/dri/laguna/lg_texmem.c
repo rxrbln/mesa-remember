@@ -72,7 +72,34 @@ lgStoredFormat( const lgContextPtr lmesa, mesa_format format, GLuint variant,
       return format == MESA_FORMAT_B8G8R8A8_UNORM || partial_alpha ?
 	     MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G5R5A1_UNORM;
    default:
+      break;
+   }
+   /* 8 bit luminance / alpha / intensity system copies */
+   if (lgTexFormatBits( format ) != ~0u)
       return format;
+   if (lmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_32)
+      return MESA_FORMAT_B8G8R8A8_UNORM;
+   return format == MESA_FORMAT_L_UNORM8 ? MESA_FORMAT_B5G6R5_UNORM :
+	  MESA_FORMAT_B4G4R4A4_UNORM;
+}
+
+/* One RGBA texel in an engine format */
+static GLuint
+lgPackTexel( mesa_format format, const GLubyte c[4] )
+{
+   switch (format) {
+   case MESA_FORMAT_B8G8R8A8_UNORM:
+      return ((GLuint) c[3] << 24) | (c[0] << 16) | (c[1] << 8) | c[2];
+   case MESA_FORMAT_B5G6R5_UNORM:
+      return ((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3);
+   case MESA_FORMAT_B5G5R5A1_UNORM:
+      return (c[3] >= 0x80 ? 0x8000 : 0) | ((c[0] >> 3) << 10) |
+	     ((c[1] >> 3) << 5) | (c[2] >> 3);
+   case MESA_FORMAT_B2G3R3_UNORM:
+      return ((c[0] >> 5) << 5) | ((c[1] >> 5) << 2) | (c[2] >> 6);
+   default:
+      return ((c[3] >> 4) << 12) | ((c[0] >> 4) << 8) | ((c[1] >> 4) << 4) |
+	     (c[2] >> 4);
    }
 }
 
@@ -139,13 +166,17 @@ lgUploadLevel( lgContextPtr lmesa, struct gl_texture_image *texImage,
    GLubyte *src, *row, *buf, (*rgba)[4] = NULL;
    GLint srcStride;
 
+   /* Variants and the 8 bit system formats are packed from RGBA */
+   const GLboolean convert = variant != LG_TEX_IMAGE ||
+			     stored != texImage->TexFormat;
+
    bytes = _mesa_get_format_bytes( stored );
-   elem = variant == LG_TEX_IMAGE ? lg_format_elem_size( stored ) : bytes;
+   elem = convert ? bytes : lg_format_elem_size( stored );
 
    buf = malloc( sw * bytes );
-   if (variant != LG_TEX_IMAGE)
+   if (convert)
       rgba = malloc( w * sizeof(*rgba) );
-   if (!buf || (variant != LG_TEX_IMAGE && !rgba)) {
+   if (!buf || (convert && !rgba)) {
       free( buf );
       free( rgba );
       return GL_FALSE;
@@ -176,8 +207,15 @@ lgUploadLevel( lgContextPtr lmesa, struct gl_texture_image *texImage,
 	    else
 	       sx = repeat_s ? x % w : MIN2( x, w - 1 );
 	    if (rgba) {
-	       const GLuint v = lgVariantTexel( variant, stored, rgba[sx],
-						lmesa->alpha_key );
+	       GLubyte c[4] = { rgba[sx][0], rgba[sx][1], rgba[sx][2],
+				rgba[sx][3] };
+	       GLuint v;
+
+	       /* GL_ALPHA is stored white: MODULATE keeps the colour */
+	       if (texImage->_BaseFormat == GL_ALPHA)
+		  c[0] = c[1] = c[2] = 0xff;
+	       v = variant == LG_TEX_IMAGE ? lgPackTexel( stored, c ) :
+		   lgVariantTexel( variant, stored, c, lmesa->alpha_key );
 
 	       if (bytes == 4)
 		  ((GLuint *) buf)[x] = v;
