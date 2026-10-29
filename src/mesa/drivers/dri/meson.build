@@ -69,6 +69,11 @@ if with_dri_s3virge
   _dri_drivers += libs3v
   _dri_link += 's3virge_dri.so'
 endif
+if with_dri_laguna
+  subdir('laguna')
+  _dri_drivers += liblaguna
+  _dri_link += 'laguna_dri.so'
+endif
 if with_dri_ffb
   subdir('ffb')
   _dri_drivers += libffb

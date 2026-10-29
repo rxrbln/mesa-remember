@@ -184,7 +184,7 @@ if dri_drivers.contains('auto')
   if system_has_kms_drm
     # TODO: PPC, Sparc
     if ['x86', 'x86_64'].contains(host_machine.cpu_family())
-      dri_drivers = ['i915', 'i965', 'r100', 'r200', 'nouveau', 'mga', 'glint', 'mach64', 's3virge', 'i810', 'r128', 'sis', 'unichrome', 'savage', 'tdfx', 'i128', 'permedia', 'mystique', 'verite']
+      dri_drivers = ['i915', 'i965', 'r100', 'r200', 'nouveau', 'mga', 'glint', 'mach64', 's3virge', 'i810', 'r128', 'sis', 'unichrome', 'savage', 'tdfx', 'i128', 'permedia', 'mystique', 'verite', 'laguna']
     elif ['arm', 'aarch64'].contains(host_machine.cpu_family())
       dri_drivers = []
     elif ['mips', 'mips64', 'riscv32', 'riscv64'].contains(host_machine.cpu_family())
@@ -222,6 +222,7 @@ with_dri_i128 = dri_drivers.contains('i128')
 with_dri_permedia = dri_drivers.contains('permedia') or dri_drivers.contains('permedia2')
 with_dri_mystique = dri_drivers.contains('mystique')
 with_dri_verite = dri_drivers.contains('verite')
+with_dri_laguna = dri_drivers.contains('laguna')
 
 with_dri = dri_drivers.length() != 0
 

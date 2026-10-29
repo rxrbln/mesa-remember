@@ -103,6 +103,7 @@ bool is_kernel_mga(int fd);
 bool is_kernel_mach64(int fd);
 bool is_kernel_r128(int fd);
 bool is_kernel_s3virge(int fd);
+bool is_kernel_laguna(int fd);
 bool is_kernel_i810(int fd);
 bool is_kernel_sis(int fd);
 bool is_kernel_via(int fd);
@@ -141,6 +142,7 @@ static const struct {
    { 0x3d3d, "permedia", permedia_chip_ids, ARRAY_SIZE(permedia_chip_ids) },
    { 0x104c, "permedia", ti_permedia_chip_ids, ARRAY_SIZE(ti_permedia_chip_ids) },
    { 0x5333, "s3virge", NULL, -1, is_kernel_s3virge },
+   { 0x1013, "laguna", NULL, -1, is_kernel_laguna },
    { 0x1039, "sis", NULL, -1, is_kernel_sis },
    { 0x1106, "unichrome", NULL, -1, is_kernel_via },
    { 0x5333, "savage", NULL, -1, is_kernel_savage },

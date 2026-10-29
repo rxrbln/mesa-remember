@@ -176,6 +176,17 @@ is_kernel_s3virge(int fd)
    return is_s3virge;
 }
 
+/* Other Cirrus Logic devices are not driven by laguna */
+bool
+is_kernel_laguna(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_laguna = kernel_driver && strcmp(kernel_driver, "laguna") == 0;
+
+   free(kernel_driver);
+   return is_laguna;
+}
+
 /* Intel i810/i815 share the vendor ID with the i915 driven chips */
 bool
 is_kernel_i810(int fd)

@@ -1,0 +1,458 @@
+/*
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ * All Rights Reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * on the rights to use, copy, modify, merge, publish, distribute, sub
+ * license, and/or sell copies of the Software, and to permit persons to whom
+ * the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.  IN NO EVENT SHALL
+ * THE AUTHORS AND/OR THEIR SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+/**
+ * \file lg_setup.c
+ * CL-GD5465 triangle setup as computed by the Cirrus D3D HAL (CLVMD3D.DLL
+ * v1.70c), see docs/cl-gd5465/3D-NOTES.md: the long edge from the top to
+ * the bottom vertex, span widths, row counts and every attribute as start
+ * value at the long edge on the first row, step along that edge per row and
+ * step per pixel.  Perspective texturing uses the HAL's quadratic through
+ * the vertices and edge midpoints.
+ */
+
+#include <math.h>
+
+#include "drm-uapi/laguna_drm.h"
+#include "lg_setup.h"
+
+#define LG_X_BIAS		0xffff		/* first pixel = ceil(x) */
+#define LG_X_FLAGS		0x20000000
+#define LG_X_RIGHT_MAJOR	0x80000000
+
+static inline int32_t
+lg_fix(double f)
+{
+   f *= 65536.0;
+   if (f >= 2147483647.0)
+      return INT32_MAX;
+   if (f <= -2147483648.0)
+      return INT32_MIN;
+   return (int32_t) lrint(f);
+}
+
+/* Unsigned 16.16 for depth, z * 65536 in 16.16 */
+static inline uint32_t
+lg_ufix(double f)
+{
+   f *= 65536.0;
+   if (f >= 4294967295.0)
+      return 0xffffffffu;
+   if (f <= 0.0)
+      return 0;
+   return (uint32_t) llrint(f);
+}
+
+struct lg_plane {
+   double ex1, ey1, ex2, ey2, inv;	/* edge vectors of the sorted vertices */
+   double x0, y0;
+   double xs, ys;			/* start: long edge on the first row */
+   double slope;			/* long edge dx per row */
+   int right;
+};
+
+static void
+lg_grad(const struct lg_plane *p, double a0, double a1, double a2,
+        double *start, double *edge, double *dx)
+{
+   const double d1 = a1 - a0, d2 = a2 - a0;
+   const double gx = (d1 * p->ey2 - d2 * p->ey1) * p->inv;
+   const double gy = (d2 * p->ex1 - d1 * p->ex2) * p->inv;
+
+   *start = a0 + (p->xs - p->x0) * gx + (p->ys - p->y0) * gy;
+   *edge = gy + p->slope * gx;
+   *dx = p->right ? -gx : gx;
+}
+
+/* start, edge step, pixel step of one attribute */
+static uint32_t *
+lg_emit3(uint32_t *w, const struct lg_plane *p, double a0, double a1,
+         double a2, double scale, double bias)
+{
+   double s, e, d;
+
+   lg_grad(p, a0, a1, a2, &s, &e, &d);
+   s += bias;
+   if (bias > 0.0 && s >= 256.0)
+      s = 255.99998;
+   w[0] = lg_fix(s * scale);
+   w[3] = lg_fix(e * scale);
+   w[6] = lg_fix(d * scale);
+   return w;
+}
+
+/* Three attributes interleaved: starts, edge steps, pixel steps */
+static uint32_t *
+lg_emit_rgb(uint32_t *w, const struct lg_plane *p, const double a[3][3],
+            double bias)
+{
+   int i;
+
+   for (i = 0; i < 3; i++)
+      lg_emit3(w + i, p, a[0][i], a[1][i], a[2][i], 1.0, bias);
+   return w + 9;
+}
+
+/*
+ * Quadratic through the perspective correct values at the vertices and
+ * the edge midpoints (CLVMD3D 0xb00ba300), coefficients relative to v0.
+ */
+static void
+lg_quad_fit(const double px[3], const double py[3], const double t[3],
+            const double w[3], double c[6])
+{
+   static const int pair[6][2] = { {0, 0}, {1, 1}, {2, 2}, {0, 1}, {1, 2}, {0, 2} };
+   double m[6][7];
+   int i, j, k;
+
+   for (i = 0; i < 6; i++) {
+      const int a = pair[i][0], b = pair[i][1];
+      const double x = (px[a] + px[b]) * 0.5 - px[0];
+      const double y = (py[a] + py[b]) * 0.5 - py[0];
+
+      m[i][0] = 1.0;
+      m[i][1] = x;
+      m[i][2] = y;
+      m[i][3] = x * x;
+      m[i][4] = x * y;
+      m[i][5] = y * y;
+      m[i][6] = (t[a] * w[a] + t[b] * w[b]) / (w[a] + w[b]);
+   }
+
+   /* Gauss elimination with partial pivoting */
+   for (i = 0; i < 6; i++) {
+      int piv = i;
+
+      for (j = i + 1; j < 6; j++)
+         if (fabs(m[j][i]) > fabs(m[piv][i]))
+            piv = j;
+      for (k = 0; k < 7; k++) {
+         const double tmp = m[i][k];
+
+         m[i][k] = m[piv][k];
+         m[piv][k] = tmp;
+      }
+      if (m[i][i] == 0.0) {
+         for (k = 0; k < 6; k++)
+            c[k] = k ? 0.0 : t[0];
+         return;
+      }
+      for (j = i + 1; j < 6; j++) {
+         const double f = m[j][i] / m[i][i];
+
+         for (k = i; k < 7; k++)
+            m[j][k] -= f * m[i][k];
+      }
+   }
+   for (i = 5; i >= 0; i--) {
+      double s = m[i][6];
+
+      for (k = i + 1; k < 6; k++)
+         s -= m[i][k] * c[k];
+      c[i] = s / m[i][i];
+   }
+}
+
+/* V, U start and first differences, then the second differences */
+static uint32_t *
+lg_emit_persp(uint32_t *w, const struct lg_plane *p, const double px[3],
+              const double py[3], const double tu[3], const double tv[3],
+              const double rhw[3])
+{
+   const double s = p->slope, x = p->xs - px[0], y = p->ys - py[0];
+   double c[2][6], f[2], fe[2], fx[2], dde[2], ddx[2], dxe[2];
+   int i;
+
+   lg_quad_fit(px, py, tv, rhw, c[0]);
+   lg_quad_fit(px, py, tu, rhw, c[1]);
+   for (i = 0; i < 2; i++) {
+      const double *k = c[i];
+      const double gx = k[1] + k[3] * (2.0 * x + 1.0) + k[4] * y;
+
+      f[i] = k[0] + k[1] * x + k[2] * y + k[3] * x * x + k[4] * x * y +
+             k[5] * y * y;
+      fe[i] = k[1] * s + k[2] + k[3] * (2.0 * x * s + s * s) +
+              k[4] * (x + s * y + s) + k[5] * (2.0 * y + 1.0);
+      ddx[i] = 2.0 * k[3];
+      dde[i] = 2.0 * (k[3] * s * s + k[4] * s + k[5]);
+      dxe[i] = 2.0 * k[3] * s + k[4];
+      fx[i] = p->right ? -(gx - 2.0 * k[3]) : gx;
+      if (p->right)
+         dxe[i] = -dxe[i];
+   }
+   w[0] = lg_fix(f[0]);
+   w[1] = lg_fix(f[1]);
+   w[2] = lg_fix(fe[0]);
+   w[3] = lg_fix(fe[1]);
+   w[4] = lg_fix(fx[0]);
+   w[5] = lg_fix(fx[1]);
+   w[6] = lg_fix(dde[0] * 256.0);
+   w[7] = lg_fix(dde[1] * 256.0);
+   w[8] = lg_fix(ddx[0] * 256.0);
+   w[9] = lg_fix(ddx[1] * 256.0);
+   w[10] = lg_fix(dxe[0] * 256.0);
+   w[11] = lg_fix(dxe[1] * 256.0);
+   return w + 12;
+}
+
+static uint32_t
+lg_words(uint32_t f)
+{
+   const uint32_t alpha = !!(f & LAGUNA_PRIM_ALPHA);
+   uint32_t n = 11;
+
+   if (f & LAGUNA_PRIM_GOURAUD)
+      n += 6;
+   if (f & LAGUNA_PRIM_Z)
+      n += 3;
+   if (f & LAGUNA_PRIM_TEXTURE)
+      n += (f & LAGUNA_PRIM_PERSPECTIVE) ? 12 : 6;
+   n += 3 * alpha;
+   if (f & LAGUNA_PRIM_SPECULAR)
+      n += 9 + alpha;
+   return n;
+}
+
+unsigned
+lg_setup_triangle(const struct lg_setup *s, const struct lg_vtx *va,
+                  const struct lg_vtx *vb, const struct lg_vtx *vc,
+                  uint32_t *out)
+{
+   const struct lg_vtx *v[3] = { va, vb, vc }, *t;
+   const uint32_t f = s->flags;
+   struct lg_plane p;
+   double yc[3], sl_up = 0.0, sl_lo = 0.0, w0, wm, dw_up, dw_lo;
+   double px[3], py[3];
+   int upper, lower, total, i;
+   uint32_t *w = out + 1;
+
+   /* Top, middle and bottom vertex; of two on the top row the left one
+    * starts the long edge, of two on the bottom row the left one ends it
+    */
+   for (i = 0; i < 2; i++) {
+      int j;
+
+      for (j = 0; j < 2 - i; j++) {
+         if (v[j]->y > v[j + 1]->y ||
+             (v[j]->y == v[j + 1]->y && v[j]->x > v[j + 1]->x)) {
+            t = v[j];
+            v[j] = v[j + 1];
+            v[j + 1] = t;
+         }
+      }
+   }
+   if (v[1]->y == v[2]->y && v[1]->x < v[2]->x) {
+      t = v[1];
+      v[1] = v[2];
+      v[2] = t;
+   }
+
+   for (i = 0; i < 3; i++) {
+      px[i] = v[i]->x;
+      py[i] = v[i]->y;
+      yc[i] = ceil(py[i]);
+   }
+   total = (int) (yc[2] - yc[0]);
+   if (total <= 0 || py[2] == py[0])
+      return 0;
+
+   p.x0 = px[0];
+   p.y0 = py[0];
+   p.ex1 = px[1] - px[0];
+   p.ey1 = py[1] - py[0];
+   p.ex2 = px[2] - px[0];
+   p.ey2 = py[2] - py[0];
+   {
+      const double det = p.ex1 * p.ey2 - p.ex2 * p.ey1;
+
+      if (det == 0.0)
+         return 0;
+      p.inv = 1.0 / det;
+   }
+   p.slope = p.ex2 / p.ey2;
+   p.ys = yc[0];
+   p.xs = px[0] + (p.ys - py[0]) * p.slope;
+   if (py[1] > py[0])
+      sl_up = p.ex1 / p.ey1;
+   if (py[2] > py[1])
+      sl_lo = (px[2] - px[1]) / (py[2] - py[1]);
+
+   upper = (int) (yc[1] - yc[0]) - 1;
+   lower = (int) (yc[2] - yc[1]);
+
+   /* The middle vertex left of the long edge: spans run leftwards */
+   p.right = px[1] < px[0] + p.ey1 * p.slope;
+
+   if (upper < 0) {
+      /* No row above the middle vertex: one part on the lower edge */
+      const double xe = px[1] + (p.ys - py[1]) * sl_lo;
+
+      w0 = (p.right ? p.xs - xe : xe - p.xs) + 1.0;
+      wm = w0;
+      dw_up = p.right ? p.slope - sl_lo : sl_lo - p.slope;
+      dw_lo = 0.0;
+      upper = total - 1;
+      lower = 0;
+   } else {
+      const double xe = px[0] + (p.ys - py[0]) * sl_up;
+
+      w0 = (p.right ? p.xs - xe : xe - p.xs) + 1.0;
+      dw_up = p.right ? p.slope - sl_up : sl_up - p.slope;
+      if (lower > 0) {
+         const double xl = px[0] + (yc[1] - py[0]) * p.slope;
+         const double xm = px[1] + (yc[1] - py[1]) * sl_lo;
+
+         wm = (p.right ? xl - xm : xm - xl) + 1.0;
+         dw_lo = p.right ? p.slope - sl_lo : sl_lo - p.slope;
+      } else {
+         wm = 1.0;
+         dw_lo = 0.0;
+         upper = total - 1;
+      }
+   }
+
+   w[0] = ((uint32_t) (lg_fix(p.xs) + LG_X_BIAS) & 0x0fffffff) | LG_X_FLAGS |
+          (p.right ? LG_X_RIGHT_MAJOR : 0);
+   w[1] = (uint32_t) p.ys << 16;
+   w[5] = lg_fix(p.slope);
+   w[6] = ((uint32_t) lower << 16) | (uint32_t) upper;
+   w[7] = lg_fix(w0);
+   w[8] = lg_fix(wm);
+   w[9] = lg_fix(dw_up);
+   w[10] = lg_fix(dw_lo);
+
+   /* Diffuse colour: start values, then the gradients when Gouraud */
+   {
+      double c[3][3];
+
+      for (i = 0; i < 3; i++) {
+         c[i][0] = v[i]->r;
+         c[i][1] = v[i]->g;
+         c[i][2] = v[i]->b;
+      }
+      if (f & LAGUNA_PRIM_GOURAUD) {
+         uint32_t tmp[9];
+
+         lg_emit_rgb(tmp, &p, (const double (*)[3]) c, 0.0);
+         for (i = 0; i < 3; i++) {
+            w[2 + i] = tmp[i];
+            w[11 + i] = tmp[3 + i];
+            w[14 + i] = tmp[6 + i];
+         }
+         w += 17;
+      } else {
+         /* Flat: the colour of the provoking vertex vc */
+         w[2] = lg_fix(vc->r);
+         w[3] = lg_fix(vc->g);
+         w[4] = lg_fix(vc->b);
+         w += 11;
+      }
+   }
+
+   if (f & LAGUNA_PRIM_Z) {
+      double st, e, d;
+
+      lg_grad(&p, v[0]->z, v[1]->z, v[2]->z, &st, &e, &d);
+      w[0] = lg_ufix(st * 65536.0);
+      w[1] = lg_fix(e * 65536.0);
+      w[2] = lg_fix(d * 65536.0);
+      w += 3;
+   }
+
+   if (f & LAGUNA_PRIM_TEXTURE) {
+      double tu[3], tv[3];
+
+      for (i = 0; i < 3; i++) {
+         tu[i] = v[i]->u * s->tex_w;
+         tv[i] = v[i]->v * s->tex_h;
+      }
+      if (f & LAGUNA_PRIM_PERSPECTIVE) {
+         const double rhw[3] = { v[0]->rhw, v[1]->rhw, v[2]->rhw };
+
+         w = lg_emit_persp(w, &p, px, py, tu, tv, rhw);
+      } else {
+         double sv, ev, dv, su, eu, du;
+
+         lg_grad(&p, tv[0], tv[1], tv[2], &sv, &ev, &dv);
+         lg_grad(&p, tu[0], tu[1], tu[2], &su, &eu, &du);
+         w[0] = lg_fix(sv);
+         w[1] = lg_fix(su);
+         w[2] = lg_fix(ev);
+         w[3] = lg_fix(eu);
+         w[4] = lg_fix(dv);
+         w[5] = lg_fix(du);
+         w += 6;
+      }
+   }
+
+   /* Interpolated alpha (blending) or fog factor, 1..256 */
+   if (f & LAGUNA_PRIM_ALPHA) {
+      double a[3];
+
+      for (i = 0; i < 3; i++)
+         a[i] = (f & LAGUNA_PRIM_BLEND) ? v[i]->a : v[i]->sa;
+      /* Blend alpha is interpolated even with flat shading */
+      if (f & (LAGUNA_PRIM_GOURAUD | LAGUNA_PRIM_BLEND)) {
+         uint32_t tmp[7];
+
+         lg_emit3(tmp, &p, a[0], a[1], a[2], 1.0, 1.0);
+         w[0] = tmp[0];
+         w[1] = tmp[3];
+         w[2] = tmp[6];
+      } else {
+         /* Flat shading covers the fog factor */
+         const double av = vc->sa + 1.0;
+
+         w[0] = lg_fix(av >= 256.0 ? 255.99998 : av);
+         w[1] = 0;
+         w[2] = 0;
+      }
+      w += 3;
+   }
+
+   if (f & LAGUNA_PRIM_SPECULAR) {
+      double c[3][3];
+
+      if (f & LAGUNA_PRIM_ALPHA)
+         *w++ = 0;
+      if (f & LAGUNA_PRIM_GOURAUD) {
+         for (i = 0; i < 3; i++) {
+            c[i][0] = v[i]->sr;
+            c[i][1] = v[i]->sg;
+            c[i][2] = v[i]->sb;
+         }
+         w = lg_emit_rgb(w, &p, (const double (*)[3]) c, 0.0);
+      } else {
+         w[0] = lg_fix(vc->sr);
+         w[1] = lg_fix(vc->sg);
+         w[2] = lg_fix(vc->sb);
+         for (i = 3; i < 9; i++)
+            w[i] = 0;
+         w += 9;
+      }
+   }
+
+   out[0] = LAGUNA_PRIM_TRIANGLE | f | lg_words(f);
+   return 1 + lg_words(f);
+}
