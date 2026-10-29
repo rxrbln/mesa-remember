@@ -52,12 +52,13 @@ get_rt_format(mesa_format format)
  * surface: keep one of the framebuffer's bound (writes are masked in
  * CONTROL0), or alias the depth buffer for a depth-only FBO. */
 static struct nouveau_surface *
-nv04_color_surface(struct gl_framebuffer *fb)
+nv04_color_surface(struct gl_context *ctx, struct gl_framebuffer *fb,
+		   struct gl_renderbuffer *zrb)
 {
 	static const gl_buffer_index idx[] = {
-		BUFFER_BACK_LEFT, BUFFER_FRONT_LEFT, BUFFER_COLOR0, BUFFER_DEPTH,
-		BUFFER_STENCIL,
+		BUFFER_BACK_LEFT, BUFFER_FRONT_LEFT, BUFFER_COLOR0,
 	};
+	struct nouveau_surface *d = &to_nv04_context(ctx)->dummy_color, *z;
 	unsigned i;
 
 	if (fb->_ColorDrawBuffers[0])
@@ -66,7 +67,21 @@ nv04_color_surface(struct gl_framebuffer *fb)
 		if (fb->Attachment[idx[i]].Renderbuffer)
 			return &to_nouveau_renderbuffer(
 				fb->Attachment[idx[i]].Renderbuffer)->surface;
-	return NULL;
+	if (!zrb)
+		return NULL;
+
+	/* depth only: the masked colour writes go to a buffer of their own,
+	 * never over the zeta buffer; the engines need equal bpp */
+	z = &to_nouveau_renderbuffer(zrb)->surface;
+	if (!d->bo || d->cpp != z->cpp || d->width < z->width ||
+	    d->height < z->height)
+		nouveau_surface_alloc(ctx, d, TILED,
+				      NOUVEAU_BO_VRAM | NOUVEAU_BO_MAP,
+				      z->cpp == 2 ? MESA_FORMAT_B5G6R5_UNORM :
+						    MESA_FORMAT_B8G8R8X8_UNORM,
+				      MAX2(z->width, d->width),
+				      MAX2(z->height, d->height));
+	return d->bo ? d : NULL;
 }
 
 static unsigned
@@ -131,8 +146,12 @@ nv04_emit_framebuffer(struct gl_context *ctx, int emit)
 		return;
 	}
 
+	zrb = fb->Attachment[BUFFER_DEPTH].Renderbuffer ?
+	      fb->Attachment[BUFFER_DEPTH].Renderbuffer :
+	      fb->Attachment[BUFFER_STENCIL].Renderbuffer;
+
 	/* Render target */
-	s = nv04_color_surface(fb);
+	s = nv04_color_surface(ctx, fb, zrb);
 	if (s) {
 		rt_format |= nv04_rt_format(s);
 		zeta_pitch = rt_pitch = s->pitch;
@@ -143,9 +162,6 @@ nv04_emit_framebuffer(struct gl_context *ctx, int emit)
 	}
 
 	/* depth/stencil; a stencil-only buffer is S8Z24 storage as well */
-	zrb = fb->Attachment[BUFFER_DEPTH].Renderbuffer ?
-	      fb->Attachment[BUFFER_DEPTH].Renderbuffer :
-	      fb->Attachment[BUFFER_STENCIL].Renderbuffer;
 	if (zrb) {
 		s = &to_nouveau_renderbuffer(zrb)->surface;
 

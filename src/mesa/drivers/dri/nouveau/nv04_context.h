@@ -44,6 +44,7 @@ struct nv04_context {
 	float nv03_screen_k;		/* NV03 screen-aligned sample shift */
 	bool nv03_repeat;		/* NV03 GL_REPEAT coordinate shift */
 	struct nouveau_surface dummy_texture;
+	struct nouveau_surface dummy_color;	/* depth-only render target */
 	float viewport[16];
 	unsigned stipple;		/* line stipple counter */
 	bool swrast;			/* primitives go to swrast_setup */

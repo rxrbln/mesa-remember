@@ -317,13 +317,14 @@ constant_blend_factor(GLenum f)
 
 /* state the triangle engines cannot render: logic ops, more than one
  * colour draw buffer (GL_FRONT_AND_BACK), select and feedback render
- * modes, blend equations other than add,
+ * modes, polygon stipple, blend equations other than add,
  * separate alpha blending and constant colour factors (EXT_blend_minmax/
  * _color) */
 static bool
 swtnl_needs_swrast(struct gl_context *ctx)
 {
 	return ctx->RenderMode != GL_RENDER ||
+	       ctx->Polygon.StippleFlag ||
 	       (ctx->Color.ColorLogicOpEnabled &&
 		ctx->Color._LogicOp != COLOR_LOGICOP_COPY) ||
 	       ctx->DrawBuffer->_NumColorDrawBuffers > 1 ||

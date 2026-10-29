@@ -179,6 +179,7 @@ nv04_context_destroy(struct gl_context *ctx)
 	nv04_surface_takedown(ctx);
 	nv04_render_destroy(ctx);
 	nouveau_surface_ref(NULL, &to_nv04_context(ctx)->dummy_texture);
+	nouveau_surface_ref(NULL, &to_nv04_context(ctx)->dummy_color);
 
 	nouveau_object_del(&nctx->hw.eng3d);
 	nouveau_object_del(&nctx->hw.eng3dm);
