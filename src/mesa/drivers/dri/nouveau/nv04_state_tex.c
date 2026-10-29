@@ -66,7 +66,9 @@ nv04_emit_tex_obj(struct gl_context *ctx, int emit)
 	struct nouveau_surface *s;
 	uint32_t format = 0xa0, filter = 0x1010;
 
-	if (ctx->Texture.Unit[i]._Current) {
+	/* 3D textures render through swrast, the engines get the dummy */
+	if (ctx->Texture.Unit[i]._Current &&
+	    ctx->Texture.Unit[i]._Current->Target != GL_TEXTURE_3D) {
 		struct gl_texture_object *t = ctx->Texture.Unit[i]._Current;
 		const struct gl_sampler_object *sa = _mesa_get_samplerobj(ctx, i);
 		int base = t->Attrib.BaseLevel, lod_max = 1, lod_bias = 0;

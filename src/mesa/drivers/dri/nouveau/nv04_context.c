@@ -214,6 +214,9 @@ nv04_context_create(struct nouveau_screen *screen, gl_api api,
 	/* the engines cannot render into the swizzled miptree: generate
 	 * mipmaps with the CPU box filter instead of meta render passes */
 	ctx->Driver.GenerateMipmap = _mesa_generate_mipmap;
+	/* 3D textures in swrast storage and rendering, 128^3 at most */
+	ctx->Const.Max3DTextureLevels = 8;
+
 	/* no texture borders: Mesa strips them at specification */
 	ctx->Const.StripTextureBorder = GL_TRUE;
 

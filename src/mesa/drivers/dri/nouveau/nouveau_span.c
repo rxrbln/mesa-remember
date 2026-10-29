@@ -40,7 +40,7 @@ renderbuffer_map_unmap(struct gl_context *ctx, struct gl_renderbuffer *rb,
 {
 	struct nouveau_surface *s;
 
-	if (!rb || !map)
+	if (!rb || !map || !to_nouveau_renderbuffer(rb)->surface.bo)
 		return;
 	s = &to_nouveau_renderbuffer(rb)->surface;
 	nouveau_bo_map(s->bo, NOUVEAU_BO_RDWR, context_client(ctx));

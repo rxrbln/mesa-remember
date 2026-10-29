@@ -58,29 +58,40 @@ nv04_color_surface(struct gl_context *ctx, struct gl_framebuffer *fb,
 	static const gl_buffer_index idx[] = {
 		BUFFER_BACK_LEFT, BUFFER_FRONT_LEFT, BUFFER_COLOR0,
 	};
-	struct nouveau_surface *d = &to_nv04_context(ctx)->dummy_color, *z;
-	unsigned i;
+	struct nouveau_surface *d = &to_nv04_context(ctx)->dummy_color, *c = NULL;
+	unsigned i, cpp, w, h;
 
 	if (fb->_ColorDrawBuffers[0])
-		return &to_nouveau_renderbuffer(fb->_ColorDrawBuffers[0])->surface;
-	for (i = 0; i < ARRAY_SIZE(idx); i++)
+		c = &to_nouveau_renderbuffer(fb->_ColorDrawBuffers[0])->surface;
+	for (i = 0; !c && i < ARRAY_SIZE(idx); i++)
 		if (fb->Attachment[idx[i]].Renderbuffer)
-			return &to_nouveau_renderbuffer(
+			c = &to_nouveau_renderbuffer(
 				fb->Attachment[idx[i]].Renderbuffer)->surface;
-	if (!zrb)
-		return NULL;
+	if (c && c->bo)
+		return c;
 
-	/* depth only: the masked colour writes go to a buffer of their own,
-	 * never over the zeta buffer; the engines need equal bpp */
-	z = &to_nouveau_renderbuffer(zrb)->surface;
-	if (!d->bo || d->cpp != z->cpp || d->width < z->width ||
-	    d->height < z->height)
+	/* depth only or colour in swrast storage (3D texture slice): the
+	 * masked or unused colour writes go to a buffer of their own, never
+	 * over the zeta buffer; the engines need equal bpp */
+	if (zrb) {
+		struct nouveau_surface *z = &to_nouveau_renderbuffer(zrb)->surface;
+
+		cpp = z->cpp;
+		w = z->width;
+		h = z->height;
+	} else {
+		cpp = 4;
+		w = fb->Width;
+		h = fb->Height;
+	}
+	if (!w || !h)
+		return NULL;
+	if (!d->bo || d->cpp != cpp || d->width < w || d->height < h)
 		nouveau_surface_alloc(ctx, d, TILED,
 				      NOUVEAU_BO_VRAM | NOUVEAU_BO_MAP,
-				      z->cpp == 2 ? MESA_FORMAT_B5G6R5_UNORM :
-						    MESA_FORMAT_B8G8R8X8_UNORM,
-				      MAX2(z->width, d->width),
-				      MAX2(z->height, d->height));
+				      cpp == 2 ? MESA_FORMAT_B5G6R5_UNORM :
+						 MESA_FORMAT_B8G8R8X8_UNORM,
+				      MAX2(w, d->width), MAX2(h, d->height));
 	return d->bo ? d : NULL;
 }
 

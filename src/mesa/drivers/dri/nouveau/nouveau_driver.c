@@ -134,6 +134,10 @@ nouveau_clear(struct gl_context *ctx, GLbitfield buffers)
 		if (buf & BUFFER_BITS_COLOR) {
 			const float *color = ctx->Color.ClearColor.f;
 
+			/* swrast storage (3D texture slice): meta clears */
+			if (!s->bo)
+				continue;
+
 			if (fb->Attachment[i].Renderbuffer->_BaseFormat ==
 			    GL_LUMINANCE_ALPHA)
 				value = pack_la_clamp_f(

@@ -44,6 +44,14 @@
 #include "drivers/common/meta.h"
 #include "swrast/s_texfetch.h"
 #include "util/macros.h"
+#include "swrast/swrast.h"
+
+/* 3D textures have no hardware: swrast storage, sampling and rendering */
+static inline bool
+soft_texture(const struct gl_texture_object *t)
+{
+	return t && t->Target == GL_TEXTURE_3D;
+}
 
 
 static struct gl_texture_object *
@@ -92,6 +100,8 @@ nouveau_teximage_free(struct gl_context *ctx, struct gl_texture_image *ti)
 {
 	struct nouveau_teximage *nti = to_nouveau_teximage(ti);
 
+	if (nti->base.Buffer)
+		_swrast_free_texture_image_buffer(ctx, ti);
 	nouveau_surface_ref(NULL, &nti->surface);
 }
 
@@ -109,7 +119,13 @@ nouveau_map_texture_image(struct gl_context *ctx,
 	struct nouveau_surface *st = &nti->transfer.surface;
 	struct nouveau_client *client = context_client(ctx);
 
-	/* Nouveau has no support for 3D or cubemap textures. */
+	if (soft_texture(ti->TexObject)) {
+		_swrast_map_teximage(ctx, ti, slice, x, y, w, h, mode, map,
+				     stride);
+		return;
+	}
+
+	/* no hardware cube map textures */
 	assert(slice == 0);
 
 	if (s->bo) {
@@ -166,6 +182,11 @@ nouveau_unmap_texture_image(struct gl_context *ctx, struct gl_texture_image *ti,
 	struct nouveau_teximage *nti = to_nouveau_teximage(ti);
 	struct nouveau_surface *s = &nti->surface;
 	struct nouveau_surface *st = &nti->transfer.surface;
+
+	if (soft_texture(ti->TexObject)) {
+		_swrast_unmap_teximage(ctx, ti, slice);
+		return;
+	}
 
 	if (st->bo) {
 		context_drv(ctx)->surface_copy(ctx, s, st, nti->transfer.x,
@@ -455,6 +476,8 @@ relayout_texture(struct gl_context *ctx, struct gl_texture_object *t)
 	struct gl_texture_image *base = t->Image[0][t->Attrib.BaseLevel];
 
 	free_tails(t);
+	if (soft_texture(t))
+		return;
 
 	/* NV03: square power of two levels down to 4x4, packed in VRAM */
 	if (base && context_chipset(ctx) < 0x04) {
@@ -550,6 +573,9 @@ nouveau_texture_validate(struct gl_context *ctx, struct gl_texture_object *t)
 	struct nouveau_texture *nt = to_nouveau_texture(t);
 	int i, last = get_last_level(t);
 
+	if (soft_texture(t))
+		return GL_FALSE;
+
 	if (context_chipset(ctx) < 0x04 && t->Image[0][t->Attrib.BaseLevel])
 		last = nv03_last_level(t, last);
 
@@ -622,6 +648,9 @@ void
 nouveau_texture_reallocate(struct gl_context *ctx, struct gl_texture_object *t)
 {
 	int last = get_last_level(t);
+
+	if (soft_texture(t))
+		return;
 
 	if (context_chipset(ctx) < 0x04 && t->Image[0][t->Attrib.BaseLevel])
 		last = nv03_last_level(t, last);
@@ -761,6 +790,12 @@ nouveau_teximage_123d(struct gl_context *ctx, GLuint dims,
                       GLenum format, GLenum type, const GLvoid *pixels,
                       const struct gl_pixelstore_attrib *packing)
 {
+	if (soft_texture(ti->TexObject)) {
+		_mesa_store_teximage(ctx, dims, ti, format, type, pixels,
+				     packing);
+		context_dirty_i(ctx, TEX_OBJ, ctx->Texture.CurrentUnit);
+		return;
+	}
 	nouveau_teximage(ctx, dims, ti, 0, format, type, pixels,
 			 packing, GL_FALSE);
 }
@@ -777,6 +812,9 @@ nouveau_compressed_teximage(struct gl_context *ctx, GLuint dims,
 static GLboolean
 nouveau_teximage_alloc(struct gl_context *ctx, struct gl_texture_image *ti)
 {
+	if (soft_texture(ti->TexObject))
+		return _swrast_alloc_texture_image_buffer(ctx, ti);
+
 	nouveau_teximage(ctx, 3, ti, 0, 0, 0, NULL,
 			 &ctx->DefaultPacking,
 			 _mesa_is_format_compressed(ti->TexFormat));
@@ -843,6 +881,12 @@ nouveau_texsubimage_123d(struct gl_context *ctx, GLuint dims,
                          GLenum format, GLenum type, const void *pixels,
                          const struct gl_pixelstore_attrib *packing)
 {
+	if (soft_texture(ti->TexObject)) {
+		_mesa_store_texsubimage(ctx, dims, ti, xoffset, yoffset,
+					zoffset, width, height, depth, format,
+					type, pixels, packing);
+		return;
+	}
 	nouveau_texsubimage(ctx, dims, ti, xoffset, yoffset, zoffset,
 			    width, height, depth, 0, format, type, pixels,
 			    packing, GL_FALSE);

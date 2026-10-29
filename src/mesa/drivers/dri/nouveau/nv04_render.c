@@ -32,6 +32,7 @@
 #include "nv04_driver.h"
 #include "nv03_3d.h"
 #include "nouveau_texture.h"
+#include "nouveau_fbo.h"
 #include "main/state.h"
 #include "main/samplerobj.h"
 #include "util/u_math.h"
@@ -349,7 +350,8 @@ constant_blend_factor(GLenum f)
 
 /* state the triangle engines cannot render: logic ops, more than one
  * colour draw buffer (GL_FRONT_AND_BACK), select and feedback render
- * modes, polygon stipple, texture combine beyond the combiners, blend
+ * modes, polygon stipple, 3D textures, texture combine beyond the
+ * combiners, blend
  * equations other than add,
  * separate alpha blending and constant colour factors (EXT_blend_minmax/
  * _color) */
@@ -358,6 +360,13 @@ swtnl_needs_swrast(struct gl_context *ctx)
 {
 	return ctx->RenderMode != GL_RENDER ||
 	       ctx->Polygon.StippleFlag ||
+	       (ctx->DrawBuffer->_ColorDrawBuffers[0] &&
+		!to_nouveau_renderbuffer(
+			ctx->DrawBuffer->_ColorDrawBuffers[0])->surface.bo) ||
+	       (ctx->Texture.Unit[0]._Current &&
+		ctx->Texture.Unit[0]._Current->Target == GL_TEXTURE_3D) ||
+	       (ctx->Texture.Unit[1]._Current &&
+		ctx->Texture.Unit[1]._Current->Target == GL_TEXTURE_3D) ||
 	       (context_chipset(ctx) >= 0x04 && combine_needs_swrast(ctx)) ||
 	       (ctx->Color.ColorLogicOpEnabled &&
 		ctx->Color._LogicOp != COLOR_LOGICOP_COPY) ||

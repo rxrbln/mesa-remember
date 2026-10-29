@@ -28,6 +28,7 @@
 #include "nouveau_driver.h"
 #include "nouveau_fbo.h"
 #include "swrast/s_renderbuffer.h"
+#include "swrast/swrast.h"
 #include "nouveau_context.h"
 #include "nouveau_texture.h"
 
@@ -278,6 +279,13 @@ nouveau_render_texture(struct gl_context *ctx, struct gl_framebuffer *fb,
 	struct gl_renderbuffer *rb = att->Renderbuffer;
 	struct gl_texture_image *ti = rb->TexImage;
 
+	/* 3D texture slices have swrast storage: swrast renders them */
+	if (ti->TexObject->Target == GL_TEXTURE_3D) {
+		_swrast_render_texture(ctx, fb, att);
+		context_dirty(ctx, FRAMEBUFFER);
+		return;
+	}
+
 	/* Update the renderbuffer fields from the texture. */
 	nouveau_surface_ref(&to_nouveau_teximage(ti)->surface,
 			    &to_nouveau_renderbuffer(rb)->surface);
@@ -289,7 +297,10 @@ static void
 nouveau_finish_render_texture(struct gl_context *ctx,
 			      struct gl_renderbuffer *rb)
 {
-	if (rb && rb->TexImage)
+	if (rb && rb->TexImage &&
+	    rb->TexImage->TexObject->Target == GL_TEXTURE_3D)
+		_swrast_finish_render_texture(ctx, rb);
+	else if (rb && rb->TexImage)
 		texture_dirty(rb->TexImage->TexObject);
 }
 
