@@ -173,7 +173,9 @@ get_input_arg(struct combiner_state *rc, int arg, int flags)
 	(rc)->hw |= get_input_arg(rc, arg, flags) << COMBINER_SHIFT(in)
 
 #define UNSIGNED_OP(rc)							\
-	(rc)->hw |= ((rc)->logscale ?					\
+	(rc)->hw |= ((rc)->logscale == 2 ?				\
+		     NV04_MULTITEX_TRIANGLE_COMBINE_COLOR_MAP_SCALE4 :	\
+		     (rc)->logscale ?					\
 		     NV04_MULTITEX_TRIANGLE_COMBINE_COLOR_MAP_SCALE2 :	\
 		     NV04_MULTITEX_TRIANGLE_COMBINE_COLOR_MAP_IDENTITY)
 #define SIGNED_OP(rc)							\
@@ -231,7 +233,13 @@ setup_combiner(struct combiner_state *rc)
 		break;
 
 	default:
-		assert(0);
+		/* GL_SUBTRACT renders through swrast (nv04_render.c) */
+		INPUT_ARG(rc, 0, 0, 0);
+		INPUT_SRC(rc, 1, ZERO, INVERT);
+		INPUT_SRC(rc, 2, ZERO, 0);
+		INPUT_SRC(rc, 3, ZERO, 0);
+		UNSIGNED_OP(rc);
+		break;
 	}
 }
 

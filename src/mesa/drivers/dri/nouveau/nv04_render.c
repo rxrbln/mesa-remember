@@ -308,6 +308,38 @@ swtnl_restart(struct gl_context *ctx, int multi, unsigned vertex_size)
 
 static void swtnl_install_hooks(struct gl_context *ctx);
 
+/* texture combine the combiners cannot do: GL_SUBTRACT (no negation),
+ * ADD_SIGNED scaled by 4 (no such map), unit 1 with its own constant
+ * colour (one factor register) */
+static bool
+combine_needs_swrast(struct gl_context *ctx)
+{
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		const struct gl_tex_env_combine_state *c =
+			ctx->Texture.FixedFuncUnit[i]._CurrentCombine;
+		int j;
+
+		if (!ctx->Texture.Unit[i]._Current || !c)
+			continue;
+		if (c->ModeRGB == GL_SUBTRACT || c->ModeA == GL_SUBTRACT ||
+		    (c->ModeRGB == GL_ADD_SIGNED && c->ScaleShiftRGB == 2) ||
+		    (c->ModeA == GL_ADD_SIGNED && c->ScaleShiftA == 2))
+			return true;
+		if (i == 0)
+			continue;
+		for (j = 0; j < 4; j++)
+			if ((c->SourceRGB[j] == GL_CONSTANT ||
+			     c->SourceA[j] == GL_CONSTANT) &&
+			    memcmp(ctx->Texture.FixedFuncUnit[0].EnvColor,
+				   ctx->Texture.FixedFuncUnit[1].EnvColor,
+				   4 * sizeof(GLfloat)))
+				return true;
+	}
+	return false;
+}
+
 static bool
 constant_blend_factor(GLenum f)
 {
@@ -317,7 +349,8 @@ constant_blend_factor(GLenum f)
 
 /* state the triangle engines cannot render: logic ops, more than one
  * colour draw buffer (GL_FRONT_AND_BACK), select and feedback render
- * modes, polygon stipple, blend equations other than add,
+ * modes, polygon stipple, texture combine beyond the combiners, blend
+ * equations other than add,
  * separate alpha blending and constant colour factors (EXT_blend_minmax/
  * _color) */
 static bool
@@ -325,6 +358,7 @@ swtnl_needs_swrast(struct gl_context *ctx)
 {
 	return ctx->RenderMode != GL_RENDER ||
 	       ctx->Polygon.StippleFlag ||
+	       (context_chipset(ctx) >= 0x04 && combine_needs_swrast(ctx)) ||
 	       (ctx->Color.ColorLogicOpEnabled &&
 		ctx->Color._LogicOp != COLOR_LOGICOP_COPY) ||
 	       ctx->DrawBuffer->_NumColorDrawBuffers > 1 ||
@@ -576,6 +610,24 @@ swtnl_point_v(struct gl_context *ctx, const float *v)
 		memcpy(q[k], v, n * 4);
 		q[k][0] = v[0] + (k == 1 || k == 2 ? r : -r);
 		q[k][1] = v[1] + (k >= 2 ? r : -r);
+	}
+
+	/* point sprites: s, t across the quad on the replacing units, t from
+	 * the upper (or lower) edge in GL window orientation */
+	if (ctx->Point.PointSprite) {
+		bool top_small = to_nv04_context(ctx)->viewport[MAT_SY] < 0;
+		bool upper = ctx->Point.SpriteOrigin != GL_LOWER_LEFT;
+		int u;
+
+		for (u = 0; u < 2 && 6 + 2 * u + 1 < n; u++) {
+			if (!(ctx->Point.CoordReplace & (1 << u)))
+				continue;
+			for (k = 0; k < 4; k++) {
+				q[k][6 + 2 * u] = k == 1 || k == 2 ? 1.0f : 0.0f;
+				q[k][7 + 2 * u] = (k >= 2) == (top_small == upper) ?
+						  1.0f : 0.0f;
+			}
+		}
 	}
 	swtnl_emit_quad(ctx, q);
 }

@@ -221,6 +221,10 @@ nv04_context_create(struct nouveau_screen *screen, gl_api api,
 	if (context_chipset(ctx) >= 0x04) {
 		ctx->Extensions.EXT_blend_equation_separate = true;
 		ctx->Extensions.EXT_blend_func_separate = true;
+		/* the combiners, GL_SUBTRACT through swrast */
+		ctx->Extensions.ARB_texture_env_combine = true;
+		/* points are quads: sprites replace their coordinates */
+		ctx->Extensions.ARB_point_sprite = true;
 	}
 
 	/* GL constants.  NV03 (RIVA 128) has a single TMU and no multitexture

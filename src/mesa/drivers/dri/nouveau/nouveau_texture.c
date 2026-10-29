@@ -207,6 +207,9 @@ nouveau_choose_tex_format(struct gl_context *ctx, GLenum target,
 	case GL_COMPRESSED_RGBA:
 		return MESA_FORMAT_B8G8R8A8_UNORM;
 	case GL_RGB5_A1:
+		/* NV04 renders no A1R5G5B5: store it renderable with alpha */
+		if (context_chipset(ctx) < 0x10)
+			return MESA_FORMAT_B8G8R8A8_UNORM;
 		return MESA_FORMAT_B5G5R5A1_UNORM;
 
 	case GL_RGB:
