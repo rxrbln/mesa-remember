@@ -92,10 +92,127 @@ static void wc2_tex_sub_image(struct gl_context *ctx, GLuint dims, struct gl_tex
 	wc2_tex_obj(img->TexObject)->dirty = true;
 }
 
+static unsigned wc2_tex_store(const struct gl_texture_image *img);
+
+/*
+ * glCopyTexSubImage2D on the engine (docs/wildcat2/RTT-NOTES.md 2): the
+ * level's registers as the upload sets them, the vendor's 37 copy from the
+ * back buffer, then the level read back as RGBA8 (42f08000) into Mesa's
+ * image, so system memory stays the texture's master copy.  The level
+ * must be resident and current.
+ */
+static bool wc2_copy_tex_engine(struct gl_context *ctx, struct gl_texture_image *img, GLint x,
+				GLint y, struct gl_renderbuffer *rb, GLint sx, GLint sy, GLsizei w,
+				GLsizei h)
+{
+	struct wc2_context *wctx = wc2_context(ctx);
+	struct wc2_tex_obj *t = wc2_tex_obj(img->TexObject);
+	struct gl_framebuffer *fb = ctx->ReadBuffer;
+	unsigned W = img->Width, H = img->Height, i;
+	struct drm_wildcat2_read rd = { 0 };
+	struct gl_pixelstore_attrib pk = ctx->DefaultPacking;
+	uint32_t words[64], *texels, g2_0, addr, g4_9, n = 0;
+	GLubyte *rgba, *map;
+	GLint stride;
+	bool ok;
+
+	wc2_validate(ctx);
+	if (t->base.Target != GL_TEXTURE_2D || img->Border || img->Level >= WC2_TEX_LEVELS ||
+	    !t->level[img->Level] || t->dirty || wctx->fallback || wctx->target < 0 ||
+	    fb != ctx->DrawBuffer || rb != fb->_ColorReadBuffer ||
+	    fb->_ColorReadBufferIndex != BUFFER_BACK_LEFT || ctx->_ImageTransferState)
+		return false;
+	g2_0 = util_logbase2(img->Width2) | util_logbase2(img->Height2) << 4 |
+	       wc2_tex_store(img) << 28;
+	addr = (uint32_t)t->level[img->Level]->bus;
+	g4_9 = wctx->hw.g4[9];
+	words[n++] = WC2_RAST(2);
+	words[n++] = 0x5b000002;
+	words[n++] = 0x5a000000;
+	words[n++] = WC2_RAST(9);
+	words[n++] = 0x54ff00ff;
+	words[n++] = 0x61000001;
+	words[n++] = 0;
+	words[n++] = 0x62800009;
+	words[n++] = g2_0;
+	words[n++] = addr;
+	words[n++] = 0x1000;
+	words[n++] = 0x64000200;
+	words[n++] = g4_9;
+	/* source: the bottom row and left column on the screen */
+	words[n++] = WC2_RAST(0xa);
+	words[n++] = 0x540101ff;
+	words[n++] = 0x51000000;
+	words[n++] = 0x64080200;
+	words[n++] = g4_9;
+	words[n++] = 0;
+	words[n++] = 0x37000008;
+	words[n++] = (uint32_t)w << 16 | x;
+	words[n++] = (uint32_t)h << 16 | y;
+	words[n++] = 0x00010000;
+	words[n++] = (uint32_t)(wctx->oy + fb->Height - 1 - sy) << 16 | (wctx->ox + sx);
+	words[n++] = WC2_RAST(2);
+	words[n++] = 0x5a000001;
+	words[n++] = 0x5b000001;
+	/* the level back as RGBA8 (TEXTURE-NOTES 3.3) */
+	words[n++] = WC2_RAST(0xf);
+	words[n++] = 0x54ff01ff;
+	words[n++] = 0x61000001;
+	words[n++] = 0;
+	words[n++] = 0x62800009;
+	words[n++] = g2_0;
+	words[n++] = addr;
+	words[n++] = 0x1000;
+	words[n++] = 0x42f08000;
+	words[n++] = W << 16;
+	words[n++] = H << 16;
+	words[n++] = 1 << 16;
+	for (i = 0; i < 4; i++)
+		words[n++] = 0x51000000;
+
+	texels = malloc((size_t)W * H * 4);
+	rgba = malloc((size_t)W * H * 4);
+	ok = texels && rgba;
+	if (ok) {
+		wc2_cmd_flush(wctx);
+		rd.words = (uintptr_t)words;
+		rd.count = n;
+		rd.nread = W * H;
+		rd.data = (uintptr_t)texels;
+		ok = !drmIoctl(wctx->screen->fd, DRM_IOCTL_WILDCAT2_READ, &rd);
+		wctx->hw_dirty = true;
+	}
+	if (ok) {
+		for (i = 0; i < W * H; i++) {
+			rgba[4 * i] = texels[i];
+			rgba[4 * i + 1] = texels[i] >> 8;
+			rgba[4 * i + 2] = texels[i] >> 16;
+			rgba[4 * i + 3] = texels[i] >> 24;
+		}
+		pk.RowLength = W;
+		pk.SkipPixels = x;
+		pk.SkipRows = y;
+		ctx->Driver.MapTextureImage(ctx, img, 0, x, y, w, h, GL_MAP_WRITE_BIT, &map, &stride);
+		ok = map && _mesa_texstore(ctx, 2, img->_BaseFormat, img->TexFormat, stride, &map,
+					   w, h, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba, &pk);
+		if (map)
+			ctx->Driver.UnmapTextureImage(ctx, img, 0);
+	}
+	free(texels);
+	free(rgba);
+	/* a failed read leaves the board newer than system memory: upload it again */
+	if (!ok)
+		t->dirty = true;
+	return ok;
+}
+
 static void wc2_copy_tex_sub_image(struct gl_context *ctx, GLuint dims,
 				   struct gl_texture_image *img, GLint x, GLint y, GLint z,
 				   struct gl_renderbuffer *rb, GLint sx, GLint sy, GLsizei w, GLsizei h)
 {
+	if (dims == 2 && !z && w > 0 && h > 0 &&
+	    wc2_copy_tex_engine(ctx, img, x, y, rb, sx, sy, w, h))
+		return;
 	_mesa_meta_CopyTexSubImage(ctx, dims, img, x, y, z, rb, sx, sy, w, h);
 	wc2_tex_obj(img->TexObject)->dirty = true;
 }
