@@ -66,6 +66,11 @@ static void wc2_delete_renderbuffer(struct gl_context *ctx, struct gl_renderbuff
 
 	wc2_bo_reference(&wrb->bo, NULL);
 	free(wrb->soft);
+	/* an image of DRI2 buffers belongs to the renderbuffer */
+	if (wrb->image && wrb->image->loader_private == wrb) {
+		wc2_bo_reference(&wrb->image->bo, NULL);
+		free(wrb->image);
+	}
 	_mesa_delete_renderbuffer(ctx, rb);
 }
 
@@ -131,9 +136,13 @@ static void wc2_map_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer 
 		wc2_sync(ctx);
 		map = wc2_bo_map(wrb->image->bo);
 		stride = wrb->image->pitch;
+		if (map)
+			map += (size_t)wrb->image->y * stride + wrb->image->x * 4;
 	} else if (wrb->bo) {
 		wc2_sync(ctx);
 		map = wc2_bo_map(wrb->bo);
+		if (map)
+			map += (size_t)wrb->y * stride + wrb->x * 4;
 	} else {
 		map = wrb->soft;
 	}
@@ -150,6 +159,7 @@ static void wc2_map_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer 
 		uint32_t *dst;
 		GLuint i, j;
 
+		/* map points at the rectangle: unmap writes back relative to it */
 		wrb->swapped = malloc((size_t)h * w * 4);
 		if (!wrb->swapped) {
 			*out_map = NULL;
@@ -202,6 +212,8 @@ static void wc2_unmap_renderbuffer(struct gl_context *ctx, struct gl_renderbuffe
 		const uint32_t *src = (const uint32_t *)wrb->swapped;
 		GLuint i, j;
 
+		if (map)
+			map += (size_t)wrb->y * wrb->pitch + wrb->x * 4;
 		for (i = 0; map && i < wrb->map_h; i++) {
 			uint32_t *dst = (uint32_t *)(map + (size_t)(wrb->map_y + i) * wrb->pitch) +
 					wrb->map_x;
@@ -266,6 +278,83 @@ static void wc2_update_depth(struct wc2_context *wctx, struct gl_framebuffer *fb
 	wrb->pitch = wc2_layout_pitch(fb->Width) * 4;
 }
 
+/*
+ * GLX DRI2: the X driver hands out the back buffer and depth/stencil as
+ * rectangles of screen B and of the layout's depth buffer, the origin in the
+ * buffer flags (y << 16 | x); SwapBuffers copies the rectangle to the window.
+ */
+static void wc2_update_dri2_buffers(struct wc2_context *wctx, __DRIdrawable *drawable)
+{
+	struct gl_framebuffer *fb = drawable->driverPrivate;
+	__DRIscreen *screen = wctx->screen->dri;
+	struct gl_renderbuffer *back = fb->Attachment[BUFFER_BACK_LEFT].Renderbuffer;
+	struct gl_renderbuffer *depth = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
+	unsigned int att[4];
+	__DRIbuffer *buf;
+	int i, n = 0, count = 0, target = -1;
+
+	if (!back)
+		return;
+	att[n++] = __DRI_BUFFER_BACK_LEFT;
+	att[n++] = 32;
+	if (depth) {
+		att[n++] = __DRI_BUFFER_DEPTH_STENCIL;
+		att[n++] = 32;
+	}
+	buf = screen->dri2.loader->getBuffersWithFormat(drawable, &drawable->w, &drawable->h,
+							att, n / 2, &count, drawable->loaderPrivate);
+	if (!buf)
+		return;
+	for (i = 0; i < count; i++) {
+		struct wc2_bo *bo = wc2_bo_open(wctx->screen->fd, buf[i].name);
+		int x = buf[i].flags & 0xffff, y = buf[i].flags >> 16;
+
+		if (!bo)
+			continue;
+		if (buf[i].attachment == __DRI_BUFFER_BACK_LEFT) {
+			struct wc2_renderbuffer *wrb = wc2_renderbuffer(back);
+			__DRIimage *img = wrb->image && wrb->image->loader_private == wrb ? wrb->image
+											: calloc(1, sizeof(*img));
+
+			if (!img) {
+				wc2_bo_reference(&bo, NULL);
+				continue;
+			}
+			wc2_bo_reference(&img->bo, NULL);
+			img->bo = bo;
+			img->width = drawable->w;
+			img->height = drawable->h;
+			img->pitch = buf[i].pitch;
+			img->x = x;
+			img->y = y;
+			img->format = back->Format;
+			img->loader_private = wrb;
+			wrb->image = img;
+			if (bo->region == WILDCAT2_GEM_SCREEN_A || bo->region == WILDCAT2_GEM_SCREEN_B) {
+				target = bo->region == WILDCAT2_GEM_SCREEN_B;
+				wctx->ox = x;
+				wctx->oy = y;
+			}
+		} else if (depth) {
+			struct wc2_renderbuffer *wrb = wc2_renderbuffer(depth);
+
+			free(wrb->soft);
+			wrb->soft = NULL;
+			wc2_bo_reference(&wrb->bo, NULL);
+			wrb->bo = bo;
+			wrb->pitch = buf[i].pitch;
+			wrb->x = x;
+			wrb->y = y;
+		} else {
+			wc2_bo_reference(&bo, NULL);
+		}
+	}
+	if (drawable == wctx->dri->driDrawablePriv)
+		wctx->target = wctx->screen->build ? target : -1;
+	_mesa_resize_framebuffer(&wctx->ctx, fb, drawable->w, drawable->h);
+	wctx->ctx.NewState |= _NEW_BUFFERS;
+}
+
 /* the image loader's front and back buffers (intel_update_image_buffers) */
 void wc2_update_buffers(struct wc2_context *wctx, __DRIdrawable *drawable)
 {
@@ -278,8 +367,12 @@ void wc2_update_buffers(struct wc2_context *wctx, __DRIdrawable *drawable)
 	int target;
 
 	drawable->lastStamp = drawable->dri2.stamp;
-	if (!screen->image.loader)
+	if (!screen->image.loader) {
+		if (screen->dri2.loader && screen->dri2.loader->base.version >= 3 &&
+		    screen->dri2.loader->getBuffersWithFormat)
+			wc2_update_dri2_buffers(wctx, drawable);
 		return;
+	}
 	if (front && (_mesa_is_front_buffer_drawing(fb) || _mesa_is_front_buffer_reading(fb) || !back))
 		mask |= __DRI_IMAGE_BUFFER_FRONT;
 	if (back)
@@ -305,6 +398,7 @@ void wc2_update_buffers(struct wc2_context *wctx, __DRIdrawable *drawable)
 	/* the engine renders only into the draw drawable's screen */
 	if (drawable == wctx->dri->driDrawablePriv) {
 		wctx->target = wctx->screen->build ? target : -1;
+		wctx->ox = wctx->oy = 0;
 		wc2_update_depth(wctx, fb);
 	}
 	_mesa_resize_framebuffer(&wctx->ctx, fb, drawable->w, drawable->h);

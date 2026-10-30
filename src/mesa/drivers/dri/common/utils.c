@@ -218,6 +218,12 @@ driCreateConfigs(mesa_format format,
       /* MESA_FORMAT_B5G5R5X1_UNORM */
       {{ 0x00007C00, 0x000003E0, 0x0000001F, 0x00000000 },
        { 10, 5, 0, -1 }},
+      /* MESA_FORMAT_X8R8G8B8_UNORM: B, G, R, X bytes read as a big-endian word */
+      {{ 0x0000FF00, 0x00FF0000, 0xFF000000, 0x00000000 },
+       { 8, 16, 24, -1 }},
+      /* MESA_FORMAT_A8R8G8B8_UNORM */
+      {{ 0x0000FF00, 0x00FF0000, 0xFF000000, 0x000000FF },
+       { 8, 16, 24, 0 }},
    };
 
    const uint32_t * masks;
@@ -242,6 +248,14 @@ driCreateConfigs(mesa_format format,
    case MESA_FORMAT_B5G5R5X1_UNORM:
       masks = format_table[11].masks;
       shifts = format_table[11].shifts;
+      break;
+   case MESA_FORMAT_X8R8G8B8_UNORM:
+      masks = format_table[12].masks;
+      shifts = format_table[12].shifts;
+      break;
+   case MESA_FORMAT_A8R8G8B8_UNORM:
+      masks = format_table[13].masks;
+      shifts = format_table[13].shifts;
       break;
    case MESA_FORMAT_B8G8R8X8_UNORM:
    case MESA_FORMAT_B8G8R8X8_SRGB:

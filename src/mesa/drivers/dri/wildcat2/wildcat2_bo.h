@@ -22,6 +22,7 @@ struct wc2_bo {
 
 struct wc2_bo *wc2_bo_create(int fd, uint64_t size);
 struct wc2_bo *wc2_bo_create_region(int fd, uint32_t region);
+struct wc2_bo *wc2_bo_open(int fd, uint32_t name);
 void *wc2_bo_map(struct wc2_bo *bo);
 void wc2_bo_reference(struct wc2_bo **dst, struct wc2_bo *src);
 

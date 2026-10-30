@@ -46,6 +46,7 @@ struct __DRIimageRec {
 	uint32_t fourcc;
 	mesa_format format;
 	void *loader_private;
+	int x, y;		/* origin of a DRI2 back buffer rectangle in its screen */
 };
 
 struct wc2_renderbuffer {
@@ -53,6 +54,7 @@ struct wc2_renderbuffer {
 	__DRIimage *image;	/* colour: window buffers from the image loader */
 	struct wc2_bo *bo;	/* depth/stencil: the layout buffer of the screens */
 	int pitch;
+	int x, y;		/* origin of the window's rectangle in bo */
 	GLubyte *soft;		/* depth/stencil of a window not on a screen */
 	GLubyte *swapped;	/* big-endian copy of a mapped depth buffer */
 	GLbitfield map_mode;
@@ -92,6 +94,7 @@ struct wc2_context {
 	bool hw_dirty;		/* hw differs from the stream */
 	bool hw_pending;	/* submitted, not waited for */
 	int target;		/* screen rendered into: 0 A, 1 B, -1 none */
+	int ox, oy;		/* origin of the drawable in that screen */
 	bool alpha_buffer;
 
 	GLuint fallback;

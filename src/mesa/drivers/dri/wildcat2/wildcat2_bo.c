@@ -48,6 +48,34 @@ struct wc2_bo *wc2_bo_create_region(int fd, uint32_t region)
 	return wc2_bo_new(fd, 0, region);
 }
 
+/* an object shared by flink name (DRI2 buffers of the X server) */
+struct wc2_bo *wc2_bo_open(int fd, uint32_t name)
+{
+	struct drm_gem_open op = { .name = name };
+	struct drm_wildcat2_gem_info gi = { 0 };
+	struct wc2_bo *bo;
+
+	if (drmIoctl(fd, DRM_IOCTL_GEM_OPEN, &op))
+		return NULL;
+	gi.handle = op.handle;
+	bo = calloc(1, sizeof(*bo));
+	if (!bo || drmIoctl(fd, DRM_IOCTL_WILDCAT2_GEM_INFO, &gi)) {
+		struct drm_gem_close cl = { .handle = op.handle };
+
+		drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &cl);
+		free(bo);
+		return NULL;
+	}
+	bo->fd = fd;
+	bo->handle = op.handle;
+	bo->size = gi.size;
+	bo->bus = gi.bus;
+	bo->mmap_offset = gi.mmap_offset;
+	bo->region = gi.region;
+	bo->refcount = 1;
+	return bo;
+}
+
 void *wc2_bo_map(struct wc2_bo *bo)
 {
 	void *map;

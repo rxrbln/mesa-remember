@@ -185,10 +185,12 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 		hw->g3[15] |= 0xff000000;
 	hw->g3[16] = 0x00ff0000;
 
-	/* group 4: the whole screen, one inclusive clip rectangle */
-	hw->g4[0] = (uint32_t)(h - 1) << 16;
+	/* group 4: origin (bottom - 1) << 16 | left of the drawable in its screen, one
+	 * inclusive clip rectangle around it (wcgdd 0x5eaae) */
+	hw->g4[0] = (uint32_t)(wctx->oy + h - 1) << 16 | wctx->ox;
 	hw->g4[1] = 1;
-	hw->g4[3] = (uint32_t)(h - 1) << 16 | (fb->Width - 1);
+	hw->g4[2] = (uint32_t)wctx->oy << 16 | wctx->ox;
+	hw->g4[3] = (uint32_t)(wctx->oy + h - 1) << 16 | (wctx->ox + fb->Width - 1);
 	hw->g4[8] = 0x00030000;
 	hw->g4[9] = WC2_G4_9_BACK | WC2_G4_9_DISPLAYED(wctx->target ^ 1);
 	if (!wctx->alpha_buffer)
