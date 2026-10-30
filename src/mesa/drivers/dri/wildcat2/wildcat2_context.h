@@ -93,7 +93,7 @@ struct wc2_context {
 	bool color_valid;
 	GLfloat tc[4];		/* last texture coordinate attribute */
 	bool tc_valid;
-	unsigned tc_size;	/* texture coordinates in the vertex: 0, 2 or 4 */
+	unsigned tc_size;	/* texture coordinates in the vertex: 0, 2, 3 or 4 */
 
 	struct wc2_hwstate hw;	/* state for the next draw */
 	bool hw_dirty;		/* hw differs from the stream */

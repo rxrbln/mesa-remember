@@ -42,10 +42,12 @@ static void wc2_set_vertex_format(struct gl_context *ctx)
 	};
 	unsigned n = 2, size = 0;
 
+	/* st, str for 3D textures, strq when projective */
 	if (wctx->hw.tex) {
-		size = VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 2 ? 4 : 2;
+		size = VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 3 ? 4 :
+		       wctx->hw.g2[3] & 0x2000 ? 3 : VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 2 ? 4 : 2;
 		map[n].attrib = _TNL_ATTRIB_TEX0;
-		map[n].format = size == 4 ? EMIT_4F : EMIT_2F;
+		map[n].format = size == 4 ? EMIT_4F : size == 3 ? EMIT_3F : EMIT_2F;
 		map[n++].offset = 0;
 	}
 	if (wctx->vertex_size && size == wctx->tc_size)
@@ -182,8 +184,9 @@ static void wc2_fast_verts(struct wc2_context *wctx, const struct wc2_arrays *a,
 			for (k = 1; k < a->tc_size; k++)
 				tc[k] = t[k];
 			if (!wctx->tc_valid || tc[0] != wctx->tc[0] || tc[1] != wctx->tc[1] ||
-			    (wctx->tc_size == 4 && (tc[2] != wctx->tc[2] || tc[3] != wctx->tc[3]))) {
-				cmd[c++] = wctx->tc_size == 4 ? WC2_ATTR_TEX_STRQ : WC2_ATTR_TEX_ST;
+			    (wctx->tc_size > 2 && tc[2] != wctx->tc[2]) ||
+			    (wctx->tc_size > 3 && tc[3] != wctx->tc[3])) {
+				cmd[c++] = WC2_ATTR_TEX(wctx->tc_size);
 				for (k = 0; k < wctx->tc_size; k++)
 					cmd[c++] = fui(tc[k]);
 				memcpy(wctx->tc, tc, sizeof(tc));

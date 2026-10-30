@@ -124,12 +124,22 @@ void wc2_init_texture_funcs(struct dd_function_table *functions)
 	functions->FinishRenderTexture = wc2_finish_render_texture;
 }
 
-/* 2 KiB pages of a 32 bit level (TEXTURE-NOTES section 4): 16x32 or 512 texel tiles */
-static uint64_t wc2_level_bytes(GLenum target, unsigned w, unsigned h)
+/* 2 KiB pages of a 32 bit level (TEXTURE-NOTES 4, FEATURES-NOTES 8): 512, 16x32, 8x8x8 texels */
+static uint64_t wc2_level_bytes(GLenum target, unsigned w, unsigned h, unsigned d)
 {
-	unsigned pages = target == GL_TEXTURE_1D ? DIV_ROUND_UP(w, 512)
-						 : DIV_ROUND_UP(w, 16) * DIV_ROUND_UP(h, 32);
+	unsigned pages;
 
+	switch (target) {
+	case GL_TEXTURE_1D:
+		pages = DIV_ROUND_UP(w, 512);
+		break;
+	case GL_TEXTURE_3D:
+		pages = DIV_ROUND_UP(w, 8) * DIV_ROUND_UP(h, 8) * DIV_ROUND_UP(d, 8);
+		break;
+	default:
+		pages = DIV_ROUND_UP(w, 16) * DIV_ROUND_UP(h, 32);
+		break;
+	}
 	return (uint64_t)pages * 2048;
 }
 
@@ -161,14 +171,15 @@ static struct wc2_bo *wc2_tex_alloc(struct wc2_context *wctx, uint64_t size, int
 /*
  * The display driver's upload (W2K 0x9116e): g1[0] = 0 and g1[19] = opaque
  * alpha, the level's layout in g2[0]/g2[23], its address in g2[3], then the
- * 36 texture write of RGBA8 words (R in bits 0..7) in GL row order.
+ * 36 texture write of RGBA8 words (R in bits 0..7) in GL row and slice order.
  */
 static bool wc2_upload_level(struct wc2_context *wctx, struct gl_texture_image *img,
 			     uint32_t addr, uint32_t dims)
 {
 	struct gl_context *ctx = &wctx->ctx;
-	unsigned w = img->Width, h = img->Height, x, y;
-	uint32_t *words = malloc(((size_t)w * h + 16) * sizeof(uint32_t)), *p;
+	unsigned w = img->Width, h = img->Height, d = img->Depth, x, y, z;
+	size_t texels = (size_t)w * h * d;
+	uint32_t *words = malloc((texels + 16) * sizeof(uint32_t)), *p;
 	uint8_t (*rgba)[4] = malloc((size_t)w * 4);
 	struct drm_wildcat2_submit s;
 	GLubyte *map;
@@ -181,13 +192,13 @@ static bool wc2_upload_level(struct wc2_context *wctx, struct gl_texture_image *
 		return false;
 	}
 	p = words;
-	*p++ = WC2_RAST(15 + w * h);
+	*p++ = WC2_RAST(15 + texels);
 	*p++ = 0x54ff00ff;
 	*p++ = 0x61080001;
 	*p++ = 0;
 	*p++ = 0xff000000;
 	*p++ = 0x62800001;
-	*p++ = util_logbase2(w) | util_logbase2(h) << 4;
+	*p++ = util_logbase2(w) | util_logbase2(h) << 4 | util_logbase2(d) << 8;
 	*p++ = dims;
 	*p++ = 0x54ff00ff;
 	*p++ = 0x62000008;
@@ -196,17 +207,21 @@ static bool wc2_upload_level(struct wc2_context *wctx, struct gl_texture_image *
 	*p++ = 0x36f08000;
 	*p++ = w << 16;
 	*p++ = h << 16;
-	*p++ = 1 << 16;
-	ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, w, h, GL_MAP_READ_BIT, &map, &stride);
-	for (y = 0; map && y < h; y++) {
-		_mesa_unpack_ubyte_rgba_row(img->TexFormat, w, map + (GLint)y * stride, rgba);
-		for (x = 0; x < w; x++)
-			*p++ = rgba[x][0] | rgba[x][1] << 8 | rgba[x][2] << 16 | (uint32_t)rgba[x][3] << 24;
+	*p++ = d << 16;
+	ok = true;
+	for (z = 0; ok && z < d; z++) {
+		ctx->Driver.MapTextureImage(ctx, img, z, 0, 0, w, h, GL_MAP_READ_BIT, &map, &stride);
+		ok = map != NULL;
+		for (y = 0; map && y < h; y++) {
+			_mesa_unpack_ubyte_rgba_row(img->TexFormat, w, map + (GLint)y * stride, rgba);
+			for (x = 0; x < w; x++)
+				*p++ = rgba[x][0] | rgba[x][1] << 8 | rgba[x][2] << 16 |
+				       (uint32_t)rgba[x][3] << 24;
+		}
+		if (map)
+			ctx->Driver.UnmapTextureImage(ctx, img, z);
 	}
-	if (map)
-		ctx->Driver.UnmapTextureImage(ctx, img, 0);
 	free(rgba);
-	ok = map != NULL;
 	if (ok) {
 		/* its own submit, between the command buffers */
 		wc2_cmd_flush(wctx);
@@ -239,7 +254,7 @@ static bool wc2_tex_resident(struct wc2_context *wctx, struct wc2_tex_obj *t, GL
 		wc2_bo_reference(&t->level[k], NULL);
 	for (k = base; k <= last; k++) {
 		struct gl_texture_image *img = t->base.Image[0][k];
-		uint64_t size = wc2_level_bytes(target, img->Width, img->Height);
+		uint64_t size = wc2_level_bytes(target, img->Width, img->Height, img->Depth);
 
 		/* consecutive levels in alternating banks (W2K 0x90374) */
 		t->level[k] = wc2_tex_alloc(wctx, size, bank < 0 ? 2 : bank ^ ((k - base) & 1));
@@ -342,7 +357,7 @@ bool wc2_tex_state(struct gl_context *ctx, struct wc2_hwstate *hw, uint32_t *fla
 	struct gl_texture_image *img;
 	GLuint base, last, k;
 	GLenum base_fmt, min;
-	int ws, wt;
+	int ws, wt, wr;
 	uint32_t env, dims, minf;
 	GLfloat bias;
 
@@ -350,20 +365,23 @@ bool wc2_tex_state(struct gl_context *ctx, struct wc2_hwstate *hw, uint32_t *fla
 	if (ctx->Texture._MaxEnabledTexImageUnit < 0)
 		return true;
 	if (ctx->Texture._MaxEnabledTexImageUnit > 0 || !obj ||
-	    (obj->Target != GL_TEXTURE_2D && obj->Target != GL_TEXTURE_1D) ||
+	    (obj->Target != GL_TEXTURE_2D && obj->Target != GL_TEXTURE_1D &&
+	     obj->Target != GL_TEXTURE_3D) ||
 	    fu->EnvMode == GL_COMBINE || fu->EnvMode == GL_ADD)
 		return false;
 	samp = _mesa_get_samplerobj(ctx, 0);
 	base = obj->Attrib.BaseLevel;
 	img = obj->Image[0][base];
 	if (!img || img->Border || !util_is_power_of_two_nonzero(img->Width) ||
-	    !util_is_power_of_two_nonzero(img->Height) || base >= WC2_TEX_LEVELS)
+	    !util_is_power_of_two_nonzero(img->Height) || !util_is_power_of_two_nonzero(img->Depth) ||
+	    base >= WC2_TEX_LEVELS)
 		return false;
 	base_fmt = img->_BaseFormat;
 	env = wc2_env(base_fmt, fu->EnvMode);
 	ws = wc2_wrap(samp->Attrib.WrapS);
 	wt = wc2_wrap(samp->Attrib.WrapT);
-	if (!env || ws < 0 || wt < 0)
+	wr = wc2_wrap(samp->Attrib.WrapR);
+	if (!env || ws < 0 || wt < 0 || wr < 0)
 		return false;
 	min = samp->Attrib.MinFilter;
 	last = base;
@@ -372,7 +390,8 @@ bool wc2_tex_state(struct gl_context *ctx, struct wc2_hwstate *hw, uint32_t *fla
 	for (k = base; k <= last; k++)
 		if (!obj->Image[0][k])
 			return false;
-	dims = obj->Target == GL_TEXTURE_2D ? 0x1000 : 0;
+	/* g2[23] dimensions: 1 1D, 2 2D, 3 3D (- 1, bits 12..13) */
+	dims = obj->Target == GL_TEXTURE_3D ? 0x2000 : obj->Target == GL_TEXTURE_2D ? 0x1000 : 0;
 	if (!wc2_tex_resident(wctx, wc2_tex_obj(obj), base, last, dims))
 		return false;
 
@@ -384,9 +403,11 @@ bool wc2_tex_state(struct gl_context *ctx, struct wc2_hwstate *hw, uint32_t *fla
 	case GL_LINEAR_MIPMAP_LINEAR: minf = 0x700; break;
 	default: minf = 0; break;
 	}
-	/* log2 size of level 0 (base level + BASE_LEVEL), wrap S/T, stored format 0 (32 bit) */
+	/* log2 size of level 0 (base level + BASE_LEVEL), wrap S/T/R, stored format 0 (32 bit) */
 	hw->g2[0] = (util_logbase2(img->Width) + base) |
-		    (obj->Target == GL_TEXTURE_2D ? (util_logbase2(img->Height) + base) << 4 : 0) |
+		    (obj->Target != GL_TEXTURE_1D ? (util_logbase2(img->Height) + base) << 4 : 0) |
+		    (obj->Target == GL_TEXTURE_3D ? (util_logbase2(img->Depth) + base) << 8 |
+						     wr << 22 : 0) |
 		    ws << 16 | wt << 19;
 	hw->g2[1] = wc2_abgr(samp->Attrib.state.border_color.f);
 	hw->g2[2] = samp->Attrib.MinLod > samp->Attrib.MaxLod ? 0x7c008400 :
@@ -404,8 +425,10 @@ bool wc2_tex_state(struct gl_context *ctx, struct wc2_hwstate *hw, uint32_t *fla
 	hw->g3[1] = wc2_abgr(fu->EnvColorUnclamped);
 	hw->tex = true;
 
-	/* the ICD's texture flags: texturing, REPLACE/DECAL without the vertex colour */
+	/* the ICD's texture flags: texturing, 3D, REPLACE/DECAL without the vertex colour */
 	*flags |= 0x100;
+	if (obj->Target == GL_TEXTURE_3D)
+		*flags |= 0x400;
 	if (fu->EnvMode == GL_REPLACE) {
 		if (base_fmt == GL_RGB || base_fmt == GL_LUMINANCE)
 			*flags |= 0x10000;

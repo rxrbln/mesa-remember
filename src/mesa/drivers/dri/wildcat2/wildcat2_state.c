@@ -14,6 +14,7 @@
 #include "util/u_math.h"
 
 #include "wildcat2_context.h"
+#include "wildcat2_gastate.h"
 
 /* blend factor nibbles (probe blendfactors), -1: no encoding known */
 static int wc2_blend_factor(GLenum f)
@@ -29,6 +30,10 @@ static int wc2_blend_factor(GLenum f)
 	case GL_ONE_MINUS_SRC_ALPHA: return 7;
 	case GL_DST_ALPHA: return 8;
 	case GL_ONE_MINUS_DST_ALPHA: return 9;
+	case GL_CONSTANT_COLOR: return 0xa;
+	case GL_ONE_MINUS_CONSTANT_COLOR: return 0xb;
+	case GL_CONSTANT_ALPHA: return 0xc;
+	case GL_ONE_MINUS_CONSTANT_ALPHA: return 0xd;
 	case GL_SRC_ALPHA_SATURATE: return 0xe;
 	default: return -1;
 	}
@@ -54,20 +59,90 @@ static bool wc2_blend(struct gl_context *ctx, uint32_t *g3_10)
 	const __typeof__(ctx->Color.Blend[0]) *b = &ctx->Color.Blend[0];
 	int srgb = wc2_blend_factor(b->SrcRGB), drgb = wc2_blend_factor(b->DstRGB);
 	int sa = wc2_blend_factor(b->SrcA), da = wc2_blend_factor(b->DstA);
+	uint32_t eq;
 
-	if (srgb < 0 || drgb < 0 || sa < 0 || da < 0 || da == 0xe ||
-	    b->EquationRGB != GL_FUNC_ADD || b->EquationA != GL_FUNC_ADD)
+	/* one equation for both (which field is RGB is open, FEATURES-NOTES 2) */
+	if (b->EquationRGB != b->EquationA)
+		return false;
+	switch (b->EquationRGB) {
+	case GL_FUNC_ADD: eq = 0; break;
+	case GL_FUNC_SUBTRACT: eq = 1; break;
+	case GL_FUNC_REVERSE_SUBTRACT: eq = 2; break;
+	case GL_MIN: eq = 3; break;
+	case GL_MAX: eq = 4; break;
+	default: return false;
+	}
+	/* equation in bits 20..22 and 28..30; MIN and MAX take the factors ONE, ONE */
+	if (eq >= 3) {
+		*g3_10 = eq << 28 | eq << 20 | 0x1111;
+		return true;
+	}
+	if (srgb < 0 || drgb < 0 || sa < 0 || da < 0 || da == 0xe)
 		return false;
 	/* saturate has the alpha factor 1 (SRC_ALPHA_SATURATE -> 0x1e) */
 	if (sa == 0xe)
 		sa = 1;
-	*g3_10 = srgb | sa << 4 | drgb << 8 | da << 12;
+	*g3_10 = eq << 28 | eq << 20 | srgb | sa << 4 | drgb << 8 | da << 12;
 	return true;
 }
 
 static uint32_t wc2_fui(GLfloat f)
 {
 	return fui(f);
+}
+
+/* LineWidth of the ICD (0x1c0fff14): trunc(w * 100) / 100, rounded, at least 1 */
+static unsigned wc2_line_width(GLfloat w)
+{
+	w = truncf(w * 100.0f) * 0.01f;
+	return w < 1.0f ? 1 : MIN2((unsigned)(w + 0.5f), 256);
+}
+
+/*
+ * The fog routine takes |row 2 of 0x220 x vertex| as the distance: with
+ * clip-space vertices the inverse projection gives Mesa's eye z.  The GA
+ * matrices are row-major.  The distance maps to the 32-entry table as
+ * t = d * s + o, t = 65536 at the table end (ICD 0x1c17b381).  False for a
+ * singular projection.
+ */
+static bool wc2_fog(struct gl_context *ctx, struct wc2_hwstate *hw)
+{
+	const struct gl_fog_attrib *fog = &ctx->Fog;
+	GLfloat inv[16], s, o = 0.0f;
+	GLubyte c[3];
+	int i;
+
+	if (!util_invert_mat4x4(inv, ctx->ProjectionMatrixStack.Top->m))
+		return false;
+
+	switch (fog->Mode) {
+	case GL_EXP:
+		hw->fog_table = wc2_fog_exp;
+		s = fog->Density * WC2_FOG_SCALE_EXP;
+		break;
+	case GL_EXP2:
+		hw->fog_table = wc2_fog_exp2;
+		s = fog->Density * WC2_FOG_SCALE_EXP2;
+		break;
+	default:
+		hw->fog_table = wc2_fog_linear;
+		s = fog->End != fog->Start ? 65536.0f / (fog->End - fog->Start) : 65536.0f;
+		if (s > 65536.0f)
+			s = 65536.0f;
+		o = -fog->Start * s;
+		break;
+	}
+	hw->fog_terms[0] = fui(s);
+	hw->fog_terms[1] = fui(o);
+	hw->fog_terms[2] = 0;
+	hw->fog_terms[3] = fui(o);
+	for (i = 0; i < 16; i++)
+		hw->fog_eye[i] = fui(inv[(i & 3) * 4 + (i >> 2)]);
+	for (i = 0; i < 3; i++)
+		UNCLAMPED_FLOAT_TO_UBYTE(c[i], fog->Color[i]);
+	hw->g3[2] = c[0] | c[1] << 8 | c[2] << 16;
+	hw->g1[0] |= WC2_G1_FOG;
+	return true;
 }
 
 static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *fallback)
@@ -91,10 +166,12 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 	memset(hw, 0, sizeof(*hw));
 	*fallback = 0;
 
-	if (ctx->Fog.Enabled)
+	/* fog from the fragment depth; fog coordinates have no GA input */
+	if (ctx->Fog.Enabled && ctx->Fog.FogCoordinateSource != GL_FRAGMENT_DEPTH_EXT)
 		*fallback |= WC2_FALLBACK_FOG;
-	if (ctx->Polygon.StippleFlag || ctx->Line.StippleFlag || ctx->Line.SmoothFlag ||
-	    ctx->Point.SmoothFlag || ctx->Polygon.SmoothFlag ||
+	/* smooth points up to size 3 and smooth lines of width 1 (FEATURES-NOTES 4) */
+	if ((ctx->Line.SmoothFlag && wc2_line_width(ctx->Line.Width) != 1) ||
+	    (ctx->Point.SmoothFlag && ctx->Point.Size > 3.0f) ||
 	    ctx->Polygon.FrontMode != GL_FILL || ctx->Polygon.BackMode != GL_FILL ||
 	    (ctx->Light.Enabled && ctx->Light.Model.TwoSide))
 		*fallback |= WC2_FALLBACK_RASTER;
@@ -134,9 +211,28 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 	/* viewport origin, signed 21.11: (v - 130.5) * 2048 */
 	hw->g1[1] = (uint32_t)(int32_t)((vp->X - 130.5f) * 2048.0f);
 	hw->g1[2] = (uint32_t)(int32_t)((vp->Y - 130.5f) * 2048.0f);
-	hw->g1[3] = (uint32_t)(ps + 0.5f) - 1;
-	hw->g1[4] = (uint32_t)(lw + 0.5f) - 1;
+	/* points, lines and stipple (gastate raster_line_point, raster_g17) */
+	hw->point_smooth = ctx->Point.SmoothFlag;
+	hw->g1[3] = hw->point_smooth ? 0 : (uint32_t)(ps + 0.5f) - 1;
+	hw->g1[4] = ctx->Line.SmoothFlag ? 0x80000000 : wc2_line_width(lw) - 1;
 	hw->g1[5] = 0x0000ffff;
+	if (ctx->Line.StippleFlag && ctx->Line.StipplePattern != 0xffff) {
+		hw->g1[4] |= 0x40000f00 | (uint32_t)(CLAMP(ctx->Line.StippleFactor, 1, 255) - 1) << 13;
+		hw->g1[5] = ctx->Line.StipplePattern;
+	}
+	if (ctx->Polygon.SmoothFlag)
+		hw->g1[7] |= 0x90000000;
+	if (ctx->Polygon.StippleFlag) {
+		bool ones = true;
+
+		/* Mesa keeps pixel 0 in bit 31 */
+		for (i = 0; i < 32; i++) {
+			hw->stipple[i] = util_bitreverse(ctx->PolygonStipple[i]);
+			ones &= hw->stipple[i] == 0xffffffff;
+		}
+		if (!ones)
+			hw->g1[7] |= 0x400ffc00;
+	}
 	hw->g1[13] = wc2_fui(ctx->Polygon.OffsetFactor);
 	hw->g1[14] = (uint32_t)(int32_t)ctx->Polygon.OffsetUnits;
 	hw->g1[18] = 0x00800000;
@@ -203,6 +299,8 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 	hw->viewport[5] = wc2_fui((GLfloat)((vp->Far + vp->Near) * 0.5 * 4294967040.0));
 	if (!wc2_tex_state(ctx, hw, &f))
 		*fallback |= WC2_FALLBACK_TEXTURE;
+	if (ctx->Fog.Enabled && !(*fallback & WC2_FALLBACK_FOG) && !wc2_fog(ctx, hw))
+		*fallback |= WC2_FALLBACK_FOG;
 
 	/*
 	 * Routine selectors: the ICD's derivation (tools/wildcat2/gastate.py,
@@ -224,12 +322,15 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 	if (!(f & 0x20000) && (!(f & 0x10000) || f & 1))
 		route |= f & 1 ? 0xc000 : 0x4000;
 	if (f & 0x100)
-		route |= ctx->Texture.Unit[0]._Current->Target == GL_TEXTURE_2D ? 0x60000 : 0x50000;
+		route |= f & 0x400 ? 0x70000 :
+			 ctx->Texture.Unit[0]._Current->Target == GL_TEXTURE_2D ? 0x60000 : 0x50000;
+	if (hw->fog_table)
+		route |= 0x400000;
 	for (i = 0; i < 4; i++)
 		hw->route[i] = route | 2;
 	hw->route[4] = route;
-	hw->sel0e0[0] = f & 0x80 ? 0xb5 : 0xb0;
-	hw->sel0e0[1] = 0xb0;
+	hw->sel0e0[1] = hw->point_smooth ? 0xb2 : 0xb0;
+	hw->sel0e0[0] = f & 0x80 ? 0xb5 : hw->sel0e0[1];
 	{
 		static const uint8_t sel0f0[16] = {
 			0x90, 0x91, 0x96, 0x96, 0x92, 0x93, 0x96, 0x96,
@@ -256,14 +357,24 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 		hw->sel110[0] = ccw ? (cfront ? 0xba : 0xb8) : (cback ? 0xbb : 0xb9);
 		hw->sel110[1] = ccw ? (cback ? 0xbb : 0xb9) : (cfront ? 0xba : 0xb8);
 		hw->sel110[2] = cback ? 0xbb : 0xb9;
-		hw->sel168 = f & 0x100 ? 0xae : 0xac;
+		hw->sel168 = hw->fog_table ? (f & 0x100 ? WC2_SEL168_TEX_LIT : WC2_SEL168_LIT_OR_FOG) :
+			     f & 0x100 ? 0xae : 0xac;
+		hw->sel190 = hw->fog_table ? 0xbc : 0;
 		base = hw->sel168 == 0xae ? 0x89 : 0x88;
 		hw->sel130[0] = (ccw ? cfront : cback) ? 0x8a : base;
 		hw->sel130[1] = (ccw ? cback : cfront) ? 0x8a : base;
 	}
 	hw->sel198 = f & 0x100 ? 0xa0 : 0;
 	hw->offset = wc2_fui(ctx->Polygon.OffsetFactor);
-	hw->point = wc2_fui(ps * 0.5f);
+	hw->point = wc2_fui((hw->point_smooth ? MIN2(ps, 3.0f) : ps) * 0.5f);
+	/* vertex routine per primitive (gastate vertex_headers): texture or fog 4, 3D 0x40 */
+	{
+		unsigned c = (f & 0x100 || hw->fog_table ? 4 : 0) | (f & 0x400 ? 0x40 : 0);
+
+		hw->vtx_hdr[0] = WC2_VTX_HDR_XYZW(wc2_vtxhdr[hw->point_smooth ? c | 0x10 : c]);
+		hw->vtx_hdr[1] = WC2_VTX_HDR_XYZW(wc2_vtxhdr[c]);
+		hw->vtx_hdr[2] = WC2_VTX_HDR_XYZW(wc2_vtxhdr[hw->sel128 ? c | 8 : c]);
+	}
 }
 
 void wc2_update_hw_state(struct gl_context *ctx)

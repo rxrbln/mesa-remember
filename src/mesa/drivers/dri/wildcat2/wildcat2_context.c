@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xf86drm.h>
 
 #include "main/api_exec.h"
 #include "main/context.h"
@@ -486,6 +487,49 @@ static void wc2_finish(struct gl_context *ctx)
 	wc2_cmd_finish(wc2_context(ctx));
 }
 
+/*
+ * Occlusion queries as on the Elite3D: the units only flag that a fragment
+ * passed (FEATURES-NOTES 10), so a hardware hit counts 1; spans swrast draws
+ * meanwhile are counted exactly into q->Result.
+ */
+static void wc2_begin_query(struct gl_context *ctx, struct gl_query_object *q)
+{
+	struct wc2_context *wctx = wc2_context(ctx);
+	struct drm_wildcat2_query wq = { .op = WILDCAT2_QUERY_BEGIN };
+
+	ctx->NewState |= _NEW_DEPTH;
+	wc2_flush(ctx, 0);
+	if (drmIoctl(wctx->screen->fd, DRM_IOCTL_WILDCAT2_QUERY, &wq))
+		return;
+	/* the ICD's begin block: g3[7] with bits 20..23 clears the flags (0x1c17c1b0) */
+	wc2_validate(ctx);
+	wc2_cmd_space(wctx, 8);
+	wc2_prim_end(wctx);
+	wc2_out(wctx, WC2_RAST(7));
+	wc2_out(wctx, 0x5b000002);
+	wc2_out(wctx, 0x5a000000);
+	wc2_out(wctx, 0x63000080);
+	wc2_out(wctx, wctx->hw.g3[7] | WC2_G3_7_IMAGE);
+	wc2_out(wctx, 0x00400002);
+	wc2_out(wctx, 0x5a000001);
+	wc2_out(wctx, 0x5b000001);
+}
+
+static void wc2_end_query(struct gl_context *ctx, struct gl_query_object *q)
+{
+	struct wc2_context *wctx = wc2_context(ctx);
+	struct drm_wildcat2_query wq = { .op = WILDCAT2_QUERY_END };
+
+	ctx->NewState |= _NEW_DEPTH;
+	/* the submit reads the flags of its buffer */
+	wc2_flush(ctx, 0);
+	if (!drmIoctl(wctx->screen->fd, DRM_IOCTL_WILDCAT2_QUERY, &wq) && wq.result && !q->Result)
+		q->Result = 1;
+	if (q->Target != GL_SAMPLES_PASSED)
+		q->Result = q->Result != 0;
+	q->Ready = GL_TRUE;
+}
+
 GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIcontext *dri,
 			     const struct __DriverContextConfig *cfg, unsigned *error, void *share)
 {
@@ -526,6 +570,8 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	functions.Clear = wc2_clear;
 	functions.Flush = wc2_flush;
 	functions.Finish = wc2_finish;
+	functions.BeginQuery = wc2_begin_query;
+	functions.EndQuery = wc2_end_query;
 	wc2_init_texture_funcs(&functions);
 
 	if (!_mesa_initialize_context(&wctx->ctx, api, visual,
@@ -562,6 +608,14 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 			fprintf(stderr, "wildcat2: 3D acceleration disabled\n");
 		wc2_fallback(wctx, WC2_FALLBACK_DISABLE, true);
 	}
+
+	/* blend factors, constant colour and equations in g3[10]/g3[11] (FEATURES-NOTES 2) */
+	ctx->Extensions.EXT_blend_color = true;
+	ctx->Extensions.EXT_blend_func_separate = true;
+	ctx->Extensions.EXT_blend_minmax = true;
+	ctx->Extensions.EXT_blend_equation_separate = true;
+	ctx->Extensions.ARB_occlusion_query = true;
+	ctx->Extensions.ARB_occlusion_query2 = true;
 
 	_mesa_override_extensions(ctx);
 	_mesa_compute_version(ctx);

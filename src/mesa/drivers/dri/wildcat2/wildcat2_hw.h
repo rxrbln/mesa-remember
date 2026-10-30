@@ -17,11 +17,12 @@
 #define WC2_GA_CTX_LOAD		0x48000000	/* + WC2_GA_CTX_WORDS */
 #define WC2_GA_CTX_WORDS	203
 #define WC2_VTX_XYZW(n)		(0x74000600 | (n))
-/* xyzw vertex in a polygon primitive while the GA culls: face routine (ICD probe cull_vertex4) */
-#define WC2_VTX_XYZW_FACE(n)	(0x76000600 | (n))
+/* the ICD's xyz vertex header of a routine with the xyzw position (ICD probe cull_vertex4) */
+#define WC2_VTX_HDR_XYZW(h)	(((h) & ~0x1ffu) | 0x200)
 #define WC2_ATTR_COLOR_UB	0x30004801	/* ABGR, R in bits 0..7 */
 #define WC2_ATTR_TEX_ST		0x30002002
 #define WC2_ATTR_TEX_STRQ	0x30002004
+#define WC2_ATTR_TEX(n)		(0x30002000 | (n))	/* st, str or strq */
 #define WC2_VTX_MAX		255
 
 /* glBegin codes of the GA (ICD-NOTES) */
@@ -79,6 +80,14 @@ struct wc2_hwstate {
 	uint32_t g2[4];
 	uint32_t tex_levels;		/* mask of g2[3 + k] */
 	uint32_t tex_addr[16];
+	bool point_smooth;
+	uint32_t vtx_hdr[3];		/* vertex packet header of points, lines, polygons */
+	uint32_t stipple[32];		/* polygon stipple rows, bit x = pixel x, with g1[7] bit 30 */
+	/* fog (FEATURES-NOTES 1): table, GA 0x1a0/0x1b0 terms, 0x220 = inverse projection */
+	uint32_t sel190;
+	const unsigned int *fog_table;
+	uint32_t fog_terms[4];
+	uint32_t fog_eye[16];
 };
 
 #endif
