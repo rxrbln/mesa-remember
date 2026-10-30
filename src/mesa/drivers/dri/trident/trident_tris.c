@@ -214,6 +214,43 @@ static inline void trident_draw_quad(tridentContextPtr tmesa,
 	trident_draw_triangle(tmesa, v1, v2, v3);
 }
 
+/*
+ * The line setup truncates, GL's pixel of a point.  The first pixel is
+ * drawn, the last is not: running down the major axis a point on a pixel
+ * boundary belongs to the pixel before it (ceil - 1), so a line ending at
+ * the left or top edge draws pixel 0.  The clipper leaves endpoints on the
+ * target edges: the first stays inside, the last may sit one beyond along
+ * the major axis since it is not drawn.
+ */
+static void trident_line_coords(const tridentContextPtr tmesa,
+				struct tr_setup_vertex *sv, unsigned n)
+{
+	const GLfloat w = tmesa->draw_rb->base.Base.Width;
+	const GLfloat h = tmesa->draw_rb->base.Base.Height;
+	GLfloat *maj0, *maj1, *min0, *min1, mlim, nlim;
+
+	if (n < 2) {
+		sv[0].x = CLAMP(sv[0].x, 0.0f, w - 1.0f);
+		sv[0].y = CLAMP(sv[0].y, 0.0f, h - 1.0f);
+		return;
+	}
+	if (fabsf(sv[1].y - sv[0].y) < fabsf(sv[1].x - sv[0].x)) {
+		maj0 = &sv[0].x; maj1 = &sv[1].x; min0 = &sv[0].y; min1 = &sv[1].y;
+		mlim = w; nlim = h;
+	} else {
+		maj0 = &sv[0].y; maj1 = &sv[1].y; min0 = &sv[0].x; min1 = &sv[1].x;
+		mlim = h; nlim = w;
+	}
+	if (*maj1 < *maj0) {
+		*maj0 = ceilf(*maj0) - 1.0f;
+		*maj1 = ceilf(*maj1) - 1.0f;
+	}
+	*maj0 = CLAMP(*maj0, 0.0f, mlim - 1.0f);
+	*maj1 = CLAMP(*maj1, -1.0f, mlim);
+	*min0 = CLAMP(*min0, 0.0f, nlim - 1.0f);
+	*min1 = CLAMP(*min1, 0.0f, nlim - 1.0f);
+}
+
 /* Lines and points in the engine's 3D Bresenham mode where the state
  * allows (tmesa->hw_lines, hw_points), else swrast */
 static void trident_fallback_line(tridentContextPtr tmesa,
@@ -233,9 +270,12 @@ static void trident_draw_line(tridentContextPtr tmesa,
 		trident_fallback_line(tmesa, v0, v1);
 		return;
 	}
+	if (!tmesa->draw_rb)
+		return;
 	trident_setup_vertices(tmesa, v, 2, sv);
+	trident_line_coords(tmesa, sv, 2);
 	n = tr_setup_line(&tmesa->setup, sv, w);
-	if (!n || !tmesa->draw_rb || !tridentReserveKind(tmesa, TRIDENT_VB_LINES, n))
+	if (!n || !tridentReserveKind(tmesa, TRIDENT_VB_LINES, n))
 		return;
 	tmesa->stat[TRIDENT_STAT_HW_LINE]++;
 	memcpy(tmesa->vb + tmesa->vb_used, w, n * 4);
@@ -253,9 +293,12 @@ static void trident_draw_point(tridentContextPtr tmesa, tridentVertexPtr v0)
 		trident_fallback_point(tmesa, v0);
 		return;
 	}
+	if (!tmesa->draw_rb)
+		return;
 	trident_setup_vertices(tmesa, v, 1, &sv);
+	trident_line_coords(tmesa, &sv, 1);
 	n = tr_setup_point(&tmesa->setup, &sv, w);
-	if (!tmesa->draw_rb || !tridentReserveKind(tmesa, TRIDENT_VB_POINTS, n))
+	if (!tridentReserveKind(tmesa, TRIDENT_VB_POINTS, n))
 		return;
 	tmesa->stat[TRIDENT_STAT_HW_POINT]++;
 	memcpy(tmesa->vb + tmesa->vb_used, w, n * 4);
