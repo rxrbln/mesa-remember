@@ -676,6 +676,15 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	/* wrap code 3 with the g2[1] border colour; the g2[23] LOD bias range */
 	ctx->Extensions.ARB_texture_border_clamp = true;
 	ctx->Const.MaxTextureLodBias = 127.0f / 16;
+	/* the vendor's ranges (FEATURES-NOTES 11.2): aliased points 1..255, smooth 1..3 */
+	ctx->Const.MaxPointSize = 255.0f;
+	ctx->Const.MaxPointSizeAA = 3.0f;
+	ctx->Const.PointSizeGranularity = 0.01f;
+	/* smooth lines 1..1: the board has no antialiased width (FEATURES-NOTES 11.3) */
+	ctx->Const.MaxLineWidthAA = 1.0f;
+	/* attenuation and sprites as hardware points and quads (wildcat2_tris.c) */
+	ctx->Extensions.EXT_point_parameters = true;
+	ctx->Extensions.ARB_point_sprite = true;
 
 	_mesa_override_extensions(ctx);
 	_mesa_compute_version(ctx);

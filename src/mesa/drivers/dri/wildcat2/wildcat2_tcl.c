@@ -129,7 +129,7 @@ bool wc2_tcl_capable(struct gl_context *ctx)
 {
 	unsigned i;
 
-	if (_mesa_arb_vertex_program_enabled(ctx) || ctx->Point._Attenuated ||
+	if (_mesa_arb_vertex_program_enabled(ctx) || ctx->Point._Attenuated || ctx->Point.PointSprite ||
 	    ctx->Transform.ClipPlanesEnabled & ~0x3fu)
 		return false;
 	if (ctx->Texture._EnabledCoordUnits & 1)
@@ -233,8 +233,10 @@ static uint32_t wc2_tcl_flags(struct gl_context *ctx, uint32_t f)
 		f |= 0x400000;
 	if (spot || att)
 		f |= 0x800000;
+	if (ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR)
+		f |= 0x4000000;
 	/* lighting is active unless the texture replaces RGBA (0x1c02af99) */
-	if (!(f & 0x20000)) {
+	if (!(f & 0x20000) || f & 0x4000000) {
 		f |= 0x100000;
 		if (ctx->Light.Model.LocalViewer)
 			f |= 0x2000000;
@@ -429,6 +431,18 @@ void wc2_tcl_selectors(struct gl_context *ctx, struct wc2_hwstate *hw, uint32_t 
 	} else {
 		hw->sel198 = f & 0x200 ? WC2_SEL198_TEXMAT : WC2_SEL198_NONE;
 	}
+
+	/* separate specular: route, colour routine and the rasteriser's add (FEATURES-NOTES 11.1) */
+	if (f & 0x100 && f & 0x4000000) {
+		unsigned idx = (!(f & 0x20000) && (!(f & 0x10000) || f & 1)) | 4 | 2 |
+			       (ctx->Light.ShadeModel == GL_FLAT ? 8 : 0);
+
+		hw->route[4] |= f & 1 ? 0x30c000 : 0x104000;
+		hw->sel0f0[1] = wc2_sel0f0[idx];
+		hw->sel0f0[0] = f & 0x80 ? WC2_SEL0F0_OFFSET_SLOPE : hw->sel0f0[1];
+	}
+	if (f & 0x100000 && f & 0x4000000 && f & 0x100)
+		hw->g1[0] |= WC2_G1_SPECULAR;
 
 	/* polygon modes per face in 0x0b0 (FEATURES-NOTES 5, unfilled in the GA) */
 	{

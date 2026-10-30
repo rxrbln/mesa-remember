@@ -44,7 +44,7 @@
 /* g1[0] */
 #define WC2_G1_FLAT		(1u << 0)
 #define WC2_G1_ALWAYS		0x00201000
-#define WC2_G1_OFFSET_FILL	(1u << 16)
+#define WC2_G1_OFFSET_FILL	(1u << 16)	/* POINT 14, LINE 15, SPECULAR 18: wildcat2_gastate.h */
 #define WC2_G1_FOG		(1u << 19)
 #define WC2_G1_SCISSOR		(1u << 20)
 #define WC2_G1_ALPHA_TEST	(1u << 23)

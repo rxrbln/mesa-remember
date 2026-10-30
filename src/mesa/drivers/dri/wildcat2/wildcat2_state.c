@@ -70,6 +70,13 @@ static int wc2_blend_eq(GLenum e)
 #define WC2_BLEND_EQ_RGB_SHIFT	20
 #define WC2_BLEND_EQ_A_SHIFT	28
 
+/* separate specular colour from GA lighting, no colour sum (FEATURES-NOTES 11.1) */
+static bool wc2_ga_specular(struct gl_context *ctx)
+{
+	return ctx->Light.Enabled && ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR &&
+	       !ctx->Fog.ColorSumEnabled;
+}
+
 static bool wc2_blend(struct gl_context *ctx, uint32_t *g3_10)
 {
 	const __typeof__(ctx->Color.Blend[0]) *b = &ctx->Color.Blend[0];
@@ -172,7 +179,7 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 		GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 0), GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 1),
 		GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 2), GET_COLORMASK_BIT(ctx->Color.ColorMask, 0, 3) }
 		: (const GLubyte[4]) { 0, 0, 0, 0 };
-	GLfloat lw = CLAMP(ctx->Line.Width, 1.0f, 64.0f), ps = CLAMP(ctx->Point.Size, 1.0f, 64.0f);
+	GLfloat lw = CLAMP(ctx->Line.Width, 1.0f, 64.0f), ps = CLAMP(ctx->Point.Size, 1.0f, 255.0f);
 	const int h = fb->Height;
 	uint32_t blend = 0, f = 0, route;
 	int i;
@@ -183,15 +190,9 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 	/* fog from the fragment depth; fog coordinates have no GA input */
 	if (ctx->Fog.Enabled && ctx->Fog.FogCoordinateSource != GL_FRAGMENT_DEPTH_EXT)
 		*fallback |= WC2_FALLBACK_FOG;
-	/* smooth points up to size 3 and smooth lines of width 1 (FEATURES-NOTES 4) */
-	if ((ctx->Line.SmoothFlag && wc2_line_width(ctx->Line.Width) != 1) ||
-	    (ctx->Point.SmoothFlag && ctx->Point.Size > 3.0f) ||
-	    ((ctx->Polygon.FrontMode != GL_FILL || ctx->Polygon.BackMode != GL_FILL) &&
-	     (ctx->Polygon.OffsetLine || ctx->Polygon.OffsetPoint)))
-		*fallback |= WC2_FALLBACK_RASTER;
-	if (ctx->Point._Attenuated || ctx->Point.PointSprite)
-		*fallback |= WC2_FALLBACK_POINT;
-	if (_mesa_need_secondary_color(ctx))
+	/* smooth points clamp to size 3 and smooth lines to width 1 (MaxPointSizeAA, MaxLineWidthAA) */
+	/* separate specular of GA lighting needs TCL (decided below); colour sum is software */
+	if (_mesa_need_secondary_color(ctx) && !wc2_ga_specular(ctx))
 		*fallback |= WC2_FALLBACK_SPECULAR;
 	if (ctx->RenderMode != GL_RENDER)
 		*fallback |= WC2_FALLBACK_RENDERMODE;
@@ -210,8 +211,15 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 	hw->g1[0] = WC2_G1_ALWAYS;
 	if (ctx->Light.ShadeModel == GL_FLAT)
 		hw->g1[0] |= WC2_G1_FLAT;
-	if (ctx->Polygon.OffsetFill)
-		hw->g1[0] |= WC2_G1_OFFSET_FILL;
+	/* the GL offset enables, while factor or units is set (ICD 0x1c1796f6) */
+	if (ctx->Polygon.OffsetFactor != 0.0f || ctx->Polygon.OffsetUnits != 0.0f) {
+		if (ctx->Polygon.OffsetPoint)
+			hw->g1[0] |= WC2_G1_OFFSET_POINT;
+		if (ctx->Polygon.OffsetLine)
+			hw->g1[0] |= WC2_G1_OFFSET_LINE;
+		if (ctx->Polygon.OffsetFill)
+			hw->g1[0] |= WC2_G1_OFFSET_FILL;
+	}
 	if (ctx->Scissor.EnableFlags & 1)
 		hw->g1[0] |= WC2_G1_SCISSOR;
 	if (alpha)
@@ -248,7 +256,9 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 			hw->g1[7] |= 0x400ffc00;
 	}
 	hw->g1[13] = wc2_fui(ctx->Polygon.OffsetFactor);
-	hw->g1[14] = (uint32_t)(int32_t)ctx->Polygon.OffsetUnits;
+	/* units in depth steps of the 32 bit word: x 256 with 24 bit depth (ICD 0x1c179799) */
+	hw->g1[14] = (uint32_t)(int32_t)(ctx->Polygon.OffsetUnits *
+					 (fb->Visual.depthBits == 24 ? 256.0f : 1.0f));
 	hw->g1[18] = 0x00800000;
 
 	/* group 3 */
@@ -404,9 +414,15 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 	hw->tcl = wctx->tcl_capable && !wctx->tcl_suspend;
 	if (hw->tcl)
 		wc2_tcl_selectors(ctx, hw, f);
-	/* Mesa lights two-sided polygons only in the swrast path */
-	if (!hw->tcl && ctx->Light.Enabled && ctx->Light.Model.TwoSide)
+	/*
+	 * Only the GA lights two-sided and with separate specular; unfilled
+	 * polygons with offset need its slope term (FEATURES-NOTES 11)
+	 */
+	if (!hw->tcl && ((ctx->Light.Enabled && ctx->Light.Model.TwoSide) ||
+			 (wctx->unfilled && (ctx->Polygon.OffsetLine || ctx->Polygon.OffsetPoint))))
 		*fallback |= WC2_FALLBACK_RASTER;
+	if (!hw->tcl && _mesa_need_secondary_color(ctx))
+		*fallback |= WC2_FALLBACK_SPECULAR;
 }
 
 void wc2_update_hw_state(struct gl_context *ctx)

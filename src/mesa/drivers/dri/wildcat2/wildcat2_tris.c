@@ -168,21 +168,103 @@ static void wc2_line(struct gl_context *ctx, GLuint e0, GLuint e1)
 	wc2_emit_vertex(wctx, v1->pos, v1->color, wctx->tc_size ? v1->tc : NULL);
 }
 
+static const uint32_t wc2_prim_code[GL_POLYGON + 1];
+
+/*
+ * Point size between primitives (FEATURES-NOTES 11.2): g1[3] = rounded
+ * size - 1 and GA 0x210 = size / 2; the hardware has no size attribute.
+ */
+static void wc2_point_size(struct wc2_context *wctx, uint32_t g13, uint32_t half)
+{
+	wc2_cmd_space(wctx, 12);
+	wc2_prim_end(wctx);
+	wc2_out(wctx, WC2_RAST(6));
+	wc2_out(wctx, 0x5b000002);
+	wc2_out(wctx, 0x5a000000);
+	wc2_out(wctx, 0x61000008);
+	wc2_out(wctx, g13);
+	wc2_out(wctx, 0x5a000001);
+	wc2_out(wctx, 0x5b000001);
+	wc2_out(wctx, 0x1c421002);
+	wc2_out(wctx, half);
+	wc2_out(wctx, 0x0000000c);
+}
+
+/* a point sprite: a quad of the point's pixel size in clip space, texcoords replaced on unit 0 */
+static void wc2_sprite(struct gl_context *ctx, const struct wc2_vertex *v, GLfloat size)
+{
+	struct wc2_context *wctx = wc2_context(ctx);
+	const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
+	GLfloat dx = size * v->pos[3] / vp->Width, dy = size * v->pos[3] / vp->Height;
+	bool replace = ctx->Point.CoordReplace & 1;
+	bool lower = ctx->Point.SpriteOrigin == GL_LOWER_LEFT;
+	static const GLfloat cx[4] = { -1, 1, 1, -1 }, cy[4] = { -1, -1, 1, 1 };
+	unsigned k;
+
+	wc2_cmd_space(wctx, 4 * WC2_VERTEX_WORDS + 2);
+	wc2_prim_begin(wctx, wc2_prim_code[GL_QUADS]);
+	for (k = 0; k < 4; k++) {
+		GLfloat pos[4] = { v->pos[0] + cx[k] * dx, v->pos[1] + cy[k] * dy, v->pos[2], v->pos[3] };
+		GLfloat tc[4];
+
+		memcpy(tc, v->tc, sizeof(tc));
+		if (replace) {
+			tc[0] = cx[k] > 0;
+			tc[1] = lower ? cy[k] > 0 : cy[k] < 0;
+		}
+		wc2_emit_vertex(wctx, pos, v->color, wctx->tc_size ? tc : NULL);
+	}
+}
+
+/*
+ * Points with the state's size, or with Mesa's attenuated sizes in runs of
+ * equal hardware size (alpha faded below the threshold, GL 1.4), or as
+ * sprites.
+ */
 static void wc2_points(struct gl_context *ctx, GLuint first, GLuint last)
 {
 	struct wc2_context *wctx = wc2_context(ctx);
-	const GLubyte *clipmask = TNL_CONTEXT(ctx)->vb.ClipMask;
+	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	const GLubyte *clipmask = VB->ClipMask;
+	const GLvector4f *psz = VB->AttribPtr[_TNL_ATTRIB_POINTSIZE];
+	bool att = ctx->Point._Attenuated, sized = false;
+	uint32_t cur = ~0u;
 	GLuint i;
 
 	for (i = first; i < last; i++) {
 		const struct wc2_vertex *v = wc2_vert(ctx, i);
+		uint32_t color = v->color;
+		GLfloat size = ctx->Point.Size;
 
 		if (clipmask[i])
 			continue;
+		if (att) {
+			size = psz->data[i][0];
+			if (size < ctx->Point.Threshold) {
+				GLfloat f = size / ctx->Point.Threshold;
+				GLuint a = (GLuint)((color >> 24) * f * f + 0.5f);
+
+				color = (color & 0x00ffffff) | MIN2(a, 255u) << 24;
+				size = ctx->Point.Threshold;
+			}
+		}
+		size = CLAMP(size, 1.0f, 255.0f);
+		if (ctx->Point.PointSprite) {
+			wc2_sprite(ctx, v, size);
+			continue;
+		}
+		if (att && (uint32_t)(size + 0.5f) != cur) {
+			cur = (uint32_t)(size + 0.5f);
+			wc2_point_size(wctx, cur - 1, fui(size * 0.5f));
+			sized = true;
+		}
 		wc2_cmd_space(wctx, WC2_VERTEX_WORDS + 2);
 		wc2_prim_begin(wctx, WC2_BEGIN_POINTS);
-		wc2_emit_vertex(wctx, v->pos, v->color, wctx->tc_size ? v->tc : NULL);
+		wc2_emit_vertex(wctx, v->pos, color, wctx->tc_size ? v->tc : NULL);
 	}
+	/* the state's size again */
+	if (sized)
+		wc2_point_size(wctx, wctx->hw.g1[3], wctx->hw.point);
 }
 
 /* GA begin codes of the GL modes (ICD-NOTES) */
@@ -443,9 +525,12 @@ static GLboolean wc2_run_render(struct gl_context *ctx, struct tnl_pipeline_stag
 	if (wctx->fallback || wctx->unfilled || ctx->RenderMode != GL_RENDER ||
 	    VB->ClipOrMask & CLIP_USER_BIT)
 		return GL_TRUE;
+	/* partial loops, and attenuated or sprite points (wc2_points) take the render stage */
 	for (i = 0; i < VB->PrimitiveCount; i++)
-		if (VB->Primitive[i].mode == GL_LINE_LOOP &&
-		    (!VB->Primitive[i].begin || !VB->Primitive[i].end))
+		if ((VB->Primitive[i].mode == GL_LINE_LOOP &&
+		     (!VB->Primitive[i].begin || !VB->Primitive[i].end)) ||
+		    (VB->Primitive[i].mode == GL_POINTS &&
+		     (ctx->Point._Attenuated || ctx->Point.PointSprite)))
 			return GL_TRUE;
 	wc2_render_start(ctx);
 	a.pos = (const GLubyte *)VB->ClipPtr->data;

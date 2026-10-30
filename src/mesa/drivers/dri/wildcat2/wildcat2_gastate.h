@@ -145,3 +145,9 @@ static const unsigned char wc2_nrm_perm[9] WC2_UNUSED = {0, 3, 6, 7, 1, 4, 2, 5,
 #define WC2_LREC_DIFFUSE 12
 #define WC2_LREC_SPECULAR 16
 #define WC2_LREC_ATTEN 19
+
+#define WC2_G1_OFFSET_POINT 0x04000
+#define WC2_G1_OFFSET_LINE 0x08000
+#define WC2_G1_OFFSET_FILL_BIT 0x10000
+#define WC2_G1_SPECULAR 0x40000
+#define WC2_ATTR_EDGEFLAG 0x30003001
