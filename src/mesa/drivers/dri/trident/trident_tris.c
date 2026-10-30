@@ -165,6 +165,9 @@ static void trident_draw_triangle(tridentContextPtr tmesa,
 		return;
 
 	trident_setup_vertices(tmesa, v, 3, sv);
+	tr_setup_center(st, sv, st->color || tmesa->pass_fog ||
+			tmesa->pass_specular,
+			tmesa->pass_fog || tmesa->pass_specular);
 
 	/* small triangles as the vendor sends them, through the vertex setup */
 	if (tmesa->vtx_ok) {

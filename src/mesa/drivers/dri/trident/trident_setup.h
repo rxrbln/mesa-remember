@@ -42,6 +42,10 @@ struct tr_setup_state {
 unsigned tr_setup_tri(const struct tr_setup_state *st,
 		      const struct tr_setup_vertex v[3], uint32_t *out);
 
+/* GL attributes at pixel centres from the engine's corner sampling */
+void tr_setup_center(const struct tr_setup_state *st,
+		     struct tr_setup_vertex v[3], bool color, bool spec);
+
 /* Upper bound of the words of a triangle including the splits */
 unsigned tr_setup_max_words(const struct tr_setup_state *st,
 			    const struct tr_setup_vertex v[3]);

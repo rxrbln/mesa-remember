@@ -134,6 +134,101 @@ static uint32_t lod_word(const double g[4], unsigned levels)
 	return w & 0xffff0000u;
 }
 
+/* Half a pixel step in x and y of an attribute: k = 0.5 / det */
+static inline float half_step(float a0, float a1, float a2, float ex,
+			      float ey, float k)
+{
+	return ((a1 - a0) * ex + (a2 - a0) * ey) * k;
+}
+
+/* The packed 8 bit channels shifted by half a pixel, rounded, clamped */
+static uint32_t shift_packed(const uint32_t c[3], unsigned i, float ex,
+			     float ey, float k)
+{
+	uint32_t r = 0;
+	unsigned s;
+
+	for (s = 0; s < 32; s += 8) {
+		const float a0 = (c[0] >> s) & 0xff, a1 = (c[1] >> s) & 0xff;
+		const float a2 = (c[2] >> s) & 0xff;
+		float f = (float)((c[i] >> s) & 0xff) +
+			  half_step(a0, a1, a2, ex, ey, k) + 0.5f;
+
+		f = f < 0.0f ? 0.0f : f > 255.0f ? 255.0f : f;
+		r |= (uint32_t)f << s;
+	}
+	return r;
+}
+
+/*
+ * The engine evaluates attributes at the pixel corner its setup starts from
+ * (Direct3D's pixel centre at integer coordinates, as the vendor sets up);
+ * GL samples at the centre.  Shifting every linear attribute by half a
+ * pixel in x and y keeps it linear, so all setup paths and splits inherit
+ * it.  With perspective u*w, v*w and w are the linear ones; colour and
+ * specular only when the state reads them.
+ */
+void tr_setup_center(const struct tr_setup_state *st,
+		     struct tr_setup_vertex v[3], bool color, bool spec)
+{
+	const float x1 = v[1].x - v[0].x, y1 = v[1].y - v[0].y;
+	const float x2 = v[2].x - v[0].x, y2 = v[2].y - v[0].y;
+	const float det = x1 * y2 - x2 * y1;
+	/* d(gx + gy) = (da1 * (y2 - x2) + da2 * (x1 - y1)) / det */
+	const float ex = y2 - x2, ey = x1 - y1;
+	uint32_t c[3];
+	float k, d, du, dv, q[3];
+	unsigned i;
+
+	if (fabsf(det) < 1e-6f)
+		return;
+	k = 0.5f / det;
+
+	if (st->z) {
+		d = half_step(v[0].z, v[1].z, v[2].z, ex, ey, k);
+		for (i = 0; i < 3; i++)
+			v[i].z = fminf(fmaxf(v[i].z + d, 0.0f), 1.0f);
+	}
+	if (color && !st->flat) {
+		for (i = 0; i < 3; i++)
+			c[i] = v[i].argb;
+		for (i = 0; i < 3; i++)
+			v[i].argb = shift_packed(c, i, ex, ey, k);
+	}
+	if (spec && !st->flat) {
+		for (i = 0; i < 3; i++)
+			c[i] = v[i].spec;
+		for (i = 0; i < 3; i++)
+			v[i].spec = shift_packed(c, i, ex, ey, k);
+	}
+	if (!st->tex)
+		return;
+	if (!st->perspective) {
+		du = half_step(v[0].u, v[1].u, v[2].u, ex, ey, k);
+		dv = half_step(v[0].v, v[1].v, v[2].v, ex, ey, k);
+		for (i = 0; i < 3; i++) {
+			v[i].u += du;
+			v[i].v += dv;
+		}
+		return;
+	}
+	for (i = 0; i < 3; i++)
+		q[i] = v[i].rhw;
+	d = half_step(q[0], q[1], q[2], ex, ey, k);
+	for (i = 0; i < 3; i++)
+		if (q[i] + d <= 0.0f)
+			return;
+	du = half_step(v[0].u * q[0], v[1].u * q[1], v[2].u * q[2], ex, ey, k);
+	dv = half_step(v[0].v * q[0], v[1].v * q[1], v[2].v * q[2], ex, ey, k);
+	for (i = 0; i < 3; i++) {
+		const float rq = 1.0f / (q[i] + d);
+
+		v[i].u = (v[i].u * q[i] + du) * rq;
+		v[i].v = (v[i].v * q[i] + dv) * rq;
+		v[i].rhw = q[i] + d;
+	}
+}
+
 unsigned tr_setup_tri(const struct tr_setup_state *st,
 		      const struct tr_setup_vertex v[3], uint32_t *out)
 {
