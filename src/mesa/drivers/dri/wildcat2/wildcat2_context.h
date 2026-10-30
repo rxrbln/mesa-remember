@@ -15,7 +15,7 @@
 
 #include "wildcat2_bo.h"
 
-/* the display reads B, G, R, X bytes: the packed format of that order on this host */
+/* storage of DRM XRGB8888: B, G, R, X bytes, the packed format of that order on this host */
 #if UTIL_ARCH_BIG_ENDIAN
 #define WC2_FORMAT_XRGB	MESA_FORMAT_X8R8G8B8_UNORM
 #define WC2_FORMAT_ARGB	MESA_FORMAT_A8R8G8B8_UNORM

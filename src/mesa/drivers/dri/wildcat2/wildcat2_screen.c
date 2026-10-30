@@ -225,7 +225,8 @@ static const __DRIextension *wc2_screen_extensions[] = {
 
 static const __DRIconfig **wc2_fill_in_modes(void)
 {
-	static const mesa_format formats[] = { WC2_FORMAT_XRGB, WC2_FORMAT_ARGB };
+	/* channel layout of GBM XRGB8888 for EGL visual matching; storage uses WC2_FORMAT_* */
+	static const mesa_format formats[] = { MESA_FORMAT_B8G8R8X8_UNORM, MESA_FORMAT_B8G8R8A8_UNORM };
 	static const GLenum back_buffer_modes[] = { __DRI_ATTRIB_SWAP_UNDEFINED, __DRI_ATTRIB_SWAP_NONE };
 	/* depth and stencil in software for now */
 	static const uint8_t depth_bits[] = { 0, 24, 24 };
