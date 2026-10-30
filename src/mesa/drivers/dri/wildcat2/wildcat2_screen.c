@@ -302,16 +302,11 @@ static const __DRIextension *wc2_screen_extensions[] = {
 static const __DRIconfig **wc2_fill_in_modes(void)
 {
 	/*
-	 * Channel layout of GBM XRGB8888 for EGL visual matching; storage uses
-	 * WC2_FORMAT_*.  On big-endian hosts X visuals describe the B, G, R, X bytes
-	 * in host order (red 0x0000ff00), which GLX matches by mask.
+	 * The channel layout of GBM XRGB8888 and of depth 24 X visuals (red
+	 * 0x00ff0000) for EGL and GLX matching; storage uses WC2_FORMAT_*, the
+	 * display's B, G, R, X bytes on any host.
 	 */
-	static const mesa_format formats[] = {
-		MESA_FORMAT_B8G8R8X8_UNORM, MESA_FORMAT_B8G8R8A8_UNORM,
-#if UTIL_ARCH_BIG_ENDIAN
-		MESA_FORMAT_X8R8G8B8_UNORM, MESA_FORMAT_A8R8G8B8_UNORM,
-#endif
-	};
+	static const mesa_format formats[] = { MESA_FORMAT_B8G8R8X8_UNORM, MESA_FORMAT_B8G8R8A8_UNORM };
 	static const GLenum back_buffer_modes[] = { __DRI_ATTRIB_SWAP_UNDEFINED, __DRI_ATTRIB_SWAP_NONE };
 	/* depth and stencil in software for now */
 	static const uint8_t depth_bits[] = { 0, 24, 24 };
