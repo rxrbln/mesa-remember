@@ -9,6 +9,7 @@
 #include <xf86drm.h>
 
 #include "main/context.h"
+#include "main/formats.h"
 #include "main/framebuffer.h"
 #include "main/renderbuffer.h"
 #include "swrast/s_renderbuffer.h"
@@ -50,7 +51,9 @@ static const __DRIconfigOptionsExtension trident_config_options = {
 	.getXml = trident_driconf_get_xml,
 };
 
-static const __DRIconfig **trident_fill_in_modes(void)
+/* Only the display's format when the display driver tells it: windows of
+ * another depth are redirected to pixmaps, which have no buffer objects */
+static const __DRIconfig **trident_fill_in_modes(uint64_t display_cpp)
 {
 	static const mesa_format formats[2] = {
 		MESA_FORMAT_B5G6R5_UNORM,
@@ -67,7 +70,12 @@ static const __DRIconfig **trident_fill_in_modes(void)
 	unsigned i;
 
 	for (i = 0; i < ARRAY_SIZE(formats); i++) {
-		__DRIconfig **nc = driCreateConfigs(formats[i],
+		__DRIconfig **nc;
+
+		if (display_cpp &&
+		    display_cpp != _mesa_get_format_bytes(formats[i]))
+			continue;
+		nc = driCreateConfigs(formats[i],
 			depth_bits, stencil_bits, ARRAY_SIZE(depth_bits),
 			back_buffer_modes, ARRAY_SIZE(back_buffer_modes),
 			msaa_samples_array, ARRAY_SIZE(msaa_samples_array),
@@ -215,7 +223,9 @@ static const __DRIconfig **trident_init_screen(__DRIscreen *driScreen)
 
 	driScreen->extensions = tridentScreenExtensions;
 	driScreen->max_gl_compat_version = 13;
-	return trident_fill_in_modes();
+	if (trident_getparam(driScreen->fd, TRIDENT_PARAM_DISPLAY_CPP, &value))
+		value = 0;
+	return trident_fill_in_modes(value);
 fail:
 	free(screen);
 	driScreen->driverPrivate = NULL;
