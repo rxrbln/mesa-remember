@@ -256,26 +256,19 @@ static void wc2_fast_prim(struct wc2_context *wctx, const struct wc2_arrays *a, 
 		wc2_fast_verts(wctx, a, start, 1);
 		return;
 	}
+	/* n: the next vertex not sent; later pieces repeat the last keep vertices (and v0 of fans) */
 	for (n = 0; n < count; ) {
-		GLuint todo = MIN2(count - n, max), first = n ? n - keep : 0;
+		GLuint first = n ? n - keep : 0, todo = MIN2(count - first, max - (fan && n));
 
-		if (n && first + todo > count)
-			todo = count - first;
 		if (!list)
 			wc2_prim_end(wctx);
 		wc2_cmd_space(wctx, (todo + 1) * WC2_VERTEX_WORDS + 2);
 		/* strips and fans always start a new primitive */
 		wc2_prim_begin(wctx, wc2_prim_code[mode]);
-		if (fan && n) {
+		if (fan && n)
 			wc2_fast_verts(wctx, a, start, 1);
-			wc2_fast_verts(wctx, a, start + first, todo - 1);
-			n = first + todo - 1;
-		} else {
-			wc2_fast_verts(wctx, a, start + first, todo);
-			n = first + todo;
-		}
-		if (n >= count || todo <= keep)
-			break;
+		wc2_fast_verts(wctx, a, start + first, todo);
+		n = first + todo;
 	}
 	if (!list)
 		wc2_prim_end(wctx);

@@ -284,13 +284,44 @@ static void wc2_update_depth(struct wc2_context *wctx, struct gl_framebuffer *fb
  * rectangles of screen B and of the layout's depth buffer, the origin in the
  * buffer flags (y << 16 | x); SwapBuffers copies the rectangle to the window.
  */
+/* a window buffer of the X driver as the renderbuffer's image */
+static bool wc2_set_dri2_image(struct gl_renderbuffer *rb, struct wc2_bo *bo, __DRIdrawable *drawable,
+			       const __DRIbuffer *buf)
+{
+	struct wc2_renderbuffer *wrb = wc2_renderbuffer(rb);
+	__DRIimage *img = wrb->image && wrb->image->loader_private == wrb ? wrb->image
+									 : calloc(1, sizeof(*img));
+
+	if (!img)
+		return false;
+	wc2_bo_reference(&img->bo, NULL);
+	img->bo = bo;
+	img->width = drawable->w;
+	img->height = drawable->h;
+	img->pitch = buf->pitch;
+	img->x = buf->flags & 0xffff;
+	img->y = buf->flags >> 16;
+	img->format = rb->Format;
+	img->loader_private = wrb;
+	wrb->image = img;
+	return true;
+}
+
+/* front buffer access goes to a fake front the X driver copies to the window */
+static bool wc2_front_used(struct gl_context *ctx, struct gl_framebuffer *fb)
+{
+	return (fb == ctx->DrawBuffer && _mesa_is_front_buffer_drawing(fb)) ||
+	       (fb == ctx->ReadBuffer && _mesa_is_front_buffer_reading(fb));
+}
+
 static void wc2_update_dri2_buffers(struct wc2_context *wctx, __DRIdrawable *drawable)
 {
 	struct gl_framebuffer *fb = drawable->driverPrivate;
 	__DRIscreen *screen = wctx->screen->dri;
+	struct gl_renderbuffer *front = fb->Attachment[BUFFER_FRONT_LEFT].Renderbuffer;
 	struct gl_renderbuffer *back = fb->Attachment[BUFFER_BACK_LEFT].Renderbuffer;
 	struct gl_renderbuffer *depth = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
-	unsigned int att[4];
+	unsigned int att[6];
 	__DRIbuffer *buf;
 	int i, n = 0, count = 0, target = -1;
 
@@ -298,6 +329,10 @@ static void wc2_update_dri2_buffers(struct wc2_context *wctx, __DRIdrawable *dra
 		return;
 	att[n++] = __DRI_BUFFER_BACK_LEFT;
 	att[n++] = 32;
+	if (front && wc2_front_used(&wctx->ctx, fb)) {
+		att[n++] = __DRI_BUFFER_FAKE_FRONT_LEFT;
+		att[n++] = 32;
+	}
 	if (depth) {
 		att[n++] = __DRI_BUFFER_DEPTH_STENCIL;
 		att[n++] = 32;
@@ -312,25 +347,14 @@ static void wc2_update_dri2_buffers(struct wc2_context *wctx, __DRIdrawable *dra
 
 		if (!bo)
 			continue;
-		if (buf[i].attachment == __DRI_BUFFER_BACK_LEFT) {
-			struct wc2_renderbuffer *wrb = wc2_renderbuffer(back);
-			__DRIimage *img = wrb->image && wrb->image->loader_private == wrb ? wrb->image
-											: calloc(1, sizeof(*img));
-
-			if (!img) {
+		if (buf[i].attachment == __DRI_BUFFER_FAKE_FRONT_LEFT && front) {
+			if (!wc2_set_dri2_image(front, bo, drawable, &buf[i]))
+				wc2_bo_reference(&bo, NULL);
+		} else if (buf[i].attachment == __DRI_BUFFER_BACK_LEFT) {
+			if (!wc2_set_dri2_image(back, bo, drawable, &buf[i])) {
 				wc2_bo_reference(&bo, NULL);
 				continue;
 			}
-			wc2_bo_reference(&img->bo, NULL);
-			img->bo = bo;
-			img->width = drawable->w;
-			img->height = drawable->h;
-			img->pitch = buf[i].pitch;
-			img->x = x;
-			img->y = y;
-			img->format = back->Format;
-			img->loader_private = wrb;
-			wrb->image = img;
 			if (bo->region == WILDCAT2_GEM_SCREEN_A || bo->region == WILDCAT2_GEM_SCREEN_B) {
 				target = bo->region == WILDCAT2_GEM_SCREEN_B;
 				wctx->ox = x;
@@ -476,9 +500,34 @@ static void wc2_flush(struct gl_context *ctx, unsigned gallium_flush_flags)
 	if (ctx->swrast_context)
 		_swrast_flush(ctx);
 	wc2_cmd_flush(wctx);
-	if (draw && _mesa_is_front_buffer_drawing(ctx->DrawBuffer) && screen->image.loader &&
-	    screen->image.loader->flushFrontBuffer)
+	if (!draw || !_mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+		return;
+	if (screen->image.loader && screen->image.loader->flushFrontBuffer)
 		screen->image.loader->flushFrontBuffer(draw, draw->loaderPrivate);
+	else if (screen->dri2.loader && screen->dri2.loader->flushFrontBuffer)
+		screen->dri2.loader->flushFrontBuffer(draw, draw->loaderPrivate);
+}
+
+/* the first front access fetches the fake front */
+static void wc2_draw_buffer(struct gl_context *ctx)
+{
+	__DRIcontext *dri = wc2_context(ctx)->dri;
+
+	if (dri->driDrawablePriv && _mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+		dri->dri2.draw_stamp = dri->driDrawablePriv->dri2.stamp - 1;
+}
+
+static void wc2_read_buffer(struct gl_context *ctx, GLenum buffer)
+{
+	__DRIcontext *dri = wc2_context(ctx)->dri;
+
+	if (!dri->driReadablePriv || !_mesa_is_front_buffer_reading(ctx->ReadBuffer))
+		return;
+	/* the buffers of one drawable are fetched once, with the draw stamp */
+	if (dri->driReadablePriv == dri->driDrawablePriv)
+		dri->dri2.draw_stamp = dri->driDrawablePriv->dri2.stamp - 1;
+	else
+		dri->dri2.read_stamp = dri->driReadablePriv->dri2.stamp - 1;
 }
 
 static void wc2_finish(struct gl_context *ctx)
@@ -571,6 +620,8 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	functions.Flush = wc2_flush;
 	functions.Finish = wc2_finish;
 	functions.BeginQuery = wc2_begin_query;
+	functions.DrawBuffer = wc2_draw_buffer;
+	functions.ReadBuffer = wc2_read_buffer;
 	functions.EndQuery = wc2_end_query;
 	wc2_init_texture_funcs(&functions);
 
@@ -616,6 +667,9 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	ctx->Extensions.EXT_blend_equation_separate = true;
 	ctx->Extensions.ARB_occlusion_query = true;
 	ctx->Extensions.ARB_occlusion_query2 = true;
+	/* wrap code 3 with the g2[1] border colour; the g2[23] LOD bias range */
+	ctx->Extensions.ARB_texture_border_clamp = true;
+	ctx->Const.MaxTextureLodBias = 127.0f / 16;
 
 	_mesa_override_extensions(ctx);
 	_mesa_compute_version(ctx);
