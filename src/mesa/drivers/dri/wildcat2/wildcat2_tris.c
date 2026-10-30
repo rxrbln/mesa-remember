@@ -6,6 +6,8 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
 #include "main/context.h"
+#include "main/macros.h"
+#include "math/m_xform.h"
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
@@ -58,27 +60,10 @@ static inline const struct wc2_vertex *wc2_vert(struct gl_context *ctx, GLuint e
 	return _tnl_get_vertex(ctx, e);
 }
 
-/* signed area in normalized device coordinates */
-static GLfloat wc2_area(const struct wc2_vertex *a, const struct wc2_vertex *b,
-			const struct wc2_vertex *c)
+/* the GA culls one face (wildcat2_state.c); FRONT_AND_BACK culls every polygon */
+static inline bool wc2_cull_all(struct gl_context *ctx)
 {
-	GLfloat ax = a->pos[0] / a->pos[3], ay = a->pos[1] / a->pos[3];
-	GLfloat bx = b->pos[0] / b->pos[3], by = b->pos[1] / b->pos[3];
-	GLfloat cx = c->pos[0] / c->pos[3], cy = c->pos[1] / c->pos[3];
-
-	return (ax - cx) * (by - cy) - (ay - cy) * (bx - cx);
-}
-
-static bool wc2_culled(struct gl_context *ctx, GLfloat area)
-{
-	bool front;
-
-	if (!ctx->Polygon.CullFlag)
-		return false;
-	if (ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
-		return true;
-	front = (area > 0.0f) == (ctx->Polygon.FrontFace == GL_CCW);
-	return ctx->Polygon.CullFaceMode == GL_FRONT ? front : !front;
+	return ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK;
 }
 
 #define WC2_VERTEX_WORDS	12	/* colour and texture attributes + one vertex packet */
@@ -88,7 +73,7 @@ static void wc2_triangle(struct gl_context *ctx, GLuint e0, GLuint e1, GLuint e2
 	struct wc2_context *wctx = wc2_context(ctx);
 	const struct wc2_vertex *v0 = wc2_vert(ctx, e0), *v1 = wc2_vert(ctx, e1), *v2 = wc2_vert(ctx, e2);
 
-	if (wc2_culled(ctx, wc2_area(v0, v1, v2)))
+	if (wc2_cull_all(ctx))
 		return;
 	wc2_cmd_space(wctx, 3 * WC2_VERTEX_WORDS + 2);
 	wc2_prim_begin(wctx, WC2_BEGIN_TRIANGLES);
@@ -104,7 +89,7 @@ static void wc2_quad(struct gl_context *ctx, GLuint e0, GLuint e1, GLuint e2, GL
 	const struct wc2_vertex *v0 = wc2_vert(ctx, e0), *v1 = wc2_vert(ctx, e1);
 	const struct wc2_vertex *v2 = wc2_vert(ctx, e2), *v3 = wc2_vert(ctx, e3);
 
-	if (wc2_culled(ctx, wc2_area(v0, v1, v2) + wc2_area(v0, v2, v3)))
+	if (wc2_cull_all(ctx))
 		return;
 	wc2_cmd_space(wctx, 6 * WC2_VERTEX_WORDS + 2);
 	wc2_prim_begin(wctx, WC2_BEGIN_TRIANGLES);
@@ -143,6 +128,223 @@ static void wc2_points(struct gl_context *ctx, GLuint first, GLuint last)
 		wc2_emit_vertex(wctx, v->pos, v->color, wctx->tc_size ? v->tc : NULL);
 	}
 }
+
+/* GA begin codes of the GL modes (ICD-NOTES) */
+static const uint32_t wc2_prim_code[GL_POLYGON + 1] = {
+	[GL_POINTS] = 0x62810300,
+	[GL_LINES] = 0x62811315,
+	[GL_LINE_LOOP] = 0x62812321,
+	[GL_LINE_STRIP] = 0x62813321,
+	[GL_TRIANGLES] = 0x6201433a,
+	[GL_TRIANGLE_STRIP] = 0x61815342,
+	[GL_TRIANGLE_FAN] = 0x61816252,
+	[GL_QUADS] = 0x6201736f,
+	[GL_QUAD_STRIP] = 0x61818377,
+	[GL_POLYGON] = 0x62019252,
+};
+
+/* Mesa's arrays of the vertex buffer as the GA takes them */
+struct wc2_arrays {
+	const GLubyte *pos, *col, *tc;
+	GLuint pos_stride, col_stride, tc_stride;
+	unsigned pos_size, col_size, tc_size;
+	const GLuint *elts;
+};
+
+static inline uint32_t wc2_pack_color(const GLfloat *c, unsigned size)
+{
+	GLubyte r, g, b, a = 0xff;
+
+	UNCLAMPED_FLOAT_TO_UBYTE(r, c[0]);
+	UNCLAMPED_FLOAT_TO_UBYTE(g, c[1]);
+	UNCLAMPED_FLOAT_TO_UBYTE(b, c[2]);
+	if (size > 3)
+		UNCLAMPED_FLOAT_TO_UBYTE(a, c[3]);
+	return (uint32_t)a << 24 | b << 16 | g << 8 | r;
+}
+
+/* vertices i..i+n-1 with their changed attributes; the caller reserved the space */
+static void wc2_fast_verts(struct wc2_context *wctx, const struct wc2_arrays *a, GLuint i, GLuint n)
+{
+	uint32_t *cmd = wctx->cmd;
+	unsigned c = wctx->cmd_count;
+	int hdr = wctx->vtx_hdr;
+
+	for (; n; n--, i++) {
+		GLuint e = a->elts ? a->elts[i] : i;
+		const GLfloat *p = (const GLfloat *)(a->pos + e * a->pos_stride);
+
+		if (a->tc) {
+			const GLfloat *t = (const GLfloat *)(a->tc + e * a->tc_stride);
+			GLfloat tc[4] = { t[0], 0.0f, 0.0f, 1.0f };
+			unsigned k;
+
+			for (k = 1; k < a->tc_size; k++)
+				tc[k] = t[k];
+			if (!wctx->tc_valid || tc[0] != wctx->tc[0] || tc[1] != wctx->tc[1] ||
+			    (wctx->tc_size == 4 && (tc[2] != wctx->tc[2] || tc[3] != wctx->tc[3]))) {
+				cmd[c++] = wctx->tc_size == 4 ? WC2_ATTR_TEX_STRQ : WC2_ATTR_TEX_ST;
+				for (k = 0; k < wctx->tc_size; k++)
+					cmd[c++] = fui(tc[k]);
+				memcpy(wctx->tc, tc, sizeof(tc));
+				wctx->tc_valid = true;
+				hdr = -1;
+			}
+		}
+		{
+			uint32_t col = wc2_pack_color((const GLfloat *)(a->col + e * a->col_stride),
+						      a->col_size);
+
+			if (!wctx->color_valid || col != wctx->color) {
+				cmd[c++] = WC2_ATTR_COLOR_UB;
+				cmd[c++] = col;
+				wctx->color = col;
+				wctx->color_valid = true;
+				hdr = -1;
+			}
+		}
+		if (hdr >= 0 && (cmd[hdr] & 0xff) < WC2_VTX_MAX) {
+			cmd[hdr]++;
+		} else {
+			hdr = c;
+			cmd[c++] = wctx->vtx_word | 1;
+		}
+		cmd[c++] = fui(p[0]);
+		cmd[c++] = fui(p[1]);
+		cmd[c++] = a->pos_size > 2 ? fui(p[2]) : 0;
+		cmd[c++] = a->pos_size > 3 ? fui(p[3]) : fui(1.0f);
+	}
+	wctx->cmd_count = c;
+	wctx->vtx_hdr = hdr;
+}
+
+/* one GL primitive, in pieces with the strip or fan vertices repeated if the buffer is too short */
+static void wc2_fast_prim(struct wc2_context *wctx, const struct wc2_arrays *a, GLenum mode,
+			  GLuint start, GLuint count)
+{
+	GLuint max = wctx->cmd_size / 2 / WC2_VERTEX_WORDS, keep = 0, n;
+	bool list = mode == GL_POINTS || mode == GL_LINES || mode == GL_TRIANGLES || mode == GL_QUADS;
+	bool fan = mode == GL_TRIANGLE_FAN || mode == GL_POLYGON;
+
+	switch (mode) {
+	case GL_LINES:
+	case GL_TRIANGLE_STRIP:
+	case GL_QUAD_STRIP:
+		max &= ~1u;
+		break;
+	case GL_TRIANGLES:
+		max -= max % 3;
+		break;
+	case GL_QUADS:
+		max &= ~3u;
+		break;
+	}
+	if (mode == GL_LINE_STRIP || fan)
+		keep = 1;
+	else if (mode == GL_TRIANGLE_STRIP || mode == GL_QUAD_STRIP)
+		keep = 2;
+	/* a loop that needs pieces is a strip closed by a line */
+	if (mode == GL_LINE_LOOP && count > max) {
+		wc2_fast_prim(wctx, a, GL_LINE_STRIP, start, count);
+		wc2_prim_end(wctx);
+		wc2_cmd_space(wctx, 2 * WC2_VERTEX_WORDS + 2);
+		wc2_prim_begin(wctx, wc2_prim_code[GL_LINES]);
+		wc2_fast_verts(wctx, a, start + count - 1, 1);
+		wc2_fast_verts(wctx, a, start, 1);
+		return;
+	}
+	for (n = 0; n < count; ) {
+		GLuint todo = MIN2(count - n, max), first = n ? n - keep : 0;
+
+		if (n && first + todo > count)
+			todo = count - first;
+		if (!list)
+			wc2_prim_end(wctx);
+		wc2_cmd_space(wctx, (todo + 1) * WC2_VERTEX_WORDS + 2);
+		/* strips and fans always start a new primitive */
+		wc2_prim_begin(wctx, wc2_prim_code[mode]);
+		if (fan && n) {
+			wc2_fast_verts(wctx, a, start, 1);
+			wc2_fast_verts(wctx, a, start + first, todo - 1);
+			n = first + todo - 1;
+		} else {
+			wc2_fast_verts(wctx, a, start + first, todo);
+			n = first + todo;
+		}
+		if (n >= count || todo <= keep)
+			break;
+	}
+	if (!list)
+		wc2_prim_end(wctx);
+}
+
+static void wc2_render_start(struct gl_context *ctx);
+
+/*
+ * Vertex buffers go to the GA as GL primitives straight from Mesa's arrays;
+ * the GA clips them.  Fallbacks and user clip planes take the render stage.
+ */
+static GLboolean wc2_run_render(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
+{
+	struct wc2_context *wctx = wc2_context(ctx);
+	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	struct wc2_arrays a = { 0 };
+	GLuint i;
+
+	/* the microcode clips to the view volume (XVR-500); user planes take Mesa's clipper */
+	if (wctx->fallback || ctx->RenderMode != GL_RENDER || VB->ClipOrMask & CLIP_USER_BIT)
+		return GL_TRUE;
+	for (i = 0; i < VB->PrimitiveCount; i++)
+		if (VB->Primitive[i].mode == GL_LINE_LOOP &&
+		    (!VB->Primitive[i].begin || !VB->Primitive[i].end))
+			return GL_TRUE;
+	wc2_render_start(ctx);
+	a.pos = (const GLubyte *)VB->ClipPtr->data;
+	a.pos_stride = VB->ClipPtr->stride;
+	a.pos_size = VB->ClipPtr->size;
+	a.col = (const GLubyte *)VB->AttribPtr[_TNL_ATTRIB_COLOR0]->data;
+	a.col_stride = VB->AttribPtr[_TNL_ATTRIB_COLOR0]->stride;
+	a.col_size = VB->AttribPtr[_TNL_ATTRIB_COLOR0]->size;
+	if (wctx->tc_size) {
+		a.tc = (const GLubyte *)VB->AttribPtr[_TNL_ATTRIB_TEX0]->data;
+		a.tc_stride = VB->AttribPtr[_TNL_ATTRIB_TEX0]->stride;
+		a.tc_size = VB->AttribPtr[_TNL_ATTRIB_TEX0]->size;
+	}
+	a.elts = VB->Elts;
+	for (i = 0; i < VB->PrimitiveCount; i++) {
+		const struct _mesa_prim *prim = &VB->Primitive[i];
+
+		if (!prim->count || prim->mode > GL_POLYGON)
+			continue;
+		if (prim->mode >= GL_TRIANGLES && wc2_cull_all(ctx))
+			continue;
+		wc2_fast_prim(wctx, &a, prim->mode, prim->start, prim->count);
+	}
+	return GL_FALSE;
+}
+
+static const struct tnl_pipeline_stage wc2_render_stage = {
+	"wildcat2 render",
+	NULL,
+	NULL,
+	NULL,
+	NULL,
+	wc2_run_render,
+};
+
+static const struct tnl_pipeline_stage *wc2_pipeline[] = {
+	&_tnl_vertex_transform_stage,
+	&_tnl_normal_transform_stage,
+	&_tnl_lighting_stage,
+	&_tnl_texgen_stage,
+	&_tnl_texture_transform_stage,
+	&_tnl_point_attenuation_stage,
+	&_tnl_vertex_program_stage,
+	&_tnl_fog_coordinate_stage,
+	&wc2_render_stage,
+	&_tnl_render_stage,
+	NULL,
+};
 
 static void wc2_render_start(struct gl_context *ctx)
 {
@@ -185,6 +387,8 @@ static void wc2_set_render_funcs(struct gl_context *ctx)
 
 void wc2_init_tri_funcs(struct gl_context *ctx)
 {
+	_tnl_destroy_pipeline(ctx);
+	_tnl_install_pipeline(ctx, wc2_pipeline);
 	wc2_set_render_funcs(ctx);
 	_tnl_need_projected_coords(ctx, GL_FALSE);
 	wc2_context(ctx)->vertex_size = 0;

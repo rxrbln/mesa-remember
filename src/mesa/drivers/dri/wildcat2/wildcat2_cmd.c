@@ -382,6 +382,9 @@ void wc2_prim_begin(struct wc2_context *wctx, uint32_t begin)
 	wc2_prim_end(wctx);
 	wc2_out(wctx, begin);
 	wctx->prim = begin;
+	/* begin bits 12..15 hold the GL mode */
+	wctx->vtx_word = (begin >> 12 & 0xf) >= GL_TRIANGLES && wctx->hw.sel128 ?
+			 WC2_VTX_XYZW_FACE(0) : WC2_VTX_XYZW(0);
 }
 
 void wc2_prim_end(struct wc2_context *wctx)
@@ -418,7 +421,7 @@ void wc2_emit_vertex(struct wc2_context *wctx, const GLfloat *pos, uint32_t colo
 		wctx->cmd[wctx->vtx_hdr]++;
 	} else {
 		wctx->vtx_hdr = wctx->cmd_count;
-		wc2_out(wctx, WC2_VTX_XYZW(1));
+		wc2_out(wctx, wctx->vtx_word | 1);
 	}
 	wc2_out(wctx, fui(pos[0]));
 	wc2_out(wctx, fui(pos[1]));

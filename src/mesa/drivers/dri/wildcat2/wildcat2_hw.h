@@ -17,6 +17,8 @@
 #define WC2_GA_CTX_LOAD		0x48000000	/* + WC2_GA_CTX_WORDS */
 #define WC2_GA_CTX_WORDS	203
 #define WC2_VTX_XYZW(n)		(0x74000600 | (n))
+/* xyzw vertex in a polygon primitive while the GA culls: face routine (ICD probe cull_vertex4) */
+#define WC2_VTX_XYZW_FACE(n)	(0x76000600 | (n))
 #define WC2_ATTR_COLOR_UB	0x30004801	/* ABGR, R in bits 0..7 */
 #define WC2_ATTR_TEX_ST		0x30002002
 #define WC2_ATTR_TEX_STRQ	0x30002004

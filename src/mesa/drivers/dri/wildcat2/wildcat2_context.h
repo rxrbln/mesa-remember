@@ -88,6 +88,7 @@ struct wc2_context {
 	unsigned cmd_count, cmd_size;
 	uint32_t prim;		/* open GA begin code or 0 */
 	int vtx_hdr;		/* index of the open vertex packet or -1 */
+	uint32_t vtx_word;	/* vertex packet header of the open primitive */
 	uint32_t color;		/* last colour attribute in this primitive */
 	bool color_valid;
 	GLfloat tc[4];		/* last texture coordinate attribute */

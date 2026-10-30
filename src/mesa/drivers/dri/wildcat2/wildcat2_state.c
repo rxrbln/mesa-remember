@@ -244,17 +244,23 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 		hw->sel0f0[1] = sel0f0[idx];
 		hw->sel0f0[0] = f & 0x80 ? 0x98 : hw->sel0f0[1];
 	}
-	if (ctx->Polygon.FrontFace == GL_CCW) {
-		hw->sel110[0] = 0xb8;
-		hw->sel110[1] = 0xb9;
-	} else {
-		hw->sel110[0] = 0xb9;
-		hw->sel110[1] = 0xb8;
+	/* culling in the GA (gastate, GASTATE-NOTES 0x110/0x128/0x130); FRONT_AND_BACK on the host */
+	{
+		bool ccw = ctx->Polygon.FrontFace == GL_CCW;
+		bool cull = ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode != GL_FRONT_AND_BACK;
+		bool cfront = cull && ctx->Polygon.CullFaceMode == GL_FRONT;
+		bool cback = cull && ctx->Polygon.CullFaceMode == GL_BACK;
+		uint32_t base;
+
+		hw->sel128 = !cull ? 0 : (ccw ? 0x408000f8 : 0xc00000f8) | (cfront ? 0x4000 : 0x15000);
+		hw->sel110[0] = ccw ? (cfront ? 0xba : 0xb8) : (cback ? 0xbb : 0xb9);
+		hw->sel110[1] = ccw ? (cback ? 0xbb : 0xb9) : (cfront ? 0xba : 0xb8);
+		hw->sel110[2] = cback ? 0xbb : 0xb9;
+		hw->sel168 = f & 0x100 ? 0xae : 0xac;
+		base = hw->sel168 == 0xae ? 0x89 : 0x88;
+		hw->sel130[0] = (ccw ? cfront : cback) ? 0x8a : base;
+		hw->sel130[1] = (ccw ? cback : cfront) ? 0x8a : base;
 	}
-	hw->sel110[2] = 0xb9;
-	hw->sel128 = 0;
-	hw->sel168 = f & 0x100 ? 0xae : 0xac;
-	hw->sel130[0] = hw->sel130[1] = hw->sel168 == 0xae ? 0x89 : 0x88;
 	hw->sel198 = f & 0x100 ? 0xa0 : 0;
 	hw->offset = wc2_fui(ctx->Polygon.OffsetFactor);
 	hw->point = wc2_fui(ps * 0.5f);
