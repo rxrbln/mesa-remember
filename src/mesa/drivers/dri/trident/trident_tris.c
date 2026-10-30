@@ -134,7 +134,8 @@ static void trident_setup_vertices(tridentContextPtr tmesa,
 		sv[i].v = st->tex ? v[i]->v.t : 0.0f;
 		/* pad bytes of the specular dword are not defined */
 		sv[i].spec = (tmesa->vertex_spec ? v[i]->v.specular & 0xffffff : 0) |
-			     (tmesa->vertex_fog ? v[i]->v.specular & 0xff000000 :
+			     (tmesa->vertex_fog ? (GLuint)(CLAMP(v[i]->v.fog, 0.0f,
+								  1.0f) * 255.0f + 0.5f) << 24 :
 						  0xff000000);
 		if (tmesa->add_specular)
 			sv[i].argb = trident_add_rgb(sv[i].argb, sv[i].spec);
@@ -695,6 +696,15 @@ static GLboolean trident_check_vertices(struct gl_context *ctx)
 		if (one != tmesa->assume_alpha_one) {
 			tridentFlushVertices(tmesa);
 			tmesa->assume_alpha_one = one;
+			tridentUpdateHwState(ctx);
+		}
+	}
+	if (tmesa->modulate_read) {
+		const GLboolean white = trident_vertex_colors(ctx, GL_TRUE);
+
+		if (white != tmesa->assume_white) {
+			tridentFlushVertices(tmesa);
+			tmesa->assume_white = white;
 			tridentUpdateHwState(ctx);
 		}
 	}

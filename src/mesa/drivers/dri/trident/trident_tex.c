@@ -441,11 +441,13 @@ tridentUpdateTextureState(struct gl_context *ctx)
 	      img->TexFormat == MESA_FORMAT_B8G8R8A8_UNORM) &&
 	     trident_tex_clamp(samp, &clamp);
 
-	/* the complete chain down to 1 x 1, else the base level only */
+	/* the complete chain (at most the engine's 8 levels), else the base
+	 * level only */
 	if (ok && mip && tObj->_MipmapComplete)
-		levels = MIN2(tObj->_MaxLevel - tObj->Attrib.BaseLevel + 1,
+		levels = MIN3(tObj->_MaxLevel - tObj->Attrib.BaseLevel + 1,
 			      MAX2(util_logbase2(img->Width),
-				   util_logbase2(img->Height)) + 1);
+				   util_logbase2(img->Height)) + 1,
+			      TRIDENT_MAX_TEX_LEVELS);
 	if (ok && img->TexFormat == MESA_FORMAT_B8G8R8A8_UNORM)
 		ok = tridentScanAlpha(ctx, t, levels);
 	else if (ok)

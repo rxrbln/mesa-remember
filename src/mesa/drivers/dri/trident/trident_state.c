@@ -525,6 +525,14 @@ void tridentUpdateHwState(struct gl_context *ctx)
 		FALLBACK(tmesa, TRIDENT_FALLBACK_SPECULAR, spec && tex && !passes);
 	}
 
+	/* modulating white is replace in GL, but the engine scales by 31/32:
+	 * drawn as replace for white vertex colours (checked per draw) */
+	tmesa->modulate_read = tex && (tmesa->ctx_flags & TRIDENT_CTX_MODULATE) &&
+			       !tmesa->two_pass && !tmesa->fold_fog &&
+			       !tmesa->pass_fog && !tmesa->pass_specular;
+	if (tmesa->modulate_read && tmesa->assume_white)
+		tmesa->ctx_flags &= ~TRIDENT_CTX_MODULATE;
+
 	/* logic ops are the ROP word; GL leaves blending off then */
 	if (ctx->Color.ColorLogicOpEnabled && ctx->Color.LogicOp != GL_COPY) {
 		tmesa->ctx_flags &= ~TRIDENT_CTX_BLEND;

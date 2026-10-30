@@ -72,12 +72,13 @@ typedef union {
 	struct {
 		GLfloat x, y, z, w;
 		GLuint color;
-		GLuint specular;	/* 0xAARRGGBB, alpha the fog factor */
+		GLuint specular;	/* 0x00RRGGBB */
+		GLfloat fog;		/* factor, clipped unclamped */
 		GLfloat s, t;
 	} v;
-	GLfloat f[8];
-	GLuint ui[8];
-	GLubyte ub4[8][4];
+	GLfloat f[9];
+	GLuint ui[9];
+	GLubyte ub4[9][4];
 } tridentVertex, *tridentVertexPtr;
 
 typedef void (*trident_tri_func)(tridentContextPtr, tridentVertexPtr,
@@ -196,6 +197,8 @@ struct trident_context {
 	struct trident_bo *strip_bo;	/* TRIDENT_STRIP_SIZE scratch of the two passes */
 	GLboolean vertex_alpha_read;	/* the state depends on the vertex alpha */
 	GLboolean assume_alpha_one;	/* state built for vertex alpha 1 */
+	GLboolean modulate_read;	/* the state depends on white colours */
+	GLboolean assume_white;		/* state built for white: modulate as replace */
 	struct trident_key_req key_req;	/* of the current texture */
 	GLboolean tex_keyed;
 	GLuint tex_key;
