@@ -301,7 +301,8 @@ tridentUploadTexture(tridentContextPtr tmesa, struct trident_texture_object *t,
 	}
 
 	for (i = 0; i < levels; i++)
-		size += (uint64_t)cpp * MAX2(ew0 >> i, 1) * MAX2(eh0 >> i, 1);
+		size = ALIGN(size, TRIDENT_TEX_LEVEL_ALIGN) +
+		       (uint64_t)cpp * MAX2(ew0 >> i, 1) * MAX2(eh0 >> i, 1);
 
 	/* the pending batch samples the old contents */
 	if (!t->bo || t->bo->size < size ||
@@ -353,7 +354,7 @@ tridentUploadTexture(tridentContextPtr tmesa, struct trident_texture_object *t,
 					trident_copy_swapped(d + x * cpp,
 						s + x * li->Width / w * cpp, cpp, cpp);
 			} else {
-				trident_copy_swapped(d, s, pitch, cpp);
+				trident_copy_swapped(d, s, w * cpp, cpp);
 			}
 			/* 8888: little endian B, G, R, A bytes */
 			if (alpha_only && !convert)
@@ -361,8 +362,11 @@ tridentUploadTexture(tridentContextPtr tmesa, struct trident_texture_object *t,
 					memset(d + x * 4, 0xff, 3);
 		}
 		ctx->Driver.UnmapTextureImage(ctx, li, 0);
-		off += (uint64_t)pitch * h;
+		off = ALIGN(off + (uint64_t)pitch * h, TRIDENT_TEX_LEVEL_ALIGN);
 	}
+	/* the texels leave the write combining buffers before the buffer is
+	 * moved or sampled */
+	__sync_synchronize();
 
 	t->cpp = cpp;
 	t->log2w = util_logbase2(img->Width) + scale;
@@ -493,6 +497,10 @@ tridentUpdateTextureState(struct gl_context *ctx)
 			      MAX2(util_logbase2(img->Width),
 				   util_logbase2(img->Height)) + 1,
 			      TRIDENT_MAX_TEX_LEVELS);
+	/* one texel wide levels of taller textures read only their first row
+	 * (tmp/texredef.c on the 9750): the chain ends at two texels wide */
+	if (levels > 1 && img->Width < img->Height)
+		levels = MIN2(levels, MAX2(util_logbase2(img->Width), 1));
 	if (ok && img->TexFormat == MESA_FORMAT_B8G8R8A8_UNORM)
 		ok = tridentScanAlpha(ctx, t, levels);
 	else if (ok)
