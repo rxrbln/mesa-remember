@@ -7,7 +7,14 @@
  * the GL fragment state.  Everything else takes swrast.
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
+#include <math.h>
+
+#include <stdlib.h>
+#include <xf86drm.h>
+
 #include "main/context.h"
+#include "main/readpix.h"
+#include "drm-uapi/wildcat2_drm.h"
 #include "main/image.h"
 #include "main/macros.h"
 #include "main/pbo.h"
@@ -18,7 +25,6 @@
 
 #define WC2_PIXEL_BIAS	4226.0f
 #define WC2_IMAGE_CHUNK	64		/* words per line chunk (FEATURES-NOTES 7) */
-#define WC2_IMAGE_BATCH	0x10000		/* pixels per image packet, as wcgdd */
 
 /* the engine draws: no fallback, the back buffer, no state the packets leave out */
 static bool wc2_pixel_hw(struct gl_context *ctx)
@@ -35,22 +41,10 @@ static uint32_t wc2_raster_z(struct gl_context *ctx)
 	return (uint32_t)(CLAMP(ctx->Current.RasterPos[2], 0.0f, 1.0f) * 4294967040.0) & 0xffffff00;
 }
 
-/* raster z and the image's g1[0] (bit 18 off, ICD 0x1c008dc0) */
-static void wc2_pixel_open(struct wc2_context *wctx, uint32_t z, uint32_t g10, uint32_t g119)
+/* g1[10]/g1[11] of a zoom: |zoom| x 0x80000 */
+static uint32_t wc2_zoom_word(GLfloat z)
 {
-	wc2_out(wctx, WC2_RAST(2));
-	wc2_out(wctx, 0x5b000002);
-	wc2_out(wctx, 0x5a000000);
-	wc2_out(wctx, WC2_RAST(3));
-	wc2_out(wctx, 0x61401000);
-	wc2_out(wctx, z);
-	wc2_out(wctx, 0);
-	wc2_out(wctx, WC2_RAST(5));
-	wc2_out(wctx, 0x61080001);
-	wc2_out(wctx, g10);
-	wc2_out(wctx, g119);
-	wc2_out(wctx, 0x5a000001);
-	wc2_out(wctx, 0x5b000001);
+	return (uint32_t)lroundf(fabsf(z) * 524288.0f);
 }
 
 /* g1[0] and g1[18] of the GL state again */
@@ -66,32 +60,114 @@ static void wc2_pixel_close(struct wc2_context *wctx)
 	wc2_out(wctx, 0x5b000001);
 }
 
-/* one image packet: w <= 64 pixels of 4 bytes per row, rows bottom first */
-static void wc2_draw_rect(struct wc2_context *wctx, GLfloat x, GLfloat y, GLsizei w, GLsizei h,
-			  uint32_t op, const GLubyte *src, GLint stride)
-{
-	GLsizei i, j;
+/* a DrawPixels source (FEATURES-NOTES 7): op, bytes per pixel, header class, GA scale/bias */
+struct wc2_image_fmt {
+	uint32_t op;
+	unsigned bpp, cls;
+	GLfloat s, b;
+	GLenum kind;		/* GL_COLOR, GL_DEPTH or GL_STENCIL */
+};
 
-	wc2_out(wctx, 0x1c9f8003);
-	wc2_out(wctx, fui(2.0f));
-	wc2_out(wctx, fui(-1.0f));
-	wc2_out(wctx, op);
+static bool wc2_image_format(struct gl_context *ctx, GLenum format, GLenum type,
+			     struct wc2_image_fmt *f)
+{
+	f->s = 2.0f;
+	f->b = -1.0f;
+	f->cls = 0;
+	f->kind = GL_COLOR;
+	if (type == GL_UNSIGNED_BYTE) {
+		switch (format) {
+		case GL_RGBA: f->op = 0x31f08300; f->bpp = 4; return true;
+		case GL_BGRA: f->op = 0x31f88300; f->bpp = 4; return true;
+		case GL_RGB: f->op = 0x31708300; f->bpp = 3; return true;
+		case GL_BGR: f->op = 0x31788300; f->bpp = 3; return true;
+		case GL_RED: f->op = 0x31108300; f->bpp = 1; return true;
+		case GL_LUMINANCE: f->op = 0x31009300; f->bpp = 1; return true;
+		case GL_ALPHA: f->op = 0x31808300; f->bpp = 1; return true;
+		case GL_LUMINANCE_ALPHA: f->op = 0x31809300; f->bpp = 2; return true;
+		case GL_STENCIL_INDEX:
+			f->op = 0x3a00a300; f->bpp = 1; f->s = f->b = 0.0f; f->kind = GL_STENCIL;
+			return true;
+		}
+	}
+	if (format == GL_DEPTH_COMPONENT && (type == GL_UNSIGNED_INT || type == GL_FLOAT)) {
+		f->op = 0x38001300;
+		f->bpp = 4;
+		f->kind = GL_DEPTH;
+		f->s = ctx->Pixel.DepthScale * (type == GL_FLOAT ? 1099511627776.0f : 1.0f);
+		f->b = ctx->Pixel.DepthBias;
+		f->cls = type == GL_FLOAT ? 3 : 0;
+		return true;
+	}
+	return false;
+}
+
+/* bytes of n rows of r bytes each into words, the first byte in bits 0..7, rows word aligned */
+static void wc2_image_rows(struct wc2_context *wctx, const GLubyte *src, GLint stride, unsigned r,
+			   unsigned n, bool words)
+{
+	unsigned j, i;
+
+	for (j = 0; j < n; j++) {
+		const GLubyte *p = src + (size_t)j * stride;
+
+		if (words) {
+			for (i = 0; i < r; i += 4) {
+				uint32_t v;
+
+				memcpy(&v, p + i, 4);
+				wc2_out(wctx, v);
+			}
+			continue;
+		}
+		for (i = 0; i < r; i += 4) {
+			uint32_t w = p[i];
+
+			if (i + 1 < r)
+				w |= p[i + 1] << 8;
+			if (i + 2 < r)
+				w |= p[i + 2] << 16;
+			if (i + 3 < r)
+				w |= (uint32_t)p[i + 3] << 24;
+			wc2_out(wctx, w);
+		}
+	}
+}
+
+/* rows ≤ 4 bytes packed back to back, k per line: one byte stream per line */
+static void wc2_image_packed(struct wc2_context *wctx, const GLubyte *src, GLint stride,
+			     unsigned r, unsigned k)
+{
+	unsigned j, i, n = 0;
+	uint32_t w = 0;
+
+	for (j = 0; j < k; j++)
+		for (i = 0; i < r; i++, n++) {
+			w |= (uint32_t)src[(size_t)j * stride + i] << 8 * (n & 3);
+			if ((n & 3) == 3) {
+				wc2_out(wctx, w);
+				w = 0;
+			}
+		}
+	if (n & 3)
+		wc2_out(wctx, w);
+}
+
+/* the GA image rectangle 0x1f40 and the line header of one packet */
+static void wc2_image_packet(struct wc2_context *wctx, GLfloat x, GLfloat y, unsigned w,
+			     unsigned k, unsigned lines, GLfloat zx, GLfloat zy, unsigned line_bytes,
+			     unsigned cls)
+{
 	wc2_out(wctx, 0x109f4007);
 	wc2_out(wctx, fui(x));
 	wc2_out(wctx, fui(y));
-	wc2_out(wctx, fui((GLfloat)w));
-	wc2_out(wctx, fui(1.0f));
-	wc2_out(wctx, 1 << 16 | w);
+	wc2_out(wctx, fui(w * zx));
+	wc2_out(wctx, fui(k * zy));
+	wc2_out(wctx, k << 16 | w);
 	wc2_out(wctx, 0);
-	wc2_out(wctx, fui((GLfloat)h));
-	wc2_out(wctx, 0xbf800000 | w);
-	wc2_out(wctx, (uint32_t)(h - 1) << 16);
-	for (j = 0; j < h; j++) {
-		const GLubyte *p = src + (size_t)j * stride;
-
-		for (i = 0; i < w; i++, p += 4)
-			wc2_out(wctx, p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24);
-	}
+	wc2_out(wctx, fui((GLfloat)lines));
+	wc2_out(wctx, 0xbf800000 | (line_bytes & 3) << 16 | cls << 11 | DIV_ROUND_UP(line_bytes, 4));
+	wc2_out(wctx, (uint32_t)(lines - 1) << 16);
 }
 
 static void wc2_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei width,
@@ -99,43 +175,122 @@ static void wc2_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei wi
 			    const struct gl_pixelstore_attrib *unpack, const GLvoid *pixels)
 {
 	struct wc2_context *wctx = wc2_context(ctx);
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
 	const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
-	uint32_t op;
+	GLfloat zx = ctx->Pixel.ZoomX, zy = ctx->Pixel.ZoomY, bx, by;
+	bool zoom = zx != 1.0f || zy != 1.0f;
+	struct wc2_image_fmt f;
+	uint32_t g10, zword[2] = { wc2_zoom_word(zx), wc2_zoom_word(zy) };
+	unsigned r, maxw, maxk;
 	GLint stride;
 	GLsizei cx, cy;
 	const GLubyte *base;
 
-	/* RGBA and BGRA bytes (source ops 31f08300, 31f88300); two or more pixels per row */
-	if (type != GL_UNSIGNED_BYTE || (format != GL_RGBA && format != GL_BGRA) ||
-	    ctx->_ImageTransferState || ctx->Fog.Enabled || width < 2 || !wc2_pixel_hw(ctx)) {
+	if (!wc2_image_format(ctx, format, type, &f) || unpack->SwapBytes ||
+	    (f.kind == GL_COLOR && ctx->_ImageTransferState) ||
+	    (f.kind == GL_DEPTH && !fb->Visual.depthBits) ||
+	    (f.kind == GL_STENCIL && (!fb->Visual.stencilBits || ctx->Pixel.MapStencilFlag ||
+				      ctx->Pixel.IndexShift || ctx->Pixel.IndexOffset)) ||
+	    (size_t)width * height * f.bpp <= 4 || (zword[1] & 0x7fff) || ctx->Fog.Enabled ||
+	    !wc2_pixel_hw(ctx)) {
 		_swrast_DrawPixels(ctx, x, y, width, height, format, type, unpack, pixels);
 		return;
 	}
-	op = format == GL_RGBA ? 0x31f08300 : 0x31f88300;
 	pixels = _mesa_map_pbo_source(ctx, unpack, pixels);
 	if (!pixels)
 		return;
 	base = _mesa_image_address2d(unpack, pixels, width, height, format, type, 0, 0);
 	stride = _mesa_image_row_stride(unpack, width, format, type);
+	g10 = (wctx->hw.g1[0] & ~0x40000u) | (zoom ? 0x800 : 0);
+	bx = x - vp->X + WC2_PIXEL_BIAS;
+	by = y - vp->Y + WC2_PIXEL_BIAS;
+	r = width * f.bpp;
+	/* 64 word lines; rows of at most 4 bytes go k to a line */
+	maxw = WC2_IMAGE_CHUNK * 4 / f.bpp;
+	maxk = r <= 4 ? WC2_IMAGE_CHUNK * 4 / r : 1;
 	wc2_cmd_flush(wctx);
 	for (cy = 0; cy < height; ) {
-		GLsizei rows = MIN2(height - cy, WC2_IMAGE_BATCH / WC2_IMAGE_CHUNK);
+		GLsizei rows = MIN2(height - cy, (GLsizei)(wctx->cmd_size / 2 / (WC2_IMAGE_CHUNK + 16)));
 
-		/* the command buffer holds the strips of these rows */
-		rows = MIN2(rows, (GLsizei)(wctx->cmd_size / 2 / (WC2_IMAGE_CHUNK + 16)));
+		if (r <= 4)
+			rows = MIN2(height - cy, (GLsizei)(wctx->cmd_size / 4));
 		for (cx = 0; cx < width; ) {
-			GLsizei w = MIN2(width - cx, WC2_IMAGE_CHUNK);
+			GLsizei w = r <= 4 ? width : MIN2(width - cx, (GLsizei)maxw);
+			const GLubyte *src = base + (size_t)cy * stride + (size_t)cx * f.bpp;
 
-			/* a single pixel wide strip has its own packet form: avoid it */
-			if (width - cx - w == 1)
-				w--;
-
-			wc2_cmd_space(wctx, (size_t)w * rows + 64);
+			/* a strip of rows over 4 bytes needs more than 4 bytes per row too */
+			if (r > 4 && (unsigned)(width - cx - w) * f.bpp <= 4 && width - cx > w)
+				w -= DIV_ROUND_UP(5, f.bpp);
+			wc2_cmd_space(wctx, (size_t)DIV_ROUND_UP(w * f.bpp, 4) * rows + 64);
 			wc2_prim_end(wctx);
-			wc2_pixel_open(wctx, wc2_raster_z(ctx), wctx->hw.g1[0] & ~0x40000u, 0xff000000);
-			wc2_draw_rect(wctx, x + cx - vp->X + WC2_PIXEL_BIAS, y + cy - vp->Y + WC2_PIXEL_BIAS,
-				      w, rows, op, base + (size_t)cy * stride + cx * 4, stride);
-			wc2_pixel_close(wctx);
+			wc2_out(wctx, WC2_RAST(2));
+			wc2_out(wctx, 0x5b000002);
+			wc2_out(wctx, 0x5a000000);
+			if (zoom) {
+				wc2_out(wctx, WC2_RAST(3));
+				wc2_out(wctx, 0x61000c00);
+				wc2_out(wctx, zword[0]);
+				wc2_out(wctx, zword[1]);
+			}
+			if (f.kind == GL_COLOR) {
+				wc2_out(wctx, WC2_RAST(3));
+				wc2_out(wctx, 0x61401000);
+				wc2_out(wctx, wc2_raster_z(ctx));
+				wc2_out(wctx, 0);
+			} else if (f.kind == GL_DEPTH) {
+				wc2_out(wctx, WC2_RAST(2));
+				wc2_out(wctx, 0x61400000);
+				wc2_out(wctx, 0);
+			}
+			if (f.kind == GL_STENCIL) {
+				wc2_out(wctx, WC2_RAST(4));
+				wc2_out(wctx, 0x61000001);
+				wc2_out(wctx, g10);
+			} else {
+				wc2_out(wctx, WC2_RAST(5));
+				wc2_out(wctx, 0x61080001);
+				wc2_out(wctx, g10);
+				wc2_out(wctx, f.kind == GL_DEPTH ? 0xffffffff : 0xff000000);
+			}
+			wc2_out(wctx, 0x5a000001);
+			wc2_out(wctx, 0x5b000001);
+			wc2_out(wctx, 0x1c9f8003);
+			wc2_out(wctx, fui(f.s));
+			wc2_out(wctx, fui(f.b));
+			wc2_out(wctx, f.op | (zx < 0) | (zy < 0) << 1);
+			if (r <= 4) {
+				/* k rows per line, then the remaining rows as a second packet */
+				GLsizei done = 0;
+
+				while (done < rows) {
+					unsigned k = MIN2((unsigned)(rows - done), maxk);
+					unsigned lines = (rows - done) / k;
+
+					wc2_image_packet(wctx, bx, by + (cy + done) * zy, width, k, lines,
+							 zx, zy, k * r, f.cls);
+					for (unsigned l = 0; l < lines; l++)
+						wc2_image_packed(wctx, src + (size_t)(done + l * k) * stride,
+								 stride, r, k);
+					done += lines * k;
+				}
+			} else {
+				wc2_image_packet(wctx, bx + cx * zx, by + cy * zy, w, 1, rows, zx, zy,
+						 w * f.bpp, f.cls);
+				wc2_image_rows(wctx, src, stride, w * f.bpp, rows,
+					       f.kind == GL_DEPTH);
+			}
+			/* g1[0] and g1[18] again (depth and stencil: g1[0]) */
+			if (f.kind == GL_COLOR) {
+				wc2_pixel_close(wctx);
+			} else {
+				wc2_out(wctx, WC2_RAST(6));
+				wc2_out(wctx, 0x5b000002);
+				wc2_out(wctx, 0x5a000000);
+				wc2_out(wctx, 0x61000001);
+				wc2_out(wctx, wctx->hw.g1[0]);
+				wc2_out(wctx, 0x5a000001);
+				wc2_out(wctx, 0x5b000001);
+			}
 			cx += w;
 		}
 		cy += rows;
@@ -143,6 +298,7 @@ static void wc2_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei wi
 	_mesa_unmap_pbo_source(ctx, unpack);
 	wctx->color_valid = false;
 	wctx->tc_valid = false;
+	wctx->hw_dirty = true;
 }
 
 /*
@@ -217,6 +373,211 @@ static void wc2_bitmap(struct gl_context *ctx, GLint x, GLint y, GLsizei width, 
 	_mesa_unmap_pbo_source(ctx, unpack);
 	wctx->color_valid = false;
 	wctx->tc_valid = false;
+}
+
+/*
+ * glCopyPixels on the engine (FEATURES-NOTES 7 "CopyPixels", W2K wcgdd
+ * 0x78392): the ICD's fragment state, then the copy block with the
+ * direction that keeps overlapping copies right.  Source and destination
+ * are the context's back buffer, the source inside it.
+ */
+static void wc2_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsizei w, GLsizei h,
+			    GLint dstx, GLint dsty, GLenum type)
+{
+	struct wc2_context *wctx = wc2_context(ctx);
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
+	GLfloat zx = ctx->Pixel.ZoomX, zy = ctx->Pixel.ZoomY;
+	float sx0 = srcx + 0.5f, sy0 = srcy + 0.5f, sx1 = sx0 + w, sy1 = sy0 + h;
+	float dxa = MIN2(dstx, dstx + w * zx), dxb = MAX2(dstx, dstx + w * zx);
+	float dya = MIN2(dsty, dsty + h * zy), dyb = MAX2(dsty, dsty + h * zy);
+	uint32_t op, dir, g10, zoom = zx != 1.0f || zy != 1.0f, ysrc, xsrc;
+	bool colour = type == GL_COLOR;
+	GLubyte c[4];
+	int i;
+
+	wc2_validate(ctx);
+	if (wctx->fallback || wctx->target < 0 || wctx->hw.tex || ctx->Fog.Enabled ||
+	    ctx->RenderMode != GL_RENDER || ctx->ReadBuffer != fb || w <= 0 || h <= 0 ||
+	    srcx < 0 || srcy < 0 || srcx + w > (GLint)fb->Width || srcy + h > (GLint)fb->Height ||
+	    (colour && (ctx->_ImageTransferState || fb->_ColorReadBufferIndex != BUFFER_BACK_LEFT)) ||
+	    (type == GL_DEPTH && (ctx->Pixel.DepthScale != 1.0f || ctx->Pixel.DepthBias != 0.0f ||
+				  !fb->Visual.depthBits)) ||
+	    (type == GL_STENCIL && (ctx->Pixel.MapStencilFlag || ctx->Pixel.IndexShift ||
+				    ctx->Pixel.IndexOffset || !fb->Visual.stencilBits)) ||
+	    (zoom && (fabsf(zx) > 1.0f || fabsf(zy) > 1.0f ||
+		      (wc2_zoom_word(zy) & 0x7fff)))) {
+		_swrast_CopyPixels(ctx, srcx, srcy, w, h, dstx, dsty, type);
+		return;
+	}
+
+	/* the same buffer: the direction keeps the source ahead of the destination */
+	if (!(dxa < sx1 && dxb > sx0 && dya < sy1 && dyb > sy0)) {
+		dir = (zy < 0 ? 0x0a : 0x08) | (zx < 0);
+	} else {
+		float below = sy0 - MIN2(sy0, dya), above = MAX2(sy1, dyb) - sy1;
+		float left = sx0 - MIN2(sx0, dxa), right = MAX2(sx1, dxb) - sx1;
+
+		if (below > above)
+			dir = (zy < 0 ? 0x0a : 0x08) | (zx < 0);
+		else if (below < above || left > right)
+			dir = (zy < 0 ? 0x00 : 0x02) | (zx < 0);
+		else if (left < right)
+			dir = (zy < 0 ? 0x04 : 0x06) | (zx >= 0);
+		else
+			return;		/* coincident: nothing moves */
+	}
+	op = type == GL_DEPTH ? 0x39001300 : type == GL_STENCIL ? 0x3b000300 : 0x33f01300;
+	op |= (zx < 0) | (zy < 0) << 1;
+	g10 = (wctx->hw.g1[0] & ~0x40000u) | (zoom ? 0x800 : 0);
+	for (i = 0; i < 4; i++)
+		UNCLAMPED_FLOAT_TO_UBYTE(c[i], ctx->Current.RasterColor[i]);
+	/* screen rows from the top: bit 3 starts at the bottom row, bit 2 at the last column */
+	ysrc = wctx->oy + fb->Height - 1 - (dir & 8 ? srcy : srcy + h - 1);
+	xsrc = wctx->ox + (dir & 4 ? srcx + w - 1 : srcx);
+
+	wc2_cmd_space(wctx, 40);
+	wc2_prim_end(wctx);
+	wc2_out(wctx, WC2_RAST(2));
+	wc2_out(wctx, 0x5b000002);
+	wc2_out(wctx, 0x5a000000);
+	if (zoom) {
+		wc2_out(wctx, WC2_RAST(3));
+		wc2_out(wctx, 0x61000c00);
+		wc2_out(wctx, wc2_zoom_word(zx));
+		wc2_out(wctx, wc2_zoom_word(zy));
+	}
+	if (type == GL_DEPTH) {
+		wc2_out(wctx, WC2_RAST(2));
+		wc2_out(wctx, 0x61400000);
+		wc2_out(wctx, 0);
+	}
+	if (type == GL_STENCIL) {
+		wc2_out(wctx, WC2_RAST(4));
+		wc2_out(wctx, 0x61000001);
+		wc2_out(wctx, g10);
+	} else {
+		wc2_out(wctx, WC2_RAST(5));
+		wc2_out(wctx, 0x61080001);
+		wc2_out(wctx, g10);
+		wc2_out(wctx, c[0] | c[1] << 8 | c[2] << 16 | (uint32_t)c[3] << 24);
+	}
+	wc2_out(wctx, 0x5a000001);
+	wc2_out(wctx, 0x5b000001);
+	wc2_out(wctx, WC2_RAST(2));
+	wc2_out(wctx, 0x5b000002);
+	wc2_out(wctx, 0x5a000000);
+	wc2_out(wctx, WC2_RAST(0xb));
+	wc2_out(wctx, 0x54ff01ff);
+	wc2_out(wctx, 0x51000000);
+	wc2_out(wctx, 0x64080a00);
+	wc2_out(wctx, wctx->hw.g4[9]);
+	wc2_out(wctx, 0);
+	wc2_out(wctx, 0);
+	wc2_out(wctx, op | dir);
+	wc2_out(wctx, fui((dir & 1 ? dxb : dxa) - vp->X + WC2_PIXEL_BIAS));
+	wc2_out(wctx, fui((dir & 2 ? dyb : dya) - vp->Y + WC2_PIXEL_BIAS));
+	wc2_out(wctx, (uint32_t)h << 16 | w);
+	wc2_out(wctx, ysrc << 16 | xsrc);
+	wc2_out(wctx, WC2_RAST(2));
+	wc2_out(wctx, 0x5a000001);
+	wc2_out(wctx, 0x5b000001);
+	/* the copy changed g1, g4: the state image again */
+	wctx->hw_dirty = true;
+}
+
+/* read op and bytes per pixel (FEATURES-NOTES 7 "ReadPixels"), 0 when not on the engine */
+static uint32_t wc2_read_op(struct gl_context *ctx, GLenum format, GLenum type, unsigned *bpp)
+{
+	*bpp = 1;
+	if (type == GL_UNSIGNED_BYTE) {
+		switch (format) {
+		case GL_RGBA: *bpp = 4; return 0x41f08002;
+		case GL_BGRA: *bpp = 4; return 0x41f88002;
+		case GL_RGB: *bpp = 3; return 0x41708002;
+		case GL_BGR: *bpp = 3; return 0x41788002;
+		case GL_RED: return 0x41108002;
+		case GL_GREEN: return 0x41208002;
+		case GL_BLUE: return 0x41408002;
+		case GL_ALPHA: return 0x41808002;
+		case GL_STENCIL_INDEX:
+			return ctx->Pixel.MapStencilFlag || ctx->Pixel.IndexShift ||
+			       ctx->Pixel.IndexOffset ? 0 : 0x4400a002;
+		}
+	}
+	/* the board returns depth scaled to 32 bits: GL UNSIGNED_INT as the ICD */
+	if (format == GL_DEPTH_COMPONENT && type == GL_UNSIGNED_INT &&
+	    ctx->Pixel.DepthScale == 1.0f && ctx->Pixel.DepthBias == 0.0f) {
+		*bpp = 4;
+		return 0x43001002;
+	}
+	return 0;
+}
+
+/*
+ * glReadPixels of the back buffer through the kernel's read block: rows
+ * come bottom first without padding, the pack layout is applied here.
+ */
+static void wc2_read_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei width,
+			    GLsizei height, GLenum format, GLenum type,
+			    const struct gl_pixelstore_attrib *pack, GLvoid *pixels)
+{
+	struct wc2_context *wctx = wc2_context(ctx);
+	struct gl_framebuffer *fb = ctx->ReadBuffer;
+	struct gl_pixelstore_attrib clipped = *pack;
+	struct drm_wildcat2_read_pixels rp = { 0 };
+	unsigned bpp;
+	uint32_t op = wc2_read_op(ctx, format, type, &bpp);
+	const GLint x0 = x, y0 = y;
+	const GLsizei w0 = width, h0 = height;
+	GLvoid *pixels0 = pixels;
+	GLubyte *tmp, *dst;
+	GLsizei j;
+
+	wc2_validate(ctx);
+	/* swrast wrote what a fallback drew through the aperture: it reads it back too */
+	if (!op || wctx->fallback || wctx->target < 0 || fb != ctx->DrawBuffer || pack->SwapBytes ||
+	    pack->Invert ||
+	    (op >> 24 == 0x41 && (ctx->_ImageTransferState ||
+				   fb->_ColorReadBufferIndex != BUFFER_BACK_LEFT)) ||
+	    (op >> 24 == 0x43 && !fb->Visual.depthBits) ||
+	    (op >> 24 == 0x44 && !fb->Visual.stencilBits)) {
+		_mesa_readpixels(ctx, x, y, width, height, format, type, pack, pixels);
+		return;
+	}
+	if (!_mesa_clip_readpixels(ctx, &x, &y, &width, &height, &clipped))
+		return;
+	pixels = _mesa_map_pbo_dest(ctx, &clipped, pixels);
+	if (!pixels)
+		return;
+	tmp = malloc((size_t)width * height * bpp + 4);
+	if (tmp) {
+		wc2_cmd_flush(wctx);
+		rp.op = op;
+		rp.g1_0 = wctx->hw.g1[0] & ~0x40000u;
+		rp.g4_9 = wctx->hw.g4[9];
+		rp.x = wctx->ox + x;
+		rp.y = wctx->oy + fb->Height - 1 - y;
+		rp.w = width;
+		rp.h = height;
+		rp.data = (uintptr_t)tmp;
+		if (drmCommandWrite(wctx->screen->fd, DRM_WILDCAT2_READ_PIXELS, &rp, sizeof(rp))) {
+			free(tmp);
+			tmp = NULL;
+		}
+	}
+	if (tmp) {
+		for (j = 0; j < height; j++) {
+			dst = _mesa_image_address2d(&clipped, pixels, width, height, format, type, j, 0);
+			memcpy(dst, tmp + (size_t)j * width * bpp, (size_t)width * bpp);
+		}
+		free(tmp);
+		/* the read changed g1[0] and g4[9]: the state image again */
+		wctx->hw_dirty = true;
+	}
+	_mesa_unmap_pbo_dest(ctx, &clipped);
+	if (!tmp)
+		_mesa_readpixels(ctx, x0, y0, w0, h0, format, type, pack, pixels0);
 }
 
 /*
@@ -380,5 +741,7 @@ void wc2_init_pixel_funcs(struct dd_function_table *functions)
 {
 	functions->DrawPixels = wc2_draw_pixels;
 	functions->Bitmap = wc2_bitmap;
+	functions->CopyPixels = wc2_copy_pixels;
+	functions->ReadPixels = wc2_read_pixels;
 	functions->Accum = wc2_accum;
 }
