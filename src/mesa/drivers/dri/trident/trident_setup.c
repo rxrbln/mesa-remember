@@ -136,6 +136,50 @@ static uint32_t lod_word(const double g[4], unsigned levels, unsigned shift)
 	return w & 0xffff0000u;
 }
 
+/*
+ * GL's rho at level 0 (texels per pixel along the larger screen axis), the
+ * smallest of the three vertices.  With perspective u * q, v * q and q are
+ * linear in screen space, so the derivatives at a vertex are exact.
+ */
+float tr_setup_min_rho(const struct tr_setup_state *st,
+		       const struct tr_setup_vertex v[3])
+{
+	const float x1 = v[1].x - v[0].x, y1 = v[1].y - v[0].y;
+	const float x2 = v[2].x - v[0].x, y2 = v[2].y - v[0].y;
+	const float det = x1 * y2 - x2 * y1;
+	const float tw = (float)(1u << st->log2w), th = (float)(1u << st->log2h);
+	float a[3][3], dx[3], dy[3], rho = INFINITY;
+	unsigned i, j;
+
+	if (fabsf(det) < 1e-6f)
+		return 0.0f;
+	for (i = 0; i < 3; i++) {
+		const float q = st->perspective ? v[i].rhw : 1.0f;
+
+		a[0][i] = v[i].u * tw * q;
+		a[1][i] = v[i].v * th * q;
+		a[2][i] = q;
+	}
+	for (j = 0; j < 3; j++) {
+		dx[j] = ((a[j][1] - a[j][0]) * y2 - (a[j][2] - a[j][0]) * y1) / det;
+		dy[j] = ((a[j][2] - a[j][0]) * x1 - (a[j][1] - a[j][0]) * x2) / det;
+	}
+	for (i = 0; i < 3; i++) {
+		const float q = a[2][i], u = v[i].u * tw, t = v[i].v * th;
+		float dudx, dvdx, dudy, dvdy, r;
+
+		if (q <= 0.0f)
+			return 0.0f;
+		dudx = (dx[0] - u * dx[2]) / q;
+		dvdx = (dx[1] - t * dx[2]) / q;
+		dudy = (dy[0] - u * dy[2]) / q;
+		dvdy = (dy[1] - t * dy[2]) / q;
+		r = fmaxf(dudx * dudx + dvdx * dvdx, dudy * dudy + dvdy * dvdy);
+		rho = fminf(rho, r);
+	}
+	return sqrtf(rho);
+}
+
 /* Half a pixel step in x and y of an attribute: k = 0.5 / det */
 static inline float half_step(float a0, float a1, float a2, float ex,
 			      float ey, float k)

@@ -31,6 +31,7 @@
 #include "trident_context.h"
 #include "trident_dd.h"
 #include "trident_ioctl.h"
+#include "trident_tex.h"
 
 /* vertices of one triangle packet, about 3000 triangles */
 /* one triangle packet, its header holds a 16 bit dword count */
@@ -97,7 +98,7 @@ GLboolean tridentCreateContext(gl_api api, const struct gl_config *glVisual,
 	ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 1;
 	ctx->Const.MaxTextureCoordUnits = 1;
 	ctx->Const.MaxCombinedTextureImageUnits = 1;
-	ctx->Const.MaxTextureSize = 1024;
+	ctx->Const.MaxTextureSize = 1 << TRIDENT_MAX_TEX_LOG2;
 	ctx->Const.MaxDrawBuffers = 1;
 	ctx->Const.MaxColorAttachments = 1;
 	ctx->Const.MaxRenderbufferSize = 2048;
@@ -135,6 +136,7 @@ GLboolean tridentCreateContext(gl_api api, const struct gl_config *glVisual,
 					       "fog_fold_dark");
 	tmesa->exact_color_centers = driQueryOptionb(&tmesa->optionCache,
 						     "exact_color_centers");
+	tmesa->stats = getenv("TRIDENT_DEBUG_STATS") != NULL;
 	if (driQueryOptionb(&tmesa->optionCache, "no_rast")) {
 		fprintf(stderr, "trident: disabling 3D acceleration\n");
 		FALLBACK(tmesa, TRIDENT_FALLBACK_DISABLE, 1);
@@ -197,6 +199,9 @@ void tridentDestroyContext(__DRIcontext *driContextPriv)
 			tmesa->stat[TRIDENT_STAT_SW_LINE],
 			tmesa->stat[TRIDENT_STAT_SW_POINT],
 			tmesa->stat[TRIDENT_STAT_FALLBACK]);
+		fprintf(stderr, "trident: bilinear %.0f pixels, %.1f %% minified\n",
+			tmesa->stat_bil_area, tmesa->stat_bil_area > 0 ?
+			100.0 * tmesa->stat_bil_min_area / tmesa->stat_bil_area : 0.0);
 	}
 	_mesa_meta_free(ctx);
 	if (cur == ctx)

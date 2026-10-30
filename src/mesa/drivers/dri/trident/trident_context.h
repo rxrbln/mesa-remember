@@ -152,6 +152,8 @@ struct trident_context {
 
 	GLuint Fallback;
 	GLuint stat[TRIDENT_STAT_COUNT];	/* TRIDENT_DEBUG_STATS */
+	GLboolean stats;			/* TRIDENT_DEBUG_STATS */
+	double stat_bil_area, stat_bil_min_area;
 	void (*swsetup_start)(struct gl_context *ctx);	/* Render.Start in fallback */
 	GLuint NewGLState;
 	GLuint dirty;			/* TRIDENT_UPLOAD_* */

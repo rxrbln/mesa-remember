@@ -35,7 +35,6 @@
 #include "trident_swap.h"
 #include "trident_tex.h"
 
-#define TRIDENT_MAX_TEX_LOG2	10
 #define TRIDENT_MIN_TEX_LOG2	4	/* of the larger side */
 
 /* Texels in the render target format, with alpha 8888 for the key */

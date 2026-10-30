@@ -167,6 +167,13 @@ static void trident_draw_triangle(tridentContextPtr tmesa,
 	trident_setup_vertices(tmesa, v, 3, sv);
 	/* colours stay at the pixel corner unless asked for: half a step per
 	 * pixel is below what 16 bpp shows */
+	if (tmesa->stats && st->tex && (tmesa->ctx_flags & TRIDENT_CTX_BILINEAR)) {
+		const double area = fabs((double)a) * 0.5;
+
+		tmesa->stat_bil_area += area;
+		if (tr_setup_min_rho(st, sv) >= 1.0f)
+			tmesa->stat_bil_min_area += area;
+	}
 	tr_setup_center(st, sv, tmesa->exact_color_centers &&
 			(st->color || tmesa->pass_fog || tmesa->pass_specular),
 			tmesa->exact_color_centers &&
