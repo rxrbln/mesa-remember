@@ -346,6 +346,12 @@ _mesa_extension_supported(const struct gl_context *ctx, extension_index i)
    const bool *base = (bool *) &ctx->Extensions;
    const struct mesa_extension *ext = _mesa_extension_table + i;
 
+   /* GL_ARB_multitexture asks for at least two texture units: applications
+    * use unit 1 without checking MAX_TEXTURE_UNITS_ARB (Quake 2)
+    */
+   if (i == MESA_EXTENSION_ARB_multitexture && ctx->Const.MaxTextureUnits < 2)
+      return false;
+
    return (ctx->Version >= ext->version[ctx->API]) && base[ext->offset];
 }
 
