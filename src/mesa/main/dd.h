@@ -140,6 +140,12 @@ struct dd_function_table {
    void (*Clear)( struct gl_context *ctx, GLbitfield buffers );
 
    /**
+    * glAccum on the draw buffer rectangle; GL_FALSE takes the software path.
+    */
+   GLboolean (*Accum)(struct gl_context *ctx, GLenum op, GLfloat value,
+                      GLint x, GLint y, GLsizei width, GLsizei height);
+
+   /**
     * Execute glRasterPos, updating the ctx->Current.Raster fields
     */
    void (*RasterPos)( struct gl_context *ctx, const GLfloat v[4] );

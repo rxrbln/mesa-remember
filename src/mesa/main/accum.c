@@ -413,6 +413,10 @@ accum(struct gl_context *ctx, GLenum op, GLfloat value)
    width =  ctx->DrawBuffer->_Xmax - ctx->DrawBuffer->_Xmin;
    height = ctx->DrawBuffer->_Ymax - ctx->DrawBuffer->_Ymin;
 
+   if (ctx->Driver.Accum &&
+       ctx->Driver.Accum(ctx, op, value, xpos, ypos, width, height))
+      return;
+
    switch (op) {
    case GL_ADD:
       if (value != 0.0F) {
