@@ -53,8 +53,8 @@ static const __DRIconfigOptionsExtension trident_config_options = {
 	.getXml = trident_driconf_get_xml,
 };
 
-/* Only the display's format when the display driver tells it: windows of
- * another depth are redirected to pixmaps, which have no buffer objects */
+/* The display's format first when the display driver tells it; windows of
+ * the other depth are redirected, the X driver uploads their swaps */
 static const __DRIconfig **trident_fill_in_modes(uint64_t display_cpp)
 {
 	static const mesa_format formats[2] = {
@@ -72,12 +72,11 @@ static const __DRIconfig **trident_fill_in_modes(uint64_t display_cpp)
 	unsigned i;
 
 	for (i = 0; i < ARRAY_SIZE(formats); i++) {
+		/* 565 first, 8888 first on a 32 bpp display */
+		const mesa_format f = formats[display_cpp == 4 ? 1 - i : i];
 		__DRIconfig **nc;
 
-		if (display_cpp &&
-		    display_cpp != _mesa_get_format_bytes(formats[i]))
-			continue;
-		nc = driCreateConfigs(formats[i],
+		nc = driCreateConfigs(f,
 			depth_bits, stencil_bits, ARRAY_SIZE(depth_bits),
 			back_buffer_modes, ARRAY_SIZE(back_buffer_modes),
 			msaa_samples_array, ARRAY_SIZE(msaa_samples_array),
