@@ -325,18 +325,21 @@ static void wc2_update_dri2_buffers(struct wc2_context *wctx, __DRIdrawable *dra
 	__DRIbuffer *buf;
 	int i, n = 0, count = 0, target = -1;
 
-	if (!back)
-		return;
-	att[n++] = __DRI_BUFFER_BACK_LEFT;
-	att[n++] = 32;
-	if (front && wc2_front_used(&wctx->ctx, fb)) {
+	/* single buffered windows draw into the fake front, with depth in system memory */
+	if (back) {
+		att[n++] = __DRI_BUFFER_BACK_LEFT;
+		att[n++] = 32;
+	}
+	if (front && (!back || wc2_front_used(&wctx->ctx, fb))) {
 		att[n++] = __DRI_BUFFER_FAKE_FRONT_LEFT;
 		att[n++] = 32;
 	}
-	if (depth) {
+	if (back && depth) {
 		att[n++] = __DRI_BUFFER_DEPTH_STENCIL;
 		att[n++] = 32;
 	}
+	if (!n)
+		return;
 	buf = screen->dri2.loader->getBuffersWithFormat(drawable, &drawable->w, &drawable->h,
 							att, n / 2, &count, drawable->loaderPrivate);
 	if (!buf)

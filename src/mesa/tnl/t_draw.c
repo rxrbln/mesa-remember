@@ -232,6 +232,16 @@ static void _tnl_import_array(struct gl_context *ctx,
 
       ptr = buf;
       stride = sz * sizeof(GLfloat);
+   } else if (((uintptr_t)ptr | stride) & (sizeof(GLfloat) - 1)) {
+      /* misaligned floats: strict alignment CPUs (sparc) fault on the loads */
+      const GLuint sz = attrib->Format.Size;
+      GLfloat *fptr = (GLfloat *)get_space(ctx, count * sz * sizeof(GLfloat));
+      GLuint i;
+
+      for (i = 0; i < count; i++)
+         memcpy(fptr + i * sz, ptr + i * stride, sz * sizeof(GLfloat));
+      ptr = (const GLubyte *)fptr;
+      stride = sz * sizeof(GLfloat);
    }
 
    VB->AttribPtr[attr] = &tnl->tmp_inputs[attr];
