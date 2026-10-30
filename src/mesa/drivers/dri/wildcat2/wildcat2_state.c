@@ -191,6 +191,8 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 	hw->g4[3] = (uint32_t)(h - 1) << 16 | (fb->Width - 1);
 	hw->g4[8] = 0x00030000;
 	hw->g4[9] = WC2_G4_9_BACK | WC2_G4_9_DISPLAYED(wctx->target ^ 1);
+	if (!wctx->alpha_buffer)
+		hw->g4[9] |= WC2_G4_9_NO_ALPHA;
 
 	/* GA: viewport scale and offset with the 4226 bias, depth scaled to 0xffffff00 */
 	hw->viewport[0] = wc2_fui(vp->Width * 0.5f);

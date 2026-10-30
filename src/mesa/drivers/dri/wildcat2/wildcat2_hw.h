@@ -44,6 +44,7 @@
 #define WC2_G4_9_BACK		0x02000208
 #define WC2_G4_9_CLEAR_BACK	0x02000008
 #define WC2_G4_9_DISPLAYED(x)	((uint32_t)(x) << 24)
+#define WC2_G4_9_NO_ALPHA	0x80000000	/* pixel format without alpha (ICD 0x1c0aac57) */
 
 /* GA 0x0b0 routing words of the observed states (ICD probes) */
 #define WC2_ROUTE		0x2000c302
