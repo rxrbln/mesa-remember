@@ -31,6 +31,12 @@ static const driOptionDescription wc2_driconf[] = {
 	DRI_CONF_SECTION_DEBUG
 		DRI_CONF_OPT_B(no_rast, false, "Disable 3D acceleration")
 	DRI_CONF_SECTION_END
+	DRI_CONF_SECTION_PERFORMANCE
+		DRI_CONF_OPT_B(wildcat2_hw_accum, true, "Accumulation buffer on the engine")
+		DRI_CONF_OPT_I(wildcat2_vtx_max, 60, 1, 504, "Vertices per GA vertex packet")
+		DRI_CONF_OPT_B(wildcat2_blend_eq_separate, false,
+			       "Different RGB and alpha blend equations on the engine (field order unverified)")
+	DRI_CONF_SECTION_END
 };
 
 static char *wc2_driconf_get_xml(const char *driver_name)
@@ -43,6 +49,16 @@ static const __DRIconfigOptionsExtension wc2_config_options = {
 	.xml = NULL,
 	.getXml = wc2_driconf_get_xml,
 };
+
+static int wc2_getparam(int fd, uint32_t param, uint64_t *value);
+
+/* the kernel allocates it per mode: 0 without one */
+uint32_t wc2_accum_location(struct wc2_screen *ws)
+{
+	uint64_t loc = 0;
+
+	return ws->hw_accum && !wc2_getparam(ws->fd, WILDCAT2_PARAM_ACCUM, &loc) ? loc : 0;
+}
 
 static int wc2_getparam(int fd, uint32_t param, uint64_t *value)
 {
@@ -299,7 +315,8 @@ static const __DRIextension *wc2_screen_extensions[] = {
 	NULL
 };
 
-static const __DRIconfig **wc2_fill_in_modes(void)
+/* 96 planes per pixel store no alpha (DISPLAY-NOTES 7): no destination alpha visuals */
+static const __DRIconfig **wc2_fill_in_modes(bool alpha)
 {
 	/*
 	 * The channel layout of GBM XRGB8888 and of depth 24 X visuals (red
@@ -315,7 +332,7 @@ static const __DRIconfig **wc2_fill_in_modes(void)
 	__DRIconfig **configs = NULL;
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(formats); i++)
+	for (i = 0; i < (alpha ? ARRAY_SIZE(formats) : 1); i++)
 		configs = driConcatConfigs(configs,
 			driCreateConfigs(formats[i], depth_bits, stencil_bits, ARRAY_SIZE(depth_bits),
 					 back_buffer_modes, ARRAY_SIZE(back_buffer_modes),
@@ -352,16 +369,20 @@ static const __DRIconfig **wc2_init_screen(__DRIscreen *driScreen)
 		return NULL;
 	}
 	ws->ucode = ucode;
+	/* older kernels: 128 planes */
+	if (wc2_getparam(ws->fd, WILDCAT2_PARAM_PLANES, &ws->planes))
+		ws->planes = 128;
 	if (ucode && !wc2_getparam(ws->fd, WILDCAT2_PARAM_UCODE_WORDS, &words))
 		ws->build = wc2_find_build(words);
 	if (ucode && !ws->build)
 		fprintf(stderr, "wildcat2: no GA tables for the %u word microcode, 3D in software\n",
 			(unsigned)words);
 	driParseOptionInfo(&ws->optionCache, wc2_driconf, ARRAY_SIZE(wc2_driconf));
+	ws->hw_accum = ws->build && driQueryOptionb(&ws->optionCache, "wildcat2_hw_accum");
 	driScreen->driverPrivate = ws;
 	driScreen->extensions = wc2_screen_extensions;
 	driScreen->max_gl_compat_version = 21;
-	return wc2_fill_in_modes();
+	return wc2_fill_in_modes(ws->planes != 96);
 }
 
 static void wc2_destroy_screen(__DRIscreen *driScreen)

@@ -27,11 +27,32 @@
 /* the depth/stencil word: Z in bits 8..31, stencil in 0..7 (inf) */
 #define WC2_FORMAT_ZS	MESA_FORMAT_Z24_UNORM_S8_UINT
 
+/*
+ * GA parameters of the vertices: 0x000 (identity or P x MV), 0x220 (fog
+ * P^-1 or MV), 0x2f0, the normal matrix, texgen and clip planes, lights
+ * and materials (wildcat2_tcl.c)
+ */
+struct wc2_ga {
+	bool tcl;
+	uint32_t m000[16], m220[16], m2f0[16];
+	uint32_t nrm[9];
+	uint32_t texgen[16];
+	unsigned texgen_words;
+	uint32_t clip[24];
+	uint32_t lights[1 + 22 * MAX_LIGHTS];
+	unsigned light_words;
+	uint32_t mat[2][5][4];
+};
+
+/* words of all wc2_ga blocks */
+#define WC2_TCL_WORDS	(3 * 17 + 10 + 17 + 27 + 1 + 22 * MAX_LIGHTS + 2 * 19)
+
 struct wc2_screen {
 	__DRIscreen *dri;
 	int fd;
-	uint64_t family, cls, memsize, units;
+	uint64_t family, cls, memsize, units, planes;
 	bool ucode;
+	bool hw_accum;		/* accumulation buffer in the tile heap (driconf) */
 	const struct wc2_build *build;	/* GA tables of the loaded microcode, NULL: no 3D */
 	struct wc2_bo *screen_bo[2];	/* screens A and B handed out to images */
 	struct wc2_tex_obj *resident;	/* textures with levels in texture memory */
@@ -89,6 +110,8 @@ struct wc2_context {
 	uint32_t prim;		/* open GA begin code or 0 */
 	int vtx_hdr;		/* index of the open vertex packet or -1 */
 	uint32_t vtx_word;	/* vertex packet header of the open primitive */
+	bool destroying;	/* in wc2_destroy_context */
+	bool unfilled;		/* a polygon mode other than FILL */
 	uint32_t color;		/* last colour attribute in this primitive */
 	bool color_valid;
 	GLfloat tc[4];		/* last texture coordinate attribute */
@@ -100,6 +123,12 @@ struct wc2_context {
 	bool hw_pending;	/* submitted, not waited for */
 	int target;		/* screen rendered into: 0 A, 1 B, -1 none */
 	int ox, oy;		/* origin of the drawable in that screen */
+
+	struct wc2_ga ga;	/* GA parameters as sent (wildcat2_tcl.c) */
+	bool tcl_capable;	/* the state can run on the GA */
+	bool tcl_suspend;	/* a VB Mesa transforms: clip-space selectors */
+	unsigned vtx_max;	/* vertices per 74 packet (driconf wildcat2_vtx_max) */
+	int edge;		/* the GA's current edge flag, -1 unknown */
 	bool alpha_buffer;
 
 	GLuint fallback;
@@ -137,6 +166,14 @@ void wc2_emit_vertex(struct wc2_context *wctx, const GLfloat *pos, uint32_t colo
 		     const GLfloat *tc);
 void wc2_clear(struct gl_context *ctx, GLbitfield mask);
 
+/* wildcat2_tcl.c */
+bool wc2_tcl_capable(struct gl_context *ctx);
+bool wc2_tcl_vb_ok(struct gl_context *ctx);
+void wc2_tcl_selectors(struct gl_context *ctx, struct wc2_hwstate *hw, uint32_t f);
+bool wc2_tcl_build(struct gl_context *ctx, bool tcl, struct wc2_ga *ga);
+void wc2_tcl_emit_blocks(struct wc2_context *wctx, const struct wc2_ga *ga, bool force);
+bool wc2_tcl_emit(struct gl_context *ctx, bool tcl);
+
 static inline void wc2_out(struct wc2_context *wctx, uint32_t w)
 {
 	wctx->cmd[wctx->cmd_count++] = w;
@@ -146,6 +183,13 @@ static inline void wc2_out(struct wc2_context *wctx, uint32_t w)
 void wc2_init_state(struct wc2_context *wctx);
 void wc2_update_hw_state(struct gl_context *ctx);
 void wc2_fallback(struct wc2_context *wctx, GLuint bit, bool on);
+
+/* wildcat2_screen.c */
+uint32_t wc2_accum_location(struct wc2_screen *ws);
+
+/* wildcat2_pixel.c */
+bool wc2_accum_clear(struct gl_context *ctx);
+void wc2_init_pixel_funcs(struct dd_function_table *functions);
 
 /* wildcat2_tex.c */
 struct dd_function_table;

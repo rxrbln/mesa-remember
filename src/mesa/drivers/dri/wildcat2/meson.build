@@ -11,7 +11,9 @@ files_wildcat2 = files(
   'wildcat2_context.h',
   'wildcat2_hw.h',
   'wildcat2_screen.c',
+  'wildcat2_pixel.c',
   'wildcat2_state.c',
+  'wildcat2_tcl.c',
   'wildcat2_tex.c',
   'wildcat2_tris.c',
 )

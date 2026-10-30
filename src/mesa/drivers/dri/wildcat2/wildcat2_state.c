@@ -54,35 +54,49 @@ static int wc2_stencil_op(GLenum op)
 }
 
 /* g3[10], or false when blending needs swrast */
+static int wc2_blend_eq(GLenum e)
+{
+	switch (e) {
+	case GL_FUNC_ADD: return 0;
+	case GL_FUNC_SUBTRACT: return 1;
+	case GL_FUNC_REVERSE_SUBTRACT: return 2;
+	case GL_MIN: return 3;
+	case GL_MAX: return 4;
+	default: return -1;
+	}
+}
+
+/* g3[10] field of each equation; the check of FEATURES-NOTES 2 may swap them */
+#define WC2_BLEND_EQ_RGB_SHIFT	20
+#define WC2_BLEND_EQ_A_SHIFT	28
+
 static bool wc2_blend(struct gl_context *ctx, uint32_t *g3_10)
 {
 	const __typeof__(ctx->Color.Blend[0]) *b = &ctx->Color.Blend[0];
 	int srgb = wc2_blend_factor(b->SrcRGB), drgb = wc2_blend_factor(b->DstRGB);
 	int sa = wc2_blend_factor(b->SrcA), da = wc2_blend_factor(b->DstA);
-	uint32_t eq;
+	int eq = wc2_blend_eq(b->EquationRGB), eqa = wc2_blend_eq(b->EquationA);
 
-	/* one equation for both (which field is RGB is open, FEATURES-NOTES 2) */
-	if (b->EquationRGB != b->EquationA)
+	/*
+	 * Equations in bits 20..22 and 28..30; which field is RGB is open
+	 * (FEATURES-NOTES 2): different equations only with driconf
+	 * wildcat2_blend_eq_separate.
+	 */
+	if (eq < 0 || eqa < 0 ||
+	    (eq != eqa && !driQueryOptionb(&wc2_context(ctx)->optionCache, "wildcat2_blend_eq_separate")))
 		return false;
-	switch (b->EquationRGB) {
-	case GL_FUNC_ADD: eq = 0; break;
-	case GL_FUNC_SUBTRACT: eq = 1; break;
-	case GL_FUNC_REVERSE_SUBTRACT: eq = 2; break;
-	case GL_MIN: eq = 3; break;
-	case GL_MAX: eq = 4; break;
-	default: return false;
-	}
-	/* equation in bits 20..22 and 28..30; MIN and MAX take the factors ONE, ONE */
-	if (eq >= 3) {
-		*g3_10 = eq << 28 | eq << 20 | 0x1111;
-		return true;
-	}
+	/* MIN and MAX take the factors ONE, ONE */
+	if (eq >= 3)
+		srgb = drgb = 1;
+	if (eqa >= 3)
+		sa = da = 1;
 	if (srgb < 0 || drgb < 0 || sa < 0 || da < 0 || da == 0xe)
 		return false;
 	/* saturate has the alpha factor 1 (SRC_ALPHA_SATURATE -> 0x1e) */
 	if (sa == 0xe)
 		sa = 1;
-	*g3_10 = eq << 28 | eq << 20 | srgb | sa << 4 | drgb << 8 | da << 12;
+	*g3_10 = (uint32_t)eqa << WC2_BLEND_EQ_A_SHIFT | (uint32_t)eq << WC2_BLEND_EQ_RGB_SHIFT |
+		 srgb | sa << 4 | drgb << 8 | da << 12;
 	return true;
 }
 
@@ -172,8 +186,8 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 	/* smooth points up to size 3 and smooth lines of width 1 (FEATURES-NOTES 4) */
 	if ((ctx->Line.SmoothFlag && wc2_line_width(ctx->Line.Width) != 1) ||
 	    (ctx->Point.SmoothFlag && ctx->Point.Size > 3.0f) ||
-	    ctx->Polygon.FrontMode != GL_FILL || ctx->Polygon.BackMode != GL_FILL ||
-	    (ctx->Light.Enabled && ctx->Light.Model.TwoSide))
+	    ((ctx->Polygon.FrontMode != GL_FILL || ctx->Polygon.BackMode != GL_FILL) &&
+	     (ctx->Polygon.OffsetLine || ctx->Polygon.OffsetPoint)))
 		*fallback |= WC2_FALLBACK_RASTER;
 	if (ctx->Point._Attenuated || ctx->Point.PointSprite)
 		*fallback |= WC2_FALLBACK_POINT;
@@ -299,6 +313,7 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 	hw->viewport[5] = wc2_fui((GLfloat)((vp->Far + vp->Near) * 0.5 * 4294967040.0));
 	if (!wc2_tex_state(ctx, hw, &f))
 		*fallback |= WC2_FALLBACK_TEXTURE;
+	wctx->unfilled = ctx->Polygon.FrontMode != GL_FILL || ctx->Polygon.BackMode != GL_FILL;
 	if (ctx->Fog.Enabled && !(*fallback & WC2_FALLBACK_FOG) && !wc2_fog(ctx, hw))
 		*fallback |= WC2_FALLBACK_FOG;
 
@@ -372,9 +387,26 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 		unsigned c = (f & 0x100 || hw->fog_table ? 4 : 0) | (f & 0x400 ? 0x40 : 0);
 
 		hw->vtx_hdr[0] = WC2_VTX_HDR_XYZW(wc2_vtxhdr[hw->point_smooth ? c | 0x10 : c]);
-		hw->vtx_hdr[1] = WC2_VTX_HDR_XYZW(wc2_vtxhdr[c]);
-		hw->vtx_hdr[2] = WC2_VTX_HDR_XYZW(wc2_vtxhdr[hw->sel128 ? c | 8 : c]);
+		for (i = GL_LINES; i <= GL_LINE_STRIP; i++)
+			hw->vtx_hdr[i] = WC2_VTX_HDR_XYZW(wc2_vtxhdr[c]);
+		for (i = GL_TRIANGLES; i <= GL_POLYGON; i++)
+			hw->vtx_hdr[i] = WC2_VTX_HDR_XYZW(wc2_vtxhdr[hw->sel128 ? c | 8 : c]);
 	}
+	hw->sel100 = WC2_SEL100_NOCLIP;
+	for (i = 0; i < 3; i++)
+		hw->amb150[i] = hw->amb170[i] = fui(0.2f);
+
+	/*
+	 * Transform on the GA (TCL-NOTES): any capable state without a fallback;
+	 * its selectors follow the full model (the ICD's, gastate tcl_state).
+	 */
+	wctx->tcl_capable = !*fallback && wc2_tcl_capable(ctx);
+	hw->tcl = wctx->tcl_capable && !wctx->tcl_suspend;
+	if (hw->tcl)
+		wc2_tcl_selectors(ctx, hw, f);
+	/* Mesa lights two-sided polygons only in the swrast path */
+	if (!hw->tcl && ctx->Light.Enabled && ctx->Light.Model.TwoSide)
+		*fallback |= WC2_FALLBACK_RASTER;
 }
 
 void wc2_update_hw_state(struct gl_context *ctx)
@@ -404,6 +436,8 @@ void wc2_init_state(struct wc2_context *wctx)
 {
 	wctx->target = -1;
 	wctx->hw_dirty = true;
+	wctx->ga.m000[0] = wctx->ga.m000[5] = wctx->ga.m000[10] = wctx->ga.m000[15] = fui(1.0f);
+	memcpy(wctx->ga.m2f0, wctx->ga.m000, sizeof(wctx->ga.m2f0));
 }
 
 void wc2_fallback(struct wc2_context *wctx, GLuint bit, bool on)

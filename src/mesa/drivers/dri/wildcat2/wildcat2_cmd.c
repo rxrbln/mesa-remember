@@ -192,27 +192,23 @@ static void wc2_emit_ga(struct wc2_context *wctx)
 	const struct wc2_hwstate *hw = &wctx->hw;
 	unsigned i;
 
-	/* identity: positions arrive in clip space */
-	wc2_out(wctx, 0x1d000010);
-	for (i = 0; i < 16; i++)
-		wc2_out(wctx, i % 5 ? 0 : fui(1.0f));
 	wc2_out(wctx, 0x10808006);
 	for (i = 0; i < 6; i++)
 		wc2_out(wctx, hw->viewport[i]);
 	wc2_out(wctx, 0x1c010001);
-	wc2_out(wctx, 0xc0);
+	wc2_out(wctx, hw->sel100);
 	wc2_out(wctx, 0x1c012801);
 	wc2_out(wctx, hw->sel128);
 	wc2_out(wctx, 0x1c811003);
 	for (i = 0; i < 3; i++)
 		wc2_out(wctx, hw->sel110[i]);
-	/* light model and scene ambient 0.2 (lighting is done by Mesa) */
+	/* light model ambient, + the light ambients */
 	wc2_out(wctx, 0x1c815003);
 	for (i = 0; i < 3; i++)
-		wc2_out(wctx, fui(0.2f));
+		wc2_out(wctx, hw->amb150[i]);
 	wc2_out(wctx, 0x1c817003);
 	for (i = 0; i < 3; i++)
-		wc2_out(wctx, fui(0.2f));
+		wc2_out(wctx, hw->amb170[i]);
 	wc2_out(wctx, 0x1c01d001);
 	wc2_out(wctx, hw->offset);
 	/* 0x1c0 word 1 follows g1[7] (stipple, polygon smooth) */
@@ -224,7 +220,7 @@ static void wc2_emit_ga(struct wc2_context *wctx)
 	wc2_out(wctx, 0x0000000c);
 	wc2_out(wctx, 0x10837004);
 	for (i = 0; i < 4; i++)
-		wc2_out(wctx, 0);
+		wc2_out(wctx, hw->sel370[i]);
 	wc2_out(wctx, 0x1c019801);
 	wc2_out(wctx, hw->sel198);
 	wc2_out(wctx, 0x1080b005);
@@ -240,11 +236,8 @@ static void wc2_emit_ga(struct wc2_context *wctx)
 	wc2_out(wctx, hw->sel0f0[1]);
 	wc2_out(wctx, 0x1c019001);
 	wc2_out(wctx, hw->sel190);
-	/* fog: eye position matrix and distance terms */
+	/* fog distance terms; the eye matrix 0x220 is a TCL block */
 	if (hw->fog_table) {
-		wc2_out(wctx, 0x1d022010);
-		for (i = 0; i < 16; i++)
-			wc2_out(wctx, hw->fog_eye[i]);
 		wc2_out(wctx, 0x1c41a002);
 		wc2_out(wctx, hw->fog_terms[0]);
 		wc2_out(wctx, hw->fog_terms[1]);
@@ -255,12 +248,14 @@ static void wc2_emit_ga(struct wc2_context *wctx)
 	wc2_out(wctx, 0x1c413002);
 	wc2_out(wctx, hw->sel130[0]);
 	wc2_out(wctx, hw->sel130[1]);
-	/* wrap bits of the GA (texturing) and the texture matrix the ICD sends with it */
 	wc2_out(wctx, 0x1c00d801);
 	wc2_out(wctx, hw->sel0d8);
-	wc2_out(wctx, 0x1d02f010);
-	for (i = 0; i < 16; i++)
-		wc2_out(wctx, i % 5 ? 0 : fui(1.0f));
+	/* colour material select, sent with each state image */
+	if (hw->tcl_model) {
+		wc2_out(wctx, hw->cm);
+		wc2_out(wctx, 0);
+	}
+	wc2_tcl_emit_blocks(wctx, &wctx->ga, true);
 }
 
 /*
@@ -287,7 +282,7 @@ static void wc2_emit_tex(struct wc2_context *wctx)
 }
 
 #define WC2_IMAGE_WORDS	(1 + 0x2c + 2 * (1 + 0x25))
-#define WC2_GA_WORDS	(74 + 2 + 17 + 23)
+#define WC2_GA_WORDS	(74 + 2 + 23 + 2 + WC2_TCL_WORDS)
 #define WC2_TEX_WORDS	25
 
 /* first words of a buffer: GA context, state image, GA parameters */
@@ -408,6 +403,7 @@ void wc2_emit_state(struct wc2_context *wctx)
 	wc2_emit_tex(wctx);
 	wc2_emit_ga(wctx);
 	wctx->hw_dirty = false;
+	wctx->edge = -1;
 }
 
 void wc2_prim_begin(struct wc2_context *wctx, uint32_t begin)
@@ -418,11 +414,7 @@ void wc2_prim_begin(struct wc2_context *wctx, uint32_t begin)
 	wc2_out(wctx, begin);
 	wctx->prim = begin;
 	/* begin bits 12..15 hold the GL mode */
-	switch (begin >> 12 & 0xf) {
-	case GL_POINTS: wctx->vtx_word = wctx->hw.vtx_hdr[0]; break;
-	case GL_LINES: case GL_LINE_LOOP: case GL_LINE_STRIP: wctx->vtx_word = wctx->hw.vtx_hdr[1]; break;
-	default: wctx->vtx_word = wctx->hw.vtx_hdr[2]; break;
-	}
+	wctx->vtx_word = wctx->hw.vtx_hdr[MIN2(begin >> 12 & 0xf, GL_POLYGON)];
 }
 
 void wc2_prim_end(struct wc2_context *wctx)
@@ -455,7 +447,8 @@ void wc2_emit_vertex(struct wc2_context *wctx, const GLfloat *pos, uint32_t colo
 		wctx->color_valid = true;
 		wctx->vtx_hdr = -1;
 	}
-	if (wctx->vtx_hdr >= 0 && (wctx->cmd[wctx->vtx_hdr] & 0xff) < WC2_VTX_MAX) {
+	if (wctx->vtx_hdr >= 0 && (wctx->cmd[wctx->vtx_hdr] & 0x1ff) < wctx->vtx_max &&
+	    (wctx->cmd[wctx->vtx_hdr] & ~0x1ffu) == wctx->vtx_word) {
 		wctx->cmd[wctx->vtx_hdr]++;
 	} else {
 		wctx->vtx_hdr = wctx->cmd_count;
@@ -537,6 +530,8 @@ void wc2_clear(struct gl_context *ctx, GLbitfield mask)
 		wctx->hw_dirty = true;
 		mask &= ~hw;
 	}
+	if ((mask & BUFFER_BIT_ACCUM) && wc2_accum_clear(ctx))
+		mask &= ~BUFFER_BIT_ACCUM;
 	if (mask)
 		_swrast_Clear(ctx, mask);
 }

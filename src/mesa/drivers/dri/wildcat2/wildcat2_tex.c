@@ -124,20 +124,51 @@ void wc2_init_texture_funcs(struct dd_function_table *functions)
 	functions->FinishRenderTexture = wc2_finish_render_texture;
 }
 
-/* 2 KiB pages of a 32 bit level (TEXTURE-NOTES 4, FEATURES-NOTES 8): 512, 16x32, 8x8x8 texels */
-static uint64_t wc2_level_bytes(GLenum target, unsigned w, unsigned h, unsigned d)
+/*
+ * Stored format, g2[0] bits 28..30 (TEXTURE-NOTES 4): 0 RGBA8, 1 5551, 2 4444,
+ * 3 L/A, 4 I.  The upload is RGBA8 for every store: the hardware converts.
+ */
+static unsigned wc2_tex_store(const struct gl_texture_image *img)
+{
+	switch (img->InternalFormat) {
+	case GL_RGB5_A1:
+	case GL_RGB5:
+		return 1;
+	case GL_RGBA4:
+	case GL_RGBA2:
+	case GL_RGB4:
+	case GL_R3_G3_B2:
+		return 2;
+	}
+	switch (img->_BaseFormat) {
+	case GL_ALPHA:
+	case GL_LUMINANCE:
+	case GL_LUMINANCE_ALPHA:
+		return 3;
+	case GL_INTENSITY:
+		return 4;
+	default:
+		return 0;
+	}
+}
+
+/*
+ * 2 KiB pages of a level (TEXTURE-NOTES 4, FEATURES-NOTES 8): 32 bit texels in
+ * 512, 16x32, 8x8x8 tiles, 16 bit texels in 1024, 32x32, 16x8x8 tiles
+ */
+static uint64_t wc2_level_bytes(GLenum target, unsigned w, unsigned h, unsigned d, bool half)
 {
 	unsigned pages;
 
 	switch (target) {
 	case GL_TEXTURE_1D:
-		pages = DIV_ROUND_UP(w, 512);
+		pages = DIV_ROUND_UP(w, half ? 1024 : 512);
 		break;
 	case GL_TEXTURE_3D:
-		pages = DIV_ROUND_UP(w, 8) * DIV_ROUND_UP(h, 8) * DIV_ROUND_UP(d, 8);
+		pages = DIV_ROUND_UP(w, half ? 16 : 8) * DIV_ROUND_UP(h, 8) * DIV_ROUND_UP(d, 8);
 		break;
 	default:
-		pages = DIV_ROUND_UP(w, 16) * DIV_ROUND_UP(h, 32);
+		pages = DIV_ROUND_UP(w, half ? 32 : 16) * DIV_ROUND_UP(h, 32);
 		break;
 	}
 	return (uint64_t)pages * 2048;
@@ -198,7 +229,10 @@ static bool wc2_upload_level(struct wc2_context *wctx, struct gl_texture_image *
 	*p++ = 0;
 	*p++ = 0xff000000;
 	*p++ = 0x62800001;
-	*p++ = util_logbase2(w) | util_logbase2(h) << 4 | util_logbase2(d) << 8;
+	/* inner sizes; a border sets bit 31 and is uploaded with the image (FEATURES-NOTES 8) */
+	*p++ = util_logbase2(img->Width2) | util_logbase2(img->Height2) << 4 |
+	       util_logbase2(img->Depth2) << 8 | wc2_tex_store(img) << 28 |
+	       (img->Border ? 0x80000000 : 0);
 	*p++ = dims;
 	*p++ = 0x54ff00ff;
 	*p++ = 0x62000008;
@@ -254,7 +288,8 @@ static bool wc2_tex_resident(struct wc2_context *wctx, struct wc2_tex_obj *t, GL
 		wc2_bo_reference(&t->level[k], NULL);
 	for (k = base; k <= last; k++) {
 		struct gl_texture_image *img = t->base.Image[0][k];
-		uint64_t size = wc2_level_bytes(target, img->Width, img->Height, img->Depth);
+		uint64_t size = wc2_level_bytes(target, img->Width, img->Height, img->Depth,
+						wc2_tex_store(img) != 0);
 
 		/* consecutive levels in alternating banks (W2K 0x90374) */
 		t->level[k] = wc2_tex_alloc(wctx, size, bank < 0 ? 2 : bank ^ ((k - base) & 1));
@@ -372,8 +407,10 @@ bool wc2_tex_state(struct gl_context *ctx, struct wc2_hwstate *hw, uint32_t *fla
 	samp = _mesa_get_samplerobj(ctx, 0);
 	base = obj->Attrib.BaseLevel;
 	img = obj->Image[0][base];
-	if (!img || img->Border || !util_is_power_of_two_nonzero(img->Width) ||
-	    !util_is_power_of_two_nonzero(img->Height) || !util_is_power_of_two_nonzero(img->Depth) ||
+	/* bordered 3D textures are not decoded */
+	if (!img || (img->Border && obj->Target == GL_TEXTURE_3D) ||
+	    !util_is_power_of_two_nonzero(img->Width2) ||
+	    !util_is_power_of_two_nonzero(img->Height2) || !util_is_power_of_two_nonzero(img->Depth2) ||
 	    base >= WC2_TEX_LEVELS)
 		return false;
 	base_fmt = img->_BaseFormat;
@@ -404,11 +441,11 @@ bool wc2_tex_state(struct gl_context *ctx, struct wc2_hwstate *hw, uint32_t *fla
 	default: minf = 0; break;
 	}
 	/* log2 size of level 0 (base level + BASE_LEVEL), wrap S/T/R, stored format 0 (32 bit) */
-	hw->g2[0] = (util_logbase2(img->Width) + base) |
-		    (obj->Target != GL_TEXTURE_1D ? (util_logbase2(img->Height) + base) << 4 : 0) |
-		    (obj->Target == GL_TEXTURE_3D ? (util_logbase2(img->Depth) + base) << 8 |
+	hw->g2[0] = (util_logbase2(img->Width2) + base) |
+		    (obj->Target != GL_TEXTURE_1D ? (util_logbase2(img->Height2) + base) << 4 : 0) |
+		    (obj->Target == GL_TEXTURE_3D ? (util_logbase2(img->Depth2) + base) << 8 |
 						     wr << 22 : 0) |
-		    ws << 16 | wt << 19;
+		    ws << 16 | wt << 19 | wc2_tex_store(img) << 28 | (img->Border ? 0x80000000 : 0);
 	hw->g2[1] = wc2_abgr(samp->Attrib.state.border_color.f);
 	hw->g2[2] = samp->Attrib.MinLod > samp->Attrib.MaxLod ? 0x7c008400 :
 		    wc2_lod(base + samp->Attrib.MaxLod) << 16 | wc2_lod(base + samp->Attrib.MinLod);

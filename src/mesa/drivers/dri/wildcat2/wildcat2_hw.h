@@ -23,7 +23,18 @@
 #define WC2_ATTR_TEX_ST		0x30002002
 #define WC2_ATTR_TEX_STRQ	0x30002004
 #define WC2_ATTR_TEX(n)		(0x30002000 | (n))	/* st, str or strq */
-#define WC2_VTX_MAX		255
+/* vertices per packet: W2K ICD 60, W2K display lists 132, XP 504 (9-bit count, TCL-NOTES 8) */
+#define WC2_VTX_MAX_DEFAULT	60
+#define WC2_VTX_MAX_LIMIT	504
+/* vertex header: routine bits 22..27, layout bits 9..21 (word >> 8), count bits 0..8 */
+#define WC2_VTX_ROUTINE(h)	((h) & 0xffc00000u)
+#define WC2_LAYOUT_XYZW		0x0006
+#define WC2_LAYOUT_ABGR8	0x0070
+#define WC2_LAYOUT_TC(n)	((n) << 7)	/* st 2, str 3, strq 4 */
+#define WC2_LAYOUT_NORMAL	0x0008
+#define WC2_ATTR_NORMAL		0x30001003
+#define WC2_ATTR_EDGE		0x30003001	/* 1 or 0, before the vertex, on change */
+#define WC2_SEL198_NONE_HW	0xa0		/* GA 0x198: no texgen, no texture matrix */
 
 /* glBegin codes of the GA (ICD-NOTES) */
 #define WC2_BEGIN_POINTS	0x62810300
@@ -81,13 +92,22 @@ struct wc2_hwstate {
 	uint32_t tex_levels;		/* mask of g2[3 + k] */
 	uint32_t tex_addr[16];
 	bool point_smooth;
-	uint32_t vtx_hdr[3];		/* vertex packet header of points, lines, polygons */
+	uint32_t vtx_hdr[10];		/* vertex packet header per GL primitive */
 	uint32_t stipple[32];		/* polygon stipple rows, bit x = pixel x, with g1[7] bit 30 */
 	/* fog (FEATURES-NOTES 1): table, GA 0x1a0/0x1b0 terms, 0x220 = inverse projection */
 	uint32_t sel190;
 	const unsigned int *fog_table;
 	uint32_t fog_terms[4];
 	uint32_t fog_eye[16];
+	/* transform and lighting on the GA (wildcat2_tcl.c, TCL-NOTES) */
+	bool tcl;			/* object-space vertices */
+	bool tcl_model;			/* selectors from the full model: lighting, texgen, clip */
+	uint32_t tcl_flags;		/* the ICD flag word of that model */
+	uint32_t sel100, sel370[4];
+	uint32_t amb150[3], amb170[3];	/* light model ambient, + light ambients */
+	uint32_t cm;			/* colour material packet 510000mm */
+	unsigned need;			/* 1 modelview 0x220, 2 normal matrix, 4 identity 0x2a0 */
+	unsigned nlights;
 };
 
 #endif

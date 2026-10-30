@@ -503,7 +503,7 @@ static void wc2_flush(struct gl_context *ctx, unsigned gallium_flush_flags)
 	if (ctx->swrast_context)
 		_swrast_flush(ctx);
 	wc2_cmd_flush(wctx);
-	if (!draw || !_mesa_is_front_buffer_drawing(ctx->DrawBuffer))
+	if (!draw || wctx->destroying || !_mesa_is_front_buffer_drawing(ctx->DrawBuffer))
 		return;
 	if (screen->image.loader && screen->image.loader->flushFrontBuffer)
 		screen->image.loader->flushFrontBuffer(draw, draw->loaderPrivate);
@@ -627,6 +627,7 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	functions.ReadBuffer = wc2_read_buffer;
 	functions.EndQuery = wc2_end_query;
 	wc2_init_texture_funcs(&functions);
+	wc2_init_pixel_funcs(&functions);
 
 	if (!_mesa_initialize_context(&wctx->ctx, api, visual,
 				      share ? &((struct wc2_context *)share)->ctx : NULL, &functions)) {
@@ -657,6 +658,8 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	wc2_init_tri_funcs(ctx);
 	TNL_CONTEXT(ctx)->Driver.RunPipeline = wc2_run_pipeline;
 
+	wctx->vtx_max = CLAMP(driQueryOptioni(&wctx->optionCache, "wildcat2_vtx_max"), 1,
+			      WC2_VTX_MAX_LIMIT);
 	if (!wctx->screen->build || driQueryOptionb(&wctx->optionCache, "no_rast")) {
 		if (wctx->screen->build)
 			fprintf(stderr, "wildcat2: 3D acceleration disabled\n");
@@ -696,6 +699,8 @@ void wc2_destroy_context(__DRIcontext *dri)
 	if (!wctx)
 		return;
 	ctx = &wctx->ctx;
+	/* libGL destroys contexts after closing the display: no loader calls from here on */
+	wctx->destroying = true;
 	wc2_cmd_flush(wctx);
 	_mesa_meta_free(ctx);
 	if (cur == ctx)
