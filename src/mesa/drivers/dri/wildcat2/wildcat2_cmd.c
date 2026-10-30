@@ -14,6 +14,7 @@
 #include "main/context.h"
 #include "main/framebuffer.h"
 #include "swrast/swrast.h"
+#include "util/bitscan.h"
 #include "util/u_math.h"
 #include "drm-uapi/wildcat2_drm.h"
 
@@ -104,14 +105,9 @@ static const uint32_t wc2_ga_ctx_w2k[WC2_GA_CTX_WORDS] = {
  * routine numbers and parameter map on the Wildcat II path (GASTATE-NOTES.md); the
  * context image follows the ICD of the build.
  */
-#define WC2_BUILD_WILDCAT2 \
-	.ga100 = 0xc0, .ga128 = 0, .ga110 = { 0xb8, 0xb9, 0xb9 }, .ga168 = 0xac, \
-	.ga0e0 = 0xb0, .ga190 = 0, .ga198 = 0, .ga130 = 0x88, \
-	.shade_smooth = 0x91, .shade_flat = 0x94, .offset_hdr = 0x1c01d001
-
 static const struct wc2_build wc2_builds[] = {
-	{ .ucode_words = 3543, .name = "XP 06.04", .ga_ctx = wc2_ga_ctx_xp, WC2_BUILD_WILDCAT2 },
-	{ .ucode_words = 3545, .name = "W2K 05.05", .ga_ctx = wc2_ga_ctx_w2k, WC2_BUILD_WILDCAT2 },
+	{ .ucode_words = 3543, .name = "XP 06.04", .ga_ctx = wc2_ga_ctx_xp },
+	{ .ucode_words = 3545, .name = "W2K 05.05", .ga_ctx = wc2_ga_ctx_w2k },
 };
 
 const struct wc2_build *wc2_find_build(unsigned ucode_words)
@@ -171,7 +167,6 @@ static void wc2_emit_image(struct wc2_context *wctx)
 
 static void wc2_emit_ga(struct wc2_context *wctx)
 {
-	const struct wc2_build *b = wctx->screen->build;
 	const struct wc2_hwstate *hw = &wctx->hw;
 	unsigned i;
 
@@ -183,12 +178,12 @@ static void wc2_emit_ga(struct wc2_context *wctx)
 	for (i = 0; i < 6; i++)
 		wc2_out(wctx, hw->viewport[i]);
 	wc2_out(wctx, 0x1c010001);
-	wc2_out(wctx, b->ga100);
+	wc2_out(wctx, 0xc0);
 	wc2_out(wctx, 0x1c012801);
-	wc2_out(wctx, b->ga128);
+	wc2_out(wctx, hw->sel128);
 	wc2_out(wctx, 0x1c811003);
 	for (i = 0; i < 3; i++)
-		wc2_out(wctx, b->ga110[i]);
+		wc2_out(wctx, hw->sel110[i]);
 	/* light model and scene ambient 0.2 (lighting is done by Mesa) */
 	wc2_out(wctx, 0x1c815003);
 	for (i = 0; i < 3; i++)
@@ -196,7 +191,7 @@ static void wc2_emit_ga(struct wc2_context *wctx)
 	wc2_out(wctx, 0x1c817003);
 	for (i = 0; i < 3; i++)
 		wc2_out(wctx, fui(0.2f));
-	wc2_out(wctx, b->offset_hdr);
+	wc2_out(wctx, 0x1c01d001);
 	wc2_out(wctx, hw->offset);
 	wc2_out(wctx, 0x1c41c002);
 	wc2_out(wctx, 0);
@@ -208,27 +203,57 @@ static void wc2_emit_ga(struct wc2_context *wctx)
 	for (i = 0; i < 4; i++)
 		wc2_out(wctx, 0);
 	wc2_out(wctx, 0x1c019801);
-	wc2_out(wctx, b->ga198);
+	wc2_out(wctx, hw->sel198);
 	wc2_out(wctx, 0x1080b005);
 	for (i = 0; i < 5; i++)
 		wc2_out(wctx, hw->route[i]);
 	wc2_out(wctx, 0x1c016801);
-	wc2_out(wctx, b->ga168);
+	wc2_out(wctx, hw->sel168);
 	wc2_out(wctx, 0x1c40e002);
-	wc2_out(wctx, b->ga0e0);
-	wc2_out(wctx, b->ga0e0);
+	wc2_out(wctx, hw->sel0e0[0]);
+	wc2_out(wctx, hw->sel0e0[1]);
 	wc2_out(wctx, 0x1c40f002);
-	wc2_out(wctx, hw->shade);
-	wc2_out(wctx, hw->shade);
+	wc2_out(wctx, hw->sel0f0[0]);
+	wc2_out(wctx, hw->sel0f0[1]);
 	wc2_out(wctx, 0x1c019001);
-	wc2_out(wctx, b->ga190);
+	wc2_out(wctx, 0);
 	wc2_out(wctx, 0x1c413002);
-	wc2_out(wctx, b->ga130);
-	wc2_out(wctx, b->ga130);
+	wc2_out(wctx, hw->sel130[0]);
+	wc2_out(wctx, hw->sel130[1]);
+	/* wrap bits of the GA (texturing) and the texture matrix the ICD sends with it */
+	wc2_out(wctx, 0x1c00d801);
+	wc2_out(wctx, hw->sel0d8);
+	wc2_out(wctx, 0x1d02f010);
+	for (i = 0; i < 16; i++)
+		wc2_out(wctx, i % 5 ? 0 : fui(1.0f));
+}
+
+/*
+ * The W2K bind record's stream (TEXTURE-NOTES sections 2, 8): the level
+ * addresses into g2[3 + k], then g2[0], g2[1], g2[2], g2[23]
+ */
+static void wc2_emit_tex(struct wc2_context *wctx)
+{
+	const struct wc2_hwstate *hw = &wctx->hw;
+	unsigned k, n = util_bitcount(hw->tex_levels);
+
+	if (!hw->tex)
+		return;
+	wc2_out(wctx, WC2_RAST(1 + 1 + n + 1 + 5));
+	wc2_out(wctx, 0x54010001);
+	wc2_out(wctx, 0x62000000 | hw->tex_levels << 3);
+	for (k = 0; k < 16; k++)
+		if (hw->tex_levels & 1u << k)
+			wc2_out(wctx, hw->tex_addr[k]);
+	wc2_out(wctx, 0x54ff00ff);
+	wc2_out(wctx, 0x62800007);
+	for (k = 0; k < 4; k++)
+		wc2_out(wctx, hw->g2[k]);
 }
 
 #define WC2_IMAGE_WORDS	(1 + 0x2c)
-#define WC2_GA_WORDS	74
+#define WC2_GA_WORDS	(74 + 2 + 17)
+#define WC2_TEX_WORDS	25
 
 /* first words of a buffer: GA context, state image, GA parameters */
 static void wc2_prologue(struct wc2_context *wctx)
@@ -241,9 +266,11 @@ static void wc2_prologue(struct wc2_context *wctx)
 	wc2_emit_image(wctx);
 	wc2_out(wctx, 0x51000000);
 	wc2_out(wctx, 0);
+	wc2_emit_tex(wctx);
 	wc2_emit_ga(wctx);
 	wctx->hw_dirty = false;
 	wctx->color_valid = false;
+	wctx->tc_valid = false;
 }
 
 static void wc2_submit(struct wc2_context *wctx)
@@ -300,6 +327,7 @@ void wc2_cmd_finish(struct wc2_context *wctx)
 	};
 	static const uint32_t close[] = { WC2_RAST(2), WC2_RAST_CLOSE };
 	struct drm_wildcat2_submit s = { .words = (uintptr_t)close, .count = ARRAY_SIZE(close) };
+	struct drm_wildcat2_wait w = { .flags = WILDCAT2_WAIT_IDLE | WILDCAT2_WAIT_CPU, .timeout_ms = 2000 };
 	uint32_t v;
 	struct drm_wildcat2_read rd = {
 		.words = (uintptr_t)sync, .count = ARRAY_SIZE(sync), .nread = 1, .data = (uintptr_t)&v,
@@ -308,8 +336,10 @@ void wc2_cmd_finish(struct wc2_context *wctx)
 	wc2_cmd_flush(wctx);
 	if (!wctx->hw_pending)
 		return;
+	/* the barrier, then the board's aperture read buffer refreshed for the CPU */
 	if (drmIoctl(wctx->screen->fd, DRM_IOCTL_WILDCAT2_READ, &rd) ||
-	    drmIoctl(wctx->screen->fd, DRM_IOCTL_WILDCAT2_SUBMIT, &s))
+	    drmIoctl(wctx->screen->fd, DRM_IOCTL_WILDCAT2_SUBMIT, &s) ||
+	    drmIoctl(wctx->screen->fd, DRM_IOCTL_WILDCAT2_WAIT, &w))
 		fprintf(stderr, "wildcat2: pipeline sync failed: %s\n", strerror(errno));
 	wctx->hw_pending = false;
 }
@@ -320,7 +350,8 @@ void wc2_cmd_space(struct wc2_context *wctx, unsigned n)
 	uint32_t prim = wctx->prim;
 
 	if (wctx->cmd_count &&
-	    wctx->cmd_count + n + WC2_CMD_TAIL + WC2_IMAGE_WORDS + WC2_GA_WORDS > wctx->cmd_size) {
+	    wctx->cmd_count + n + WC2_CMD_TAIL + WC2_IMAGE_WORDS + WC2_TEX_WORDS + WC2_GA_WORDS >
+	    wctx->cmd_size) {
 		wc2_cmd_flush(wctx);
 	}
 	if (!wctx->cmd_count)
@@ -334,11 +365,12 @@ void wc2_emit_state(struct wc2_context *wctx)
 {
 	if (!wctx->hw_dirty)
 		return;
-	wc2_cmd_space(wctx, WC2_IMAGE_WORDS + WC2_GA_WORDS);
+	wc2_cmd_space(wctx, WC2_IMAGE_WORDS + WC2_TEX_WORDS + WC2_GA_WORDS);
 	if (!wctx->hw_dirty)
 		return;
 	wc2_prim_end(wctx);
 	wc2_emit_image(wctx);
+	wc2_emit_tex(wctx);
 	wc2_emit_ga(wctx);
 	wctx->hw_dirty = false;
 }
@@ -361,9 +393,20 @@ void wc2_prim_end(struct wc2_context *wctx)
 	wctx->vtx_hdr = -1;
 }
 
-/* the colour is a current attribute; vertices without a change share one packet */
-void wc2_emit_vertex(struct wc2_context *wctx, const GLfloat *pos, uint32_t color)
+/* colour and texture coordinates are current attributes; vertices without a change share one packet */
+void wc2_emit_vertex(struct wc2_context *wctx, const GLfloat *pos, uint32_t color,
+		     const GLfloat *tc)
 {
+	if (tc && (!wctx->tc_valid || memcmp(wctx->tc, tc, wctx->tc_size * sizeof(GLfloat)))) {
+		unsigned i;
+
+		wc2_out(wctx, wctx->tc_size == 4 ? WC2_ATTR_TEX_STRQ : WC2_ATTR_TEX_ST);
+		for (i = 0; i < wctx->tc_size; i++)
+			wc2_out(wctx, fui(tc[i]));
+		memcpy(wctx->tc, tc, wctx->tc_size * sizeof(GLfloat));
+		wctx->tc_valid = true;
+		wctx->vtx_hdr = -1;
+	}
 	if (!wctx->color_valid || wctx->color != color) {
 		wc2_out(wctx, WC2_ATTR_COLOR_UB);
 		wc2_out(wctx, color);

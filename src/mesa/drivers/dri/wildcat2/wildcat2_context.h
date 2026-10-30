@@ -34,6 +34,7 @@ struct wc2_screen {
 	bool ucode;
 	const struct wc2_build *build;	/* GA tables of the loaded microcode, NULL: no 3D */
 	struct wc2_bo *screen_bo[2];	/* screens A and B handed out to images */
+	struct wc2_tex_obj *resident;	/* textures with levels in texture memory */
 	driOptionCache optionCache;
 };
 
@@ -89,6 +90,9 @@ struct wc2_context {
 	int vtx_hdr;		/* index of the open vertex packet or -1 */
 	uint32_t color;		/* last colour attribute in this primitive */
 	bool color_valid;
+	GLfloat tc[4];		/* last texture coordinate attribute */
+	bool tc_valid;
+	unsigned tc_size;	/* texture coordinates in the vertex: 0, 2 or 4 */
 
 	struct wc2_hwstate hw;	/* state for the next draw */
 	bool hw_dirty;		/* hw differs from the stream */
@@ -128,7 +132,8 @@ void wc2_cmd_finish(struct wc2_context *wctx);
 void wc2_emit_state(struct wc2_context *wctx);
 void wc2_prim_begin(struct wc2_context *wctx, uint32_t begin);
 void wc2_prim_end(struct wc2_context *wctx);
-void wc2_emit_vertex(struct wc2_context *wctx, const GLfloat *pos, uint32_t color);
+void wc2_emit_vertex(struct wc2_context *wctx, const GLfloat *pos, uint32_t color,
+		     const GLfloat *tc);
 void wc2_clear(struct gl_context *ctx, GLbitfield mask);
 
 static inline void wc2_out(struct wc2_context *wctx, uint32_t w)
@@ -140,6 +145,11 @@ static inline void wc2_out(struct wc2_context *wctx, uint32_t w)
 void wc2_init_state(struct wc2_context *wctx);
 void wc2_update_hw_state(struct gl_context *ctx);
 void wc2_fallback(struct wc2_context *wctx, GLuint bit, bool on);
+
+/* wildcat2_tex.c */
+struct dd_function_table;
+void wc2_init_texture_funcs(struct dd_function_table *functions);
+bool wc2_tex_state(struct gl_context *ctx, struct wc2_hwstate *hw, uint32_t *flags);
 
 /* wildcat2_tris.c */
 void wc2_init_tri_funcs(struct gl_context *ctx);

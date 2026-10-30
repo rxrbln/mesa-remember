@@ -18,6 +18,8 @@
 #define WC2_GA_CTX_WORDS	203
 #define WC2_VTX_XYZW(n)		(0x74000600 | (n))
 #define WC2_ATTR_COLOR_UB	0x30004801	/* ABGR, R in bits 0..7 */
+#define WC2_ATTR_TEX_ST		0x30002002
+#define WC2_ATTR_TEX_STRQ	0x30002004
 #define WC2_VTX_MAX		255
 
 /* glBegin codes of the GA (ICD-NOTES) */
@@ -46,23 +48,17 @@
 #define WC2_G4_9_DISPLAYED(x)	((uint32_t)(x) << 24)
 #define WC2_G4_9_NO_ALPHA	0x80000000	/* pixel format without alpha (ICD 0x1c0aac57) */
 
-/* GA 0x0b0 routing words of the observed states (ICD probes) */
-#define WC2_ROUTE		0x2000c302
-#define WC2_ROUTE_LAST		0x2000c300
-#define WC2_ROUTE_DEPTH		0x00000800
-#define WC2_ROUTE_ALPHA_WRITE	0x00008000
+/* g1[0] bit 17: texturing */
+#define WC2_G1_TEXTURE		(1u << 17)
 
 /*
- * GA routine selectors and parameter words are entry points of one microcode
- * build: one table per wcgga2.img build, keyed by its main segment length.
+ * One table per wcgga2.img build, keyed by its main segment length; the
+ * GA routine numbers are the same for both builds (GASTATE-NOTES).
  */
 struct wc2_build {
 	unsigned ucode_words;
 	const char *name;
 	const uint32_t *ga_ctx;		/* default GA context image (WC2_GA_CTX_WORDS) */
-	uint32_t ga100, ga128, ga110[3], ga168, ga0e0, ga190, ga198, ga130;
-	uint32_t shade_smooth, shade_flat;
-	uint32_t offset_hdr;		/* GA packet header of the polygon offset factor */
 };
 
 const struct wc2_build *wc2_find_build(unsigned ucode_words);
@@ -71,10 +67,16 @@ const struct wc2_build *wc2_find_build(unsigned ucode_words);
 struct wc2_hwstate {
 	uint32_t g1[24], g3[24], g4[24];
 	uint32_t viewport[6];		/* GA 0x080 */
+	/* routine selectors (tools/wildcat2/gastate.py, ICD 0x1c076e7a and around) */
 	uint32_t route[5];		/* GA 0x0b0 */
-	uint32_t shade;			/* GA 0x0f0 */
+	uint32_t sel0d8, sel0e0[2], sel0f0[2], sel110[3], sel128, sel130[2], sel168, sel198;
 	uint32_t offset;		/* GA 0x1d0, polygon offset factor */
 	uint32_t point;			/* GA 0x210, point size / 2 */
+	/* texture unit: g2[0], g2[1], g2[2], g2[23] and the level addresses g2[3 + k] */
+	bool tex;
+	uint32_t g2[4];
+	uint32_t tex_levels;		/* mask of g2[3 + k] */
+	uint32_t tex_addr[16];
 };
 
 #endif

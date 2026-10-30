@@ -85,14 +85,12 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 		: (const GLubyte[4]) { 0, 0, 0, 0 };
 	GLfloat lw = CLAMP(ctx->Line.Width, 1.0f, 64.0f), ps = CLAMP(ctx->Point.Size, 1.0f, 64.0f);
 	const int h = fb->Height;
-	uint32_t blend = 0;
+	uint32_t blend = 0, f = 0, route;
 	int i;
 
 	memset(hw, 0, sizeof(*hw));
 	*fallback = 0;
 
-	if (ctx->Texture._MaxEnabledTexImageUnit >= 0)
-		*fallback |= WC2_FALLBACK_TEXTURE;
 	if (ctx->Fog.Enabled)
 		*fallback |= WC2_FALLBACK_FOG;
 	if (ctx->Polygon.StippleFlag || ctx->Line.StippleFlag || ctx->Line.SmoothFlag ||
@@ -203,18 +201,62 @@ static void wc2_compute(struct gl_context *ctx, struct wc2_hwstate *hw, GLuint *
 	hw->viewport[3] = wc2_fui(vp->Height * 0.5f + 4226.0f);
 	hw->viewport[4] = wc2_fui((GLfloat)((vp->Far - vp->Near) * 0.5 * 4294967040.0));
 	hw->viewport[5] = wc2_fui((GLfloat)((vp->Far + vp->Near) * 0.5 * 4294967040.0));
-	for (i = 0; i < 5; i++)
-		hw->route[i] = i < 4 ? WC2_ROUTE : WC2_ROUTE_LAST;
-	if (depth && ctx->Depth.Func != GL_NEVER)
-		for (i = 0; i < 5; i++)
-			hw->route[i] |= WC2_ROUTE_DEPTH;
-	if (!wctx->alpha_buffer || !cm[3])
-		for (i = 0; i < 5; i++)
-			hw->route[i] &= ~WC2_ROUTE_ALPHA_WRITE;
-	if (wctx->screen->build)
-		hw->shade = ctx->Light.ShadeModel == GL_FLAT ? wctx->screen->build->shade_flat
-							     : wctx->screen->build->shade_smooth;
-	hw->offset = ctx->Polygon.OffsetFill ? wc2_fui(ctx->Polygon.OffsetFactor) : 0;
+	if (!wc2_tex_state(ctx, hw, &f))
+		*fallback |= WC2_FALLBACK_TEXTURE;
+
+	/*
+	 * Routine selectors: the ICD's derivation (tools/wildcat2/gastate.py,
+	 * GASTATE-NOTES) for what the engine path draws: lighting, fog, texgen,
+	 * culling and clip planes are done by Mesa, polygons are filled.
+	 */
+	if ((alpha && ctx->Color.AlphaFunc != GL_NEVER) || (cm[3] && wctx->alpha_buffer) ||
+	    (ctx->Color.BlendEnabled & 1 && !logicop))
+		f |= 1;
+	if (depth && ctx->Depth.Func != GL_NEVER && (ctx->Depth.Mask || ctx->Depth.Func != GL_ALWAYS))
+		f |= 2;
+	if ((ctx->Polygon.OffsetFill || ctx->Polygon.OffsetLine || ctx->Polygon.OffsetPoint) &&
+	    (ctx->Polygon.OffsetFactor != 0.0f || ctx->Polygon.OffsetUnits != 0.0f)) {
+		f |= 0x40;
+		if (ctx->Polygon.OffsetFactor != 1.0f)
+			f |= 0x80;
+	}
+	route = (f & 2) << 10 | 0x20000300;
+	if (!(f & 0x20000) && (!(f & 0x10000) || f & 1))
+		route |= f & 1 ? 0xc000 : 0x4000;
+	if (f & 0x100)
+		route |= ctx->Texture.Unit[0]._Current->Target == GL_TEXTURE_2D ? 0x60000 : 0x50000;
+	for (i = 0; i < 4; i++)
+		hw->route[i] = route | 2;
+	hw->route[4] = route;
+	hw->sel0e0[0] = f & 0x80 ? 0xb5 : 0xb0;
+	hw->sel0e0[1] = 0xb0;
+	{
+		static const uint8_t sel0f0[16] = {
+			0x90, 0x91, 0x96, 0x96, 0x92, 0x93, 0x96, 0x96,
+			0x90, 0x94, 0x97, 0x97, 0x92, 0x95, 0x97, 0x97,
+		};
+		unsigned idx = !(f & 0x20000) && (!(f & 0x10000) || f & 1);
+
+		if (f & 0x100)
+			idx |= 4;
+		if (ctx->Light.ShadeModel == GL_FLAT)
+			idx |= 8;
+		hw->sel0f0[1] = sel0f0[idx];
+		hw->sel0f0[0] = f & 0x80 ? 0x98 : hw->sel0f0[1];
+	}
+	if (ctx->Polygon.FrontFace == GL_CCW) {
+		hw->sel110[0] = 0xb8;
+		hw->sel110[1] = 0xb9;
+	} else {
+		hw->sel110[0] = 0xb9;
+		hw->sel110[1] = 0xb8;
+	}
+	hw->sel110[2] = 0xb9;
+	hw->sel128 = 0;
+	hw->sel168 = f & 0x100 ? 0xae : 0xac;
+	hw->sel130[0] = hw->sel130[1] = hw->sel168 == 0xae ? 0x89 : 0x88;
+	hw->sel198 = f & 0x100 ? 0xa0 : 0;
+	hw->offset = wc2_fui(ctx->Polygon.OffsetFactor);
 	hw->point = wc2_fui(ps * 0.5f);
 }
 

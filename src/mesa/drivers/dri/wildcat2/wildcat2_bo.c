@@ -32,6 +32,7 @@ static struct wc2_bo *wc2_bo_new(int fd, uint64_t size, uint32_t region)
 	bo->size = gc.size;
 	bo->bus = gc.bus;
 	bo->mmap_offset = gc.mmap_offset;
+	bo->map_delta = gc.map_delta;
 	bo->refcount = 1;
 	bo->region = region;
 	return bo;
@@ -71,6 +72,7 @@ struct wc2_bo *wc2_bo_open(int fd, uint32_t name)
 	bo->size = gi.size;
 	bo->bus = gi.bus;
 	bo->mmap_offset = gi.mmap_offset;
+	bo->map_delta = gi.map_delta;
 	bo->region = gi.region;
 	bo->refcount = 1;
 	return bo;
@@ -81,13 +83,13 @@ void *wc2_bo_map(struct wc2_bo *bo)
 	void *map;
 
 	if (bo->map)
-		return bo->map;
+		return (char *)bo->map + bo->map_delta;
 	map = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, bo->fd,
 		   bo->mmap_offset);
 	if (map == MAP_FAILED)
 		return NULL;
 	bo->map = map;
-	return map;
+	return (char *)map + bo->map_delta;
 }
 
 static void wc2_bo_destroy(struct wc2_bo *bo)

@@ -14,6 +14,7 @@ struct wc2_bo {
 	uint64_t size;
 	uint64_t bus;		/* address for the engine and the display */
 	uint64_t mmap_offset;
+	uint64_t map_delta;	/* the buffer starts this far into the mapping */
 	void *map;
 	int refcount;
 	uint32_t region;	/* WILDCAT2_GEM_SCREEN_A/B, _DEPTH or 0 */

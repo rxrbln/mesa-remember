@@ -526,6 +526,7 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	functions.Clear = wc2_clear;
 	functions.Flush = wc2_flush;
 	functions.Finish = wc2_finish;
+	wc2_init_texture_funcs(&functions);
 
 	if (!_mesa_initialize_context(&wctx->ctx, api, visual,
 				      share ? &((struct wc2_context *)share)->ctx : NULL, &functions)) {
@@ -538,6 +539,12 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	ctx = &wctx->ctx;
 	dri->driverPrivate = wctx;
 	driContextSetFlags(ctx, cfg->flags);
+	/* one texture unit; a level fits a bank of the 16 MiB texture memory */
+	ctx->Const.MaxTextureUnits = 1;
+	ctx->Const.MaxTextureCoordUnits = 1;
+	ctx->Const.MaxCombinedTextureImageUnits = 1;
+	ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 1;
+	ctx->Const.MaxTextureSize = 1024;
 	_mesa_meta_init(ctx);
 
 	_swrast_CreateContext(ctx);

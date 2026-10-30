@@ -12,6 +12,7 @@ files_wildcat2 = files(
   'wildcat2_hw.h',
   'wildcat2_screen.c',
   'wildcat2_state.c',
+  'wildcat2_tex.c',
   'wildcat2_tris.c',
 )
 

@@ -19,6 +19,7 @@
 struct wc2_vertex {
 	GLfloat pos[4];		/* clip space */
 	uint32_t color;		/* A << 24 | B << 16 | G << 8 | R */
+	GLfloat tc[4];		/* texture coordinates, tc_size of them */
 };
 
 /* bytes R, G, B, A read as a little-endian word give the GA's ABGR */
@@ -28,14 +29,28 @@ struct wc2_vertex {
 #define WC2_EMIT_COLOR	EMIT_4UB_4F_RGBA
 #endif
 
+/* position, colour and with a texture its coordinates: 2, or 4 when projective */
 static void wc2_set_vertex_format(struct gl_context *ctx)
 {
-	static const struct tnl_attr_map map[] = {
+	struct wc2_context *wctx = wc2_context(ctx);
+	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	struct tnl_attr_map map[3] = {
 		{ _TNL_ATTRIB_POS, EMIT_4F, 0 },
 		{ _TNL_ATTRIB_COLOR0, WC2_EMIT_COLOR, 0 },
 	};
+	unsigned n = 2, size = 0;
 
-	wc2_context(ctx)->vertex_size = _tnl_install_attrs(ctx, map, ARRAY_SIZE(map), NULL, 0);
+	if (wctx->hw.tex) {
+		size = VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 2 ? 4 : 2;
+		map[n].attrib = _TNL_ATTRIB_TEX0;
+		map[n].format = size == 4 ? EMIT_4F : EMIT_2F;
+		map[n++].offset = 0;
+	}
+	if (wctx->vertex_size && size == wctx->tc_size)
+		return;
+	wctx->tc_size = size;
+	wctx->tc_valid = false;
+	wctx->vertex_size = _tnl_install_attrs(ctx, map, n, NULL, 0);
 }
 
 static inline const struct wc2_vertex *wc2_vert(struct gl_context *ctx, GLuint e)
@@ -66,7 +81,7 @@ static bool wc2_culled(struct gl_context *ctx, GLfloat area)
 	return ctx->Polygon.CullFaceMode == GL_FRONT ? front : !front;
 }
 
-#define WC2_VERTEX_WORDS	7	/* colour attribute + one vertex packet */
+#define WC2_VERTEX_WORDS	12	/* colour and texture attributes + one vertex packet */
 
 static void wc2_triangle(struct gl_context *ctx, GLuint e0, GLuint e1, GLuint e2)
 {
@@ -77,9 +92,9 @@ static void wc2_triangle(struct gl_context *ctx, GLuint e0, GLuint e1, GLuint e2
 		return;
 	wc2_cmd_space(wctx, 3 * WC2_VERTEX_WORDS + 2);
 	wc2_prim_begin(wctx, WC2_BEGIN_TRIANGLES);
-	wc2_emit_vertex(wctx, v0->pos, v0->color);
-	wc2_emit_vertex(wctx, v1->pos, v1->color);
-	wc2_emit_vertex(wctx, v2->pos, v2->color);
+	wc2_emit_vertex(wctx, v0->pos, v0->color, wctx->tc_size ? v0->tc : NULL);
+	wc2_emit_vertex(wctx, v1->pos, v1->color, wctx->tc_size ? v1->tc : NULL);
+	wc2_emit_vertex(wctx, v2->pos, v2->color, wctx->tc_size ? v2->tc : NULL);
 }
 
 /* two triangles ending in the provoking vertex 3 */
@@ -93,12 +108,12 @@ static void wc2_quad(struct gl_context *ctx, GLuint e0, GLuint e1, GLuint e2, GL
 		return;
 	wc2_cmd_space(wctx, 6 * WC2_VERTEX_WORDS + 2);
 	wc2_prim_begin(wctx, WC2_BEGIN_TRIANGLES);
-	wc2_emit_vertex(wctx, v0->pos, v0->color);
-	wc2_emit_vertex(wctx, v1->pos, v1->color);
-	wc2_emit_vertex(wctx, v3->pos, v3->color);
-	wc2_emit_vertex(wctx, v1->pos, v1->color);
-	wc2_emit_vertex(wctx, v2->pos, v2->color);
-	wc2_emit_vertex(wctx, v3->pos, v3->color);
+	wc2_emit_vertex(wctx, v0->pos, v0->color, wctx->tc_size ? v0->tc : NULL);
+	wc2_emit_vertex(wctx, v1->pos, v1->color, wctx->tc_size ? v1->tc : NULL);
+	wc2_emit_vertex(wctx, v3->pos, v3->color, wctx->tc_size ? v3->tc : NULL);
+	wc2_emit_vertex(wctx, v1->pos, v1->color, wctx->tc_size ? v1->tc : NULL);
+	wc2_emit_vertex(wctx, v2->pos, v2->color, wctx->tc_size ? v2->tc : NULL);
+	wc2_emit_vertex(wctx, v3->pos, v3->color, wctx->tc_size ? v3->tc : NULL);
 }
 
 static void wc2_line(struct gl_context *ctx, GLuint e0, GLuint e1)
@@ -108,8 +123,8 @@ static void wc2_line(struct gl_context *ctx, GLuint e0, GLuint e1)
 
 	wc2_cmd_space(wctx, 2 * WC2_VERTEX_WORDS + 2);
 	wc2_prim_begin(wctx, WC2_BEGIN_LINES);
-	wc2_emit_vertex(wctx, v0->pos, v0->color);
-	wc2_emit_vertex(wctx, v1->pos, v1->color);
+	wc2_emit_vertex(wctx, v0->pos, v0->color, wctx->tc_size ? v0->tc : NULL);
+	wc2_emit_vertex(wctx, v1->pos, v1->color, wctx->tc_size ? v1->tc : NULL);
 }
 
 static void wc2_points(struct gl_context *ctx, GLuint first, GLuint last)
@@ -125,7 +140,7 @@ static void wc2_points(struct gl_context *ctx, GLuint first, GLuint last)
 			continue;
 		wc2_cmd_space(wctx, WC2_VERTEX_WORDS + 2);
 		wc2_prim_begin(wctx, WC2_BEGIN_POINTS);
-		wc2_emit_vertex(wctx, v->pos, v->color);
+		wc2_emit_vertex(wctx, v->pos, v->color, wctx->tc_size ? v->tc : NULL);
 	}
 }
 
@@ -135,8 +150,7 @@ static void wc2_render_start(struct gl_context *ctx)
 	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
 
 	VB->AttribPtr[_TNL_ATTRIB_POS] = VB->ClipPtr;
-	if (!wctx->vertex_size)
-		wc2_set_vertex_format(ctx);
+	wc2_set_vertex_format(ctx);
 	wc2_emit_state(wctx);
 }
 
