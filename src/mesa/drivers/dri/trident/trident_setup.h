@@ -32,6 +32,7 @@ struct tr_setup_state {
 	bool clamp;		/* no rebasing of the texture coordinates */
 	unsigned log2w, log2h, levels;
 	unsigned lod_shift;	/* enlarged texture: levels finer than sent */
+	bool fog;		/* fog factor in a colour: split for perspective */
 };
 
 /* Words of the largest triangle: two blocks with all attributes, close */

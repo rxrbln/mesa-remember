@@ -403,13 +403,17 @@ static float extent(const struct tr_setup_vertex v[3])
 	return fmaxf(x1 - x0, y1 - y0);
 }
 
-static uint32_t mid_color(uint32_t a, uint32_t b)
+/* Channels at an edge midpoint, perspective correct with the weights 1/w */
+static uint32_t mid_color(uint32_t a, uint32_t b, float wa, float wb)
 {
 	uint32_t r = 0;
 	unsigned s;
 
-	for (s = 0; s < 32; s += 8)
-		r |= ((((a >> s) & 0xff) + ((b >> s) & 0xff) + 1) / 2) << s;
+	for (s = 0; s < 32; s += 8) {
+		const float ca = (a >> s) & 0xff, cb = (b >> s) & 0xff;
+
+		r |= (uint32_t)((ca * wa + cb * wb) / (wa + wb) + 0.5f) << s;
+	}
 	return r;
 }
 
@@ -422,8 +426,13 @@ static void midpoint(const struct tr_setup_state *st,
 	m->y = (a->y + b->y) * 0.5f;
 	m->z = (a->z + b->z) * 0.5f;
 	m->rhw = (a->rhw + b->rhw) * 0.5f;
-	m->argb = mid_color(a->argb, b->argb);
-	m->spec = mid_color(a->spec, b->spec);
+	if (a->rhw > 0.0f && b->rhw > 0.0f) {
+		m->argb = mid_color(a->argb, b->argb, a->rhw, b->rhw);
+		m->spec = mid_color(a->spec, b->spec, a->rhw, b->rhw);
+	} else {
+		m->argb = mid_color(a->argb, b->argb, 1.0f, 1.0f);
+		m->spec = mid_color(a->spec, b->spec, 1.0f, 1.0f);
+	}
 	if (st->perspective && a->rhw + b->rhw > 0.0f) {
 		m->u = (a->u * a->rhw + b->u * b->rhw) / (a->rhw + b->rhw);
 		m->v = (a->v * a->rhw + b->v * b->rhw) / (a->rhw + b->rhw);
@@ -458,10 +467,43 @@ static void split(const struct tr_setup_state *st,
 	n[1][2] = v[(l + 2) % 3];
 }
 
-static bool needs_split(const struct tr_setup_state *st,
-			const struct tr_setup_vertex v[3])
+/* Fog pieces: at most 2^6 per triangle */
+#define TR_SETUP_MAX_FOG_DEPTH	6
+
+/*
+ * The engine interpolates colours, and the fog factor in them, linearly on
+ * the screen: split while an edge midpoint differs from GL's perspective
+ * correct value by more than a 5 bit step.
+ */
+static bool fog_split(const struct tr_setup_state *st,
+		      const struct tr_setup_vertex v[3], unsigned depth)
 {
-	return st->tex && extent(v) > TR_SETUP_MAX_TEX_EXTENT;
+	unsigned i, s;
+
+	if (!st->fog || depth >= TR_SETUP_MAX_FOG_DEPTH || extent(v) < 4.0f)
+		return false;
+	for (i = 0; i < 3; i++) {
+		const struct tr_setup_vertex *a = &v[i], *b = &v[(i + 1) % 3];
+
+		if (a->rhw <= 0.0f || b->rhw <= 0.0f)
+			continue;
+		for (s = 0; s < 32; s += 8) {
+			const float ca = (a->argb >> s) & 0xff, cb = (b->argb >> s) & 0xff;
+			const float fa = (a->spec >> s) & 0xff, fb = (b->spec >> s) & 0xff;
+			const float k = a->rhw / (a->rhw + b->rhw) - 0.5f;
+
+			if (fabsf((ca - cb) * k) > 8.0f || fabsf((fa - fb) * k) > 8.0f)
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool needs_split(const struct tr_setup_state *st,
+			const struct tr_setup_vertex v[3], unsigned depth)
+{
+	return (st->tex && extent(v) > TR_SETUP_MAX_TEX_EXTENT) ||
+	       fog_split(st, v, depth);
 }
 
 static unsigned pieces(const struct tr_setup_state *st,
@@ -469,7 +511,7 @@ static unsigned pieces(const struct tr_setup_state *st,
 {
 	struct tr_setup_vertex n[2][3];
 
-	if (!needs_split(st, v) || depth > 16)
+	if (!needs_split(st, v, depth) || depth > 16)
 		return 1;
 	split(st, v, n);
 	return pieces(st, n[0], depth + 1) + pieces(st, n[1], depth + 1);
@@ -488,7 +530,7 @@ static unsigned split_tri(const struct tr_setup_state *st,
 	struct tr_setup_vertex n[2][3];
 	unsigned len;
 
-	if (!needs_split(st, v) || depth > 16)
+	if (!needs_split(st, v, depth) || depth > 16)
 		return tr_setup_tri(st, v, out);
 	split(st, v, n);
 	len = split_tri(st, n[0], out, depth + 1);
@@ -501,7 +543,7 @@ unsigned tr_setup_tri_split(const struct tr_setup_state *st,
 	struct tr_setup_vertex c[3];
 	unsigned i;
 
-	if (!needs_split(st, v))
+	if (!needs_split(st, v, 0))
 		return tr_setup_tri(st, v, out);
 
 	/* the pieces keep the flat colour of the whole triangle */
@@ -520,7 +562,7 @@ static void pieces_of(const struct tr_setup_state *st,
 {
 	struct tr_setup_vertex n[2][3];
 
-	if (extent(v) <= max_extent || depth > 16) {
+	if ((extent(v) <= max_extent && !fog_split(st, v, depth)) || depth > 16) {
 		fn(data, v);
 		return;
 	}
