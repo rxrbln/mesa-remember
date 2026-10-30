@@ -286,20 +286,31 @@ void wc2_cmd_flush(struct wc2_context *wctx)
 }
 
 /*
- * Waits for the FIFO, the idle bit and the unit.  This does not cover work
- * still in the geometry processor (frames were read back before they
- * landed); a 1x1 sync read in the GL state instead left 0x4010 answering
- * with bus errors on the XVR-500.  The vendor's GL read-back sync is open.
+ * The vendor's GL barrier (wcgdd occlusion sync, W2K 0x94292; SYNC-NOTES):
+ * a 1x1 read under the unit select 54ff01ff with g1[0] = 0, its read-back
+ * word collected through the READ ioctl, then the bracket closed.  The FIFO
+ * and unit status alone do not cover the geometry processor; a read issued
+ * under the GL state's 54ff00ff stalls the unit (bus error on 0x4010).
  */
 void wc2_cmd_finish(struct wc2_context *wctx)
 {
-	struct drm_wildcat2_wait w = { .flags = WILDCAT2_WAIT_IDLE, .timeout_ms = 2000 };
+	static const uint32_t sync[] = {
+		WC2_RAST(0xd), WC2_RAST_OPEN, 0x54ff01ff, 0x51000000, 0x61000001, 0,
+		0x41001000, 0, 0x00010001, 0x51000000, 0x51000000, 0x51000000, 0x51000000,
+	};
+	static const uint32_t close[] = { WC2_RAST(2), WC2_RAST_CLOSE };
+	struct drm_wildcat2_submit s = { .words = (uintptr_t)close, .count = ARRAY_SIZE(close) };
+	uint32_t v;
+	struct drm_wildcat2_read rd = {
+		.words = (uintptr_t)sync, .count = ARRAY_SIZE(sync), .nread = 1, .data = (uintptr_t)&v,
+	};
 
 	wc2_cmd_flush(wctx);
 	if (!wctx->hw_pending)
 		return;
-	if (drmIoctl(wctx->screen->fd, DRM_IOCTL_WILDCAT2_WAIT, &w))
-		fprintf(stderr, "wildcat2: wait for idle failed: %s\n", strerror(errno));
+	if (drmIoctl(wctx->screen->fd, DRM_IOCTL_WILDCAT2_READ, &rd) ||
+	    drmIoctl(wctx->screen->fd, DRM_IOCTL_WILDCAT2_SUBMIT, &s))
+		fprintf(stderr, "wildcat2: pipeline sync failed: %s\n", strerror(errno));
 	wctx->hw_pending = false;
 }
 
