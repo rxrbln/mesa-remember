@@ -380,7 +380,7 @@ static struct {
 #define DO_POINTS    1
 #define DO_FULL_QUAD 1
 
-#define HAVE_SPEC         0
+#define HAVE_SPEC         1
 #define HAVE_BACK_COLORS  0
 #define HAVE_HW_FLATSHADE 1
 #define VERTEX            tridentVertex
@@ -411,15 +411,24 @@ do {								\
 #define VERT_SAVE_RGBA(idx)    color[idx] = v[idx]->ui[4]
 #define VERT_RESTORE_RGBA(idx) v[idx]->ui[4] = color[idx]
 
-#define VERT_SET_SPEC(v, c)
-#define VERT_COPY_SPEC(v0, v1)
-#define VERT_SAVE_SPEC(idx)
-#define VERT_RESTORE_SPEC(idx)
+/* two-sided lighting swaps the back secondary colour in too: 0x00RRGGBB */
+#define VERT_SET_SPEC(v, c)					\
+do {								\
+	GLubyte _r, _g, _b;					\
+	UNCLAMPED_FLOAT_TO_UBYTE(_r, (c)[0]);			\
+	UNCLAMPED_FLOAT_TO_UBYTE(_g, (c)[1]);			\
+	UNCLAMPED_FLOAT_TO_UBYTE(_b, (c)[2]);			\
+	v->ui[5] = ((GLuint)_r << 16) | ((GLuint)_g << 8) | _b;	\
+} while (0)
+
+#define VERT_COPY_SPEC(v0, v1) v0->ui[5] = v1->ui[5]
+#define VERT_SAVE_SPEC(idx)    spec[idx] = v[idx]->ui[5]
+#define VERT_RESTORE_SPEC(idx) v[idx]->ui[5] = spec[idx]
 
 #define LOCAL_VARS(n)						\
 	tridentContextPtr tmesa = TRIDENT_CONTEXT(ctx);		\
-	GLuint color[n] = { 0 };				\
-	(void)color;
+	GLuint color[n] = { 0 }, spec[n] = { 0 };		\
+	(void)color; (void)spec;
 
 /***********************************************************************
  *                Helpers for rendering unfilled primitives            *
