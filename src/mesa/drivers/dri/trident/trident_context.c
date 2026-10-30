@@ -133,6 +133,8 @@ GLboolean tridentCreateContext(gl_api api, const struct gl_config *glVisual,
 		driQueryOptionb(&tmesa->optionCache, "vertex_alpha_untextured");
 	tmesa->fog_fold_dark = driQueryOptionb(&tmesa->optionCache,
 					       "fog_fold_dark");
+	tmesa->exact_color_centers = driQueryOptionb(&tmesa->optionCache,
+						     "exact_color_centers");
 	if (driQueryOptionb(&tmesa->optionCache, "no_rast")) {
 		fprintf(stderr, "trident: disabling 3D acceleration\n");
 		FALLBACK(tmesa, TRIDENT_FALLBACK_DISABLE, 1);
