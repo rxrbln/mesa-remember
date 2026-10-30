@@ -31,6 +31,7 @@ struct tr_setup_state {
 	bool perspective;
 	bool clamp;		/* no rebasing of the texture coordinates */
 	unsigned log2w, log2h, levels;
+	unsigned lod_shift;	/* enlarged texture: levels finer than sent */
 };
 
 /* Words of the largest triangle: two blocks with all attributes, close */

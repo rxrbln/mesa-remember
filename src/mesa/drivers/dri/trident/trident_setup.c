@@ -112,8 +112,10 @@ static uint32_t f32bits(float f)
 }
 
 /* Texture footprint for mip selection, high word of the W start */
-static uint32_t lod_word(const double g[4], unsigned levels)
+static uint32_t lod_word(const double g[4], unsigned levels, unsigned shift)
 {
+	/* LOD 0 at half a texel per pixel, of the texels before enlarging */
+	const uint32_t ref = 0x41000000u + (shift << 23);
 	uint32_t m = 0, c, w;
 	int k;
 
@@ -123,8 +125,8 @@ static uint32_t lod_word(const double g[4], unsigned levels)
 		if (b > m)
 			m = b;
 	}
-	c = m - 0x41000000u;
-	if (c & 0x80000000u)
+	c = m - ref;
+	if (m < ref)
 		c = 0;
 	else if ((c & 0xff800000u) > 0x3800000u)
 		c = (c & 0x7fffff) | 0x3800000u;
@@ -302,7 +304,7 @@ unsigned tr_setup_tri(const struct tr_setup_state *st,
 			for (i = 0; i < 3; i++)
 				ws[i] = wn[i] * (double)(1 << 15);
 			plane(x, y, ws, &wx, &wy);
-			*a++ = lod_word(g, st->levels) |
+			*a++ = lod_word(g, st->levels, st->lod_shift) |
 			       (((uint32_t)tr_rint(ws[t]) >> 1) & 0xffff);
 			*a++ = grad_word(wy + step * wx, sdir * wx);
 		}

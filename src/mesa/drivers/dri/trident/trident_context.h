@@ -117,12 +117,15 @@ struct trident_texture_object {
 	struct gl_texture_object base;
 	struct trident_bo *bo;		/* the levels one after the other, target format */
 	GLuint log2w, log2h;
+	GLuint scale;			/* small texture enlarged 2^scale times */
+	GLuint first_level;		/* of the state: base level, MIN_LOD */
+	GLuint base_level;		/* first level in bo */
 	GLuint levels;			/* in bo */
 	GLuint cpp;
 	GLboolean dirty;		/* system image changed */
 	/* texel alpha of the levels last scanned (8888 images) */
 	GLboolean scanned;
-	GLuint scan_levels;
+	GLuint scan_base, scan_levels;
 	GLboolean alpha_opaque, alpha_binary;
 	/* texels failing the key request were written as key */
 	struct trident_key_req key_req;

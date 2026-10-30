@@ -111,11 +111,12 @@ tridentScanAlpha(struct gl_context *ctx, struct trident_texture_object *t,
 		 GLuint levels)
 {
 	struct gl_texture_object *tObj = &t->base;
-	const GLuint base = tObj->Attrib.BaseLevel;
+	const GLuint base = t->first_level;
 	GLboolean opaque = GL_TRUE, binary = GL_TRUE;
 	GLuint i, x, y;
 
-	if (t->scanned && t->scan_levels == levels)
+	if (t->scanned && t->scan_base == base &&
+	    t->scan_levels == levels)
 		return GL_TRUE;
 
 	for (i = 0; i < levels; i++) {
@@ -143,6 +144,7 @@ tridentScanAlpha(struct gl_context *ctx, struct trident_texture_object *t,
 	}
 	t->alpha_opaque = opaque;
 	t->alpha_binary = binary;
+	t->scan_base = base;
 	t->scan_levels = levels;
 	t->scanned = GL_TRUE;
 	return GL_TRUE;
@@ -204,7 +206,8 @@ tridentChooseKey(struct gl_context *ctx, struct trident_texture_object *t,
 		 GLuint levels, const struct trident_key_req *k, GLuint *key)
 {
 	struct gl_texture_object *tObj = &t->base;
-	const GLuint base = tObj->Attrib.BaseLevel;
+	const GLuint base = t->first_level;
+	const GLboolean alpha_only = tObj->Image[0][base]->_BaseFormat == GL_ALPHA;
 	GLuint *used = calloc(65536 / 32, sizeof(GLuint));
 	GLint first = -1;
 	GLuint i, x, y, c;
@@ -227,7 +230,7 @@ tridentChooseKey(struct gl_context *ctx, struct trident_texture_object *t,
 			const GLubyte *p = src + y * stride;
 
 			for (x = 0; x < li->Width; x++, p += 4) {
-				c = trident_pack565(p);
+				c = alpha_only ? 0xffff : trident_pack565(p);
 				if (trident_key_pass(k, p[3]))
 					used[c / 32] |= 1u << (c % 32);
 				else if (first < 0)
@@ -261,27 +264,30 @@ tridentUploadTexture(tridentContextPtr tmesa, struct trident_texture_object *t,
 {
 	struct gl_context *ctx = &tmesa->glCtx;
 	struct gl_texture_object *tObj = &t->base;
-	const GLuint base = tObj->Attrib.BaseLevel;
+	const GLuint base = t->first_level;
 	struct gl_texture_image *img = tObj->Image[0][base];
 	const GLuint scpp = _mesa_get_format_bytes(img->TexFormat);
 	const GLuint cpp = tmesa->cpp;
 	const GLboolean convert = scpp == 4 && cpp == 2;
+	/* GL_ALPHA has no colour: white texels, the fragment colour passes */
+	const GLboolean alpha_only = img->_BaseFormat == GL_ALPHA;
 	const GLuint big = MAX2(util_logbase2(img->Width),
 				util_logbase2(img->Height));
-	/* small textures: the base level, every texel repeated */
+	/* small textures enlarged, as the vendor does: every level 2^scale
+	 * times, the chain halving from the enlarged base (setup lod_shift) */
 	const GLuint scale = big < TRIDENT_MIN_TEX_LOG2 ?
 			     TRIDENT_MIN_TEX_LOG2 - big : 0;
+	const GLuint ew0 = img->Width << scale, eh0 = img->Height << scale;
 	struct trident_key_req k = tmesa->key_req;
 	GLboolean keyed = GL_FALSE;
 	uint64_t size = 0, off = 0;
 	GLuint key = 0, i;
 	GLubyte *dst;
 
-	if (scale)
-		levels = 1;
 	if (!convert)
 		k.on = GL_FALSE;
-	if (t->bo && !t->dirty && t->levels == levels && t->cpp == cpp &&
+	if (t->bo && !t->dirty && t->base_level == base &&
+	    t->levels == levels && t->cpp == cpp &&
 	    trident_key_same(&t->key_req, &k)) {
 		tmesa->tex_levels = levels;
 		return GL_TRUE;
@@ -296,8 +302,7 @@ tridentUploadTexture(tridentContextPtr tmesa, struct trident_texture_object *t,
 	}
 
 	for (i = 0; i < levels; i++)
-		size += ((uint64_t)cpp * MAX2(img->Width >> i, 1) *
-			 MAX2(img->Height >> i, 1)) << (2 * scale);
+		size += (uint64_t)cpp * MAX2(ew0 >> i, 1) * MAX2(eh0 >> i, 1);
 
 	/* the pending batch samples the old contents */
 	if (!t->bo || t->bo->size < size ||
@@ -317,7 +322,8 @@ tridentUploadTexture(tridentContextPtr tmesa, struct trident_texture_object *t,
 
 	for (i = 0; i < levels; i++) {
 		struct gl_texture_image *li = tObj->Image[0][base + i];
-		const GLuint w = li->Width << scale, pitch = w * cpp;
+		const GLuint w = MAX2(ew0 >> i, 1), h = MAX2(eh0 >> i, 1);
+		const GLuint pitch = w * cpp;
 		GLubyte *src;
 		GLint sstride;
 		GLuint row, x;
@@ -327,36 +333,43 @@ tridentUploadTexture(tridentContextPtr tmesa, struct trident_texture_object *t,
 					    &sstride);
 		if (!src)
 			return GL_FALSE;
-		for (row = 0; row < li->Height << scale; row++) {
-			const GLubyte *s = src + (row >> scale) * sstride;
+		for (row = 0; row < h; row++) {
+			const GLubyte *s = src + row * li->Height / h * sstride;
 			GLubyte *d = dst + off + row * pitch;
 
 			if (convert) {
 				/* little endian texels for the engine */
 				for (x = 0; x < w; x++) {
-					const GLubyte *p = s + 4 * (x >> scale);
+					const GLubyte *p = s + 4 * (x * li->Width / w);
 					const GLuint c = keyed &&
 						!trident_key_pass(&k, p[3]) ?
-						key : trident_pack565(p);
+						key : alpha_only ? 0xffff :
+						trident_pack565(p);
 
 					d[2 * x] = c;
 					d[2 * x + 1] = c >> 8;
 				}
-			} else if (scale) {
+			} else if (w != li->Width) {
 				for (x = 0; x < w; x++)
 					trident_copy_swapped(d + x * cpp,
-						s + (x >> scale) * cpp, cpp, cpp);
+						s + x * li->Width / w * cpp, cpp, cpp);
 			} else {
 				trident_copy_swapped(d, s, pitch, cpp);
 			}
+			/* 8888: little endian B, G, R, A bytes */
+			if (alpha_only && !convert)
+				for (x = 0; x < w; x++)
+					memset(d + x * 4, 0xff, 3);
 		}
 		ctx->Driver.UnmapTextureImage(ctx, li, 0);
-		off += (uint64_t)pitch * (li->Height << scale);
+		off += (uint64_t)pitch * h;
 	}
 
 	t->cpp = cpp;
 	t->log2w = util_logbase2(img->Width) + scale;
 	t->log2h = util_logbase2(img->Height) + scale;
+	t->scale = scale;
+	t->base_level = base;
 	t->levels = levels;
 	t->key_req = k;
 	t->keyed = keyed;
@@ -380,13 +393,44 @@ trident_tex_clamp(const struct gl_sampler_object *samp, GLboolean *clamp)
 	return GL_TRUE;
 }
 
+/*
+ * The levels a state samples: GL clamps the LOD to [MIN_LOD, MAX_LOD], so
+ * with mipmapping no level finer than base + MIN_LOD or coarser than
+ * base + MAX_LOD is used.  The engine derives its LOD from the gradients
+ * of the first level sent, so a chain starting later selects the same
+ * levels; exact for integer clamps, the nearest level otherwise.
+ */
+static void
+trident_lod_range(struct trident_texture_object *t,
+		  const struct gl_sampler_object *samp, GLboolean mip,
+		  GLuint *first, GLuint *last)
+{
+	const struct gl_texture_object *tObj = &t->base;
+	const GLint base = tObj->Attrib.BaseLevel, max = tObj->_MaxLevel;
+	GLint f = base, l = max;
+
+	if (mip) {
+		if (samp->Attrib.MinLod > 0.0f)
+			f = base + (GLint)floorf(MIN2(samp->Attrib.MinLod, 1000.0f) +
+						 0.5f);
+		if (samp->Attrib.MaxLod < (GLfloat)(max - base))
+			l = base + (GLint)floorf(MAX2(samp->Attrib.MaxLod, 0.0f) +
+						 0.5f);
+		f = MIN2(f, max);
+		l = CLAMP(l, f, max);
+	}
+	*first = t->first_level = f;
+	*last = l;
+}
+
 /* Texture environment: returns the TRIDENT_CTX_* bits or ~0 for swrast */
 static GLuint
 trident_tex_env(GLenum mode, GLenum base_format)
 {
 	switch (mode) {
 	case GL_REPLACE:
-		return 0;
+		/* an alpha texture keeps the fragment colour: white texels */
+		return base_format == GL_ALPHA ? TRIDENT_CTX_MODULATE : 0;
 	case GL_MODULATE:
 		return TRIDENT_CTX_MODULATE;
 	case GL_DECAL:
@@ -409,7 +453,7 @@ tridentUpdateTextureState(struct gl_context *ctx)
 	const struct gl_sampler_object *samp;
 	struct gl_texture_image *img;
 	struct trident_texture_object *t;
-	GLuint env, flags, levels = 1;
+	GLuint env, flags, levels = 1, first = 0, last = 0;
 	GLboolean ok, clamp = GL_FALSE, mip;
 	GLenum min;
 
@@ -422,12 +466,14 @@ tridentUpdateTextureState(struct gl_context *ctx)
 	}
 
 	t = tObj ? trident_tex_obj(tObj) : NULL;
-	img = tObj ? tObj->Image[0][tObj->Attrib.BaseLevel] : NULL;
 	samp = tObj ? _mesa_get_samplerobj(ctx, 0) : NULL;
-	env = img ? trident_tex_env(ctx->Texture.FixedFuncUnit[0].EnvMode,
-				    img->_BaseFormat) : ~0u;
 	min = samp ? samp->Attrib.MinFilter : GL_NEAREST;
 	mip = min != GL_NEAREST && min != GL_LINEAR;
+	if (t)
+		trident_lod_range(t, samp, mip, &first, &last);
+	img = t ? tObj->Image[0][first] : NULL;
+	env = img ? trident_tex_env(ctx->Texture.FixedFuncUnit[0].EnvMode,
+				    img->_BaseFormat) : ~0u;
 
 	/* target format texels, or 8888 converted for 16 bpp */
 	ok = ctx->Texture._EnabledCoordUnits == 0x1 && img &&
@@ -444,7 +490,7 @@ tridentUpdateTextureState(struct gl_context *ctx)
 	/* the complete chain (at most the engine's 8 levels), else the base
 	 * level only */
 	if (ok && mip && tObj->_MipmapComplete)
-		levels = MIN3(tObj->_MaxLevel - tObj->Attrib.BaseLevel + 1,
+		levels = MIN3(last - first + 1,
 			      MAX2(util_logbase2(img->Width),
 				   util_logbase2(img->Height)) + 1,
 			      TRIDENT_MAX_TEX_LEVELS);
@@ -466,7 +512,7 @@ tridentUpdateTextureState(struct gl_context *ctx)
 	if (levels > 1)
 		flags |= TRIDENT_CTX_MIPMAP;
 	if (min != GL_NEAREST && min != GL_NEAREST_MIPMAP_NEAREST)
-		if (!getenv("TRIDENT_EXP_NEAREST")) flags |= TRIDENT_CTX_BILINEAR;
+		flags |= TRIDENT_CTX_BILINEAR;
 	if (clamp)
 		flags |= TRIDENT_CTX_CLAMP;
 	return flags;

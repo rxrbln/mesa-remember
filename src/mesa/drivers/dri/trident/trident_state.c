@@ -544,11 +544,14 @@ void tridentUpdateHwState(struct gl_context *ctx)
 
 	/* the vendor's vertex setup path: single pass, no constant alpha or
 	 * texture key; filtered and mipmapped textures too, the engine finds
-	 * the level (tools/trident/vsetup-mip-probe.py) */
+	 * the level (tools/trident/vsetup-mip-probe.py), but not of an
+	 * enlarged small texture (the setup's LOD word shifts it) */
 	tmesa->vtx_ok = !getenv("TRIDENT_NO_VTX") &&
 			!tmesa->two_pass && !tmesa->pass_specular &&
 			!tmesa->pass_fog && !tmesa->const_alpha &&
-			!(tex && tmesa->tex_keyed);
+			!(tex && (tmesa->tex_keyed ||
+				  (tmesa->CurrentTexObj->scale &&
+				   (tmesa->ctx_flags & TRIDENT_CTX_MIPMAP))));
 
 	/* lines and points: one pixel, single pass, no LOD word, points no W */
 	tmesa->hw_lines = !tmesa->two_pass && !tmesa->pass_specular &&
@@ -580,6 +583,9 @@ void tridentUpdateHwState(struct gl_context *ctx)
 		st->log2w = tmesa->CurrentTexObj->log2w;
 		st->log2h = tmesa->CurrentTexObj->log2h;
 		st->levels = tmesa->tex_levels;
+		st->lod_shift = tmesa->CurrentTexObj->scale;
+	} else {
+		st->lod_shift = 0;
 	}
 
 	if (tmesa->ctx_flags != old_flags || tmesa->zfunc != old_zfunc ||
