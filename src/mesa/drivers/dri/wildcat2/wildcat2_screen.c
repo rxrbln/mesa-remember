@@ -3,9 +3,10 @@
  * 3Dlabs Wildcat II classic DRI driver: screen, configs, DRI images.
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
- * GBM allocates scanout buffers through the image extension; they are
- * buffer objects in the frame buffer aperture with the display's pitch,
- * which the kernel scans out in place.
+ * GBM allocates scanout buffers through the image extension: screens A and
+ * B of the frame buffer layout when the size matches the mode, which the
+ * engine renders into and the kernel presents through the buffer select
+ * planes; other images are buffer objects above the layout.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -14,6 +15,8 @@
 #include <xf86drm.h>
 
 #include "main/framebuffer.h"
+#include "main/teximage.h"
+#include "main/texobj.h"
 #include "main/renderbuffer.h"
 #include "swrast/s_renderbuffer.h"
 #include "util/u_memory.h"
@@ -58,6 +61,8 @@ static __DRIimage *wc2_create_image(__DRIscreen *screen, int width, int height, 
 {
 	struct wc2_screen *ws = screen->driverPrivate;
 	__DRIimage *image;
+	uint64_t size = 0;
+	int i;
 
 	if (format != __DRI_IMAGE_FORMAT_XRGB8888 && format != __DRI_IMAGE_FORMAT_ARGB8888)
 		return NULL;
@@ -74,7 +79,22 @@ static __DRIimage *wc2_create_image(__DRIscreen *screen, int width, int height, 
 	image->fourcc = format == __DRI_IMAGE_FORMAT_XRGB8888 ? DRM_FORMAT_XRGB8888 : DRM_FORMAT_ARGB8888;
 	image->format = format == __DRI_IMAGE_FORMAT_XRGB8888 ? WC2_FORMAT_XRGB : WC2_FORMAT_ARGB;
 	image->loader_private = loader_private;
-	image->bo = wc2_bo_create(ws->fd, (uint64_t)image->pitch * height);
+	if (use & __DRI_IMAGE_USE_SCANOUT && ws->ucode &&
+	    !wc2_getparam(ws->fd, WILDCAT2_PARAM_LAYOUT_SIZE, &size) &&
+	    size == ((uint64_t)width << 16 | height)) {
+		for (i = 0; i < 2 && !image->bo; i++) {
+			if (ws->screen_bo[i])
+				continue;
+			image->bo = wc2_bo_create_region(ws->fd, i ? WILDCAT2_GEM_SCREEN_B
+								   : WILDCAT2_GEM_SCREEN_A);
+			if (image->bo) {
+				ws->screen_bo[i] = image->bo;
+				image->bo->slot = &ws->screen_bo[i];
+			}
+		}
+	}
+	if (!image->bo)
+		image->bo = wc2_bo_create(ws->fd, (uint64_t)image->pitch * height);
 	if (!image->bo) {
 		free(image);
 		return NULL;
@@ -181,7 +201,7 @@ static int wc2_query_renderer_integer(__DRIscreen *psp, int param, unsigned int 
 		value[0] = ws->cls == 3 ? 0x07a2 : 0x07a1;
 		return 0;
 	case __DRI2_RENDERER_ACCELERATED:
-		value[0] = 0;	/* swrast until the geometry stream is in place */
+		value[0] = ws->build != NULL;
 		return 0;
 	case __DRI2_RENDERER_VIDEO_MEMORY:
 		value[0] = ws->memsize >> 20;
@@ -214,8 +234,64 @@ static const __DRI2rendererQueryExtension wc2_renderer_query_extension = {
 	.queryString = wc2_query_renderer_string,
 };
 
+/* eglBindTexImage: the drawable's colour buffer copied into the base level */
+static void wc2_set_tex_buffer2(__DRIcontext *dri, int target, int format, __DRIdrawable *draw)
+{
+	struct wc2_context *wctx = dri->driverPrivate;
+	struct gl_context *ctx = &wctx->ctx;
+	struct gl_framebuffer *fb = draw->driverPrivate;
+	struct gl_renderbuffer *rb = fb->Attachment[BUFFER_BACK_LEFT].Renderbuffer;
+	struct gl_texture_object *tex;
+	struct gl_texture_image *img;
+	GLubyte *src, *dst;
+	GLint sstride, dstride;
+	GLuint y;
+
+	wc2_update_buffers(wctx, draw);
+	if (!rb || !wc2_renderbuffer(rb)->image)
+		rb = fb->Attachment[BUFFER_FRONT_LEFT].Renderbuffer;
+	if (!rb || !wc2_renderbuffer(rb)->image)
+		return;
+	tex = _mesa_get_current_tex_object(ctx, target);
+	if (!tex)
+		return;
+	_mesa_lock_texture(ctx, tex);
+	img = _mesa_get_tex_image(ctx, tex, target, 0);
+	if (img) {
+		ctx->Driver.FreeTextureImageBuffer(ctx, img);
+		_mesa_init_teximage_fields(ctx, img, rb->Width, rb->Height, 1, 0,
+					   format == __DRI_TEXTURE_FORMAT_RGB ? GL_RGB : GL_RGBA,
+					   format == __DRI_TEXTURE_FORMAT_RGB ? WC2_FORMAT_XRGB : WC2_FORMAT_ARGB);
+		if (rb->Width && rb->Height && ctx->Driver.AllocTextureImageBuffer(ctx, img)) {
+			/* window rows are top down, texture rows bottom up: the map flips */
+			ctx->Driver.MapRenderbuffer(ctx, rb, 0, 0, rb->Width, rb->Height, GL_MAP_READ_BIT,
+						    &src, &sstride, true);
+			ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, rb->Width, rb->Height,
+						    GL_MAP_WRITE_BIT, &dst, &dstride);
+			for (y = 0; src && dst && y < rb->Height; y++)
+				memcpy(dst + (GLint)y * dstride, src + (GLint)y * sstride, rb->Width * 4);
+			ctx->Driver.UnmapTextureImage(ctx, img, 0);
+			ctx->Driver.UnmapRenderbuffer(ctx, rb);
+		}
+	}
+	_mesa_dirty_texobj(ctx, tex);
+	_mesa_unlock_texture(ctx, tex);
+}
+
+static void wc2_set_tex_buffer(__DRIcontext *dri, int target, __DRIdrawable *draw)
+{
+	wc2_set_tex_buffer2(dri, target, __DRI_TEXTURE_FORMAT_RGBA, draw);
+}
+
+static const __DRItexBufferExtension wc2_tex_buffer_extension = {
+	.base = { __DRI_TEX_BUFFER, 2 },
+	.setTexBuffer = wc2_set_tex_buffer,
+	.setTexBuffer2 = wc2_set_tex_buffer2,
+};
+
 static const __DRIextension *wc2_screen_extensions[] = {
 	&dri2ConfigQueryExtension.base,
+	&wc2_tex_buffer_extension.base,
 	&wc2_flush_extension.base,
 	&wc2_image_extension.base,
 	&wc2_renderer_query_extension.base,
@@ -249,7 +325,7 @@ static const __DRIconfig **wc2_init_screen(__DRIscreen *driScreen)
 {
 	struct wc2_screen *ws;
 	drmVersionPtr version;
-	uint64_t ucode = 0;
+	uint64_t ucode = 0, words = 0;
 
 	version = drmGetVersion(driScreen->fd);
 	if (!version || strcmp(version->name, "wildcat2") || version->version_major != 1) {
@@ -272,6 +348,11 @@ static const __DRIconfig **wc2_init_screen(__DRIscreen *driScreen)
 		return NULL;
 	}
 	ws->ucode = ucode;
+	if (ucode && !wc2_getparam(ws->fd, WILDCAT2_PARAM_UCODE_WORDS, &words))
+		ws->build = wc2_find_build(words);
+	if (ucode && !ws->build)
+		fprintf(stderr, "wildcat2: no GA tables for the %u word microcode, 3D in software\n",
+			(unsigned)words);
 	driParseOptionInfo(&ws->optionCache, wc2_driconf, ARRAY_SIZE(wc2_driconf));
 	driScreen->driverPrivate = ws;
 	driScreen->extensions = wc2_screen_extensions;
@@ -313,7 +394,16 @@ static GLboolean wc2_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 			goto fail;
 		_mesa_attach_and_own_rb(fb, BUFFER_BACK_LEFT, &rb->base.Base);
 	}
-	_swrast_add_soft_renderbuffers(fb, GL_FALSE, visual->depthBits > 0, visual->stencilBits > 0,
+	/* depth and stencil share the engine's 32 bit word */
+	if (visual->depthBits || visual->stencilBits) {
+		rb = wc2_create_renderbuffer(WC2_FORMAT_ZS);
+		if (!rb)
+			goto fail;
+		_mesa_attach_and_own_rb(fb, BUFFER_DEPTH, &rb->base.Base);
+		if (visual->stencilBits)
+			_mesa_attach_and_reference_rb(fb, BUFFER_STENCIL, &rb->base.Base);
+	}
+	_swrast_add_soft_renderbuffers(fb, GL_FALSE, GL_FALSE, GL_FALSE,
 				       visual->accumRedBits > 0, GL_FALSE);
 	drawable->driverPrivate = fb;
 	return GL_TRUE;

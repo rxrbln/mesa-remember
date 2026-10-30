@@ -16,9 +16,12 @@ struct wc2_bo {
 	uint64_t mmap_offset;
 	void *map;
 	int refcount;
+	uint32_t region;	/* WILDCAT2_GEM_SCREEN_A/B, _DEPTH or 0 */
+	struct wc2_bo **slot;	/* cleared when the object goes away */
 };
 
 struct wc2_bo *wc2_bo_create(int fd, uint64_t size);
+struct wc2_bo *wc2_bo_create_region(int fd, uint32_t region);
 void *wc2_bo_map(struct wc2_bo *bo);
 void wc2_bo_reference(struct wc2_bo **dst, struct wc2_bo *src);
 

@@ -4,11 +4,14 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Window buffers are __DRIimages of the image loader (GBM surfaces on
- * KMS).  This first stage renders with swrast straight into the buffer
- * objects, which the kernel maps write combined from the aperture.
+ * KMS).  A back buffer on one of the layout's screens is rendered by the
+ * engine, with the layout's depth/stencil buffer; everything else, and any
+ * state without a traced encoding, renders with swrast into the mapped
+ * buffer objects.
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "main/api_exec.h"
 #include "main/context.h"
@@ -25,8 +28,11 @@
 #include "swrast/s_renderbuffer.h"
 #include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
+#include "tnl/t_context.h"
+#include "tnl/t_pipeline.h"
 #include "vbo/vbo.h"
 #include "util/u_memory.h"
+#include "drm-uapi/wildcat2_drm.h"
 
 #include "wildcat2_context.h"
 
@@ -56,15 +62,28 @@ static const GLubyte *wc2_get_string(struct gl_context *ctx, GLenum name)
 
 static void wc2_delete_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
 {
+	struct wc2_renderbuffer *wrb = wc2_renderbuffer(rb);
+
+	wc2_bo_reference(&wrb->bo, NULL);
+	free(wrb->soft);
 	_mesa_delete_renderbuffer(ctx, rb);
 }
 
+/* depth/stencil of a window not on a screen lives in system memory */
 static GLboolean wc2_alloc_window_storage(struct gl_context *ctx, struct gl_renderbuffer *rb,
 					  GLenum internal_format, GLuint width, GLuint height)
 {
+	struct wc2_renderbuffer *wrb = wc2_renderbuffer(rb);
+
 	rb->Width = width;
 	rb->Height = height;
 	rb->InternalFormat = internal_format;
+	if (rb->Format == WC2_FORMAT_ZS && !wrb->bo) {
+		free(wrb->soft);
+		wrb->pitch = width * 4;
+		wrb->soft = calloc(height, wrb->pitch);
+		return wrb->soft || !width || !height;
+	}
 	return GL_TRUE;
 }
 
@@ -86,37 +105,125 @@ struct wc2_renderbuffer *wc2_create_renderbuffer(mesa_format format)
 	return wrb;
 }
 
+/* CPU access waits for the engine */
+static void wc2_sync(struct gl_context *ctx)
+{
+	struct wc2_context *wctx = wc2_context(ctx);
+
+	if (wctx->cmd_count || wctx->hw_pending)
+		wc2_cmd_finish(wctx);
+}
+
 static void wc2_map_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
 				 GLuint x, GLuint y, GLuint w, GLuint h, GLbitfield mode,
 				 GLubyte **out_map, GLint *out_stride, bool flip_y)
 {
 	struct wc2_renderbuffer *wrb = wc2_renderbuffer(rb);
-	GLubyte *map;
-	GLint stride;
+	GLubyte *map = NULL;
+	GLint stride = wrb->pitch;
+	GLuint row;
 
 	if (rb->ClassID != WC2_RB_CLASS) {
 		_swrast_map_soft_renderbuffer(ctx, rb, x, y, w, h, mode, out_map, out_stride, flip_y);
 		return;
 	}
-	if (!wrb->image || !(map = wc2_bo_map(wrb->image->bo))) {
+	if (wrb->image) {
+		wc2_sync(ctx);
+		map = wc2_bo_map(wrb->image->bo);
+		stride = wrb->image->pitch;
+	} else if (wrb->bo) {
+		wc2_sync(ctx);
+		map = wc2_bo_map(wrb->bo);
+	} else {
+		map = wrb->soft;
+	}
+	if (!map) {
 		*out_map = NULL;
 		*out_stride = 0;
 		return;
 	}
-	stride = wrb->image->pitch;
 	/* window buffers are stored top down */
+	row = flip_y ? rb->Height - y - h : y;
+#if UTIL_ARCH_BIG_ENDIAN
+	/* the engine's depth words are little-endian */
+	if (wrb->bo) {
+		uint32_t *dst;
+		GLuint i, j;
+
+		wrb->swapped = malloc((size_t)h * w * 4);
+		if (!wrb->swapped) {
+			*out_map = NULL;
+			*out_stride = 0;
+			return;
+		}
+		for (i = 0, dst = (uint32_t *)wrb->swapped; i < h; i++) {
+			const uint32_t *src = (const uint32_t *)(map + (size_t)(row + i) * stride) + x;
+
+			for (j = 0; j < w; j++)
+				*dst++ = util_bswap32(src[j]);
+		}
+		wrb->map_mode = mode;
+		wrb->map_x = x;
+		wrb->map_y = row;
+		wrb->map_w = w;
+		wrb->map_h = h;
+		map = wrb->swapped;
+		stride = w * 4;
+		if (flip_y) {
+			map += (size_t)stride * (h - 1);
+			stride = -stride;
+		}
+		*out_map = map;
+		*out_stride = stride;
+		return;
+	}
+#endif
+	map += (size_t)row * stride + x * _mesa_get_format_bytes(rb->Format);
 	if (flip_y) {
-		map += (GLsizeiptr)stride * (rb->Height - 1);
+		map += (size_t)stride * (h - 1);
 		stride = -stride;
 	}
-	*out_map = map + (GLsizeiptr)y * stride + x * _mesa_get_format_bytes(rb->Format);
+	*out_map = map;
 	*out_stride = stride;
 }
 
 static void wc2_unmap_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
 {
-	if (rb->ClassID != WC2_RB_CLASS)
+	struct wc2_renderbuffer *wrb = wc2_renderbuffer(rb);
+
+	if (rb->ClassID != WC2_RB_CLASS) {
 		_swrast_unmap_soft_renderbuffer(ctx, rb);
+		return;
+	}
+	if (!wrb->swapped)
+		return;
+	if (wrb->map_mode & GL_MAP_WRITE_BIT) {
+		GLubyte *map = wc2_bo_map(wrb->bo);
+		const uint32_t *src = (const uint32_t *)wrb->swapped;
+		GLuint i, j;
+
+		for (i = 0; map && i < wrb->map_h; i++) {
+			uint32_t *dst = (uint32_t *)(map + (size_t)(wrb->map_y + i) * wrb->pitch) +
+					wrb->map_x;
+
+			for (j = 0; j < wrb->map_w; j++)
+				dst[j] = util_bswap32(src[j]);
+			src += wrb->map_w;
+		}
+	}
+	free(wrb->swapped);
+	wrb->swapped = NULL;
+}
+
+static int wc2_screen_index(const __DRIimage *image)
+{
+	if (!image || !image->bo)
+		return -1;
+	switch (image->bo->region) {
+	case WILDCAT2_GEM_SCREEN_A: return 0;
+	case WILDCAT2_GEM_SCREEN_B: return 1;
+	default: return -1;
+	}
 }
 
 static void wc2_update_buffer(struct gl_renderbuffer *rb, __DRIimage *image)
@@ -128,6 +235,37 @@ static void wc2_update_buffer(struct gl_renderbuffer *rb, __DRIimage *image)
 	rb->Height = image->height;
 }
 
+/* the depth/stencil of a window on a screen is the layout's buffer */
+static void wc2_update_depth(struct wc2_context *wctx, struct gl_framebuffer *fb)
+{
+	struct gl_renderbuffer *rb = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
+	struct wc2_screen *ws = wctx->screen;
+	struct wc2_renderbuffer *wrb;
+	struct wc2_bo *bo = NULL;
+
+	if (!rb || rb->ClassID != WC2_RB_CLASS)
+		return;
+	wrb = wc2_renderbuffer(rb);
+	if (wctx->target < 0) {
+		if (wrb->bo) {
+			wc2_bo_reference(&wrb->bo, NULL);
+			rb->Width = rb->Height = 0;	/* storage allocated by the resize */
+		}
+		return;
+	}
+	if (wrb->bo)
+		return;
+	bo = wc2_bo_create_region(ws->fd, WILDCAT2_GEM_DEPTH);
+	if (!bo) {
+		wctx->target = -1;
+		return;
+	}
+	free(wrb->soft);
+	wrb->soft = NULL;
+	wrb->bo = bo;
+	wrb->pitch = wc2_layout_pitch(fb->Width) * 4;
+}
+
 /* the image loader's front and back buffers (intel_update_image_buffers) */
 void wc2_update_buffers(struct wc2_context *wctx, __DRIdrawable *drawable)
 {
@@ -137,6 +275,7 @@ void wc2_update_buffers(struct wc2_context *wctx, __DRIdrawable *drawable)
 	struct gl_renderbuffer *back = fb->Attachment[BUFFER_BACK_LEFT].Renderbuffer;
 	struct __DRIimageList images;
 	uint32_t mask = 0;
+	int target;
 
 	drawable->lastStamp = drawable->dri2.stamp;
 	if (!screen->image.loader)
@@ -156,12 +295,20 @@ void wc2_update_buffers(struct wc2_context *wctx, __DRIdrawable *drawable)
 		drawable->h = images.front->height;
 		wc2_update_buffer(front, images.front);
 	}
+	target = -1;
 	if (images.image_mask & __DRI_IMAGE_BUFFER_BACK) {
 		drawable->w = images.back->width;
 		drawable->h = images.back->height;
 		wc2_update_buffer(back, images.back);
+		target = wc2_screen_index(images.back);
+	}
+	/* the engine renders only into the draw drawable's screen */
+	if (drawable == wctx->dri->driDrawablePriv) {
+		wctx->target = wctx->screen->build ? target : -1;
+		wc2_update_depth(wctx, fb);
 	}
 	_mesa_resize_framebuffer(&wctx->ctx, fb, drawable->w, drawable->h);
+	wctx->ctx.NewState |= _NEW_BUFFERS;
 }
 
 static void wc2_check_buffers(struct gl_context *ctx)
@@ -180,9 +327,24 @@ static void wc2_check_buffers(struct gl_context *ctx)
 	}
 }
 
+/* before a draw or clear: the current back buffer and the state for it */
+void wc2_validate(struct gl_context *ctx)
+{
+	wc2_check_buffers(ctx);
+	if (ctx->NewState)
+		_mesa_update_state(ctx);
+}
+
+static void wc2_run_pipeline(struct gl_context *ctx)
+{
+	wc2_validate(ctx);
+	_tnl_run_pipeline(ctx);
+}
+
 static void wc2_span_render_start(struct gl_context *ctx)
 {
 	wc2_check_buffers(ctx);
+	wc2_sync(ctx);
 	_swrast_map_renderbuffers(ctx);
 }
 
@@ -195,9 +357,18 @@ static void wc2_update_state(struct gl_context *ctx)
 {
 	GLuint new_state = ctx->NewState;
 
+	if (new_state & (_NEW_BUFFERS | _NEW_SCISSOR))
+		_mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
 	_swrast_InvalidateState(ctx, new_state);
 	_swsetup_InvalidateState(ctx, new_state);
 	_tnl_InvalidateState(ctx, new_state);
+	wc2_update_hw_state(ctx);
+}
+
+/* a new back buffer after a swap: the window size and screen may change */
+static void wc2_viewport(struct gl_context *ctx)
+{
+	wc2_check_buffers(ctx);
 }
 
 static void wc2_flush(struct gl_context *ctx, unsigned gallium_flush_flags)
@@ -206,7 +377,10 @@ static void wc2_flush(struct gl_context *ctx, unsigned gallium_flush_flags)
 	__DRIdrawable *draw = wctx->dri->driDrawablePriv;
 	__DRIscreen *screen = wctx->screen->dri;
 
-	_swrast_flush(ctx);
+	/* teardown flushes once more after swrast is gone */
+	if (ctx->swrast_context)
+		_swrast_flush(ctx);
+	wc2_cmd_flush(wctx);
 	if (draw && _mesa_is_front_buffer_drawing(ctx->DrawBuffer) && screen->image.loader &&
 	    screen->image.loader->flushFrontBuffer)
 		screen->image.loader->flushFrontBuffer(draw, draw->loaderPrivate);
@@ -215,6 +389,7 @@ static void wc2_flush(struct gl_context *ctx, unsigned gallium_flush_flags)
 static void wc2_finish(struct gl_context *ctx)
 {
 	wc2_flush(ctx, 0);
+	wc2_cmd_finish(wc2_context(ctx));
 }
 
 GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIcontext *dri,
@@ -235,12 +410,15 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 		return GL_FALSE;
 	}
 	wctx = align_calloc(sizeof(*wctx), 16);
-	if (!wctx) {
+	if (!wctx || !wc2_cmd_init(wctx)) {
+		align_free(wctx);
 		*error = __DRI_CTX_ERROR_NO_MEMORY;
 		return GL_FALSE;
 	}
 	wctx->screen = driScreen->driverPrivate;
 	wctx->dri = dri;
+	wctx->alpha_buffer = visual->alphaBits > 0;
+	wc2_init_state(wctx);
 	driParseConfigFiles(&wctx->optionCache, &wctx->screen->optionCache, driScreen->myNum,
 			    "wildcat2", NULL, NULL, NULL, 0, NULL, 0);
 
@@ -248,14 +426,17 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	_tnl_init_driver_draw_function(&functions);
 	functions.GetString = wc2_get_string;
 	functions.UpdateState = wc2_update_state;
+	functions.Viewport = wc2_viewport;
 	functions.MapRenderbuffer = wc2_map_renderbuffer;
 	functions.UnmapRenderbuffer = wc2_unmap_renderbuffer;
+	functions.Clear = wc2_clear;
 	functions.Flush = wc2_flush;
 	functions.Finish = wc2_finish;
 
 	if (!_mesa_initialize_context(&wctx->ctx, api, visual,
 				      share ? &((struct wc2_context *)share)->ctx : NULL, &functions)) {
 		driDestroyOptionCache(&wctx->optionCache);
+		wc2_cmd_fini(wctx);
 		align_free(wctx);
 		*error = __DRI_CTX_ERROR_NO_MEMORY;
 		return GL_FALSE;
@@ -269,10 +450,17 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	_vbo_CreateContext(ctx, false);
 	_tnl_CreateContext(ctx);
 	_swsetup_CreateContext(ctx);
-	_swsetup_Wakeup(ctx);
 	swdd = _swrast_GetDeviceDriverReference(ctx);
 	swdd->SpanRenderStart = wc2_span_render_start;
 	swdd->SpanRenderFinish = wc2_span_render_finish;
+	wc2_init_tri_funcs(ctx);
+	TNL_CONTEXT(ctx)->Driver.RunPipeline = wc2_run_pipeline;
+
+	if (!wctx->screen->build || driQueryOptionb(&wctx->optionCache, "no_rast")) {
+		if (wctx->screen->build)
+			fprintf(stderr, "wildcat2: 3D acceleration disabled\n");
+		wc2_fallback(wctx, WC2_FALLBACK_DISABLE, true);
+	}
 
 	_mesa_override_extensions(ctx);
 	_mesa_compute_version(ctx);
@@ -296,6 +484,7 @@ void wc2_destroy_context(__DRIcontext *dri)
 	if (!wctx)
 		return;
 	ctx = &wctx->ctx;
+	wc2_cmd_flush(wctx);
 	_mesa_meta_free(ctx);
 	if (cur == ctx)
 		_mesa_make_current(NULL, NULL, NULL);
@@ -305,6 +494,7 @@ void wc2_destroy_context(__DRIcontext *dri)
 	_swrast_DestroyContext(ctx);
 	_mesa_free_context_data(ctx, true);
 	driDestroyOptionCache(&wctx->optionCache);
+	wc2_cmd_fini(wctx);
 	align_free(wctx);
 	dri->driverPrivate = NULL;
 }

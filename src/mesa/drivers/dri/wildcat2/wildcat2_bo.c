@@ -13,9 +13,9 @@
 #include "drm-uapi/wildcat2_drm.h"
 #include "wildcat2_bo.h"
 
-struct wc2_bo *wc2_bo_create(int fd, uint64_t size)
+static struct wc2_bo *wc2_bo_new(int fd, uint64_t size, uint32_t region)
 {
-	struct drm_wildcat2_gem_create gc = { .size = size };
+	struct drm_wildcat2_gem_create gc = { .size = size, .flags = region };
 	struct wc2_bo *bo;
 
 	if (drmIoctl(fd, DRM_IOCTL_WILDCAT2_GEM_CREATE, &gc))
@@ -33,7 +33,19 @@ struct wc2_bo *wc2_bo_create(int fd, uint64_t size)
 	bo->bus = gc.bus;
 	bo->mmap_offset = gc.mmap_offset;
 	bo->refcount = 1;
+	bo->region = region;
 	return bo;
+}
+
+struct wc2_bo *wc2_bo_create(int fd, uint64_t size)
+{
+	return wc2_bo_new(fd, size, 0);
+}
+
+/* a buffer of the frame buffer layout: a screen or the depth/stencil buffer */
+struct wc2_bo *wc2_bo_create_region(int fd, uint32_t region)
+{
+	return wc2_bo_new(fd, 0, region);
 }
 
 void *wc2_bo_map(struct wc2_bo *bo)
@@ -54,6 +66,8 @@ static void wc2_bo_destroy(struct wc2_bo *bo)
 {
 	struct drm_gem_close cl = { .handle = bo->handle };
 
+	if (bo->slot)
+		*bo->slot = NULL;
 	if (bo->map)
 		munmap(bo->map, bo->size);
 	drmIoctl(bo->fd, DRM_IOCTL_GEM_CLOSE, &cl);

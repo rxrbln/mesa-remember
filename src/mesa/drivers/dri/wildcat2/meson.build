@@ -6,9 +6,13 @@
 files_wildcat2 = files(
   'wildcat2_bo.c',
   'wildcat2_bo.h',
+  'wildcat2_cmd.c',
   'wildcat2_context.c',
   'wildcat2_context.h',
+  'wildcat2_hw.h',
   'wildcat2_screen.c',
+  'wildcat2_state.c',
+  'wildcat2_tris.c',
 )
 
 libwildcat2 = static_library(
