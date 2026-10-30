@@ -137,6 +137,7 @@ GLboolean tridentCreateContext(gl_api api, const struct gl_config *glVisual,
 	tmesa->exact_color_centers = driQueryOptionb(&tmesa->optionCache,
 						     "exact_color_centers");
 	tmesa->stats = getenv("TRIDENT_DEBUG_STATS") != NULL;
+	tmesa->fast_minify = driQueryOptionb(&tmesa->optionCache, "fast_minify");
 	if (driQueryOptionb(&tmesa->optionCache, "no_rast")) {
 		fprintf(stderr, "trident: disabling 3D acceleration\n");
 		FALLBACK(tmesa, TRIDENT_FALLBACK_DISABLE, 1);
@@ -199,7 +200,7 @@ void tridentDestroyContext(__DRIcontext *driContextPriv)
 			tmesa->stat[TRIDENT_STAT_SW_LINE],
 			tmesa->stat[TRIDENT_STAT_SW_POINT],
 			tmesa->stat[TRIDENT_STAT_FALLBACK]);
-		fprintf(stderr, "trident: bilinear %.0f pixels, %.1f %% minified\n",
+		fprintf(stderr, "trident: filtered %.0f pixels, %.1f %% drawn nearest\n",
 			tmesa->stat_bil_area, tmesa->stat_bil_area > 0 ?
 			100.0 * tmesa->stat_bil_min_area / tmesa->stat_bil_area : 0.0);
 	}

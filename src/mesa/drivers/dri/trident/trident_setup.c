@@ -137,22 +137,26 @@ static uint32_t lod_word(const double g[4], unsigned levels, unsigned shift)
 }
 
 /*
- * GL's rho at level 0 (texels per pixel along the larger screen axis), the
- * smallest of the three vertices.  With perspective u * q, v * q and q are
- * linear in screen space, so the derivatives at a vertex are exact.
+ * GL's rho at level 0 of the texture as given (texels per pixel along the
+ * larger screen axis), smallest and largest of the three vertices.  With
+ * perspective u * q, v * q and q are linear in screen space, so the
+ * derivatives at a vertex are exact.
  */
-float tr_setup_min_rho(const struct tr_setup_state *st,
-		       const struct tr_setup_vertex v[3])
+void tr_setup_rho_range(const struct tr_setup_state *st,
+			const struct tr_setup_vertex v[3], float *lo, float *hi)
 {
 	const float x1 = v[1].x - v[0].x, y1 = v[1].y - v[0].y;
 	const float x2 = v[2].x - v[0].x, y2 = v[2].y - v[0].y;
 	const float det = x1 * y2 - x2 * y1;
-	const float tw = (float)(1u << st->log2w), th = (float)(1u << st->log2h);
-	float a[3][3], dx[3], dy[3], rho = INFINITY;
+	/* an enlarged small texture counts in its own texels */
+	const float tw = (float)(1u << st->log2w) / (float)(1u << st->lod_shift);
+	const float th = (float)(1u << st->log2h) / (float)(1u << st->lod_shift);
+	float a[3][3], dx[3], dy[3], rmin = INFINITY, rmax = 0.0f;
 	unsigned i, j;
 
+	*lo = *hi = 0.0f;
 	if (fabsf(det) < 1e-6f)
-		return 0.0f;
+		return;
 	for (i = 0; i < 3; i++) {
 		const float q = st->perspective ? v[i].rhw : 1.0f;
 
@@ -169,15 +173,17 @@ float tr_setup_min_rho(const struct tr_setup_state *st,
 		float dudx, dvdx, dudy, dvdy, r;
 
 		if (q <= 0.0f)
-			return 0.0f;
+			return;
 		dudx = (dx[0] - u * dx[2]) / q;
 		dvdx = (dx[1] - t * dx[2]) / q;
 		dudy = (dy[0] - u * dy[2]) / q;
 		dvdy = (dy[1] - t * dy[2]) / q;
 		r = fmaxf(dudx * dudx + dvdx * dvdx, dudy * dudy + dvdy * dvdy);
-		rho = fminf(rho, r);
+		rmin = fminf(rmin, r);
+		rmax = fmaxf(rmax, r);
 	}
-	return sqrtf(rho);
+	*lo = sqrtf(rmin);
+	*hi = sqrtf(rmax);
 }
 
 /* Half a pixel step in x and y of an attribute: k = 0.5 / det */

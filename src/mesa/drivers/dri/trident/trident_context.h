@@ -193,6 +193,9 @@ struct trident_context {
 	GLboolean fold_white;		/* ... of a replace texture, as modulate */
 	GLboolean fog_fold_dark;	/* driconf: fold within one step of black */
 	GLboolean exact_color_centers;	/* driconf: colours shifted to GL centres */
+	GLboolean fast_minify;		/* driconf: minified triangles nearest */
+	GLboolean min_linear, mag_linear;	/* GL filters of the texture */
+	GLboolean filter_per_tri;	/* choose the filter per triangle */
 	GLboolean untex_fog;		/* untextured fog, the factor as alpha */
 	GLboolean add_specular;		/* untextured: specular added to the colour */
 	GLboolean vertex_spec, vertex_fog;	/* in the hardware vertex */

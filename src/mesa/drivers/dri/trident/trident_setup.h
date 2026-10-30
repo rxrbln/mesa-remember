@@ -41,8 +41,8 @@ struct tr_setup_state {
 /* Textured triangles larger than this are split, as the vendor does */
 #define TR_SETUP_MAX_TEX_EXTENT	64
 
-float tr_setup_min_rho(const struct tr_setup_state *st,
-		       const struct tr_setup_vertex v[3]);
+void tr_setup_rho_range(const struct tr_setup_state *st,
+			const struct tr_setup_vertex v[3], float *lo, float *hi);
 
 unsigned tr_setup_tri(const struct tr_setup_state *st,
 		      const struct tr_setup_vertex v[3], uint32_t *out);

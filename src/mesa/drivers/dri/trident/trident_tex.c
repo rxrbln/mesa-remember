@@ -512,6 +512,9 @@ tridentUpdateTextureState(struct gl_context *ctx)
 		flags |= TRIDENT_CTX_MIPMAP;
 	if (min != GL_NEAREST && min != GL_NEAREST_MIPMAP_NEAREST)
 		flags |= TRIDENT_CTX_BILINEAR;
+	tmesa->min_linear = min == GL_LINEAR || min == GL_LINEAR_MIPMAP_NEAREST ||
+			    min == GL_LINEAR_MIPMAP_LINEAR;
+	tmesa->mag_linear = samp && samp->Attrib.MagFilter == GL_LINEAR;
 	if (clamp)
 		flags |= TRIDENT_CTX_CLAMP;
 	return flags;

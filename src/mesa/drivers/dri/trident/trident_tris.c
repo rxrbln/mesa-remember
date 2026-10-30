@@ -167,12 +167,33 @@ static void trident_draw_triangle(tridentContextPtr tmesa,
 	trident_setup_vertices(tmesa, v, 3, sv);
 	/* colours stay at the pixel corner unless asked for: half a step per
 	 * pixel is below what 16 bpp shows */
-	if (tmesa->stats && st->tex && (tmesa->ctx_flags & TRIDENT_CTX_BILINEAR)) {
-		const double area = fabs((double)a) * 0.5;
+	/* GL's filter per triangle: the magnification filter where every
+	 * vertex is magnified, the minification filter where every vertex is
+	 * minified, nearest there with driconf fast_minify (the mip level is
+	 * near 1:1, bilinear costs 3.6 times the fill) */
+	if (tmesa->filter_per_tri) {
+		GLboolean bil;
+		float lo, hi;
 
-		tmesa->stat_bil_area += area;
-		if (tr_setup_min_rho(st, sv) >= 1.0f)
-			tmesa->stat_bil_min_area += area;
+		tr_setup_rho_range(st, sv, &lo, &hi);
+		if (hi < 1.0f)
+			bil = tmesa->mag_linear;
+		else if (lo >= 1.0f)
+			bil = tmesa->min_linear && !tmesa->fast_minify;
+		else
+			bil = tmesa->mag_linear || tmesa->min_linear;
+		if (bil != !!(tmesa->ctx_flags & TRIDENT_CTX_BILINEAR)) {
+			tridentFlushVertices(tmesa);
+			tmesa->ctx_flags ^= TRIDENT_CTX_BILINEAR;
+			tmesa->dirty |= TRIDENT_UPLOAD_CONTEXT;
+		}
+		if (tmesa->stats && (tmesa->min_linear || tmesa->mag_linear)) {
+			const double area = fabs((double)a) * 0.5;
+
+			tmesa->stat_bil_area += area;
+			if (!bil)
+				tmesa->stat_bil_min_area += area;
+		}
 	}
 	tr_setup_center(st, sv, tmesa->exact_color_centers &&
 			(st->color || tmesa->pass_fog || tmesa->pass_specular),

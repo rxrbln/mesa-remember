@@ -578,6 +578,7 @@ void tridentUpdateHwState(struct gl_context *ctx)
 	st->color = !tex || (tmesa->ctx_flags & TRIDENT_CTX_MODULATE);
 	st->flat = ctx->Light.ShadeModel == GL_FLAT;
 	st->fog = tmesa->untex_fog || tmesa->pass_fog || tmesa->fold_fog;
+	tmesa->filter_per_tri = tex && (tmesa->min_linear || tmesa->mag_linear);
 	st->provoking = 2;
 	if (tex) {
 		st->log2w = tmesa->CurrentTexObj->log2w;
