@@ -171,11 +171,13 @@ static void trident_draw_triangle(tridentContextPtr tmesa,
 	 * vertex is magnified, the minification filter where every vertex is
 	 * minified, nearest there with driconf fast_minify (the mip level is
 	 * near 1:1, bilinear costs 3.6 times the fill) */
+	float lo = 0.0f, hi = 0.0f;
+
+	if (tmesa->filter_per_tri || (st->tex && tmesa->vtx_ok && st->levels > 1))
+		tr_setup_rho_range(st, sv, &lo, &hi);
 	if (tmesa->filter_per_tri) {
 		GLboolean bil;
-		float lo, hi;
 
-		tr_setup_rho_range(st, sv, &lo, &hi);
 		if (hi < 1.0f)
 			bil = tmesa->mag_linear;
 		else if (lo >= 1.0f)
@@ -200,8 +202,10 @@ static void trident_draw_triangle(tridentContextPtr tmesa,
 			tmesa->exact_color_centers &&
 			(tmesa->pass_fog || tmesa->pass_specular));
 
-	/* small triangles as the vendor sends them, through the vertex setup */
-	if (tmesa->vtx_ok) {
+	/* small triangles as the vendor sends them, through the vertex setup;
+	 * its own level selection lands on level 0 from 128 texels per pixel
+	 * on (a 256 texel chain on 2 pixels), the edge setup's LOD word not */
+	if (tmesa->vtx_ok && !(st->levels > 1 && hi * (1u << st->lod_shift) >= 64.0f)) {
 		uint32_t w[TR_SETUP_MAX_VTX_WORDS];
 
 		n = tr_setup_vtx(st, sv, w);
