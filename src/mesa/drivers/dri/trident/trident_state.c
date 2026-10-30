@@ -458,6 +458,13 @@ void tridentUpdateHwState(struct gl_context *ctx)
 		tmesa->CurrentTexObj = NULL;
 	}
 
+	/* modulating white is replace in GL (the engine scales by 31/32, and
+	 * under blending modulate needs two passes): drawn as replace for
+	 * white vertex colours, checked per draw */
+	tmesa->modulate_read = tex && (tmesa->ctx_flags & TRIDENT_CTX_MODULATE);
+	if (tmesa->modulate_read && tmesa->assume_white)
+		tmesa->ctx_flags &= ~TRIDENT_CTX_MODULATE;
+
 	/* the combine shares its word with blending and alpha test: modulate
 	 * under blending takes the vendor's two passes through the strip,
 	 * exact for 16 bpp when the factors read no source alpha (the strip
@@ -524,14 +531,6 @@ void tridentUpdateHwState(struct gl_context *ctx)
 			 (tex ? !passes : fragment));
 		FALLBACK(tmesa, TRIDENT_FALLBACK_SPECULAR, spec && tex && !passes);
 	}
-
-	/* modulating white is replace in GL, but the engine scales by 31/32:
-	 * drawn as replace for white vertex colours (checked per draw) */
-	tmesa->modulate_read = tex && (tmesa->ctx_flags & TRIDENT_CTX_MODULATE) &&
-			       !tmesa->two_pass && !tmesa->fold_fog &&
-			       !tmesa->pass_fog && !tmesa->pass_specular;
-	if (tmesa->modulate_read && tmesa->assume_white)
-		tmesa->ctx_flags &= ~TRIDENT_CTX_MODULATE;
 
 	/* logic ops are the ROP word; GL leaves blending off then */
 	if (ctx->Color.ColorLogicOpEnabled && ctx->Color.LogicOp != GL_COPY) {
