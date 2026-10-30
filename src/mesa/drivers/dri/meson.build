@@ -134,6 +134,11 @@ if with_dri_trident
   _dri_drivers += libtrident
   _dri_link += 'trident_dri.so'
 endif
+if with_dri_wildcat2
+  subdir('wildcat2')
+  _dri_drivers += libwildcat2
+  _dri_link += 'wildcat2_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(
