@@ -23,8 +23,10 @@
 #define WC2_ATTR_TEX_ST		0x30002002
 #define WC2_ATTR_TEX_STRQ	0x30002004
 #define WC2_ATTR_TEX(n)		(0x30002000 | (n))	/* st, str or strq */
-/* vertices per packet: W2K ICD 60, W2K display lists 132, XP 504 (9-bit count, TCL-NOTES 8) */
-#define WC2_VTX_MAX_DEFAULT	60
+/*
+ * vertices per packet: W2K ICD 60, W2K display lists 132, XP 504 (9-bit
+ * count, TCL-NOTES 8); the W2K microcode takes 504 (XVR-500, 2026-10-31)
+ */
 #define WC2_VTX_MAX_LIMIT	504
 /* vertex header: routine bits 22..27, layout bits 9..21 (word >> 8), count bits 0..8 */
 #define WC2_VTX_ROUTINE(h)	((h) & 0xffc00000u)
