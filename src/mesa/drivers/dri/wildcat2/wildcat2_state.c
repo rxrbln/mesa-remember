@@ -66,7 +66,7 @@ static int wc2_blend_eq(GLenum e)
 	}
 }
 
-/* g3[10] field of each equation; the check of FEATURES-NOTES 2 may swap them */
+/* g3[10] field of each equation */
 #define WC2_BLEND_EQ_RGB_SHIFT	20
 #define WC2_BLEND_EQ_A_SHIFT	28
 
@@ -84,11 +84,7 @@ static bool wc2_blend(struct gl_context *ctx, uint32_t *g3_10)
 	int sa = wc2_blend_factor(b->SrcA), da = wc2_blend_factor(b->DstA);
 	int eq = wc2_blend_eq(b->EquationRGB), eqa = wc2_blend_eq(b->EquationA);
 
-	/*
-	 * Equations in bits 20..22 and 28..30; which field is RGB is open
-	 * (FEATURES-NOTES 2): different equations only with driconf
-	 * wildcat2_blend_eq_separate.
-	 */
+	/* RGB equation in bits 20..22, alpha in 28..30 (XVR-500 check, FEATURES-NOTES 2) */
 	if (eq < 0 || eqa < 0 ||
 	    (eq != eqa && !driQueryOptionb(&wc2_context(ctx)->optionCache, "wildcat2_blend_eq_separate")))
 		return false;
