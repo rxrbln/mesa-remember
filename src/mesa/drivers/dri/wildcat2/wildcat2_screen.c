@@ -14,6 +14,7 @@
 #include <string.h>
 #include <xf86drm.h>
 
+#include "main/formats.h"
 #include "main/framebuffer.h"
 #include "main/teximage.h"
 #include "main/texobj.h"
@@ -319,11 +320,16 @@ static const __DRIextension *wc2_screen_extensions[] = {
 static const __DRIconfig **wc2_fill_in_modes(bool alpha)
 {
 	/*
-	 * The channel layout of GBM XRGB8888 and of depth 24 X visuals (red
-	 * 0x00ff0000) for EGL and GLX matching; storage uses WC2_FORMAT_*, the
-	 * display's B, G, R, X bytes on any host.
+	 * Channel layouts for EGL (GBM XRGB8888) and GLX (the X driver's visual)
+	 * matching; storage is WC2_FORMAT_*, the display's B, G, R, X bytes.
 	 */
-	static const mesa_format formats[] = { MESA_FORMAT_B8G8R8X8_UNORM, MESA_FORMAT_B8G8R8A8_UNORM };
+	static const mesa_format formats[] = {
+		MESA_FORMAT_B8G8R8X8_UNORM, MESA_FORMAT_B8G8R8A8_UNORM,
+#if UTIL_ARCH_BIG_ENDIAN
+		/* the X driver's BGRX visual: the board's bytes as big-endian words */
+		MESA_FORMAT_X8R8G8B8_UNORM, MESA_FORMAT_A8R8G8B8_UNORM,
+#endif
+	};
 	static const GLenum back_buffer_modes[] = { __DRI_ATTRIB_SWAP_UNDEFINED, __DRI_ATTRIB_SWAP_NONE };
 	/* depth and stencil in software for now */
 	static const uint8_t depth_bits[] = { 0, 24, 24 };
@@ -332,11 +338,15 @@ static const __DRIconfig **wc2_fill_in_modes(bool alpha)
 	__DRIconfig **configs = NULL;
 	unsigned int i;
 
-	for (i = 0; i < (alpha ? ARRAY_SIZE(formats) : 1); i++)
+	for (i = 0; i < ARRAY_SIZE(formats); i++) {
+		/* 96 planes: no destination alpha */
+		if (!alpha && _mesa_get_format_bits(formats[i], GL_ALPHA_BITS))
+			continue;
 		configs = driConcatConfigs(configs,
 			driCreateConfigs(formats[i], depth_bits, stencil_bits, ARRAY_SIZE(depth_bits),
 					 back_buffer_modes, ARRAY_SIZE(back_buffer_modes),
 					 msaa_samples, ARRAY_SIZE(msaa_samples), GL_TRUE, GL_FALSE));
+	}
 	if (!configs)
 		fprintf(stderr, "wildcat2: error creating FBConfig\n");
 	return (const __DRIconfig **)configs;
