@@ -28,6 +28,8 @@
 #include "main/texstore.h"
 #include "main/texformat.h"
 #include "main/texcompress.h"
+#include "main/format_unpack.h"
+#include "drivers/common/meta.h"
 #include "util/u_memory.h"
 #include "swrast/swrast.h"
 #include "swrast/s_context.h"
@@ -245,6 +247,55 @@ static void ody_generate_mipmap(struct gl_context *ctx, GLenum target,
 {
 	_mesa_generate_mipmap(ctx, target, tObj);
 	ody_tex_obj(tObj)->dirty = ~0u;
+}
+
+/*
+ * glCopyTex(Sub)Image: the read buffer region through its host copy (one
+ * transfer of the rows) into the image, uploaded at the next validation,
+ * instead of meta's round trip through a board render target.
+ */
+static void ody_copy_tex_sub_image(struct gl_context *ctx, GLuint dims,
+				   struct gl_texture_image *img, GLint x, GLint y, GLint z,
+				   struct gl_renderbuffer *rb, GLint sx, GLint sy, GLsizei w, GLsizei h)
+{
+	const bool depth = _mesa_get_format_base_format(rb->Format) == GL_DEPTH_COMPONENT;
+	const unsigned comps = depth ? 1 : 4;
+	float *buf;
+	GLubyte *map;
+	GLint stride, r;
+
+	ody_mark(ody_context(ctx), "copytexsubimage %dx%d", w, h);
+	if (_mesa_is_format_compressed(img->TexFormat) ||
+	    (depth != (img->_BaseFormat == GL_DEPTH_COMPONENT)) ||
+	    _mesa_get_format_base_format(rb->Format) == GL_DEPTH_STENCIL ||
+	    _mesa_get_format_base_format(rb->Format) == GL_STENCIL_INDEX) {
+		_mesa_meta_CopyTexSubImage(ctx, dims, img, x, y, z, rb, sx, sy, w, h);
+		return;
+	}
+	ody_prepare_render(ody_context(ctx));
+	buf = malloc((size_t)w * h * comps * sizeof(float));
+	if (!buf) {
+		_mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyTexSubImage");
+		return;
+	}
+	ctx->Driver.MapRenderbuffer(ctx, rb, sx, sy, w, h, GL_MAP_READ_BIT, &map, &stride, false);
+	if (!map) {
+		free(buf);
+		_mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyTexSubImage");
+		return;
+	}
+	for (r = 0; r < h; r++) {
+		if (depth)
+			_mesa_unpack_float_z_row(rb->Format, w, map + r * stride, buf + (size_t)r * w);
+		else
+			_mesa_unpack_rgba_row(rb->Format, w, map + r * stride,
+					      (GLfloat (*)[4])(buf + (size_t)r * w * 4));
+	}
+	ctx->Driver.UnmapRenderbuffer(ctx, rb);
+	ctx->Driver.TexSubImage(ctx, dims, img, x, y, z, w, h, 1,
+				depth ? GL_DEPTH_COMPONENT : GL_RGBA, GL_FLOAT, buf,
+				&ctx->DefaultPacking);
+	free(buf);
 }
 
 /* the image changed outside TexImage (render to texture readback, swrast) */
@@ -492,7 +543,8 @@ static void ody_tex_pio(struct ody_context *octx, int storage, uint32_t addr, un
 	for (x0 = 0; x0 < w; x0 += ODY_TEX_STRIP) {
 		const unsigned sw = MIN2(ODY_TEX_STRIP, w - x0);
 		const unsigned rw = ody_tex_row_words(st, sw);
-		const unsigned rows = MAX2(1, MIN2(h, ODY_TEX_PIECE_DW / rw));
+		const unsigned piece = MIN2(ODY_TEX_PIECE_DW, octx->max_dw / 2);
+		const unsigned rows = MAX2(1, MIN2(h, piece / rw));
 
 		for (y0 = 0; y0 < h; y0 += rows) {
 			const unsigned sh = MIN2(rows, h - y0);
@@ -1046,6 +1098,7 @@ void ody_init_texture_funcs(struct dd_function_table *functions)
 	functions->CompressedTexImage = ody_compressed_teximage;
 	functions->CompressedTexSubImage = ody_compressed_texsubimage;
 	functions->GenerateMipmap = ody_generate_mipmap;
+	functions->CopyTexSubImage = ody_copy_tex_sub_image;
 	functions->RenderTexture = ody_render_texture;
 	functions->FinishRenderTexture = ody_finish_render_texture;
 	functions->NewRenderbuffer = ody_new_renderbuffer;

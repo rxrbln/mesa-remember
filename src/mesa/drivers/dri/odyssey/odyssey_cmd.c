@@ -17,6 +17,7 @@
 
 #include "main/glheader.h"
 #include "main/context.h"
+#include "main/fbobject.h"
 #include "main/framebuffer.h"
 #include "main/macros.h"
 #include "swrast/swrast.h"
@@ -49,6 +50,12 @@ bool ody_cmd_init(struct ody_context *octx)
 	octx->max_dw = (octx->screen->max_submit_dw ? octx->screen->max_submit_dw
 						    : ODY_CMD_DEFAULT_MAX) - ODY_CMD_PRIM_SLACK;
 	octx->first_submit = true;
+	/* the largest single reservation: one validation (odyssey_state.c) */
+	if (octx->max_dw < ODY_CMD_MIN_DW) {
+		fprintf(stderr, "odyssey: kernel batch limit %u words below %u\n", octx->max_dw,
+			ODY_CMD_MIN_DW);
+		return false;
+	}
 	return ody_grow(&octx->cmd, &octx->cmd_size, MIN2(ODY_CMD_INITIAL, octx->max_dw)) &&
 	       ody_grow(&octx->rst, &octx->rst_size, 1024) &&
 	       ody_grow(&octx->bos, &octx->bos_size, 16);
@@ -165,6 +172,9 @@ void ody_cmd_flush(struct ody_context *octx)
 	if (drmIoctl(octx->screen->fd, DRM_IOCTL_ODYSSEY_SUBMIT, &sub)) {
 		fprintf(stderr, "odyssey: submit of %u words failed: %s\n", octx->cmd_count,
 			strerror(errno));
+		/* the board state is unknown: everything again, from the restore stream */
+		octx->hw_valid = false;
+		octx->first_submit = true;
 	} else {
 		octx->last_fence = sub.fence;
 		octx->first_submit = false;
@@ -271,6 +281,13 @@ void ody_prim_end(struct ody_context *octx)
 	octx->in_prim = false;
 }
 
+static struct ody_renderbuffer *ody_fb_ds(struct gl_framebuffer *fb, gl_buffer_index i)
+{
+	struct gl_renderbuffer *rb = fb ? fb->Attachment[i].Renderbuffer : NULL;
+
+	return rb && rb->ClassID == ODY_RB_CLASS ? ody_renderbuffer(rb) : NULL;
+}
+
 /* the clear rectangle of one pass into the selected buffers */
 static void ody_clear_pass(struct gl_context *ctx, uint32_t masks)
 {
@@ -354,6 +371,20 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 
 	ody_mark(octx, "clear 0x%x", mask);
 	ody_prepare_render(octx);
+	/* a full colour clear makes a render-to-texture board copy valid */
+	if (fb && _mesa_is_user_fbo(fb) && fb->_NumColorDrawBuffers == 1 &&
+	    fb->_ColorDrawBuffers[0] && fb->_ColorDrawBuffers[0]->ClassID == ODY_RB_CLASS &&
+	    fb->_ColorDrawBufferIndexes[0] >= 0 &&
+	    (mask & (1u << fb->_ColorDrawBufferIndexes[0]))) {
+		struct ody_renderbuffer *orb = ody_renderbuffer(fb->_ColorDrawBuffers[0]);
+
+		if (orb->rtt_image && orb->bo && !orb->board_valid && fb->_Xmin == 0 &&
+		    fb->_Ymin == 0 && fb->_Xmax == (int)fb->Width && fb->_Ymax == (int)fb->Height &&
+		    GET_COLORMASK(ctx->Color.ColorMask, 0) == 0xf) {
+			orb->board_valid = true;
+			ody_update_target(octx);
+		}
+	}
 	ody_update_fallbacks(ctx);
 	t = octx->target;
 	cmask = (ctx->Color.ColorMask & 0x1 ? 1u << 20 : 0) |
@@ -381,15 +412,19 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 			dsmask |= (ctx->Stencil.WriteMask[0] & 0xff) << 12;
 		}
 	}
-	/* other colour buffers and the software depth/stencil */
+	/* other colour buffers and the host-only depth/stencil */
 	soft = mask & ~hw;
-	if (octx->soft_depth_used)
-		soft |= mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
+	if (octx->soft_depth_used) {
+		if (!ody_rb_ds_board(octx, ody_fb_ds(fb, BUFFER_DEPTH)))
+			soft |= mask & BUFFER_BIT_DEPTH;
+		if (!ody_rb_ds_board(octx, ody_fb_ds(fb, BUFFER_STENCIL)))
+			soft |= mask & BUFFER_BIT_STENCIL;
+	}
 
 	if (hw) {
 		bool first = true;
 
-		ody_rb_sync_board(octx, t);
+		ody_sync_framebuffer(octx, fb, false);
 		for (i = 0; i < BUFFER_COUNT; i++) {
 			struct ody_renderbuffer *rb;
 
@@ -409,6 +444,10 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 			ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
 			ody_clear_pass(ctx, dsmask);
 		}
+		if (hw & BUFFER_BIT_DEPTH)
+			ody_rb_invalidate_host(ody_fb_ds(fb, BUFFER_DEPTH));
+		if (hw & BUFFER_BIT_STENCIL)
+			ody_rb_invalidate_host(ody_fb_ds(fb, BUFFER_STENCIL));
 	}
 	if (soft)
 		_swrast_Clear(ctx, soft);

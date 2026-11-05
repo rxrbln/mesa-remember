@@ -29,7 +29,6 @@
 void ody_rst_out(struct ody_context *octx, const uint32_t *w, unsigned n);
 
 /* upper bound of the words ody_validate emits besides texture uploads */
-#define ODY_VALIDATE_DW	2048
 
 /* GE program words of the untextured and the textured state (T) */
 static const uint32_t ge_prologue_plain[] = { 0x28008000, 0x6080801e, 0x60008203, 0x60808062 };
@@ -687,11 +686,15 @@ void ody_update_fallbacks(struct gl_context *ctx)
 		     octx->target && octx->target->fbo && ctx->DrawBuffer &&
 		     ((ctx->Depth.Test && ctx->DrawBuffer->Visual.depthBits) ||
 		      _mesa_stencil_is_enabled(ctx)));
-	/* the colour sum after texturing has no hardware stage */
+	/* the colour sum after texturing has no hardware stage, unlit secondary colours none */
 	ody_fallback(octx, ODY_FALLBACK_SPECULAR,
-		     ctx->Light.Enabled &&
-		     ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR &&
-		     ctx->Texture._EnabledCoordUnits);
+		     (ctx->Light.Enabled &&
+		      ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR &&
+		      ctx->Texture._EnabledCoordUnits) ||
+		     (!ctx->Light.Enabled && ctx->Fog.ColorSumEnabled));
+	/* the fog curve is of eye distance (3D 9a): no fog coordinate source */
+	ody_fallback(octx, ODY_FALLBACK_FOG,
+		     ctx->Fog.Enabled && ctx->Fog.FogCoordinateSource == GL_FOG_COORDINATE_EXT);
 }
 
 void ody_init_state_funcs(struct dd_function_table *functions)

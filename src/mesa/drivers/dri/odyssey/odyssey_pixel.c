@@ -10,8 +10,9 @@
  * software rasterizer (Bitmap, accumulation, state fallbacks) works on a
  * host copy that XFER fetches and writes back.  Transfers of the GL pixel
  * formats carry rows in GL order, bottom row first, as IRIX hands the
- * application's image to the DMA (I).  Depth and stencil are not read back
- * (stored depth word format open): swrast uses its own depth/stencil.
+ * application's image to the DMA (I).  Window depth and stencil: EyeZ24 and
+ * STENCIL8 transfers (odyssey_depth.c).  Bitmaps are polygon-stippled
+ * rectangles (texture reference 4).
  */
 #include <errno.h>
 #include <stdio.h>
@@ -26,9 +27,14 @@
 #include "main/teximage.h"
 #include "main/image.h"
 #include "main/macros.h"
+#include "main/format_utils.h"
+#include "main/glformats.h"
+#include "main/pack.h"
 #include "main/pbo.h"
+#include "main/pixeltransfer.h"
 #include "main/renderbuffer.h"
 #include "main/state.h"
+#include "main/stencil.h"
 #include "swrast/swrast.h"
 #include "swrast/s_renderbuffer.h"
 #include "drm-uapi/odyssey_drm.h"
@@ -156,26 +162,27 @@ static void ody_out_words(struct ody_context *octx, const uint32_t *w, unsigned 
 	octx->cmd_count += n;
 }
 
-#define ODY_PIX_DRAW	0x03644000	/* 0x11c16 w4 of DrawPixels (T) */
-#define ODY_PIX_COPY	0x03640000	/* of CopyPixels (T) */
-
 /*
  * The pixel path state of the DMA DrawPixels and the CopyPixels traces
  * (gl-pixels x-drawpixels-rgba-256, x-copypixels-64, T): enables without
  * dither and the polygon/line/point bits that do not apply to pixel
- * rectangles, the drawable word with w2 bit 29 clear and w3 0, identity
- * pixel transfer words.  scissor NULL: the current one.
+ * rectangles, the drawable word with w2 bit 29 (and buf_clear) clear and
+ * w3 0, identity pixel transfer words.  scissor NULL: the current one.
+ * The state, the rectangles or transfer and the end stay in one batch.
  */
-static void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t masks,
-				 uint32_t texsetup4, const uint32_t *scissor)
+void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t masks,
+			  uint32_t texsetup4, const uint32_t *scissor, uint32_t buf_clear)
 {
 	struct ody_hw *s = &octx->hw;
 	unsigned i;
 
+	ody_cmd_space(octx, ODY_PIX_STATE_DW);
 	ody_emit_sync(octx);
-	ody_cmd_space(octx, 2 + 6);
+	ody_cmd_space(octx, 2 + 3 + 6);
 	ody_out(octx, ODY_R_UNIT);
 	ody_out(octx, 0x00120000);
+	for (i = 0; i < 3; i++)
+		ody_out(octx, ODY_SEP);
 	ody_out(octx, ODY_R_PIXMODE);
 	ody_out(octx, 2);
 	for (i = 0; i < 4; i++)
@@ -191,7 +198,7 @@ static void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uin
 	ody_out(octx, ODY_R_ENABLES2);
 	ody_out(octx, s->enables2);
 	ody_emit_sync_long(octx);
-	s->buffer[2] &= ~ODY_BUF_PIXEL_PATH;
+	s->buffer[2] &= ~(ODY_BUF_PIXEL_PATH | buf_clear);
 	s->buffer[3] = 0;
 	ody_cmd_space(octx, 6);
 	ody_out(octx, ODY_PRE_BUFFER);
@@ -247,17 +254,23 @@ static void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uin
 	ody_out(octx, 0x2900812f);
 }
 
-/* end of a pixel path sequence: the drawing program and the pixel mode back (T) */
-static void ody_emit_pixel_end(struct ody_context *octx, bool unit)
+/*
+ * End of a pixel path sequence: the drawing program and the pixel mode
+ * back, in the user stream before the transfer it belongs to
+ * (x-drawpixels-rgba-256: 0x290080d6 and 0x11453 precede MMxfr, T).
+ */
+void ody_emit_pixel_end(struct ody_context *octx, bool unit)
 {
 	unsigned i;
 
-	ody_cmd_space(octx, 3 + 6);
+	ody_cmd_space(octx, 3 + 3 + 6);
 	if (unit) {
 		ody_out(octx, ODY_R_UNIT);
 		ody_out(octx, 0x00120000);
 	}
 	ody_out(octx, octx->hw.textured ? 0x290080f3 : 0x290080d6);
+	for (i = 0; i < 3; i++)
+		ody_out(octx, ODY_SEP);
 	ody_out(octx, ODY_R_PIXMODE);
 	for (i = 0; i < 5; i++)
 		ody_out(octx, 0);
@@ -265,7 +278,7 @@ static void ody_emit_pixel_end(struct ody_context *octx, bool unit)
 }
 
 /* GL enables that apply to pixel rectangles (0x10404, 3D 9) */
-static uint32_t ody_pixel_enables(uint32_t e)
+uint32_t ody_pixel_enables(uint32_t e)
 {
 	return e & ~((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 7) |
 		     (1u << 8) | (1u << 12) | (1u << 18) | (1u << 23));
@@ -282,9 +295,18 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 	uint32_t flags = ODYSSEY_XFER_FLAG_WAIT;
 	int ox, oy;
 
+	if (orb && orb->kind != ODY_RB_COLOR) {
+		ody_ds_sync_board(octx, orb);
+		return;
+	}
 	if (!orb || !orb->host_dirty || !orb->bo || !orb->stage)
 		return;
 	rb = &orb->base.Base;
+	/* the board refused this buffer's transfers: the host copy is all there is */
+	if (orb->noxfer) {
+		orb->host_dirty = false;
+		return;
+	}
 	ody_prim_end(octx);
 	if (ody_rb_ximage(orb)) {
 		ody_cmd_finish(octx);
@@ -301,13 +323,13 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 		struct ody_hw *hs = &octx->hw;
 
 		ody_cmd_select(octx, orb->bo->handle, orb->bo->handle, orb->logical);
-		ody_cmd_space(octx, 1);
+		ody_cmd_space(octx, ODY_PIX_STATE_DW);
 		hs->buffer[0] = orb->bo->board_base;
 		hs->buffer[1] = orb->bo->pitch16;
 		hs->buffer[2] = ody_buffer_mode(octx, orb);
 		hs->buffer[3] = orb->bo->board_base;
 		ody_emit_pixel_state(octx, ody_pixel_enables(0x02002200), 0x00f00000, ODY_PIX_DRAW,
-				     sc);
+				     sc, 0);
 		ody_emit_pixel_end(octx, false);
 		flags = ody_xfer_flags(orb);
 	}
@@ -325,8 +347,88 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 
 void ody_rb_invalidate_host(struct ody_renderbuffer *orb)
 {
-	if (orb)
+	if (!orb)
+		return;
+	if (orb->kind != ODY_RB_COLOR)
+		ody_ds_invalidate(orb);
+	else if (!orb->noxfer)
 		orb->host_valid = false;
+}
+
+static struct ody_renderbuffer *ody_fb_ody_rb(struct gl_framebuffer *fb, gl_buffer_index i)
+{
+	struct gl_renderbuffer *rb = fb->Attachment[i].Renderbuffer;
+
+	return rb && rb->ClassID == ODY_RB_CLASS ? ody_renderbuffer(rb) : NULL;
+}
+
+/* CPU writes of a window's colour buffers, depth and stencil to the board; invalidate: drop the copies */
+void ody_sync_framebuffer(struct ody_context *octx, struct gl_framebuffer *fb, bool invalidate)
+{
+	static const gl_buffer_index idx[] = {
+		BUFFER_FRONT_LEFT, BUFFER_BACK_LEFT, BUFFER_DEPTH, BUFFER_STENCIL,
+	};
+	unsigned i;
+
+	if (!fb)
+		return;
+	for (i = 0; i < ARRAY_SIZE(idx); i++) {
+		struct ody_renderbuffer *orb = ody_fb_ody_rb(fb, idx[i]);
+
+		if (!orb)
+			continue;
+		ody_rb_sync_board(octx, orb);
+		if (invalidate)
+			ody_rb_invalidate_host(orb);
+	}
+}
+
+/*
+ * The board drew into the target: its host copies (both logical buffers
+ * of a window with FRONT_AND_BACK octbytes) and the depth/stencil copies
+ * the state may have written are stale.
+ */
+void ody_target_drawn(struct ody_context *octx)
+{
+	struct gl_context *ctx = &octx->ctx;
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	struct ody_renderbuffer *t = octx->target;
+	unsigned i;
+
+	if (!t)
+		return;
+	t->board_dirty = true;
+	ody_rb_invalidate_host(t);
+	if (!fb || !ody_rb_window(t))
+		return;
+	for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
+		struct gl_renderbuffer *rb = fb->_ColorDrawBuffers[i];
+
+		if (rb && rb->ClassID == ODY_RB_CLASS && ody_renderbuffer(rb)->bo == t->bo) {
+			ody_renderbuffer(rb)->board_dirty = true;
+			ody_rb_invalidate_host(ody_renderbuffer(rb));
+		}
+	}
+	if (ctx->Depth.Test && ctx->Depth.Mask)
+		ody_rb_invalidate_host(ody_fb_ody_rb(fb, BUFFER_DEPTH));
+	if (_mesa_stencil_is_enabled(ctx))
+		ody_rb_invalidate_host(ody_fb_ody_rb(fb, BUFFER_STENCIL));
+}
+
+/* host storage of a colour buffer the board cannot transfer (no storage, refused transfers) */
+static bool ody_rb_soft_host(struct ody_context *octx, struct ody_renderbuffer *orb)
+{
+	struct gl_renderbuffer *rb = &orb->base.Base;
+
+	if (!orb->base.Buffer) {
+		orb->base.Buffer = calloc(1, MAX2((size_t)rb->Width * rb->Height * 4, 1));
+		orb->base.RowStride = rb->Width * 4;
+		if (!octx->warned_upload)
+			fprintf(stderr, "odyssey: %ux%u colour buffer without board transfers, "
+				"software storage\n", rb->Width, rb->Height);
+		octx->warned_upload = true;
+	}
+	return orb->base.Buffer != NULL;
 }
 
 static void ody_rb_to_soft(struct gl_context *ctx, struct ody_renderbuffer *orb);
@@ -341,23 +443,47 @@ static void ody_map_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer 
 	bool ok;
 
 	(void)flip_y;
+	if (rb->ClassID == ODY_RB_CLASS && orb->kind != ODY_RB_COLOR) {
+		ody_ds_map(ctx, orb, x, y, w, h, mode, out_map, out_stride);
+		return;
+	}
 	/* CPU writes into an FBO colour buffer: it moves to swrast storage */
 	if (ody_rb_is_board(rb) && orb->fbo && (mode & GL_MAP_WRITE_BIT))
 		ody_rb_to_soft(ctx, orb);
 	if (!ody_rb_is_board(rb)) {
+		/* window buffers without a DRI2 buffer (yet) */
+		if (rb->ClassID == ODY_RB_CLASS && !orb->fbo && !orb->soft &&
+		    !ody_rb_soft_host(octx, orb)) {
+			*out_map = NULL;
+			*out_stride = 0;
+			return;
+		}
 		_swrast_map_soft_renderbuffer(ctx, rb, x, y, w, h, mode, out_map, out_stride,
 					      flip_y);
 		return;
 	}
 	ody_rb_sync_board(octx, orb);
 	/* reads of a region (ReadPixels) fetch only that region */
-	if (mode == GL_MAP_READ_BIT && !orb->host_valid)
+	if (orb->noxfer)
+		ok = true;
+	else if (mode == GL_MAP_READ_BIT && !orb->host_valid)
 		ok = ody_rb_fetch_rows(octx, orb, x, y, w, h);
 	else
 		ok = ody_rb_fetch(octx, orb);
 	if (!ok) {
-		*out_map = NULL;
-		*out_stride = 0;
+		/* refused transfers: the host copy is the buffer from now on, not written back */
+		orb->noxfer = true;
+		orb->host_valid = true;
+	}
+	if (!orb->stage) {
+		if (!ody_rb_soft_host(octx, orb)) {
+			*out_map = NULL;
+			*out_stride = 0;
+			return;
+		}
+		*out_map = (GLubyte *)orb->base.Buffer + (GLint)y * pitch + x * 4;
+		*out_stride = pitch;
+		orb->map_mode = mode;
 		return;
 	}
 	if (ody_rb_ximage(orb)) {
@@ -376,6 +502,10 @@ static void ody_unmap_renderbuffer(struct gl_context *ctx, struct gl_renderbuffe
 {
 	struct ody_renderbuffer *orb = ody_renderbuffer(rb);
 
+	if (rb->ClassID == ODY_RB_CLASS && orb->kind != ODY_RB_COLOR) {
+		ody_ds_unmap(ctx, orb);
+		return;
+	}
 	if (!ody_rb_is_board(rb)) {
 		_swrast_unmap_soft_renderbuffer(ctx, rb);
 		return;
@@ -385,9 +515,16 @@ static void ody_unmap_renderbuffer(struct gl_context *ctx, struct gl_renderbuffe
 	orb->map_mode = 0;
 }
 
-/* first software depth/stencil use: start from the clear values */
+static bool ody_ds_soft(struct ody_context *octx, struct gl_renderbuffer *rb)
+{
+	return rb && rb->Width && rb->Height &&
+	       !(rb->ClassID == ODY_RB_CLASS && ody_rb_ds_board(octx, ody_renderbuffer(rb)));
+}
+
+/* first software depth/stencil use of host-only buffers: start from the clear values */
 static void ody_soft_ds_init(struct gl_context *ctx)
 {
+	struct ody_context *octx = ody_context(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
 	struct gl_renderbuffer *rb;
 	GLubyte *map;
@@ -397,7 +534,7 @@ static void ody_soft_ds_init(struct gl_context *ctx)
 	if (!fb)
 		return;
 	rb = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
-	if (rb && rb->Width && rb->Height) {
+	if (ody_ds_soft(octx, rb)) {
 		_swrast_map_soft_renderbuffer(ctx, rb, 0, 0, rb->Width, rb->Height, GL_MAP_WRITE_BIT,
 					      &map, &stride, false);
 		for (y = 0; map && y < rb->Height; y++) {
@@ -414,7 +551,7 @@ static void ody_soft_ds_init(struct gl_context *ctx)
 		_swrast_unmap_soft_renderbuffer(ctx, rb);
 	}
 	rb = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
-	if (rb && rb != fb->Attachment[BUFFER_DEPTH].Renderbuffer && rb->Width && rb->Height) {
+	if (rb != fb->Attachment[BUFFER_DEPTH].Renderbuffer && ody_ds_soft(octx, rb)) {
 		GLubyte *s = malloc(rb->Width);
 
 		_swrast_map_soft_renderbuffer(ctx, rb, 0, 0, rb->Width, rb->Height, GL_MAP_WRITE_BIT,
@@ -433,8 +570,18 @@ static void ody_soft_ds_init(struct gl_context *ctx)
 void ody_span_render_start(struct gl_context *ctx)
 {
 	struct ody_context *octx = ody_context(ctx);
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	unsigned i;
 
 	ody_prim_end(octx);
+	/* swrast draws into texture attachments through the image: the board copy goes */
+	for (i = 0; fb && i < fb->_NumColorDrawBuffers; i++) {
+		struct gl_renderbuffer *rb = fb->_ColorDrawBuffers[i];
+
+		if (rb && rb->ClassID == ODY_RB_CLASS && ody_renderbuffer(rb)->rtt_image &&
+		    ody_renderbuffer(rb)->bo)
+			ody_rb_to_soft(ctx, ody_renderbuffer(rb));
+	}
 	ody_cmd_flush(octx);
 	if (!octx->soft_depth_used) {
 		octx->soft_depth_used = true;
@@ -448,23 +595,78 @@ void ody_span_render_finish(struct gl_context *ctx)
 	_swrast_span_render_finish(ctx);
 }
 
-/* host layout of a GL format/type the window pixel path transfers (3D 6a, T) */
+/*
+ * Host layout the kernel transfers for a GL format/type as it is (texture
+ * reference 3.4, uAPI); 0: host conversion to 16-bit components first.
+ * Multi-byte types on this big-endian host are GL's memory order.
+ */
 static uint32_t ody_pixel_format(GLenum format, GLenum type, unsigned *bpp)
 {
-	if (type == GL_UNSIGNED_BYTE ||
-	    (UTIL_ARCH_BIG_ENDIAN && type == GL_UNSIGNED_INT_8_8_8_8 && format == GL_RGBA)) {
+	switch (type) {
+	case GL_UNSIGNED_BYTE:
 		switch (format) {
 		case GL_RGBA: *bpp = 4; return ODYSSEY_FMT_RGBA8888;
-		case GL_BGRA: *bpp = 4; return type == GL_UNSIGNED_BYTE ? ODYSSEY_FMT_BGRA8888 : 0;
-		case GL_ABGR_EXT: *bpp = 4; return type == GL_UNSIGNED_BYTE ? ODYSSEY_FMT_ABGR8888 : 0;
-		case GL_RGB: *bpp = 3; return type == GL_UNSIGNED_BYTE ? ODYSSEY_FMT_RGB888 : 0;
+		case GL_BGRA: *bpp = 4; return ODYSSEY_FMT_BGRA8888;
+		case GL_ABGR_EXT: *bpp = 4; return ODYSSEY_FMT_ABGR8888;
+		case GL_RGB: *bpp = 3; return ODYSSEY_FMT_RGB888;
 		case GL_LUMINANCE: *bpp = 1; return ODYSSEY_FMT_L8;
 		case GL_LUMINANCE_ALPHA: *bpp = 2; return ODYSSEY_FMT_LA88;
 		case GL_ALPHA: *bpp = 1; return ODYSSEY_FMT_A8;
-		default: break;
+		case GL_RED: *bpp = 1; return ODYSSEY_FMT_R8;
+		case GL_GREEN: *bpp = 1; return ODYSSEY_FMT_G8;
+		case GL_BLUE: *bpp = 1; return ODYSSEY_FMT_B8;
+		default: return 0;
 		}
+	case GL_UNSIGNED_INT_8_8_8_8:
+		if (!UTIL_ARCH_BIG_ENDIAN)
+			return 0;
+		*bpp = 4;
+		switch (format) {
+		case GL_RGBA: return ODYSSEY_FMT_RGBA8888;
+		case GL_BGRA: return ODYSSEY_FMT_BGRA8888;
+		case GL_ABGR_EXT: return ODYSSEY_FMT_ABGR8888;
+		default: return 0;
+		}
+	case GL_UNSIGNED_SHORT_4_4_4_4:
+		*bpp = 2;
+		switch (format) {
+		case GL_RGBA: return ODYSSEY_FMT_RGBA4444;
+		case GL_BGRA: return ODYSSEY_FMT_BGRA4444;
+		case GL_ABGR_EXT: return ODYSSEY_FMT_ABGR4444;
+		default: return 0;
+		}
+	case GL_UNSIGNED_SHORT_5_5_5_1:
+		*bpp = 2;
+		switch (format) {
+		case GL_RGBA: return ODYSSEY_FMT_RGBA5551;
+		case GL_BGRA: return ODYSSEY_FMT_BGRA5551;
+		default: return 0;
+		}
+	case GL_UNSIGNED_BYTE_3_3_2:
+		*bpp = 1;
+		return format == GL_RGB ? ODYSSEY_FMT_RGB332 : 0;
+	case GL_UNSIGNED_INT_10_10_10_2:
+		*bpp = 4;
+		switch (format) {
+		case GL_RGBA: return ODYSSEY_FMT_RGBA1010102;
+		case GL_BGRA: return ODYSSEY_FMT_BGRA1010102;
+		default: return 0;
+		}
+	case GL_UNSIGNED_SHORT:
+		switch (format) {
+		case GL_RGBA: *bpp = 8; return ODYSSEY_FMT_RGBA16;
+		case GL_RGB: *bpp = 6; return ODYSSEY_FMT_RGB16;
+		default: return 0;
+		}
+	case GL_UNSIGNED_INT:
+		switch (format) {
+		case GL_RGBA: *bpp = 16; return ODYSSEY_FMT_RGBA32;
+		case GL_RGB: *bpp = 12; return ODYSSEY_FMT_RGB32;
+		default: return 0;
+		}
+	default:
+		return 0;
 	}
-	return 0;
 }
 
 /* fragment state the pixel rectangle path takes from the board's words */
@@ -476,14 +678,99 @@ static bool ody_pixel_rect_ok(struct gl_context *ctx)
 	/* pixel path words traced for the 32 byte main layer */
 	return t && ody_rb_window(t) && !octx->fallback && octx->screen->main_depth == 32 &&
 	       ctx->Pixel.ZoomX == 1.0f && ctx->Pixel.ZoomY == 1.0f &&
-	       !ctx->_ImageTransferState && !ctx->Texture._EnabledCoordUnits &&
-	       !ctx->Fog.Enabled && ctx->Current.RasterPosValid;
+	       !ctx->Texture._EnabledCoordUnits && !ctx->Fog.Enabled &&
+	       ctx->Current.RasterPosValid;
+}
+
+/*
+ * The image as host rows the kernel takes: in place (one block, row gap
+ * as host pitch) for the layouts of ody_pixel_format without transfer
+ * operations, else converted by Mesa's unpack (transfer operations, colour
+ * index, byte swapping) to 16-bit components as libGLcore does (3.4).
+ */
+static struct ody_bo *ody_draw_pixels_stage(struct gl_context *ctx, GLsizei w, GLsizei h,
+					    GLenum format, GLenum type,
+					    const struct gl_pixelstore_attrib *unpack,
+					    const GLvoid *pixels, uint32_t *fmt, uint32_t *pitch,
+					    uint32_t *flags)
+{
+	struct ody_context *octx = ody_context(ctx);
+	GLbitfield ops = ctx->_ImageTransferState | IMAGE_CLAMP_BIT;
+	unsigned bpp = 0;
+	struct ody_bo *stage;
+	void *temp = NULL;
+	GLint row, stride, i;
+	float *rgba;
+
+	*fmt = ody_pixel_format(format, type, &bpp);
+	if (*fmt && !ctx->_ImageTransferState) {
+		stride = _mesa_image_row_stride(unpack, w, format, type);
+		if (stride < 0 || (uint32_t)stride < w * bpp)
+			return NULL;
+		stage = ody_scratch(octx, (uint64_t)stride * (h - 1) + w * bpp);
+		if (!stage)
+			return NULL;
+		memcpy(stage->map, _mesa_image_address2d(unpack, pixels, w, h, format, type, 0, 0),
+		       (size_t)stride * (h - 1) + w * bpp);
+		*pitch = stride;
+		/* the board swaps (host layout bit 10, 3.5) */
+		if (unpack->SwapBytes && _mesa_sizeof_packed_type(type) > 1)
+			*flags |= ODYSSEY_XFER_FLAG_SWAP_BYTES;
+		return stage;
+	}
+	if (format == GL_COLOR_INDEX) {
+		temp = _mesa_unpack_color_index_to_rgba_ubyte(ctx, 2, pixels, format, type, w, h, 1,
+							      unpack, ctx->_ImageTransferState);
+		if (!temp)
+			return NULL;
+		stage = ody_scratch(octx, (uint64_t)w * h * 4);
+		if (stage)
+			memcpy(stage->map, temp, (size_t)w * h * 4);
+		free(temp);
+		*fmt = ODYSSEY_FMT_RGBA8888;
+		*pitch = w * 4;
+		return stage;
+	}
+	if (unpack->SwapBytes && (_mesa_sizeof_packed_type(type) == 2 ||
+				  _mesa_sizeof_packed_type(type) == 4)) {
+		temp = malloc(_mesa_image_image_stride(unpack, w, h, format, type));
+		if (!temp)
+			return NULL;
+		_mesa_swap_bytes_2d_image(format, type, unpack, w, h, temp, pixels);
+		pixels = temp;
+	}
+	stage = ody_scratch(octx, (uint64_t)w * h * 8);
+	rgba = malloc((size_t)w * 4 * sizeof(float));
+	if (!stage || !rgba) {
+		free(rgba);
+		free(temp);
+		return NULL;
+	}
+	stride = _mesa_image_row_stride(unpack, w, format, type);
+	for (row = 0; row < h; row++) {
+		uint16_t *out = (uint16_t *)((GLubyte *)stage->map + (size_t)row * w * 8);
+
+		_mesa_format_convert(rgba, RGBA32_FLOAT, w * 4 * sizeof(float),
+				     (void *)_mesa_image_address2d(unpack, pixels, w, h, format, type,
+								   row, 0),
+				     _mesa_format_from_format_and_type(format, type), stride, w, 1,
+				     NULL);
+		_mesa_apply_rgba_transfer_ops(ctx, ops, w, (GLfloat (*)[4])rgba);
+		for (i = 0; i < 4 * w; i++)
+			out[i] = (uint16_t)(CLAMP(rgba[i], 0.0f, 1.0f) * 65535.0f + 0.5f);
+	}
+	free(rgba);
+	free(temp);
+	*fmt = ODYSSEY_FMT_RGBA16;
+	*pitch = w * 8;
+	return stage;
 }
 
 /*
  * DrawPixels into a window: the pixel path state, then the DMA of the
  * traced DrawPixels descriptors (kernel, ODYSSEY_XFER_FLAG_FRONT for the
- * logical front; gl-drawbuffer and gl-drawbuffer-single, T).
+ * logical front; gl-drawbuffer and gl-drawbuffer-single, T).  Depth and
+ * stencil images go as EyeZ24 / index words (odyssey_depth.c).
  */
 static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h,
 			    GLenum format, GLenum type, const struct gl_pixelstore_attrib *unpack,
@@ -496,8 +783,7 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	struct ody_bo *stage;
 	const GLint x0 = x, y0 = y;
 	const GLsizei w0 = w, h0 = h;
-	unsigned bpp = 0, row;
-	uint32_t fmt, flags;
+	uint32_t fmt, pitch, flags;
 	int ox, oy, k;
 
 	ody_mark(octx, "drawpixels %dx%d 0x%x 0x%x", w, h, format, type);
@@ -505,9 +791,14 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	if (ctx->NewState)
 		_mesa_update_state(ctx);
 	ody_update_fallbacks(ctx);
-	fmt = ody_pixel_format(format, type, &bpp);
-	if (!ody_pixel_rect_ok(ctx) || !fmt || unpack->SwapBytes || unpack->LsbFirst ||
-	    unpack->BufferObj) {
+	if (format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX) {
+		if (!ody_draw_pixels_ds(ctx, x, y, w, h, format, type, unpack, pixels))
+			_swrast_DrawPixels(ctx, x, y, w, h, format, type, unpack, pixels);
+		return;
+	}
+	if (!ody_pixel_rect_ok(ctx) ||
+	    (!_mesa_is_color_format(format) && format != GL_COLOR_INDEX) ||
+	    _mesa_is_enum_format_integer(format)) {
 		_swrast_DrawPixels(ctx, x, y, w, h, format, type, unpack, pixels);
 		return;
 	}
@@ -515,36 +806,51 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	if (!octx->draw_buffers ||
 	    !_mesa_clip_drawpixels(ctx, &x, &y, &w, &h, &clip))
 		return;
-	stage = ody_scratch(octx, (uint64_t)w * h * bpp);
+	src = _mesa_map_pbo_source(ctx, &clip, pixels);
+	if (!src)
+		return;
+	flags = ODYSSEY_XFER_FLAG_WAIT |
+		(octx->draw_buffers & ODYSSEY_BUF_FRONT_LEFT ? ODYSSEY_XFER_FLAG_FRONT : 0);
+	stage = ody_draw_pixels_stage(ctx, w, h, format, type, &clip, src, &fmt, &pitch, &flags);
+	_mesa_unmap_pbo_source(ctx, &clip);
 	if (!stage) {
-		_mesa_error(ctx, GL_OUT_OF_MEMORY, "glDrawPixels");
+		_swrast_DrawPixels(ctx, x0, y0, w0, h0, format, type, unpack, pixels);
 		return;
 	}
-	/* GL row order: the bottom row first */
-	for (row = 0; row < (unsigned)h; row++) {
-		src = _mesa_image_address2d(&clip, pixels, w, h, format, type, row, 0);
-		memcpy((GLubyte *)stage->map + row * w * bpp, src, w * bpp);
-	}
 
-	ody_rb_sync_board(octx, t);
+	ody_sync_framebuffer(octx, ctx->DrawBuffer, false);
 	ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
 	ody_validate(ctx);
 	ody_emit_pixel_state(octx, ody_pixel_enables(octx->hw.enables), octx->hw.masks,
-			     ODY_PIX_DRAW, NULL);
+			     ODY_PIX_DRAW, NULL, 0);
 	ody_emit_pixel_end(octx, false);
 	ody_window_origin(octx, t, &ox, &oy);
-	flags = ODYSSEY_XFER_FLAG_WAIT |
-		(octx->draw_buffers & ODYSSEY_BUF_FRONT_LEFT ? ODYSSEY_XFER_FLAG_FRONT : 0);
 	ody_cmd_finish(octx);
-	k = ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, fmt, t->bo->handle, stage, 0, w * bpp,
+	k = ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, fmt, t->bo->handle, stage, 0, pitch,
 		     x + ox, t->base.Base.Height - y - h + oy, w, h, flags, NULL);
-	t->board_dirty = true;
-	ody_rb_invalidate_host(t);
+	ody_target_drawn(octx);
 	/* descriptors the kernel has no trace for: the software path */
 	if (k == -EINVAL)
 		_swrast_DrawPixels(ctx, x0, y0, w0, h0, format, type, unpack, pixels);
 	else if (k)
 		fprintf(stderr, "odyssey: DrawPixels transfer failed: %d\n", k);
+}
+
+#define ODY_COPY_TILE_DW	(8 + 2 + 11 + 3 + 9 + 1 + 4)
+
+/* raster transform blocks zero and the pixel path state of CopyPixels (x-copypixels-64, T) */
+static void ody_copy_state(struct ody_context *octx, uint32_t enables, uint32_t masks,
+			   const uint32_t sc[2])
+{
+	unsigned i, j;
+
+	ody_cmd_space(octx, 4 * 17 + ODY_PIX_STATE_DW + ODY_COPY_TILE_DW);
+	for (i = 0; i < 4; i++) {
+		ody_out(octx, ODY_R_RASTER_XF(i));
+		for (j = 0; j < 16; j++)
+			ody_out(octx, 0);
+	}
+	ody_emit_pixel_state(octx, enables, masks, ODY_PIX_COPY, sc, 0);
 }
 
 /*
@@ -561,7 +867,7 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	struct gl_framebuffer *dfb = ctx->DrawBuffer, *rfb = ctx->ReadBuffer;
 	struct ody_renderbuffer *t, *r;
 	int sx, sy, dx, dy, ox, oy, rox, roy, sw, dh, rh, tx, ty, tw, th, k;
-	uint32_t sc[2], w7, w2, w4, spitch, dpitch;
+	uint32_t sc[2], w7, w2, w4, spitch, dpitch, enables, masks;
 	bool rtl = false, btt = false;
 	unsigned i;
 
@@ -591,7 +897,7 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	if (w <= 0 || h <= 0)
 		return;
 
-	ody_rb_sync_board(octx, t);
+	ody_sync_framebuffer(octx, dfb, false);
 	ody_rb_sync_board(octx, r);
 	ody_window_origin(octx, t, &ox, &oy);
 	ody_window_origin(octx, r, &rox, &roy);
@@ -620,16 +926,9 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 
 	ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
 	ody_validate(ctx);
-	for (i = 0; i < 4; i++) {
-		unsigned j;
-
-		ody_cmd_space(octx, 17);
-		ody_out(octx, ODY_R_RASTER_XF(i));
-		for (j = 0; j < 16; j++)
-			ody_out(octx, 0);
-	}
-	ody_emit_pixel_state(octx, ody_pixel_enables(octx->hw.enables), octx->hw.masks,
-			     ODY_PIX_COPY, sc);
+	enables = ody_pixel_enables(octx->hw.enables);
+	masks = octx->hw.masks;
+	ody_copy_state(octx, enables, masks, sc);
 	sw = (w + ODY_COPY_TILE - 1) / ODY_COPY_TILE;
 	for (ty = 0; ty < (h + ODY_COPY_TILE - 1) / ODY_COPY_TILE; ty++) {
 		const int row = btt ? (h - 1) / ODY_COPY_TILE - ty : ty;
@@ -640,7 +939,13 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 
 			tw = MIN2(ODY_COPY_TILE, w - x0);
 			th = MIN2(ODY_COPY_TILE, h - y0);
-			ody_cmd_space(octx, 8 + 2 + 11 + 3 + 9 + 1 + 4);
+			/* a new batch starts with the pixel path state again */
+			if (!ody_cmd_fits(octx, ODY_COPY_TILE_DW + 16)) {
+				ody_emit_pixel_end(octx, true);
+				ody_cmd_flush(octx);
+				ody_copy_state(octx, enables, masks, sc);
+			}
+			ody_cmd_space(octx, ODY_COPY_TILE_DW);
 			ody_out(octx, ODY_R_UNIT);
 			ody_out(octx, 0x00120000);
 			ody_out(octx, ODY_R_PIXMODE);
@@ -673,8 +978,7 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 		}
 	}
 	ody_emit_pixel_end(octx, true);
-	t->board_dirty = true;
-	ody_rb_invalidate_host(t);
+	ody_target_drawn(octx);
 }
 
 void ody_init_pixel_funcs(struct dd_function_table *functions)
@@ -685,11 +989,26 @@ void ody_init_pixel_funcs(struct dd_function_table *functions)
 	functions->UnmapRenderbuffer = ody_unmap_renderbuffer;
 }
 
+/* the buffer goes: no target, no restore stream naming its address */
+void ody_rb_detach(struct ody_context *octx, struct ody_renderbuffer *orb)
+{
+	if (octx->target == orb) {
+		ody_prim_end(octx);
+		octx->target = NULL;
+	}
+	if (orb->bo && octx->hw.buffer[0] == orb->bo->board_base) {
+		memset(octx->hw.buffer, 0, sizeof(octx->hw.buffer));
+		octx->hw_valid = false;
+	}
+}
+
 static void ody_rb_release_board(struct gl_context *ctx, struct ody_renderbuffer *orb)
 {
 	/* the current batch names the object by handle */
-	if (orb->bo && ctx)
+	if (orb->bo && ctx) {
+		ody_rb_detach(ody_context(ctx), orb);
 		ody_cmd_flush(ody_context(ctx));
+	}
 	ody_bo_reference(&orb->stage, NULL);
 	ody_bo_reference(&orb->bo, NULL);
 	orb->host_valid = orb->host_dirty = false;
@@ -699,6 +1018,8 @@ static void ody_delete_renderbuffer(struct gl_context *ctx, struct gl_renderbuff
 {
 	struct ody_renderbuffer *orb = ody_renderbuffer(rb);
 
+	if (ctx)
+		ody_rb_detach(ody_context(ctx), orb);
 	ody_rb_release_board(ctx, orb);
 	free(orb->base.Buffer);
 	orb->base.Buffer = NULL;
@@ -751,6 +1072,7 @@ static GLboolean ody_rb_storage(struct gl_context *ctx, struct gl_renderbuffer *
 	free(orb->base.Buffer);
 	orb->base.Buffer = NULL;
 	orb->fbo = false;
+	orb->soft = false;
 	if (fmt != MESA_FORMAT_NONE && ody_rb_alloc_board(ctx, orb, width, height)) {
 		rb->Format = fmt;
 		rb->_BaseFormat = base;
@@ -836,6 +1158,7 @@ static void ody_rb_to_soft(struct gl_context *ctx, struct ody_renderbuffer *orb)
 	free(orb->base.Buffer);
 	orb->base.Buffer = buf;
 	orb->base.RowStride = pitch;
+	orb->soft = true;
 }
 
 /* glFramebufferTexture: RGB/RGBA 2D levels render into a pbuffer layout object */
@@ -856,6 +1179,10 @@ void ody_render_texture(struct gl_context *ctx, struct gl_framebuffer *fb,
 	if (img && fmt != MESA_FORMAT_NONE && img->TexFormat == ODY_FORMAT_RGBA &&
 	    att->Texture->Target == GL_TEXTURE_2D && !att->Zoffset && img->Border == 0 &&
 	    ody_rb_alloc_board(ctx, orb, img->Width, img->Height)) {
+		/* swrast's wrapper Delete from an earlier software attachment */
+		rb->Delete = ody_delete_renderbuffer;
+		/* the board copy is not the image: valid after a full clear (ody_clear) */
+		orb->board_valid = false;
 		rb->Format = fmt;
 		rb->_BaseFormat = img->_BaseFormat;
 		rb->InternalFormat = img->InternalFormat;
@@ -888,10 +1215,15 @@ void ody_finish_render_texture(struct gl_context *ctx, struct gl_renderbuffer *r
 static GLboolean ody_alloc_window_storage(struct gl_context *ctx, struct gl_renderbuffer *rb,
 					  GLenum internalFormat, GLuint width, GLuint height)
 {
+	struct ody_renderbuffer *orb = ody_renderbuffer(rb);
+
 	(void)ctx;
 	(void)internalFormat;
-	if (rb->Width != width || rb->Height != height)
-		ody_renderbuffer(rb)->host_valid = false;
+	if (rb->Width != width || rb->Height != height) {
+		orb->host_valid = false;
+		free(orb->base.Buffer);
+		orb->base.Buffer = NULL;
+	}
 	rb->Width = width;
 	rb->Height = height;
 	return GL_TRUE;

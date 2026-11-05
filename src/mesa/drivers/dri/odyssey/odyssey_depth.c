@@ -1,0 +1,496 @@
+// SPDX-License-Identifier: MIT
+/*
+ * SGI VPro (Odyssey) window depth and stencil
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * Depth and stencil of a GL window live in its main pixel on the board
+ * (memory reference 2b.4).  The depth word is EyeZ24, a floating-point
+ * linear eye distance (texture reference 3.1, T + S): swrast fallbacks,
+ * ReadPixels and DrawPixels see window z converted with libGLcore's
+ * routines for the current projection.  Stencil reads are one byte per
+ * pixel, stencil writes index << 16 words with 0x11017 w2 bit 22 clear
+ * (3.2, T).  Host copies are fetched on demand and only the rectangle of
+ * changed pixels goes back; unchanged depth words return bit-identical.
+ * Windows whose pixel path has no traced descriptors keep host buffers.
+ */
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "main/glheader.h"
+#include "main/context.h"
+#include "main/format_pack.h"
+#include "main/format_unpack.h"
+#include "main/image.h"
+#include "main/macros.h"
+#include "main/pack.h"
+#include "main/pbo.h"
+#include "main/renderbuffer.h"
+#include "swrast/swrast.h"
+#include "drm-uapi/odyssey_drm.h"
+
+#include "odyssey_context.h"
+
+static inline float ody_uif(uint32_t u)
+{
+	union { uint32_t u; float f; } v = { .u = u };
+
+	return v.f;
+}
+
+/*
+ * __glOdySpanEyeZ24ToWindowZ (S): bits 23..18 exponent (bias 31), 17..0
+ * mantissa widened by its top 5 bits; eye z from the linear value, window z
+ * through the projection, single precision (model bit-identical, 3.1).
+ */
+float ody_eyez24_window_z(const struct ody_xform *xf, uint32_t w)
+{
+	const uint32_t e = (w >> 18) & 0x3f, m = w & 0x3ffff;
+	const double v = ody_uif((e + 0x60) << 23 | (((m << 5) | (m >> 13)) & 0x7fffff));
+	const double ze = v * (1.0 / (ODY_DEPTH_SCALE / (xf->n - xf->f))) - xf->n;
+	const double q = xf->B * ze + xf->D;
+	float z;
+
+	if (q == 0.0)
+		return 1.0f;
+	z = (float)((0.5 * xf->A * ze + 0.5 * xf->C) / q + 0.5);
+	if (!(z >= 0.0f))
+		return 0.0f;
+	return MIN2(z, 1.0f);
+}
+
+/* WindowZToEyeZ24: K · normalized eye distance as float, exponent − 96 and mantissa >> 5 (T) */
+uint32_t ody_eyez24_word(const struct ody_xform *xf, float wz)
+{
+	const float v = (float)((double)ody_window_to_norm_eye_z(xf, wz) * ODY_DEPTH_SCALE);
+	const uint32_t u = ody_fui(v), e = (u >> 23) & 0xff;
+
+	if (e < 0x60)
+		return 0;
+	return MIN2(e - 0x60, 0x3fu) << 18 | (u & 0x7fffff) >> 5;
+}
+
+static unsigned ody_ds_cpp(const struct ody_renderbuffer *orb)
+{
+	return orb->kind == ODY_RB_DEPTH ? 4 : 1;
+}
+
+/* the transfer runs on the window's EyeZ24 / STENCIL8 descriptors (3.3) */
+bool ody_rb_ds_board(const struct ody_context *octx, const struct ody_renderbuffer *orb)
+{
+	return orb && orb->kind != ODY_RB_COLOR && ody_rb_window(orb) &&
+	       octx->screen->main_depth == 32 && octx->screen->ucode &&
+	       !(octx->fallback & ODY_FALLBACK_DISABLE);
+}
+
+/* the front bit of depth/stencil descriptors follows the drawn buffer (3.3) */
+static uint32_t ody_ds_flags(const struct ody_context *octx, const struct ody_renderbuffer *orb)
+{
+	return ODYSSEY_XFER_FLAG_WAIT |
+	       (!orb->double_buffered || octx->draw_buffers == ODYSSEY_BUF_FRONT_LEFT ?
+		ODYSSEY_XFER_FLAG_FRONT : 0);
+}
+
+static bool ody_zkey_equal(const struct ody_xform *a, const struct ody_xform *b)
+{
+	return a->A == b->A && a->B == b->B && a->C == b->C && a->D == b->D && a->n == b->n &&
+	       a->f == b->f;
+}
+
+/* host storage of the buffer: values in rb->Format, rows bottom first */
+static bool ody_ds_host(struct ody_renderbuffer *orb)
+{
+	struct gl_renderbuffer *rb = &orb->base.Base;
+	const size_t size = (size_t)rb->Width * rb->Height * ody_ds_cpp(orb);
+
+	if (!orb->base.Buffer) {
+		orb->base.Buffer = calloc(1, MAX2(size, 1));
+		orb->base.RowStride = rb->Width * ody_ds_cpp(orb);
+		free(orb->orig);
+		orb->orig = NULL;
+	}
+	return orb->base.Buffer != NULL;
+}
+
+/* rows y0..y0+h-1 (GL) from the board, converted into the host copy */
+static bool ody_ds_fetch_rows(struct ody_context *octx, struct ody_renderbuffer *orb, GLuint y0,
+			      GLuint h)
+{
+	struct gl_renderbuffer *rb = &orb->base.Base;
+	const unsigned cpp = ody_ds_cpp(orb), pitch = rb->Width * cpp;
+	const uint64_t size = (uint64_t)pitch * rb->Height;
+	GLubyte *buf;
+	GLuint y, i;
+
+	if (!ody_ds_host(orb))
+		return false;
+	if (!orb->orig)
+		orb->orig = malloc(MAX2(size, 1));
+	if (!orb->stage || orb->stage->size < size) {
+		ody_bo_reference(&orb->stage, NULL);
+		orb->stage = ody_bo_create_system(octx->screen->fd, size);
+		if (orb->stage && !ody_bo_map(orb->stage))
+			ody_bo_reference(&orb->stage, NULL);
+	}
+	if (!orb->orig || !orb->stage)
+		return false;
+	if (!h || !rb->Width)
+		return true;
+	ody_prim_end(octx);
+	ody_cmd_finish(octx);
+	if (ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_HOST,
+		     orb->kind == ODY_RB_DEPTH ? ODYSSEY_FMT_DEPTH : ODYSSEY_FMT_STENCIL8,
+		     orb->bo->handle, orb->stage, (uint64_t)y0 * pitch, pitch, 0,
+		     rb->Height - y0 - h, rb->Width, h, ody_ds_flags(octx, orb), NULL)) {
+		if (!octx->warned_upload)
+			fprintf(stderr, "odyssey: %s readback failed\n",
+				orb->kind == ODY_RB_DEPTH ? "depth" : "stencil");
+		octx->warned_upload = true;
+		return false;
+	}
+	buf = orb->base.Buffer;
+	if (orb->kind == ODY_RB_DEPTH) {
+		float *z = malloc(rb->Width * sizeof(float));
+
+		if (!z)
+			return false;
+		ody_xform_update(&octx->ctx, &octx->xf);
+		for (y = y0; y < y0 + h; y++) {
+			const uint32_t *w = (const uint32_t *)((GLubyte *)orb->stage->map +
+							       (size_t)y * pitch);
+
+			for (i = 0; i < rb->Width; i++)
+				z[i] = ody_eyez24_window_z(&octx->xf, w[i]);
+			_mesa_pack_float_z_row(rb->Format, rb->Width, z, buf + (size_t)y * pitch);
+		}
+		free(z);
+		orb->zkey = octx->xf;
+		orb->zkey_set = true;
+	} else {
+		memcpy(buf + (size_t)y0 * pitch, (GLubyte *)orb->stage->map + (size_t)y0 * pitch,
+		       (size_t)h * pitch);
+	}
+	memcpy((GLubyte *)orb->orig + (size_t)y0 * pitch, buf + (size_t)y0 * pitch,
+	       (size_t)h * pitch);
+	return true;
+}
+
+/* the rectangle of pixels the CPU changed since the fetch, false: none */
+static bool ody_ds_changed(const struct ody_renderbuffer *orb, GLuint *bx, GLuint *by,
+			   GLuint *bw, GLuint *bh)
+{
+	const struct gl_renderbuffer *rb = &orb->base.Base;
+	const unsigned cpp = ody_ds_cpp(orb), pitch = rb->Width * cpp;
+	const GLubyte *a = orb->base.Buffer, *b = orb->orig;
+	GLuint x0 = rb->Width, x1 = 0, y0 = rb->Height, y1 = 0, x, y;
+
+	for (y = 0; y < rb->Height; y++) {
+		const GLubyte *ra = a + (size_t)y * pitch, *rb_ = b + (size_t)y * pitch;
+
+		if (!memcmp(ra, rb_, pitch))
+			continue;
+		y0 = MIN2(y0, y);
+		y1 = y;
+		for (x = 0; x < x0 && memcmp(ra + x * cpp, rb_ + x * cpp, cpp) == 0; x++)
+			;
+		x0 = MIN2(x0, x);
+		for (x = rb->Width; x > x1 + 1 && memcmp(ra + (x - 1) * cpp, rb_ + (x - 1) * cpp,
+							   cpp) == 0; x--)
+			;
+		x1 = MAX2(x1, x - 1);
+	}
+	if (y0 > y1 || x0 > x1)
+		return false;
+	*bx = x0;
+	*by = y0;
+	*bw = x1 - x0 + 1;
+	*bh = y1 - y0 + 1;
+	return true;
+}
+
+/*
+ * Pixel path state of depth/stencil draws: no fragment test, the write
+ * mask of the one buffer, the window word with bit 29 clear (and bit 22
+ * for stencil) as the DrawPixels traces (3.1, 3.2).
+ */
+static void ody_ds_draw_state(struct ody_context *octx, struct ody_renderbuffer *orb,
+			      uint32_t enables, uint32_t masks)
+{
+	struct gl_renderbuffer *rb = &orb->base.Base;
+	const uint32_t sc[2] = { ody_scissor_word(0, rb->Width - 1),
+				 ody_scissor_word(0, rb->Height - 1) };
+	struct ody_hw *hs = &octx->hw;
+
+	ody_cmd_select(octx, orb->bo->handle, orb->bo->handle,
+		       ody_ds_flags(octx, orb) & ODYSSEY_XFER_FLAG_FRONT ? ODYSSEY_BUF_FRONT_LEFT
+									  : ODYSSEY_BUF_BACK_LEFT);
+	ody_cmd_space(octx, ODY_PIX_STATE_DW);
+	hs->buffer[0] = orb->bo->board_base;
+	hs->buffer[1] = orb->bo->pitch16;
+	hs->buffer[2] = ody_buffer_mode(octx, orb);
+	hs->buffer[3] = orb->bo->board_base;
+	ody_emit_pixel_state(octx, enables, masks, ODY_PIX_DRAW, sc,
+			     orb->kind == ODY_RB_STENCIL ? 1u << 22 : 0);
+	ody_emit_pixel_end(octx, false);
+}
+
+static int ody_ds_draw_words(struct ody_context *octx, struct ody_renderbuffer *orb,
+			     struct ody_bo *words, uint32_t pitch, GLuint x, GLuint y, GLuint w,
+			     GLuint h)
+{
+	ody_cmd_finish(octx);
+	return ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD,
+			orb->kind == ODY_RB_DEPTH ? ODYSSEY_FMT_DEPTH : ODYSSEY_FMT_STENCIL8,
+			orb->bo->handle, words, 0, pitch, x, orb->base.Base.Height - y - h, w, h,
+			ody_ds_flags(octx, orb), NULL);
+}
+
+/* CPU changes of the host copy to the board */
+void ody_ds_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
+{
+	struct gl_renderbuffer *rb = &orb->base.Base;
+	const unsigned cpp = ody_ds_cpp(orb), pitch = rb->Width * cpp;
+	GLuint bx, by, bw, bh, x, y;
+	struct ody_bo *words;
+	float *z = NULL;
+
+	if (!orb->host_dirty || !ody_rb_ds_board(octx, orb) || !orb->orig || !orb->stage)
+		return;
+	orb->host_dirty = false;
+	if (!ody_ds_changed(orb, &bx, &by, &bw, &bh))
+		return;
+	words = ody_bo_create_system(octx->screen->fd, (uint64_t)bw * bh * 4);
+	if (!words || !ody_bo_map(words) ||
+	    (orb->kind == ODY_RB_DEPTH && !(z = malloc(bw * sizeof(float))))) {
+		ody_bo_reference(&words, NULL);
+		fprintf(stderr, "odyssey: no memory for the depth/stencil write-back\n");
+		return;
+	}
+	for (y = 0; y < bh; y++) {
+		const size_t off = (size_t)(by + y) * pitch + bx * cpp;
+		const GLubyte *cur = (const GLubyte *)orb->base.Buffer + off;
+		const GLubyte *old = (const GLubyte *)orb->orig + off;
+		uint32_t *raw = (uint32_t *)((GLubyte *)orb->stage->map + off);
+		uint32_t *out = (uint32_t *)((GLubyte *)words->map + (size_t)y * bw * 4);
+
+		if (orb->kind == ODY_RB_DEPTH) {
+			_mesa_unpack_float_z_row(rb->Format, bw, cur, z);
+			for (x = 0; x < bw; x++) {
+				if (memcmp(cur + 4 * x, old + 4 * x, 4))
+					raw[x] = ody_eyez24_word(&orb->zkey, z[x]);
+				out[x] = raw[x] & 0x00ffffff;
+			}
+		} else {
+			for (x = 0; x < bw; x++)
+				out[x] = (uint32_t)cur[x] << 16;
+		}
+		memcpy((GLubyte *)orb->orig + off, cur, bw * cpp);
+	}
+	free(z);
+	ody_prim_end(octx);
+	ody_ds_draw_state(octx, orb, ody_pixel_enables(0x02002200),
+			  orb->kind == ODY_RB_DEPTH ? 1u << 24 : 0xffu << 12);
+	if (ody_ds_draw_words(octx, orb, words, bw * 4, bx, by, bw, bh) && !octx->warned_upload) {
+		fprintf(stderr, "odyssey: software depth/stencil not written back to the board\n");
+		octx->warned_upload = true;
+	}
+	ody_bo_reference(&words, NULL);
+}
+
+void ody_ds_invalidate(struct ody_renderbuffer *orb)
+{
+	if (orb && !orb->host_dirty)
+		orb->host_valid = false;
+}
+
+void ody_ds_map(struct gl_context *ctx, struct ody_renderbuffer *orb, GLuint x, GLuint y,
+		GLuint w, GLuint h, GLbitfield mode, GLubyte **out_map, GLint *out_stride)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct gl_renderbuffer *rb = &orb->base.Base;
+	const unsigned cpp = ody_ds_cpp(orb);
+
+	(void)w;
+	if (ody_rb_ds_board(octx, orb)) {
+		/* values converted with another projection go back first (3.1) */
+		if (orb->kind == ODY_RB_DEPTH && orb->host_valid) {
+			ody_xform_update(ctx, &octx->xf);
+			if (!orb->zkey_set || !ody_zkey_equal(&orb->zkey, &octx->xf)) {
+				ody_ds_sync_board(octx, orb);
+				orb->host_valid = false;
+			}
+		}
+		if (!orb->host_valid) {
+			if (mode == GL_MAP_READ_BIT) {
+				ody_ds_fetch_rows(octx, orb, y, h);
+			} else if (ody_ds_fetch_rows(octx, orb, 0, rb->Height)) {
+				orb->host_valid = true;
+			}
+		}
+	}
+	/* the host copy also when the board refuses: software depth then */
+	if (!ody_ds_host(orb)) {
+		*out_map = NULL;
+		*out_stride = 0;
+		return;
+	}
+	*out_map = (GLubyte *)orb->base.Buffer + (size_t)y * rb->Width * cpp + x * cpp;
+	*out_stride = rb->Width * cpp;
+	orb->map_mode = mode;
+}
+
+void ody_ds_unmap(struct gl_context *ctx, struct ody_renderbuffer *orb)
+{
+	(void)ctx;
+	if ((orb->map_mode & GL_MAP_WRITE_BIT) && orb->host_valid)
+		orb->host_dirty = true;
+	orb->map_mode = 0;
+}
+
+static GLboolean ody_ds_storage(struct gl_context *ctx, struct gl_renderbuffer *rb,
+				GLenum internalFormat, GLuint width, GLuint height)
+{
+	struct ody_renderbuffer *orb = ody_renderbuffer(rb);
+
+	(void)ctx;
+	(void)internalFormat;
+	if (rb->Width == width && rb->Height == height && orb->base.Buffer)
+		return GL_TRUE;
+	free(orb->base.Buffer);
+	free(orb->orig);
+	orb->base.Buffer = NULL;
+	orb->orig = NULL;
+	orb->host_valid = orb->host_dirty = false;
+	rb->Width = width;
+	rb->Height = height;
+	return ody_ds_host(orb);
+}
+
+static void ody_ds_delete(struct gl_context *ctx, struct gl_renderbuffer *rb)
+{
+	struct ody_renderbuffer *orb = ody_renderbuffer(rb);
+
+	(void)ctx;
+	ody_bo_reference(&orb->stage, NULL);
+	ody_bo_reference(&orb->bo, NULL);
+	free(orb->base.Buffer);
+	free(orb->orig);
+	orb->base.Buffer = NULL;
+	_mesa_delete_renderbuffer(ctx, rb);
+}
+
+/* depth or stencil buffer of a window, the board's main pixel where transfers exist */
+struct ody_renderbuffer *ody_create_ds_renderbuffer(enum ody_rb_kind kind)
+{
+	struct ody_renderbuffer *orb = calloc(1, sizeof(*orb));
+	struct gl_renderbuffer *rb;
+
+	if (!orb)
+		return NULL;
+	rb = &orb->base.Base;
+	_mesa_init_renderbuffer(rb, 0);
+	rb->ClassID = ODY_RB_CLASS;
+	orb->kind = kind;
+	if (kind == ODY_RB_DEPTH) {
+		rb->Format = MESA_FORMAT_Z24_UNORM_X8_UINT;
+		rb->_BaseFormat = GL_DEPTH_COMPONENT;
+		rb->InternalFormat = GL_DEPTH_COMPONENT24;
+	} else {
+		rb->Format = MESA_FORMAT_S_UINT8;
+		rb->_BaseFormat = GL_STENCIL_INDEX;
+		rb->InternalFormat = GL_STENCIL_INDEX8;
+	}
+	rb->AllocStorage = ody_ds_storage;
+	rb->Delete = ody_ds_delete;
+	return orb;
+}
+
+/*
+ * DrawPixels DEPTH_COMPONENT (with colour writes off: the colour of these
+ * fragments is a board question) and STENCIL_INDEX into a window: unpacked
+ * with the GL transfer state, EyeZ24 / index << 16 words through the
+ * kernel's descriptors (3.1, 3.2).  false: not handled here.
+ */
+bool ody_draw_pixels_ds(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h,
+			GLenum format, GLenum type, const struct gl_pixelstore_attrib *unpack,
+			const GLvoid *pixels)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	struct gl_pixelstore_attrib clip = *unpack;
+	struct ody_renderbuffer *orb;
+	struct ody_bo *words;
+	uint32_t enables, masks;
+	GLint row, i;
+	bool ok = true;
+
+	if (format != GL_DEPTH_COMPONENT && format != GL_STENCIL_INDEX)
+		return false;
+	orb = fb->Attachment[format == GL_DEPTH_COMPONENT ? BUFFER_DEPTH : BUFFER_STENCIL].Renderbuffer ?
+	      ody_renderbuffer(fb->Attachment[format == GL_DEPTH_COMPONENT ? BUFFER_DEPTH
+									    : BUFFER_STENCIL].Renderbuffer) :
+	      NULL;
+	if (!orb || orb->base.Base.ClassID != ODY_RB_CLASS || !ody_rb_ds_board(octx, orb) ||
+	    octx->fallback || ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
+	    !ctx->Current.RasterPosValid ||
+	    (format == GL_DEPTH_COMPONENT && (ctx->Color.ColorMask || ctx->Texture._EnabledCoordUnits ||
+					      ctx->Fog.Enabled)))
+		return false;
+	if (!_mesa_clip_drawpixels(ctx, &x, &y, &w, &h, &clip))
+		return true;
+	pixels = _mesa_map_pbo_source(ctx, &clip, pixels);
+	if (!pixels)
+		return true;
+	words = ody_bo_create_system(octx->screen->fd, (uint64_t)w * h * 4);
+	if (!words || !ody_bo_map(words)) {
+		ody_bo_reference(&words, NULL);
+		_mesa_unmap_pbo_source(ctx, &clip);
+		return false;
+	}
+	ody_xform_update(ctx, &octx->xf);
+	for (row = 0; row < h && ok; row++) {
+		const GLvoid *src = _mesa_image_address2d(&clip, pixels, w, h, format, type, row, 0);
+		uint32_t *out = (uint32_t *)((GLubyte *)words->map + (size_t)row * w * 4);
+
+		if (format == GL_DEPTH_COMPONENT) {
+			float *z = malloc(w * sizeof(float));
+
+			ok = z != NULL;
+			if (!ok)
+				break;
+			_mesa_unpack_depth_span(ctx, w, GL_FLOAT, z, 1, type, src, &clip);
+			for (i = 0; i < w; i++)
+				out[i] = ody_eyez24_word(&octx->xf, z[i]);
+			free(z);
+		} else {
+			_mesa_unpack_stencil_span(ctx, w, GL_UNSIGNED_INT, out, type, src, &clip,
+						  ctx->_ImageTransferState);
+			for (i = 0; i < w; i++)
+				out[i] = (out[i] & 0xffff) << 16;
+		}
+	}
+	_mesa_unmap_pbo_source(ctx, &clip);
+	if (!ok) {
+		ody_bo_reference(&words, NULL);
+		return false;
+	}
+	ody_sync_framebuffer(octx, fb, false);
+	ody_validate(ctx);
+	if (format == GL_DEPTH_COMPONENT) {
+		/* fragments through the depth test, depth written */
+		enables = ody_pixel_enables(octx->hw.enables);
+		masks = octx->hw.masks & (1u << 24);
+	} else {
+		enables = ody_pixel_enables(0x02002200);
+		masks = octx->hw.masks & (0xffu << 12);
+	}
+	ody_ds_draw_state(octx, orb, enables, masks);
+	if (ody_ds_draw_words(octx, orb, words, w * 4, x, y, w, h)) {
+		ody_bo_reference(&words, NULL);
+		return false;
+	}
+	ody_bo_reference(&words, NULL);
+	ody_ds_invalidate(orb);
+	return true;
+}

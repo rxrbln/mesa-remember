@@ -44,20 +44,16 @@ static void ody_flush(struct gl_context *ctx, unsigned gallium_flush_flags)
 	if (ctx->Driver.CurrentExecPrimitive == PRIM_OUTSIDE_BEGIN_END)
 		_swrast_flush(ctx);
 	ody_prim_end(octx);
-	if (fb && _mesa_is_winsys_fbo(fb)) {
-		unsigned i;
-
-		for (i = 0; i < BUFFER_COUNT; i++) {
-			struct gl_renderbuffer *rb = fb->Attachment[i].Renderbuffer;
-
-			if (rb && i <= BUFFER_BACK_LEFT) {
-				ody_rb_sync_board(octx, ody_renderbuffer(rb));
-				/* the X server may draw into the pixmap before the next batch */
-				if (ody_rb_ximage(ody_renderbuffer(rb)))
-					ody_rb_invalidate_host(ody_renderbuffer(rb));
-			}
-		}
-	}
+	/*
+	 * Host copies of every bound window and pixmap to the board; dropped
+	 * after: swaps exchange the physical buffers, the X server and other
+	 * contexts draw into them before the next batch.
+	 */
+	ody_sync_framebuffer(octx, ctx->WinSysDrawBuffer, true);
+	if (ctx->WinSysReadBuffer != ctx->WinSysDrawBuffer)
+		ody_sync_framebuffer(octx, ctx->WinSysReadBuffer, true);
+	if (fb && _mesa_is_winsys_fbo(fb) && fb != ctx->WinSysDrawBuffer)
+		ody_sync_framebuffer(octx, fb, true);
 	ody_cmd_flush(octx);
 }
 
@@ -75,11 +71,14 @@ static struct ody_renderbuffer *ody_fb_rb(struct gl_framebuffer *fb, gl_buffer_i
 					      : NULL;
 }
 
-/* a buffer the board draws into: a WINDOW object or an FBO colour buffer */
-static bool ody_rb_board_target(const struct ody_renderbuffer *orb)
+/*
+ * A buffer the board draws into: a WINDOW object or an FBO colour buffer,
+ * a render-to-texture level once a full clear made the board copy valid.
+ */
+bool ody_rb_board_target(const struct ody_renderbuffer *orb)
 {
-	return orb && orb->base.Base.ClassID == ODY_RB_CLASS && orb->bo &&
-	       (ody_rb_window(orb) || orb->fbo);
+	return orb && orb->base.Base.ClassID == ODY_RB_CLASS && orb->kind == ODY_RB_COLOR &&
+	       orb->bo && (ody_rb_window(orb) || (orb->fbo && (!orb->rtt_image || orb->board_valid)));
 }
 
 /*
@@ -88,7 +87,7 @@ static bool ody_rb_board_target(const struct ody_renderbuffer *orb)
  * front only unless the octbytes option is set, glClear does both
  * (libGLcore __glOdyim_DrawBuffer, memory reference 2a.1, S + T).
  */
-static void ody_update_target(struct ody_context *octx)
+void ody_update_target(struct ody_context *octx)
 {
 	struct gl_context *ctx = &octx->ctx;
 	struct gl_framebuffer *fb = ctx->DrawBuffer, *rfb = ctx->ReadBuffer;
@@ -146,32 +145,40 @@ static void ody_viewport(struct gl_context *ctx)
 	struct ody_context *octx = ody_context(ctx);
 	__DRIcontext *dri = octx->dri;
 
+	/* loaders with invalidate events report resizes themselves */
+	if (dri->driScreenPriv->dri2.useInvalidate)
+		return;
 	if (dri->driDrawablePriv)
 		dri2InvalidateDrawable(dri->driDrawablePriv);
 	if (dri->driReadablePriv && dri->driReadablePriv != dri->driDrawablePriv)
 		dri2InvalidateDrawable(dri->driReadablePriv);
 }
 
-/* the DRI2 buffers of a drawable; render targets have the pbuffer layout */
-void ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
+/*
+ * The DRI2 buffers of a drawable: a GL window's WINDOW object for front,
+ * back, depth and stencil, X pixmaps for GLX pixmaps/pbuffers.  false:
+ * the query failed, the next prepare_render asks again.
+ */
+bool ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 {
 	__DRIscreen *screen = octx->dri->driScreenPriv;
 	struct gl_framebuffer *fb = drawable->driverPrivate;
-	struct ody_renderbuffer *front, *back;
+	struct ody_renderbuffer *front, *back, *ds;
 	unsigned attachments[4], i = 0;
 	__DRIbuffer *buffers;
+	bool ok = true;
 	int count, k;
 
-	drawable->lastStamp = drawable->dri2.stamp;
 	if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
-	    !screen->dri2.loader->getBuffersWithFormat)
-		return;
+	    !screen->dri2.loader->getBuffersWithFormat) {
+		drawable->lastStamp = drawable->dri2.stamp;
+		return true;
+	}
 	front = ody_fb_rb(fb, BUFFER_FRONT_LEFT);
 	back = ody_fb_rb(fb, BUFFER_BACK_LEFT);
 
 	ody_prim_end(octx);
-	ody_rb_sync_board(octx, front);
-	ody_rb_sync_board(octx, back);
+	ody_sync_framebuffer(octx, fb, false);
 	ody_cmd_flush(octx);
 
 	/* a GL window: both names are its WINDOW object (DESIGN "GL windows") */
@@ -185,7 +192,7 @@ void ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 							     attachments, i / 2, &count,
 							     drawable->loaderPrivate);
 	if (!buffers)
-		return;
+		return false;
 
 	for (k = 0; k < count; k++) {
 		struct ody_renderbuffer *rb, *other;
@@ -214,10 +221,15 @@ void ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 			ody_bo_reference(&bo, other->bo);
 		else
 			bo = ody_bo_open_name(octx->screen->fd, buffers[k].name);
+		if (!bo)
+			ok = false;
+		ody_rb_detach(octx, rb);
 		ody_bo_reference(&rb->stage, NULL);
 		ody_bo_reference(&rb->bo, bo);
 		ody_bo_reference(&bo, NULL);
-		rb->host_valid = rb->host_dirty = false;
+		rb->host_valid = rb->host_dirty = rb->noxfer = false;
+		free(rb->base.Buffer);
+		rb->base.Buffer = NULL;
 		/* the host copy layout of the buffer kind */
 		rb->base.Base.Format = ody_rb_ximage(rb) ? ODY_FORMAT_XBGR :
 				       fb->Visual.alphaBits ? ODY_FORMAT_RGBA : ODY_FORMAT_RGBX;
@@ -225,7 +237,19 @@ void ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 			fprintf(stderr, "odyssey: DRI2 buffer of domain %u, %u bytes per pixel: "
 				"no CPU access\n", rb->bo->domain, rb->cpp);
 	}
+	/* depth and stencil: the front buffer's WINDOW object (main pixel) */
+	for (k = BUFFER_DEPTH; front && k <= BUFFER_STENCIL; k++) {
+		ds = ody_fb_rb(fb, k);
+		if (!ds || ds->base.Base.ClassID != ODY_RB_CLASS || ds->bo == front->bo)
+			continue;
+		ody_bo_reference(&ds->bo, front->bo);
+		ody_bo_reference(&ds->stage, NULL);
+		ds->host_valid = ds->host_dirty = false;
+	}
 	driUpdateFramebufferSize(&octx->ctx, drawable);
+	if (ok)
+		drawable->lastStamp = drawable->dri2.stamp;
+	return ok;
 }
 
 /* new buffers after a swap or resize (dri2InvalidateDrawable) */
@@ -235,15 +259,15 @@ void ody_prepare_render(struct ody_context *octx)
 	__DRIdrawable *drawable = dri->driDrawablePriv;
 
 	if (drawable && drawable->dri2.stamp != dri->dri2.draw_stamp) {
-		if (drawable->lastStamp != drawable->dri2.stamp)
-			ody_update_buffers(octx, drawable);
-		dri->dri2.draw_stamp = drawable->dri2.stamp;
+		if (drawable->lastStamp == drawable->dri2.stamp ||
+		    ody_update_buffers(octx, drawable))
+			dri->dri2.draw_stamp = drawable->dri2.stamp;
 	}
 	drawable = dri->driReadablePriv;
 	if (drawable && drawable->dri2.stamp != dri->dri2.read_stamp) {
-		if (drawable->lastStamp != drawable->dri2.stamp)
-			ody_update_buffers(octx, drawable);
-		dri->dri2.read_stamp = drawable->dri2.stamp;
+		if (drawable->lastStamp == drawable->dri2.stamp ||
+		    ody_update_buffers(octx, drawable))
+			dri->dri2.read_stamp = drawable->dri2.stamp;
 	}
 	ody_update_target(octx);
 }
@@ -271,6 +295,8 @@ static void ody_read_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 			    GLvoid *pixels)
 {
 	ody_mark(ody_context(ctx), "readpixels %dx%d 0x%x 0x%x", w, h, format, type);
+	/* the buffers after a resize or swap */
+	ody_prepare_render(ody_context(ctx));
 	_mesa_readpixels(ctx, x, y, w, h, format, type, pack, pixels);
 }
 
@@ -468,7 +494,9 @@ GLboolean ody_make_current(__DRIcontext *dri, __DRIdrawable *draw, __DRIdrawable
 	struct gl_framebuffer *drfb, *readfb;
 	GET_CURRENT_CONTEXT(cur);
 
-	if (cur && cur != &octx->ctx)
+	if (cur && (cur != &octx->ctx ||
+		    (octx && (cur->WinSysDrawBuffer != (draw ? draw->driverPrivate : NULL) ||
+			      cur->WinSysReadBuffer != (read ? read->driverPrivate : NULL)))))
 		_mesa_flush(cur);
 	if (!octx) {
 		_mesa_make_current(NULL, NULL, NULL);
@@ -480,14 +508,10 @@ GLboolean ody_make_current(__DRIcontext *dri, __DRIdrawable *draw, __DRIdrawable
 		drfb = draw->driverPrivate;
 		readfb = read->driverPrivate;
 	}
-	if (draw) {
-		ody_update_buffers(octx, draw);
+	if (draw && ody_update_buffers(octx, draw))
 		dri->dri2.draw_stamp = draw->dri2.stamp;
-	}
-	if (read && read != draw) {
-		ody_update_buffers(octx, read);
+	if (read && read != draw && ody_update_buffers(octx, read))
 		dri->dri2.read_stamp = read->dri2.stamp;
-	}
 	_mesa_make_current(&octx->ctx, drfb, readfb);
 	_mesa_update_state(&octx->ctx);
 	octx->hw_valid = false;

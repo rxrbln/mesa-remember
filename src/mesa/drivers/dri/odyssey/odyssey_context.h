@@ -46,8 +46,23 @@ struct ody_screen {
 	driOptionCache optionCache;
 };
 
+/* geometry engine state: inputs of the transform model and its blocks */
+struct ody_xform {
+	double A, B, C, D;		/* projection z/w rows (ctx+0x165f8..0x16610) */
+	double n, f;			/* eye distances at NDC z -1 and +1 (0x165c8/d0) */
+	float sx, ox, sy, oy;		/* viewport (ctx+0x6b8..0x6c4) */
+	float zs, zc;			/* depth range scale and center (0x6c8/0x6cc) */
+};
+
+enum ody_rb_kind {
+	ODY_RB_COLOR,
+	ODY_RB_DEPTH,		/* window depth: EyeZ24 words on the board */
+	ODY_RB_STENCIL,		/* window stencil: STENCIL8 transfers */
+};
+
 struct ody_renderbuffer {
 	struct swrast_renderbuffer base;
+	enum ody_rb_kind kind;
 	struct ody_bo *bo;		/* DRI2 buffer of the X server */
 	unsigned cpp, pitch;		/* as the X server reported them */
 	uint32_t logical;		/* ODYSSEY_BUF_* of this buffer of a window */
@@ -60,7 +75,14 @@ struct ody_renderbuffer {
 	bool host_valid;		/* stage holds the board contents */
 	bool host_dirty;		/* stage is newer than the board */
 	bool board_dirty;		/* rendered since the last download */
+	bool board_valid;		/* render to texture: a full clear initialised the board copy */
+	bool soft;			/* moved to swrast storage for good */
+	bool noxfer;			/* the kernel refused its transfers: host storage only */
 	GLbitfield map_mode;
+	/* depth/stencil: host values as fetched, and the transform they were converted with */
+	void *orig;
+	struct ody_xform zkey;
+	bool zkey_set;
 };
 
 #define ODY_RB_CLASS	0x0d550001
@@ -70,13 +92,6 @@ static inline struct ody_renderbuffer *ody_renderbuffer(struct gl_renderbuffer *
 	return (struct ody_renderbuffer *)rb;
 }
 
-/* geometry engine state: inputs of the transform model and its blocks */
-struct ody_xform {
-	double A, B, C, D;		/* projection z/w rows (ctx+0x165f8..0x16610) */
-	double n, f;			/* eye distances at NDC z -1 and +1 (0x165c8/d0) */
-	float sx, ox, sy, oy;		/* viewport (ctx+0x6b8..0x6c4) */
-	float zs, zc;			/* depth range scale and center (0x6c8/0x6cc) */
-};
 
 struct ody_hw {
 	uint32_t enables, enables2;
@@ -193,8 +208,9 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual,
 void ody_destroy_context(__DRIcontext *dri);
 GLboolean ody_make_current(__DRIcontext *dri, __DRIdrawable *draw, __DRIdrawable *read);
 GLboolean ody_unbind_context(__DRIcontext *dri);
-void ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable);
+bool ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable);
 void ody_prepare_render(struct ody_context *octx);
+void ody_update_target(struct ody_context *octx);
 struct ody_renderbuffer *ody_create_renderbuffer(mesa_format format, bool soft);
 void ody_fallback(struct ody_context *octx, GLuint bit, bool on);
 
@@ -282,6 +298,33 @@ void ody_span_render_start(struct gl_context *ctx);
 void ody_span_render_finish(struct gl_context *ctx);
 void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *rb);
 void ody_rb_invalidate_host(struct ody_renderbuffer *rb);
+void ody_target_drawn(struct ody_context *octx);
+void ody_sync_framebuffer(struct ody_context *octx, struct gl_framebuffer *fb, bool invalidate);
+void ody_rb_detach(struct ody_context *octx, struct ody_renderbuffer *orb);
+bool ody_rb_board_target(const struct ody_renderbuffer *orb);
+void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t masks,
+			  uint32_t texsetup4, const uint32_t *scissor, uint32_t buf_clear);
+void ody_emit_pixel_end(struct ody_context *octx, bool unit);
+uint32_t ody_pixel_enables(uint32_t e);
+#define ODY_PIX_DRAW	0x03644000	/* 0x11c16 w4 of DrawPixels (T) */
+#define ODY_PIX_COPY	0x03640000	/* of CopyPixels (T) */
+#define ODY_PIX_STATE_DW	160	/* words of the pixel path state and its end */
+#define ODY_VALIDATE_DW		2048	/* words of one state validation */
+#define ODY_CMD_MIN_DW		(2 * ODY_VALIDATE_DW)
+
+/* odyssey_depth.c */
+struct ody_renderbuffer *ody_create_ds_renderbuffer(enum ody_rb_kind kind);
+bool ody_rb_ds_board(const struct ody_context *octx, const struct ody_renderbuffer *orb);
+void ody_ds_map(struct gl_context *ctx, struct ody_renderbuffer *orb, GLuint x, GLuint y,
+		GLuint w, GLuint h, GLbitfield mode, GLubyte **out_map, GLint *out_stride);
+void ody_ds_unmap(struct gl_context *ctx, struct ody_renderbuffer *orb);
+void ody_ds_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb);
+void ody_ds_invalidate(struct ody_renderbuffer *orb);
+uint32_t ody_eyez24_word(const struct ody_xform *xf, float wz);
+float ody_eyez24_window_z(const struct ody_xform *xf, uint32_t w);
+bool ody_draw_pixels_ds(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h,
+			GLenum format, GLenum type, const struct gl_pixelstore_attrib *unpack,
+			const GLvoid *pixels);
 struct gl_renderbuffer *ody_new_renderbuffer(struct gl_context *ctx, GLuint name);
 void ody_render_texture(struct gl_context *ctx, struct gl_framebuffer *fb,
 			struct gl_renderbuffer_attachment *att);

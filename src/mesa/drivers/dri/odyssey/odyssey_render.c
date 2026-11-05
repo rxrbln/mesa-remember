@@ -444,8 +444,7 @@ static void ody_render_start(struct gl_context *ctx)
 		VB->AttribPtr[_TNL_ATTRIB_GENERIC1] = VB->BackfaceSecondaryColorPtr ?
 			VB->BackfaceSecondaryColorPtr : VB->AttribPtr[_TNL_ATTRIB_COLOR1];
 	}
-	octx->target->board_dirty = true;
-	ody_rb_invalidate_host(octx->target);
+	ody_target_drawn(octx);
 }
 
 static void ody_render_finish(struct gl_context *ctx)
@@ -532,8 +531,7 @@ static GLboolean ody_tcl_run(struct gl_context *ctx, struct tnl_pipeline_stage *
 	octx->tcl_pos = VB->AttribPtr[_TNL_ATTRIB_POS];
 	octx->tcl_col = VB->AttribPtr[_TNL_ATTRIB_COLOR0];
 	octx->tcl_tex = ctx->Texture._EnabledCoordUnits ? VB->AttribPtr[_TNL_ATTRIB_TEX0] : NULL;
-	octx->target->board_dirty = true;
-	ody_rb_invalidate_host(octx->target);
+	ody_target_drawn(octx);
 
 	for (i = 0; i < VB->PrimitiveCount; i++) {
 		const struct _mesa_prim *prim = &VB->Primitive[i];
@@ -589,6 +587,25 @@ const struct tnl_pipeline_stage *ody_pipeline[] = {
 
 /* ---- setup ---- */
 
+/*
+ * The board's polygon line mode (0x10415 5) draws every edge without
+ * offset: hidden edges and line offset need the software triangle setup.
+ */
+static bool ody_lines_need_setup(struct gl_context *ctx)
+{
+	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	GLuint i;
+
+	if (ctx->Polygon.FrontMode != GL_LINE || ctx->Polygon.BackMode != GL_LINE)
+		return false;
+	if (ctx->Polygon.OffsetLine)
+		return true;
+	for (i = 0; VB->EdgeFlag && i < VB->Count; i++)
+		if (!VB->EdgeFlag[i])
+			return true;
+	return false;
+}
+
 static void ody_run_pipeline(struct gl_context *ctx)
 {
 	struct ody_context *octx = ody_context(ctx);
@@ -598,7 +615,7 @@ static void ody_run_pipeline(struct gl_context *ctx)
 		_mesa_update_state_locked(ctx);
 	ody_update_fallbacks(ctx);
 	if (!(octx->fallback & ODY_FALLBACK_NO_BOARD)) {
-		ody_rb_sync_board(octx, octx->target);
+		ody_sync_framebuffer(octx, ctx->DrawBuffer, false);
 		ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
 		ody_validate(ctx);
 	}
@@ -607,7 +624,7 @@ static void ody_run_pipeline(struct gl_context *ctx)
 		if (ctx->Light.Enabled && ctx->Light.Model.TwoSide)
 			octx->tri_flags |= ODY_TRI_TWOSIDE;
 		if (ctx->Polygon.FrontMode != ctx->Polygon.BackMode ||
-		    ctx->Polygon.FrontMode == GL_POINT)
+		    ctx->Polygon.FrontMode == GL_POINT || ody_lines_need_setup(ctx))
 			octx->tri_flags |= ODY_TRI_UNFILLED;
 		if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
 			octx->tri_flags |= ODY_TRI_CULL_ALL;

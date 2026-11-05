@@ -63,6 +63,8 @@ static void ody_dri2_flush(__DRIdrawable *drawable)
 
 	if (!drawable->driContextPriv || !(octx = drawable->driContextPriv->driverPrivate))
 		return;
+	/* the swapped drawable need not be the current draw buffer */
+	ody_sync_framebuffer(octx, drawable->driverPrivate, true);
 	octx->ctx.Driver.Flush(&octx->ctx, 0);
 	/* the loader flushes the drawable right before SwapBuffers */
 	ody_mark(octx, "swap");
@@ -128,14 +130,15 @@ static const __DRIextension *ody_screen_extensions[] = {
 };
 
 /*
- * TrueColor visuals of the X server (red in bits 23..16 of the pixel
- * value); depth 24 / stencil 8 as the board's 0x1041f stencil word has
+ * TrueColor visuals of the X server: pixel values 0xXXBBGGRR, red in bits
+ * 7..0 (xf86-video-vpro masks 0x0000ff/0x00ff00/0xff0000, the board's
+ * layout); depth 24 / stencil 8 as the board's 0x1041f stencil word has
  * 8 bit fields (T).  Colour index visuals (3D 12d) are not offered.
  */
 static const __DRIconfig **ody_fill_in_modes(void)
 {
 	static const mesa_format formats[] = {
-		MESA_FORMAT_B8G8R8X8_UNORM, MESA_FORMAT_B8G8R8A8_UNORM,
+		MESA_FORMAT_R8G8B8X8_UNORM, MESA_FORMAT_R8G8B8A8_UNORM,
 	};
 	static const GLenum back_buffer_modes[] = { __DRI_ATTRIB_SWAP_UNDEFINED,
 						    __DRI_ATTRIB_SWAP_NONE };
@@ -242,10 +245,24 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 		rb->double_buffered = true;
 		_mesa_attach_and_own_rb(fb, BUFFER_BACK_LEFT, &rb->base.Base);
 	}
-	/* the software rasterizer's own depth, stencil and accumulation buffers */
-	_swrast_add_soft_renderbuffers(fb, GL_FALSE, visual->depthBits > 0,
-				       visual->stencilBits > 0, visual->accumRedBits > 0,
-				       GL_FALSE);
+	/* depth and stencil in the window's main pixel (odyssey_depth.c) */
+	if (visual->depthBits) {
+		rb = ody_create_ds_renderbuffer(ODY_RB_DEPTH);
+		if (!rb)
+			goto fail;
+		rb->double_buffered = visual->doubleBufferMode;
+		_mesa_attach_and_own_rb(fb, BUFFER_DEPTH, &rb->base.Base);
+	}
+	if (visual->stencilBits) {
+		rb = ody_create_ds_renderbuffer(ODY_RB_STENCIL);
+		if (!rb)
+			goto fail;
+		rb->double_buffered = visual->doubleBufferMode;
+		_mesa_attach_and_own_rb(fb, BUFFER_STENCIL, &rb->base.Base);
+	}
+	/* accumulation stays in swrast (3D 9b: host buffer or extra-buffer passes) */
+	_swrast_add_soft_renderbuffers(fb, GL_FALSE, GL_FALSE, GL_FALSE,
+				       visual->accumRedBits > 0, GL_FALSE);
 	drawable->driverPrivate = fb;
 	return GL_TRUE;
 fail:
