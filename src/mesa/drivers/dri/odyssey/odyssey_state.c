@@ -672,6 +672,11 @@ void ody_update_fallbacks(struct gl_context *ctx)
 	ody_fallback(octx, ODY_FALLBACK_RENDERMODE, ctx->RenderMode != GL_RENDER);
 	ody_fallback(octx, ODY_FALLBACK_TARGET, !octx->target || !octx->target->bo ||
 		     !ody_buffer_mode(octx, octx->target));
+	/* where the pbuffer layout keeps depth/stencil is open: those FBOs in swrast */
+	ody_fallback(octx, ODY_FALLBACK_FBO_DS,
+		     octx->target && octx->target->fbo && ctx->DrawBuffer &&
+		     ((ctx->Depth.Test && ctx->DrawBuffer->Visual.depthBits) ||
+		      _mesa_stencil_is_enabled(ctx)));
 	/* the colour sum after texturing has no hardware stage */
 	ody_fallback(octx, ODY_FALLBACK_SPECULAR,
 		     ctx->Light.Enabled &&

@@ -20,6 +20,7 @@
 #include "main/version.h"
 #include "main/vtxfmt.h"
 #include "swrast/swrast.h"
+#include "swrast/s_renderbuffer.h"
 #include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
 #include "tnl/t_context.h"
@@ -69,12 +70,11 @@ static struct ody_renderbuffer *ody_fb_rb(struct gl_framebuffer *fb, gl_buffer_i
 					      : NULL;
 }
 
-/* a buffer the board draws into: a WINDOW object or a pbuffer layout object */
+/* a buffer the board draws into: a WINDOW object or an FBO colour buffer */
 static bool ody_rb_board_target(const struct ody_renderbuffer *orb)
 {
-	return orb && orb->bo && (ody_rb_window(orb) ||
-				  (orb->bo->domain == ODYSSEY_GEM_DOMAIN_BOARD &&
-				   orb->cpp == ODY_RT_CPP));
+	return orb && orb->base.Base.ClassID == ODY_RB_CLASS && orb->bo &&
+	       (ody_rb_window(orb) || orb->fbo);
 }
 
 /*
@@ -91,7 +91,7 @@ static void ody_update_target(struct ody_context *octx)
 	uint32_t m = 0;
 	unsigned i;
 
-	if (fb && _mesa_is_winsys_fbo(fb)) {
+	if (fb && (_mesa_is_winsys_fbo(fb) || _mesa_is_user_fbo(fb))) {
 		for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
 			struct ody_renderbuffer *orb = fb->_ColorDrawBuffers[i] ?
 				ody_renderbuffer(fb->_ColorDrawBuffers[i]) : NULL;
@@ -109,7 +109,7 @@ static void ody_update_target(struct ody_context *octx)
 		}
 		/* GL_NONE: the window stays bound, no buffer written */
 		if (!t && !m && fb->_NumColorDrawBuffers == 1 && !fb->_ColorDrawBuffers[0] &&
-		    ody_rb_board_target(ody_fb_rb(fb, BUFFER_FRONT_LEFT)))
+		    _mesa_is_winsys_fbo(fb) && ody_rb_board_target(ody_fb_rb(fb, BUFFER_FRONT_LEFT)))
 			t = ody_fb_rb(fb, BUFFER_FRONT_LEFT);
 		if (t && ody_rb_window(t) && m == (ODYSSEY_BUF_FRONT_LEFT | ODYSSEY_BUF_BACK_LEFT) &&
 		    !octx->frontback_octbytes)
@@ -121,8 +121,7 @@ static void ody_update_target(struct ody_context *octx)
 	}
 	octx->draw_handle = t ? t->bo->handle : 0;
 	octx->draw_buffers = m;
-	r = rfb && _mesa_is_winsys_fbo(rfb) && rfb->_ColorReadBuffer ?
-	    ody_renderbuffer(rfb->_ColorReadBuffer) : NULL;
+	r = rfb && rfb->_ColorReadBuffer ? ody_renderbuffer(rfb->_ColorReadBuffer) : NULL;
 	octx->read_handle = ody_rb_board_target(r) ? r->bo->handle : octx->draw_handle;
 	ody_update_fallbacks(ctx);
 }
@@ -357,6 +356,15 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	_mesa_meta_init(ctx);
 
 	_swrast_CreateContext(ctx);
+	{
+		/* swrast's renderbuffer storage for the formats the board does not hold */
+		struct gl_renderbuffer *soft = _swrast_new_soft_renderbuffer(ctx, 0);
+
+		if (soft) {
+			octx->soft_storage = soft->AllocStorage;
+			soft->Delete(ctx, soft);
+		}
+	}
 	_vbo_CreateContext(ctx, false);
 	_tnl_CreateContext(ctx);
 	_swsetup_CreateContext(ctx);
@@ -393,6 +401,8 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	ctx->Extensions.EXT_blend_minmax = true;
 	/* decompressed into RGBA8 at the upload (odyssey_tex.c), swrast samples them too */
 	ctx->Extensions.EXT_texture_compression_s3tc = true;
+	/* RGB/RGBA colour buffers on the board, the rest through swrast (odyssey_pixel.c) */
+	ctx->Extensions.ARB_framebuffer_object = true;
 
 	_mesa_override_extensions(ctx);
 	_mesa_compute_version(ctx);

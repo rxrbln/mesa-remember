@@ -225,13 +225,10 @@ static void ody_generate_mipmap(struct gl_context *ctx, GLenum target,
 	ody_tex_obj(tObj)->loaded = false;
 }
 
-static void ody_finish_render_texture(struct gl_context *ctx, struct gl_renderbuffer *rb)
+/* the image changed outside TexImage (render to texture readback, swrast) */
+void ody_tex_image_changed(struct gl_context *ctx, struct gl_texture_image *img)
 {
-	struct gl_texture_image *img = rb->TexImage;
-
-	_swrast_finish_render_texture(ctx, rb);
-	if (img)
-		ody_tex_dirty(ctx, img);
+	ody_tex_dirty(ctx, img);
 }
 
 static uint32_t ody_tex_word(uint32_t r, uint32_t g, uint32_t b, uint32_t a)
@@ -753,5 +750,7 @@ void ody_init_texture_funcs(struct dd_function_table *functions)
 	functions->CompressedTexImage = ody_compressed_teximage;
 	functions->CompressedTexSubImage = ody_compressed_texsubimage;
 	functions->GenerateMipmap = ody_generate_mipmap;
+	functions->RenderTexture = ody_render_texture;
 	functions->FinishRenderTexture = ody_finish_render_texture;
+	functions->NewRenderbuffer = ody_new_renderbuffer;
 }

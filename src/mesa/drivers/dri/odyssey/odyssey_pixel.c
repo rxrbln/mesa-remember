@@ -23,6 +23,7 @@
 #include "main/format_pack.h"
 #include "main/fbobject.h"
 #include "main/framebuffer.h"
+#include "main/teximage.h"
 #include "main/image.h"
 #include "main/macros.h"
 #include "main/pbo.h"
@@ -33,8 +34,6 @@
 #include "drm-uapi/odyssey_drm.h"
 
 #include "odyssey_context.h"
-
-#define ODY_RB_CLASS	0x0d550001
 
 /*
  * Where a window's origin would enter the board coordinates of the command
@@ -308,6 +307,8 @@ void ody_rb_invalidate_host(struct ody_renderbuffer *orb)
 		orb->host_valid = false;
 }
 
+static void ody_rb_to_soft(struct gl_context *ctx, struct ody_renderbuffer *orb);
+
 static void ody_map_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb, GLuint x,
 				 GLuint y, GLuint w, GLuint h, GLbitfield mode, GLubyte **out_map,
 				 GLint *out_stride, bool flip_y)
@@ -318,6 +319,9 @@ static void ody_map_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer 
 	bool ok;
 
 	(void)flip_y;
+	/* CPU writes into an FBO colour buffer: it moves to swrast storage */
+	if (ody_rb_is_board(rb) && orb->fbo && (mode & GL_MAP_WRITE_BIT))
+		ody_rb_to_soft(ctx, orb);
 	if (!ody_rb_is_board(rb)) {
 		_swrast_map_soft_renderbuffer(ctx, rb, x, y, w, h, mode, out_map, out_stride,
 					      flip_y);
@@ -653,13 +657,203 @@ void ody_init_pixel_funcs(struct dd_function_table *functions)
 	functions->UnmapRenderbuffer = ody_unmap_renderbuffer;
 }
 
+static void ody_rb_release_board(struct gl_context *ctx, struct ody_renderbuffer *orb)
+{
+	/* the current batch names the object by handle */
+	if (orb->bo && ctx)
+		ody_cmd_flush(ody_context(ctx));
+	ody_bo_reference(&orb->stage, NULL);
+	ody_bo_reference(&orb->bo, NULL);
+	orb->host_valid = orb->host_dirty = false;
+}
+
 static void ody_delete_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
 {
 	struct ody_renderbuffer *orb = ody_renderbuffer(rb);
 
-	ody_bo_reference(&orb->stage, NULL);
-	ody_bo_reference(&orb->bo, NULL);
+	ody_rb_release_board(ctx, orb);
+	free(orb->base.Buffer);
+	orb->base.Buffer = NULL;
 	_mesa_delete_renderbuffer(ctx, rb);
+}
+
+/* colour formats the pbuffer layout holds as RGBA8 (8 byte pixels, 3D 12e) */
+static mesa_format ody_fbo_color_format(GLenum base)
+{
+	switch (base) {
+	case GL_RGBA: return ODY_FORMAT_RGBA;
+	case GL_RGB: return ODY_FORMAT_RGBX;
+	default: return MESA_FORMAT_NONE;
+	}
+}
+
+static bool ody_rb_alloc_board(struct gl_context *ctx, struct ody_renderbuffer *orb,
+			       GLuint width, GLuint height)
+{
+	struct ody_context *octx = ody_context(ctx);
+
+	if (!width || !height || !octx->screen->ucode)
+		return false;
+	orb->bo = ody_bo_create_board(octx->screen->fd, ODYSSEY_GEM_TYPE_COLOR, width, height,
+				      ODY_RT_CPP);
+	if (!orb->bo)
+		return false;
+	orb->cpp = ODY_RT_CPP;
+	orb->logical = ODYSSEY_BUF_FRONT_LEFT;
+	orb->double_buffered = false;
+	orb->fbo = true;
+	orb->board_dirty = false;
+	return true;
+}
+
+/*
+ * glRenderbufferStorage: RGB/RGBA colour in a BOARD object of the pbuffer
+ * layout, everything else (depth, stencil, other colour formats) in
+ * swrast's storage.
+ */
+static GLboolean ody_rb_storage(struct gl_context *ctx, struct gl_renderbuffer *rb,
+				GLenum internalFormat, GLuint width, GLuint height)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct ody_renderbuffer *orb = ody_renderbuffer(rb);
+	const GLenum base = _mesa_base_fbo_format(ctx, internalFormat);
+	const mesa_format fmt = ody_fbo_color_format(base);
+
+	ody_rb_release_board(ctx, orb);
+	free(orb->base.Buffer);
+	orb->base.Buffer = NULL;
+	orb->fbo = false;
+	if (fmt != MESA_FORMAT_NONE && ody_rb_alloc_board(ctx, orb, width, height)) {
+		rb->Format = fmt;
+		rb->_BaseFormat = base;
+		rb->InternalFormat = internalFormat;
+		rb->Width = width;
+		rb->Height = height;
+		return GL_TRUE;
+	}
+	return octx->soft_storage(ctx, rb, internalFormat, width, height);
+}
+
+struct gl_renderbuffer *ody_new_renderbuffer(struct gl_context *ctx, GLuint name)
+{
+	struct ody_renderbuffer *orb = calloc(1, sizeof(*orb));
+
+	if (!orb)
+		return NULL;
+	_mesa_init_renderbuffer(&orb->base.Base, name);
+	orb->base.Base.ClassID = ODY_RB_CLASS;
+	orb->base.Base.AllocStorage = ody_rb_storage;
+	orb->base.Base.Delete = ody_delete_renderbuffer;
+	return &orb->base.Base;
+}
+
+/* the rendered level into its texture image, rows bottom up both */
+static void ody_rtt_readback(struct gl_context *ctx, struct ody_renderbuffer *orb)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct gl_texture_image *img = orb->rtt_image;
+	struct gl_renderbuffer *rb = &orb->base.Base;
+	GLubyte *map;
+	GLint stride;
+	GLuint y;
+
+	if (!orb->board_dirty || !img)
+		return;
+	if (!ody_rb_fetch_rows(octx, orb, 0, 0, rb->Width, rb->Height)) {
+		orb->board_dirty = false;
+		return;
+	}
+	ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, rb->Width, rb->Height, GL_MAP_WRITE_BIT,
+				    &map, &stride);
+	for (y = 0; map && y < rb->Height; y++)
+		memcpy(map + (GLint)y * stride,
+		       (GLubyte *)orb->stage->map + (size_t)y * ody_rb_host_pitch(orb), rb->Width * 4);
+	if (map)
+		ctx->Driver.UnmapTextureImage(ctx, img, 0);
+	orb->board_dirty = false;
+	ody_tex_image_changed(ctx, img);
+}
+
+/*
+ * A board colour buffer the CPU writes (swrast, blits): its contents into
+ * swrast storage for good, the board object goes (pbuffer layout writes
+ * have no traced descriptor).  Render-to-texture buffers become swrast's
+ * texture wrappers over the image.
+ */
+static void ody_rb_to_soft(struct gl_context *ctx, struct ody_renderbuffer *orb)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct gl_renderbuffer *rb = &orb->base.Base;
+	const GLint pitch = rb->Width * 4;
+	GLubyte *buf;
+	GLuint y;
+
+	if (orb->rtt_image) {
+		orb->board_dirty = true;
+		ody_rtt_readback(ctx, orb);
+		ody_rb_release_board(ctx, orb);
+		orb->fbo = false;
+		orb->rtt_image = NULL;
+		_swrast_render_texture(ctx, orb->rtt_fb, orb->rtt_att);
+		return;
+	}
+	buf = malloc((size_t)pitch * rb->Height);
+	if (buf && ody_rb_fetch_rows(octx, orb, 0, 0, rb->Width, rb->Height)) {
+		for (y = 0; y < rb->Height; y++)
+			memcpy(buf + (size_t)y * pitch,
+			       (GLubyte *)orb->stage->map + (size_t)y * ody_rb_host_pitch(orb), pitch);
+	}
+	ody_rb_release_board(ctx, orb);
+	orb->fbo = false;
+	free(orb->base.Buffer);
+	orb->base.Buffer = buf;
+	orb->base.RowStride = pitch;
+}
+
+/* glFramebufferTexture: RGB/RGBA 2D levels render into a pbuffer layout object */
+void ody_render_texture(struct gl_context *ctx, struct gl_framebuffer *fb,
+			struct gl_renderbuffer_attachment *att)
+{
+	struct gl_renderbuffer *rb = att->Renderbuffer;
+	struct ody_renderbuffer *orb = ody_renderbuffer(rb);
+	struct gl_texture_image *img = rb->TexImage;
+	const mesa_format fmt = img ? ody_fbo_color_format(img->_BaseFormat) : MESA_FORMAT_NONE;
+
+	if (orb->rtt_image == img && orb->bo && img && rb->Width == img->Width &&
+	    rb->Height == img->Height)
+		return;
+	ody_rb_release_board(ctx, orb);
+	orb->rtt_image = NULL;
+	orb->fbo = false;
+	if (img && fmt != MESA_FORMAT_NONE && img->TexFormat == ODY_FORMAT_RGBA &&
+	    att->Texture->Target == GL_TEXTURE_2D && !att->Zoffset && img->Border == 0 &&
+	    ody_rb_alloc_board(ctx, orb, img->Width, img->Height)) {
+		rb->Format = fmt;
+		rb->_BaseFormat = img->_BaseFormat;
+		rb->InternalFormat = img->InternalFormat;
+		rb->Width = img->Width;
+		rb->Height = img->Height;
+		orb->rtt_image = img;
+		orb->rtt_fb = fb;
+		orb->rtt_att = att;
+		return;
+	}
+	_swrast_render_texture(ctx, fb, att);
+}
+
+/* the attachment is done: the drawn level goes to the texture once */
+void ody_finish_render_texture(struct gl_context *ctx, struct gl_renderbuffer *rb)
+{
+	struct ody_renderbuffer *orb = ody_renderbuffer(rb);
+
+	if (orb->rtt_image && orb->bo) {
+		ody_prim_end(ody_context(ctx));
+		ody_rtt_readback(ctx, orb);
+		return;
+	}
+	_swrast_finish_render_texture(ctx, rb);
+	if (rb->TexImage)
+		ody_tex_image_changed(ctx, rb->TexImage);
 }
 
 /* window buffers: the storage is the DRI2 buffer, only the size follows */

@@ -52,12 +52,18 @@ struct ody_renderbuffer {
 	unsigned cpp, pitch;		/* as the X server reported them */
 	uint32_t logical;		/* ODYSSEY_BUF_* of this buffer of a window */
 	bool double_buffered;		/* the window has a back buffer */
+	bool fbo;			/* user FBO colour buffer in the pbuffer layout */
+	struct gl_texture_image *rtt_image;	/* render to texture: the level drawn */
+	struct gl_framebuffer *rtt_fb;
+	struct gl_renderbuffer_attachment *rtt_att;
 	struct ody_bo *stage;		/* SYSTEM copy for CPU access */
 	bool host_valid;		/* stage holds the board contents */
 	bool host_dirty;		/* stage is newer than the board */
 	bool board_dirty;		/* rendered since the last download */
 	GLbitfield map_mode;
 };
+
+#define ODY_RB_CLASS	0x0d550001
 
 static inline struct ody_renderbuffer *ody_renderbuffer(struct gl_renderbuffer *rb)
 {
@@ -95,6 +101,7 @@ struct ody_hw {
 #define ODY_FALLBACK_SMOOTH	(1 << 7)
 #define ODY_FALLBACK_TARGET	(1 << 8)
 #define ODY_FALLBACK_DISABLE	(1 << 9)
+#define ODY_FALLBACK_FBO_DS	(1 << 10)	/* pbuffer layout depth/stencil not established */
 /* the board does not draw at all; the other bits are per primitive state */
 #define ODY_FALLBACK_NO_BOARD	(ODY_FALLBACK_DISABLE | ODY_FALLBACK_TARGET | \
 				 ODY_FALLBACK_RENDERMODE)
@@ -140,6 +147,8 @@ struct ody_context {
 	uint32_t draw_handle, read_handle;	/* SUBMIT draw/read window wanted */
 	uint32_t draw_buffers;			/* SUBMIT buffers wanted */
 	struct ody_bo *scratch;			/* SYSTEM staging of pixel transfers */
+	GLboolean (*soft_storage)(struct gl_context *ctx, struct gl_renderbuffer *rb,
+				  GLenum internalFormat, GLuint width, GLuint height);
 	uint32_t batch_draw, batch_read, batch_buffers;	/* of the open batch */
 	bool frontback_octbytes;		/* driconf: FRONT_AND_BACK in one pass */
 	struct gl_texture_object *tex_bound;	/* texture of hw.texlevel */
@@ -247,6 +256,7 @@ extern const struct tnl_pipeline_stage *ody_pipeline[];
 void ody_init_texture_funcs(struct dd_function_table *functions);
 bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw);
 void ody_tex_use_bos(struct ody_context *octx);
+void ody_tex_image_changed(struct gl_context *ctx, struct gl_texture_image *img);
 
 /* odyssey_pixel.c */
 void ody_window_origin(struct ody_context *octx, const struct ody_renderbuffer *rb, int *x,
@@ -261,5 +271,9 @@ void ody_span_render_start(struct gl_context *ctx);
 void ody_span_render_finish(struct gl_context *ctx);
 void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *rb);
 void ody_rb_invalidate_host(struct ody_renderbuffer *rb);
+struct gl_renderbuffer *ody_new_renderbuffer(struct gl_context *ctx, GLuint name);
+void ody_render_texture(struct gl_context *ctx, struct gl_framebuffer *fb,
+			struct gl_renderbuffer_attachment *att);
+void ody_finish_render_texture(struct gl_context *ctx, struct gl_renderbuffer *rb);
 
 #endif
