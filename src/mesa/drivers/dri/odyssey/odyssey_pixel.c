@@ -468,6 +468,7 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	uint32_t fmt, flags;
 	int ox, oy, k;
 
+	ody_mark(octx, "drawpixels %dx%d 0x%x 0x%x", w, h, format, type);
 	ody_prepare_render(octx);
 	if (ctx->NewState)
 		_mesa_update_state(ctx);
@@ -532,6 +533,7 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	bool rtl = false, btt = false;
 	unsigned i;
 
+	ody_mark(octx, "copypixels %dx%d 0x%x", w, h, type);
 	ody_prepare_render(octx);
 	if (ctx->NewState)
 		_mesa_update_state(ctx);

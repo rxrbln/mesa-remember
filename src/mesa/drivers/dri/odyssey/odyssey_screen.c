@@ -27,6 +27,9 @@ static const driOptionDescription ody_driconf[] = {
 			       "Transform in software also where the geometry engine could")
 	DRI_CONF_SECTION_END
 	DRI_CONF_SECTION_QUALITY
+		DRI_CONF_OPT_B(odyssey_tex_downscale, true,
+			       "Box filter texture levels above the board's level limits "
+			       "instead of texturing in software")
 		DRI_CONF_OPT_B(odyssey_frontback_octbytes, false,
 			       "GL_FRONT_AND_BACK primitives into both buffers in one pass "
 			       "(IRIX GL_ODY_FRONTBACK_OCTBYTES)")
@@ -61,6 +64,8 @@ static void ody_dri2_flush(__DRIdrawable *drawable)
 	if (!drawable->driContextPriv || !(octx = drawable->driContextPriv->driverPrivate))
 		return;
 	octx->ctx.Driver.Flush(&octx->ctx, 0);
+	/* the loader flushes the drawable right before SwapBuffers */
+	ody_mark(octx, "swap");
 }
 
 static const struct __DRI2flushExtensionRec ody_flush_extension = {

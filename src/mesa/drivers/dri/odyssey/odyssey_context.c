@@ -14,6 +14,7 @@
 #include "main/extensions.h"
 #include "main/fbobject.h"
 #include "main/framebuffer.h"
+#include "main/readpix.h"
 #include "main/renderbuffer.h"
 #include "main/state.h"
 #include "main/version.h"
@@ -25,6 +26,7 @@
 #include "vbo/vbo.h"
 #include "drivers/common/driverfuncs.h"
 #include "drivers/common/meta.h"
+#include "util/debug.h"
 #include "util/u_memory.h"
 #include "utils.h"
 #include "drm-uapi/odyssey_drm.h"
@@ -238,8 +240,36 @@ void ody_prepare_render(struct ody_context *octx)
 	ody_update_target(octx);
 }
 
+static void ody_draw(struct gl_context *ctx, const struct _mesa_prim *prims, unsigned nr_prims,
+		     const struct _mesa_index_buffer *ib, bool index_bounds_valid,
+		     bool primitive_restart, unsigned restart_index, unsigned min_index,
+		     unsigned max_index, unsigned num_instances, unsigned base_instance)
+{
+	struct ody_context *octx = ody_context(ctx);
+
+	if (unlikely(octx->trace_marks) && nr_prims) {
+		unsigned i, count = 0;
+
+		for (i = 0; i < nr_prims; i++)
+			count += prims[i].count;
+		ody_mark_emit(octx, "draw %u %u", prims[0].mode, count);
+	}
+	_tnl_draw(ctx, prims, nr_prims, ib, index_bounds_valid, primitive_restart, restart_index,
+		  min_index, max_index, num_instances, base_instance);
+}
+
+static void ody_read_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h,
+			    GLenum format, GLenum type, const struct gl_pixelstore_attrib *pack,
+			    GLvoid *pixels)
+{
+	ody_mark(ody_context(ctx), "readpixels %dx%d 0x%x 0x%x", w, h, format, type);
+	_mesa_readpixels(ctx, x, y, w, h, format, type, pack, pixels);
+}
+
 static void ody_init_driver_funcs(struct dd_function_table *functions)
 {
+	functions->Draw = ody_draw;
+	functions->ReadPixels = ody_read_pixels;
 	functions->Flush = ody_flush;
 	functions->Finish = ody_finish;
 	functions->Clear = ody_clear;
@@ -353,12 +383,16 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 		ody_fallback(octx, ODY_FALLBACK_DISABLE, true);
 	}
 	octx->no_tcl = driQueryOptionb(&octx->optionCache, "odyssey_no_tcl");
+	octx->tex_downscale = driQueryOptionb(&octx->optionCache, "odyssey_tex_downscale");
+	octx->trace_marks = env_var_as_boolean("ODYSSEY_TRACE_MARKS", false);
 	octx->frontback_octbytes = driQueryOptionb(&octx->optionCache,
 						   "odyssey_frontback_octbytes");
 
 	/* the traced blend factors, equations and constant colour (3D 9) */
 	ctx->Extensions.EXT_blend_color = true;
 	ctx->Extensions.EXT_blend_minmax = true;
+	/* decompressed into RGBA8 at the upload (odyssey_tex.c), swrast samples them too */
+	ctx->Extensions.EXT_texture_compression_s3tc = true;
 
 	_mesa_override_extensions(ctx);
 	_mesa_compute_version(ctx);

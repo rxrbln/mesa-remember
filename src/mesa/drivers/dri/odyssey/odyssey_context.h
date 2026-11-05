@@ -127,6 +127,8 @@ struct ody_context {
 	struct ody_xform xf;
 	bool hw_tcl;			/* the state runs on the geometry engine */
 	bool no_tcl;			/* driconf odyssey_no_tcl */
+	bool tex_downscale;		/* driconf odyssey_tex_downscale */
+	bool trace_marks;		/* ODYSSEY_TRACE_MARKS=1: stream markers for the kernel trace */
 	bool in_prim;
 	GLenum prim;			/* open hardware primitive */
 	GLenum render_prim;		/* tnl primitive being rendered */
@@ -200,6 +202,12 @@ void ody_emit_sync(struct ody_context *octx);
 void ody_emit_sync_long(struct ody_context *octx);
 void ody_emit_sync_after(struct ody_context *octx);
 void ody_prim_begin(struct ody_context *octx, GLenum mode);
+void ody_mark_emit(struct ody_context *octx, const char *fmt, ...) PRINTFLIKE(2, 3);
+#define ody_mark(octx, ...) \
+	do { \
+		if (unlikely((octx)->trace_marks)) \
+			ody_mark_emit((octx), __VA_ARGS__); \
+	} while (0)
 void ody_prim_end(struct ody_context *octx);
 void ody_clear(struct gl_context *ctx, GLbitfield mask);
 

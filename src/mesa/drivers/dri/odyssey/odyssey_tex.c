@@ -11,13 +11,17 @@
  * cover: one unit, 2D (and 1D as one row), levels up to 32 texels wide and
  * 64 rows (64 texel wide levels add a board-generated second entry, 3D 12b,
  * whose semantics are open), the internal formats of the coverage table.
+ * Larger textures are box filtered down into those limits by default
+ * (driconf odyssey_tex_downscale), compressed ones decompressed on the CPU.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "main/glheader.h"
 #include "main/context.h"
 #include "main/formats.h"
+#include "main/glformats.h"
 #include "main/macros.h"
 #include "main/mipmap.h"
 #include "main/samplerobj.h"
@@ -25,6 +29,7 @@
 #include "main/texobj.h"
 #include "main/texstore.h"
 #include "main/texformat.h"
+#include "main/texcompress.h"
 #include "util/u_memory.h"
 #include "swrast/swrast.h"
 #include "swrast/s_context.h"
@@ -32,8 +37,11 @@
 
 #include "odyssey_context.h"
 
-#define ODY_TEX_MAX_W	32
-#define ODY_TEX_MAX_H	64
+/* the largest level the traced level tables describe (3D 12b) */
+static const struct {
+	unsigned max_w, max_h;
+} ody_tex_limit = { 32, 64 };
+
 #define ODY_TEX_LEVELS	7	/* log2(64) + 1 */
 
 /* board storage of a level (3D 12b level table, 3D 12 upload words, T) */
@@ -64,8 +72,19 @@ static const struct ody_storage ody_storages[ODY_ST_COUNT] = {
 struct ody_tex_obj {
 	struct gl_texture_object base;
 	struct ody_bo *level[ODY_TEX_LEVELS];
-	bool loaded[ODY_TEX_LEVELS];
-	int storage;
+	unsigned lw[ODY_TEX_LEVELS], lh[ODY_TEX_LEVELS];	/* sizes of the level objects */
+	int lst[ODY_TEX_LEVELS];				/* their storage */
+	bool loaded;		/* the board levels hold the current images */
+	unsigned shift;		/* board level i is GL level i + shift */
+	unsigned up_last;	/* last board level loaded */
+	int storage;		/* board storage of the loaded chain */
+};
+
+/* texels handed to the PIO upload */
+enum ody_texel_out {
+	ODY_OUT_RGBA,		/* R, G, B, A bytes */
+	ODY_OUT_A,		/* alpha bytes */
+	ODY_OUT_WHITE_A,	/* 255, 255, 255, A: alpha textures as luminance alpha */
 };
 
 static inline struct ody_tex_obj *ody_tex_obj(struct gl_texture_object *t)
@@ -103,10 +122,9 @@ static void ody_tex_release(struct ody_context *octx, struct ody_tex_obj *t)
 
 	/* the current batch names the objects by handle */
 	ody_cmd_flush(octx);
-	for (i = 0; i < ODY_TEX_LEVELS; i++) {
+	for (i = 0; i < ODY_TEX_LEVELS; i++)
 		ody_bo_reference(&t->level[i], NULL);
-		t->loaded[i] = false;
-	}
+	t->loaded = false;
 	if (octx->tex_bound == &t->base)
 		octx->tex_bound = NULL;
 }
@@ -129,12 +147,10 @@ static void ody_delete_texture(struct gl_context *ctx, struct gl_texture_object 
 	_mesa_delete_texture_object(ctx, tObj);
 }
 
+/* board chains are small (within the level limits): any change reloads all */
 static void ody_tex_dirty(struct gl_context *ctx, struct gl_texture_image *img)
 {
-	struct ody_tex_obj *t = ody_tex_obj(img->TexObject);
-
-	if (img->Level < ODY_TEX_LEVELS)
-		t->loaded[img->Level] = false;
+	ody_tex_obj(img->TexObject)->loaded = false;
 }
 
 /* host layout: bytes R, G, B, A, alpha textures one byte */
@@ -154,6 +170,11 @@ static mesa_format ody_choose_texture_format(struct gl_context *ctx, GLenum targ
 	case GL_DEPTH_COMPONENT32:
 		return _mesa_choose_tex_format(ctx, target, internalFormat, format, type);
 	default:
+		/* S3TC keeps Mesa's compressed storage (GetCompressedTexImage) */
+		if (_mesa_is_compressed_format(ctx, internalFormat) &&
+		    _mesa_is_format_compressed(_mesa_choose_tex_format(ctx, target, internalFormat,
+								       format, type)))
+			return _mesa_choose_tex_format(ctx, target, internalFormat, format, type);
 		return ODY_FORMAT_RGBA;
 	}
 }
@@ -162,15 +183,8 @@ static void ody_teximage(struct gl_context *ctx, GLuint dims, struct gl_texture_
 			 GLenum format, GLenum type, const GLvoid *pixels,
 			 const struct gl_pixelstore_attrib *packing)
 {
-	struct ody_tex_obj *t = ody_tex_obj(img->TexObject);
-
-	if (img->Level < ODY_TEX_LEVELS) {
-		/* the size or format of the level may change */
-		if (t->level[img->Level]) {
-			ody_cmd_flush(ody_context(ctx));
-			ody_bo_reference(&t->level[img->Level], NULL);
-		}
-	}
+	ody_mark(ody_context(ctx), "teximage %ux%u 0x%x", img->Width, img->Height,
+		 img->InternalFormat);
 	_mesa_store_teximage(ctx, dims, img, format, type, pixels, packing);
 	ody_tex_dirty(ctx, img);
 }
@@ -180,22 +194,35 @@ static void ody_texsubimage(struct gl_context *ctx, GLuint dims, struct gl_textu
 			    GLenum format, GLenum type, const GLvoid *pixels,
 			    const struct gl_pixelstore_attrib *packing)
 {
+	ody_mark(ody_context(ctx), "texsubimage %dx%d 0x%x", w, h, format);
 	_mesa_store_texsubimage(ctx, dims, img, x, y, z, w, h, d, format, type, pixels, packing);
+	ody_tex_dirty(ctx, img);
+}
+
+static void ody_compressed_teximage(struct gl_context *ctx, GLuint dims,
+				    struct gl_texture_image *img, GLsizei size, const GLvoid *data)
+{
+	ody_mark(ody_context(ctx), "compressedteximage %ux%u 0x%x", img->Width, img->Height,
+		 img->InternalFormat);
+	_mesa_store_compressed_teximage(ctx, dims, img, size, data);
+	ody_tex_dirty(ctx, img);
+}
+
+static void ody_compressed_texsubimage(struct gl_context *ctx, GLuint dims,
+				       struct gl_texture_image *img, GLint x, GLint y, GLint z,
+				       GLsizei w, GLsizei h, GLsizei d, GLenum format,
+				       GLsizei size, const GLvoid *data)
+{
+	ody_mark(ody_context(ctx), "compressedtexsubimage %dx%d 0x%x", w, h, format);
+	_mesa_store_compressed_texsubimage(ctx, dims, img, x, y, z, w, h, d, format, size, data);
 	ody_tex_dirty(ctx, img);
 }
 
 static void ody_generate_mipmap(struct gl_context *ctx, GLenum target,
 				struct gl_texture_object *tObj)
 {
-	struct ody_tex_obj *t = ody_tex_obj(tObj);
-	unsigned i;
-
 	_mesa_generate_mipmap(ctx, target, tObj);
-	ody_cmd_flush(ody_context(ctx));
-	for (i = 0; i < ODY_TEX_LEVELS; i++) {
-		ody_bo_reference(&t->level[i], NULL);
-		t->loaded[i] = false;
-	}
+	ody_tex_obj(tObj)->loaded = false;
 }
 
 static void ody_finish_render_texture(struct gl_context *ctx, struct gl_renderbuffer *rb)
@@ -212,27 +239,129 @@ static uint32_t ody_tex_word(uint32_t r, uint32_t g, uint32_t b, uint32_t a)
 	return r << 24 | g << 16 | b << 8 | a;
 }
 
-/* 3D 12 "Texture PIO" (t-base-16, x-teximage-rgba8-32, mip levels; T) */
-static bool ody_upload_level(struct ody_context *octx, struct ody_tex_obj *t,
-			     struct gl_texture_image *img, unsigned level)
+/*
+ * The texels of a Mesa image as RGBA or alpha bytes, rows bottom up:
+ * compressed images decompressed (main/texcompress), the host formats of
+ * ody_choose_texture_format copied.  NULL: a format without a path.
+ */
+static GLubyte *ody_image_bytes(struct gl_context *ctx, struct gl_texture_image *img,
+				enum ody_texel_out out)
 {
-	struct gl_context *ctx = &octx->ctx;
-	const struct ody_storage *st = &ody_storages[t->storage];
-	const unsigned w = img->Width, h = img->Height;
-	struct ody_hw *s = &octx->hw;
-	GLubyte *map;
+	const unsigned w = img->Width, h = img->Height, bpp = out == ODY_OUT_A ? 1 : 4;
+	const mesa_format fmt = img->TexFormat;
+	GLubyte *bytes, *map;
 	GLint stride;
 	unsigned x, y;
 
+	if (fmt != ODY_FORMAT_RGBA && fmt != MESA_FORMAT_A_UNORM8 &&
+	    !_mesa_is_format_compressed(fmt))
+		return NULL;
+	bytes = malloc((size_t)w * h * bpp);
+	if (!bytes)
+		return NULL;
+	ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, w, h, GL_MAP_READ_BIT, &map, &stride);
+	if (!map) {
+		free(bytes);
+		return NULL;
+	}
+	if (_mesa_is_format_compressed(fmt)) {
+		GLfloat *f = malloc((size_t)w * h * 4 * sizeof(GLfloat));
+
+		if (f) {
+			_mesa_decompress_image(fmt, w, h, map, stride, f);
+			for (y = 0; y < (size_t)w * h; y++) {
+				GLubyte c[4];
+				unsigned k;
+
+				for (k = 0; k < 4; k++)
+					c[k] = (GLubyte)(CLAMP(f[4 * y + k], 0.0f, 1.0f) * 255.0f + 0.5f);
+				if (bpp == 1)
+					bytes[y] = c[3];
+				else
+					memcpy(bytes + 4 * y, c, 4);
+			}
+			free(f);
+		}
+		ctx->Driver.UnmapTextureImage(ctx, img, 0);
+		if (!f) {
+			free(bytes);
+			return NULL;
+		}
+		return bytes;
+	}
+	for (y = 0; y < h; y++) {
+		const GLubyte *row = map + (GLint)y * stride;
+		GLubyte *d = bytes + (size_t)y * w * bpp;
+
+		if (fmt == MESA_FORMAT_A_UNORM8) {
+			for (x = 0; x < w; x++) {
+				if (bpp == 1) {
+					d[x] = row[x];
+				} else {
+					d[4 * x] = d[4 * x + 1] = d[4 * x + 2] =
+						out == ODY_OUT_WHITE_A ? 255 : 0;
+					d[4 * x + 3] = row[x];
+				}
+			}
+		} else if (bpp == 1) {
+			for (x = 0; x < w; x++)
+				d[x] = row[4 * x + 3];
+		} else {
+			memcpy(d, row, (size_t)w * 4);
+		}
+	}
+	ctx->Driver.UnmapTextureImage(ctx, img, 0);
+	return bytes;
+}
+
+/* box filter of a power of two reduction (the level downscale approximation) */
+static GLubyte *ody_box_filter(const GLubyte *src, unsigned sw, unsigned sh, unsigned dw,
+			       unsigned dh, unsigned bpp)
+{
+	const unsigned fx = sw / dw, fy = sh / dh, n = fx * fy;
+	GLubyte *dst = malloc((size_t)dw * dh * bpp);
+	unsigned x, y, i, j, k;
+
+	if (!dst)
+		return NULL;
+	for (y = 0; y < dh; y++) {
+		for (x = 0; x < dw; x++) {
+			for (k = 0; k < bpp; k++) {
+				unsigned sum = n / 2;
+
+				for (j = 0; j < fy; j++)
+					for (i = 0; i < fx; i++)
+						sum += src[((size_t)(y * fy + j) * sw + x * fx + i) * bpp + k];
+				dst[((size_t)y * dw + x) * bpp + k] = sum / n;
+			}
+		}
+	}
+	return dst;
+}
+
+/* 3D 12 "Texture PIO" (t-base-16, x-teximage-rgba8-32, mip levels; T) */
+static bool ody_upload_level(struct ody_context *octx, struct ody_tex_obj *t, int storage,
+			     const GLubyte *texels, unsigned w, unsigned h, unsigned level)
+{
+	const struct ody_storage *st = &ody_storages[storage];
+	struct ody_hw *s = &octx->hw;
+	unsigned x, y;
+
+	if (t->level[level] && (t->lw[level] != w || t->lh[level] != h ||
+				t->lst[level] != storage)) {
+		/* the batch names the old object */
+		ody_cmd_flush(octx);
+		ody_bo_reference(&t->level[level], NULL);
+	}
 	if (!t->level[level]) {
 		t->level[level] = ody_bo_create_board(octx->screen->fd, ODYSSEY_GEM_TYPE_TEXTURE,
 						      w, h, st->cpp);
 		if (!t->level[level])
 			return false;
+		t->lw[level] = w;
+		t->lh[level] = h;
+		t->lst[level] = storage;
 	}
-	ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, w, h, GL_MAP_READ_BIT, &map, &stride);
-	if (!map)
-		return false;
 	/* a PIO transfer never spans two batches: the setup words and the rows */
 	ody_cmd_space(octx, 192 + (st->alpha8 ? h * (w / 16) * 5 :
 				   w >= 16 ? h * (w / 16) * 17 : h * (4 + w)));
@@ -349,7 +478,7 @@ static bool ody_upload_level(struct ody_context *octx, struct ody_tex_obj *t,
 	if (st->alpha8) {
 		/* 16 one byte texels per packet; widths below 16 are rejected in validation */
 		for (y = 0; y < h; y++) {
-			const GLubyte *row = map + (GLint)y * stride;
+			const GLubyte *row = texels + (size_t)y * w;
 
 			for (x = 0; x < w; x += 16) {
 				unsigned i;
@@ -363,7 +492,7 @@ static bool ody_upload_level(struct ody_context *octx, struct ody_tex_obj *t,
 		}
 	} else if (w >= 16) {
 		for (y = 0; y < h; y++) {
-			const GLubyte *row = map + (GLint)y * stride;
+			const GLubyte *row = texels + (size_t)y * w * 4;
 
 			for (x = 0; x < w; x += 16) {
 				unsigned i;
@@ -380,7 +509,7 @@ static bool ody_upload_level(struct ody_context *octx, struct ody_tex_obj *t,
 	} else {
 		/* rows of 8, 4, 2 and 1 texels: 0x0f?1104b with the count in bits 23..20 */
 		for (y = 0; y < h; y++) {
-			const GLubyte *row = map + (GLint)y * stride;
+			const GLubyte *row = texels + (size_t)y * w * 4;
 
 			ody_cmd_space(octx, 3 + 1 + w);
 			ody_out(octx, ODY_R_ROW);
@@ -395,7 +524,6 @@ static bool ody_upload_level(struct ody_context *octx, struct ody_tex_obj *t,
 		}
 	}
 	ody_prim_end(octx);
-	ctx->Driver.UnmapTextureImage(ctx, img, 0);
 
 	ody_emit_sync(octx);
 	ody_cmd_space(octx, 7);
@@ -407,7 +535,6 @@ static bool ody_upload_level(struct ody_context *octx, struct ody_tex_obj *t,
 	ody_out(octx, 0);
 	ody_out(octx, 0);
 	ody_cmd_use_bo(octx, t->level[level]);
-	t->loaded[level] = true;
 	return true;
 }
 
@@ -465,8 +592,10 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 	const struct gl_sampler_object *samp;
 	struct gl_texture_image *base;
 	struct ody_tex_obj *t;
+	enum ody_texel_out out;
 	bool mipmap;
-	unsigned levels, i, w, h, last;
+	unsigned levels, i, w, h, last, shift = 0;
+	int storage, st;
 	uint32_t env;
 	const GLfloat *ec = fu->EnvColor;
 
@@ -488,24 +617,31 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 	if (tObj->Target != GL_TEXTURE_2D && tObj->Target != GL_TEXTURE_1D)
 		return false;
 	base = tObj->Image[0][tObj->Attrib.BaseLevel];
-	if (!base || tObj->Attrib.BaseLevel != 0)
+	if (!base || tObj->Attrib.BaseLevel != 0 || base->Border)
 		return false;
 	samp = _mesa_get_samplerobj(ctx, 0);
-	w = base->Width;
-	h = base->Height;
 	t = ody_tex_obj(tObj);
-	t->storage = ody_storage_of(base);
-	if (t->storage < 0 || w > ODY_TEX_MAX_W || h > ODY_TEX_MAX_H || base->Border)
+	storage = ody_storage_of(base);
+	if (storage < 0)
 		return false;
+	/* levels above the traced limits: box filtered down (odyssey_tex_downscale) */
+	while ((base->Width >> shift) > ody_tex_limit.max_w ||
+	       (base->Height >> shift) > ody_tex_limit.max_h)
+		shift++;
+	if (shift && !octx->tex_downscale)
+		return false;
+	w = MAX2(base->Width >> shift, 1);
+	h = MAX2(base->Height >> shift, 1);
 	mipmap = samp->Attrib.MinFilter != GL_NEAREST && samp->Attrib.MinFilter != GL_LINEAR;
-	if (mipmap && !tObj->_MipmapComplete)
-		return false;
 	levels = ody_log2(MAX2(w, h)) + 1;
-	last = mipmap ? MIN2((unsigned)tObj->_MaxLevel, levels - 1) : 0;
-	if (mipmap && last != levels - 1)
-		return false;
-	if (ody_storages[t->storage].alpha8 && (w >> last) < 16)
-		return false;
+	last = mipmap ? levels - 1 : 0;
+	if (!octx->tex_downscale) {
+		if (mipmap && (!tObj->_MipmapComplete || (unsigned)tObj->_MaxLevel < last))
+			return false;
+		for (i = 0; i <= last; i++)
+			if (!tObj->Image[0][i] || ody_storage_of(tObj->Image[0][i]) != storage)
+				return false;
+	}
 
 	switch (fu->EnvMode) {
 	case GL_REPLACE: env = 1; break;
@@ -514,16 +650,57 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 	case GL_BLEND: env = 4; break;
 	default: return false;
 	}
-
-	for (i = 0; i <= last; i++) {
-		struct gl_texture_image *img = tObj->Image[0][i];
-
-		if (!img || ody_storage_of(img) != t->storage)
+	/* alpha levels below 16 texels: luminance alpha with white, exact for MODULATE */
+	st = storage;
+	out = ODY_OUT_RGBA;
+	if (storage == ODY_ST_A8) {
+		if (MAX2(w >> last, 1) >= 16) {
+			out = ODY_OUT_A;
+		} else if (env == 2 || octx->tex_downscale) {
+			st = ODY_ST_LA8;
+			out = ODY_OUT_WHITE_A;
+		} else {
 			return false;
-		if (!t->loaded[i] && !ody_upload_level(octx, t, img, i))
-			return false;
-		ody_cmd_use_bo(octx, t->level[i]);
+		}
 	}
+
+	if (!t->loaded || t->shift != shift || t->storage != st || t->up_last < last) {
+		const unsigned bpp = out == ODY_OUT_A ? 1 : 4;
+		GLubyte *base_bytes = NULL;
+
+		for (i = 0; i <= last; i++) {
+			const unsigned lw = MAX2(w >> i, 1), lh = MAX2(h >> i, 1);
+			struct gl_texture_image *img = i + shift < MAX_TEXTURE_LEVELS ?
+						       tObj->Image[0][i + shift] : NULL;
+			GLubyte *bytes;
+			bool ok;
+
+			if (img && img->Width == lw && img->Height == lh &&
+			    ody_storage_of(img) == storage) {
+				bytes = ody_image_bytes(ctx, img, out);
+			} else {
+				if (!base_bytes)
+					base_bytes = ody_image_bytes(ctx, base, out);
+				bytes = base_bytes ? ody_box_filter(base_bytes, base->Width,
+								    base->Height, lw, lh, bpp)
+						   : NULL;
+			}
+			ok = bytes && ody_upload_level(octx, t, st, bytes, lw, lh, i);
+			free(bytes);
+			if (!ok) {
+				free(base_bytes);
+				t->loaded = false;
+				return false;
+			}
+		}
+		free(base_bytes);
+		t->loaded = true;
+		t->shift = shift;
+		t->storage = st;
+		t->up_last = last;
+	}
+	for (i = 0; i <= last; i++)
+		ody_cmd_use_bo(octx, t->level[i]);
 
 	hw->textured = true;
 	hw->texenv[0] = env;
@@ -534,7 +711,7 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 	else
 		hw->texsetup[2] = h | (ody_inset(samp->Attrib.WrapT) << 16);
 	hw->texsetup[3] = 1;
-	hw->texsetup[4] = (1u << 28) | (ody_storages[t->storage].comps << 23) |
+	hw->texsetup[4] = (1u << 28) | (ody_storages[st].comps << 23) |
 			  (ody_wrap(samp->Attrib.WrapS) << 12) |
 			  (ody_wrap(tObj->Target == GL_TEXTURE_1D ? GL_CLAMP_TO_EDGE
 								   : samp->Attrib.WrapT) << 10) |
@@ -545,7 +722,7 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 	hw->tex13[3] = mipmap ? 0x00000f00 : 0;
 	for (i = 0; i < levels; i++) {
 		hw->texlevel[i][0] = i <= last ? t->level[i]->board_base : 0;
-		hw->texlevel[i][1] = (ody_storages[t->storage].level_fmt << 16) | (i <= last ? 2 : 0);
+		hw->texlevel[i][1] = (ody_storages[st].level_fmt << 16) | (i <= last ? 2 : 0);
 		hw->texlevel[i][2] = 0;
 	}
 	hw->texlevels = levels;
@@ -573,6 +750,8 @@ void ody_init_texture_funcs(struct dd_function_table *functions)
 	functions->DeleteTexture = ody_delete_texture;
 	functions->TexImage = ody_teximage;
 	functions->TexSubImage = ody_texsubimage;
+	functions->CompressedTexImage = ody_compressed_teximage;
+	functions->CompressedTexSubImage = ody_compressed_texsubimage;
 	functions->GenerateMipmap = ody_generate_mipmap;
 	functions->FinishRenderTexture = ody_finish_render_texture;
 }

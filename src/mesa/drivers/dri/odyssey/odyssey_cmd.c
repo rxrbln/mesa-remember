@@ -9,6 +9,7 @@
  * outside Begin/End and outside PIO pixel transfers.
  */
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -173,6 +174,33 @@ void ody_cmd_flush(struct ody_context *octx)
 	octx->clip_clobbered = false;
 }
 
+/*
+ * Trace marker (ODYSSEY_SUBMIT_FLAG_MARK): the batch so far goes first, the
+ * string becomes a record of the kernel's write trace, nothing reaches the
+ * board.
+ */
+void ody_mark_emit(struct ody_context *octx, const char *fmt, ...)
+{
+	struct drm_odyssey_submit sub = { 0 };
+	uint32_t words[64 / 4] = { 0 };
+	va_list ap;
+	int n;
+
+	ody_prim_end(octx);
+	ody_cmd_flush(octx);
+	va_start(ap, fmt);
+	n = vsnprintf((char *)words, sizeof(words), fmt, ap);
+	va_end(ap);
+	if (n < 0)
+		return;
+	n = MIN2(n + 1, (int)sizeof(words));
+	sub.cmds = (uintptr_t)words;
+	sub.ndw = (n + 3) / 4;
+	sub.ctx = octx->hwctx;
+	sub.flags = ODYSSEY_SUBMIT_FLAG_MARK;
+	drmIoctl(octx->screen->fd, DRM_IOCTL_ODYSSEY_SUBMIT, &sub);
+}
+
 void ody_cmd_finish(struct ody_context *octx)
 {
 	ody_cmd_flush(octx);
@@ -324,6 +352,7 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 	uint32_t cmask, dsmask = 0;
 	unsigned i;
 
+	ody_mark(octx, "clear 0x%x", mask);
 	ody_prepare_render(octx);
 	ody_update_fallbacks(ctx);
 	t = octx->target;
