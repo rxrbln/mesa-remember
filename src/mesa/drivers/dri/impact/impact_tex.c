@@ -279,6 +279,56 @@ assign_slots(struct impact_screen *screen, struct impact_texobj *t,
    return true;
 }
 
+/* 3D texture words: 0x181 2D dims with log2w + 1 and log2d << 19, 0x1a2
+ * likewise, 0x18a constant, 0xe3d word 5 in 4096-texel units; traced for
+ * 16x16x16 only (teximage3d-16: 0x204445, 0x450, 0x0c001110, 1) [I rule]
+ */
+struct impact_tex3d {
+   uint32_t r181, r1a2, r18a, w5;
+};
+
+static void
+tex3d_words(unsigned W, unsigned H, unsigned D, struct impact_tex3d *w)
+{
+   const unsigned lw = util_logbase2(W), lh = util_logbase2(H);
+   const unsigned ld = util_logbase2(D);
+
+   w->r181 = (lh << 12) | (lw << 8) | (lh << 4) | (lw + 1) | (ld << 19);
+   w->r1a2 = (lh << 8) | ((lw + 1) << 4);
+   w->r18a = 0x0c001110;
+   w->w5 = MAX2(W * H * D / 4096, 1);
+}
+
+static bool
+tex3d_traced(const struct gl_texture_image *img)
+{
+   return img->Width == 16 && img->Height == 16 && img->Depth == 16 &&
+          img->_BaseFormat == GL_RGBA &&
+          tex_class(img->_BaseFormat, img->InternalFormat) == &class_rgba;
+}
+
+/* One level in whole 8 KiB pages; slot word with bit 8, word 4 the slot
+ * (teximage3d-16: 0x100, 0) [I]
+ */
+static bool
+assign_slots_3d(struct impact_screen *screen, struct impact_texobj *t,
+                unsigned W, unsigned H, unsigned D)
+{
+   const uint64_t bytes = (uint64_t) W * H * D * 4;
+   struct impact_tex3d w;
+   unsigned cur;
+
+   if (!tram_alloc(screen, t, DIV_ROUND_UP(bytes, IMPACT_TRAM_PAGE)))
+      return false;
+   tex3d_words(W, H, D, &w);
+   cur = t->offset / IMPACT_TRAM_PAGE;
+   t->nlevels = 1;
+   t->level[0].slot = cur | 0x100;
+   t->level[0].w4 = cur;
+   t->level[0].w5 = w.w5;
+   return true;
+}
+
 /* RGBA-ub pixel-path words for B bytes per transfer line: I2F 0xd91 {B|4,
  * 0x4064, 0x464, B/24, B%24, 1/255}, colour matrix 0x1b4 {B/8, B%8, ...},
  * clamp 0xdf3, cleanup 0x187 [T values; I: B rules fit every traced width]
@@ -463,6 +513,101 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    impact_reg1(cb, 0x181, 0, 0x2f0);
 }
 
+/* TexImage3DEXT of the vendor client: 2D setup, the volume in one DMA row,
+ * 0x8d20 word 5 = depth and mode bit 8, no 0x9b/0x9c brackets (teximage3d-16)
+ * [T]; the 0x111 written first is the traced 0x40400
+ */
+static void
+emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
+               int sel, unsigned W, unsigned H, unsigned D)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   static const uint32_t pre[3][3] = {
+      { 0x1a0, 0, 0x308 }, { 0x18b, 0, 0x302 }, { 0x111, 0x40400, 0x284 }
+   };
+   static const uint32_t chain[8] = {
+      0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x352d, 0xdf3
+   };
+   static const uint32_t zero1[1] = { 0 };
+   static const uint32_t e31e[1] = { 0x152 };
+   static const uint32_t save_rss[5] = { 0xffffffff, 0x01400000, 0, 0, 3 };
+   static const uint32_t e43[6] = { 0, 0, 0, 0, 1, 0 };
+   static const uint32_t r156[1][2] = { { 0x156, 0xffffffff } };
+   const uint32_t e3d[6] = {
+      W, 0, 0, t->level[0].slot, t->level[0].w4, t->level[0].w5
+   };
+   const uint32_t e34[5] = { 0, 0, W, H, (H << 16) | W };
+   const unsigned wpl = MIN2(W * H, 64), lines = W * H / wpl;
+   const unsigned bytes = wpl * 4;
+   const uint32_t r159[1][2] = {
+      { 0x159, ((bytes % 8) ? 0x00c10000 : 0x00c00000) | t->cls->r159 }
+   };
+   const uint32_t xfer[8] = {
+      wpl, 0, 0, lines % 3, lines / 3, D, 0x511a, 0x198
+   };
+   const uint32_t total = W * H * D * 4;
+   struct impact_tex3d w;
+
+   tex3d_words(W, H, D, &w);
+   impact_op0(cb, IMP_OP_TEX_DISABLE);
+   impact_reglist(cb, pre, 3);
+   impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
+   impact_reg1(cb, 0x1a1, t->cls->r1a1, 0x30a);
+   impact_reg1(cb, 0x1a2, w.r1a2, 0x30c);
+   impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
+   impact_gemem(cb, true, 0x13b, chain, 8, chain, 8);
+   impact_gemem(cb, true, 0x132, zero1, 1, NULL, 0);
+   impact_gemem(cb, false, 0xe3d, e3d, 6, NULL, 0);
+   impact_gemem(cb, false, 0x31e, e31e, 1, NULL, 0);
+   impact_emit_rgba_ub_path(imp, bytes, MAX2(wpl / W, 1));
+   impact_reglist_b(cb, r159, 1);
+   impact_gemem(cb, false, 0xe34, e34, 5, NULL, 0);
+   impact_gemem(cb, false, 0xe43, e43, 6, NULL, 0);
+   impact_opv(cb, IMP_OP_PIXEL_XFER, 8, xfer);
+   impact_emit_dma_write(imp, sel, total, 0, 1, total);
+   impact_reglist_b(cb, r156, 1);
+   impact_op0(cb, IMP_OP_RSS_RESTORE);
+}
+
+static bool
+upload_3d(struct impact_context *imp, struct impact_texobj *t,
+          struct gl_texture_image *img)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const unsigned W = img->Width, H = img->Height, D = img->Depth;
+   struct impact_bo *bo;
+   GLubyte *map;
+   GLint stride;
+   unsigned y, z;
+   int sel;
+
+   bo = impact_staging_get(imp, (uint64_t) W * H * D * 4);
+   if (!bo)
+      return false;
+   for (z = 0; z < D; z++) {
+      GLubyte *dst = (GLubyte *) bo->map + (size_t) z * W * H * 4;
+
+      ctx->Driver.MapTextureImage(ctx, img, z, 0, 0, W, H, GL_MAP_READ_BIT,
+                                  &map, &stride);
+      if (!map) {
+         impact_staging_put(imp, bo);
+         return false;
+      }
+      for (y = 0; y < H; y++)
+         memcpy(dst + y * W * 4, map + y * stride, W * 4);
+      ctx->Driver.UnmapTextureImage(ctx, img, z);
+      if (img->_BaseFormat == GL_ALPHA)
+         for (y = 0; y < W * H; y++)
+            dst[y * 4 + 0] = dst[y * 4 + 1] = dst[y * 4 + 2] = 0xff;
+   }
+
+   sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_READ);
+   if (sel >= 0)
+      emit_upload_3d(imp, t, sel, W, H, D);
+   impact_staging_put(imp, bo);
+   return sel >= 0;
+}
+
 static bool
 upload_level(struct impact_context *imp, struct impact_texobj *t,
              struct gl_texture_image *img, unsigned hwlevel, unsigned last,
@@ -505,13 +650,32 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
    return sel >= 0;
 }
 
+/* 3D textures on the board: the traced shape, others with tex3dany */
+static bool
+tex3d_hw(const struct gl_texture_object *t)
+{
+   const struct gl_texture_image *img = t->Image[0][t->Attrib.BaseLevel];
+
+   if ((IMPACT_DEBUG & IMPACT_DEBUG_NO_TEX3D) || !img)
+      return false;
+   if (tex3d_traced(img) || (IMPACT_DEBUG & IMPACT_DEBUG_TEX3D_ANY))
+      return true;
+   if (IMPACT_DEBUG & IMPACT_DEBUG_FALLBACK)
+      fprintf(stderr, "impact: untraced 3D texture %ux%ux%u drawn untextured\n",
+              img->Width, img->Height, img->Depth);
+   return false;
+}
+
 bool
 impact_texture_enabled(struct gl_context *ctx)
 {
    const struct gl_texture_object *t = ctx->Texture.Unit[0]._Current;
 
-   return (ctx->Texture._EnabledCoordUnits & 1) && t &&
-          (t->Target == GL_TEXTURE_2D || t->Target == GL_TEXTURE_1D);
+   if (!(ctx->Texture._EnabledCoordUnits & 1) || !t)
+      return false;
+   if (t->Target == GL_TEXTURE_3D)
+      return tex3d_hw(t);
+   return t->Target == GL_TEXTURE_2D || t->Target == GL_TEXTURE_1D;
 }
 
 static bool
@@ -582,6 +746,82 @@ rotr16(uint32_t v, unsigned n)
    return ((v >> n) | (v << (16 - n))) & 0xffff;
 }
 
+static uint32_t
+border_word(const struct gl_sampler_object *samp, unsigned c)
+{
+   const float *bc = samp->Attrib.state.border_color.f;
+
+   if (IMPACT_DEBUG & IMPACT_DEBUG_NO_BORDER)
+      return 0;
+   return impact_color12(bc[c + 1]) << 12 | impact_color12(bc[c]);
+}
+
+/* Draw setup of a 3D texture (teximage3d-16) [T]: one level, the MIN
+ * filter's base-level part as the vendor client sends it, 0x180 bit 23
+ */
+static void
+emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
+                      const struct gl_sampler_object *samp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   struct impact_cmdbuf *cb = &imp->cmd;
+   struct gl_texture_object *tobj = &t->base.base;
+   struct gl_texture_image *img = tobj->Image[0][tobj->Attrib.BaseLevel];
+   const GLenum min = samp->Attrib.MinFilter;
+   const unsigned W = img->Width, H = img->Height, D = img->Depth;
+   struct impact_tex3d w;
+
+   t->last_use = ++imp->screen->tram.clock;
+   if (t->base.dirty || !t->resident) {
+      t->cls = tex_class(img->_BaseFormat, img->InternalFormat);
+      tram_release(imp->screen, t);
+      if (!assign_slots_3d(imp->screen, t, W, H, D)) {
+         fprintf(stderr, "impact: 3D texture of %ux%ux%u exceeds texture memory\n",
+                 W, H, D);
+         return;
+      }
+      upload_3d(imp, t, img);
+      t->base.dirty = false;
+   }
+
+   tex3d_words(W, H, D, &w);
+   imp->tex_on = true;
+   {
+      const GLenum min0 = min == GL_LINEAR || min == GL_LINEAR_MIPMAP_NEAREST ||
+                          min == GL_LINEAR_MIPMAP_LINEAR ? GL_LINEAR : GL_NEAREST;
+      const uint32_t setup[2][3] = {
+         { 0x18a, w.r18a, 0x300 },
+         { 0x180, 0x800000 | t->cls->r180 |
+                  impact_tex_filter_word(min0, samp->Attrib.MagFilter,
+                                         samp->Attrib.WrapS, samp->Attrib.WrapT),
+           0x2ee },
+      };
+      const uint32_t r111[3] = {
+         0x111, t->cls->r111 | env_bits(ctx->Texture.FixedFuncUnit[0].EnvMode) | 1,
+         0x284
+      };
+      const uint32_t r184[3][3] = {
+         { 0x184, border_word(samp, 0), 0x2f6 },
+         { 0x185, border_word(samp, 2), 0x2f8 },
+         { 0x190, 0, 0xc52 }
+      };
+      const uint32_t slot[4] = { 0xc52, 0xc53, 0x191, t->level[0].slot };
+      const uint32_t dims[3][3] = {
+         { 0x181, w.r181, 0x2f0 },
+         { 0x183, 1, 0x2f4 },
+         { 0x18c, (rotr16(W, 3) << 16) | H, 0x304 },
+      };
+
+      impact_reglist(cb, setup, 2);
+      impact_op0(cb, IMP_OP_TEX_ENABLE);
+      impact_reglist(cb, &r111, 1);
+      impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
+      impact_reglist(cb, r184, 3);
+      impact_opv(cb, IMP_OP_TEX_SLOT, 4, slot);
+      impact_reglist(cb, dims, 3);
+   }
+}
+
 void
 impact_emit_texture_state(struct impact_context *imp)
 {
@@ -611,6 +851,10 @@ impact_emit_texture_state(struct impact_context *imp)
 
    t = (struct impact_texobj *) tobj;
    samp = _mesa_get_samplerobj(ctx, 0);
+   if (tobj->Target == GL_TEXTURE_3D) {
+      emit_texture_state_3d(imp, t, samp);
+      return;
+   }
    base = tobj->Attrib.BaseLevel;
    mip = is_mipmap_filter(samp->Attrib.MinFilter);
    nlevels = mip ? tobj->_MaxLevel - base + 1 : 1;
@@ -656,13 +900,9 @@ impact_emit_texture_state(struct impact_context *imp)
    imp->tex_on = true;
    {
       const uint32_t r111[3] = { 0x111, env | 1, 0x284 };
-      const float *bc = samp->Attrib.state.border_color.f;
-      const bool border = !(IMPACT_DEBUG & IMPACT_DEBUG_NO_BORDER);
       const uint32_t r184[3][3] = {
-         { 0x184, border ? impact_color12(bc[1]) << 12 | impact_color12(bc[0]) : 0,
-           0x2f6 },
-         { 0x185, border ? impact_color12(bc[3]) << 12 | impact_color12(bc[2]) : 0,
-           0x2f8 },
+         { 0x184, border_word(samp, 0), 0x2f6 },
+         { 0x185, border_word(samp, 2), 0x2f8 },
          { 0x190, 0, 0xc52 }
       };
       const uint32_t dims[3][3] = {
