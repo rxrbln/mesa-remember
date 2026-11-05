@@ -268,6 +268,7 @@ emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
    }
 }
 
+/* Material inside Begin/End: no traced GE sequence, tnl lights it */
 static bool
 material_per_vertex(const struct vertex_buffer *VB)
 {

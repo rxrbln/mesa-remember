@@ -346,6 +346,7 @@ emit_texgen(struct impact_context *imp)
          impact_opv(cb, IMP_OP_TEXGEN_PLANE_SEL, 2, sel);
          impact_opf(cb, IMP_OP_TEXGEN_PLANE, 4, u->ObjectPlane[i]);
       } else if (gen[i]->Mode == GL_EYE_LINEAR) {
+         /* plane token traced at MakeCurrent (identity modelview) only [I] */
          const uint32_t sel[2] = { GL_S + i, GL_EYE_PLANE };
 
          impact_opv(cb, IMP_OP_TEXGEN_PLANE_SEL, 2, sel);
@@ -383,6 +384,7 @@ emit_polygon(struct impact_context *imp)
    impact_op0(cb, ctx->Polygon.CullFlag ? IMP_OP_CULL_ON : IMP_OP_CULL_OFF);
    impact_opv(cb, IMP_OP_POLY_OFFSET, 3, offset);
    impact_op1(cb, IMP_OP_POLY_OFFSET_FILL, ctx->Polygon.OffsetFill);
+   /* POLYGON_OFFSET_LINE/POINT: no traced enable token, not sent */
 }
 
 /* Polygon stipple: rows MSB first as the client bytes, enable resends [T] */

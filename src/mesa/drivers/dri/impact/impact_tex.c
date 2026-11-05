@@ -77,7 +77,8 @@ static const struct impact_tex_class class_la4 = { 0x40408, 0, 0x34002, 0xa0 };
 static const struct impact_tex_class class_la8 = { 0x40408, 0x4, 0x34022, 0xa0 };
 
 /* Traced internal formats only; ALPHA and INTENSITY formats emit nothing in
- * the vendor client [T] and stay RGBA images (colour white for ALPHA)
+ * the vendor client [T] and stay RGBA images (colour white for ALPHA).  Every
+ * class takes RGBA-sized texture memory: board storage size untraced [I]
  */
 static const struct impact_tex_class *
 tex_class(GLenum base, GLint ifmt)
