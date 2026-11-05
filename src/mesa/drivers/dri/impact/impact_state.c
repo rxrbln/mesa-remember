@@ -554,10 +554,15 @@ impact_hw_tcl_possible(struct gl_context *ctx)
    const struct gl_texgen *gen[4] = { &u->GenS, &u->GenT, &u->GenR, &u->GenQ };
    unsigned i;
 
-   if (ctx->Light.Enabled &&
-       ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR)
+   /* no GE token for the colour sum (GL 1.2) */
+   if (_mesa_need_secondary_color(ctx))
       return false;
-   if (ctx->Transform.RescaleNormals)
+   if (ctx->Transform.RescaleNormals &&
+       (IMPACT_DEBUG & IMPACT_DEBUG_SW_RESCALE))
+      return false;
+   /* REPLACE takes the lit alpha (or colour for ALPHA textures) */
+   if (ctx->Light.Enabled && impact_texture_enabled(ctx) &&
+       u->EnvMode == GL_REPLACE && !(IMPACT_DEBUG & IMPACT_DEBUG_WHITE_REPLACE))
       return false;
    for (i = 0; i < 4; i++) {
       if ((u->TexGenEnabled & (1 << i)) &&

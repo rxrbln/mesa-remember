@@ -108,6 +108,14 @@ enum {
    IMPACT_ST_ALL	= (1 << 18) - 1,
 };
 
+/* Fragment colour sent for TexEnv REPLACE (MODULATE word) */
+enum impact_replace {
+   IMPACT_REPLACE_NONE,
+   IMPACT_REPLACE_WHITE,	/* RGBA, LA, INTENSITY */
+   IMPACT_REPLACE_WHITE_RGB,	/* RGB, LUMINANCE: fragment alpha */
+   IMPACT_REPLACE_ALPHA_ONE,	/* ALPHA: fragment colour, alpha 1 */
+};
+
 /* How the GE transforms the vertices it gets */
 enum impact_tcl_mode {
    IMPACT_TCL_HW,		/* object coordinates, GE T&L */
@@ -127,7 +135,8 @@ struct impact_context {
    GLbitfield new_gl_state;
    GLbitfield dirty;
    enum impact_tcl_mode tcl_mode;
-   bool tex_replace_white;	/* REPLACE emulated by white MODULATE */
+   enum impact_replace tex_replace;
+   bool tex_replace_white;	/* GE lighting off for REPLACE (whitereplace) */
    bool tex_on;			/* texturing enabled in the GE */
 
    /* staging host objects for DMA */
@@ -170,6 +179,14 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_FALLBACK	0x1
 #define IMPACT_DEBUG_CMD	0x2
 #define IMPACT_DEBUG_DRI	0x4
+/* force the earlier software or RGBA path of a hardware feature */
+#define IMPACT_DEBUG_SW_RESCALE	0x8
+#define IMPACT_DEBUG_RGBA_TEX	0x10
+#define IMPACT_DEBUG_NO_TEX3D	0x20
+#define IMPACT_DEBUG_NO_BORDER	0x40
+#define IMPACT_DEBUG_WHITE_REPLACE 0x80
+/* hardware 3D textures beyond the traced shape [I] */
+#define IMPACT_DEBUG_TEX3D_ANY	0x100
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 

@@ -59,6 +59,12 @@ static const struct debug_control debug_control[] = {
    { "fall", IMPACT_DEBUG_FALLBACK },
    { "cmd",  IMPACT_DEBUG_CMD },
    { "dri",  IMPACT_DEBUG_DRI },
+   { "swrescale", IMPACT_DEBUG_SW_RESCALE },
+   { "rgbatex", IMPACT_DEBUG_RGBA_TEX },
+   { "notex3d", IMPACT_DEBUG_NO_TEX3D },
+   { "noborder", IMPACT_DEBUG_NO_BORDER },
+   { "whitereplace", IMPACT_DEBUG_WHITE_REPLACE },
+   { "tex3dany", IMPACT_DEBUG_TEX3D_ANY },
    { NULL,   0 }
 };
 

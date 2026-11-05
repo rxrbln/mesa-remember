@@ -39,6 +39,7 @@
 #include "main/framebuffer.h"
 #include "main/macros.h"
 #include "main/state.h"
+#include "math/m_matrix.h"
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
@@ -63,9 +64,12 @@ struct impact_attr {
 
 struct impact_vsrc {
    struct impact_attr pos, color, spec, normal, tex;
-   bool use_color, use_spec, use_normal, use_tex, white;
+   bool use_color, use_spec, use_normal, use_tex;
+   enum impact_replace replace;
    bool eye;		/* positions multiplied by the modelview here */
    const GLfloat *mv;
+   GLfloat nscale;	/* RESCALE_NORMAL factor applied before the GE */
+   unsigned tex_size;	/* texcoord components the texture target uses */
 };
 
 static void
@@ -89,11 +93,16 @@ emit_color(struct impact_cmdbuf *cb, const struct impact_vsrc *s, GLuint i)
    const GLfloat *c;
 
    p[0] = IMP_COLOR4F;
-   if (s->white) {
+   c = attr_at(&s->color, i);
+   if (s->replace == IMPACT_REPLACE_WHITE) {
       p[1] = p[2] = p[3] = p[4] = impact_fui(1.0f);
       return;
    }
-   c = attr_at(&s->color, i);
+   if (s->replace == IMPACT_REPLACE_WHITE_RGB) {
+      p[1] = p[2] = p[3] = impact_fui(1.0f);
+      p[4] = impact_fui(s->color.size > 3 ? c[3] : 1.0f);
+      return;
+   }
    if (s->use_spec) {
       /* single colour: lit secondary colour added before texturing */
       const GLfloat *sp = attr_at(&s->spec, i);
@@ -105,7 +114,8 @@ emit_color(struct impact_cmdbuf *cb, const struct impact_vsrc *s, GLuint i)
       p[2] = impact_fui(c[1]);
       p[3] = impact_fui(c[2]);
    }
-   p[4] = impact_fui(s->color.size > 3 ? c[3] : 1.0f);
+   p[4] = impact_fui(s->color.size > 3 && s->replace != IMPACT_REPLACE_ALPHA_ONE ?
+                     c[3] : 1.0f);
 }
 
 static void
@@ -115,9 +125,9 @@ emit_normal(struct impact_cmdbuf *cb, const struct impact_vsrc *s, GLuint i)
    uint32_t *p = impact_cmd_space(cb, 4);
 
    p[0] = IMP_NORMAL3F;
-   p[1] = impact_fui(n[0]);
-   p[2] = impact_fui(n[1]);
-   p[3] = impact_fui(n[2]);
+   p[1] = impact_fui(n[0] * s->nscale);
+   p[2] = impact_fui(n[1] * s->nscale);
+   p[3] = impact_fui(n[2] * s->nscale);
 }
 
 static void
@@ -126,7 +136,13 @@ emit_tex(struct impact_cmdbuf *cb, const struct impact_vsrc *s, GLuint i)
    const GLfloat *t = attr_at(&s->tex, i);
    uint32_t *p;
 
-   if (s->tex.size < 4) {
+   if (s->tex.size < 4 && s->tex_size == 3) {
+      p = impact_cmd_space(cb, 4);
+      p[0] = IMP_TEXCOORD3F;
+      p[1] = impact_fui(t[0]);
+      p[2] = impact_fui(s->tex.size > 1 ? t[1] : 0.0f);
+      p[3] = impact_fui(s->tex.size > 2 ? t[2] : 0.0f);
+   } else if (s->tex.size < 4) {
       p = impact_cmd_space(cb, 3);
       p[0] = IMP_TEXCOORD2F;
       p[1] = impact_fui(t[0]);
@@ -270,20 +286,69 @@ scissor_empty(struct gl_context *ctx)
            ctx->Scissor.ScissorArray[0].Height <= 0);
 }
 
-/* REPLACE has the MODULATE word in register 0x111 [T]: modulate a white
- * fragment colour instead (alpha of RGB/L textures becomes 1) [I]
+/* REPLACE has the MODULATE word in register 0x111 [T]: modulate a fragment
+ * colour that passes what REPLACE keeps of the texture (GL 1.1 table 3.16)
  */
+static enum impact_replace
+replace_mode(struct gl_context *ctx)
+{
+   const struct gl_texture_object *t = ctx->Texture.Unit[0]._Current;
+   const struct gl_texture_image *img;
+
+   if (!impact_texture_enabled(ctx) ||
+       ctx->Texture.FixedFuncUnit[0].EnvMode != GL_REPLACE)
+      return IMPACT_REPLACE_NONE;
+   img = t->Image[0][t->Attrib.BaseLevel];
+   if ((IMPACT_DEBUG & IMPACT_DEBUG_WHITE_REPLACE) || !img)
+      return IMPACT_REPLACE_WHITE;
+   switch (img->_BaseFormat) {
+   case GL_RGB:
+   case GL_LUMINANCE:
+      return IMPACT_REPLACE_WHITE_RGB;
+   case GL_ALPHA:
+      return IMPACT_REPLACE_ALPHA_ONE;
+   default:
+      return IMPACT_REPLACE_WHITE;
+   }
+}
+
 static void
 update_replace(struct impact_context *imp)
 {
-   struct gl_context *ctx = &imp->glCtx;
-   const bool rw = impact_texture_enabled(ctx) &&
-                   ctx->Texture.FixedFuncUnit[0].EnvMode == GL_REPLACE;
+   const enum impact_replace m = replace_mode(&imp->glCtx);
+   const bool nolight = m != IMPACT_REPLACE_NONE &&
+                        (IMPACT_DEBUG & IMPACT_DEBUG_WHITE_REPLACE);
 
-   if (rw != imp->tex_replace_white) {
-      imp->tex_replace_white = rw;
+   imp->tex_replace = m;
+   if (nolight != imp->tex_replace_white) {
+      imp->tex_replace_white = nolight;
       imp->dirty |= IMPACT_ST_LIGHT | IMPACT_ST_MATERIAL;
    }
+}
+
+/* GL rescale factor of the eye normal; the GE transform is linear, so the
+ * object normal is scaled by it before the GE
+ */
+static GLfloat
+rescale_factor(struct gl_context *ctx)
+{
+   const GLmatrix *mv = ctx->ModelviewMatrixStack.Top;
+   const GLfloat *m = mv->inv;
+   GLfloat f;
+
+   if (!ctx->Transform.RescaleNormals || ctx->Transform.Normalize ||
+       _math_matrix_is_length_preserving(mv))
+      return 1.0f;
+   f = m[2] * m[2] + m[6] * m[6] + m[10] * m[10];
+   return f < 1e-12f ? 1.0f : 1.0f / sqrtf(f);
+}
+
+static unsigned
+tex_coord_size(struct gl_context *ctx)
+{
+   const struct gl_texture_object *t = ctx->Texture.Unit[0]._Current;
+
+   return t && t->Target == GL_TEXTURE_3D ? 3 : 2;
 }
 
 static GLboolean
@@ -315,9 +380,11 @@ impact_run_hwtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    texgen_normals = (ctx->Texture.FixedFuncUnit[0].TexGenEnabled &&
                      (ctx->Texture.FixedFuncUnit[0]._GenFlags & TEXGEN_SPHERE_MAP));
    s.use_color = true;
-   s.white = imp->tex_replace_white;
+   s.replace = imp->tex_replace;
    s.use_normal = ctx->Light.Enabled || texgen_normals;
    s.use_tex = impact_texture_enabled(ctx);
+   s.nscale = s.use_normal ? rescale_factor(ctx) : 1.0f;
+   s.tex_size = tex_coord_size(ctx);
 
    emit_prims(imp, VB, &s);
    return GL_FALSE;
@@ -345,10 +412,11 @@ impact_run_swtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    attr_from(&s.spec, VB->AttribPtr[_TNL_ATTRIB_COLOR1]);
    attr_from(&s.tex, VB->AttribPtr[_TNL_ATTRIB_TEX0]);
    s.use_color = true;
-   s.white = imp->tex_replace_white;
-   s.use_spec = ctx->Light.Enabled &&
-                ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR;
+   s.replace = imp->tex_replace;
+   s.use_spec = _mesa_need_secondary_color(ctx);
    s.use_tex = impact_texture_enabled(ctx);
+   s.nscale = 1.0f;
+   s.tex_size = tex_coord_size(ctx);
    s.eye = true;
    s.mv = ctx->ModelviewMatrixStack.Top->m;
 

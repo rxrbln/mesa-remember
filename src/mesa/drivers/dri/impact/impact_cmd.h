@@ -197,6 +197,7 @@ enum impact_op {
 #define IMP_COLOR4F		0x00000210u
 #define IMP_NORMAL3F		0x0000070cu
 #define IMP_TEXCOORD2F		0x40000808u
+#define IMP_TEXCOORD3F		0x2000080cu	/* [S] by the prefix rule */
 #define IMP_TEXCOORD4F		0x00000810u	/* [S] by the prefix rule */
 #define IMP_RASTERPOS3F		0x2000380cu
 
