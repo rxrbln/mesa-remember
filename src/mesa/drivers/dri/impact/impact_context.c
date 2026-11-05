@@ -1,0 +1,413 @@
+/*
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * All Rights Reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * on the rights to use, copy, modify, merge, publish, distribute, sub
+ * license, and/or sell copies of the Software, and to permit persons to whom
+ * the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.  IN NO EVENT SHALL
+ * THE AUTHORS AND/OR THEIR SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+/**
+ * \file impact_context.c
+ * GE context (CTX_CREATE/BIND/DESTROY), the MakeCurrent initial state
+ * stream, flush/finish and the DMA staging objects.
+ */
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xf86drm.h>
+
+#include "drm-uapi/impact_drm.h"
+#include "main/api_exec.h"
+#include "main/context.h"
+#include "main/extensions.h"
+#include "main/framebuffer.h"
+#include "main/fbobject.h"
+#include "main/version.h"
+#include "main/vtxfmt.h"
+#include "swrast/swrast.h"
+#include "swrast_setup/swrast_setup.h"
+#include "tnl/tnl.h"
+#include "vbo/vbo.h"
+#include "drivers/common/driverfuncs.h"
+#include "drivers/common/meta.h"
+#include "util/u_memory.h"
+#include "util/driconf.h"
+
+#include "impact_context.h"
+#include "impact_mc.h"
+
+void
+impact_flush_cmds(struct impact_context *imp)
+{
+   struct gl_framebuffer *fb = imp->glCtx.DrawBuffer;
+   unsigned i;
+
+   if (!imp->cmd.used)
+      return;
+
+   /* Board objects order the rendering against swaps and scanout */
+   if (fb && _mesa_is_winsys_fbo(fb) && fb != _mesa_get_incomplete_framebuffer()) {
+      struct impact_framebuffer *ifb = (struct impact_framebuffer *) fb;
+
+      for (i = 0; i < 2; i++)
+         if (ifb->color_rb[i] && ifb->color_rb[i]->bo)
+            impact_cmd_add_bo(&imp->cmd, ifb->color_rb[i]->bo,
+                              IMPACT_SUBMIT_BO_WRITE);
+   }
+
+   if (IMPACT_DEBUG & IMPACT_DEBUG_CMD) {
+      fprintf(stderr, "impact: submit %u words, %u objects\n",
+              imp->cmd.used, imp->cmd.nr_bos);
+      for (i = 0; i < imp->cmd.used; i++)
+         fprintf(stderr, "%08x%c", imp->cmd.words[i], (i & 7) == 7 ? '\n' : ' ');
+      fprintf(stderr, "\n");
+   }
+
+   impact_cmd_submit(&imp->cmd);
+}
+
+void
+impact_finish(struct impact_context *imp)
+{
+   impact_flush_cmds(imp);
+   impact_cmd_wait_seq(&imp->cmd, imp->cmd.last_seq, false);
+}
+
+/* glFlush: 0x3600 [T]; the 0x20010 flag write of the vendor client is
+ * kernel work
+ */
+static void
+impactFlush(struct gl_context *ctx, unsigned gallium_flush_flags)
+{
+   struct impact_context *imp = IMPACT_CONTEXT(ctx);
+
+   FLUSH_VERTICES(ctx, 0, 0);
+   if (imp->cmd.used)
+      impact_op0(&imp->cmd, IMP_OP_FLUSH);
+   impact_flush_cmds(imp);
+   imp->front_buffer_dirty = GL_FALSE;
+}
+
+static void
+impactFinish(struct gl_context *ctx)
+{
+   struct impact_context *imp = IMPACT_CONTEXT(ctx);
+
+   impactFlush(ctx, 0);
+   impact_cmd_wait_seq(&imp->cmd, imp->cmd.last_seq, false);
+}
+
+/* Lists a host object for DMA in the current submission and returns its
+ * selector; a full selector set flushes first.
+ */
+int
+impact_dma_bo(struct impact_context *imp, struct impact_bo *bo, uint32_t flags)
+{
+   int sel = impact_cmd_add_bo(&imp->cmd, bo, flags);
+
+   if (sel < 0) {
+      impact_flush_cmds(imp);
+      sel = impact_cmd_add_bo(&imp->cmd, bo, flags);
+   }
+   return sel;
+}
+
+static bool
+impact_staging_busy(struct impact_context *imp, struct impact_bo *bo)
+{
+   unsigned i;
+
+   for (i = 0; i < imp->cmd.nr_bos; i++)
+      if (imp->cmd.bo_refs[i] == bo)
+         return true;
+   return impact_cmd_wait_seq(&imp->cmd, bo->last_seq, true) == -EBUSY;
+}
+
+/* An idle host object of at least size bytes, mapped */
+struct impact_bo *
+impact_staging_get(struct impact_context *imp, uint64_t size)
+{
+   struct impact_bo *bo;
+   unsigned i;
+
+   for (i = 0; i < imp->nr_staging; i++) {
+      bo = imp->staging[i];
+      if (bo->size >= size && !impact_staging_busy(imp, bo)) {
+         imp->staging[i] = imp->staging[--imp->nr_staging];
+         return bo;
+      }
+   }
+
+   size = MAX2(util_next_power_of_two64(size), 64 * 1024);
+   bo = impact_bo_create_host(&imp->screen->bom, size);
+   if (bo && !impact_bo_map(bo)) {
+      impact_bo_unref(bo);
+      bo = NULL;
+   }
+   return bo;
+}
+
+void
+impact_staging_put(struct impact_context *imp, struct impact_bo *bo)
+{
+   if (imp->nr_staging == imp->max_staging) {
+      unsigned max = imp->max_staging ? imp->max_staging * 2 : 8;
+      struct impact_bo **s = realloc(imp->staging, max * sizeof(*s));
+
+      if (!s) {
+         impact_bo_unref(bo);
+         return;
+      }
+      imp->staging = s;
+      imp->max_staging = max;
+   }
+   imp->staging[imp->nr_staging++] = bo;
+}
+
+/* The context renders into the display ID of the window's board objects:
+ * origin, clip and banks come from the kernel's display ID state
+ */
+void
+impact_bind_drawable(struct impact_context *imp, struct impact_framebuffer *ifb)
+{
+   struct impact_renderbuffer *rb = ifb->color_rb[1] && ifb->color_rb[1]->bo ?
+                                    ifb->color_rb[1] : ifb->color_rb[0];
+   struct drm_impact_ctx_bind req;
+
+   if (!rb || !rb->bo || rb->bo == imp->bound_bo)
+      return;
+
+   impact_flush_cmds(imp);
+   memset(&req, 0, sizeof(req));
+   req.ctx = imp->hw_ctx;
+   req.handle = rb->bo->handle;
+   if (drmIoctl(imp->screen->sPriv->fd, DRM_IOCTL_IMPACT_CTX_BIND, &req)) {
+      fprintf(stderr, "impact: CTX_BIND failed: %s\n", strerror(errno));
+      return;
+   }
+   impact_bo_reference(&imp->bound_bo, rb->bo);
+}
+
+/* The MakeCurrent stream of the vendor client with this window's size
+ * (viewport, scissor box, registers 0x113/0x114 = width - 1 / height - 1
+ * in both traced window sizes) [T]
+ */
+void
+impact_emit_initial_state(struct impact_context *imp, unsigned width,
+                          unsigned height)
+{
+   uint32_t *p = impact_cmd_space(&imp->cmd, ARRAY_SIZE(impact_mc_words));
+
+   width = MAX2(width, 1);
+   height = MAX2(height, 1);
+   memcpy(p, impact_mc_words, sizeof(impact_mc_words));
+   p[IMPACT_MC_VIEWPORT + 2] = width;
+   p[IMPACT_MC_VIEWPORT + 3] = height;
+   p[IMPACT_MC_SCISSOR + 1] = width - 1;
+   p[IMPACT_MC_SCISSOR + 3] = height - 1;
+   p[IMPACT_MC_REG113] = width - 1;
+   p[IMPACT_MC_REG114] = height - 1;
+   imp->dirty = IMPACT_ST_ALL;
+}
+
+GLboolean
+impactCreateContext(gl_api api, const struct gl_config *mesaVis,
+                    __DRIcontext *driContextPriv,
+                    const struct __DriverContextConfig *ctx_config,
+                    unsigned *error, void *sharedContextPrivate)
+{
+   __DRIscreen *sPriv = driContextPriv->driScreenPriv;
+   struct impact_screen *screen = sPriv->driverPrivate;
+   struct dd_function_table functions;
+   struct drm_impact_ctx_create creq;
+   struct impact_context *imp;
+   struct gl_context *ctx, *shareCtx;
+   unsigned levels;
+
+   if (ctx_config->flags & ~(__DRI_CTX_FLAG_DEBUG | __DRI_CTX_FLAG_NO_ERROR)) {
+      *error = __DRI_CTX_ERROR_UNKNOWN_FLAG;
+      return GL_FALSE;
+   }
+   if (ctx_config->attribute_mask) {
+      *error = __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE;
+      return GL_FALSE;
+   }
+
+   imp = align_calloc(sizeof(*imp), 16);
+   if (!imp) {
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
+      return GL_FALSE;
+   }
+   imp->screen = screen;
+   imp->driContext = driContextPriv;
+
+   memset(&creq, 0, sizeof(creq));
+   if (drmIoctl(sPriv->fd, DRM_IOCTL_IMPACT_CTX_CREATE, &creq)) {
+      fprintf(stderr, "impact: CTX_CREATE failed: %s\n", strerror(errno));
+      align_free(imp);
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
+      return GL_FALSE;
+   }
+   imp->hw_ctx = creq.ctx;
+
+   if (!impact_cmd_init(&imp->cmd, sPriv->fd, screen->max_sel)) {
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
+      goto fail_hw;
+   }
+   imp->cmd.hw_ctx = imp->hw_ctx;
+
+   _mesa_init_driver_functions(&functions);
+   _tnl_init_driver_draw_function(&functions);
+   functions.Flush = impactFlush;
+   functions.Finish = impactFinish;
+   impactInitStateFuncs(&functions);
+   impactInitRenderFuncs(&functions);
+   impactInitTextureFuncs(&functions);
+   impactInitPixelFuncs(&functions);
+
+   shareCtx = sharedContextPrivate ?
+      &((struct impact_context *) sharedContextPrivate)->glCtx : NULL;
+
+   ctx = &imp->glCtx;
+   if (!_mesa_initialize_context(ctx, api, mesaVis, shareCtx, &functions)) {
+      *error = __DRI_CTX_ERROR_NO_MEMORY;
+      goto fail_cmd;
+   }
+   driContextPriv->driverPrivate = imp;
+   driContextSetFlags(ctx, ctx_config->flags);
+
+   _mesa_meta_init(ctx);
+
+   /* One texture unit; level 0 fits the texture memory [I: limit] */
+   levels = 11;
+   while (levels > 7 && screen->tex_mem &&
+          (4ull << (2 * (levels - 1))) > screen->tex_mem)
+      levels--;
+   ctx->Const.MaxTextureUnits = 1;
+   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 1;
+   ctx->Const.MaxTextureCoordUnits = 1;
+   ctx->Const.MaxCombinedTextureImageUnits = 1;
+   ctx->Const.MaxTextureSize = 1 << (levels - 1);
+   ctx->Const.Max3DTextureLevels = 1;
+   ctx->Const.MaxCubeTextureLevels = 1;
+   ctx->Const.StripTextureBorder = GL_TRUE;
+   ctx->Const.MaxLights = 8;
+   ctx->Const.MaxClipPlanes = 6;
+   ctx->Const.MaxDrawBuffers = 1;
+   ctx->Const.MaxColorAttachments = 1;
+   ctx->Const.MaxViewportWidth = 2048;
+   ctx->Const.MaxViewportHeight = 2048;
+   ctx->Const.MaxRenderbufferSize = 2048;
+
+   _swrast_CreateContext(ctx);
+   _vbo_CreateContext(ctx, false);
+   _tnl_CreateContext(ctx);
+   _swsetup_CreateContext(ctx);
+   _swsetup_Wakeup(ctx);
+
+   /* The GE computes fog itself; tnl fog only feeds feedback/swrast */
+   _tnl_allow_vertex_fog(ctx, GL_TRUE);
+   _tnl_allow_pixel_fog(ctx, GL_FALSE);
+   _swrast_allow_vertex_fog(ctx, GL_TRUE);
+   _swrast_allow_pixel_fog(ctx, GL_FALSE);
+
+   /* Traced blend tokens take raw enums (0x6004, 0xd910) [T] */
+   ctx->Extensions.EXT_blend_color = true;
+   ctx->Extensions.EXT_blend_minmax = true;
+
+   impact_init_pipeline(ctx);
+   impact_init_span_funcs(ctx);
+
+   imp->dirty = IMPACT_ST_ALL;
+   imp->new_gl_state = ~0;
+   imp->tcl_mode = IMPACT_TCL_HW;
+
+   _mesa_override_extensions(ctx);
+   _mesa_compute_version(ctx);
+   if (ctx->Version < ctx_config->major_version * 10 +
+                      ctx_config->minor_version) {
+      *error = __DRI_CTX_ERROR_BAD_VERSION;
+      goto fail_mesa;
+   }
+
+   _mesa_initialize_dispatch_tables(ctx);
+   _mesa_initialize_vbo_vtxfmt(ctx);
+
+   *error = __DRI_CTX_ERROR_SUCCESS;
+   return GL_TRUE;
+
+fail_mesa:
+   driContextPriv->driverPrivate = NULL;
+   _swsetup_DestroyContext(ctx);
+   _tnl_DestroyContext(ctx);
+   _vbo_DestroyContext(ctx);
+   _swrast_DestroyContext(ctx);
+   _mesa_meta_free(ctx);
+   _mesa_free_context_data(ctx, true);
+fail_cmd:
+   impact_cmd_fini(&imp->cmd);
+fail_hw:
+   {
+      struct drm_impact_ctx_destroy dreq = { .ctx = imp->hw_ctx };
+      drmIoctl(sPriv->fd, DRM_IOCTL_IMPACT_CTX_DESTROY, &dreq);
+   }
+   align_free(imp);
+   return GL_FALSE;
+}
+
+void
+impactDestroyContext(__DRIcontext *driContextPriv)
+{
+   struct impact_context *imp = driContextPriv->driverPrivate;
+   GET_CURRENT_CONTEXT(cur);
+   struct drm_impact_ctx_destroy dreq;
+   struct gl_context *ctx;
+   unsigned i;
+
+   if (!imp)
+      return;
+   ctx = &imp->glCtx;
+
+   impact_finish(imp);
+   _mesa_meta_free(ctx);
+   if (cur == ctx)
+      _mesa_make_current(NULL, NULL, NULL);
+
+   _swsetup_DestroyContext(ctx);
+   _tnl_DestroyContext(ctx);
+   _vbo_DestroyContext(ctx);
+   _swrast_DestroyContext(ctx);
+   _mesa_free_context_data(ctx, true);
+
+   impact_finish(imp);
+   for (i = 0; i < imp->nr_staging; i++)
+      impact_bo_unref(imp->staging[i]);
+   free(imp->staging);
+   impact_bo_unref(imp->bound_bo);
+   impact_cmd_fini(&imp->cmd);
+
+   memset(&dreq, 0, sizeof(dreq));
+   dreq.ctx = imp->hw_ctx;
+   drmIoctl(imp->screen->sPriv->fd, DRM_IOCTL_IMPACT_CTX_DESTROY, &dreq);
+
+   align_free(imp);
+   driContextPriv->driverPrivate = NULL;
+}

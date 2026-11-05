@@ -1,0 +1,255 @@
+/*
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * All Rights Reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * on the rights to use, copy, modify, merge, publish, distribute, sub
+ * license, and/or sell copies of the Software, and to permit persons to whom
+ * the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.  IN NO EVENT SHALL
+ * THE AUTHORS AND/OR THEIR SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+/**
+ * \file impact_cmd.c
+ * Submission buffer: FIFO words, object list with DMA selectors, SUBMIT,
+ * WAIT; generic packet builders of the GE grammar.
+ */
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <xf86drm.h>
+
+#include "impact_cmd.h"
+
+#define IMPACT_CMD_INITIAL_WORDS 16384
+
+bool
+impact_cmd_init(struct impact_cmdbuf *cb, int fd, unsigned max_sel)
+{
+   memset(cb, 0, sizeof(*cb));
+   cb->fd = fd;
+   cb->max_sel = max_sel;
+   cb->next_sel = 1;
+   cb->size = IMPACT_CMD_INITIAL_WORDS;
+   cb->words = malloc(cb->size * sizeof(uint32_t));
+   return cb->words != NULL;
+}
+
+void
+impact_cmd_fini(struct impact_cmdbuf *cb)
+{
+   unsigned i;
+
+   for (i = 0; i < cb->nr_bos; i++)
+      impact_bo_unref(cb->bo_refs[i]);
+   free(cb->words);
+   free(cb->bos);
+   free(cb->bo_refs);
+   memset(cb, 0, sizeof(*cb));
+}
+
+uint32_t *
+impact_cmd_grow(struct impact_cmdbuf *cb, unsigned n)
+{
+   unsigned size = cb->size;
+   uint32_t *words, *p;
+
+   while (cb->used + n > size)
+      size *= 2;
+   words = realloc(cb->words, size * sizeof(uint32_t));
+   if (!words) {
+      fprintf(stderr, "impact: out of memory for %u FIFO words\n", size);
+      abort();
+   }
+   cb->words = words;
+   cb->size = size;
+   p = cb->words + cb->used;
+   cb->used += n;
+   return p;
+}
+
+bool
+impact_cmd_selectors_left(const struct impact_cmdbuf *cb, unsigned n)
+{
+   return cb->next_sel + n <= cb->max_sel + 1;
+}
+
+/* Lists an object; host objects get the next free data selector, board
+ * objects selector 0.  Returns the selector or -1 when none is left.
+ */
+int
+impact_cmd_add_bo(struct impact_cmdbuf *cb, struct impact_bo *bo,
+                  uint32_t flags)
+{
+   unsigned i;
+
+   for (i = 0; i < cb->nr_bos; i++) {
+      if (cb->bo_refs[i] == bo) {
+         cb->bos[i].flags |= flags;
+         return cb->bos[i].selector;
+      }
+   }
+
+   if (bo->flags == IMPACT_BO_HOST && cb->next_sel > cb->max_sel)
+      return -1;
+
+   if (cb->nr_bos == cb->max_bos) {
+      unsigned max = cb->max_bos ? cb->max_bos * 2 : 8;
+      struct drm_impact_submit_bo *bos =
+         realloc(cb->bos, max * sizeof(*bos));
+      struct impact_bo **refs;
+
+      if (!bos)
+         return -1;
+      cb->bos = bos;
+      refs = realloc(cb->bo_refs, max * sizeof(*refs));
+      if (!refs)
+         return -1;
+      cb->bo_refs = refs;
+      cb->max_bos = max;
+   }
+
+   memset(&cb->bos[cb->nr_bos], 0, sizeof(cb->bos[0]));
+   cb->bos[cb->nr_bos].handle = bo->handle;
+   cb->bos[cb->nr_bos].flags = flags;
+   cb->bos[cb->nr_bos].selector =
+      bo->flags == IMPACT_BO_HOST ? cb->next_sel++ : 0;
+   impact_bo_ref(bo);
+   cb->bo_refs[cb->nr_bos] = bo;
+   return cb->bos[cb->nr_bos++].selector;
+}
+
+int
+impact_cmd_submit(struct impact_cmdbuf *cb)
+{
+   struct drm_impact_submit req;
+   unsigned i;
+   int ret = 0;
+
+   if (cb->used) {
+      memset(&req, 0, sizeof(req));
+      req.cmds = (uintptr_t) cb->words;
+      req.ndw = cb->used;
+      req.bos = (uintptr_t) cb->bos;
+      req.nr_bos = cb->nr_bos;
+      req.ctx = cb->hw_ctx;
+      if (drmIoctl(cb->fd, DRM_IOCTL_IMPACT_SUBMIT, &req)) {
+         ret = -errno;
+         fprintf(stderr, "impact: SUBMIT of %u words failed: %s\n",
+                 cb->used, strerror(errno));
+      } else {
+         cb->last_seq = req.seq;
+      }
+   }
+
+   for (i = 0; i < cb->nr_bos; i++) {
+      cb->bo_refs[i]->last_seq = cb->last_seq;
+      impact_bo_unref(cb->bo_refs[i]);
+   }
+   cb->nr_bos = 0;
+   cb->next_sel = 1;
+   cb->used = 0;
+   return ret;
+}
+
+int
+impact_cmd_wait_seq(struct impact_cmdbuf *cb, uint64_t seq, bool nowait)
+{
+   struct drm_impact_wait req;
+
+   if (!seq)
+      return 0;
+   memset(&req, 0, sizeof(req));
+   req.seq = seq;
+   req.flags = nowait ? IMPACT_WAIT_NOWAIT : 0;
+   if (drmIoctl(cb->fd, DRM_IOCTL_IMPACT_WAIT, &req))
+      return -errno;
+   return 0;
+}
+
+/* 0x7c08 {n, 3n+1} + raw block of n (index, value, tag) triples and one
+ * trailing word; the trailing word differs between traces (stale buffer
+ * contents), 0 here [I]
+ */
+void
+impact_reglist(struct impact_cmdbuf *cb, const uint32_t (*trip)[3],
+               unsigned n)
+{
+   uint32_t *p = impact_cmd_space(cb, 3);
+   unsigned i;
+
+   p[0] = IMP_HDR(IMP_OP_REGLIST, 8);
+   p[1] = n;
+   p[2] = 3 * n + 1;
+   p = impact_raw(cb, 3 * n + 1);
+   for (i = 0; i < n; i++) {
+      p[3 * i + 0] = trip[i][0];
+      p[3 * i + 1] = trip[i][1];
+      p[3 * i + 2] = trip[i][2];
+   }
+   p[3 * n] = 0;
+}
+
+/* 0x7f08 {n, 2n} + raw block of n (index, value) pairs [T] */
+void
+impact_reglist_b(struct impact_cmdbuf *cb, const uint32_t (*pair)[2],
+                 unsigned n)
+{
+   uint32_t *p = impact_cmd_space(cb, 3);
+   unsigned i;
+
+   p[0] = IMP_HDR(IMP_OP_REGLIST_B, 8);
+   p[1] = n;
+   p[2] = 2 * n;
+   p = impact_raw(cb, 2 * n);
+   for (i = 0; i < n; i++) {
+      p[2 * i + 0] = pair[i][0];
+      p[2 * i + 1] = pair[i][1];
+   }
+}
+
+/* GE memory write: ERAM 0xcd / CRAM 0x80 packet, layout of
+ * __glMgrInitPixelStateERAM/CRAM [S layout, T values] (3D §6c)
+ */
+void
+impact_gemem(struct impact_cmdbuf *cb, bool cram, uint32_t addr,
+             const uint32_t *a, unsigned na, const uint32_t *b, unsigned nb)
+{
+   const unsigned bytes = 4 * (na + nb) + 0x20;
+   const unsigned op = cram ? IMP_OP_CRAM : IMP_OP_ERAM;
+   const unsigned div = cram ? 5 : 4;
+   uint32_t *p;
+
+   if (bytes >= 0x100) {
+      impact_op0(cb, op);
+      p = impact_raw(cb, bytes / 4);
+   } else {
+      p = impact_cmd_space(cb, 1 + bytes / 4);
+      *p++ = IMP_HDR(op, bytes);
+   }
+   p[0] = na / div;
+   p[1] = na % div;
+   p[2] = 4 * na;
+   p[3] = addr;
+   p[4] = 0;
+   p[5] = (na == 0) | ((nb == 0) << 1);
+   p[6] = na;
+   memcpy(p + 7, a, 4 * na);
+   p[7 + na] = nb;
+   if (nb)
+      memcpy(p + 8 + na, b, 4 * nb);
+}

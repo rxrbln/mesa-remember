@@ -1,0 +1,632 @@
+/*
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * All Rights Reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * on the rights to use, copy, modify, merge, publish, distribute, sub
+ * license, and/or sell copies of the Software, and to permit persons to whom
+ * the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.  IN NO EVENT SHALL
+ * THE AUTHORS AND/OR THEIR SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+/**
+ * \file impact_tex.c
+ * Textures: Mesa keeps the images (RGBA unsigned byte), each level goes to
+ * texture memory by DMA through the RGBA-ub pixel path of the vendor client
+ * (3D command reference §5.3, §6b, §6c) before the first draw that uses it;
+ * texture state is the register list of §4.6, sent at the draw.
+ *
+ * Every internal format is stored and uploaded as RGBA: the traced RGBA
+ * pixel-path chain covers all sizes, other formats take other chains.
+ */
+
+#include "main/macros.h"
+#include "util/u_memory.h"
+#include "main/samplerobj.h"
+#include "main/teximage.h"
+#include "main/texobj.h"
+#include "main/texstore.h"
+#include "main/mipmap.h"
+#include "swrast/swrast.h"
+#include "drivers/common/meta.h"
+
+#include "impact_context.h"
+
+/* TRAM is managed in 8 KiB pages (2048 RGBA texels) [I] */
+#define IMPACT_TRAM_PAGE 8192
+#define IMPACT_TRAM_MAX_PAGES 256	/* slot word bit 8 marks odd levels [T] */
+
+struct impact_tex_level {
+   uint32_t slot, w4, w5;
+};
+
+struct impact_texobj {
+   struct impact_texture_object base;
+   unsigned gen;			/* TRAM generation of the upload */
+   unsigned first_page, npages;
+   unsigned nlevels;
+   struct impact_tex_level level[MAX_TEXTURE_LEVELS];
+};
+
+static struct impact_tram *
+impact_tram(struct impact_context *imp)
+{
+   struct impact_tram *tram = &imp->screen->tram;
+
+   if (!tram->used) {
+      tram->npages = imp->screen->tex_mem ?
+         MIN2(imp->screen->tex_mem / IMPACT_TRAM_PAGE, IMPACT_TRAM_MAX_PAGES) :
+         IMPACT_TRAM_MAX_PAGES;
+      tram->npages = MAX2(tram->npages, 1);
+      tram->used = calloc(tram->npages, 1);
+      tram->gen = 1;
+      if (!tram->used)
+         return NULL;
+   }
+   return tram;
+}
+
+static bool
+tram_alloc(struct impact_tram *tram, unsigned n, unsigned *first)
+{
+   unsigned i, run = 0;
+
+   for (i = 0; i < tram->npages; i++) {
+      run = tram->used[i] ? 0 : run + 1;
+      if (run == n) {
+         *first = i + 1 - n;
+         memset(tram->used + *first, 1, n);
+         return true;
+      }
+   }
+   return false;
+}
+
+static void
+tram_free(struct impact_tram *tram, struct impact_texobj *t)
+{
+   if (t->npages && t->gen == tram->gen)
+      memset(tram->used + t->first_page, 0, t->npages);
+   t->npages = 0;
+   t->gen = 0;
+}
+
+/* 0xe3d word 5: 8 KiB pages of the level, 1 for small levels with a
+ * side of 32 or more [I: fits all 20 traced sizes]
+ */
+static unsigned
+level_w5(unsigned w, unsigned h)
+{
+   const unsigned t = w * h;
+
+   if (t >= 2048)
+      return t / 2048;
+   return MAX2(w, h) >= 32 ? 1 : 0;
+}
+
+/* Slot words: single levels take max(w5, 1) pages, word 4 the page before;
+ * in a chain big levels take w5 (+1 above one page) pages, word 4 their
+ * last page, small levels share one page; odd levels carry bit 8
+ * [I: reproduces the traced single sizes and the 16, 64 and 32x8 chains]
+ */
+static bool
+assign_slots(struct impact_tram *tram, struct impact_texobj *t,
+             const unsigned *w, const unsigned *h, unsigned nlevels)
+{
+   unsigned pages = 0, small = 0, l, cur;
+
+   for (l = 0; l < nlevels; l++) {
+      t->level[l].w5 = level_w5(w[l], h[l]);
+      if (nlevels == 1)
+         pages += MAX2(t->level[l].w5, 1);
+      else if (t->level[l].w5)
+         pages += t->level[l].w5 > 1 ? t->level[l].w5 + 1 : 1;
+      else
+         small = 1;
+   }
+   pages += small;
+
+   if (pages > tram->npages)
+      return false;
+   if (!tram_alloc(tram, pages, &t->first_page)) {
+      tram->gen++;
+      memset(tram->used, 0, tram->npages);
+      if (!tram_alloc(tram, pages, &t->first_page))
+         return false;
+   }
+   t->npages = pages;
+   t->gen = tram->gen;
+   t->nlevels = nlevels;
+
+   cur = t->first_page;
+   if (nlevels == 1) {
+      t->level[0].slot = cur;
+      t->level[0].w4 = cur ? cur - 1 : 0xffffffffu;
+      return true;
+   }
+   for (l = 0; l < nlevels; l++) {
+      const uint32_t odd = (l & 1) ? 0x100 : 0;
+
+      if (t->level[l].w5) {
+         const unsigned n = t->level[l].w5 > 1 ? t->level[l].w5 + 1 : 1;
+
+         t->level[l].slot = cur | odd;
+         t->level[l].w4 = cur + n - 1;
+         cur += n;
+      }
+   }
+   for (l = 0; l < nlevels; l++) {
+      if (!t->level[l].w5) {
+         t->level[l].slot = cur | ((l & 1) ? 0x100 : 0);
+         t->level[l].w4 = cur;
+      }
+   }
+   return true;
+}
+
+/* RGBA-ub pixel-path words for B bytes per transfer line: I2F 0xd91 {B|4,
+ * 0x4064, 0x464, B/24, B%24, 1/255}, colour matrix 0x1b4 {B/8, B%8, ...},
+ * clamp 0xdf3, cleanup 0x187 [T values; I: B rules fit every traced width]
+ */
+void impact_emit_rgba_ub_path(struct impact_context *imp, unsigned bytes,
+                              uint32_t cleanup_w6);
+
+void
+impact_emit_rgba_ub_path(struct impact_context *imp, unsigned bytes,
+                         uint32_t cleanup_w6)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const uint32_t i2f[6] = {
+      bytes | 4, 0x4064, 0x464, bytes / 24, bytes % 24, 0x3b808081
+   };
+   const uint32_t cmat[5] = { bytes / 8, bytes % 8, 0, 0x464, 0x464 };
+   uint32_t clamp[17] = { 0x464, 0x1a000, 0x464, bytes / 24, bytes % 24 };
+   const uint32_t cleanup[7] = {
+      (bytes % 8) ? 0x42000000 : 0, 0x42010000, bytes | 4, 1, 0x34000, 0,
+      cleanup_w6
+   };
+   static const uint32_t s19b[1] = { 0x352d };
+   static const uint32_t pack[8] = {
+      0x83800, 0x83000, 0x82800, 0x82000, 0x81800, 0x81000, 0x80800, 0x40080000
+   };
+   unsigned i;
+
+   for (i = 5; i < 17; i++)
+      clamp[i] = 0x437f0000;	/* 255.0 */
+
+   impact_gemem(cb, false, 0xd91, i2f, 6, NULL, 0);
+   impact_gemem(cb, true, 0x1b4, cmat, 5, NULL, 0);
+   impact_gemem(cb, false, 0xdf3, clamp, 17, NULL, 0);
+   impact_gemem(cb, true, 0x187, cleanup, 7, NULL, 0);
+   impact_gemem(cb, true, 0x19b, s19b, 1, NULL, 0);
+   impact_gemem(cb, true, 0x1ef, pack, 8, NULL, 0);
+}
+
+/* 0x8d20 {words per line, 0, 0, lines % 3, lines / 3, 1, entry, mode}:
+ * the lines % 3 / lines / 3 split fits every traced transfer [I]
+ */
+void impact_emit_xfer(struct impact_context *imp, unsigned wpl,
+                      unsigned lines, uint32_t entry, uint32_t mode);
+
+void
+impact_emit_xfer(struct impact_context *imp, unsigned wpl, unsigned lines,
+                 uint32_t entry, uint32_t mode)
+{
+   const uint32_t x[8] = { wpl, 0, 0, lines % 3, lines / 3, 1, entry, mode };
+
+   impact_opv(&imp->cmd, IMP_OP_PIXEL_XFER, 8, x);
+}
+
+/* Host->board DMA of rows from a listed host object, then start [T] */
+void impact_emit_dma_write(struct impact_context *imp, int sel,
+                           uint32_t pitch, uint32_t offset, uint32_t rows,
+                           uint32_t bytes);
+
+void
+impact_emit_dma_write(struct impact_context *imp, int sel, uint32_t pitch,
+                      uint32_t offset, uint32_t rows, uint32_t bytes)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+
+   impact_unit1(cb, IMP_DMA_MODE, 0x80000000);
+   impact_unit1(cb, IMP_DMA_PITCH, pitch);
+   impact_unit1(cb, IMP_DMA_05, 0);
+   impact_unit1(cb, IMP_DMA_OFFSET, offset);
+   impact_unit1(cb, IMP_DMA_ROWS, rows);
+   impact_unit1(cb, IMP_DMA_BYTES, bytes);
+   impact_unit1(cb, IMP_DMA_CTRL, IMP_DMA_CTRL_TEX(sel));
+   impact_out(cb, IMP_DMA_START);
+}
+
+static uint32_t
+ilog2(unsigned v)
+{
+   return util_logbase2(MAX2(v, 1));
+}
+
+/* One transfer of a level: strip x0..x0+tw-1, all rows; coalesced into one
+ * DMA row when the strip is the whole image, except one texel wide images
+ * (mode 0x99, rows kept) [T]
+ */
+static void
+upload_strip(struct impact_context *imp, int sel, uint32_t base_offset,
+             unsigned W, unsigned H, unsigned x0, unsigned tw)
+{
+   const bool coalesce = tw == W && W > 1;
+   const unsigned row_words = coalesce ? W * H : tw;
+   const unsigned wpl = W == 1 ? 1 : MIN2(row_words, 64);
+   const unsigned lines = coalesce ? (W * H) / wpl : H;
+   const uint32_t mode = W == 1 ? 0x99 : 0x98;
+   const unsigned bytes = wpl * 4;
+   uint32_t w6, mul;
+   const uint32_t e34[5] = { x0, 0, tw, H, (H << 16) | tw };
+   static const uint32_t e43[6] = { 0, 0, 0, 0, 1, 0 };
+   const uint32_t r159[1][2] = { { 0x159, (bytes % 8) ? 0x00c10080 : 0x00c00080 } };
+   static const uint32_t r156[1][2] = { { 0x156, 0xffffffff } };
+
+   /* cleanup word 6: image rows per transfer line [I: fits all traced] */
+   mul = wpl / MAX2(tw, 1);
+   w6 = mul > 1 ? mul : (coalesce ? H : 1);
+
+   /* the pixel path is set once per level, the strips follow [T] */
+   if (x0 == 0)
+      impact_emit_rgba_ub_path(imp, bytes, w6);
+   impact_reglist_b(&imp->cmd, r159, 1);
+   impact_gemem(&imp->cmd, false, 0xe34, e34, 5, NULL, 0);
+   impact_gemem(&imp->cmd, false, 0xe43, e43, 6, NULL, 0);
+   impact_emit_xfer(imp, wpl, lines, 0x511a, mode);
+   if (coalesce)
+      impact_emit_dma_write(imp, sel, W * H * 4, base_offset, 1, W * H * 4);
+   else
+      impact_emit_dma_write(imp, sel, W * 4, base_offset + x0 * 4, H, tw * 4);
+   impact_reglist_b(&imp->cmd, r156, 1);
+}
+
+/* TexImage sequence of mgrTM_SendTexmode1 / mgrTM_DoTexLoad for one level
+ * of W x H RGBA-ub texels at offset 0 of the host object on selector sel [T]
+ */
+static void
+emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
+                  int sel, unsigned W, unsigned H, unsigned hwlevel,
+                  unsigned last, unsigned lastw, unsigned lasth, bool mip)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const uint32_t pre[3][3] = {
+      { 0x1a0, 0, 0x308 }, { 0x18b, 0, 0x302 }, { 0x111, 0x40818, 0x284 }
+   };
+   const uint32_t e3d[6] = {
+      W, 0, hwlevel, t->level[hwlevel].slot, t->level[hwlevel].w4,
+      t->level[hwlevel].w5
+   };
+   static const uint32_t chain[8] = {
+      0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x352d, 0xdf3
+   };
+   static const uint32_t zero1[1] = { 0 };
+   static const uint32_t e31e[1] = { 0x152 };
+   static const uint32_t save_rss[5] = { 0xffffffff, 0x01400000, 0, 0, 3 };
+   unsigned x, tw;
+
+   impact_op0(cb, IMP_OP_TEX_DISABLE);
+   impact_reglist(cb, pre, 3);
+   impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
+   impact_reg1(cb, 0x1a1, mip ? 0x34e06 : 0x34006, 0x30a);
+   impact_reg1(cb, 0x1a2, (ilog2(lasth) << 8) | (ilog2(lastw) << 4) | last,
+               0x30c);
+   impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
+   impact_gemem(cb, false, 0xe3d, e3d, 6, NULL, 0);
+   impact_op0(cb, IMP_OP_TEXLOAD_BEGIN);
+   impact_gemem(cb, true, 0x13b, chain, 8, chain, 8);
+   impact_gemem(cb, true, 0x132, zero1, 1, NULL, 0);
+   impact_gemem(cb, false, 0x31e, e31e, 1, NULL, 0);
+
+   /* strips of 64 texels for wide levels [T: 128, 256] */
+   tw = W > 64 ? 64 : W;
+   for (x = 0; x < W; x += tw)
+      upload_strip(imp, sel, 0, W, H, x, tw);
+
+   impact_op0(cb, IMP_OP_TEXLOAD_END);
+   impact_op0(cb, IMP_OP_RSS_RESTORE);
+   impact_reg1(cb, 0x181, 0, 0x2f0);
+}
+
+static bool
+upload_level(struct impact_context *imp, struct impact_texobj *t,
+             struct gl_texture_image *img, unsigned hwlevel, unsigned last,
+             unsigned lastw, unsigned lasth, bool mip)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const unsigned W = img->Width, H = img->Height;
+   struct impact_bo *bo;
+   GLubyte *map, *dst;
+   GLint stride;
+   unsigned y, x;
+   int sel;
+
+   bo = impact_staging_get(imp, (uint64_t) W * H * 4);
+   if (!bo)
+      return false;
+
+   ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, W, H, GL_MAP_READ_BIT,
+                               &map, &stride);
+   if (!map) {
+      impact_staging_put(imp, bo);
+      return false;
+   }
+   dst = bo->map;
+   for (y = 0; y < H; y++) {
+      memcpy(dst + y * W * 4, map + y * stride, W * 4);
+      /* ALPHA images are stored with zero colour, the board sees RGBA */
+      if (img->_BaseFormat == GL_ALPHA)
+         for (x = 0; x < W; x++)
+            dst[(y * W + x) * 4 + 0] = dst[(y * W + x) * 4 + 1] =
+               dst[(y * W + x) * 4 + 2] = 0xff;
+   }
+   ctx->Driver.UnmapTextureImage(ctx, img, 0);
+
+   sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_READ);
+   if (sel >= 0)
+      emit_level_upload(imp, t, sel, W, H, hwlevel, last, lastw, lasth, mip);
+   impact_staging_put(imp, bo);
+   return sel >= 0;
+}
+
+bool
+impact_texture_enabled(struct gl_context *ctx)
+{
+   const struct gl_texture_object *t = ctx->Texture.Unit[0]._Current;
+
+   return (ctx->Texture._EnabledCoordUnits & 1) && t &&
+          (t->Target == GL_TEXTURE_2D || t->Target == GL_TEXTURE_1D);
+}
+
+static bool
+is_mipmap_filter(GLenum f)
+{
+   return f != GL_NEAREST && f != GL_LINEAR;
+}
+
+/* Register 0x180: bit 16 always, 5 mipmap + 19, 6 linear between levels,
+ * 7 MAG linear, 8 MIN linear, 11/12 + 14 S/T CLAMP; CLAMP_TO_EDGE has no
+ * word of its own (REPEAT's), CLAMP is used for it [I]
+ */
+static uint32_t
+filter_word(const struct gl_sampler_object *samp)
+{
+   const GLenum min = samp->Attrib.MinFilter;
+   uint32_t w = 0x10000;
+
+   if (is_mipmap_filter(min))
+      w |= 0x20 | 0x80000;
+   if (min == GL_NEAREST_MIPMAP_LINEAR || min == GL_LINEAR_MIPMAP_LINEAR)
+      w |= 0x40;
+   if (min == GL_LINEAR || min == GL_LINEAR_MIPMAP_NEAREST ||
+       min == GL_LINEAR_MIPMAP_LINEAR)
+      w |= 0x100;
+   if (samp->Attrib.MagFilter == GL_LINEAR)
+      w |= 0x80;
+   if (samp->Attrib.WrapS != GL_REPEAT)
+      w |= 0x800 | 0x4000;
+   if (samp->Attrib.WrapT != GL_REPEAT)
+      w |= 0x1000 | 0x4000;
+   return w;
+}
+
+static uint32_t
+rotr16(uint32_t v, unsigned n)
+{
+   v &= 0xffff;
+   return ((v >> n) | (v << (16 - n))) & 0xffff;
+}
+
+void
+impact_emit_texture_state(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   struct impact_cmdbuf *cb = &imp->cmd;
+   struct impact_tram *tram = impact_tram(imp);
+   struct gl_texture_object *tobj = ctx->Texture.Unit[0]._Current;
+   const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
+   struct impact_texobj *t;
+   const struct gl_sampler_object *samp;
+   unsigned w[MAX_TEXTURE_LEVELS], h[MAX_TEXTURE_LEVELS];
+   unsigned base, nlevels, l;
+   uint32_t env;
+   bool mip;
+
+   if (!impact_texture_enabled(ctx) || !tram) {
+      /* __glMgrSaveTexmode / mgrTM_DrawSetup with texturing off [T] */
+      static const uint32_t off[4] = { 1, 0, 0, 0 };
+
+      if (!imp->tex_on)
+         return;
+      imp->tex_on = false;
+      impact_opv(cb, IMP_OP_TEXMODE_SAVE, 4, off);
+      impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
+      impact_op0(cb, IMP_OP_TEX_DISABLE);
+      return;
+   }
+
+   t = (struct impact_texobj *) tobj;
+   samp = _mesa_get_samplerobj(ctx, 0);
+   base = tobj->Attrib.BaseLevel;
+   mip = is_mipmap_filter(samp->Attrib.MinFilter);
+   nlevels = mip ? tobj->_MaxLevel - base + 1 : 1;
+   nlevels = MIN2(nlevels, MAX_TEXTURE_LEVELS);
+   for (l = 0; l < nlevels; l++) {
+      const struct gl_texture_image *img = tobj->Image[0][base + l];
+      w[l] = img ? img->Width : 1;
+      h[l] = img ? img->Height : 1;
+   }
+
+   if (t->base.dirty || t->gen != tram->gen || t->nlevels != nlevels) {
+      tram_free(tram, t);
+      if (!assign_slots(tram, t, w, h, nlevels)) {
+         fprintf(stderr, "impact: texture of %ux%u exceeds texture memory\n",
+                 w[0], h[0]);
+         return;
+      }
+      for (l = 0; l < nlevels; l++)
+         if (!upload_level(imp, t, tobj->Image[0][base + l], l, nlevels - 1,
+                           w[nlevels - 1], h[nlevels - 1], mip))
+            break;
+      t->base.dirty = false;
+   }
+
+   /* register 0x111: RGBA class word, env bits 2:1 DECAL 1 / BLEND 2,
+    * bit 0 enabled; REPLACE uses the MODULATE word [T]
+    */
+   env = 0x40818;
+   if (u->EnvMode == GL_DECAL)
+      env |= 1 << 1;
+   else if (u->EnvMode == GL_BLEND)
+      env |= 2 << 1;
+
+   if (u->EnvMode == GL_BLEND) {
+      /* 0x142 = G<<12 | R, 0x143 = B in 12-bit fractions (texenv-color) [I] */
+      const uint32_t r = lroundf(CLAMP(u->EnvColor[0], 0.0f, 1.0f) * 4095.0f);
+      const uint32_t g = lroundf(CLAMP(u->EnvColor[1], 0.0f, 1.0f) * 4095.0f);
+      const uint32_t b = lroundf(CLAMP(u->EnvColor[2], 0.0f, 1.0f) * 4095.0f);
+      const uint32_t ec[2][3] = {
+         { 0x142, (g << 12) | r, 0x296 }, { 0x143, b, 0x298 }
+      };
+      impact_reglist(cb, ec, 2);
+   }
+
+   /* draw setup at glBegin (t-base-16, t-mip-64-lml) [T] */
+   imp->tex_on = true;
+   {
+      const uint32_t r111[3] = { 0x111, env | 1, 0x284 };
+      static const uint32_t r184[3][3] = {
+         { 0x184, 0, 0x2f6 }, { 0x185, 0, 0x2f8 }, { 0x190, 0, 0xc52 }
+      };
+      const uint32_t dims[3][3] = {
+         { 0x181, (ilog2(h[0]) << 12) | (ilog2(w[0]) << 8) |
+                  (ilog2(h[0]) << 4) | ilog2(w[0]), 0x2f0 },
+         { 0x183, MAX2(nlevels - 1, 1), 0x2f4 },
+         /* width rotated right by 3 in 16 bits [I: fits 13 sizes] */
+         { 0x18c, (rotr16(w[0], 3) << 16) | h[0], 0x304 },
+      };
+
+      impact_reg1(cb, 0x180, filter_word(samp), 0x2ee);
+      impact_op0(cb, IMP_OP_TEX_ENABLE);
+      impact_reglist(cb, &r111, 1);
+      impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
+      impact_reglist(cb, r184, 3);
+      for (l = 0; l < nlevels; l++) {
+         const uint32_t s[4] = { 0xc52, 0xc53, 0x191, t->level[l].slot };
+         impact_opv(cb, IMP_OP_TEX_SLOT, 4, s);
+      }
+      if (nlevels > 1) {
+         impact_reg1(cb, 0x190, 0, 0xc52);
+         for (l = 0; l < nlevels; l++) {
+            const uint32_t s[4] = { 0xc52, 0xc5c, 0x193, t->level[l].w4 };
+            impact_opv(cb, IMP_OP_TEX_SLOT, 4, s);
+         }
+      }
+      impact_reglist(cb, dims, 3);
+   }
+}
+
+static mesa_format
+impactChooseTextureFormat(struct gl_context *ctx, GLenum target,
+                          GLint internalFormat, GLenum format, GLenum type)
+{
+   return MESA_FORMAT_RGBA_UNORM8;
+}
+
+static struct gl_texture_object *
+impactNewTextureObject(struct gl_context *ctx, GLuint name, GLenum target)
+{
+   struct impact_texobj *t = CALLOC_STRUCT(impact_texobj);
+
+   if (!t)
+      return NULL;
+   _mesa_initialize_texture_object(ctx, &t->base.base, name, target);
+   t->base.slot = IMPACT_SLOT_NONE;
+   t->base.dirty = true;
+   return &t->base.base;
+}
+
+static void
+impactDeleteTexture(struct gl_context *ctx, struct gl_texture_object *tobj)
+{
+   struct impact_tram *tram = impact_tram(IMPACT_CONTEXT(ctx));
+
+   if (tram)
+      tram_free(tram, (struct impact_texobj *) tobj);
+   _mesa_delete_texture_object(ctx, tobj);
+}
+
+static void
+mark_dirty(struct gl_context *ctx, struct gl_texture_object *tobj)
+{
+   impact_texture_object(tobj)->dirty = true;
+   IMPACT_CONTEXT(ctx)->dirty |= IMPACT_ST_TEXTURE;
+}
+
+static void
+impactTexImage(struct gl_context *ctx, GLuint dims,
+               struct gl_texture_image *texImage, GLenum format, GLenum type,
+               const GLvoid *pixels, const struct gl_pixelstore_attrib *packing)
+{
+   _mesa_store_teximage(ctx, dims, texImage, format, type, pixels, packing);
+   mark_dirty(ctx, texImage->TexObject);
+}
+
+static void
+impactTexSubImage(struct gl_context *ctx, GLuint dims,
+                  struct gl_texture_image *texImage,
+                  GLint xoffset, GLint yoffset, GLint zoffset,
+                  GLsizei width, GLsizei height, GLsizei depth,
+                  GLenum format, GLenum type, const GLvoid *pixels,
+                  const struct gl_pixelstore_attrib *packing)
+{
+   _mesa_store_texsubimage(ctx, dims, texImage, xoffset, yoffset, zoffset,
+                           width, height, depth, format, type, pixels, packing);
+   mark_dirty(ctx, texImage->TexObject);
+}
+
+static void
+impactCopyTexSubImage(struct gl_context *ctx, GLuint dims,
+                      struct gl_texture_image *texImage,
+                      GLint xoffset, GLint yoffset, GLint slice,
+                      struct gl_renderbuffer *rb, GLint x, GLint y,
+                      GLsizei width, GLsizei height)
+{
+   _mesa_meta_CopyTexSubImage(ctx, dims, texImage, xoffset, yoffset, slice,
+                              rb, x, y, width, height);
+   mark_dirty(ctx, texImage->TexObject);
+}
+
+static void
+impactGenerateMipmap(struct gl_context *ctx, GLenum target,
+                     struct gl_texture_object *tobj)
+{
+   _mesa_generate_mipmap(ctx, target, tobj);
+   mark_dirty(ctx, tobj);
+}
+
+void
+impactInitTextureFuncs(struct dd_function_table *functions)
+{
+   functions->ChooseTextureFormat = impactChooseTextureFormat;
+   functions->NewTextureObject = impactNewTextureObject;
+   functions->DeleteTexture = impactDeleteTexture;
+   functions->TexImage = impactTexImage;
+   functions->TexSubImage = impactTexSubImage;
+   functions->CopyTexSubImage = impactCopyTexSubImage;
+   functions->GenerateMipmap = impactGenerateMipmap;
+}

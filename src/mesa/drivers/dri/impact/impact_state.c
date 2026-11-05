@@ -1,0 +1,646 @@
+/*
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * All Rights Reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * on the rights to use, copy, modify, merge, publish, distribute, sub
+ * license, and/or sell copies of the Software, and to permit persons to whom
+ * the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.  IN NO EVENT SHALL
+ * THE AUTHORS AND/OR THEIR SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+/**
+ * \file impact_state.c
+ * GL state to GE tokens.  The GE takes GL-level state (3D command
+ * reference §4.2-§4.5): every atom re-emits its group from the Mesa state
+ * when the group changed.  Eye-space quantities (light positions, clip and
+ * texgen eye planes) are sent with an identity modelview, so the GE holds
+ * the values Mesa already transformed; the modelview atom runs last.
+ */
+
+#include "main/framebuffer.h"
+#include "main/state.h"
+#include "main/macros.h"
+#include "swrast/swrast.h"
+#include "swrast_setup/swrast_setup.h"
+#include "tnl/tnl.h"
+
+#include "impact_context.h"
+
+static void
+op_f(struct impact_cmdbuf *cb, unsigned op, float a)
+{
+   impact_op1(cb, op, impact_fui(a));
+}
+
+/* (index, value) floats after an integer first word */
+static void
+op_if(struct impact_cmdbuf *cb, unsigned op, uint32_t i, unsigned n,
+      const float *v)
+{
+   uint32_t w[5];
+   unsigned k;
+
+   w[0] = i;
+   for (k = 0; k < n; k++)
+      w[1 + k] = impact_fui(v[k]);
+   impact_opv(cb, op, n + 1, w);
+}
+
+static void
+load_identity_modelview(struct impact_cmdbuf *cb)
+{
+   impact_op1(cb, IMP_OP_MATRIX_MODE, GL_MODELVIEW);
+   impact_op0(cb, IMP_OP_LOAD_IDENTITY);
+}
+
+/* Viewport 0x3310 x y w h (window coordinates), DepthRange 0x4808 [T] */
+static void
+emit_viewport(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const struct gl_viewport_attrib *v = &ctx->ViewportArray[0];
+   const uint32_t vp[4] = {
+      (uint32_t)(int) v->X, (uint32_t)(int) v->Y,
+      (uint32_t)(int) v->Width, (uint32_t)(int) v->Height
+   };
+   const float dr[2] = { v->Near, v->Far };
+
+   impact_opv(&imp->cmd, IMP_OP_VIEWPORT, 4, vp);
+   impact_opf(&imp->cmd, IMP_OP_DEPTH_RANGE, 2, dr);
+}
+
+/* Scissor 0x3910 x, w-1, y, h-1 and enable 0x6e04 [T] */
+static void
+emit_scissor(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const struct gl_scissor_rect *s = &ctx->Scissor.ScissorArray[0];
+   const uint32_t box[4] = {
+      s->X, MAX2(s->Width, 1) - 1, s->Y, MAX2(s->Height, 1) - 1
+   };
+
+   impact_opv(&imp->cmd, IMP_OP_SCISSOR, 4, box);
+   impact_op1(&imp->cmd, IMP_OP_SCISSOR_ENABLE, ctx->Scissor.EnableFlags & 1);
+}
+
+static void
+emit_depth(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const bool has_depth = ctx->DrawBuffer && ctx->DrawBuffer->Visual.depthBits;
+
+   impact_op1(&imp->cmd, IMP_OP_DEPTH_ENABLE, ctx->Depth.Test && has_depth);
+   impact_op1(&imp->cmd, IMP_OP_DEPTH_FUNC, ctx->Depth.Func - GL_NEVER);
+   impact_op1(&imp->cmd, IMP_OP_DEPTH_MASK, ctx->Depth.Mask);
+}
+
+/* StencilOp codes KEEP 0, REPLACE 2, INCR 3 [T]; ZERO 1, DECR 4, INVERT 5 [S] */
+static uint32_t
+stencil_op(GLenum op)
+{
+   switch (op) {
+   case GL_ZERO: return 1;
+   case GL_REPLACE: return 2;
+   case GL_INCR: return 3;
+   case GL_DECR: return 4;
+   case GL_INVERT: return 5;
+   default: return 0;
+   }
+}
+
+static void
+emit_stencil(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const bool has_stencil = ctx->DrawBuffer &&
+                            ctx->DrawBuffer->Visual.stencilBits;
+   const uint32_t func[3] = {
+      ctx->Stencil.Function[0] - GL_NEVER,
+      (uint32_t) ctx->Stencil.Ref[0], ctx->Stencil.ValueMask[0] & 0xff
+   };
+   const uint32_t ops[3] = {
+      stencil_op(ctx->Stencil.FailFunc[0]),
+      stencil_op(ctx->Stencil.ZFailFunc[0]),
+      stencil_op(ctx->Stencil.ZPassFunc[0])
+   };
+
+   impact_op1(&imp->cmd, IMP_OP_STENCIL_ENABLE,
+              ctx->Stencil.Enabled && has_stencil);
+   impact_opv(&imp->cmd, IMP_OP_STENCIL_FUNC, 3, func);
+   impact_opv(&imp->cmd, IMP_OP_STENCIL_OP, 3, ops);
+   impact_op1(&imp->cmd, IMP_OP_STENCIL_MASK, ctx->Stencil.WriteMask[0] & 0xff);
+}
+
+/* Alpha test, blend (raw enums), logic op, dither (enable value 3), mask */
+static void
+emit_color(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const uint32_t alpha[2] = {
+      ctx->Color.AlphaFunc - GL_NEVER,
+      (uint32_t) lroundf(CLAMP(ctx->Color.AlphaRef, 0.0f, 1.0f) * 4095.0f)
+   };
+   const uint32_t blend[2] = {
+      ctx->Color.Blend[0].SrcRGB, ctx->Color.Blend[0].DstRGB
+   };
+
+   impact_op1(&imp->cmd, IMP_OP_ALPHA_ENABLE, ctx->Color.AlphaEnabled);
+   impact_opv(&imp->cmd, IMP_OP_ALPHA_FUNC, 2, alpha);
+   impact_op1(&imp->cmd, IMP_OP_BLEND_ENABLE, ctx->Color.BlendEnabled & 1);
+   impact_opv(&imp->cmd, IMP_OP_BLEND_FUNC, 2, blend);
+   impact_op1(&imp->cmd, IMP_OP_BLEND_EQUATION,
+              ctx->Color.Blend[0].EquationRGB);
+   impact_opf(&imp->cmd, IMP_OP_BLEND_COLOR, 4, ctx->Color.BlendColor);
+   impact_op1(&imp->cmd, IMP_OP_LOGIC_OP_ENABLE, ctx->Color.ColorLogicOpEnabled);
+   impact_op1(&imp->cmd, IMP_OP_LOGIC_OP, ctx->Color.LogicOp - GL_CLEAR);
+   impact_op1(&imp->cmd, IMP_OP_DITHER_ENABLE, ctx->Color.DitherFlag ? 3 : 0);
+   impact_op1(&imp->cmd, IMP_OP_COLOR_MASK,
+              GET_COLORMASK(ctx->Color.ColorMask, 0));
+}
+
+static void
+emit_fog(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   struct impact_cmdbuf *cb = &imp->cmd;
+
+   impact_op1(cb, IMP_OP_FOG_MODE, ctx->Fog.Mode);
+   op_f(cb, IMP_OP_FOG_DENSITY, ctx->Fog.Density);
+   op_f(cb, IMP_OP_FOG_START, ctx->Fog.Start);
+   op_f(cb, IMP_OP_FOG_END, ctx->Fog.End);
+   impact_opf(cb, IMP_OP_FOG_COLOR, 4, ctx->Fog.Color);
+   impact_op1(cb, IMP_OP_FOG_ENABLE, ctx->Fog.Enabled);
+}
+
+/* Lights, light model, colour material, shade model (§4.4) */
+static void
+emit_light(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const bool hw = imp->tcl_mode == IMPACT_TCL_HW;
+   unsigned i;
+
+   impact_op1(cb, IMP_OP_SHADE_MODEL, ctx->Light.ShadeModel);
+
+   if (!hw || !ctx->Light.Enabled || imp->tex_replace_white) {
+      impact_op0(cb, IMP_OP_LIGHTING_OFF);
+      return;
+   }
+
+   load_identity_modelview(cb);
+   for (i = 0; i < ctx->Const.MaxLights; i++) {
+      const struct gl_light_uniforms *l = &ctx->Light.LightSource[i];
+      const float att[5] = {
+         l->SpotExponent, l->SpotCutoff, l->ConstantAttenuation,
+         l->LinearAttenuation, l->QuadraticAttenuation
+      };
+      unsigned k;
+
+      if (!ctx->Light.Light[i].Enabled) {
+         impact_op1(cb, IMP_OP_LIGHT_DISABLE, i);
+         continue;
+      }
+      impact_op1(cb, IMP_OP_LIGHT_ENABLE, i);
+      op_if(cb, IMP_OP_LIGHT_AMBIENT, i, 4, l->Ambient);
+      op_if(cb, IMP_OP_LIGHT_DIFFUSE, i, 4, l->Diffuse);
+      op_if(cb, IMP_OP_LIGHT_SPECULAR, i, 4, l->Specular);
+      op_if(cb, IMP_OP_LIGHT_POSITION, i, 4, l->EyePosition);
+      op_if(cb, IMP_OP_LIGHT_SPOT_DIR, i, 3, l->SpotDirection);
+      for (k = 0; k < 5; k++)
+         op_if(cb, IMP_OP_LIGHT_SPOT_EXP + k, i, 1, &att[k]);
+   }
+   imp->dirty |= IMPACT_ST_MATRIX;
+
+   impact_opf(cb, IMP_OP_LIGHT_MODEL_AMBIENT, 3, ctx->Light.Model.Ambient);
+   impact_op1(cb, IMP_OP_LIGHT_MODEL_LOCAL, ctx->Light.Model.LocalViewer);
+   impact_op1(cb, IMP_OP_LIGHT_MODEL_TWO_SIDE, ctx->Light.Model.TwoSide);
+
+   switch (ctx->Light.ColorMaterialFace) {
+   case GL_FRONT:
+      impact_op1(cb, IMP_OP_COLOR_MATERIAL_FRONT, ctx->Light.ColorMaterialMode);
+      break;
+   case GL_BACK:
+      impact_op1(cb, IMP_OP_COLOR_MATERIAL_BACK, ctx->Light.ColorMaterialMode);
+      break;
+   default:
+      impact_op1(cb, IMP_OP_COLOR_MATERIAL_BOTH, ctx->Light.ColorMaterialMode);
+      break;
+   }
+   impact_op0(cb, ctx->Light.ColorMaterialEnabled ? IMP_OP_COLOR_MATERIAL_ON :
+                                                    IMP_OP_COLOR_MATERIAL_OFF);
+   impact_op0(cb, IMP_OP_LIGHTING_ON);
+   imp->dirty |= IMPACT_ST_MATERIAL;
+}
+
+/* Material 0x1118 face pname v0..v3 (scalar: v,0,0,0) [T]; equal front and
+ * back values go as FRONT_AND_BACK (traced), different ones per face
+ */
+static void
+emit_material(struct impact_context *imp)
+{
+   static const struct { GLenum pname; unsigned attr, n; } mats[] = {
+      { GL_AMBIENT, MAT_ATTRIB_FRONT_AMBIENT, 4 },
+      { GL_DIFFUSE, MAT_ATTRIB_FRONT_DIFFUSE, 4 },
+      { GL_SPECULAR, MAT_ATTRIB_FRONT_SPECULAR, 4 },
+      { GL_EMISSION, MAT_ATTRIB_FRONT_EMISSION, 4 },
+      { GL_SHININESS, MAT_ATTRIB_FRONT_SHININESS, 1 },
+   };
+   struct gl_context *ctx = &imp->glCtx;
+   GLfloat (*m)[4] = ctx->Light.Material.Attrib;
+   unsigned i;
+
+   if (imp->tcl_mode != IMPACT_TCL_HW || !ctx->Light.Enabled ||
+       imp->tex_replace_white)
+      return;
+
+   for (i = 0; i < ARRAY_SIZE(mats); i++) {
+      const unsigned f = mats[i].attr, b = f + 1;
+      uint32_t w[6] = { GL_FRONT_AND_BACK, mats[i].pname, 0, 0, 0, 0 };
+      unsigned k;
+
+      for (k = 0; k < mats[i].n; k++)
+         w[2 + k] = impact_fui(m[f][k]);
+      if (memcmp(m[f], m[b], mats[i].n * sizeof(GLfloat)) == 0) {
+         impact_opv(&imp->cmd, IMP_OP_MATERIAL, 6, w);
+         continue;
+      }
+      w[0] = GL_FRONT;
+      impact_opv(&imp->cmd, IMP_OP_MATERIAL, 6, w);
+      w[0] = GL_BACK;
+      for (k = 0; k < mats[i].n; k++)
+         w[2 + k] = impact_fui(m[b][k]);
+      impact_opv(&imp->cmd, IMP_OP_MATERIAL, 6, w);
+   }
+}
+
+/* Normalize 0xa304, user clip planes 0xa514/0xa604/0xa704 (eye space) */
+static void
+emit_transform(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   struct impact_cmdbuf *cb = &imp->cmd;
+   unsigned i;
+
+   impact_op1(cb, IMP_OP_NORMALIZE,
+              imp->tcl_mode == IMPACT_TCL_HW && ctx->Transform.Normalize);
+
+   load_identity_modelview(cb);
+   for (i = 0; i < ctx->Const.MaxClipPlanes; i++) {
+      if (ctx->Transform.ClipPlanesEnabled & (1 << i)) {
+         op_if(cb, IMP_OP_CLIP_PLANE, 0x3000 + i, 4,
+               ctx->Transform.EyeUserPlane[i]);
+         impact_op1(cb, IMP_OP_CLIP_ENABLE, 0x3000 + i);
+      } else {
+         impact_op1(cb, IMP_OP_CLIP_DISABLE, 0x3000 + i);
+      }
+   }
+   imp->dirty |= IMPACT_ST_MATRIX;
+}
+
+/* TexGen 0x5a0c {coord, TEXTURE_GEN_MODE, mode}, planes 0x5b08 + 0x5c10,
+ * enable 0x7504/0x7604 TEXTURE_GEN_S + i [T]
+ */
+static void
+emit_texgen(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
+   const struct gl_texgen *gen[4] = { &u->GenS, &u->GenT, &u->GenR, &u->GenQ };
+   struct impact_cmdbuf *cb = &imp->cmd;
+   unsigned i;
+
+   load_identity_modelview(cb);
+   for (i = 0; i < 4; i++) {
+      const bool on = imp->tcl_mode == IMPACT_TCL_HW &&
+                      (u->TexGenEnabled & (1 << i));
+      const uint32_t mode[3] = { GL_S + i, GL_TEXTURE_GEN_MODE, gen[i]->Mode };
+
+      if (!on) {
+         impact_op1(cb, IMP_OP_TEXGEN_OFF, GL_TEXTURE_GEN_S + i);
+         continue;
+      }
+      impact_opv(cb, IMP_OP_TEXGEN_MODE, 3, mode);
+      if (gen[i]->Mode == GL_OBJECT_LINEAR) {
+         const uint32_t sel[2] = { GL_S + i, GL_OBJECT_PLANE };
+
+         impact_opv(cb, IMP_OP_TEXGEN_PLANE_SEL, 2, sel);
+         impact_opf(cb, IMP_OP_TEXGEN_PLANE, 4, u->ObjectPlane[i]);
+      } else if (gen[i]->Mode == GL_EYE_LINEAR) {
+         const uint32_t sel[2] = { GL_S + i, GL_EYE_PLANE };
+
+         impact_opv(cb, IMP_OP_TEXGEN_PLANE_SEL, 2, sel);
+         impact_opf(cb, IMP_OP_TEXGEN_PLANE, 4, u->EyePlane[i]);
+      }
+      impact_op1(cb, IMP_OP_TEXGEN_ON, GL_TEXTURE_GEN_S + i);
+   }
+   imp->dirty |= IMPACT_ST_MATRIX;
+}
+
+/* PolygonMode 0xa808, cull, front face, offset 0xe70c f u c: c is a
+ * constant of __glMgrim_PolygonOffset (lwc1 of a literal) [S], 1.1 traced [T]
+ */
+static void
+emit_polygon(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const uint32_t offset[3] = {
+      impact_fui(ctx->Polygon.OffsetFactor),
+      impact_fui(ctx->Polygon.OffsetUnits), 0x3f8ccccd
+   };
+
+   if (ctx->Polygon.FrontMode == ctx->Polygon.BackMode) {
+      const uint32_t m[2] = { GL_FRONT_AND_BACK, ctx->Polygon.FrontMode };
+      impact_opv(cb, IMP_OP_POLYGON_MODE, 2, m);
+   } else {
+      const uint32_t f[2] = { GL_FRONT, ctx->Polygon.FrontMode };
+      const uint32_t b[2] = { GL_BACK, ctx->Polygon.BackMode };
+      impact_opv(cb, IMP_OP_POLYGON_MODE, 2, f);
+      impact_opv(cb, IMP_OP_POLYGON_MODE, 2, b);
+   }
+   impact_op1(cb, IMP_OP_CULL_FACE, ctx->Polygon.CullFaceMode);
+   impact_op1(cb, IMP_OP_FRONT_FACE, ctx->Polygon.FrontFace);
+   impact_op0(cb, ctx->Polygon.CullFlag ? IMP_OP_CULL_ON : IMP_OP_CULL_OFF);
+   impact_opv(cb, IMP_OP_POLY_OFFSET, 3, offset);
+   impact_op1(cb, IMP_OP_POLY_OFFSET_FILL, ctx->Polygon.OffsetFill);
+}
+
+/* Polygon stipple: rows MSB first as the client bytes, enable resends [T] */
+static void
+emit_stipple(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+
+   impact_op1(&imp->cmd, IMP_OP_POLY_STIPPLE_ENABLE, ctx->Polygon.StippleFlag);
+   impact_opv(&imp->cmd, IMP_OP_POLY_STIPPLE, 32, ctx->PolygonStipple);
+}
+
+/* LineStipple 0x4608 factor-1, bit-reversed pattern [T] */
+static void
+emit_line(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const uint32_t stipple[2] = {
+      ctx->Line.StippleFactor - 1,
+      util_bitreverse(ctx->Line.StipplePattern) >> 16
+   };
+
+   op_f(&imp->cmd, IMP_OP_LINE_WIDTH, ctx->Line.Width);
+   impact_opv(&imp->cmd, IMP_OP_LINE_STIPPLE, 2, stipple);
+   impact_op1(&imp->cmd, IMP_OP_LINE_STIPPLE_ENABLE, ctx->Line.StippleFlag);
+   impact_op1(&imp->cmd, IMP_OP_LINE_SMOOTH, ctx->Line.SmoothFlag);
+}
+
+static void
+emit_point(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+
+   op_f(&imp->cmd, IMP_OP_POINT_SIZE, ctx->Point.Size);
+   impact_op1(&imp->cmd, IMP_OP_POINT_SMOOTH, ctx->Point.SmoothFlag);
+}
+
+static void
+load_matrix(struct impact_cmdbuf *cb, GLenum mode, const GLmatrix *m)
+{
+   impact_op1(cb, IMP_OP_MATRIX_MODE, mode);
+   if (m)
+      impact_opf(cb, IMP_OP_LOAD_MATRIX, 16, m->m);
+   else
+      impact_op0(cb, IMP_OP_LOAD_IDENTITY);
+}
+
+/* Matrix stack tops by LoadMatrix; Mesa keeps the stacks.  The software
+ * path sends eye coordinates: identity modelview, texture matrix applied.
+ */
+static void
+emit_matrix(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const bool hw = imp->tcl_mode == IMPACT_TCL_HW;
+
+   load_matrix(&imp->cmd, GL_PROJECTION, ctx->ProjectionMatrixStack.Top);
+   load_matrix(&imp->cmd, GL_TEXTURE,
+               hw ? ctx->TextureMatrixStack[0].Top : NULL);
+   load_matrix(&imp->cmd, GL_MODELVIEW,
+               hw ? ctx->ModelviewMatrixStack.Top : NULL);
+}
+
+/* DrawBuffer / ReadBuffer: 0xed08 0xc15/0xc16 enum + 0x490c / 0x440c [T] */
+static void
+emit_buffers(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   struct impact_cmdbuf *cb = &imp->cmd;
+   struct gl_framebuffer *dfb = ctx->DrawBuffer, *rfb = ctx->ReadBuffer;
+   GLenum draw = dfb ? dfb->ColorDrawBuffer[0] : GL_NONE;
+   GLenum read = rfb ? rfb->ColorReadBuffer : GL_NONE;
+   uint32_t sel[2], dw[3], rw[3];
+
+   if (draw == GL_FRONT_LEFT)
+      draw = GL_FRONT;
+   else if (draw == GL_BACK_LEFT)
+      draw = GL_BACK;
+   if (read == GL_BACK_LEFT || read == GL_BACK)
+      read = GL_BACK;
+   else
+      read = GL_FRONT;
+
+   switch (draw) {
+   case GL_FRONT:
+      dw[0] = 1; dw[1] = 4; dw[2] = 0;
+      break;
+   case GL_BACK:
+      dw[0] = 4; dw[1] = 1; dw[2] = 0;
+      break;
+   case GL_FRONT_AND_BACK:
+      dw[0] = 5; dw[1] = 5; dw[2] = 1;
+      break;
+   default:
+      draw = GL_NONE;
+      dw[0] = 0; dw[1] = 0; dw[2] = 0;
+      break;
+   }
+   sel[0] = 0xc15;
+   sel[1] = draw;
+   impact_opv(cb, IMP_OP_BUFFER_SEL, 2, sel);
+   impact_opv(cb, IMP_OP_DRAW_BUFFER, 3, dw);
+
+   rw[0] = read == GL_FRONT ? 0 : 2;
+   rw[1] = read == GL_FRONT ? 2 : 0;
+   rw[2] = read;
+   sel[0] = 0xc16;
+   sel[1] = read;
+   impact_opv(cb, IMP_OP_BUFFER_SEL, 2, sel);
+   impact_opv(cb, IMP_OP_READ_BUFFER, 3, rw);
+}
+
+static void
+emit_texture(struct impact_context *imp)
+{
+   impact_emit_texture_state(imp);
+}
+
+/* Emission order: eye-space groups before the matrices */
+static const struct {
+   GLbitfield atom;
+   void (*emit)(struct impact_context *imp);
+} atoms[] = {
+   { IMPACT_ST_BUFFERS, emit_buffers },
+   { IMPACT_ST_VIEWPORT, emit_viewport },
+   { IMPACT_ST_SCISSOR, emit_scissor },
+   { IMPACT_ST_DEPTH, emit_depth },
+   { IMPACT_ST_STENCIL, emit_stencil },
+   { IMPACT_ST_COLOR, emit_color },
+   { IMPACT_ST_FOG, emit_fog },
+   { IMPACT_ST_POLYGON, emit_polygon },
+   { IMPACT_ST_STIPPLE, emit_stipple },
+   { IMPACT_ST_LINE, emit_line },
+   { IMPACT_ST_POINT, emit_point },
+   { IMPACT_ST_LIGHT, emit_light },
+   { IMPACT_ST_MATERIAL, emit_material },
+   { IMPACT_ST_TRANSFORM, emit_transform },
+   { IMPACT_ST_TEXGEN, emit_texgen },
+   { IMPACT_ST_TEXTURE, emit_texture },
+   { IMPACT_ST_MATRIX, emit_matrix },
+};
+
+void
+impact_validate_state(struct impact_context *imp)
+{
+   unsigned i;
+
+   for (i = 0; i < ARRAY_SIZE(atoms); i++) {
+      if (imp->dirty & atoms[i].atom) {
+         imp->dirty &= ~atoms[i].atom;
+         atoms[i].emit(imp);
+      }
+   }
+}
+
+void
+impact_set_tcl_mode(struct impact_context *imp, enum impact_tcl_mode mode)
+{
+   if (imp->tcl_mode == mode)
+      return;
+   if ((IMPACT_DEBUG & IMPACT_DEBUG_FALLBACK))
+      fprintf(stderr, "impact: %s T&L\n",
+              mode == IMPACT_TCL_HW ? "GE" : "software");
+   imp->tcl_mode = mode;
+   imp->dirty |= IMPACT_ST_MATRIX | IMPACT_ST_LIGHT | IMPACT_ST_MATERIAL |
+                 IMPACT_ST_TEXGEN | IMPACT_ST_TRANSFORM;
+}
+
+/* State the traced GE path covers; the rest is transformed and lit by tnl */
+bool
+impact_hw_tcl_possible(struct gl_context *ctx)
+{
+   const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
+   const struct gl_texgen *gen[4] = { &u->GenS, &u->GenT, &u->GenR, &u->GenQ };
+   unsigned i;
+
+   if (ctx->Light.Enabled &&
+       ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR)
+      return false;
+   if (ctx->Transform.RescaleNormals)
+      return false;
+   for (i = 0; i < 4; i++) {
+      if ((u->TexGenEnabled & (1 << i)) &&
+          gen[i]->Mode != GL_OBJECT_LINEAR && gen[i]->Mode != GL_EYE_LINEAR &&
+          gen[i]->Mode != GL_SPHERE_MAP)
+         return false;
+   }
+   return true;
+}
+
+/* Raw pixel writes (renderbuffer write-back): every fragment operation off,
+ * the GL groups are re-sent at the next validation
+ */
+void
+impact_emit_passthrough_fragment(struct impact_context *imp)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+
+   impact_op1(cb, IMP_OP_DEPTH_ENABLE, 0);
+   impact_op1(cb, IMP_OP_STENCIL_ENABLE, 0);
+   impact_op1(cb, IMP_OP_ALPHA_ENABLE, 0);
+   impact_op1(cb, IMP_OP_BLEND_ENABLE, 0);
+   impact_op1(cb, IMP_OP_LOGIC_OP_ENABLE, 0);
+   impact_op1(cb, IMP_OP_DITHER_ENABLE, 0);
+   impact_op1(cb, IMP_OP_FOG_ENABLE, 0);
+   impact_op1(cb, IMP_OP_SCISSOR_ENABLE, 0);
+   impact_op1(cb, IMP_OP_COLOR_MASK, 0xf);
+   impact_op0(cb, IMP_OP_TEX_DISABLE);
+   imp->tex_on = false;
+   imp->dirty |= IMPACT_ST_DEPTH | IMPACT_ST_STENCIL | IMPACT_ST_COLOR |
+                 IMPACT_ST_FOG | IMPACT_ST_SCISSOR | IMPACT_ST_TEXTURE;
+}
+
+static void
+impact_invalidate_state(struct gl_context *ctx)
+{
+   struct impact_context *imp = IMPACT_CONTEXT(ctx);
+   const GLbitfield s = ctx->NewState;
+
+   if (s & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
+      _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
+
+   _swrast_InvalidateState(ctx, s);
+   _swsetup_InvalidateState(ctx, s);
+   _tnl_InvalidateState(ctx, s);
+
+   imp->new_gl_state |= s;
+   if (s & _NEW_BUFFERS)
+      imp->dirty |= IMPACT_ST_BUFFERS | IMPACT_ST_DEPTH | IMPACT_ST_STENCIL;
+   if (s & _NEW_VIEWPORT)
+      imp->dirty |= IMPACT_ST_VIEWPORT;
+   if (s & _NEW_SCISSOR)
+      imp->dirty |= IMPACT_ST_SCISSOR;
+   if (s & _NEW_DEPTH)
+      imp->dirty |= IMPACT_ST_DEPTH;
+   if (s & _NEW_STENCIL)
+      imp->dirty |= IMPACT_ST_STENCIL;
+   if (s & _NEW_COLOR)
+      imp->dirty |= IMPACT_ST_COLOR;
+   if (s & _NEW_FOG)
+      imp->dirty |= IMPACT_ST_FOG;
+   if (s & (_NEW_LIGHT_CONSTANTS | _NEW_LIGHT_STATE))
+      imp->dirty |= IMPACT_ST_LIGHT | IMPACT_ST_MATERIAL;
+   if (s & _NEW_CURRENT_ATTRIB)
+      imp->dirty |= IMPACT_ST_MATERIAL;
+   if (s & _NEW_TRANSFORM)
+      imp->dirty |= IMPACT_ST_TRANSFORM;
+   if (s & (_NEW_TEXTURE_STATE | _NEW_TEXTURE_OBJECT))
+      imp->dirty |= IMPACT_ST_TEXGEN | IMPACT_ST_TEXTURE;
+   if (s & _NEW_POLYGON)
+      imp->dirty |= IMPACT_ST_POLYGON | IMPACT_ST_STIPPLE;
+   if (s & _NEW_POLYGONSTIPPLE)
+      imp->dirty |= IMPACT_ST_STIPPLE;
+   if (s & _NEW_LINE)
+      imp->dirty |= IMPACT_ST_LINE;
+   if (s & _NEW_POINT)
+      imp->dirty |= IMPACT_ST_POINT;
+   if (s & (_NEW_MODELVIEW | _NEW_PROJECTION | _NEW_TEXTURE_MATRIX))
+      imp->dirty |= IMPACT_ST_MATRIX;
+}
+
+void
+impactInitStateFuncs(struct dd_function_table *functions)
+{
+   functions->UpdateState = impact_invalidate_state;
+}

@@ -1,0 +1,232 @@
+/*
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * All Rights Reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * on the rights to use, copy, modify, merge, publish, distribute, sub
+ * license, and/or sell copies of the Software, and to permit persons to whom
+ * the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.  IN NO EVENT SHALL
+ * THE AUTHORS AND/OR THEIR SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+#ifndef IMPACT_CONTEXT_H
+#define IMPACT_CONTEXT_H
+
+#include "main/mtypes.h"
+#include "main/texobj.h"
+#include "swrast/s_context.h"
+#include "dri_util.h"
+#include "util/xmlconfig.h"
+
+#include "impact_bo.h"
+#include "impact_cmd.h"
+
+/* TRAM pages of the board as this process uses them [I] */
+struct impact_tram {
+   uint8_t *used;
+   unsigned npages;
+   unsigned gen;
+};
+
+struct impact_screen {
+   __DRIscreen *sPriv;
+   struct impact_bo_manager bom;
+   driOptionCache optionCache;
+   unsigned chip;		/* IMPACT_CHIP_* */
+   unsigned num_ge, num_rss;
+   unsigned fb_width, fb_height, fb_banks;
+   uint64_t tex_mem;
+   unsigned max_sel;
+   bool ge_ucode;
+   struct impact_tram tram;
+};
+
+#define IMPACT_RB_CLASS 0x696d7063	/* "impc" */
+
+/* Window renderbuffers: no storage of their own, mapped by DMA */
+struct impact_renderbuffer {
+   struct swrast_renderbuffer base;
+   struct impact_bo *bo;	/* DRI2 board object (colour buffers) */
+   GLenum buffer;		/* GL_FRONT / GL_BACK, plane of the colour bank */
+   __DRIdrawable *dPriv;
+
+   /* DMA mapping */
+   struct impact_bo *map_bo;
+   GLubyte *map;
+   GLbitfield map_mode;
+   GLint map_x, map_y, map_w, map_h, map_stride;
+};
+
+struct impact_framebuffer {
+   struct gl_framebuffer base;
+   struct impact_renderbuffer *color_rb[2];
+};
+
+/* Texture image of one level as sent to TRAM */
+struct impact_texture_object {
+   struct gl_texture_object base;
+   uint32_t slot;		/* mgrTM slot, IMPACT_SLOT_NONE before the upload */
+   bool dirty;			/* levels to upload */
+   GLuint uploaded_levels;	/* last level + 1 in TRAM */
+};
+
+#define IMPACT_SLOT_NONE 0xffffffffu
+
+/* State atoms emitted at validation */
+enum {
+   IMPACT_ST_VIEWPORT	= 1 << 0,
+   IMPACT_ST_SCISSOR	= 1 << 1,
+   IMPACT_ST_DEPTH	= 1 << 2,
+   IMPACT_ST_STENCIL	= 1 << 3,
+   IMPACT_ST_COLOR	= 1 << 4,	/* alpha, blend, logic op, dither, mask */
+   IMPACT_ST_CLEARVAL	= 1 << 5,
+   IMPACT_ST_FOG	= 1 << 6,
+   IMPACT_ST_LIGHT	= 1 << 7,
+   IMPACT_ST_TRANSFORM	= 1 << 8,	/* normalize, clip planes */
+   IMPACT_ST_TEXGEN	= 1 << 9,
+   IMPACT_ST_POLYGON	= 1 << 10,
+   IMPACT_ST_STIPPLE	= 1 << 11,
+   IMPACT_ST_LINE	= 1 << 12,
+   IMPACT_ST_POINT	= 1 << 13,
+   IMPACT_ST_MATRIX	= 1 << 14,
+   IMPACT_ST_BUFFERS	= 1 << 15,
+   IMPACT_ST_TEXTURE	= 1 << 16,
+   IMPACT_ST_MATERIAL	= 1 << 17,
+   IMPACT_ST_ALL	= (1 << 18) - 1,
+};
+
+/* How the GE transforms the vertices it gets */
+enum impact_tcl_mode {
+   IMPACT_TCL_HW,		/* object coordinates, GE T&L */
+   IMPACT_TCL_SW,		/* eye coordinates, lit by tnl */
+};
+
+struct impact_context {
+   struct gl_context glCtx;
+   __DRIcontext *driContext;
+   struct impact_screen *screen;
+
+   uint32_t hw_ctx;
+   struct impact_cmdbuf cmd;
+   struct impact_bo *bound_bo;	/* CTX_BIND object */
+   bool initial_sent;
+
+   GLbitfield new_gl_state;
+   GLbitfield dirty;
+   enum impact_tcl_mode tcl_mode;
+   bool tex_replace_white;	/* REPLACE emulated by white MODULATE */
+   bool tex_on;			/* texturing enabled in the GE */
+
+   /* staging host objects for DMA */
+   struct impact_bo **staging;
+   unsigned nr_staging, max_staging;
+
+   GLboolean front_buffer_dirty;
+};
+
+static inline struct impact_context *
+IMPACT_CONTEXT(struct gl_context *ctx)
+{
+   return (struct impact_context *) ctx;
+}
+
+static inline struct impact_renderbuffer *
+impact_renderbuffer(struct gl_renderbuffer *rb)
+{
+   return rb && rb->ClassID == IMPACT_RB_CLASS ?
+      (struct impact_renderbuffer *) rb : NULL;
+}
+
+static inline struct impact_texture_object *
+impact_texture_object(struct gl_texture_object *t)
+{
+   return (struct impact_texture_object *) t;
+}
+
+static inline uint32_t
+impact_fui(float f)
+{
+   union { float f; uint32_t u; } x = { .f = f };
+   return x.u;
+}
+
+/* Submissions are cut at this size between primitives */
+#define IMPACT_FLUSH_WORDS (64 * 1024)
+
+extern int IMPACT_DEBUG;
+#define IMPACT_DEBUG_FALLBACK	0x1
+#define IMPACT_DEBUG_CMD	0x2
+#define IMPACT_DEBUG_DRI	0x4
+
+const __DRIextension **__driDriverGetExtensions_impact(void);
+
+/* impact_context.c */
+GLboolean impactCreateContext(gl_api api, const struct gl_config *mesaVis,
+                              __DRIcontext *driContextPriv,
+                              const struct __DriverContextConfig *ctx_config,
+                              unsigned *error, void *sharedContextPrivate);
+void impactDestroyContext(__DRIcontext *driContextPriv);
+void impact_flush_cmds(struct impact_context *imp);
+void impact_finish(struct impact_context *imp);
+int impact_dma_bo(struct impact_context *imp, struct impact_bo *bo,
+                  uint32_t flags);
+struct impact_bo *impact_staging_get(struct impact_context *imp,
+                                     uint64_t size);
+void impact_staging_put(struct impact_context *imp, struct impact_bo *bo);
+void impact_bind_drawable(struct impact_context *imp,
+                          struct impact_framebuffer *fb);
+void impact_emit_initial_state(struct impact_context *imp,
+                               unsigned width, unsigned height);
+
+/* impact_screen.c */
+void impact_update_renderbuffers(__DRIcontext *context,
+                                 __DRIdrawable *drawable);
+void impact_prepare_render(struct impact_context *imp);
+
+/* impact_state.c */
+void impactInitStateFuncs(struct dd_function_table *functions);
+void impact_validate_state(struct impact_context *imp);
+void impact_set_tcl_mode(struct impact_context *imp,
+                         enum impact_tcl_mode mode);
+bool impact_hw_tcl_possible(struct gl_context *ctx);
+void impact_emit_passthrough_fragment(struct impact_context *imp);
+
+/* impact_render.c */
+void impact_init_pipeline(struct gl_context *ctx);
+void impactInitRenderFuncs(struct dd_function_table *functions);
+
+/* impact_tex.c */
+void impactInitTextureFuncs(struct dd_function_table *functions);
+void impact_emit_texture_state(struct impact_context *imp);
+bool impact_texture_enabled(struct gl_context *ctx);
+
+/* impact_pixels.c */
+void impactInitPixelFuncs(struct dd_function_table *functions);
+void impact_init_span_funcs(struct gl_context *ctx);
+bool impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
+                      uint32_t dst_offset, uint32_t dst_pitch,
+                      GLenum buffer, unsigned plane,
+                      int x, int y, int w, int h);
+bool impact_draw_rect(struct impact_context *imp, struct impact_bo *src,
+                      uint32_t src_offset, uint32_t src_pitch,
+                      int w, int h);
+void impact_set_raster_window(struct impact_context *imp,
+                              float x, float y, float z);
+
+/* pixel planes of impact_read_rect */
+enum { IMPACT_PLANE_RGBA, IMPACT_PLANE_DEPTH, IMPACT_PLANE_STENCIL };
+
+#endif
