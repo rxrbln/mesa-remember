@@ -471,7 +471,7 @@ impact_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
       impact_bo_unref(bo);
    }
 
-   impact_bind_drawable(imp, ifb);
+   impact_bind_drawables(imp);
    driUpdateFramebufferSize(&imp->glCtx, drawable);
    imp->dirty |= IMPACT_ST_VIEWPORT | IMPACT_ST_SCISSOR | IMPACT_ST_BUFFERS;
 }
@@ -547,6 +547,7 @@ impactMakeCurrent(__DRIcontext *driContextPriv, __DRIdrawable *driDrawPriv,
    }
 
    _mesa_make_current(&imp->glCtx, drfb, readfb);
+   impact_bind_drawables(imp);
 
    if (!imp->initial_sent && driDrawPriv) {
       impact_emit_initial_state(imp, driDrawPriv->w, driDrawPriv->h);

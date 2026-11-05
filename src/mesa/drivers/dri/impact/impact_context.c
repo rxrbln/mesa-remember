@@ -186,28 +186,49 @@ impact_staging_put(struct impact_context *imp, struct impact_bo *bo)
    imp->staging[imp->nr_staging++] = bo;
 }
 
-/* The context renders into the display ID of the window's board objects:
- * origin, clip and banks come from the kernel's display ID state
+static struct impact_bo *
+drawable_bo(__DRIdrawable *d)
+{
+   struct impact_framebuffer *ifb = d ? d->driverPrivate : NULL;
+   struct impact_renderbuffer *rb;
+
+   if (!ifb)
+      return NULL;
+   rb = ifb->color_rb[1] && ifb->color_rb[1]->bo ? ifb->color_rb[1] :
+                                                   ifb->color_rb[0];
+   return rb ? rb->bo : NULL;
+}
+
+/* The context renders into the display ID of the draw drawable's board
+ * objects (origin, clip and banks from the kernel's display ID state);
+ * a different read drawable (glXMakeContextCurrent) is named as the
+ * read object of the bind
  */
 void
-impact_bind_drawable(struct impact_context *imp, struct impact_framebuffer *ifb)
+impact_bind_drawables(struct impact_context *imp)
 {
-   struct impact_renderbuffer *rb = ifb->color_rb[1] && ifb->color_rb[1]->bo ?
-                                    ifb->color_rb[1] : ifb->color_rb[0];
+   struct impact_bo *draw = drawable_bo(imp->driContext->driDrawablePriv);
+   struct impact_bo *read = drawable_bo(imp->driContext->driReadablePriv);
    struct drm_impact_ctx_bind req;
 
-   if (!rb || !rb->bo || rb->bo == imp->bound_bo)
+   if (!draw)
+      return;
+   if (read == draw)
+      read = NULL;
+   if (draw == imp->bound_bo && read == imp->bound_read_bo)
       return;
 
    impact_flush_cmds(imp);
    memset(&req, 0, sizeof(req));
    req.ctx = imp->hw_ctx;
-   req.handle = rb->bo->handle;
+   req.handle = draw->handle;
+   req.read_handle = read ? read->handle : 0;
    if (drmIoctl(imp->screen->sPriv->fd, DRM_IOCTL_IMPACT_CTX_BIND, &req)) {
       fprintf(stderr, "impact: CTX_BIND failed: %s\n", strerror(errno));
       return;
    }
-   impact_bo_reference(&imp->bound_bo, rb->bo);
+   impact_bo_reference(&imp->bound_bo, draw);
+   impact_bo_reference(&imp->bound_read_bo, read);
 }
 
 /* The MakeCurrent stream of the vendor client with this window's viewport
@@ -410,6 +431,7 @@ impactDestroyContext(__DRIcontext *driContextPriv)
       impact_bo_unref(imp->staging[i]);
    free(imp->staging);
    impact_bo_unref(imp->bound_bo);
+   impact_bo_unref(imp->bound_read_bo);
    impact_cmd_fini(&imp->cmd);
 
    memset(&dreq, 0, sizeof(dreq));

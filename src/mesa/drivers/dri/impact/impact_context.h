@@ -139,6 +139,7 @@ struct impact_context {
    uint32_t hw_ctx;
    struct impact_cmdbuf cmd;
    struct impact_bo *bound_bo;	/* CTX_BIND object */
+   struct impact_bo *bound_read_bo;	/* CTX_BIND read object, NULL: the same */
    bool initial_sent;
 
    GLbitfield new_gl_state;
@@ -215,8 +216,7 @@ int impact_dma_bo(struct impact_context *imp, struct impact_bo *bo,
 struct impact_bo *impact_staging_get(struct impact_context *imp,
                                      uint64_t size);
 void impact_staging_put(struct impact_context *imp, struct impact_bo *bo);
-void impact_bind_drawable(struct impact_context *imp,
-                          struct impact_framebuffer *fb);
+void impact_bind_drawables(struct impact_context *imp);
 void impact_emit_initial_state(struct impact_context *imp,
                                unsigned width, unsigned height);
 
