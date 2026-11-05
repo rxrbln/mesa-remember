@@ -92,7 +92,8 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
 
    for (cx = 0; cx < w; cx += IMPACT_READ_CHUNK) {
       const int cw = MIN2(w - cx, IMPACT_READ_CHUNK);
-      const uint32_t size = ((uint32_t) cw << 16) | h;
+      /* (rows << 16) | pixels: p-read-size-16x8 0x00080010 [T] */
+      const uint32_t size = ((uint32_t) h << 16) | cw;
       const uint32_t r153[1][3] = { { 0x153, size, 0x2b2 } };
       const uint32_t r158[2][2] = { { 0x158, size }, { 0x159, desc[plane] } };
       const uint32_t rect[2][3] = {
