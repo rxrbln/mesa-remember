@@ -981,8 +981,149 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	ody_target_drawn(octx);
 }
 
+#define ODY_BITMAP_CHUNK		32
+#define ODY_BITMAP_CHUNK_DW	(2 + 17 + 17 + 2 + 11 + 1)
+#define ODY_BITMAP_END_DW	(4 + 2 + 34 + 4)
+
+/* the stipple rectangle mode of glBitmap: polygon stipple on, window height word 0 (4, T) */
+static void ody_bitmap_begin(struct ody_context *octx, uint32_t enables)
+{
+	ody_cmd_space(octx, 4 + ODY_BITMAP_CHUNK_DW + ODY_BITMAP_END_DW);
+	ody_out(octx, ODY_R_ENABLES);
+	ody_out(octx, enables);
+	ody_out(octx, ODY_R_HEIGHT);
+	ody_out(octx, 0);
+}
+
+/* afterwards the tracked words: stipple control, pattern, enables, window height */
+static void ody_bitmap_end(struct ody_context *octx)
+{
+	const struct ody_hw *s = &octx->hw;
+	unsigned i;
+
+	ody_emit_sync(octx);
+	ody_cmd_space(octx, ODY_BITMAP_END_DW);
+	ody_out(octx, ODY_R_PSTIPPLE_EN);
+	ody_out(octx, s->pstipple_en);
+	ody_out(octx, ODY_R_PSTIPPLE0);
+	for (i = 0; i < 16; i++)
+		ody_out(octx, s->pstipple[i]);
+	ody_out(octx, ODY_R_PSTIPPLE1);
+	for (i = 16; i < 32; i++)
+		ody_out(octx, s->pstipple[i]);
+	ody_out(octx, ODY_R_ENABLES);
+	ody_out(octx, s->enables);
+	ody_out(octx, ODY_R_HEIGHT);
+	ody_out(octx, s->height);
+}
+
+/*
+ * glBitmap on the board (texture reference 4, T): 32x32 chunks from the
+ * bottom-left as polygon-stippled clear rectangles, chunk row r in
+ * stipple word 31 − r with its leftmost pixel in bit 31, 0x1043f 4 (the
+ * stipple anchored at the rectangle, I), rectangle in window coordinates
+ * from the top, z the raster position's EyeZ24 value.  The vendor's colour
+ * words are 0 with the colour from the geometry engine's raster position
+ * transform, which this driver does not run: they carry the raster colour
+ * as in the clear rectangle (I, hardware check).
+ */
+static void ody_bitmap(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h,
+		       const struct gl_pixelstore_attrib *unpack, const GLubyte *bitmap)
+{
+	struct ody_context *octx = ody_context(ctx);
+	const GLfloat *c = ctx->Current.RasterColor;
+	struct ody_renderbuffer *t;
+	GLubyte *bits;
+	uint32_t enables;
+	GLint cx, cy, r, i, H;
+	float z;
+
+	ody_mark(octx, "bitmap %dx%d", w, h);
+	ody_prepare_render(octx);
+	if (ctx->NewState)
+		_mesa_update_state(ctx);
+	ody_update_fallbacks(ctx);
+	t = octx->target;
+	/* polygon line mode would outline the rectangles */
+	if (!t || !ody_rb_window(t) || octx->fallback || octx->screen->main_depth != 32 ||
+	    ctx->Texture._EnabledCoordUnits || ctx->Fog.Enabled || !ctx->Current.RasterPosValid ||
+	    (ctx->Polygon.FrontMode == GL_LINE && ctx->Polygon.BackMode == GL_LINE)) {
+		_swrast_Bitmap(ctx, x, y, w, h, unpack, bitmap);
+		return;
+	}
+	if (!octx->draw_buffers || w <= 0 || h <= 0)
+		return;
+	bitmap = _mesa_map_pbo_source(ctx, unpack, bitmap);
+	if (!bitmap)
+		return;
+	bits = malloc((size_t)w * h);
+	if (!bits) {
+		_mesa_unmap_pbo_source(ctx, unpack);
+		_mesa_error(ctx, GL_OUT_OF_MEMORY, "glBitmap");
+		return;
+	}
+	_mesa_expand_bitmap(w, h, unpack, bitmap, bits, w, 1);
+	_mesa_unmap_pbo_source(ctx, unpack);
+
+	ody_sync_framebuffer(octx, ctx->DrawBuffer, false);
+	ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
+	ody_validate(ctx);
+	/* bitmap fragments: no polygon smoothing, line stipple, offset or culling */
+	enables = (octx->hw.enables & ~((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) |
+					(1u << 7) | (1u << 8) | (1u << 23))) | (1u << 4);
+	z = (float)((double)ody_window_to_norm_eye_z(&octx->xf, ctx->Current.RasterPos[2]) *
+		    ODY_DEPTH_SCALE);
+	H = ctx->DrawBuffer->Height;
+	ody_bitmap_begin(octx, enables);
+	for (cy = 0; cy < h; cy += ODY_BITMAP_CHUNK) {
+		const GLint ch = MIN2(ODY_BITMAP_CHUNK, h - cy);
+
+		for (cx = 0; cx < w; cx += ODY_BITMAP_CHUNK) {
+			const GLint cw = MIN2(ODY_BITMAP_CHUNK, w - cx);
+			uint32_t st[32] = { 0 };
+
+			for (r = 0; r < ch; r++) {
+				const GLubyte *row = bits + (size_t)(cy + r) * w + cx;
+
+				for (i = 0; i < cw; i++)
+					if (row[i])
+						st[31 - r] |= 0x80000000u >> i;
+			}
+			if (!ody_cmd_fits(octx, ODY_BITMAP_CHUNK_DW + ODY_BITMAP_END_DW)) {
+				ody_bitmap_end(octx);
+				ody_cmd_flush(octx);
+				ody_bitmap_begin(octx, enables);
+			}
+			ody_cmd_space(octx, ODY_BITMAP_CHUNK_DW);
+			ody_out(octx, ODY_R_PSTIPPLE_EN);
+			ody_out(octx, 4);
+			ody_out(octx, ODY_R_PSTIPPLE0);
+			for (i = 0; i < 16; i++)
+				ody_out(octx, st[i]);
+			ody_out(octx, ODY_R_PSTIPPLE1);
+			for (i = 16; i < 32; i++)
+				ody_out(octx, st[i]);
+			ody_prim_begin(octx, GL_QUADS);
+			ody_out(octx, ODY_CLEAR_RECT);
+			for (i = 0; i < 4; i++)
+				ody_outf(octx, CLAMP(c[i], 0.0f, 1.0f));
+			ody_outf(octx, (float)(x + cx));
+			ody_outf(octx, (float)(H - (y + cy)));
+			ody_outf(octx, z);
+			ody_outf(octx, (float)(x + cx + cw));
+			ody_outf(octx, (float)(H - (y + cy) - ch));
+			ody_outf(octx, z);
+			ody_prim_end(octx);
+		}
+	}
+	ody_bitmap_end(octx);
+	free(bits);
+	ody_target_drawn(octx);
+}
+
 void ody_init_pixel_funcs(struct dd_function_table *functions)
 {
+	functions->Bitmap = ody_bitmap;
 	functions->DrawPixels = ody_draw_pixels;
 	functions->CopyPixels = ody_copy_pixels;
 	functions->MapRenderbuffer = ody_map_renderbuffer;
