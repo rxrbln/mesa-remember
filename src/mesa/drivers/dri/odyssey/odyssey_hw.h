@@ -125,6 +125,32 @@
 #define ODY_GE_SEL_1DF		0x010
 #define ODY_GE_SEL_MV		0x024
 #define ODY_GE_SEL_NORM		0x034
+#define ODY_GE_SEL_TEXMAT	0x014
+/* count-0 control words: op in bits 31..24, address 9..0 and bit 23 (3D 10a, T) */
+#define ODY_GE_CTL(op, a)	(((uint32_t)(op) << 24) | 0x8000 | ((a) & 0x3ff) | \
+				 ((((a) >> 10) & 1) << 23))
+#define ODY_GE_OP_PROGIDX	0x28	/* program list index */
+#define ODY_GE_OP_PROG		0x60	/* program address of that index */
+#define ODY_GE_OP_SECTION	0x29	/* entry / section */
+#define ODY_GE_OP_ENTRY2	0x2a
+#define ODY_GE_OP_ENTRY3	0x2c
+#define ODY_GE_OP_VEC		0x31	/* vector parameters: light slots, texgen and clip planes */
+#define ODY_GE_OP_COL		0x32	/* colours: light slots, scene ambient */
+#define ODY_GE_OP_33		0x33
+#define ODY_GE_OP_COLMAT	0x35	/* colour material mask */
+#define ODY_GE_LIGHT		0x9080bda2	/* 16 words, light slot block */
+#define ODY_GE_COLOUR		0x8e809015	/* 4 words */
+#define ODY_GE_PLANE		0x908091bb	/* 4 words, texgen / clip plane */
+#define ODY_GE_LMVEC		0x908091ea	/* 4 words, shininess vector */
+#define ODY_GE_33DATA		0x90808800	/* 2 words */
+#define ODY_GE_SEC_COLOURS	0x19a		/* section before light colour blocks */
+#define ODY_GE_SEC_203		0x203
+/* material attribute packets (3D 10, T): front ambient..emission, back */
+#define ODY_MAT_FRONT(i)	(0xc680d02f + ((uint32_t)(i) << 24) + (i))
+#define ODY_MAT_BACK(i)		(0xca80d035 + ((uint32_t)(i) << 24) + (i))
+#define ODY_SHININESS_FRONT	0xd080c433
+#define ODY_SHININESS_BACK	0xd080c439
+#define ODY_NORMAL3F		0xc180cc19	/* lit vertex normal (gl-light, T) */
 
 /* depth values of the clear rectangle and of the eye-linear depth scale (S) */
 #define ODY_DEPTH_SCALE		8589901824.0	/* libGLcore .rodata 0xdaed080 */

@@ -32,13 +32,6 @@
 
 #include "odyssey_context.h"
 
-static inline float ody_uif(uint32_t u)
-{
-	union { uint32_t u; float f; } v = { .u = u };
-
-	return v.f;
-}
-
 /*
  * __glOdySpanEyeZ24ToWindowZ (S): bits 23..18 exponent (bias 31), 17..0
  * mantissa widened by its top 5 bits; eye z from the linear value, window z

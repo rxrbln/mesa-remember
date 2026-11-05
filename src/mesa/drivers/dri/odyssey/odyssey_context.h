@@ -93,6 +93,29 @@ static inline struct ody_renderbuffer *ody_renderbuffer(struct gl_renderbuffer *
 }
 
 
+/* geometry engine program and parameters of the transform/lighting state (3D 10a) */
+#define ODY_GE_MAX_PROG		32
+#define ODY_GE_LIGHTS		8
+struct ody_ge {
+	uint16_t prog[ODY_GE_MAX_PROG];	/* program list */
+	unsigned nprog;
+	uint16_t entry[3];		/* 0x29 / 0x2a / 0x2c entries */
+	uint8_t sel33[2];
+	bool patch_fa;			/* stub 0xfa patched (texgen, clip planes) */
+	bool overlay;			/* positional light overlay 0x738..0x7fe in use */
+	bool lit, twoside, texmat;
+	unsigned nlights, texgen_mask, nclip;
+	uint32_t scene[4];
+	uint32_t slot[ODY_GE_LIGHTS][16];
+	uint32_t lcol[ODY_GE_LIGHTS][3][4];	/* diffuse, specular, ambient */
+	uint32_t mat[2][4][4];		/* front/back ambient, diffuse, specular, emission */
+	uint32_t shin[2], lmvec[4];
+	uint32_t colormat;		/* 0x35 mask */
+	uint32_t texmat_words[16];
+	uint32_t texgen[4][4];
+	uint32_t clip[6][4];
+};
+
 struct ody_hw {
 	uint32_t enables, enables2;
 	uint32_t stencil, alpha, depthfunc, logicop, polymode, polyofs;
@@ -101,7 +124,8 @@ struct ody_hw {
 	uint32_t texenv[5], fog[6];
 	uint32_t buffer[4], height;
 	uint32_t comb[16], v1df[4], mv[16], norm[16];
-	bool textured;			/* GE program variant */
+	bool textured;			/* texture state on the board */
+	struct ody_ge ge;
 	uint32_t texsetup[7], tex13[4];
 	uint32_t texlevel[ODY_TEXLEVELS][3];
 	unsigned texlevels;		/* entries in use */
@@ -148,6 +172,8 @@ struct ody_context {
 	bool hw_valid;			/* hw describes the board's state */
 	struct ody_xform xf;
 	bool hw_tcl;			/* the state runs on the geometry engine */
+	bool overlay_loaded;		/* positional light overlay on the board */
+	bool vtx_materials;		/* per-vertex materials in the vertex buffer */
 	bool no_tcl;			/* driconf odyssey_no_tcl */
 	bool tex_downscale;		/* driconf odyssey_tex_downscale */
 	bool trace_marks;		/* ODYSSEY_TRACE_MARKS=1: stream markers for the kernel trace */
@@ -156,7 +182,7 @@ struct ody_context {
 	GLenum render_prim;		/* tnl primitive being rendered */
 	unsigned tri_flags;
 	unsigned vtx_attrs;		/* software path vertex attributes (odyssey_render.c) */
-	const GLvector4f *tcl_pos, *tcl_col, *tcl_tex;
+	const GLvector4f *tcl_pos, *tcl_col, *tcl_tex, *tcl_nrm;
 
 	struct ody_renderbuffer *target;	/* colour buffer drawn into */
 	uint32_t draw_handle, read_handle;	/* SUBMIT draw/read window wanted */
@@ -186,6 +212,13 @@ static inline uint32_t ody_fui(float f)
 	union { float f; uint32_t u; } v = { .f = f };
 
 	return v.u;
+}
+
+static inline float ody_uif(uint32_t u)
+{
+	union { uint32_t u; float f; } v = { .u = u };
+
+	return v.f;
 }
 
 /* 12 bit colour channels of blend, fog and texture environment colours (T) */
@@ -262,6 +295,9 @@ void ody_fog_words(struct gl_context *ctx, const struct ody_xform *xf, uint32_t 
 float ody_window_to_norm_eye_z(const struct ody_xform *xf, float wz);
 uint32_t ody_polygon_offset_word(struct gl_context *ctx, const struct ody_xform *xf);
 bool ody_tcl_capable(struct gl_context *ctx);
+bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge);
+void ody_ge_basic(bool textured, struct ody_ge *ge);
+uint32_t ody_ge_normal_scale(struct gl_context *ctx);
 
 /* odyssey_render.c */
 void ody_init_render(struct gl_context *ctx);
@@ -309,7 +345,7 @@ uint32_t ody_pixel_enables(uint32_t e);
 #define ODY_PIX_DRAW	0x03644000	/* 0x11c16 w4 of DrawPixels (T) */
 #define ODY_PIX_COPY	0x03640000	/* of CopyPixels (T) */
 #define ODY_PIX_STATE_DW	160	/* words of the pixel path state and its end */
-#define ODY_VALIDATE_DW		2048	/* words of one state validation */
+#define ODY_VALIDATE_DW		4096	/* words of one state validation (overlay download included) */
 #define ODY_CMD_MIN_DW		(2 * ODY_VALIDATE_DW)
 
 /* odyssey_depth.c */

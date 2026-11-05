@@ -268,7 +268,8 @@ void ody_emit_pixel_end(struct ody_context *octx, bool unit)
 		ody_out(octx, ODY_R_UNIT);
 		ody_out(octx, 0x00120000);
 	}
-	ody_out(octx, octx->hw.textured ? 0x290080f3 : 0x290080d6);
+	/* the section of the current GE program again (0x290080d6 unlit, T) */
+	ody_out(octx, ODY_GE_CTL(ODY_GE_OP_SECTION, octx->hw.ge.entry[0]));
 	for (i = 0; i < 3; i++)
 		ody_out(octx, ODY_SEP);
 	ody_out(octx, ODY_R_PIXMODE);

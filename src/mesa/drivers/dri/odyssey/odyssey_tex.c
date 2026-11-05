@@ -610,7 +610,7 @@ static void ody_tex_pio(struct ody_context *octx, int storage, uint32_t addr, un
 	}
 	ody_emit_sync(octx);
 	ody_cmd_space(octx, 7);
-	ody_out(octx, octx->hw.textured ? 0x290080f3 : 0x290080d6);
+	ody_out(octx, ODY_GE_CTL(ODY_GE_OP_SECTION, octx->hw.ge.entry[0]));
 	ody_out(octx, ODY_R_PIXMODE);
 	for (i = 0; i < 5; i++)
 		ody_out(octx, 0);
@@ -781,7 +781,7 @@ static void ody_tex_reduce(struct ody_context *octx, struct ody_tex_obj *t, int 
 	}
 	memset(s->texlevel[ODY_TEX_REDUCE_ENTRY], 0, sizeof(s->texlevel[0]));
 	/* the draw's own GE program list follows from the validation */
-	s->textured = false;
+	s->ge.nprog = 0;
 }
 
 /* (re)allocate the texture object for this layout */

@@ -25,23 +25,26 @@
 #include "tnl/t_context.h"
 
 #include "odyssey_context.h"
+#include "odyssey_ge_overlay.h"
 
 void ody_rst_out(struct ody_context *octx, const uint32_t *w, unsigned n);
 
 /* upper bound of the words ody_validate emits besides texture uploads */
 
-/* GE program words of the untextured and the textured state (T) */
-static const uint32_t ge_prologue_plain[] = { 0x28008000, 0x6080801e, 0x60008203, 0x60808062 };
-static const uint32_t ge_prologue_tex[] = {
-	0x28008000, 0x60808037, 0x28008001, 0x60008203, 0x28008002, 0x60808062,
-};
-static const uint32_t ge_stubs[] = {
+/*
+ * GE stub loads (3D 10a, gl-light, T): 0x462 re-sent at every validation,
+ * 0xfa patched (n = 1) for texgen and clip planes and put back (n = 3)
+ * when they go; the first load undoes, the second applies.
+ */
+static const uint32_t ge_stub_462[] = {
 	0x27808062, 0x40008002, 0x40008008, 0x40008000, 0x40008000, 0x40008000, 0x40008000,
-	0x27808062, 0x40008002, 0x40008008, 0x40008000, 0x40008000, 0x40008000, 0x40008000,
-	0x29008203, 0x33008002, 0x90808800, 0x00000000, 0x00000000, 0x33008000,
 };
-static const uint32_t ge_entry_plain[] = { 0x290080d6, 0x2a0080e0, 0x2c0080ea };
-static const uint32_t ge_entry_tex[] = { 0x290080f3, 0x2a008100, 0x2c00810c };
+static const uint32_t ge_stub_fa_patch[] = {
+	0x270080fa, 0x40008001, 0x43808320, 0x52008000, 0x40008000, 0x54008000, 0x40008318,
+};
+static const uint32_t ge_stub_fa_orig[] = {
+	0x270080fa, 0x40008003, 0x43808320, 0x52008000, 0x40008000, 0x54008000, 0x40008318,
+};
 
 /* unit resets of the context restore (3D 8, T) */
 static const uint32_t ge_units[] = {
@@ -49,7 +52,7 @@ static const uint32_t ge_units[] = {
 	0x28008000,
 };
 static const uint32_t ge_units_tail[] = {
-	0x2e008380, 0x31008000, 0x32008000, 0x33008000, 0x34008000, 0x35008000,
+	0x2e008380, 0x31008000, 0x32008000, 0x33008000, 0x34008000,
 };
 
 /* restart after the state (3D 8, T) */
@@ -60,12 +63,6 @@ static const uint32_t restart[] = {
 };
 static const uint32_t attr_tail[] = {
 	0xce80c406, 0x00000000, 0xc580cc0d, 0x00000000, 0x00000000, 0x00000000, 0x3000c02e,
-};
-/* the restore's copy of the stubs: 0x33008002 before 0x29008203 (T) */
-static const uint32_t rst_stubs[] = {
-	0x27808062, 0x40008002, 0x40008008, 0x40008000, 0x40008000, 0x40008000, 0x40008000,
-	0x27808062, 0x40008002, 0x40008008, 0x40008000, 0x40008000, 0x40008000, 0x40008000,
-	0x33008002, 0x29008203, 0x90808800, 0x00000000, 0x00000000, 0x33008000,
 };
 static const uint32_t attr_tail_end[] = {
 	0x278083ff, 0x280080ff, ODY_R_UNIT, 0x00120000, 0x34008000,
@@ -123,6 +120,7 @@ void ody_hw_defaults(struct ody_hw *hw)
 		hw->mv[i] = ody_fui(ident[(i % 4) * 4 + i / 4]);
 		hw->norm[i] = i < 12 ? hw->mv[i] : 0;
 	}
+	ody_ge_basic(false, &hw->ge);
 }
 
 uint32_t ody_scissor_word(int lo, int hi)
@@ -260,6 +258,9 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		e |= 1u << 23;
 	n->enables = e;
 	n->enables2 = n->textured ? 0x00002410 : 0x00002000;
+	/* user clip planes on the GE: bits 2..0 (1 plane 4, 2 planes 6, 3 planes 7; l-clip*, T) */
+	if (octx->hw_tcl && n->ge.nclip)
+		n->enables2 |= (0x7u << (3 - n->ge.nclip)) & 0x7;
 
 	n->depthfunc = ctx->Depth.Func - GL_NEVER;
 	{
@@ -339,6 +340,7 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 	if (octx->hw_tcl) {
 		const GLfloat *mv = ctx->ModelviewMatrixStack.Top->m;
 		const GLfloat *inv;
+		uint32_t scale;
 
 		ody_xform_blocks(&octx->xf, ctx->_ModelProjectMatrix.m, mv,
 				 ctx->ProjectionMatrixStack.Top->m, n->comb, n->v1df);
@@ -346,8 +348,14 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 			n->mv[i] = ody_fui(mv[(i % 4) * 4 + i / 4]);
 		_math_matrix_analyse(ctx->ModelviewMatrixStack.Top);
 		inv = ctx->ModelviewMatrixStack.Top->inv;
-		for (i = 0; i < 16; i++)
-			n->norm[i] = i < 12 ? ody_fui(inv[(i % 4) * 4 + i / 4]) : 0;
+		scale = ody_ge_normal_scale(ctx);
+		for (i = 0; i < 16; i++) {
+			const float v = inv[(i % 4) * 4 + i / 4];
+
+			/* ValidateMatrixNorm: a copy for 1.0, else a product (S) */
+			n->norm[i] = i >= 12 ? 0 : scale == ody_fui(1.0f) ? ody_fui(v) :
+				     ody_fui(v * ody_uif(scale));
+		}
 	} else {
 		static const GLfloat ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 
@@ -378,14 +386,153 @@ static void ody_out_pkt(struct ody_context *octx, uint32_t hdr, const uint32_t *
 
 #define CHANGED(f)	(force || memcmp(&o->f, &n->f, sizeof(n->f)))
 
-static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *n, bool variant, bool mv)
+/* GE words go to the command stream or the restore stream */
+typedef void (*ody_put_fn)(struct ody_context *octx, const uint32_t *w, unsigned n);
+
+void ody_rst_out(struct ody_context *octx, const uint32_t *w, unsigned n);
+
+static void ody_put1(ody_put_fn put, struct ody_context *octx, uint32_t w)
 {
-	if (variant) {
-		if (n->textured)
-			ody_out_n(octx, ge_prologue_tex, ARRAY_SIZE(ge_prologue_tex));
-		else
-			ody_out_n(octx, ge_prologue_plain, ARRAY_SIZE(ge_prologue_plain));
+	put(octx, &w, 1);
+}
+
+static void ody_put_pkt(ody_put_fn put, struct ody_context *octx, uint32_t hdr,
+			const uint32_t *w, unsigned n)
+{
+	put(octx, &hdr, 1);
+	put(octx, w, n);
+}
+
+/* program list: index word, program address per entry (3D 10a, T) */
+static void ody_ge_put_prog(ody_put_fn put, struct ody_context *octx, const struct ody_ge *ge)
+{
+	unsigned i;
+
+	for (i = 0; i < ge->nprog; i++) {
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_PROGIDX, i));
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_PROG, ge->prog[i]));
 	}
+}
+
+static void ody_ge_put_entries(ody_put_fn put, struct ody_context *octx, const struct ody_ge *ge)
+{
+	ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ge->entry[0]));
+	ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_ENTRY2, ge->entry[1]));
+	ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_ENTRY3, ge->entry[2]));
+}
+
+/*
+ * Texture matrix, lights, materials, colour material and planes of the
+ * state, in the order of the gl-light validations (T): 34:14 texture
+ * matrix; 29:19a 32:18 scene ambient, per enabled light 31:16s slot block
+ * and 29:19a 32:3s+1 / +2 / +0 diffuse, specular, ambient (unused slots
+ * black), 29:<entry> 32:0 31:0; material packets; 31:100+4c texgen and
+ * 31:120+4i clip planes, 31:0.
+ */
+static void ody_ge_put_params(ody_put_fn put, struct ody_context *octx, const struct ody_hw *s)
+{
+	const struct ody_ge *ge = &s->ge;
+	unsigned i, f;
+
+	if (s->textured) {
+		static const float ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+		uint32_t w[16];
+
+		for (i = 0; i < 16; i++)
+			w[i] = ge->texmat ? ge->texmat_words[i] : ody_fui(ident[i]);
+		ody_put1(put, octx, ODY_GE_SELECT(ODY_GE_SEL_TEXMAT));
+		ody_put_pkt(put, octx, ODY_GE_MATRIX, w, 16);
+		ody_put1(put, octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
+	}
+	if (ge->lit) {
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ODY_GE_SEC_COLOURS));
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COL, 0x18));
+		ody_put_pkt(put, octx, ODY_GE_COLOUR, ge->scene, 4);
+		for (i = 0; i < ODY_GE_LIGHTS; i++) {
+			if (i < ge->nlights) {
+				ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_VEC, 16 * i));
+				ody_put_pkt(put, octx, ODY_GE_LIGHT, ge->slot[i], 16);
+			}
+			ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ODY_GE_SEC_COLOURS));
+			for (f = 0; f < 3; f++) {
+				ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COL, 3 * i + (f + 1) % 3));
+				ody_put_pkt(put, octx, ODY_GE_COLOUR, ge->lcol[i][f], 4);
+			}
+		}
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ge->entry[0]));
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COL, 0));
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_VEC, 0));
+		for (f = 0; f < 2; f++) {
+			for (i = 0; i < 4; i++)
+				ody_put_pkt(put, octx, f ? ODY_MAT_BACK(i) : ODY_MAT_FRONT(i),
+					    ge->mat[f][i], 4);
+			ody_put_pkt(put, octx, f ? ODY_SHININESS_BACK : ODY_SHININESS_FRONT,
+				    &ge->shin[f], 1);
+			ody_put_pkt(put, octx, ODY_GE_LMVEC, ge->lmvec, 4);
+		}
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COLMAT, ge->colormat));
+	}
+	for (i = 0; i < 4; i++) {
+		if (!(ge->texgen_mask & (1u << i)))
+			continue;
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_VEC, 0x100 + 4 * i));
+		ody_put_pkt(put, octx, ODY_GE_PLANE, ge->texgen[i], 4);
+	}
+	for (i = 0; i < ge->nclip; i++) {
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_VEC, 0x120 + 4 * i));
+		ody_put_pkt(put, octx, ODY_GE_PLANE, ge->clip[i], 4);
+	}
+	if (ge->texgen_mask || ge->nclip)
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_VEC, 0));
+}
+
+/*
+ * Stub loads (undo, the positional light overlay, apply), 29:203, the 0x33
+ * pair around 0x90808800 {0, 0} and the entries.  The restore stream has
+ * 0x33 before 0x29008203 (traced switch-in).
+ */
+static void ody_ge_put_trailer(ody_put_fn put, struct ody_context *octx, const struct ody_ge *ge,
+			       bool undo_fa, bool overlay, bool restore)
+{
+	static const uint32_t zero2[2] = { 0, 0 };
+
+	put(octx, undo_fa ? ge_stub_fa_orig : ge_stub_462, 7);
+	if (overlay)
+		put(octx, ody_ge_overlay_pos, ARRAY_SIZE(ody_ge_overlay_pos));
+	put(octx, ge->patch_fa ? ge_stub_fa_patch : ge_stub_462, 7);
+	if (restore) {
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_33, ge->sel33[0]));
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ODY_GE_SEC_203));
+	} else {
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ODY_GE_SEC_203));
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_33, ge->sel33[0]));
+	}
+	ody_put_pkt(put, octx, ODY_GE_33DATA, zero2, 2);
+	ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_33, ge->sel33[1]));
+}
+
+static void ody_put_cmd(struct ody_context *octx, const uint32_t *w, unsigned n)
+{
+	ody_out_n(octx, w, n);
+}
+
+static bool ody_ge_basic_list(const struct ody_ge *ge)
+{
+	return !ge->lit && !ge->texgen_mask && !ge->nclip && !ge->patch_fa;
+}
+
+/*
+ * Geometry engine words of a validation: the program list and parameters
+ * when the program state changed, the matrix blocks, and the stub/entry
+ * trailer (every lit, texgen and clip validation sends it, T).
+ */
+static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const struct ody_hw *n,
+			bool full, bool mv, bool force)
+{
+	const struct ody_ge *ge = &n->ge;
+
+	if (full)
+		ody_ge_put_prog(ody_put_cmd, octx, ge);
 	ody_cmd_space(octx, 1);
 	ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
 	ody_out_pkt(octx, ODY_GE_MATRIX, n->comb, 16);
@@ -394,7 +541,7 @@ static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *n, bool v
 	ody_out_pkt(octx, ODY_GE_VEC1DF, n->v1df, 4);
 	ody_cmd_space(octx, 1);
 	ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
-	if (mv || variant) {
+	if (mv || full) {
 		ody_cmd_space(octx, 1);
 		ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_MV));
 		ody_out_pkt(octx, ODY_GE_MATRIX, n->mv, 16);
@@ -405,12 +552,15 @@ static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *n, bool v
 		ody_cmd_space(octx, 1);
 		ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
 	}
-	if (variant) {
-		ody_out_n(octx, ge_stubs, ARRAY_SIZE(ge_stubs));
-		if (n->textured)
-			ody_out_n(octx, ge_entry_tex, ARRAY_SIZE(ge_entry_tex));
-		else
-			ody_out_n(octx, ge_entry_plain, ARRAY_SIZE(ge_entry_plain));
+	if (full)
+		ody_ge_put_params(ody_put_cmd, octx, n);
+	if (full || !ody_ge_basic_list(ge)) {
+		const bool overlay = ge->overlay && (force || !octx->overlay_loaded);
+
+		ody_ge_put_trailer(ody_put_cmd, octx, ge, force || o->ge.patch_fa, overlay, false);
+		ody_ge_put_entries(ody_put_cmd, octx, ge);
+		if (ge->overlay)
+			octx->overlay_loaded = true;
 	}
 }
 
@@ -459,14 +609,18 @@ void ody_validate(struct gl_context *ctx)
 	struct ody_context *octx = ody_context(ctx);
 	struct ody_hw *o = &octx->hw, nw = octx->hw, *n = &nw;
 	const bool force = !octx->hw_valid;
-	bool variant, raster;
+	bool variant, raster, ge_full;
 
 	if (ctx->NewState)
 		_mesa_update_state(ctx);
-	octx->hw_tcl = !octx->no_tcl && ody_tcl_capable(ctx);
 	ody_xform_update(ctx, &octx->xf);
 	/* texture uploads first: each level keeps the shadow consistent */
 	ody_fallback(octx, ODY_FALLBACK_TEXTURE, !ody_tex_validate(ctx, n));
+	/* the GE program of the transform/lighting state, if traced (3D 10a) */
+	octx->hw_tcl = !octx->no_tcl && ody_tcl_capable(ctx) &&
+		       ody_ge_compute(ctx, n->textured, &n->ge);
+	if (!octx->hw_tcl)
+		ody_ge_basic(n->textured, &n->ge);
 	/* the kernel puts the window clip back before the next batch (2b.1) */
 	if (octx->clip_clobbered) {
 		ody_prim_end(octx);
@@ -485,8 +639,9 @@ void ody_validate(struct gl_context *ctx)
 	}
 
 	variant = force || o->textured != n->textured;
-	if (variant || CHANGED(comb) || CHANGED(v1df) || CHANGED(mv) || CHANGED(norm))
-		ody_emit_ge(octx, n, variant, force || CHANGED(mv) || CHANGED(norm));
+	ge_full = force || CHANGED(ge);
+	if (ge_full || CHANGED(comb) || CHANGED(v1df) || CHANGED(mv) || CHANGED(norm))
+		ody_emit_ge(octx, o, n, ge_full, force || CHANGED(mv) || CHANGED(norm), force);
 
 	raster = force || CHANGED(enables) || CHANGED(enables2) || CHANGED(depthfunc) ||
 		 CHANGED(stencil) || CHANGED(alpha) || CHANGED(logicop) || CHANGED(polymode) ||
@@ -578,16 +733,20 @@ void ody_validate(struct gl_context *ctx)
 void ody_serialize_restore(struct ody_context *octx)
 {
 	const struct ody_hw *s = &octx->hw;
+	struct ody_ge basic;
+	const struct ody_ge *ge = &s->ge;
 	uint32_t w[24];
 	unsigned i;
 
+	/* a program list invalidated by a texture reduction draw: the basic one */
+	if (!ge->nprog) {
+		ody_ge_basic(s->textured, &basic);
+		ge = &basic;
+	}
 #define RST(...) do { const uint32_t _w[] = { __VA_ARGS__ }; ody_rst_out(octx, _w, ARRAY_SIZE(_w)); } while (0)
 	ody_rst_out(octx, sync_long, ARRAY_SIZE(sync_long));
 	ody_rst_out(octx, sync_after, ARRAY_SIZE(sync_after));
-	if (s->textured)
-		ody_rst_out(octx, ge_prologue_tex, ARRAY_SIZE(ge_prologue_tex));
-	else
-		ody_rst_out(octx, ge_prologue_plain, ARRAY_SIZE(ge_prologue_plain));
+	ody_ge_put_prog(ody_rst_out, octx, ge);
 	RST(ODY_GE_SELECT(ODY_GE_SEL_COMB), ODY_GE_MATRIX);
 	ody_rst_out(octx, s->comb, 16);
 	RST(ODY_GE_SELECT(ODY_GE_SEL_1DF), ODY_GE_VEC1DF);
@@ -597,9 +756,12 @@ void ody_serialize_restore(struct ody_context *octx)
 	RST(ODY_GE_SELECT(ODY_GE_SEL_COMB), ODY_GE_SELECT(ODY_GE_SEL_NORM), ODY_GE_MATRIX);
 	ody_rst_out(octx, s->norm, 16);
 	RST(ODY_GE_SELECT(ODY_GE_SEL_COMB));
+	if (ge == &s->ge)
+		ody_ge_put_params(ody_rst_out, octx, s);
 	ody_rst_out(octx, ge_units, ARRAY_SIZE(ge_units));
-	ody_rst_out(octx, s->textured ? ge_entry_tex : ge_entry_plain, 3);
+	ody_ge_put_entries(ody_rst_out, octx, ge);
 	ody_rst_out(octx, ge_units_tail, ARRAY_SIZE(ge_units_tail));
+	RST(ODY_GE_CTL(ODY_GE_OP_COLMAT, ge->colormat));
 
 	ody_rst_out(octx, sync_long, ARRAY_SIZE(sync_long));
 	RST(ODY_PRE_BUFFER, ODY_R_BUFFER, s->buffer[0], s->buffer[1], s->buffer[2], s->buffer[3]);
@@ -654,10 +816,11 @@ void ody_serialize_restore(struct ody_context *octx)
 	RST(ODY_PRE_BUFFER, ODY_R_BUFFER, s->buffer[0], s->buffer[1], s->buffer[2], s->buffer[3]);
 	ody_rst_out(octx, sync_after, ARRAY_SIZE(sync_after));
 	ody_rst_out(octx, attr_tail, ARRAY_SIZE(attr_tail));
-	ody_rst_out(octx, rst_stubs, ARRAY_SIZE(rst_stubs));
-	ody_rst_out(octx, s->textured ? ge_entry_tex : ge_entry_plain, 3);
-	RST(0x33008000);
-	ody_rst_out(octx, s->textured ? ge_entry_tex : ge_entry_plain, 3);
+	/* another context may have changed stub 0xfa and the overlay area */
+	ody_ge_put_trailer(ody_rst_out, octx, ge, true, ge->overlay, true);
+	ody_ge_put_entries(ody_rst_out, octx, ge);
+	RST(ODY_GE_CTL(ODY_GE_OP_33, ge->sel33[1]));
+	ody_ge_put_entries(ody_rst_out, octx, ge);
 	ody_rst_out(octx, attr_tail_end, ARRAY_SIZE(attr_tail_end));
 #undef RST
 }

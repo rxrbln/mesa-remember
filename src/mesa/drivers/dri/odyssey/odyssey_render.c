@@ -51,7 +51,35 @@ static inline float ody_clamp01(float c)
 
 static inline unsigned ody_vertex_words(struct gl_context *ctx)
 {
-	return ctx->Texture._EnabledCoordUnits ? 15 : 10;
+	struct ody_context *octx = ody_context(ctx);
+
+	return (ctx->Texture._EnabledCoordUnits ? 15 : 10) +
+	       (octx->hw_tcl && octx->hw.ge.lit ? 4 : 0);
+}
+
+static inline void ody_out_vertex_n(struct ody_context *octx, const GLfloat *pos,
+				    const GLfloat *col, const GLfloat *nrm, const GLfloat *tex)
+{
+	uint32_t *w = octx->cmd + octx->cmd_count;
+	unsigned k;
+
+	w[0] = ODY_COLOR4F;
+	for (k = 0; k < 4; k++)
+		w[1 + k] = ody_fui(ody_clamp01(col[k]));
+	w[5] = ODY_NORMAL3F;
+	for (k = 0; k < 3; k++)
+		w[6 + k] = ody_fui(nrm[k]);
+	w += 9;
+	if (tex) {
+		w[0] = ODY_TEXCOORD4F;
+		for (k = 0; k < 4; k++)
+			w[1 + k] = ody_fui(tex[k]);
+		w += 5;
+	}
+	w[0] = ODY_VERTEX4F;
+	for (k = 0; k < 4; k++)
+		w[1 + k] = ody_fui(pos[k]);
+	octx->cmd_count = w + 5 - octx->cmd;
 }
 
 static inline void ody_out_vertex(struct ody_context *octx, const GLfloat *pos,
@@ -512,7 +540,14 @@ static void ody_tcl_vert(struct gl_context *ctx, GLuint e)
 		for (k = 0; k < vtex->size && k < 4; k++)
 			tex[k] = t[k];
 	}
-	ody_cmd_space(octx, 15);
+	ody_cmd_space(octx, 19);
+	/* lit: the normal after the colour, before the vertex (gl-light l-base, T) */
+	if (octx->tcl_nrm) {
+		const GLfloat *nv = ody_vec(octx->tcl_nrm, e);
+
+		ody_out_vertex_n(octx, pos, col, nv, vtex ? tex : NULL);
+		return;
+	}
 	ody_out_vertex(octx, pos, col, vtex ? tex : NULL);
 }
 
@@ -531,6 +566,7 @@ static GLboolean ody_tcl_run(struct gl_context *ctx, struct tnl_pipeline_stage *
 	octx->tcl_pos = VB->AttribPtr[_TNL_ATTRIB_POS];
 	octx->tcl_col = VB->AttribPtr[_TNL_ATTRIB_COLOR0];
 	octx->tcl_tex = ctx->Texture._EnabledCoordUnits ? VB->AttribPtr[_TNL_ATTRIB_TEX0] : NULL;
+	octx->tcl_nrm = octx->hw.ge.lit ? VB->AttribPtr[_TNL_ATTRIB_NORMAL] : NULL;
 	ody_target_drawn(octx);
 
 	for (i = 0; i < VB->PrimitiveCount; i++) {
@@ -551,7 +587,7 @@ static GLboolean ody_tcl_run(struct gl_context *ctx, struct tnl_pipeline_stage *
 			if (prim->end && count) {
 				const GLuint *el = VB->Elts;
 
-				ody_cmd_space(octx, 3 + 2 * 15);
+				ody_cmd_space(octx, 3 + 2 * 19);
 				ody_prim_begin(octx, GL_LINES);
 				ody_tcl_vert(ctx, el ? el[start + count - 1] : start + count - 1);
 				ody_tcl_vert(ctx, el ? el[prim->start] : prim->start);
@@ -609,6 +645,14 @@ static bool ody_lines_need_setup(struct gl_context *ctx)
 static void ody_run_pipeline(struct gl_context *ctx)
 {
 	struct ody_context *octx = ody_context(ctx);
+	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	unsigned a;
+
+	/* materials changing per vertex are not in the GE captures */
+	octx->vtx_materials = false;
+	for (a = _TNL_FIRST_MAT; ctx->Light.Enabled && a <= _TNL_LAST_MAT; a++)
+		if (VB->AttribPtr[a] && VB->AttribPtr[a]->stride)
+			octx->vtx_materials = true;
 
 	ody_prepare_render(octx);
 	if (ctx->NewState)

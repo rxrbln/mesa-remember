@@ -11,6 +11,7 @@ files_odyssey = files(
   'odyssey_context.h',
   'odyssey_depth.c',
   'odyssey_ge.c',
+  'odyssey_ge_overlay.h',
   'odyssey_hw.h',
   'odyssey_pixel.c',
   'odyssey_render.c',
