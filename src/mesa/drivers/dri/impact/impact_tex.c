@@ -77,8 +77,9 @@ static const struct impact_tex_class class_la4 = { 0x40408, 0, 0x34002, 0xa0 };
 static const struct impact_tex_class class_la8 = { 0x40408, 0x4, 0x34022, 0xa0 };
 
 /* Traced internal formats only; ALPHA and INTENSITY formats emit nothing in
- * the vendor client [T] and stay RGBA images (colour white for ALPHA).  Every
- * class takes RGBA-sized texture memory: board storage size untraced [I]
+ * the vendor client [T] and stay RGBA images (colour white for ALPHA).  L8
+ * takes half the RGBA texture memory from 64x64 up, LA8 and RGB8 the RGBA
+ * amount [T: t-slot-*]; L4/L12/LA4 as RGBA [I]
  */
 static const struct impact_tex_class *
 tex_class(GLenum base, GLint ifmt)
@@ -215,58 +216,59 @@ tram_alloc(struct impact_screen *screen, struct impact_texobj *t,
    return true;
 }
 
-/* 0xe3d word 5: 8 KiB pages of the level, 1 for small levels with a
- * side of 32 or more [I: fits all 20 traced sizes]
+/* 0xe3d word 5: 8 KiB units of the level, 1 for small levels with a
+ * side of 32 or more [I: fits all 20 traced sizes]; L8 takes half the
+ * RGBA units from 64x64 up (t-slot-*: 64² 1, 128² 4) [T]
  */
 static unsigned
-level_w5(unsigned w, unsigned h)
+level_w5(const struct impact_tex_class *cls, unsigned w, unsigned h)
 {
    const unsigned t = w * h;
 
+   if (cls == &class_l8 && t >= 4096)
+      return t / 4096;
    if (t >= 2048)
       return t / 2048;
    return MAX2(w, h) >= 32 ? 1 : 0;
 }
 
-/* Slot words: single levels take max(w5, 1) pages, word 4 the page before;
- * in a chain big levels take w5 (+1 above one page) pages, word 4 their
- * last page, small levels share one page; odd levels carry bit 8
- * [I: reproduces the traced single sizes and the 16, 64 and 32x8 chains]
+/* Units of a chain level: w5, one more when w5 > 1 or the next level
+ * needs a unit too [I: RGBA 16/64/32x8 and L8 64 chains]
  */
-static bool
-assign_slots(struct impact_screen *screen, struct impact_texobj *t,
-             const unsigned *w, const unsigned *h, unsigned nlevels)
+static unsigned
+chain_units(const struct impact_texobj *t, unsigned l, unsigned nlevels)
 {
-   unsigned pages = 0, small = 0, l, cur;
+   const unsigned w5 = t->level[l].w5;
 
-   for (l = 0; l < nlevels; l++) {
-      t->level[l].w5 = level_w5(w[l], h[l]);
-      if (nlevels == 1)
-         pages += MAX2(t->level[l].w5, 1);
-      else if (t->level[l].w5)
-         pages += t->level[l].w5 > 1 ? t->level[l].w5 + 1 : 1;
-      else
-         small = 1;
-   }
-   pages += small;
+   if (!w5)
+      return 0;
+   return w5 + (w5 > 1 || (l + 1 < nlevels && t->level[l + 1].w5));
+}
 
-   if (!tram_alloc(screen, t, pages))
-      return false;
-   t->nlevels = nlevels;
+/* Slot words from unit start on, returns the units used (mgrTM_DoTexLoad):
+ * single levels take max(w5, 1) units, word 4 the unit before; in a chain
+ * word 4 is the level's last unit, levels below one unit share one; odd
+ * levels sit in the second bank (bit 8) [T values]
+ */
+static unsigned
+layout_slots(struct impact_texobj *t, const unsigned *w, const unsigned *h,
+             unsigned nlevels, unsigned start)
+{
+   unsigned l, cur = start;
+   bool small = false;
 
-   cur = t->offset / IMPACT_TRAM_PAGE;
+   for (l = 0; l < nlevels; l++)
+      t->level[l].w5 = level_w5(t->cls, w[l], h[l]);
    if (nlevels == 1) {
-      t->level[0].slot = cur;
-      t->level[0].w4 = cur ? cur - 1 : 0xffffffffu;
-      return true;
+      t->level[0].slot = start;
+      t->level[0].w4 = start - 1;	/* 0xffffffff at unit 0 [T] */
+      return MAX2(t->level[0].w5, 1);
    }
    for (l = 0; l < nlevels; l++) {
-      const uint32_t odd = (l & 1) ? 0x100 : 0;
+      const unsigned n = chain_units(t, l, nlevels);
 
-      if (t->level[l].w5) {
-         const unsigned n = t->level[l].w5 > 1 ? t->level[l].w5 + 1 : 1;
-
-         t->level[l].slot = cur | odd;
+      if (n) {
+         t->level[l].slot = cur | ((l & 1) ? 0x100 : 0);
          t->level[l].w4 = cur + n - 1;
          cur += n;
       }
@@ -275,8 +277,20 @@ assign_slots(struct impact_screen *screen, struct impact_texobj *t,
       if (!t->level[l].w5) {
          t->level[l].slot = cur | ((l & 1) ? 0x100 : 0);
          t->level[l].w4 = cur;
+         small = true;
       }
    }
+   return cur - start + small;
+}
+
+static bool
+assign_slots(struct impact_screen *screen, struct impact_texobj *t,
+             const unsigned *w, const unsigned *h, unsigned nlevels)
+{
+   if (!tram_alloc(screen, t, layout_slots(t, w, h, nlevels, 0)))
+      return false;
+   t->nlevels = nlevels;
+   layout_slots(t, w, h, nlevels, t->offset / IMPACT_TRAM_PAGE);
    return true;
 }
 
