@@ -88,6 +88,23 @@ static void ody_batch_begin(struct ody_context *octx)
 	ody_tex_use_bos(octx);
 }
 
+/*
+ * Draw/read drawable and logical draw buffers of the batch: the kernel
+ * emits the buffer select and bases for them before it (memory reference
+ * 2a.1), so a change starts a new batch.
+ */
+void ody_cmd_select(struct ody_context *octx, uint32_t draw, uint32_t read, uint32_t buffers)
+{
+	if (octx->cmd_count && (octx->batch_draw != draw || octx->batch_read != read ||
+				octx->batch_buffers != buffers)) {
+		ody_prim_end(octx);
+		ody_cmd_flush(octx);
+	}
+	octx->batch_draw = draw;
+	octx->batch_read = read;
+	octx->batch_buffers = buffers;
+}
+
 bool ody_cmd_fits(struct ody_context *octx, unsigned n)
 {
 	return octx->cmd_count + n <= octx->max_dw;
@@ -141,6 +158,9 @@ void ody_cmd_flush(struct ody_context *octx)
 	sub.nbos = octx->nbos;
 	sub.ctx = octx->hwctx;
 	sub.flags = octx->first_submit ? ODYSSEY_SUBMIT_FLAG_RESTORE : 0;
+	sub.draw_window = octx->batch_draw;
+	sub.read_window = octx->batch_read;
+	sub.buffers = octx->batch_buffers;
 	if (drmIoctl(octx->screen->fd, DRM_IOCTL_ODYSSEY_SUBMIT, &sub)) {
 		fprintf(stderr, "odyssey: submit of %u words failed: %s\n", octx->cmd_count,
 			strerror(errno));
@@ -222,101 +242,143 @@ void ody_prim_end(struct ody_context *octx)
 	octx->in_prim = false;
 }
 
+/* the clear rectangle of one pass into the selected buffers */
+static void ody_clear_pass(struct gl_context *ctx, uint32_t masks)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	const GLfloat *c = ctx->Color.ClearColor.f;
+	struct ody_hw *s = &octx->hw;
+	float z;
+	int ox, oy;
+
+	ody_validate(ctx);
+	z = (float)((double)ody_window_to_norm_eye_z(&octx->xf, (float)ctx->Depth.Clear) *
+		    ODY_DEPTH_SCALE);
+	ody_window_origin(octx, octx->target, &ox, &oy);
+
+	ody_emit_sync(octx);
+	ody_cmd_space(octx, 10);
+	s->depthfunc = 7;
+	s->stencil = (7u << 25) | (2u << 22) | (2u << 19) | (2u << 16) | (0xffu << 8) |
+		     (ctx->Stencil.Clear & 0xff);
+	s->polymode = 0xa;
+	s->enables = 0x0201b200;
+	s->enables2 = 0x00002000;
+	ody_out(octx, ODY_R_DEPTHFUNC);
+	ody_out(octx, s->depthfunc);
+	ody_out(octx, ODY_R_STENCIL);
+	ody_out(octx, s->stencil);
+	ody_out(octx, ODY_R_POLYMODE);
+	ody_out(octx, s->polymode);
+	ody_out(octx, ODY_R_ENABLES);
+	ody_out(octx, s->enables);
+	ody_out(octx, ODY_R_ENABLES2);
+	ody_out(octx, s->enables2);
+	ody_emit_sync_long(octx);
+	ody_cmd_space(octx, 6);
+	ody_out(octx, ODY_PRE_BUFFER);
+	ody_out(octx, ODY_R_BUFFER);
+	ody_out(octx, s->buffer[0]);
+	ody_out(octx, s->buffer[1]);
+	ody_out(octx, s->buffer[2]);
+	ody_out(octx, s->buffer[3]);
+	ody_emit_sync_after(octx);
+	ody_cmd_space(octx, 2 + 2 + 11 + 1);
+	s->masks = masks;
+	ody_out(octx, ODY_R_MASKS);
+	ody_out(octx, s->masks);
+	ody_prim_begin(octx, GL_QUADS);
+	ody_out(octx, ODY_CLEAR_RECT);
+	ody_outf(octx, CLAMP(c[0], 0.0f, 1.0f));
+	ody_outf(octx, CLAMP(c[1], 0.0f, 1.0f));
+	ody_outf(octx, CLAMP(c[2], 0.0f, 1.0f));
+	ody_outf(octx, CLAMP(c[3], 0.0f, 1.0f));
+	ody_outf(octx, (float)ox);
+	ody_outf(octx, (float)oy);
+	ody_outf(octx, z);
+	ody_outf(octx, (float)(ox + (int)fb->Width));
+	ody_outf(octx, (float)(oy + (int)fb->Height));
+	ody_outf(octx, z);
+	ody_prim_end(octx);
+	ody_emit_sync(octx);
+}
+
 /*
  * glClear (3D 9 "Clear", T): depth func ALWAYS, stencil REPLACE with the
  * clear value, the clear masks, then Begin(QUADS) and the clear rectangle
  * with the depth as normalized eye distance (libGLcore __glOdyim_Clear
  * 0xd96702c: WindowToNormalizedEyeZ(ClearDepth) * 8589901824.0, S + T).
- * The scissor register clips the rectangle.
+ * The scissor register clips the rectangle.  Windows: one pass per logical
+ * colour buffer (FRONT_AND_BACK clears both, memory reference 2a.1), depth
+ * and stencil in software until their location is known (2b).
  */
 void ody_clear(struct gl_context *ctx, GLbitfield mask)
 {
 	struct ody_context *octx = ody_context(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	struct ody_renderbuffer *t;
 	GLbitfield hw = 0, soft;
-	uint32_t masks = 0;
-	float z;
+	uint32_t cmask, dsmask = 0;
+	unsigned i;
 
 	ody_prepare_render(octx);
 	ody_update_fallbacks(ctx);
-	if (octx->target && !(octx->fallback & ODY_FALLBACK_NO_BOARD)) {
-		if (mask & BUFFER_BITS_COLOR) {
-			hw |= mask & BUFFER_BITS_COLOR;
-			masks |= (ctx->Color.ColorMask & 0x1 ? 1u << 20 : 0) |
-				 (ctx->Color.ColorMask & 0x2 ? 1u << 21 : 0) |
-				 (ctx->Color.ColorMask & 0x4 ? 1u << 22 : 0) |
-				 (ctx->Color.ColorMask & 0x8 ? 1u << 23 : 0);
+	t = octx->target;
+	cmask = (ctx->Color.ColorMask & 0x1 ? 1u << 20 : 0) |
+		(ctx->Color.ColorMask & 0x2 ? 1u << 21 : 0) |
+		(ctx->Color.ColorMask & 0x4 ? 1u << 22 : 0) |
+		(ctx->Color.ColorMask & 0x8 ? 1u << 23 : 0);
+	if (t && !(octx->fallback & ODY_FALLBACK_NO_BOARD)) {
+		for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
+			struct gl_renderbuffer *rb = fb->_ColorDrawBuffers[i];
+			const int idx = fb->_ColorDrawBufferIndexes[i];
+
+			if (!rb || idx < 0 || !(mask & (1u << idx)))
+				continue;
+			if (ody_renderbuffer(rb) == t ||
+			    (ody_rb_window(t) && ody_renderbuffer(rb)->bo == t->bo))
+				hw |= 1u << idx;
 		}
-		if ((mask & BUFFER_BIT_DEPTH) && fb->Visual.depthBits) {
-			hw |= BUFFER_BIT_DEPTH;
-			masks |= ctx->Depth.Mask ? 1u << 24 : 0;
-		}
-		if ((mask & BUFFER_BIT_STENCIL) && fb->Visual.stencilBits) {
-			hw |= BUFFER_BIT_STENCIL;
-			masks |= (ctx->Stencil.WriteMask[0] & 0xff) << 12;
+		if (!ody_rb_window(t)) {
+			if ((mask & BUFFER_BIT_DEPTH) && fb->Visual.depthBits) {
+				hw |= BUFFER_BIT_DEPTH;
+				dsmask |= ctx->Depth.Mask ? 1u << 24 : 0;
+			}
+			if ((mask & BUFFER_BIT_STENCIL) && fb->Visual.stencilBits) {
+				hw |= BUFFER_BIT_STENCIL;
+				dsmask |= (ctx->Stencil.WriteMask[0] & 0xff) << 12;
+			}
 		}
 	}
-	/* colour buffers other than the target and software buffers */
+	/* other colour buffers and the software depth/stencil */
 	soft = mask & ~hw;
-	if (octx->soft_depth_used)
+	if (octx->soft_depth_used || ody_rb_window(t))
 		soft |= mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
 
 	if (hw) {
-		const GLfloat *c = ctx->Color.ClearColor.f;
-		struct ody_hw *s = &octx->hw;
+		bool first = true;
 
-		ody_validate(ctx);
-		ody_rb_sync_board(octx, octx->target);
-		z = (float)((double)ody_window_to_norm_eye_z(&octx->xf, (float)ctx->Depth.Clear) *
-			    ODY_DEPTH_SCALE);
+		ody_rb_sync_board(octx, t);
+		for (i = 0; i < BUFFER_COUNT; i++) {
+			struct ody_renderbuffer *rb;
 
-		ody_emit_sync(octx);
-		ody_cmd_space(octx, 10);
-		s->depthfunc = 7;
-		s->stencil = (7u << 25) | (2u << 22) | (2u << 19) | (2u << 16) | (0xffu << 8) |
-			     (ctx->Stencil.Clear & 0xff);
-		s->polymode = 0xa;
-		s->enables = 0x0201b200;
-		s->enables2 = 0x00002000;
-		ody_out(octx, ODY_R_DEPTHFUNC);
-		ody_out(octx, s->depthfunc);
-		ody_out(octx, ODY_R_STENCIL);
-		ody_out(octx, s->stencil);
-		ody_out(octx, ODY_R_POLYMODE);
-		ody_out(octx, s->polymode);
-		ody_out(octx, ODY_R_ENABLES);
-		ody_out(octx, s->enables);
-		ody_out(octx, ODY_R_ENABLES2);
-		ody_out(octx, s->enables2);
-		ody_emit_sync_long(octx);
-		ody_cmd_space(octx, 6);
-		ody_out(octx, ODY_PRE_BUFFER);
-		ody_out(octx, ODY_R_BUFFER);
-		ody_out(octx, s->buffer[0]);
-		ody_out(octx, s->buffer[1]);
-		ody_out(octx, s->buffer[2]);
-		ody_out(octx, s->buffer[3]);
-		ody_emit_sync_after(octx);
-		ody_cmd_space(octx, 2 + 2 + 11 + 1);
-		s->masks = masks;
-		ody_out(octx, ODY_R_MASKS);
-		ody_out(octx, s->masks);
-		ody_prim_begin(octx, GL_QUADS);
-		ody_out(octx, ODY_CLEAR_RECT);
-		ody_outf(octx, CLAMP(c[0], 0.0f, 1.0f));
-		ody_outf(octx, CLAMP(c[1], 0.0f, 1.0f));
-		ody_outf(octx, CLAMP(c[2], 0.0f, 1.0f));
-		ody_outf(octx, CLAMP(c[3], 0.0f, 1.0f));
-		ody_outf(octx, 0.0f);
-		ody_outf(octx, 0.0f);
-		ody_outf(octx, z);
-		ody_outf(octx, (float)fb->Width);
-		ody_outf(octx, (float)fb->Height);
-		ody_outf(octx, z);
-		ody_prim_end(octx);
-		ody_emit_sync(octx);
-		octx->target->board_dirty = true;
-		ody_rb_invalidate_host(octx->target);
+			if (!(hw & BUFFER_BITS_COLOR & (1u << i)))
+				continue;
+			rb = ody_renderbuffer(fb->Attachment[i].Renderbuffer);
+			ody_rb_sync_board(octx, rb);
+			ody_cmd_select(octx, octx->draw_handle, octx->read_handle,
+				       ody_rb_window(t) ? rb->logical : octx->draw_buffers);
+			ody_clear_pass(ctx, cmask | (first ? dsmask : 0));
+			rb->board_dirty = true;
+			ody_rb_invalidate_host(rb);
+			first = false;
+		}
+		/* depth/stencil without colour */
+		if (first) {
+			ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
+			ody_clear_pass(ctx, dsmask);
+		}
 	}
 	if (soft)
 		_swrast_Clear(ctx, soft);

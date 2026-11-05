@@ -67,14 +67,34 @@
 #define ODY_R_CLIPCTL		0x00010841	/* 2 words */
 #define ODY_R_CLIPBASE		0x00010840	/* 2 words */
 #define ODY_R_CLIPRECTS		0x0001204b	/* 8 words */
-#define ODY_R_DRAWSEL		0x00010424	/* 1 front, 4 back (T) */
 #define ODY_R_UNIT		0x00010658
 
-/* buffer bases bound by IRIX MakeCurrent/SetDrawBuffer (3D 12e, T) */
-#define ODY_K_BASE0		0x00000608
-#define ODY_K_BASE1		0x00000609
-#define ODY_K_BASE(i)		(0x00000608 + (i))
-#define ODY_K_BASE_VALID	0x80000000
+/*
+ * 0x10424 (buffer select) and 0x608/0x609 (draw/read base) are written by
+ * the kernel for SUBMIT's draw/read window and buffers (memory reference
+ * 2a.1); the validator rejects them in client streams.
+ */
+
+/* 0x11017 w2 of the drawables (3D 12e, memory reference 2a.1, T) */
+#define ODY_BUF_WINDOW_DOUBLE	0x20408d50
+#define ODY_BUF_WINDOW_SINGLE	0x20008950
+#define ODY_BUF_PBUFFER		0x20404d50
+#define ODY_BUF_PIXEL_PATH	0x20000000	/* cleared for pixel rectangles (T) */
+
+/* pixel paths (3D 12, 12b; memory reference 2a.2, T) */
+#define ODY_R_RASTER_XF(i)	(0x00003cf8 + (i))	/* 16 words, raster position transform */
+#define ODY_COPY		0x00002031	/* 8 words */
+#define ODY_COPY_READ_BUF	0x30000019	/* GL read buffer code */
+#define ODY_COPY_DRAW_BUF	0x30000010	/* GL draw buffer code */
+#define ODY_COPY_PITCH_RGBA	0x00002000	/* w2 bits 15..8 of GL RGBA */
+#define ODY_COPY_SRC_FMT	0x12643042	/* w4 of double-buffered windows, bit 31 logical front */
+#define ODY_COPY_SRC_FMT_SINGLE	0x12243042	/* w4 of single-buffered windows (gl-drawbuffer-single) */
+#define ODY_COPY_DST_FMT	0x3864204b	/* w7 of double-buffered windows */
+#define ODY_COPY_DST_FMT_SINGLE	0x3824204b	/* w7 of single-buffered windows (T) */
+#define ODY_COPY_RTL		0x80000000	/* w7: right to left */
+#define ODY_COPY_BTT		0x40000000	/* w7: bottom to top */
+#define ODY_COPY_FRONT		0x80000000	/* w2 / w4: logical front */
+#define ODY_COPY_TILE		32
 
 /* texture setup (3D 12b, T) */
 #define ODY_R_TEXSETUP		0x00011c16	/* 7 words */

@@ -16,6 +16,7 @@
 #include "util/driconf.h"
 #include "util/u_endian.h"
 
+#include "drm-uapi/odyssey_drm.h"
 #include "odyssey_bo.h"
 #include "odyssey_hw.h"
 
@@ -29,12 +30,12 @@
 #endif
 
 /*
- * Render targets have the pbuffer layout of 3D 12e (T): 8 bytes per pixel,
- * buffer word 0x11017 {base, pitch16, 0x20404d50, 0}; depth and stencil of
- * such a buffer are part of its pixel (I, see NOTES.md "Open").
+ * Render targets: GL windows are WINDOW objects drawn in the screen's
+ * double-buffered main layer as IRIX does (memory reference 2a); GLX
+ * pbuffers and other offscreen buffers BOARD objects of the pbuffer layout
+ * (3D 12e, T): 8 bytes per pixel, depth and stencil in the pixel (I).
  */
 #define ODY_RT_CPP		8
-#define ODY_RT_MODE		0x20404d50
 
 struct ody_screen {
 	__DRIscreen *dri;
@@ -48,11 +49,12 @@ struct ody_renderbuffer {
 	struct swrast_renderbuffer base;
 	struct ody_bo *bo;		/* DRI2 buffer of the X server */
 	unsigned cpp, pitch;		/* as the X server reported them */
+	uint32_t logical;		/* ODYSSEY_BUF_* of this buffer of a window */
+	bool double_buffered;		/* the window has a back buffer */
 	struct ody_bo *stage;		/* SYSTEM copy for CPU access */
 	bool host_valid;		/* stage holds the board contents */
 	bool host_dirty;		/* stage is newer than the board */
 	bool board_dirty;		/* rendered since the last download */
-	bool fake_front;		/* bo is the DRI2 fake front */
 	GLbitfield map_mode;
 };
 
@@ -75,7 +77,7 @@ struct ody_hw {
 	uint32_t blend[3], masks, scissor[2], widths[2], lstipple[3];
 	uint32_t pstipple_en, pstipple[32];
 	uint32_t texenv[5], fog[6];
-	uint32_t buffer[4], height, base;
+	uint32_t buffer[4], height;
 	uint32_t comb[16], v1df[4], mv[16], norm[16];
 	bool textured;			/* GE program variant */
 	uint32_t texsetup[7], tex13[4];
@@ -84,7 +86,6 @@ struct ody_hw {
 };
 
 #define ODY_FALLBACK_TEXTURE	(1 << 0)
-#define ODY_FALLBACK_DRAWBUFFER	(1 << 1)
 #define ODY_FALLBACK_RENDERMODE	(1 << 2)
 #define ODY_FALLBACK_SPECULAR	(1 << 3)
 #define ODY_FALLBACK_BLEND	(1 << 4)
@@ -93,9 +94,10 @@ struct ody_hw {
 #define ODY_FALLBACK_SMOOTH	(1 << 7)
 #define ODY_FALLBACK_TARGET	(1 << 8)
 #define ODY_FALLBACK_DISABLE	(1 << 9)
+#define ODY_FALLBACK_WINDOW_DS	(1 << 10)	/* window depth/stencil location open */
 /* the board does not draw at all; the other bits are per primitive state */
 #define ODY_FALLBACK_NO_BOARD	(ODY_FALLBACK_DISABLE | ODY_FALLBACK_TARGET | \
-				 ODY_FALLBACK_DRAWBUFFER | ODY_FALLBACK_RENDERMODE)
+				 ODY_FALLBACK_RENDERMODE)
 
 /* software triangle setup needed: facing chosen by the driver */
 #define ODY_TRI_TWOSIDE		(1 << 0)
@@ -133,6 +135,11 @@ struct ody_context {
 	const GLvector4f *tcl_pos, *tcl_col, *tcl_tex;
 
 	struct ody_renderbuffer *target;	/* colour buffer drawn into */
+	uint32_t draw_handle, read_handle;	/* SUBMIT draw/read window wanted */
+	uint32_t draw_buffers;			/* SUBMIT buffers wanted */
+	struct ody_bo *scratch;			/* SYSTEM staging of pixel transfers */
+	uint32_t batch_draw, batch_read, batch_buffers;	/* of the open batch */
+	bool frontback_octbytes;		/* driconf: FRONT_AND_BACK in one pass */
 	struct gl_texture_object *tex_bound;	/* texture of hw.texlevel */
 	unsigned tex_stamp;
 
@@ -186,6 +193,7 @@ bool ody_cmd_fits(struct ody_context *octx, unsigned n);
 void ody_cmd_flush(struct ody_context *octx);
 void ody_cmd_finish(struct ody_context *octx);
 void ody_cmd_use_bo(struct ody_context *octx, struct ody_bo *bo);
+void ody_cmd_select(struct ody_context *octx, uint32_t draw, uint32_t read, uint32_t buffers);
 void ody_emit_sync(struct ody_context *octx);
 void ody_emit_sync_long(struct ody_context *octx);
 void ody_emit_sync_after(struct ody_context *octx);
@@ -231,6 +239,13 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw);
 void ody_tex_use_bos(struct ody_context *octx);
 
 /* odyssey_pixel.c */
+void ody_window_origin(struct ody_context *octx, const struct ody_renderbuffer *rb, int *x,
+		       int *y);
+static inline bool ody_rb_window(const struct ody_renderbuffer *rb)
+{
+	return rb && rb->bo && rb->bo->domain == ODYSSEY_GEM_DOMAIN_WINDOW;
+}
+uint32_t ody_buffer_mode(const struct ody_renderbuffer *rb);
 void ody_init_pixel_funcs(struct dd_function_table *functions);
 void ody_span_render_start(struct gl_context *ctx);
 void ody_span_render_finish(struct gl_context *ctx);

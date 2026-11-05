@@ -215,13 +215,12 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 	unsigned i;
 	bool blend_ok = true, stencil_ok = true;
 
-	/* buffer */
+	/* buffer word of the drawable (3D 12e, memory reference 2a.1, T) */
 	if (rt && rt->bo) {
-		n->base = rt->bo->board_base;
 		n->buffer[0] = rt->bo->board_base;
 		n->buffer[1] = rt->bo->pitch16;
-		n->buffer[2] = ODY_RT_MODE;
-		n->buffer[3] = 0;
+		n->buffer[2] = ody_buffer_mode(rt);
+		n->buffer[3] = ody_rb_window(rt) ? rt->bo->board_base : 0;
 	}
 	n->height = fb ? fb->Height : 0;
 
@@ -415,13 +414,6 @@ static void ody_emit_buffer(struct ody_context *octx, const struct ody_hw *n)
 	ody_out(octx, ODY_PRE_BUFFER);
 	ody_out_pkt(octx, ODY_R_BUFFER, n->buffer, 4);
 	ody_emit_sync_after(octx);
-	ody_cmd_space(octx, 6);
-	ody_out(octx, ODY_R_DRAWSEL);
-	ody_out(octx, 4);
-	ody_out(octx, ODY_K_BASE0);
-	ody_out(octx, ODY_K_BASE_VALID | n->base);
-	ody_out(octx, ODY_K_BASE1);
-	ody_out(octx, ODY_K_BASE_VALID | n->base);
 }
 
 static void ody_emit_tex(struct ody_context *octx, const struct ody_hw *n, bool tables,
@@ -468,11 +460,11 @@ void ody_validate(struct gl_context *ctx)
 	ody_xform_update(ctx, &octx->xf);
 	/* texture uploads first: each level keeps the shadow consistent */
 	ody_fallback(octx, ODY_FALLBACK_TEXTURE, !ody_tex_validate(ctx, n));
-	/* the state words of one validation stay in one batch with its restore stream */
+	/* the state words of one validation stay in one batch (callers select first) */
 	ody_cmd_space(octx, ODY_VALIDATE_DW);
 	ody_compute(ctx, n);
 
-	if (force || o->base != n->base || CHANGED(buffer))
+	if (CHANGED(buffer))
 		ody_emit_buffer(octx, n);
 	if (force || o->height != n->height) {
 		ody_cmd_space(octx, 2);
@@ -578,8 +570,6 @@ void ody_serialize_restore(struct ody_context *octx)
 #define RST(...) do { const uint32_t _w[] = { __VA_ARGS__ }; ody_rst_out(octx, _w, ARRAY_SIZE(_w)); } while (0)
 	ody_rst_out(octx, sync_long, ARRAY_SIZE(sync_long));
 	ody_rst_out(octx, sync_after, ARRAY_SIZE(sync_after));
-	RST(ODY_K_BASE(0), s->base, ODY_K_BASE(2), 0, ODY_K_BASE(1), s->base, ODY_K_BASE(3), 0,
-	    ODY_K_BASE(4), 0, ODY_K_BASE(5), 0, ODY_K_BASE(6), 0, ODY_K_BASE(7), 0);
 	if (s->textured)
 		ody_rst_out(octx, ge_prologue_tex, ARRAY_SIZE(ge_prologue_tex));
 	else
@@ -640,13 +630,11 @@ void ody_serialize_restore(struct ody_context *octx)
 		RST(ODY_R_06, 0, ODY_R_18);
 		ody_rst_out(octx, tex_1c, ARRAY_SIZE(tex_1c));
 	}
-	ody_rst_out(octx, clip_none, ARRAY_SIZE(clip_none));
+	/* windows: the kernel's clip state (memory reference 2b) */
+	if (!ody_rb_window(octx->target))
+		ody_rst_out(octx, clip_none, ARRAY_SIZE(clip_none));
 
 	ody_rst_out(octx, sync_long, ARRAY_SIZE(sync_long));
-	RST(ODY_R_DRAWSEL, 4);
-	ody_rst_out(octx, sync_after, ARRAY_SIZE(sync_after));
-	RST(ODY_K_BASE0, ODY_K_BASE_VALID | s->base, ODY_K_BASE1, ODY_K_BASE_VALID | s->base);
-	ody_rst_out(octx, sync_after, ARRAY_SIZE(sync_after));
 	ody_rst_out(octx, restart, ARRAY_SIZE(restart));
 	ody_rst_out(octx, sync_long, ARRAY_SIZE(sync_long));
 	RST(ODY_PRE_BUFFER, ODY_R_BUFFER, s->buffer[0], s->buffer[1], s->buffer[2], s->buffer[3]);
@@ -678,9 +666,12 @@ void ody_update_fallbacks(struct gl_context *ctx)
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
 
 	ody_fallback(octx, ODY_FALLBACK_RENDERMODE, ctx->RenderMode != GL_RENDER);
-	ody_fallback(octx, ODY_FALLBACK_DRAWBUFFER,
-		     !fb || fb->_NumColorDrawBuffers != 1);
 	ody_fallback(octx, ODY_FALLBACK_TARGET, !octx->target || !octx->target->bo);
+	/* window depth/stencil location: memory reference 2b, pending */
+	ody_fallback(octx, ODY_FALLBACK_WINDOW_DS,
+		     ody_rb_window(octx->target) &&
+		     ((ctx->Depth.Test && fb && fb->Visual.depthBits) ||
+		      _mesa_stencil_is_enabled(ctx)));
 	/* the colour sum after texturing has no hardware stage */
 	ody_fallback(octx, ODY_FALLBACK_SPECULAR,
 		     ctx->Light.Enabled &&

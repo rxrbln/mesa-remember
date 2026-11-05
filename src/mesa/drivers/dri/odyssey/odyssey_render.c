@@ -597,8 +597,11 @@ static void ody_run_pipeline(struct gl_context *ctx)
 	if (ctx->NewState)
 		_mesa_update_state_locked(ctx);
 	ody_update_fallbacks(ctx);
-	if (!(octx->fallback & ODY_FALLBACK_NO_BOARD))
+	if (!(octx->fallback & ODY_FALLBACK_NO_BOARD)) {
+		ody_rb_sync_board(octx, octx->target);
+		ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
 		ody_validate(ctx);
+	}
 	octx->tri_flags = 0;
 	if (!octx->fallback) {
 		if (ctx->Light.Enabled && ctx->Light.Model.TwoSide)
@@ -608,7 +611,6 @@ static void ody_run_pipeline(struct gl_context *ctx)
 			octx->tri_flags |= ODY_TRI_UNFILLED;
 		if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
 			octx->tri_flags |= ODY_TRI_CULL_ALL;
-		ody_rb_sync_board(octx, octx->target);
 	}
 	_tnl_run_pipeline(ctx);
 }

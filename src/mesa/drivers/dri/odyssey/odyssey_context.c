@@ -31,15 +31,9 @@
 
 #include "odyssey_context.h"
 
-/* render target layout requested from the X server: bits per pixel */
-#define ODY_DRI2_FORMAT	(ODY_RT_CPP * 8)
-
 static void ody_flush(struct gl_context *ctx, unsigned gallium_flush_flags)
 {
 	struct ody_context *octx = ody_context(ctx);
-	__DRIcontext *dri = octx->dri;
-	__DRIdrawable *draw = dri->driDrawablePriv;
-	__DRIscreen *screen = dri->driScreenPriv;
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
 
 	(void)gallium_flush_flags;
@@ -57,10 +51,6 @@ static void ody_flush(struct gl_context *ctx, unsigned gallium_flush_flags)
 		}
 	}
 	ody_cmd_flush(octx);
-	/* the X server copies the fake front to the window */
-	if (draw && fb && _mesa_is_winsys_fbo(fb) && _mesa_is_front_buffer_drawing(fb) &&
-	    screen->dri2.loader && screen->dri2.loader->flushFrontBuffer)
-		screen->dri2.loader->flushFrontBuffer(draw, draw->loaderPrivate);
 }
 
 static void ody_finish(struct gl_context *ctx)
@@ -71,23 +61,67 @@ static void ody_finish(struct gl_context *ctx)
 	ody_fence_wait(octx->screen->fd, octx->last_fence);
 }
 
+static struct ody_renderbuffer *ody_fb_rb(struct gl_framebuffer *fb, gl_buffer_index i)
+{
+	return fb->Attachment[i].Renderbuffer ? ody_renderbuffer(fb->Attachment[i].Renderbuffer)
+					      : NULL;
+}
+
+/* a buffer the board draws into: a WINDOW object or a pbuffer layout object */
+static bool ody_rb_board_target(const struct ody_renderbuffer *orb)
+{
+	return orb && orb->bo && (ody_rb_window(orb) ||
+				  (orb->bo->domain == ODYSSEY_GEM_DOMAIN_BOARD &&
+				   orb->cpp == ODY_RT_CPP));
+}
+
+/*
+ * The drawable and logical buffers of the next batches.  Windows take
+ * SetDrawBuffer's request m: FRONT_AND_BACK draws primitives into the
+ * front only unless the octbytes option is set, glClear does both
+ * (libGLcore __glOdyim_DrawBuffer, memory reference 2a.1, S + T).
+ */
 static void ody_update_target(struct ody_context *octx)
 {
 	struct gl_context *ctx = &octx->ctx;
-	struct gl_framebuffer *fb = ctx->DrawBuffer;
-	struct ody_renderbuffer *t = NULL;
+	struct gl_framebuffer *fb = ctx->DrawBuffer, *rfb = ctx->ReadBuffer;
+	struct ody_renderbuffer *t = NULL, *r;
+	uint32_t m = 0;
+	unsigned i;
 
-	if (fb && _mesa_is_winsys_fbo(fb) && fb->_NumColorDrawBuffers == 1 &&
-	    fb->_ColorDrawBuffers[0]) {
-		struct ody_renderbuffer *orb = ody_renderbuffer(fb->_ColorDrawBuffers[0]);
+	if (fb && _mesa_is_winsys_fbo(fb)) {
+		for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
+			struct ody_renderbuffer *orb = fb->_ColorDrawBuffers[i] ?
+				ody_renderbuffer(fb->_ColorDrawBuffers[i]) : NULL;
 
-		if (orb->bo && orb->cpp == ODY_RT_CPP)
-			t = orb;
+			if (!orb)
+				continue;
+			if (!ody_rb_board_target(orb) || (t && t->bo != orb->bo)) {
+				t = NULL;
+				m = 0;
+				break;
+			}
+			if (!t || orb->logical == ODYSSEY_BUF_FRONT_LEFT)
+				t = orb;
+			m |= orb->logical;
+		}
+		/* GL_NONE: the window stays bound, no buffer written */
+		if (!t && !m && fb->_NumColorDrawBuffers == 1 && !fb->_ColorDrawBuffers[0] &&
+		    ody_rb_board_target(ody_fb_rb(fb, BUFFER_FRONT_LEFT)))
+			t = ody_fb_rb(fb, BUFFER_FRONT_LEFT);
+		if (t && ody_rb_window(t) && m == (ODYSSEY_BUF_FRONT_LEFT | ODYSSEY_BUF_BACK_LEFT) &&
+		    !octx->frontback_octbytes)
+			m = ODYSSEY_BUF_FRONT_LEFT;
 	}
 	if (t != octx->target) {
 		ody_prim_end(octx);
 		octx->target = t;
 	}
+	octx->draw_handle = t ? t->bo->handle : 0;
+	octx->draw_buffers = m;
+	r = rfb && _mesa_is_winsys_fbo(rfb) && rfb->_ColorReadBuffer ?
+	    ody_renderbuffer(rfb->_ColorReadBuffer) : NULL;
+	octx->read_handle = ody_rb_board_target(r) ? r->bo->handle : octx->draw_handle;
 	ody_update_fallbacks(ctx);
 }
 
@@ -118,7 +152,7 @@ void ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 	__DRIscreen *screen = octx->dri->driScreenPriv;
 	struct gl_framebuffer *fb = drawable->driverPrivate;
 	struct ody_renderbuffer *front, *back;
-	unsigned attachments[8], i = 0;
+	unsigned attachments[4], i = 0;
 	__DRIbuffer *buffers;
 	int count, k;
 
@@ -126,24 +160,20 @@ void ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 	if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
 	    !screen->dri2.loader->getBuffersWithFormat)
 		return;
-	front = ody_renderbuffer(fb->Attachment[BUFFER_FRONT_LEFT].Renderbuffer);
-	back = fb->Attachment[BUFFER_BACK_LEFT].Renderbuffer ?
-	       ody_renderbuffer(fb->Attachment[BUFFER_BACK_LEFT].Renderbuffer) : NULL;
+	front = ody_fb_rb(fb, BUFFER_FRONT_LEFT);
+	back = ody_fb_rb(fb, BUFFER_BACK_LEFT);
 
 	ody_prim_end(octx);
 	ody_rb_sync_board(octx, front);
 	ody_rb_sync_board(octx, back);
 	ody_cmd_flush(octx);
 
-	if (!back || _mesa_is_front_buffer_drawing(fb) || _mesa_is_front_buffer_reading(fb)) {
-		attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
-		attachments[i++] = 32;
-		attachments[i++] = __DRI_BUFFER_FAKE_FRONT_LEFT;
-		attachments[i++] = ODY_DRI2_FORMAT;
-	}
+	/* a GL window: both names are its WINDOW object (DESIGN "GL windows") */
+	attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
+	attachments[i++] = 32;
 	if (back) {
 		attachments[i++] = __DRI_BUFFER_BACK_LEFT;
-		attachments[i++] = ODY_DRI2_FORMAT;
+		attachments[i++] = 32;
 	}
 	buffers = screen->dri2.loader->getBuffersWithFormat(drawable, &drawable->w, &drawable->h,
 							     attachments, i / 2, &count,
@@ -151,24 +181,18 @@ void ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 	if (!buffers)
 		return;
 
-	/* the fake front replaces the real front where the server gave one */
 	for (k = 0; k < count; k++) {
-		struct ody_renderbuffer *rb;
-		struct ody_bo *bo;
+		struct ody_renderbuffer *rb, *other;
+		struct ody_bo *bo = NULL;
 
 		switch (buffers[k].attachment) {
 		case __DRI_BUFFER_FRONT_LEFT:
-			if (front->bo && front->fake_front)
-				continue;
 			rb = front;
-			rb->fake_front = false;
-			break;
-		case __DRI_BUFFER_FAKE_FRONT_LEFT:
-			rb = front;
-			rb->fake_front = true;
+			other = back;
 			break;
 		case __DRI_BUFFER_BACK_LEFT:
 			rb = back;
+			other = front;
 			break;
 		default:
 			continue;
@@ -179,14 +203,17 @@ void ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 		rb->pitch = buffers[k].pitch;
 		if (rb->bo && rb->bo->name == buffers[k].name)
 			continue;
-		bo = ody_bo_open_name(octx->screen->fd, buffers[k].name);
+		if (other && other->bo && other->bo->name == buffers[k].name)
+			ody_bo_reference(&bo, other->bo);
+		else
+			bo = ody_bo_open_name(octx->screen->fd, buffers[k].name);
 		ody_bo_reference(&rb->stage, NULL);
 		ody_bo_reference(&rb->bo, bo);
 		ody_bo_reference(&bo, NULL);
 		rb->host_valid = rb->host_dirty = false;
-		if (rb->bo && rb->cpp != ODY_RT_CPP && buffers[k].attachment != __DRI_BUFFER_FRONT_LEFT)
-			fprintf(stderr, "odyssey: DRI2 buffer with %u bytes per pixel, "
-				"rendering in software\n", rb->cpp);
+		if (rb->bo && !ody_rb_board_target(rb))
+			fprintf(stderr, "odyssey: DRI2 buffer of domain %u, %u bytes per pixel: "
+				"rendering in software\n", rb->bo->domain, rb->cpp);
 	}
 	driUpdateFramebufferSize(&octx->ctx, drawable);
 }
@@ -326,6 +353,8 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 		ody_fallback(octx, ODY_FALLBACK_DISABLE, true);
 	}
 	octx->no_tcl = driQueryOptionb(&octx->optionCache, "odyssey_no_tcl");
+	octx->frontback_octbytes = driQueryOptionb(&octx->optionCache,
+						   "odyssey_frontback_octbytes");
 
 	/* the traced blend factors, equations and constant colour (3D 9) */
 	ctx->Extensions.EXT_blend_color = true;
@@ -355,6 +384,7 @@ void ody_destroy_context(__DRIcontext *dri)
 	ctx = &octx->ctx;
 	if (octx->cmd)
 		ody_cmd_finish(octx);
+	ody_bo_reference(&octx->scratch, NULL);
 	if (octx->hwctx) {
 		struct drm_odyssey_ctx_destroy cd = { .ctx = octx->hwctx };
 

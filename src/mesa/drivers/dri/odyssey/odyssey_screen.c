@@ -26,6 +26,11 @@ static const driOptionDescription ody_driconf[] = {
 		DRI_CONF_OPT_B(odyssey_no_tcl, false,
 			       "Transform in software also where the geometry engine could")
 	DRI_CONF_SECTION_END
+	DRI_CONF_SECTION_QUALITY
+		DRI_CONF_OPT_B(odyssey_frontback_octbytes, false,
+			       "GL_FRONT_AND_BACK primitives into both buffers in one pass "
+			       "(IRIX GL_ODY_FRONTBACK_OCTBYTES)")
+	DRI_CONF_SECTION_END
 };
 
 static char *ody_driconf_get_xml(const char *driver_name)
@@ -211,11 +216,15 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 	rb = ody_create_renderbuffer(format, false);
 	if (!rb)
 		goto fail;
+	rb->logical = ODYSSEY_BUF_FRONT_LEFT;
+	rb->double_buffered = visual->doubleBufferMode;
 	_mesa_attach_and_own_rb(fb, BUFFER_FRONT_LEFT, &rb->base.Base);
 	if (visual->doubleBufferMode) {
 		rb = ody_create_renderbuffer(format, false);
 		if (!rb)
 			goto fail;
+		rb->logical = ODYSSEY_BUF_BACK_LEFT;
+		rb->double_buffered = true;
 		_mesa_attach_and_own_rb(fb, BUFFER_BACK_LEFT, &rb->base.Base);
 	}
 	/* the software rasterizer's own depth, stencil and accumulation buffers */
