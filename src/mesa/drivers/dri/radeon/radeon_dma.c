@@ -2,6 +2,7 @@
 
 Copyright (C) 2004 Nicolai Haehnle.
 Copyright (C) The Weather Channel, Inc.  2002.  All Rights Reserved.
+Copyright 2026 René Rebe <rene@exactco.de>
 
 The Weather Channel (TM) funded Tungsten Graphics to develop the
 initial release of the Radeon 8500 driver under the XFree86 license.
@@ -368,13 +369,6 @@ void radeonReleaseDmaRegions(radeonContextPtr rmesa)
 	/* move waiting bos to free list.
 	   wait list provides gpu time to handle data before reuse */
 	foreach_s(dma_bo, temp, &rmesa->dma.wait) {
-		if (dma_bo->expire_counter == time) {
-			WARN_ONCE("Leaking dma buffer object!\n");
-			radeon_bo_unref(dma_bo->bo);
-			remove_from_list(dma_bo);
-			free(dma_bo);
-			continue;
-		}
 		/* free objects that are too small to be used because of large request */
 		if (dma_bo->bo->size < rmesa->dma.minimum_size) {
 		   radeon_bo_unref(dma_bo->bo);
@@ -383,7 +377,11 @@ void radeonReleaseDmaRegions(radeonContextPtr rmesa)
 		   continue;
 		}
 		if (!radeon_bo_is_idle(dma_bo->bo)) {
-			break;
+			if (dma_bo->expire_counter != time)
+				break;
+			/* the GPU is DMA_BO_FREE_TIME command buffers behind (no swap
+			 * throttles): wait instead of dropping and reallocating */
+			radeon_bo_wait(dma_bo->bo);
 		}
 		remove_from_list(dma_bo);
 		dma_bo->expire_counter = expire_at;
