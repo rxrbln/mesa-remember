@@ -108,15 +108,20 @@ emit_depth(struct impact_context *imp)
    impact_op1(&imp->cmd, IMP_OP_DEPTH_MASK, ctx->Depth.Mask);
 }
 
-/* StencilOp codes KEEP 0, REPLACE 2, INCR 3 [T]; ZERO 1, DECR 4, INVERT 5 [S] */
+/* StencilOp codes KEEP 0, REPLACE 2, INCR 3 [T]; ZERO 1, DECR 4, INVERT 5
+ * [S]; the GL 1.4 wrapping ops (EXT_stencil_wrap, always on in Mesa) have no
+ * code and saturate instead [I]
+ */
 static uint32_t
 stencil_op(GLenum op)
 {
    switch (op) {
    case GL_ZERO: return 1;
    case GL_REPLACE: return 2;
-   case GL_INCR: return 3;
-   case GL_DECR: return 4;
+   case GL_INCR:
+   case GL_INCR_WRAP: return 3;
+   case GL_DECR:
+   case GL_DECR_WRAP: return 4;
    case GL_INVERT: return 5;
    default: return 0;
    }
