@@ -487,6 +487,34 @@ static void ody_ge_put_params(ody_put_fn put, struct ody_context *octx, const st
 }
 
 /*
+ * An overlay as __glOdysseySetProgram loads it (0xd9dc468, S; words T):
+ * per record 0x27008000 | target, then the six halfwords last first, each
+ * 0x40008000 | bits 9..0 | bits 15..10 << 23.
+ */
+static void ody_ge_put_overlay(ody_put_fn put, struct ody_context *octx, unsigned id)
+{
+	static const uint16_t (*const tab[])[6] = {
+		[ODY_GE_OV_POS1] = ody_ge_overlay_pos1,
+		[ODY_GE_OV_POS1_NRM] = ody_ge_overlay_pos1_nrm,
+		[ODY_GE_OV_POS2] = ody_ge_overlay_pos2,
+		[ODY_GE_OV_SEPSPEC_TEX] = ody_ge_overlay_sepspec_tex,
+	};
+	unsigned r, h;
+
+	for (r = 0; r < ODY_GE_OVERLAY_LEN; r++) {
+		uint32_t w[7];
+
+		w[0] = ODY_GE_CTL(0x27, ODY_GE_OVERLAY_BASE + r);
+		for (h = 0; h < 6; h++) {
+			const uint16_t v = tab[id][r][5 - h];
+
+			w[1 + h] = 0x40008000 | (v & 0x3ff) | ((uint32_t)(v >> 10) << 23);
+		}
+		put(octx, w, 7);
+	}
+}
+
+/*
  * Stub loads (undo, the positional light overlay, apply), 29:203, the 0x33
  * pair around 0x90808800 {0, 0} and the entries.  The restore stream has
  * 0x33 before 0x29008203 (traced switch-in).
@@ -498,7 +526,7 @@ static void ody_ge_put_trailer(ody_put_fn put, struct ody_context *octx, const s
 
 	put(octx, undo_fa ? ge_stub_fa_orig : ge_stub_462, 7);
 	if (overlay)
-		put(octx, ody_ge_overlay_pos, ARRAY_SIZE(ody_ge_overlay_pos));
+		ody_ge_put_overlay(put, octx, ge->overlay);
 	put(octx, ge->patch_fa ? ge_stub_fa_patch : ge_stub_462, 7);
 	if (restore) {
 		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_33, ge->sel33[0]));
@@ -555,12 +583,12 @@ static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const 
 	if (full)
 		ody_ge_put_params(ody_put_cmd, octx, n);
 	if (full || !ody_ge_basic_list(ge)) {
-		const bool overlay = ge->overlay && (force || !octx->overlay_loaded);
+		const bool overlay = ge->overlay && (force || octx->overlay_loaded != ge->overlay);
 
 		ody_ge_put_trailer(ody_put_cmd, octx, ge, force || o->ge.patch_fa, overlay, false);
 		ody_ge_put_entries(ody_put_cmd, octx, ge);
 		if (ge->overlay)
-			octx->overlay_loaded = true;
+			octx->overlay_loaded = ge->overlay;
 	}
 }
 

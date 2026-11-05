@@ -96,13 +96,17 @@ static inline struct ody_renderbuffer *ody_renderbuffer(struct gl_renderbuffer *
 /* geometry engine program and parameters of the transform/lighting state (3D 10a) */
 #define ODY_GE_MAX_PROG		32
 #define ODY_GE_LIGHTS		8
+#define ODY_GE_OV_POS1		1	/* overlays, odyssey_ge_overlay.h */
+#define ODY_GE_OV_POS1_NRM	2
+#define ODY_GE_OV_POS2		3
+#define ODY_GE_OV_SEPSPEC_TEX	4
 struct ody_ge {
 	uint16_t prog[ODY_GE_MAX_PROG];	/* program list */
 	unsigned nprog;
 	uint16_t entry[3];		/* 0x29 / 0x2a / 0x2c entries */
 	uint8_t sel33[2];
 	bool patch_fa;			/* stub 0xfa patched (texgen, clip planes) */
-	bool overlay;			/* positional light overlay 0x738..0x7fe in use */
+	uint8_t overlay;		/* ODY_GE_OV_* overlay at 0x738..0x7fe, 0 none */
 	bool lit, twoside, texmat;
 	unsigned nlights, texgen_mask, nclip;
 	uint32_t scene[4];
@@ -172,7 +176,7 @@ struct ody_context {
 	bool hw_valid;			/* hw describes the board's state */
 	struct ody_xform xf;
 	bool hw_tcl;			/* the state runs on the geometry engine */
-	bool overlay_loaded;		/* positional light overlay on the board */
+	uint8_t overlay_loaded;		/* ODY_GE_OV_* on the board */
 	bool vtx_materials;		/* per-vertex materials in the vertex buffer */
 	bool no_tcl;			/* driconf odyssey_no_tcl */
 	bool tex_downscale;		/* driconf odyssey_tex_downscale */
