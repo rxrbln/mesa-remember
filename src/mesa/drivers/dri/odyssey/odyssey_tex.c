@@ -256,6 +256,8 @@ static bool ody_upload_level(struct ody_context *octx, struct ody_tex_obj *t,
 	ody_out(octx, s->enables2);
 	ody_emit_sync_long(octx);
 	ody_cmd_space(octx, 15 + 5);
+	/* the null clip libGLcore sends before a destination word with w2 bit 27 (2b.1, S + T) */
+	octx->clip_clobbered = ody_rb_window(octx->target);
 	ody_out(octx, ODY_R_CLIPCTL);
 	ody_out(octx, 0);
 	ody_out(octx, 0);

@@ -219,7 +219,7 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 	if (rt && rt->bo) {
 		n->buffer[0] = rt->bo->board_base;
 		n->buffer[1] = rt->bo->pitch16;
-		n->buffer[2] = ody_buffer_mode(rt);
+		n->buffer[2] = ody_buffer_mode(octx, rt);
 		n->buffer[3] = ody_rb_window(rt) ? rt->bo->board_base : 0;
 	}
 	n->height = fb ? fb->Height : 0;
@@ -460,6 +460,11 @@ void ody_validate(struct gl_context *ctx)
 	ody_xform_update(ctx, &octx->xf);
 	/* texture uploads first: each level keeps the shadow consistent */
 	ody_fallback(octx, ODY_FALLBACK_TEXTURE, !ody_tex_validate(ctx, n));
+	/* the kernel puts the window clip back before the next batch (2b.1) */
+	if (octx->clip_clobbered) {
+		ody_prim_end(octx);
+		ody_cmd_flush(octx);
+	}
 	/* the state words of one validation stay in one batch (callers select first) */
 	ody_cmd_space(octx, ODY_VALIDATE_DW);
 	ody_compute(ctx, n);
@@ -663,15 +668,10 @@ static void ody_invalidate_state(struct gl_context *ctx)
 void ody_update_fallbacks(struct gl_context *ctx)
 {
 	struct ody_context *octx = ody_context(ctx);
-	struct gl_framebuffer *fb = ctx->DrawBuffer;
 
 	ody_fallback(octx, ODY_FALLBACK_RENDERMODE, ctx->RenderMode != GL_RENDER);
-	ody_fallback(octx, ODY_FALLBACK_TARGET, !octx->target || !octx->target->bo);
-	/* window depth/stencil location: memory reference 2b, pending */
-	ody_fallback(octx, ODY_FALLBACK_WINDOW_DS,
-		     ody_rb_window(octx->target) &&
-		     ((ctx->Depth.Test && fb && fb->Visual.depthBits) ||
-		      _mesa_stencil_is_enabled(ctx)));
+	ody_fallback(octx, ODY_FALLBACK_TARGET, !octx->target || !octx->target->bo ||
+		     !ody_buffer_mode(octx, octx->target));
 	/* the colour sum after texturing has no hardware stage */
 	ody_fallback(octx, ODY_FALLBACK_SPECULAR,
 		     ctx->Light.Enabled &&

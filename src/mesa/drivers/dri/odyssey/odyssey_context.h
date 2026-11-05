@@ -41,6 +41,7 @@ struct ody_screen {
 	__DRIscreen *dri;
 	int fd;
 	uint64_t board, board_mem, tex_mem, max_submit_dw;
+	uint32_t main_depth;		/* DRM_ODYSSEY_SCREEN depth: 32, 16, 8, 0 unknown */
 	bool ucode;
 	driOptionCache optionCache;
 };
@@ -94,7 +95,6 @@ struct ody_hw {
 #define ODY_FALLBACK_SMOOTH	(1 << 7)
 #define ODY_FALLBACK_TARGET	(1 << 8)
 #define ODY_FALLBACK_DISABLE	(1 << 9)
-#define ODY_FALLBACK_WINDOW_DS	(1 << 10)	/* window depth/stencil location open */
 /* the board does not draw at all; the other bits are per primitive state */
 #define ODY_FALLBACK_NO_BOARD	(ODY_FALLBACK_DISABLE | ODY_FALLBACK_TARGET | \
 				 ODY_FALLBACK_RENDERMODE)
@@ -145,7 +145,9 @@ struct ody_context {
 
 	GLuint fallback;
 	bool warned_fallback;
+	bool warned_upload;
 	bool soft_depth_used;		/* swrast depth/stencil written */
+	bool clip_clobbered;		/* the batch wrote the null clip into a window */
 };
 
 static inline struct ody_context *ody_context(struct gl_context *ctx)
@@ -245,7 +247,7 @@ static inline bool ody_rb_window(const struct ody_renderbuffer *rb)
 {
 	return rb && rb->bo && rb->bo->domain == ODYSSEY_GEM_DOMAIN_WINDOW;
 }
-uint32_t ody_buffer_mode(const struct ody_renderbuffer *rb);
+uint32_t ody_buffer_mode(const struct ody_context *octx, const struct ody_renderbuffer *rb);
 void ody_init_pixel_funcs(struct dd_function_table *functions);
 void ody_span_render_start(struct gl_context *ctx);
 void ody_span_render_finish(struct gl_context *ctx);

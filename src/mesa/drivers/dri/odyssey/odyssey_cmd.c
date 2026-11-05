@@ -170,6 +170,7 @@ void ody_cmd_flush(struct ody_context *octx)
 	}
 	octx->cmd_count = 0;
 	octx->nbos = 0;
+	octx->clip_clobbered = false;
 }
 
 void ody_cmd_finish(struct ody_context *octx)
@@ -311,7 +312,8 @@ static void ody_clear_pass(struct gl_context *ctx, uint32_t masks)
  * 0xd96702c: WindowToNormalizedEyeZ(ClearDepth) * 8589901824.0, S + T).
  * The scissor register clips the rectangle.  Windows: one pass per logical
  * colour buffer (FRONT_AND_BACK clears both, memory reference 2a.1), depth
- * and stencil in software until their location is known (2b).
+ * and stencil with the first pass (their main pixel, 2b.4).  The software
+ * rasterizer's depth/stencil is cleared too once fallbacks used it.
  */
 void ody_clear(struct gl_context *ctx, GLbitfield mask)
 {
@@ -340,20 +342,18 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 			    (ody_rb_window(t) && ody_renderbuffer(rb)->bo == t->bo))
 				hw |= 1u << idx;
 		}
-		if (!ody_rb_window(t)) {
-			if ((mask & BUFFER_BIT_DEPTH) && fb->Visual.depthBits) {
-				hw |= BUFFER_BIT_DEPTH;
-				dsmask |= ctx->Depth.Mask ? 1u << 24 : 0;
-			}
-			if ((mask & BUFFER_BIT_STENCIL) && fb->Visual.stencilBits) {
-				hw |= BUFFER_BIT_STENCIL;
-				dsmask |= (ctx->Stencil.WriteMask[0] & 0xff) << 12;
-			}
+		if ((mask & BUFFER_BIT_DEPTH) && fb->Visual.depthBits) {
+			hw |= BUFFER_BIT_DEPTH;
+			dsmask |= ctx->Depth.Mask ? 1u << 24 : 0;
+		}
+		if ((mask & BUFFER_BIT_STENCIL) && fb->Visual.stencilBits) {
+			hw |= BUFFER_BIT_STENCIL;
+			dsmask |= (ctx->Stencil.WriteMask[0] & 0xff) << 12;
 		}
 	}
 	/* other colour buffers and the software depth/stencil */
 	soft = mask & ~hw;
-	if (octx->soft_depth_used || ody_rb_window(t))
+	if (octx->soft_depth_used)
 		soft |= mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
 
 	if (hw) {

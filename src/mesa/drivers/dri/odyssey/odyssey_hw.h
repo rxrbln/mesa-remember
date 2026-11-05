@@ -75,9 +75,15 @@
  * 2a.1); the validator rejects them in client streams.
  */
 
-/* 0x11017 w2 of the drawables (3D 12e, memory reference 2a.1, T) */
-#define ODY_BUF_WINDOW_DOUBLE	0x20408d50
-#define ODY_BUF_WINDOW_SINGLE	0x20008950
+/*
+ * 0x11017 w2 of the drawables (3D 12e, memory reference 2a.1, 2b.4, T):
+ * bits 15..13 bytes per pixel code of the main layer (4 = 32 B, 3 = 16 B),
+ * 12..10 3 double / 2 single buffered.
+ */
+#define ODY_BUF_WINDOW32_DOUBLE	0x20408d50
+#define ODY_BUF_WINDOW32_SINGLE	0x20008950
+#define ODY_BUF_WINDOW16_DOUBLE	0x20406d50	/* x-gl-share GL window */
+#define ODY_BUF_WINDOW16_SINGLE	0x20006950	/* X TrueColor drawable */
 #define ODY_BUF_PBUFFER		0x20404d50
 #define ODY_BUF_PIXEL_PATH	0x20000000	/* cleared for pixel rectangles (T) */
 

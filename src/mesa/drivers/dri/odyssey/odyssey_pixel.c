@@ -10,9 +10,10 @@
  * software rasterizer (Bitmap, accumulation, state fallbacks) works on a
  * host copy that XFER fetches and writes back.  Transfers of the GL pixel
  * formats carry rows in GL order, bottom row first, as IRIX hands the
- * application's image to the DMA (I).  Depth and stencil of windows are
- * software buffers until their location is known (memory reference 2b).
+ * application's image to the DMA (I).  Depth and stencil are not read back
+ * (stored depth word format open): swrast uses its own depth/stencil.
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,10 +37,10 @@
 #define ODY_RB_CLASS	0x0d550001
 
 /*
- * Where a window's origin enters the board coordinates of the command
- * stream (clear rectangle, copy tiles) and of transfers.  Pending RE
- * (memory reference 2b: window origin and clip words, sgi-20): the kernel
- * may apply it with the clip state, so coordinates stay window relative.
+ * Where a window's origin would enter the board coordinates of the command
+ * stream and of transfers: none, libGL is window relative and the kernel
+ * writes the origin (0x10841, 0x60a/0x60b) with the clip (memory reference
+ * 2b.2, T).
  */
 void ody_window_origin(struct ody_context *octx, const struct ody_renderbuffer *rb, int *x,
 		       int *y)
@@ -50,12 +51,19 @@ void ody_window_origin(struct ody_context *octx, const struct ody_renderbuffer *
 	*y = 0;
 }
 
-/* 0x11017 w2 of a drawable */
-uint32_t ody_buffer_mode(const struct ody_renderbuffer *rb)
+/* 0x11017 w2 of a drawable; 0: no traced word for the window's main layer */
+uint32_t ody_buffer_mode(const struct ody_context *octx, const struct ody_renderbuffer *rb)
 {
-	if (ody_rb_window(rb))
-		return rb->double_buffered ? ODY_BUF_WINDOW_DOUBLE : ODY_BUF_WINDOW_SINGLE;
-	return ODY_BUF_PBUFFER;
+	if (!ody_rb_window(rb))
+		return ODY_BUF_PBUFFER;
+	switch (octx->screen->main_depth) {
+	case 32:
+		return rb->double_buffered ? ODY_BUF_WINDOW32_DOUBLE : ODY_BUF_WINDOW32_SINGLE;
+	case 16:
+		return rb->double_buffered ? ODY_BUF_WINDOW16_DOUBLE : ODY_BUF_WINDOW16_SINGLE;
+	default:
+		return 0;
+	}
 }
 
 static bool ody_rb_is_board(struct gl_renderbuffer *rb)
@@ -266,7 +274,7 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 		return;
 	rb = &orb->base.Base;
 	ody_prim_end(octx);
-	if (ody_rb_window(orb)) {
+	if (ody_rb_window(orb) && octx->screen->main_depth == 32) {
 		const uint32_t sc[2] = { ody_scissor_word(0, rb->Width - 1),
 					 ody_scissor_word(0, rb->Height - 1) };
 		struct ody_hw *hs = &octx->hw;
@@ -275,7 +283,7 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 		ody_cmd_space(octx, 1);
 		hs->buffer[0] = orb->bo->board_base;
 		hs->buffer[1] = orb->bo->pitch16;
-		hs->buffer[2] = ody_buffer_mode(orb);
+		hs->buffer[2] = ody_buffer_mode(octx, orb);
 		hs->buffer[3] = orb->bo->board_base;
 		ody_emit_pixel_state(octx, ody_pixel_enables(0x02002200), 0x00f00000, ODY_PIX_DRAW,
 				     sc);
@@ -286,8 +294,11 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 	ody_cmd_finish(octx);
 	if (ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, ODYSSEY_FMT_RGBA8888, orb->bo->handle,
 		     orb->stage, 0, ody_rb_host_pitch(orb), ox, oy, rb->Width, rb->Height, flags,
-		     NULL))
-		fprintf(stderr, "odyssey: colour buffer upload failed\n");
+		     NULL) && !octx->warned_upload) {
+		/* e.g. no traced DrawPixels descriptor for the window's layout */
+		fprintf(stderr, "odyssey: software rendering not written back to the board\n");
+		octx->warned_upload = true;
+	}
 	orb->host_dirty = false;
 }
 
@@ -430,7 +441,8 @@ static bool ody_pixel_rect_ok(struct gl_context *ctx)
 	struct ody_context *octx = ody_context(ctx);
 	const struct ody_renderbuffer *t = octx->target;
 
-	return t && ody_rb_window(t) && !octx->fallback &&
+	/* pixel path words traced for the 32 byte main layer */
+	return t && ody_rb_window(t) && !octx->fallback && octx->screen->main_depth == 32 &&
 	       ctx->Pixel.ZoomX == 1.0f && ctx->Pixel.ZoomY == 1.0f &&
 	       !ctx->_ImageTransferState && !ctx->Texture._EnabledCoordUnits &&
 	       !ctx->Fog.Enabled && ctx->Current.RasterPosValid;
@@ -450,9 +462,11 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	const GLvoid *src;
 	struct ody_renderbuffer *t;
 	struct ody_bo *stage;
+	const GLint x0 = x, y0 = y;
+	const GLsizei w0 = w, h0 = h;
 	unsigned bpp = 0, row;
 	uint32_t fmt, flags;
-	int ox, oy;
+	int ox, oy, k;
 
 	ody_prepare_render(octx);
 	if (ctx->NewState)
@@ -489,11 +503,15 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	flags = ODYSSEY_XFER_FLAG_WAIT |
 		(octx->draw_buffers & ODYSSEY_BUF_FRONT_LEFT ? ODYSSEY_XFER_FLAG_FRONT : 0);
 	ody_cmd_finish(octx);
-	if (ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, fmt, t->bo->handle, stage, 0, w * bpp,
-		     x + ox, t->base.Base.Height - y - h + oy, w, h, flags, NULL))
-		fprintf(stderr, "odyssey: DrawPixels transfer failed\n");
+	k = ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, fmt, t->bo->handle, stage, 0, w * bpp,
+		     x + ox, t->base.Base.Height - y - h + oy, w, h, flags, NULL);
 	t->board_dirty = true;
 	ody_rb_invalidate_host(t);
+	/* descriptors the kernel has no trace for: the software path */
+	if (k == -EINVAL)
+		_swrast_DrawPixels(ctx, x0, y0, w0, h0, format, type, unpack, pixels);
+	else if (k)
+		fprintf(stderr, "odyssey: DrawPixels transfer failed: %d\n", k);
 }
 
 /*

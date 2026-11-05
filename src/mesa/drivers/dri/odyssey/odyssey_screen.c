@@ -180,6 +180,16 @@ static const __DRIconfig **ody_init_screen(__DRIscreen *driScreen)
 		os->max_submit_dw = 0;
 	if (!ody_getparam(os->fd, ODYSSEY_PARAM_UCODE, &ucode))
 		os->ucode = ucode == 1;
+	{
+		struct drm_odyssey_screen sc = { 0 };
+
+		/* the main layer's ConfigFb depth picks the window buffer words */
+		if (!drmIoctl(os->fd, DRM_IOCTL_ODYSSEY_SCREEN, &sc))
+			os->main_depth = sc.depth;
+		if (os->main_depth != 32 && os->main_depth != 16)
+			fprintf(stderr, "odyssey: display set depth %u: GL windows in software\n",
+				os->main_depth);
+	}
 	if (!os->ucode)
 		fprintf(stderr, "odyssey: no Buzz microcode loaded, rendering in software\n");
 	driParseOptionInfo(&os->optionCache, ody_driconf, ARRAY_SIZE(ody_driconf));
