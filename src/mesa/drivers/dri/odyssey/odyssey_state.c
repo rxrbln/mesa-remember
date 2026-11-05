@@ -316,8 +316,16 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		      0x5 : 0xa;
 	n->widths[0] = (uint32_t)(CLAMP(ctx->Line.Width, ctx->Const.MinLineWidth,
 					ctx->Const.MaxLineWidth) * 128.0f);
-	n->widths[1] = (uint32_t)(CLAMP(ctx->Point.Size, ctx->Const.MinPointSize,
-					ctx->Const.MaxPointSize) * 128.0f);
+	{
+		float ps = ctx->Point.SmoothFlag ?
+			   CLAMP(ctx->Point.Size, ctx->Const.MinPointSizeAA, ctx->Const.MaxPointSizeAA) :
+			   CLAMP(ctx->Point.Size, ctx->Const.MinPointSize, ctx->Const.MaxPointSize);
+
+		/* non-smooth point sizes rounded to integers (3D 9b, T) */
+		if (!ctx->Point.SmoothFlag)
+			ps = MAX2(1.0f, floorf(ps + 0.5f));
+		n->widths[1] = (uint32_t)(ps * 128.0f);
+	}
 	n->lstipple[0] = n->lstipple[1] = ctx->Line.StipplePattern;
 	n->lstipple[2] = ctx->Line.StippleFactor - 1;
 	n->pstipple_en = 0;
@@ -563,6 +571,8 @@ void ody_validate(struct gl_context *ctx)
 	octx->hw_valid = true;
 	if (octx->target)
 		ody_cmd_use_bo(octx, octx->target->bo);
+	/* the reserve above may have started a batch without the texture */
+	ody_tex_use_bos(octx);
 }
 
 /* the complete state as the board has it, the restore stream of a batch */

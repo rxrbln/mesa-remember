@@ -26,6 +26,8 @@ struct ody_bo {
 struct ody_bo *ody_bo_create_system(int fd, uint64_t size);
 struct ody_bo *ody_bo_create_board(int fd, uint32_t type, uint32_t width, uint32_t height,
 				   uint32_t cpp);
+struct ody_bo *ody_bo_create_texture(int fd, uint32_t type, uint32_t width, uint32_t height,
+				     uint32_t cpp, uint64_t size);
 struct ody_bo *ody_bo_open_name(int fd, uint32_t name);
 void *ody_bo_map(struct ody_bo *bo);
 void ody_bo_reference(struct ody_bo **dst, struct ody_bo *src);
@@ -34,7 +36,11 @@ int ody_bo_wait(struct ody_bo *bo);
 int ody_fence_wait(int fd, uint64_t fence);
 int ody_xfer(int fd, uint32_t direction, uint32_t format, uint32_t board_handle,
 	     struct ody_bo *host, uint64_t host_offset, uint32_t host_pitch,
-	     uint32_t x, uint32_t y, uint32_t width, uint32_t height, bool wait,
+	     uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t flags,
 	     uint64_t *fence);
+int ody_xfer_tex(int fd, uint32_t direction, uint32_t format, uint32_t board_handle,
+		 struct ody_bo *host, uint64_t host_offset, uint32_t host_pitch, uint32_t x,
+		 uint32_t y, uint32_t width, uint32_t height, uint32_t flags, uint32_t tex_format,
+		 uint32_t level_offset, uint32_t level_pitch16, uint64_t *fence);
 
 #endif

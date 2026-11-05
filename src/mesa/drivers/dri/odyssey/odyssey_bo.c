@@ -60,7 +60,15 @@ struct ody_bo *ody_bo_create_system(int fd, uint64_t size)
 struct ody_bo *ody_bo_create_board(int fd, uint32_t type, uint32_t width, uint32_t height,
 				   uint32_t cpp)
 {
+	return ody_bo_create_texture(fd, type, width, height, cpp, 0);
+}
+
+/* size: TEXTURE objects holding all levels (0: derived from level 0) */
+struct ody_bo *ody_bo_create_texture(int fd, uint32_t type, uint32_t width, uint32_t height,
+				     uint32_t cpp, uint64_t size)
+{
 	struct drm_odyssey_gem_create gc = {
+		.size = size,
 		.domain = ODYSSEY_GEM_DOMAIN_BOARD,
 		.type = type,
 		.width = width,
@@ -142,8 +150,18 @@ int ody_bo_wait(struct ody_bo *bo)
 
 int ody_xfer(int fd, uint32_t direction, uint32_t format, uint32_t board_handle,
 	     struct ody_bo *host, uint64_t host_offset, uint32_t host_pitch,
-	     uint32_t x, uint32_t y, uint32_t width, uint32_t height, bool wait,
+	     uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t flags,
 	     uint64_t *fence)
+{
+	return ody_xfer_tex(fd, direction, format, board_handle, host, host_offset, host_pitch,
+			    x, y, width, height, flags, 0, 0, 0, fence);
+}
+
+/* texture DMA: storage tex_format of the level at level_offset (16-byte units) */
+int ody_xfer_tex(int fd, uint32_t direction, uint32_t format, uint32_t board_handle,
+		 struct ody_bo *host, uint64_t host_offset, uint32_t host_pitch, uint32_t x,
+		 uint32_t y, uint32_t width, uint32_t height, uint32_t flags, uint32_t tex_format,
+		 uint32_t level_offset, uint32_t level_pitch16, uint64_t *fence)
 {
 	struct drm_odyssey_xfer xf = {
 		.direction = direction,
@@ -156,7 +174,10 @@ int ody_xfer(int fd, uint32_t direction, uint32_t format, uint32_t board_handle,
 		.y = y,
 		.width = width,
 		.height = height,
-		.flags = wait ? ODYSSEY_XFER_FLAG_WAIT : 0,
+		.flags = flags,
+		.tex_format = tex_format,
+		.level_offset = level_offset,
+		.level_pitch16 = level_pitch16,
 	};
 
 	if (drmIoctl(fd, DRM_IOCTL_ODYSSEY_XFER, &xf))

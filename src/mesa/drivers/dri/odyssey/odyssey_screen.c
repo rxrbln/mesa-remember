@@ -27,9 +27,9 @@ static const driOptionDescription ody_driconf[] = {
 			       "Transform in software also where the geometry engine could")
 	DRI_CONF_SECTION_END
 	DRI_CONF_SECTION_QUALITY
-		DRI_CONF_OPT_B(odyssey_tex_downscale, true,
-			       "Box filter texture levels above the board's level limits "
-			       "instead of texturing in software")
+		DRI_CONF_OPT_B(odyssey_tex_downscale, false,
+			       "Box filter textures above 256 texels to 256 for faster uploads "
+			       "(approximation)")
 		DRI_CONF_OPT_B(odyssey_frontback_octbytes, false,
 			       "GL_FRONT_AND_BACK primitives into both buffers in one pass "
 			       "(IRIX GL_ODY_FRONTBACK_OCTBYTES)")

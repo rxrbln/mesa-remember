@@ -19,6 +19,7 @@
 #include "main/state.h"
 #include "main/version.h"
 #include "main/vtxfmt.h"
+#include "main/texobj.h"
 #include "swrast/swrast.h"
 #include "swrast/s_renderbuffer.h"
 #include "swrast_setup/swrast_setup.h"
@@ -352,14 +353,17 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	/* widths in 1/128 (0x1084a, T) */
 	ctx->Const.MinLineWidth = 1.0f;
 	ctx->Const.MaxLineWidth = 10.0f;
-	ctx->Const.MinLineWidthAA = 1.0f;
+	/* LINE_WIDTH_RANGE / POINT_SIZE_RANGE 0.5..10 step 0.125 (texture reference 0) */
+	ctx->Const.MinLineWidthAA = 0.5f;
 	ctx->Const.MaxLineWidthAA = 10.0f;
-	ctx->Const.LineWidthGranularity = 1.0f / 128;
+	ctx->Const.LineWidthGranularity = 0.125f;
 	ctx->Const.MinPointSize = 1.0f;
 	ctx->Const.MaxPointSize = 10.0f;
-	ctx->Const.MinPointSizeAA = 1.0f;
+	ctx->Const.MinPointSizeAA = 0.5f;
 	ctx->Const.MaxPointSizeAA = 10.0f;
-	ctx->Const.PointSizeGranularity = 1.0f / 128;
+	ctx->Const.PointSizeGranularity = 0.125f;
+	/* LOD fields s5.8, the vendor's clamp at +-15 */
+	ctx->Const.MaxTextureLodBias = 15.0f;
 	ctx->Const.MaxClipPlanes = 6;
 	_mesa_meta_init(ctx);
 
@@ -407,6 +411,7 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	/* the traced blend factors, equations and constant colour (3D 9) */
 	ctx->Extensions.EXT_blend_color = true;
 	ctx->Extensions.EXT_blend_minmax = true;
+	ctx->Extensions.ARB_texture_border_clamp = true;
 	/* decompressed into RGBA8 at the upload (odyssey_tex.c), swrast samples them too */
 	ctx->Extensions.EXT_texture_compression_s3tc = true;
 	/* RGB/RGBA colour buffers on the board, the rest through swrast (odyssey_pixel.c) */
@@ -437,6 +442,7 @@ void ody_destroy_context(__DRIcontext *dri)
 	if (octx->cmd)
 		ody_cmd_finish(octx);
 	ody_bo_reference(&octx->scratch, NULL);
+	_mesa_reference_texobj(&octx->tex_bound, NULL);
 	if (octx->hwctx) {
 		struct drm_odyssey_ctx_destroy cd = { .ctx = octx->hwctx };
 
