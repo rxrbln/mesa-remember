@@ -678,8 +678,9 @@ static void ody_tex_reduce(struct ody_context *octx, struct ody_tex_obj *t, int 
 			l2w++;
 		while ((1u << l2h) < sh)
 			l2h++;
+		/* one level per batch unit, the groups with the PIO path's syncs */
+		ody_cmd_space(octx, 200);
 		ody_emit_sync(octx);
-		ody_cmd_space(octx, 160);
 		ody_out(octx, ODY_R_TEXLEVEL(ODY_TEX_REDUCE_ENTRY));
 		ody_out(octx, t->bo->board_base + t->off[j - 1]);
 		ody_out(octx, st->level_fmt << 16 | ody_tex_cols(sw));
@@ -690,6 +691,7 @@ static void ody_tex_reduce(struct ody_context *octx, struct ody_tex_obj *t, int 
 		ody_out(octx, s->enables);
 		ody_out(octx, ODY_R_ENABLES2);
 		ody_out(octx, s->enables2);
+		ody_emit_sync_long(octx);
 		octx->clip_clobbered = ody_rb_window(octx->target);
 		ody_out(octx, ODY_R_CLIPCTL);
 		ody_out(octx, 0);
@@ -709,6 +711,7 @@ static void ody_tex_reduce(struct ody_context *octx, struct ody_tex_obj *t, int 
 		ody_out(octx, ODY_R_BUFFER);
 		for (i = 0; i < 4; i++)
 			ody_out(octx, s->buffer[i]);
+		ody_emit_sync_after(octx);
 		memset(s->texsetup, 0, sizeof(s->texsetup));
 		s->texsetup[0] = l2w << 10 | l2h << 5;
 		s->texsetup[1] = sw;
@@ -739,7 +742,9 @@ static void ody_tex_reduce(struct ody_context *octx, struct ody_tex_obj *t, int 
 			ody_out(octx, 0);
 		ody_out(octx, ODY_R_06);
 		ody_out(octx, ODY_TEX_REDUCE_ENTRY);
+		ody_emit_sync(octx);
 		ody_out(octx, ODY_R_18);
+		ody_emit_sync(octx);
 		s->masks = 0x01ffffff;
 		ody_out(octx, ODY_R_MASKS);
 		ody_out(octx, s->masks);
