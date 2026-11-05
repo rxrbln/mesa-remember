@@ -57,6 +57,7 @@ int IMPACT_DEBUG = 0;
 
 static const struct debug_control debug_control[] = {
    { "fall", IMPACT_DEBUG_FALLBACK },
+   { "fallback", IMPACT_DEBUG_FALLBACK },
    { "cmd",  IMPACT_DEBUG_CMD },
    { "dri",  IMPACT_DEBUG_DRI },
    { "swrescale", IMPACT_DEBUG_SW_RESCALE },

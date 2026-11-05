@@ -108,6 +108,15 @@ enum {
    IMPACT_ST_ALL	= (1 << 18) - 1,
 };
 
+/* Draws swrast takes over: GL state without a board path */
+enum {
+   IMPACT_FALLBACK_TEXENV	= 1 << 0,	/* ADD, COMBINE beyond MODULATE */
+   IMPACT_FALLBACK_MIRROR	= 1 << 1,	/* MIRRORED_REPEAT wrap */
+   IMPACT_FALLBACK_OFFSET	= 1 << 2,	/* POLYGON_OFFSET_LINE/POINT */
+   IMPACT_FALLBACK_FOGCOORD	= 1 << 3,	/* FOG_COORD_SRC = FOG_COORD */
+   IMPACT_FALLBACK_TEX3D	= 1 << 4,	/* untraced 3D texture shape */
+};
+
 /* Fragment colour sent for TexEnv REPLACE (MODULATE word) */
 enum impact_replace {
    IMPACT_REPLACE_NONE,
@@ -138,6 +147,7 @@ struct impact_context {
    enum impact_replace tex_replace;
    bool tex_replace_white;	/* GE lighting off for REPLACE (whitereplace) */
    bool tex_on;			/* texturing enabled in the GE */
+   GLbitfield fallback;		/* IMPACT_FALLBACK_* of the last draw */
 
    /* staging host objects for DMA */
    struct impact_bo **staging;
@@ -219,6 +229,7 @@ void impact_validate_state(struct impact_context *imp);
 void impact_set_tcl_mode(struct impact_context *imp,
                          enum impact_tcl_mode mode);
 bool impact_hw_tcl_possible(struct gl_context *ctx);
+bool impact_check_fallback(struct impact_context *imp);
 void impact_emit_passthrough_fragment(struct impact_context *imp);
 
 /* impact_render.c */
@@ -229,6 +240,8 @@ void impactInitRenderFuncs(struct dd_function_table *functions);
 void impactInitTextureFuncs(struct dd_function_table *functions);
 void impact_emit_texture_state(struct impact_context *imp);
 bool impact_texture_enabled(struct gl_context *ctx);
+GLenum impact_env_mode(struct gl_context *ctx);
+GLbitfield impact_tex_fallback(struct gl_context *ctx);
 
 /* impact_pixels.c */
 void impactInitPixelFuncs(struct dd_function_table *functions);

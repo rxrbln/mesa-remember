@@ -569,7 +569,8 @@ impact_hw_tcl_possible(struct gl_context *ctx)
       return false;
    /* REPLACE takes the lit alpha (or colour for ALPHA textures) */
    if (ctx->Light.Enabled && impact_texture_enabled(ctx) &&
-       u->EnvMode == GL_REPLACE && !(IMPACT_DEBUG & IMPACT_DEBUG_WHITE_REPLACE))
+       impact_env_mode(ctx) == GL_REPLACE &&
+       !(IMPACT_DEBUG & IMPACT_DEBUG_WHITE_REPLACE))
       return false;
    for (i = 0; i < 4; i++) {
       if ((u->TexGenEnabled & (1 << i)) &&
@@ -578,6 +579,37 @@ impact_hw_tcl_possible(struct gl_context *ctx)
          return false;
    }
    return true;
+}
+
+static const char *const fallback_names[] = {
+   "texture env", "MIRRORED_REPEAT", "POLYGON_OFFSET_LINE/POINT",
+   "fog coordinate", "untraced 3D texture",
+};
+
+/* GL state without a board path: swrast draws into the DMA-mapped window
+ * buffers (colour written back, depth/stencil writes lost [I])
+ */
+bool
+impact_check_fallback(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const struct gl_polygon_attrib *p = &ctx->Polygon;
+   GLbitfield fb = impact_tex_fallback(ctx);
+   unsigned i;
+
+   if ((p->OffsetLine && (p->FrontMode == GL_LINE || p->BackMode == GL_LINE)) ||
+       (p->OffsetPoint && (p->FrontMode == GL_POINT || p->BackMode == GL_POINT)))
+      fb |= IMPACT_FALLBACK_OFFSET;
+   if (ctx->Fog.Enabled && ctx->Fog.FogCoordinateSource == GL_FOG_COORDINATE)
+      fb |= IMPACT_FALLBACK_FOGCOORD;
+
+   if (fb != imp->fallback && (IMPACT_DEBUG & IMPACT_DEBUG_FALLBACK))
+      for (i = 0; i < ARRAY_SIZE(fallback_names); i++)
+         if ((fb ^ imp->fallback) & (1 << i))
+            fprintf(stderr, "impact: %s fallback for %s\n",
+                    fb & (1 << i) ? "swrast" : "end of swrast", fallback_names[i]);
+   imp->fallback = fb;
+   return fb != 0;
 }
 
 /* Raw pixel writes (renderbuffer write-back): every fragment operation off,

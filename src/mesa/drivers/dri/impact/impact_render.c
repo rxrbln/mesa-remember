@@ -297,8 +297,7 @@ replace_mode(struct gl_context *ctx)
    const struct gl_texture_object *t = ctx->Texture.Unit[0]._Current;
    const struct gl_texture_image *img;
 
-   if (!impact_texture_enabled(ctx) ||
-       ctx->Texture.FixedFuncUnit[0].EnvMode != GL_REPLACE)
+   if (!impact_texture_enabled(ctx) || impact_env_mode(ctx) != GL_REPLACE)
       return IMPACT_REPLACE_NONE;
    img = t->Image[0][t->Attrib.BaseLevel];
    if ((IMPACT_DEBUG & IMPACT_DEBUG_WHITE_REPLACE) || !img)
@@ -361,8 +360,9 @@ impact_run_hwtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    struct impact_vsrc s;
    bool texgen_normals;
 
-   /* feedback, selection and user framebuffers: tnl + swrast */
-   if (ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer))
+   /* feedback, selection, user framebuffers and fallbacks: tnl + swrast */
+   if (ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
+       impact_check_fallback(imp))
       return GL_TRUE;
    if (!impact_hw_tcl_possible(ctx) || material_per_vertex(VB)) {
       impact_set_tcl_mode(imp, IMPACT_TCL_SW);
@@ -400,7 +400,8 @@ impact_run_swtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
    struct impact_vsrc s;
 
-   if (ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer))
+   if (ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
+       imp->fallback)
       return GL_TRUE;
    if (!VB->Count || scissor_empty(ctx))
       return GL_FALSE;
@@ -444,7 +445,7 @@ static const struct tnl_pipeline_stage *impact_pipeline[] = {
    &_tnl_texgen_stage,
    &_tnl_texture_transform_stage,
    &impact_swtcl_stage,
-   &_tnl_render_stage,		/* feedback, selection, FBOs by swrast */
+   &_tnl_render_stage,		/* feedback, selection, FBOs, fallbacks */
    NULL,
 };
 

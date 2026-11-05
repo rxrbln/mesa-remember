@@ -646,7 +646,7 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
    sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_READ);
    if (sel >= 0)
       emit_level_upload(imp, t, sel, W, H, hwlevel, last, lastw, lasth, mip,
-                        env_bits(ctx->Texture.FixedFuncUnit[0].EnvMode));
+                        env_bits(impact_env_mode(ctx)));
    impact_staging_put(imp, bo);
    return sel >= 0;
 }
@@ -659,12 +659,88 @@ tex3d_hw(const struct gl_texture_object *t)
 
    if ((IMPACT_DEBUG & IMPACT_DEBUG_NO_TEX3D) || !img)
       return false;
-   if (tex3d_traced(img) || (IMPACT_DEBUG & IMPACT_DEBUG_TEX3D_ANY))
-      return true;
-   if (IMPACT_DEBUG & IMPACT_DEBUG_FALLBACK)
-      fprintf(stderr, "impact: untraced 3D texture %ux%ux%u drawn untextured\n",
-              img->Width, img->Height, img->Depth);
-   return false;
+   return tex3d_traced(img) || (IMPACT_DEBUG & IMPACT_DEBUG_TEX3D_ANY);
+}
+
+static bool
+src_texture(GLenum s)
+{
+   return s == GL_TEXTURE || s == GL_TEXTURE0;
+}
+
+static bool
+src_fragment(GLenum s)
+{
+   return s == GL_PREVIOUS || s == GL_PRIMARY_COLOR;
+}
+
+/* COMBINE expressed by the board: MODULATE of texture and fragment colour,
+ * unscaled, except ALPHA textures (stored with white colour)
+ */
+static bool
+combine_is_modulate(const struct gl_tex_env_combine_state *c, GLenum base)
+{
+   return base != GL_ALPHA &&
+          c->ModeRGB == GL_MODULATE && c->ModeA == GL_MODULATE &&
+          !c->ScaleShiftRGB && !c->ScaleShiftA &&
+          ((src_texture(c->SourceRGB[0]) && src_fragment(c->SourceRGB[1])) ||
+           (src_fragment(c->SourceRGB[0]) && src_texture(c->SourceRGB[1]))) &&
+          ((src_texture(c->SourceA[0]) && src_fragment(c->SourceA[1])) ||
+           (src_fragment(c->SourceA[0]) && src_texture(c->SourceA[1]))) &&
+          c->OperandRGB[0] == GL_SRC_COLOR && c->OperandRGB[1] == GL_SRC_COLOR &&
+          c->OperandA[0] == GL_SRC_ALPHA && c->OperandA[1] == GL_SRC_ALPHA;
+}
+
+/* The GL 1.1 env mode the board runs, GL_NONE without a board path; 0x111
+ * env field: MODULATE/REPLACE 0, DECAL 1, BLEND 2, no ADD [T]
+ */
+GLenum
+impact_env_mode(struct gl_context *ctx)
+{
+   const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
+   const struct gl_texture_object *t = ctx->Texture.Unit[0]._Current;
+   const struct gl_texture_image *img = t ? t->Image[0][t->Attrib.BaseLevel] : NULL;
+
+   switch (u->EnvMode) {
+   case GL_MODULATE:
+   case GL_REPLACE:
+   case GL_DECAL:
+   case GL_BLEND:
+      return u->EnvMode;
+   case GL_COMBINE:
+      if (img && combine_is_modulate(&u->Combine, img->_BaseFormat))
+         return GL_MODULATE;
+      return GL_NONE;
+   default:
+      return GL_NONE;
+   }
+}
+
+static bool
+mirrored(GLenum wrap)
+{
+   return wrap == GL_MIRRORED_REPEAT;
+}
+
+/* Texture state without a board path: the draw goes to swrast */
+GLbitfield
+impact_tex_fallback(struct gl_context *ctx)
+{
+   const struct gl_texture_object *t = ctx->Texture.Unit[0]._Current;
+   const struct gl_sampler_object *samp;
+   GLbitfield fb = 0;
+
+   if (!(ctx->Texture._EnabledCoordUnits & 1) || !t)
+      return 0;
+   if (t->Target == GL_TEXTURE_3D && !tex3d_hw(t))
+      fb |= IMPACT_FALLBACK_TEX3D;
+   if (impact_env_mode(ctx) == GL_NONE)
+      fb |= IMPACT_FALLBACK_TEXENV;
+   samp = _mesa_get_samplerobj(ctx, 0);
+   if (mirrored(samp->Attrib.WrapS) || mirrored(samp->Attrib.WrapT) ||
+       (t->Target == GL_TEXTURE_3D && mirrored(samp->Attrib.WrapR)))
+      fb |= IMPACT_FALLBACK_MIRROR;
+   return fb;
 }
 
 bool
@@ -687,7 +763,7 @@ is_mipmap_filter(GLenum f)
 
 /* Wrap bits of 0x180: S CLAMP 11+14, T CLAMP 12+14, CLAMP_TO_BORDER both
  * 11+12 [T]; one axis to border 11 or 12 alone, CLAMP_TO_EDGE (vendor:
- * REPEAT's word) and MIRRORED_REPEAT as CLAMP / REPEAT [I]
+ * REPEAT's word) as CLAMP [I]; MIRRORED_REPEAT draws in swrast
  */
 static uint32_t
 wrap_bits(GLenum wrap, uint32_t axis)
@@ -798,7 +874,7 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
            0x2ee },
       };
       const uint32_t r111[3] = {
-         0x111, t->cls->r111 | env_bits(ctx->Texture.FixedFuncUnit[0].EnvMode) | 1,
+         0x111, t->cls->r111 | env_bits(impact_env_mode(ctx)) | 1,
          0x284
       };
       const uint32_t r184[3][3] = {
@@ -886,7 +962,7 @@ impact_emit_texture_state(struct impact_context *imp)
    }
 
    /* register 0x111: class word, env bits, bit 0 enabled [T] */
-   env = t->cls->r111 | env_bits(u->EnvMode);
+   env = t->cls->r111 | env_bits(impact_env_mode(ctx));
 
    if (u->EnvMode == GL_BLEND) {
       const uint32_t ec[2][3] = {
