@@ -298,7 +298,7 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		   (ctx->Color.ColorMask & 0x4 ? 1u << 22 : 0) |
 		   (ctx->Color.ColorMask & 0x8 ? 1u << 23 : 0) |
 		   (ctx->Depth.Mask ? 1u << 24 : 0) |
-		   ((ctx->Stencil.WriteMask[0] & 0xff) << 12) | 0xfff;
+		   ((ctx->Stencil.WriteMask[0] & 0xff) << 12);
 	if (fb) {
 		/* inclusive bounds, rows from the top */
 		const int x0 = fb->_Xmin, x1 = fb->_Xmax - 1;
