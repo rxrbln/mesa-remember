@@ -100,21 +100,29 @@ static inline struct ody_renderbuffer *ody_renderbuffer(struct gl_renderbuffer *
 #define ODY_GE_OV_POS1_NRM	2
 #define ODY_GE_OV_POS2		3
 #define ODY_GE_OV_SEPSPEC_TEX	4
+#define ODY_GE_STUB_FA		1	/* stubs patched for texgen / clip planes */
+#define ODY_GE_STUB_5D4		2
+#define ODY_GE_STUB_6FF		3
+
+/* material attribute state, written when it changes (ge reference 5.4, 7) */
+struct ody_mat {
+	uint32_t mat[2][4][4];		/* front/back ambient, diffuse, specular, emission */
+	uint32_t shin[2], lmvec[4];
+	uint32_t colormat;		/* 0x35 mask */
+	uint32_t colour[4];		/* the Color4f re-sent after 0x35 */
+};
 struct ody_ge {
 	uint16_t prog[ODY_GE_MAX_PROG];	/* program list */
 	unsigned nprog;
 	uint16_t entry[3];		/* 0x29 / 0x2a / 0x2c entries */
 	uint8_t sel33[2];
-	bool patch_fa;			/* stub 0xfa patched (texgen, clip planes) */
+	uint8_t patch;			/* ODY_GE_STUB_* patched for texgen / clip planes, 0 none */
 	uint8_t overlay;		/* ODY_GE_OV_* overlay at 0x738..0x7fe, 0 none */
 	bool lit, twoside, texmat;
 	unsigned nlights, texgen_mask, nclip;
 	uint32_t scene[4];
 	uint32_t slot[ODY_GE_LIGHTS][16];
 	uint32_t lcol[ODY_GE_LIGHTS][3][4];	/* diffuse, specular, ambient */
-	uint32_t mat[2][4][4];		/* front/back ambient, diffuse, specular, emission */
-	uint32_t shin[2], lmvec[4];
-	uint32_t colormat;		/* 0x35 mask */
 	uint32_t texmat_words[16];
 	uint32_t texgen[4][4];
 	uint32_t clip[6][4];
@@ -130,6 +138,7 @@ struct ody_hw {
 	uint32_t comb[16], v1df[4], mv[16], norm[16];
 	bool textured;			/* texture state on the board */
 	struct ody_ge ge;
+	struct ody_mat mat;
 	uint32_t texsetup[7], tex13[4];
 	uint32_t texlevel[ODY_TEXLEVELS][3];
 	unsigned texlevels;		/* entries in use */
@@ -300,6 +309,7 @@ float ody_window_to_norm_eye_z(const struct ody_xform *xf, float wz);
 uint32_t ody_polygon_offset_word(struct gl_context *ctx, const struct ody_xform *xf);
 bool ody_tcl_capable(struct gl_context *ctx);
 bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge);
+void ody_ge_materials(struct gl_context *ctx, struct ody_mat *m);
 void ody_ge_basic(bool textured, struct ody_ge *ge);
 uint32_t ody_ge_normal_scale(struct gl_context *ctx);
 

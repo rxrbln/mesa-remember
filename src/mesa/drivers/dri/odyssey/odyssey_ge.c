@@ -487,16 +487,14 @@ static bool ody_light_plain(const struct gl_light_uniforms *lu)
 	       lu->QuadraticAttenuation == 0.0f && lu->SpotCutoff == 180.0f;
 }
 
-/* light slots, colours, materials and colour material of the lit state (3D 10a, T) */
-static bool ody_ge_lighting(struct gl_context *ctx, struct ody_ge *ge)
+/* light slots and colours of the lit state (ge reference 5.2, 5.3, T) */
+static void ody_ge_lighting(struct gl_context *ctx, struct ody_ge *ge)
 {
-	const struct gl_lightmodel *lm = &ctx->Light.Model;
-	unsigned n = 0, i, f;
 	GLbitfield mask = ctx->Light._EnabledLights;
+	unsigned n = 0, i;
 
 	while (mask) {
-		const int l = u_bit_scan(&mask);
-		struct gl_light_uniforms *lu = &ctx->Light.LightSource[l];
+		const struct gl_light_uniforms *lu = &ctx->Light.LightSource[u_bit_scan(&mask)];
 
 		ody_ge_slot(lu, ge->slot[n]);
 		ody_ge_colour(ge->lcol[n][0], lu->Diffuse);
@@ -512,45 +510,54 @@ static bool ody_ge_lighting(struct gl_context *ctx, struct ody_ge *ge)
 		ody_ge_colour(ge->lcol[i][2], black);
 	}
 	ge->lit = true;
-	ge->twoside = lm->TwoSide;
+	ge->twoside = ctx->Light.Model.TwoSide;
 	ge->nlights = n;
-	ody_ge_colour(ge->scene, lm->Ambient);
-	for (f = 0; f < 2; f++) {
-		for (i = 0; i < 4; i++) {
-			static const unsigned attr[2][4] = {
-				{ MAT_ATTRIB_FRONT_AMBIENT, MAT_ATTRIB_FRONT_DIFFUSE,
-				  MAT_ATTRIB_FRONT_SPECULAR, MAT_ATTRIB_FRONT_EMISSION },
-				{ MAT_ATTRIB_BACK_AMBIENT, MAT_ATTRIB_BACK_DIFFUSE,
-				  MAT_ATTRIB_BACK_SPECULAR, MAT_ATTRIB_BACK_EMISSION },
-			};
+}
 
-			ody_ge_colour(ge->mat[f][i], ctx->Light.Material.Attrib[attr[f][i]]);
-		}
-		/* shininess as its square root (3D 10a, T) */
-		ge->shin[f] = ody_fui(sqrtf(ctx->Light.Material.Attrib[f ? MAT_ATTRIB_BACK_SHININESS :
-								  MAT_ATTRIB_FRONT_SHININESS][0]));
-		ge->lmvec[2 * f] = ge->shin[f];
-		ge->lmvec[2 * f + 1] = ody_fui(-sqrtf(ctx->Light.Material.Attrib[
-			f ? MAT_ATTRIB_BACK_SHININESS : MAT_ATTRIB_FRONT_SHININESS][0]));
+/* shininess word: 0, sqrt(2.5) up to 2.5, else sqrt(s) (ge reference 5.5, T) */
+static uint32_t ody_shininess(float s)
+{
+	return s <= 0.0f ? 0 : ody_fui(sqrtf(MAX2(s, 2.5f)));
+}
+
+/*
+ * Material packets, shininess, light-model vector and the colour material
+ * mask (ge reference 5.4, 5.5, 7, T): front/back ambient, diffuse,
+ * specular, emission; mask front 1/2/4/8, back x16; the current colour
+ * re-sent after the mask.
+ */
+void ody_ge_materials(struct gl_context *ctx, struct ody_mat *m)
+{
+	static const unsigned attr[2][4] = {
+		{ MAT_ATTRIB_FRONT_AMBIENT, MAT_ATTRIB_FRONT_DIFFUSE,
+		  MAT_ATTRIB_FRONT_SPECULAR, MAT_ATTRIB_FRONT_EMISSION },
+		{ MAT_ATTRIB_BACK_AMBIENT, MAT_ATTRIB_BACK_DIFFUSE,
+		  MAT_ATTRIB_BACK_SPECULAR, MAT_ATTRIB_BACK_EMISSION },
+	};
+	unsigned f, i;
+
+	for (f = 0; f < 2; f++) {
+		for (i = 0; i < 4; i++)
+			ody_ge_colour(m->mat[f][i], ctx->Light.Material.Attrib[attr[f][i]]);
+		m->shin[f] = ody_shininess(ctx->Light.Material.Attrib[f ? MAT_ATTRIB_BACK_SHININESS :
+								      MAT_ATTRIB_FRONT_SHININESS][0]);
+		m->lmvec[2 * f] = m->shin[f];
+		m->lmvec[2 * f + 1] = m->shin[f] ^ 0x80000000u;
 	}
-	/*
-	 * colour material mask (ValidateColorMaterial, T): front ambient 1,
-	 * diffuse 2, specular 4, emission 8, back ambient 0x10, diffuse 0x20
-	 * (colormat-*); back specular/emission are not traced
-	 */
+	m->colormat = 0;
 	if (ctx->Light.ColorMaterialEnabled) {
 		const GLbitfield cm = ctx->Light._ColorMaterialBitmask;
 
-		if (cm & (MAT_BIT_BACK_SPECULAR | MAT_BIT_BACK_EMISSION))
-			return false;
-		ge->colormat = (cm & MAT_BIT_FRONT_AMBIENT ? 1 : 0) |
-			       (cm & MAT_BIT_FRONT_DIFFUSE ? 2 : 0) |
-			       (cm & MAT_BIT_FRONT_SPECULAR ? 4 : 0) |
-			       (cm & MAT_BIT_FRONT_EMISSION ? 8 : 0) |
-			       (cm & MAT_BIT_BACK_AMBIENT ? 0x10 : 0) |
-			       (cm & MAT_BIT_BACK_DIFFUSE ? 0x20 : 0);
+		m->colormat = (cm & MAT_BIT_FRONT_AMBIENT ? 1 : 0) |
+			      (cm & MAT_BIT_FRONT_DIFFUSE ? 2 : 0) |
+			      (cm & MAT_BIT_FRONT_SPECULAR ? 4 : 0) |
+			      (cm & MAT_BIT_FRONT_EMISSION ? 8 : 0) |
+			      (cm & MAT_BIT_BACK_AMBIENT ? 0x10 : 0) |
+			      (cm & MAT_BIT_BACK_DIFFUSE ? 0x20 : 0) |
+			      (cm & MAT_BIT_BACK_SPECULAR ? 0x40 : 0) |
+			      (cm & MAT_BIT_BACK_EMISSION ? 0x80 : 0);
 	}
-	return true;
+	ody_ge_colour(m->colour, ctx->Current.Attrib[VERT_ATTRIB_COLOR0]);
 }
 
 /* light kinds of the program selection */
@@ -576,17 +583,51 @@ static bool ody_ge_set(struct ody_ge *ge, const uint16_t *list, unsigned n, uint
 }
 
 /*
- * The lighting program of libGLcore for the light configuration, as the
- * ge-2026-11-06 export traces it (T): special lists for one or two
- * directional lights, one or two default positional lights (with an
- * overlay), textured (MODULATE) variants of those, two-sided and
- * NORMALIZE variants; otherwise the general list (untextured):
- * 272|263 (positional; local viewer) or 290|281 (directional only),
- * 2b6|29c (NORMALIZE), per light 2de (attenuated positional) or 2cf, then
- * 300 or 335 (default positional) for all but the last, and the last one
- * merged into 36c (one-sided) / 382 (two-sided) or, for a single
- * attenuated or spot light, 300 392 / 300 3b2; then 437|43c 203 25e 462
- * (lights8*, two-side*, local-viewer*, normalize-*, atten-*, spot*).
+ * General list (ge reference 4, T for the classes it is used for):
+ * 272|290 by the first light (positional|directional), local viewer
+ * 263|281; 2b6, NORMALIZE 29c; per light 2de (attenuated positional) or
+ * 2cf, then 335 (next light positional) or 300 (next light directional)
+ * between lights; the last light 36c (one-sided) / 382 (two-sided), a
+ * single attenuated or spot light 300 392 / 300 3b2, separate specular
+ * 300 39c with 441; 437|43c 203 25e 462, triple (first, 462, 462).
+ */
+static bool ody_ge_general(struct ody_ge *ge, const enum ody_lkind *k, const bool *att,
+			   unsigned n, bool lv, bool two, bool nrm, bool sep)
+{
+	unsigned i;
+
+	ge->nprog = 0;
+	ge->prog[ge->nprog++] = k[0] != ODY_L_DIR ? (lv ? 0x263 : 0x272) : (lv ? 0x281 : 0x290);
+	ge->prog[ge->nprog++] = nrm ? 0x29c : 0x2b6;
+	for (i = 0; i < n; i++) {
+		ge->prog[ge->nprog++] = att[i] ? 0x2de : 0x2cf;
+		if (i + 1 < n) {
+			ge->prog[ge->nprog++] = k[i + 1] != ODY_L_DIR ? 0x335 : 0x300;
+		} else if (sep) {
+			ge->prog[ge->nprog++] = 0x300;
+			ge->prog[ge->nprog++] = 0x39c;
+		} else if (k[i] == ODY_L_POSG) {
+			ge->prog[ge->nprog++] = 0x300;
+			ge->prog[ge->nprog++] = two ? 0x3b2 : 0x392;
+		} else {
+			ge->prog[ge->nprog++] = two ? 0x382 : 0x36c;
+		}
+	}
+	ge->prog[ge->nprog++] = sep ? 0x441 : two ? 0x43c : 0x437;
+	ge->prog[ge->nprog++] = 0x203;
+	ge->prog[ge->nprog++] = 0x25e;
+	ge->prog[ge->nprog++] = 0x462;
+	ody_ge_entries(ge, ge->prog[0], 0x462, 0x462);
+	ge->overlay = 0;
+	ody_ge_finish(ge, true);
+	return true;
+}
+
+/*
+ * The lighting program of libGLcore for the light configuration (ge
+ * reference 4, 7; ge-2026-11-06 cases): the fast lists and their overlays,
+ * and the general list for the configuration classes the export traces.
+ * Anything else: false, the software transform.
  */
 static bool ody_ge_light_program(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 {
@@ -598,92 +639,88 @@ static bool ody_ge_light_program(struct gl_context *ctx, bool textured, struct o
 	static const uint16_t lsep[] = { 0x738, 0x441, 0x203, 0x467, 0x462 };
 	const struct gl_lightmodel *lm = &ctx->Light.Model;
 	const bool lv = lm->LocalViewer, two = lm->TwoSide, nrm = ctx->Transform.Normalize;
-	const bool sep = lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR;
+	const bool sep = textured && lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR;
 	enum ody_lkind k[ODY_GE_LIGHTS];
 	bool att[ODY_GE_LIGHTS];
-	bool anypos = false, anyposg = false, alldir = true, allpos = true;
+	bool alldir = true, allpos = true, attfirst_restdir = true, mixed_plain = true;
 	GLbitfield mask = ctx->Light._EnabledLights;
-	unsigned n = 0, i;
+	unsigned n = 0;
 
 	while (mask) {
 		const struct gl_light_uniforms *lu = &ctx->Light.LightSource[u_bit_scan(&mask)];
 
 		k[n] = ody_light_kind(lu);
-		/* 2de for attenuated positional lights, 2cf for spot-only ones (atten-*, spot*) */
 		att[n] = k[n] != ODY_L_DIR && (lu->ConstantAttenuation != 1.0f ||
 					       lu->LinearAttenuation != 0.0f ||
 					       lu->QuadraticAttenuation != 0.0f);
-		anypos |= k[n] != ODY_L_DIR;
-		anyposg |= k[n] == ODY_L_POSG;
 		alldir &= k[n] == ODY_L_DIR;
 		allpos &= k[n] == ODY_L_POS;
+		if (n ? k[n] != ODY_L_DIR : k[0] != ODY_L_POSG)
+			attfirst_restdir = false;
+		/* spot/attenuation only on light 0 is traced */
+		if (k[n] == ODY_L_POSG)
+			mixed_plain = false;
 		n++;
 	}
-	if (textured) {
-		if (lv || two || nrm || !n || n > 2)
+
+	/* separate specular with texture and specular material (separate-specular-tex*) */
+	if (sep) {
+		const GLfloat *sp = ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_SPECULAR];
+
+		if (lv || two || nrm || !alldir || !n || !(sp[0] || sp[1] || sp[2]))
 			return false;
-		/* separate specular colour (separate-specular-tex) */
-		if (sep)
-			return n == 1 && alldir &&
-			       ody_ge_set(ge, lsep, 5, 0x738, 0x462, 0x462, ODY_GE_OV_SEPSPEC_TEX);
-		if (alldir)
+		if (n == 1)
+			return ody_ge_set(ge, lsep, 5, 0x738, 0x462, 0x462, ODY_GE_OV_SEPSPEC_TEX);
+		return ody_ge_general(ge, k, att, n, false, false, false, true);
+	}
+	/*
+	 * fast lists (ge reference 4, T): directional 1 568 / 2 5c9 / 3-4 636
+	 * untextured, 1-4 636 textured; NORMALIZE 1-2 untextured 58d / 5f4;
+	 * two-sided 1-2 675 / 6a3 (textured 6a3); 5 and more: general list
+	 */
+	if (!lv && alldir && n <= 4) {
+		if (two)
+			return n && n <= 2 &&
+			       (textured || n == 2 ? ody_ge_set(ge, l2s, 5, 0x6a3, 0x6bd, 0x6d8, 0) :
+						     ody_ge_set(ge, l2s, 5, 0x675, 0x688, 0x69a, 0));
+		if (nrm)
+			return n && n <= 2 && !textured &&
+			       (n == 1 ? ody_ge_set(ge, l437, 4, 0x58d, 0x5a2, 0x5b6, 0) :
+					 ody_ge_set(ge, l437, 4, 0x5f4, 0x60b, 0x621, 0));
+		if (textured ? n >= 1 : n >= 3)
 			return ody_ge_set(ge, l437, 4, 0x636, 0x651, 0x66b, 0);
-		if (allpos && n == 1)
-			return ody_ge_set(ge, l4ac, 4, 0x6e3, 0x705, 0x726, ODY_GE_OV_POS1);
-		if (allpos)
-			return ody_ge_set(ge, l2pos, 3, 0x738, 0x75f, 0x785, ODY_GE_OV_POS2);
-		return false;
+		return n == 2 ? ody_ge_set(ge, l437, 4, 0x5c9, 0x5da, 0x5ea, 0) :
+				ody_ge_set(ge, l41e, 4, 0x568, 0x575, 0x582, 0);
 	}
-	/* untextured: the colour sum is the single colour (separate-specular: list of light-dir) */
-	if (!lv && n <= 2 && alldir) {
-		if (two && n)
-			return n == 1 ? ody_ge_set(ge, l2s, 5, 0x675, 0x688, 0x69a, 0) :
-					ody_ge_set(ge, l2s, 5, 0x6a3, 0x6bd, 0x6d8, 0);
-		if (!two && nrm && n)
-			return n == 1 ? ody_ge_set(ge, l437, 4, 0x58d, 0x5a2, 0x5b6, 0) :
-					ody_ge_set(ge, l437, 4, 0x5f4, 0x60b, 0x621, 0);
-		if (!two && !nrm)
-			return n == 2 ? ody_ge_set(ge, l437, 4, 0x5c9, 0x5da, 0x5ea, 0) :
-					ody_ge_set(ge, l41e, 4, 0x568, 0x575, 0x582, 0);
-	}
-	if (!lv && !two && n == 1 && allpos)
+	/* default positional: 1 (NORMALIZE: own overlay), 2 (light-pos*, lights2-pos, tex-*) */
+	if (!lv && !two && allpos && n == 1)
 		return nrm ? ody_ge_set(ge, l4ac, 4, 0x738, 0x75b, 0x77d, ODY_GE_OV_POS1_NRM) :
 			     ody_ge_set(ge, l4ac, 4, 0x6e3, 0x705, 0x726, ODY_GE_OV_POS1);
-	if (!lv && !two && !nrm && n == 2 && allpos)
-		return ody_ge_set(ge, l2pos, 3, 0x738, 0x75f, 0x785, ODY_GE_OV_POS2);
+	if (!lv && !two && allpos && n == 2)
+		return !nrm && ody_ge_set(ge, l2pos, 3, 0x738, 0x75f, 0x785, ODY_GE_OV_POS2);
+	if (!lv && !two && allpos && n < 8)
+		return false;
+	if (two && allpos && n > 2)
+		return false;
 
-	/* the general list, for the configurations the traces show it for */
-	if (!n || !(lv || n >= 3 || anyposg || (two && anypos)))
+	/*
+	 * general list, texture-independent (T for 5-8 directional, 8
+	 * positional, attenuation/spot on light 0, dir+pos, local viewer,
+	 * two-sided; structure I).  Untested: attenuation or spot on another
+	 * light than light 0, local viewer with positional lights besides a
+	 * single attenuated/spot one.
+	 */
+	if (!n || (n > 1 && !attfirst_restdir && !mixed_plain))
 		return false;
-	if (n > 1 && k[n - 1] == ODY_L_POSG)
+	if (lv && !alldir && !(n == 1 && k[0] == ODY_L_POSG))
 		return false;
-	ge->nprog = 0;
-	ge->prog[ge->nprog++] = anypos ? (lv ? 0x263 : 0x272) : (lv ? 0x281 : 0x290);
-	ge->prog[ge->nprog++] = nrm ? 0x29c : 0x2b6;
-	for (i = 0; i < n; i++) {
-		ge->prog[ge->nprog++] = att[i] ? 0x2de : 0x2cf;
-		if (i + 1 < n) {
-			ge->prog[ge->nprog++] = k[i] == ODY_L_POS ? 0x335 : 0x300;
-		} else if (k[i] == ODY_L_POSG) {
-			ge->prog[ge->nprog++] = 0x300;
-			ge->prog[ge->nprog++] = two ? 0x3b2 : 0x392;
-		} else {
-			ge->prog[ge->nprog++] = two ? 0x382 : 0x36c;
-		}
-	}
-	ge->prog[ge->nprog++] = two ? 0x43c : 0x437;
-	ge->prog[ge->nprog++] = 0x203;
-	ge->prog[ge->nprog++] = 0x25e;
-	ge->prog[ge->nprog++] = 0x462;
-	ody_ge_entries(ge, ge->prog[0], 0x462, 0x462);
-	ody_ge_finish(ge, true);
-	return true;
+	return ody_ge_general(ge, k, att, n, lv, two, nrm, false);
 }
 
 /*
- * The GE generates from object coordinates: an eye plane goes up times the
- * current modelview, (m3 p3) + ((p0 m0 + p1 m1) + p2 m2) per column
- * (libGLcore after __glOdyim_TexGeni, 0xd9e1448, S; texgen-s-eye-mv T).
+ * The GE generates from object coordinates: an eye plane p_eye goes up as
+ * p_eye M_current, (m3 p3) + ((p0 m0 + p1 m1) + p2 m2) per column, re-sent
+ * after every modelview change (libGLcore 0xd9e1448, S; ge reference 5.6, T).
  */
 static void ody_ge_eye_plane(struct gl_context *ctx, const GLfloat *p, uint32_t w[4])
 {
@@ -700,9 +737,9 @@ static void ody_ge_eye_plane(struct gl_context *ctx, const GLfloat *p, uint32_t 
 /*
  * Texture coordinate generation extras (T): linear coordinates 33 then
  * 4d/57/61/66 per enabled coordinate S, T, R, Q (texgen-*-eye/obj, -strq-*),
- * sphere map 91 with 52 (S) / 5c (T) (texgen-s/t-sphere), S and T sphere 91
- * (texgen-st-sphere); then 6c 77.  Mixed modes, R/Q sphere maps and
- * normal/reflection maps are not in libGLcore (rejected, GL 1.2).
+ * sphere map 91 with 52 (S) / 5c (T), S and T sphere 91; then 6c 77.
+ * Mixed modes are not traced; R/Q sphere and normal/reflection maps are
+ * rejected by libGLcore (GL 1.2).
  */
 static bool ody_ge_texgen(struct gl_context *ctx, struct ody_ge *ge)
 {
@@ -743,7 +780,7 @@ static bool ody_ge_texgen(struct gl_context *ctx, struct ody_ge *ge)
  * Near/far planes of a depth range other than [0, 1] (depthrange*,
  * xform-viewport, T): eye-space (0, 0, s, s f) and (0, 0, -s, -s n) with
  * n, f the eye distances of the projection and s the sign of f - n, after
- * the user planes.
+ * the user planes (depthrange-clip1).
  */
 static void ody_ge_depth_planes(struct gl_context *ctx, struct ody_ge *ge)
 {
@@ -759,11 +796,13 @@ static void ody_ge_depth_planes(struct gl_context *ctx, struct ody_ge *ge)
 /*
  * The transform/lighting state as a traced GE program; false: the
  * combination is not in the captures and the software transform runs.
- * Texgen and clip planes put the core list's first and last entries in
- * front of their programs (texgen-*-lit*, clip1-lit*, T); lit with them
- * only for one directional (core 437 203 467 462, 5c9 5da 5ea) or one
- * default positional light (437 203 4ac 462 with its overlay).  More than
- * three planes are clipped on the host by libGLcore: software here.
+ * Texgen and clip planes put the core list's first and last triple words
+ * in front of their programs and patch the core's stub (ge reference 4,
+ * 6): unlit core 437 203 462 (stub 0xfa), lit one directional light
+ * 437 203 467 462 / 5c9 5da 5ea (0x5d4), one default positional light
+ * 437 203 4ac 462 / 6e3 705 726 with its overlay (0x6ff).  Clip extras
+ * 0 c, textured 0 1a, after texgen 0 28.  More than three planes are
+ * clipped on the host by libGLcore: software here.
  */
 bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 {
@@ -771,11 +810,14 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 	const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
 	const bool depth = vp->Near != 0.0 || vp->Far != 1.0;
 	const bool texgen = textured && ctx->Texture.FixedFuncUnit[0].TexGenEnabled;
+	const bool lit = ctx->Light.Enabled;
 	uint16_t extra[ODY_GE_MAX_PROG];
 	unsigned i, nextra = 0, nplanes = util_bitcount(clip) + (depth ? 2 : 0);
 	struct ody_ge core;
 
 	ody_ge_basic(textured, ge);
+	/* light-model ambient: also sent when lighting goes off (ge reference 5.3) */
+	ody_ge_colour(ge->scene, ctx->Light.Model.Ambient);
 	if (textured && ctx->Texture._TexMatEnabled) {
 		const GLfloat *m = ctx->TextureMatrixStack[0].Top->m;
 
@@ -783,10 +825,10 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 		for (i = 0; i < 16; i++)
 			ge->texmat_words[i] = ody_fui(m[(i % 4) * 4 + i / 4]);
 	}
-	if (nplanes > 3 || (texgen && nplanes))
+	if (nplanes > 3)
 		return false;
-	if (ctx->Light.Enabled && !ody_ge_lighting(ctx, ge))
-		return false;
+	if (lit)
+		ody_ge_lighting(ctx, ge);
 	if (nplanes) {
 		GLbitfield m = clip;
 
@@ -795,38 +837,37 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 			ody_ge_colour(ge->clip[ge->nclip++], ctx->Transform.EyeUserPlane[u_bit_scan(&m)]);
 		if (depth)
 			ody_ge_depth_planes(ctx, ge);
-		ge->patch_fa = true;
 	}
-	if (!texgen && !nplanes) {
-		if (!ctx->Light.Enabled)
-			return true;
-		return ody_ge_light_program(ctx, textured, ge);
-	}
+	if (!texgen && !nplanes)
+		return !lit || ody_ge_light_program(ctx, textured, ge);
 
-	/* the core list behind texgen / clip planes: unlit the textured one (clip1: 437 203 462) */
 	ody_ge_basic(true, &core);
-	if (ctx->Light.Enabled) {
+	ge->patch = ODY_GE_STUB_FA;
+	if (lit) {
 		const struct gl_lightmodel *lm = &ctx->Light.Model;
 		GLbitfield mask = ctx->Light._EnabledLights;
 		enum ody_lkind kind;
 
-		/* lit clip planes traced untextured (clip1-lit*), lit texgen textured */
 		if (util_bitcount(mask) != 1 || lm->LocalViewer || lm->TwoSide ||
-		    ctx->Transform.Normalize || (nplanes && textured) ||
-		    lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR)
+		    ctx->Transform.Normalize || lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR)
 			return false;
 		kind = ody_light_kind(&ctx->Light.LightSource[ffs(mask) - 1]);
 		if (kind == ODY_L_DIR) {
 			static const uint16_t l[] = { 0x437, 0x203, 0x467, 0x462 };
 
 			ody_ge_set(&core, l, 4, 0x5c9, 0x5da, 0x5ea, 0);
-		} else if (kind == ODY_L_POS) {
+			ge->patch = ODY_GE_STUB_5D4;
+		} else if (kind == ODY_L_POS && !(nplanes && textured) && !(nplanes && texgen)) {
 			static const uint16_t l[] = { 0x437, 0x203, 0x4ac, 0x462 };
 
 			ody_ge_set(&core, l, 4, 0x6e3, 0x705, 0x726, ODY_GE_OV_POS1);
+			ge->patch = ODY_GE_STUB_6FF;
 		} else {
 			return false;
 		}
+	} else if (texgen && nplanes) {
+		/* texgen with clip planes traced lit only (tex-light-dir-texgen-clip1) */
+		return false;
 	}
 	if (texgen) {
 		struct ody_ge t = *ge;
@@ -838,11 +879,10 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 		nextra = t.nprog;
 		ge->texgen_mask = t.texgen_mask;
 		memcpy(ge->texgen, t.texgen, sizeof(ge->texgen));
-		ge->patch_fa = true;
-	} else {
-		/* clip program: 0 c, textured 0 1a (clip1, clip1-tex) */
+	}
+	if (nplanes) {
 		extra[nextra++] = 0x0;
-		extra[nextra++] = textured ? 0x1a : 0xc;
+		extra[nextra++] = texgen ? 0x28 : textured ? 0x1a : 0xc;
 	}
 	ge->nprog = 0;
 	ge->prog[ge->nprog++] = core.entry[0];

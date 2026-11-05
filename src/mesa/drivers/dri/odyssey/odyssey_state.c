@@ -31,20 +31,6 @@ void ody_rst_out(struct ody_context *octx, const uint32_t *w, unsigned n);
 
 /* upper bound of the words ody_validate emits besides texture uploads */
 
-/*
- * GE stub loads (3D 10a, gl-light, T): 0x462 re-sent at every validation,
- * 0xfa patched (n = 1) for texgen and clip planes and put back (n = 3)
- * when they go; the first load undoes, the second applies.
- */
-static const uint32_t ge_stub_462[] = {
-	0x27808062, 0x40008002, 0x40008008, 0x40008000, 0x40008000, 0x40008000, 0x40008000,
-};
-static const uint32_t ge_stub_fa_patch[] = {
-	0x270080fa, 0x40008001, 0x43808320, 0x52008000, 0x40008000, 0x54008000, 0x40008318,
-};
-static const uint32_t ge_stub_fa_orig[] = {
-	0x270080fa, 0x40008003, 0x43808320, 0x52008000, 0x40008000, 0x54008000, 0x40008318,
-};
 
 /* unit resets of the context restore (3D 8, T) */
 static const uint32_t ge_units[] = {
@@ -421,57 +407,25 @@ static void ody_ge_put_entries(ody_put_fn put, struct ody_context *octx, const s
 	ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_ENTRY3, ge->entry[2]));
 }
 
-/*
- * Texture matrix, lights, materials, colour material and planes of the
- * state, in the order of the gl-light validations (T): 34:14 texture
- * matrix; 29:19a 32:18 scene ambient, per enabled light 31:16s slot block
- * and 29:19a 32:3s+1 / +2 / +0 diffuse, specular, ambient (unused slots
- * black), 29:<entry> 32:0 31:0; material packets; 31:100+4c texgen and
- * 31:120+4i clip planes, 31:0.
- */
-static void ody_ge_put_params(ody_put_fn put, struct ody_context *octx, const struct ody_hw *s)
+/* texture matrix block (34:14, identity when not set) */
+static void ody_ge_put_texmat(ody_put_fn put, struct ody_context *octx, const struct ody_ge *ge)
 {
-	const struct ody_ge *ge = &s->ge;
-	unsigned i, f;
+	static const float ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	uint32_t w[16];
+	unsigned i;
 
-	if (s->textured) {
-		static const float ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
-		uint32_t w[16];
+	for (i = 0; i < 16; i++)
+		w[i] = ge->texmat ? ge->texmat_words[i] : ody_fui(ident[i]);
+	ody_put1(put, octx, ODY_GE_SELECT(ODY_GE_SEL_TEXMAT));
+	ody_put_pkt(put, octx, ODY_GE_MATRIX, w, 16);
+	ody_put1(put, octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
+}
 
-		for (i = 0; i < 16; i++)
-			w[i] = ge->texmat ? ge->texmat_words[i] : ody_fui(ident[i]);
-		ody_put1(put, octx, ODY_GE_SELECT(ODY_GE_SEL_TEXMAT));
-		ody_put_pkt(put, octx, ODY_GE_MATRIX, w, 16);
-		ody_put1(put, octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
-	}
-	if (ge->lit) {
-		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ODY_GE_SEC_COLOURS));
-		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COL, 0x18));
-		ody_put_pkt(put, octx, ODY_GE_COLOUR, ge->scene, 4);
-		for (i = 0; i < ODY_GE_LIGHTS; i++) {
-			if (i < ge->nlights) {
-				ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_VEC, 16 * i));
-				ody_put_pkt(put, octx, ODY_GE_LIGHT, ge->slot[i], 16);
-			}
-			ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ODY_GE_SEC_COLOURS));
-			for (f = 0; f < 3; f++) {
-				ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COL, 3 * i + (f + 1) % 3));
-				ody_put_pkt(put, octx, ODY_GE_COLOUR, ge->lcol[i][f], 4);
-			}
-		}
-		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ge->entry[0]));
-		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COL, 0));
-		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_VEC, 0));
-		for (f = 0; f < 2; f++) {
-			for (i = 0; i < 4; i++)
-				ody_put_pkt(put, octx, f ? ODY_MAT_BACK(i) : ODY_MAT_FRONT(i),
-					    ge->mat[f][i], 4);
-			ody_put_pkt(put, octx, f ? ODY_SHININESS_BACK : ODY_SHININESS_FRONT,
-				    &ge->shin[f], 1);
-			ody_put_pkt(put, octx, ODY_GE_LMVEC, ge->lmvec, 4);
-		}
-		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COLMAT, ge->colormat));
-	}
+/* texgen planes 31:100+4c, clip planes 31:120+4i, then 31:0 (ge reference 3) */
+static void ody_ge_put_planes(ody_put_fn put, struct ody_context *octx, const struct ody_ge *ge)
+{
+	unsigned i;
+
 	for (i = 0; i < 4; i++) {
 		if (!(ge->texgen_mask & (1u << i)))
 			continue;
@@ -487,10 +441,82 @@ static void ody_ge_put_params(ody_put_fn put, struct ody_context *octx, const st
 }
 
 /*
+ * Lighting group (__glOdysseyValidateLighting, ge reference 3): 29:19a
+ * 32:18 light-model ambient, per slot the slot block and 29:19a with the
+ * diffuse, specular, ambient colours (all 8 slots, disabled ones black, as
+ * the first validation of a context), then 29:<first word of the previous
+ * triple> 32:0 31:0.  Going unlit only the ambient part (lighting off).
+ */
+static void ody_ge_put_lighting(ody_put_fn put, struct ody_context *octx, const struct ody_ge *ge,
+				uint16_t prev29)
+{
+	unsigned i, f;
+
+	ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ODY_GE_SEC_COLOURS));
+	ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COL, 0x18));
+	ody_put_pkt(put, octx, ODY_GE_COLOUR, ge->scene, 4);
+	for (i = 0; ge->lit && i < ODY_GE_LIGHTS; i++) {
+		if (i < ge->nlights) {
+			ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_VEC, 16 * i));
+			ody_put_pkt(put, octx, ODY_GE_LIGHT, ge->slot[i], 16);
+		}
+		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ODY_GE_SEC_COLOURS));
+		for (f = 0; f < 3; f++) {
+			ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COL, 3 * i + (f + 1) % 3));
+			ody_put_pkt(put, octx, ODY_GE_COLOUR, ge->lcol[i][f], 4);
+		}
+	}
+	ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, prev29));
+	ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COL, 0));
+	ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_VEC, 0));
+}
+
+/*
+ * Material packets in the order of context initialisation (ge reference
+ * 5.4): front ambient, diffuse, specular, emission, shininess and the
+ * light-model vector, then the back face; changed packets only unless all.
+ */
+static void ody_put_materials(ody_put_fn put, struct ody_context *octx, const struct ody_mat *n,
+			      const struct ody_mat *o, bool all)
+{
+	unsigned f, i;
+
+	for (f = 0; f < 2; f++) {
+		bool shin;
+
+		for (i = 0; i < 4; i++)
+			if (all || memcmp(n->mat[f][i], o->mat[f][i], sizeof(n->mat[f][i])))
+				ody_put_pkt(put, octx, f ? ODY_MAT_BACK(i) : ODY_MAT_FRONT(i),
+					    n->mat[f][i], 4);
+		shin = all || n->shin[f] != o->shin[f];
+		if (shin) {
+			ody_put_pkt(put, octx, f ? ODY_SHININESS_BACK : ODY_SHININESS_FRONT,
+				    &n->shin[f], 1);
+			ody_put_pkt(put, octx, ODY_GE_LMVEC, n->lmvec, 4);
+		}
+	}
+}
+
+/*
  * An overlay as __glOdysseySetProgram loads it (0xd9dc468, S; words T):
  * per record 0x27008000 | target, then the six halfwords last first, each
  * 0x40008000 | bits 9..0 | bits 15..10 << 23.
  */
+static void ody_ge_put_record(ody_put_fn put, struct ody_context *octx, unsigned target,
+			      const uint16_t rec[6])
+{
+	uint32_t w[7];
+	unsigned h;
+
+	w[0] = ODY_GE_CTL(0x27, target);
+	for (h = 0; h < 6; h++) {
+		const uint16_t v = rec[5 - h];
+
+		w[1 + h] = 0x40008000 | (v & 0x3ff) | ((uint32_t)(v >> 10) << 23);
+	}
+	put(octx, w, 7);
+}
+
 static void ody_ge_put_overlay(ody_put_fn put, struct ody_context *octx, unsigned id)
 {
 	static const uint16_t (*const tab[])[6] = {
@@ -499,35 +525,45 @@ static void ody_ge_put_overlay(ody_put_fn put, struct ody_context *octx, unsigne
 		[ODY_GE_OV_POS2] = ody_ge_overlay_pos2,
 		[ODY_GE_OV_SEPSPEC_TEX] = ody_ge_overlay_sepspec_tex,
 	};
-	unsigned r, h;
+	unsigned r;
 
-	for (r = 0; r < ODY_GE_OVERLAY_LEN; r++) {
-		uint32_t w[7];
-
-		w[0] = ODY_GE_CTL(0x27, ODY_GE_OVERLAY_BASE + r);
-		for (h = 0; h < 6; h++) {
-			const uint16_t v = tab[id][r][5 - h];
-
-			w[1 + h] = 0x40008000 | (v & 0x3ff) | ((uint32_t)(v >> 10) << 23);
-		}
-		put(octx, w, 7);
-	}
+	for (r = 0; r < ODY_GE_OVERLAY_LEN; r++)
+		ody_ge_put_record(put, octx, ODY_GE_OVERLAY_BASE + r, tab[id][r]);
 }
 
+/* stub id -> target, patched record, own record (indices into ody_ge_stub_rec) */
+static const struct { uint16_t target; uint8_t patch, own; } ody_ge_stubs[] = {
+	[0] = { 0x462, 0, 0 },
+	[ODY_GE_STUB_FA] = { 0x0fa, 1, 2 },
+	[ODY_GE_STUB_5D4] = { 0x5d4, 3, 4 },
+	[ODY_GE_STUB_6FF] = { 0x6ff, 5, 6 },
+};
+
 /*
- * Stub loads (undo, the positional light overlay, apply), 29:203, the 0x33
- * pair around 0x90808800 {0, 0} and the entries.  The restore stream has
- * 0x33 before 0x29008203 (traced switch-in).
+ * SetProgram block (ge reference 3, 6): undo the previous stub patch (its
+ * own record) or 0x462, the overlay when the cache differs, the patch of
+ * this state or 0x462, 29:203, the 0x33 pair around 0x90808800 {0, 0}.
+ * prev < 0: unknown (restore stream, new context): every patchable stub
+ * gets its own record.  The restore stream has 0x33 before 0x29008203.
  */
 static void ody_ge_put_trailer(ody_put_fn put, struct ody_context *octx, const struct ody_ge *ge,
-			       bool undo_fa, bool overlay, bool restore)
+			       int prev, bool overlay, bool restore)
 {
 	static const uint32_t zero2[2] = { 0, 0 };
+	unsigned i;
 
-	put(octx, undo_fa ? ge_stub_fa_orig : ge_stub_462, 7);
+	if (prev < 0) {
+		for (i = ODY_GE_STUB_FA; i <= ODY_GE_STUB_6FF; i++)
+			ody_ge_put_record(put, octx, ody_ge_stubs[i].target,
+					  ody_ge_stub_rec[ody_ge_stubs[i].own]);
+	} else {
+		ody_ge_put_record(put, octx, ody_ge_stubs[prev].target,
+				  ody_ge_stub_rec[ody_ge_stubs[prev].own]);
+	}
 	if (overlay)
 		ody_ge_put_overlay(put, octx, ge->overlay);
-	put(octx, ge->patch_fa ? ge_stub_fa_patch : ge_stub_462, 7);
+	ody_ge_put_record(put, octx, ody_ge_stubs[ge->patch].target,
+			  ody_ge_stub_rec[ody_ge_stubs[ge->patch].patch]);
 	if (restore) {
 		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_33, ge->sel33[0]));
 		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ODY_GE_SEC_203));
@@ -546,19 +582,32 @@ static void ody_put_cmd(struct ody_context *octx, const uint32_t *w, unsigned n)
 
 static bool ody_ge_basic_list(const struct ody_ge *ge)
 {
-	return !ge->lit && !ge->texgen_mask && !ge->nclip && !ge->patch_fa;
+	return !ge->lit && !ge->texgen_mask && !ge->nclip && !ge->patch;
+}
+
+/* the GE state apart from the eye-linear texgen planes (re-sent per modelview, 5.6) */
+static bool ody_ge_same_but_planes(const struct ody_ge *a, const struct ody_ge *b)
+{
+	struct ody_ge x = *a;
+
+	memcpy(x.texgen, b->texgen, sizeof(x.texgen));
+	return !memcmp(&x, b, sizeof(x));
 }
 
 /*
- * Geometry engine words of a validation: the program list and parameters
- * when the program state changed, the matrix blocks, and the stub/entry
- * trailer (every lit, texgen and clip validation sends it, T).
+ * Geometry engine words of a validation in the order of ge reference 3:
+ * program list, changed matrices (texture matrix last), planes, lighting,
+ * SetProgram block and triple.  A modelview change with texgen re-sends
+ * the eye planes only.
  */
 static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const struct ody_hw *n,
 			bool full, bool mv, bool force)
 {
 	const struct ody_ge *ge = &n->ge;
+	const bool planes_only = !force && full && ody_ge_same_but_planes(&o->ge, ge);
 
+	if (planes_only)
+		full = false;
 	if (full)
 		ody_ge_put_prog(ody_put_cmd, octx, ge);
 	ody_cmd_space(octx, 1);
@@ -580,15 +629,45 @@ static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const 
 		ody_cmd_space(octx, 1);
 		ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
 	}
-	if (full)
-		ody_ge_put_params(ody_put_cmd, octx, n);
+	if (full && n->textured)
+		ody_ge_put_texmat(ody_put_cmd, octx, ge);
+	if (full || planes_only)
+		ody_ge_put_planes(ody_put_cmd, octx, ge);
+	if (full && (ge->lit || o->ge.lit || force))
+		ody_ge_put_lighting(ody_put_cmd, octx, ge, force ? ge->entry[0] : o->ge.entry[0]);
 	if (full || !ody_ge_basic_list(ge)) {
 		const bool overlay = ge->overlay && (force || octx->overlay_loaded != ge->overlay);
 
-		ody_ge_put_trailer(ody_put_cmd, octx, ge, force || o->ge.patch_fa, overlay, false);
+		ody_ge_put_trailer(ody_put_cmd, octx, ge, force ? -1 : o->ge.patch, overlay, false);
 		ody_ge_put_entries(ody_put_cmd, octx, ge);
 		if (ge->overlay)
 			octx->overlay_loaded = ge->overlay;
+	}
+}
+
+/*
+ * Material and colour material words, at their change as libGLcore writes
+ * them at glMaterial / glColorMaterial time (ge reference 5.4, 7): changed
+ * material packets with shininess and light-model vector, a SetProgram
+ * block of the current program after a shininess change; 0x35 mask and
+ * the current colour re-sent.
+ */
+static void ody_emit_materials(struct ody_context *octx, const struct ody_hw *o,
+			       const struct ody_hw *n, bool force)
+{
+	if (force || memcmp(n->mat.mat, o->mat.mat, sizeof(n->mat.mat)) ||
+	    memcmp(n->mat.shin, o->mat.shin, sizeof(n->mat.shin))) {
+		ody_put_materials(ody_put_cmd, octx, &n->mat, &o->mat, force);
+		if (!force && memcmp(n->mat.shin, o->mat.shin, sizeof(n->mat.shin)) &&
+		    o->ge.nprog) {
+			ody_ge_put_trailer(ody_put_cmd, octx, &o->ge, o->ge.patch, false, false);
+			ody_ge_put_entries(ody_put_cmd, octx, &o->ge);
+		}
+	}
+	if (force || n->mat.colormat != o->mat.colormat) {
+		ody_cmd_space(octx, 6);
+		ody_out(octx, ODY_GE_CTL(ODY_GE_OP_COLMAT, n->mat.colormat));
+		ody_out_pkt(octx, ODY_COLOR4F, n->mat.colour, 4);
 	}
 }
 
@@ -649,6 +728,7 @@ void ody_validate(struct gl_context *ctx)
 		       ody_ge_compute(ctx, n->textured, &n->ge);
 	if (!octx->hw_tcl)
 		ody_ge_basic(n->textured, &n->ge);
+	ody_ge_materials(ctx, &n->mat);
 	/* the kernel puts the window clip back before the next batch (2b.1) */
 	if (octx->clip_clobbered) {
 		ody_prim_end(octx);
@@ -667,6 +747,7 @@ void ody_validate(struct gl_context *ctx)
 	}
 
 	variant = force || o->textured != n->textured;
+	ody_emit_materials(octx, o, n, force);
 	ge_full = force || CHANGED(ge);
 	if (ge_full || CHANGED(comb) || CHANGED(v1df) || CHANGED(mv) || CHANGED(norm))
 		ody_emit_ge(octx, o, n, ge_full, force || CHANGED(mv) || CHANGED(norm), force);
@@ -784,12 +865,16 @@ void ody_serialize_restore(struct ody_context *octx)
 	RST(ODY_GE_SELECT(ODY_GE_SEL_COMB), ODY_GE_SELECT(ODY_GE_SEL_NORM), ODY_GE_MATRIX);
 	ody_rst_out(octx, s->norm, 16);
 	RST(ODY_GE_SELECT(ODY_GE_SEL_COMB));
-	if (ge == &s->ge)
-		ody_ge_put_params(ody_rst_out, octx, s);
+	if (s->textured)
+		ody_ge_put_texmat(ody_rst_out, octx, ge);
+	ody_ge_put_planes(ody_rst_out, octx, ge);
+	if (ge->lit)
+		ody_ge_put_lighting(ody_rst_out, octx, ge, ge->entry[0]);
+	ody_put_materials(ody_rst_out, octx, &s->mat, &s->mat, true);
 	ody_rst_out(octx, ge_units, ARRAY_SIZE(ge_units));
 	ody_ge_put_entries(ody_rst_out, octx, ge);
 	ody_rst_out(octx, ge_units_tail, ARRAY_SIZE(ge_units_tail));
-	RST(ODY_GE_CTL(ODY_GE_OP_COLMAT, ge->colormat));
+	RST(ODY_GE_CTL(ODY_GE_OP_COLMAT, s->mat.colormat));
 
 	ody_rst_out(octx, sync_long, ARRAY_SIZE(sync_long));
 	RST(ODY_PRE_BUFFER, ODY_R_BUFFER, s->buffer[0], s->buffer[1], s->buffer[2], s->buffer[3]);
@@ -845,7 +930,7 @@ void ody_serialize_restore(struct ody_context *octx)
 	ody_rst_out(octx, sync_after, ARRAY_SIZE(sync_after));
 	ody_rst_out(octx, attr_tail, ARRAY_SIZE(attr_tail));
 	/* another context may have changed stub 0xfa and the overlay area */
-	ody_ge_put_trailer(ody_rst_out, octx, ge, true, ge->overlay, true);
+	ody_ge_put_trailer(ody_rst_out, octx, ge, -1, ge->overlay, true);
 	ody_ge_put_entries(ody_rst_out, octx, ge);
 	RST(ODY_GE_CTL(ODY_GE_OP_33, ge->sel33[1]));
 	ody_ge_put_entries(ody_rst_out, octx, ge);
