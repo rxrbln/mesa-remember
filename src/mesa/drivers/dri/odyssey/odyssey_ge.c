@@ -419,11 +419,6 @@ void ody_ge_basic(bool textured, struct ody_ge *ge)
 	ody_ge_finish(ge, false);
 }
 
-static uint32_t ody_neg(float f)
-{
-	return ody_fui(-f);
-}
-
 static void ody_ge_colour(uint32_t w[4], const GLfloat *c)
 {
 	unsigned i;
@@ -432,40 +427,56 @@ static void ody_ge_colour(uint32_t w[4], const GLfloat *c)
 		w[i] = ody_fui(c[i]);
 }
 
+/* (float)(1 / sqrt((double)(z*z + (x*x + y*y)))) as libGLcore, 1 when not positive */
+static float ody_rlen3(const GLfloat *v, float fallback)
+{
+	const float sum = v[2] * v[2] + (v[0] * v[0] + v[1] * v[1]);
+
+	return sum > 0.0f ? (float)(1.0 / sqrt((double)sum)) : fallback;
+}
+
 /*
- * Light slot block (3D 10a, T): direction or position / w, the
- * directional half-vector term, directional flag, attenuation, negated
- * spot direction, -cos(cutoff), 0 - exponent, 2^22.
+ * Light slot block (3D 10a, T; libGLcore slot builder 0xd9d2fcc, S):
+ * directional: L / |L|, -h / |h| with h = L / |L| + (0, 0, 1), and
+ * (L . h) / (|L| |h|); positional: P / w, 0, 0.  Then the attenuation,
+ * -spot direction / |spot direction|, -cos(cutoff), the negated exponent
+ * (+0 for a cutoff of 180), 2^22.
  */
 static void ody_ge_slot(const struct gl_light_uniforms *lu, uint32_t w[16])
 {
-	GLfloat sd[3] = { lu->SpotDirection[0], lu->SpotDirection[1], lu->SpotDirection[2] };
+	const GLfloat *L = lu->EyePosition, *sd = lu->SpotDirection;
+	float r, rs;
 	unsigned i;
 
-	if (lu->EyePosition[3] == 0.0f) {
-		GLfloat d[3] = { lu->EyePosition[0], lu->EyePosition[1], lu->EyePosition[2] };
+	if (L[3] == 0.0f) {
+		float n[3], h[3], rh;
 
-		NORMALIZE_3FV(d);
-		for (i = 0; i < 3; i++) {
-			w[i] = ody_fui(d[i]);
-			w[3 + i] = ody_neg(d[i]);
-		}
-		w[6] = ody_fui(1.0f);
+		r = ody_rlen3(L, L[2] * L[2] + (L[0] * L[0] + L[1] * L[1]));
+		for (i = 0; i < 3; i++)
+			n[i] = L[i] * r;
+		h[0] = n[0];
+		h[1] = n[1];
+		h[2] = (float)((double)n[2] + 1.0);
+		rh = ody_rlen3(h, 1.0f);
+		for (i = 0; i < 3; i++)
+			w[3 + i] = ody_fui(h[i] * -rh);
+		w[6] = ody_fui((L[2] * h[2] + (n[0] * L[0] + n[1] * L[1])) * (rh * r) + 0.0f);
 	} else {
-		for (i = 0; i < 3; i++) {
-			w[i] = ody_fui(lu->EyePosition[i] / lu->EyePosition[3]);
+		r = (float)(1.0 / (double)L[3]);
+		for (i = 0; i < 3; i++)
 			w[3 + i] = 0;
-		}
 		w[6] = 0;
 	}
+	for (i = 0; i < 3; i++)
+		w[i] = ody_fui(L[i] * r);
 	w[7] = ody_fui(lu->ConstantAttenuation);
 	w[8] = ody_fui(lu->LinearAttenuation);
 	w[9] = ody_fui(lu->QuadraticAttenuation);
-	NORMALIZE_3FV(sd);
+	rs = ody_rlen3(sd, 1.0f);
 	for (i = 0; i < 3; i++)
-		w[10 + i] = ody_neg(sd[i]);
-	w[13] = ody_neg((float)cos((double)lu->SpotCutoff * M_PI / 180.0));
-	w[14] = ody_fui(0.0f - lu->SpotExponent);
+		w[10 + i] = ody_fui(-sd[i] * rs);
+	w[13] = ody_fui((float)-cos((double)lu->SpotCutoff * M_PI / 180.0));
+	w[14] = lu->SpotCutoff == 180.0f ? 0 : ody_fui(-lu->SpotExponent);
 	w[15] = 0x4a800000;
 }
 
@@ -565,6 +576,9 @@ static bool ody_ge_lighting(struct gl_context *ctx, struct ody_ge *ge)
 	}
 	if ((two && n > 1) || !n)
 		return false;
+	/* libGLcore's second slot-builder path (3.0 term, slot 8) is not decoded: two-sided only positional */
+	if (two && first->EyePosition[3] == 0.0f)
+		return false;
 	ge->prog[ge->nprog++] = lv ? 0x263 : 0x272;
 	ge->prog[ge->nprog++] = nrm ? 0x29c : 0x2b6;
 	ge->prog[ge->nprog++] = 0x2de;
@@ -581,6 +595,23 @@ static bool ody_ge_lighting(struct gl_context *ctx, struct ody_ge *ge)
 	ody_ge_entries(ge, ge->prog[0], 0x462, 0x462);
 	ody_ge_finish(ge, true);
 	return true;
+}
+
+/*
+ * The GE generates from object coordinates: an eye plane goes up times the
+ * current modelview, (m3 p3) + ((p0 m0 + p1 m1) + p2 m2) per column
+ * (libGLcore after __glOdyim_TexGeni, 0xd9e1448, S).
+ */
+static void ody_ge_eye_plane(struct gl_context *ctx, const GLfloat *p, uint32_t w[4])
+{
+	const GLfloat *m = ctx->ModelviewMatrixStack.Top->m;
+	unsigned j;
+
+	for (j = 0; j < 4; j++) {
+		const float a = p[0] * m[4 * j] + p[1] * m[4 * j + 1];
+
+		w[j] = ody_fui(m[4 * j + 3] * p[3] + (a + p[2] * m[4 * j + 2]));
+	}
 }
 
 /*
@@ -612,9 +643,10 @@ static bool ody_ge_texgen(struct gl_context *ctx, struct ody_ge *ge)
 			ge->prog[ge->nprog++] = 0x33;
 			ge->prog[ge->nprog++] = linear[c];
 			ge->texgen_mask = 1u << c;
-			ody_ge_colour(ge->texgen[c], g[c]->Mode == GL_EYE_LINEAR ?
-				      ctx->Texture.FixedFuncUnit[0].EyePlane[c] :
-				      ctx->Texture.FixedFuncUnit[0].ObjectPlane[c]);
+			if (g[c]->Mode == GL_EYE_LINEAR)
+				ody_ge_eye_plane(ctx, u->EyePlane[c], ge->texgen[c]);
+			else
+				ody_ge_colour(ge->texgen[c], u->ObjectPlane[c]);
 			break;
 		case GL_SPHERE_MAP:
 			if (c > 1)
@@ -676,15 +708,20 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 		static const uint16_t list[] = { 0xf3, 0x10c, 0x0, 0xc, 0x437, 0x203, 0x462 };
 		const unsigned n = util_bitcount(clip);
 
-		/* planes from 0 in consecutive slots, three in one pass (traced 1..3) */
-		if (textured || n > 3 || clip != (1u << n) - 1)
+		GLbitfield m = clip;
+
+		/*
+		 * enabled planes packed into consecutive slots, eye space, as
+		 * __glOdysseyValidateClipPlanes (S); three in one pass (traced 1..3)
+		 */
+		if (textured || n > 3)
 			return false;
 		ge->nprog = 0;
 		ody_ge_list(ge, list, ARRAY_SIZE(list));
 		ody_ge_entries(ge, 0xf3, 0x100, 0x10c);
 		ge->nclip = n;
-		for (i = 0; i < n; i++)
-			ody_ge_colour(ge->clip[i], ctx->Transform.EyeUserPlane[i]);
+		for (i = 0; m; i++)
+			ody_ge_colour(ge->clip[i], ctx->Transform.EyeUserPlane[u_bit_scan(&m)]);
 		ge->patch_fa = true;
 		ody_ge_finish(ge, true);
 		return true;
