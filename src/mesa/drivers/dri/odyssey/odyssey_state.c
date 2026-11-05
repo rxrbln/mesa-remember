@@ -445,17 +445,18 @@ static void ody_ge_put_planes(ody_put_fn put, struct ody_context *octx, const st
  * 32:18 light-model ambient, per slot the slot block and 29:19a with the
  * diffuse, specular, ambient colours (all 8 slots, disabled ones black, as
  * the first validation of a context), then 29:<first word of the previous
- * triple> 32:0 31:0.  Going unlit only the ambient part (lighting off).
+ * triple> 32:0 31:0.  Going unlit, or lighting on again with the slots on
+ * the board unchanged, only the ambient part (ge reference 9).
  */
 static void ody_ge_put_lighting(ody_put_fn put, struct ody_context *octx, const struct ody_ge *ge,
-				uint16_t prev29)
+				uint16_t prev29, bool lights)
 {
 	unsigned i, f;
 
 	ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ODY_GE_SEC_COLOURS));
 	ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COL, 0x18));
 	ody_put_pkt(put, octx, ODY_GE_COLOUR, ge->scene, 4);
-	for (i = 0; ge->lit && i < ODY_GE_LIGHTS; i++) {
+	for (i = 0; ge->lit && lights && i < ODY_GE_LIGHTS; i++) {
 		if (i < ge->nlights) {
 			ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_VEC, 16 * i));
 			ody_put_pkt(put, octx, ODY_GE_LIGHT, ge->slot[i], 16);
@@ -633,8 +634,20 @@ static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const 
 		ody_ge_put_texmat(ody_put_cmd, octx, ge);
 	if (full || planes_only)
 		ody_ge_put_planes(ody_put_cmd, octx, ge);
-	if (full && (ge->lit || o->ge.lit || force))
-		ody_ge_put_lighting(ody_put_cmd, octx, ge, force ? ge->entry[0] : o->ge.entry[0]);
+	if (full && (ge->lit || o->ge.lit || force)) {
+		const bool lights = ge->lit &&
+			(force || !octx->ge_lights_valid ||
+			 memcmp(octx->ge_slot, ge->slot, sizeof(ge->slot)) ||
+			 memcmp(octx->ge_lcol, ge->lcol, sizeof(ge->lcol)));
+
+		ody_ge_put_lighting(ody_put_cmd, octx, ge, force ? ge->entry[0] : o->ge.entry[0],
+				    lights);
+		if (lights) {
+			memcpy(octx->ge_slot, ge->slot, sizeof(ge->slot));
+			memcpy(octx->ge_lcol, ge->lcol, sizeof(ge->lcol));
+			octx->ge_lights_valid = true;
+		}
+	}
 	if (full || !ody_ge_basic_list(ge)) {
 		const bool overlay = ge->overlay && (force || octx->overlay_loaded != ge->overlay);
 
@@ -869,7 +882,7 @@ void ody_serialize_restore(struct ody_context *octx)
 		ody_ge_put_texmat(ody_rst_out, octx, ge);
 	ody_ge_put_planes(ody_rst_out, octx, ge);
 	if (ge->lit)
-		ody_ge_put_lighting(ody_rst_out, octx, ge, ge->entry[0]);
+		ody_ge_put_lighting(ody_rst_out, octx, ge, ge->entry[0], true);
 	ody_put_materials(ody_rst_out, octx, &s->mat, &s->mat, true);
 	ody_rst_out(octx, ge_units, ARRAY_SIZE(ge_units));
 	ody_ge_put_entries(ody_rst_out, octx, ge);

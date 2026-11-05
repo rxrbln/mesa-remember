@@ -186,6 +186,9 @@ struct ody_context {
 	struct ody_xform xf;
 	bool hw_tcl;			/* the state runs on the geometry engine */
 	uint8_t overlay_loaded;		/* ODY_GE_OV_* on the board */
+	/* light slots and colours on the board: re-sent only when they change (ge reference 9) */
+	uint32_t ge_slot[ODY_GE_LIGHTS][16], ge_lcol[ODY_GE_LIGHTS][3][4];
+	bool ge_lights_valid;
 	bool vtx_materials;		/* per-vertex materials in the vertex buffer */
 	bool no_tcl;			/* driconf odyssey_no_tcl */
 	bool tex_downscale;		/* driconf odyssey_tex_downscale */

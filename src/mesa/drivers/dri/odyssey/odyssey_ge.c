@@ -777,10 +777,13 @@ static bool ody_ge_texgen(struct gl_context *ctx, struct ody_ge *ge)
 }
 
 /*
- * Near/far planes of a depth range other than [0, 1] (depthrange*,
- * xform-viewport, T): eye-space (0, 0, s, s f) and (0, 0, -s, -s n) with
- * n, f the eye distances of the projection and s the sign of f - n, after
- * the user planes (depthrange-clip1).
+ * Near/far planes of a depth range other than [0, 1], after the user
+ * planes (depthrange-clip1, T): (0, 0, s, s f) and (0, 0, -s, -s n) with
+ * n, f the eye distances of the projection and s the sign of f - n.  The
+ * identity projection gives the traced (0, 0, -1, 1) / (0, 0, 1, 1)
+ * (depthrange, -clip1, -lit, xform-viewport); depthrange-frustum
+ * (Frustum 1..100) traces (0, 0, 1, 100) / (0, 0, -1, -1), which constant
+ * clip-space planes would not give.
  */
 static void ody_ge_depth_planes(struct gl_context *ctx, struct ody_ge *ge)
 {
