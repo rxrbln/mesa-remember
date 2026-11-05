@@ -30,7 +30,8 @@
  * Pipeline: the GE stage sends object coordinates when the GE covers the
  * state; otherwise tnl transforms and lights and the passthrough stage
  * sends eye coordinates with lit colours (GE modelview identity, lighting
- * and texgen off).  Feedback and selection run through swsetup/swrast.
+ * and texgen off).  Feedback, selection and rendering into user framebuffer
+ * objects (textures in host memory) run through swsetup/swrast.
  */
 
 #include "main/accum.h"
@@ -359,7 +360,8 @@ impact_run_hwtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    struct impact_vsrc s;
    bool texgen_normals;
 
-   if (ctx->RenderMode != GL_RENDER)
+   /* feedback, selection and user framebuffers: tnl + swrast */
+   if (ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer))
       return GL_TRUE;
    if (!impact_hw_tcl_possible(ctx) || material_per_vertex(VB)) {
       impact_set_tcl_mode(imp, IMPACT_TCL_SW);
@@ -397,7 +399,7 @@ impact_run_swtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
    struct impact_vsrc s;
 
-   if (ctx->RenderMode != GL_RENDER)
+   if (ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer))
       return GL_TRUE;
    if (!VB->Count || scissor_empty(ctx))
       return GL_FALSE;
@@ -441,7 +443,7 @@ static const struct tnl_pipeline_stage *impact_pipeline[] = {
    &_tnl_texgen_stage,
    &_tnl_texture_transform_stage,
    &impact_swtcl_stage,
-   &_tnl_render_stage,		/* feedback / selection by swrast */
+   &_tnl_render_stage,		/* feedback, selection, FBOs by swrast */
    NULL,
 };
 
@@ -484,7 +486,11 @@ impactClear(struct gl_context *ctx, GLbitfield mask)
       _mesa_clear_accum_buffer(ctx);
       mask &= ~BUFFER_BIT_ACCUM;
    }
-   if (!_mesa_is_winsys_fbo(fb) || scissor_empty(ctx))
+   if (!_mesa_is_winsys_fbo(fb)) {
+      _swrast_Clear(ctx, mask);
+      return;
+   }
+   if (scissor_empty(ctx))
       return;
 
    impact_validate_state(imp);

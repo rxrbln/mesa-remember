@@ -1014,9 +1014,19 @@ impactGenerateMipmap(struct gl_context *ctx, GLenum target,
    mark_dirty(ctx, tobj);
 }
 
+/* swrast rendered into the image: upload it again */
+static void
+impactFinishRenderTexture(struct gl_context *ctx, struct gl_renderbuffer *rb)
+{
+   _swrast_finish_render_texture(ctx, rb);
+   if (rb->TexImage)
+      mark_dirty(ctx, rb->TexImage->TexObject);
+}
+
 void
 impactInitTextureFuncs(struct dd_function_table *functions)
 {
+   functions->FinishRenderTexture = impactFinishRenderTexture;
    functions->ChooseTextureFormat = impactChooseTextureFormat;
    functions->NewTextureObject = impactNewTextureObject;
    functions->DeleteTexture = impactDeleteTexture;
