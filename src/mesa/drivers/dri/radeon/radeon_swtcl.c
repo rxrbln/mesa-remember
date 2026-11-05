@@ -2,6 +2,7 @@
 
 Copyright 2000, 2001 ATI Technologies Inc., Ontario, Canada, and
                      VA Linux Systems Inc., Fremont, California.
+Copyright 2026 René Rebe <rene@exactco.de>
 
 All Rights Reserved.
 
@@ -398,6 +399,25 @@ static void* radeon_alloc_verts( r100ContextPtr rmesa , GLuint nr, GLuint size )
 #define EMIT_VERTS( ctx, j, nr, buf ) \
   _tnl_emit_vertices_to_buffer(ctx, j, (j)+(nr), buf)
 
+/* indexed draws (glDrawElements, display lists): vertices built once by
+ * radeon_run_render, gathered by index instead of per triangle swtnl */
+static void *
+radeon_emit_elt_verts(struct gl_context *ctx, const GLuint *elts,
+                      GLuint start, GLuint count, void *buf)
+{
+   const GLuint vsz = TNL_CONTEXT(ctx)->clipspace.vertex_size;
+   GLubyte *dst = buf;
+   GLuint i;
+
+   for (i = 0; i < count; i++, dst += vsz)
+      memcpy(dst, _tnl_get_vertex(ctx, elts[start + i]), vsz);
+   return dst;
+}
+
+#define HAVE_ELT_GATHER 1
+#define EMIT_ELT_VERTS(ctx, elts, start, count, buf) \
+   radeon_emit_elt_verts(ctx, elts, start, count, buf)
+
 #define TAG(x) radeon_dma_##x
 #include "tnl_dd/t_dd_dmatmp.h"
 
@@ -425,6 +445,9 @@ static GLboolean radeon_run_render( struct gl_context *ctx,
       radeonValidateState( ctx );
 
    tnl->Driver.Render.Start( ctx );
+
+   if (VB->Elts)
+      _tnl_build_vertices(ctx, 0, VB->Count, ~0);
 
    for (i = 0 ; i < VB->PrimitiveCount ; i++)
    {
