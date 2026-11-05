@@ -194,7 +194,7 @@ enum impact_op {
    IMP_OP_READ_DA = 0xda,		/* GetPixelsDMA end, meaning open */
    IMP_OP_READ_DB = 0xdb,		/* GetPixelsDMA, meaning open */
    IMP_OP_POLY_OFFSET = 0xe7,
-   IMP_OP_POLY_OFFSET_FILL = 0xe8,
+   IMP_OP_POLY_OFFSET_ENABLE = 0xe8,	/* mask: FILL, LINE, POINT */
    IMP_OP_TEXMODE_SAVE = 0xe9,	/* __glMgrSaveTexmode */
    IMP_OP_DRAW_PIX_END = 0xea,
    IMP_OP_TEX_SLOT = 0xec,

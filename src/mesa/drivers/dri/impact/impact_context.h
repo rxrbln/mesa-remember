@@ -112,10 +112,9 @@ enum {
 enum {
    IMPACT_FALLBACK_TEXENV	= 1 << 0,	/* ADD, COMBINE beyond MODULATE */
    IMPACT_FALLBACK_MIRROR	= 1 << 1,	/* MIRRORED_REPEAT wrap */
-   IMPACT_FALLBACK_OFFSET	= 1 << 2,	/* POLYGON_OFFSET_LINE/POINT */
-   IMPACT_FALLBACK_FOGCOORD	= 1 << 3,	/* FOG_COORD_SRC = FOG_COORD */
-   IMPACT_FALLBACK_TEX3D	= 1 << 4,	/* 3D mipmaps, CLAMP_TO_EDGE on R, ... */
-   IMPACT_FALLBACK_NOTRAM	= 1 << 5,	/* texture not resident, no TRAM */
+   IMPACT_FALLBACK_FOGCOORD	= 1 << 2,	/* FOG_COORD_SRC = FOG_COORD */
+   IMPACT_FALLBACK_TEX3D	= 1 << 3,	/* 3D mipmaps, CLAMP_TO_EDGE on R, ... */
+   IMPACT_FALLBACK_NOTRAM	= 1 << 4,	/* texture not resident, no TRAM */
 };
 
 /* Fragment colour sent for TexEnv REPLACE (MODULATE word) */

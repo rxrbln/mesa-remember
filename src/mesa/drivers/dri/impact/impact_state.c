@@ -357,8 +357,8 @@ emit_texgen(struct impact_context *imp)
    imp->dirty |= IMPACT_ST_MATRIX;
 }
 
-/* PolygonMode 0xa808, cull, front face, offset 0xe70c f u c: c is a
- * constant of __glMgrim_PolygonOffset (lwc1 of a literal) [S], 1.1 traced [T]
+/* PolygonMode 0xa808, cull, front face, offset 0xe70c f u 1.1: the third
+ * float is the constant 0x3f8ccccd for every factor/units pair [T: po-*]
  */
 static void
 emit_polygon(struct impact_context *imp)
@@ -383,8 +383,9 @@ emit_polygon(struct impact_context *imp)
    impact_op1(cb, IMP_OP_FRONT_FACE, ctx->Polygon.FrontFace);
    impact_op0(cb, ctx->Polygon.CullFlag ? IMP_OP_CULL_ON : IMP_OP_CULL_OFF);
    impact_opv(cb, IMP_OP_POLY_OFFSET, 3, offset);
-   impact_op1(cb, IMP_OP_POLY_OFFSET_FILL, ctx->Polygon.OffsetFill);
-   /* POLYGON_OFFSET_LINE/POINT: no traced enable token, not sent */
+   /* enable mask 0xe804: bit 0 FILL, 1 LINE, 2 POINT [T: po-*] */
+   impact_op1(cb, IMP_OP_POLY_OFFSET_ENABLE, ctx->Polygon.OffsetFill |
+              ctx->Polygon.OffsetLine << 1 | ctx->Polygon.OffsetPoint << 2);
 }
 
 /* Polygon stipple: rows MSB first as the client bytes, enable resends [T] */
@@ -582,8 +583,7 @@ impact_hw_tcl_possible(struct gl_context *ctx)
 }
 
 static const char *const fallback_names[] = {
-   "texture env", "MIRRORED_REPEAT", "POLYGON_OFFSET_LINE/POINT",
-   "fog coordinate", "3D texture outside the board rules", "texture not in texture memory",
+   "texture env", "MIRRORED_REPEAT", "fog coordinate", "3D texture outside the board rules", "texture not in texture memory",
 };
 
 /* GL state without a board path: swrast draws into the DMA-mapped window
@@ -593,13 +593,9 @@ bool
 impact_check_fallback(struct impact_context *imp)
 {
    struct gl_context *ctx = &imp->glCtx;
-   const struct gl_polygon_attrib *p = &ctx->Polygon;
    GLbitfield fb = impact_tex_fallback(ctx);
    unsigned i;
 
-   if ((p->OffsetLine && (p->FrontMode == GL_LINE || p->BackMode == GL_LINE)) ||
-       (p->OffsetPoint && (p->FrontMode == GL_POINT || p->BackMode == GL_POINT)))
-      fb |= IMPACT_FALLBACK_OFFSET;
    if (ctx->Fog.Enabled && ctx->Fog.FogCoordinateSource == GL_FOG_COORDINATE)
       fb |= IMPACT_FALLBACK_FOGCOORD;
 

@@ -63,8 +63,18 @@ struct impact_attr {
    unsigned size;
 };
 
+/* Material attribute changing per vertex: 0x1118 before the vertex */
+struct impact_vmat {
+   struct impact_attr attr;
+   uint32_t face, pname;
+   unsigned n;
+   GLfloat last[4];
+};
+
 struct impact_vsrc {
    struct impact_attr pos, color, spec, normal, tex;
+   struct impact_vmat mat[MAT_ATTRIB_MAX];
+   unsigned nmat;
    bool use_color, use_spec, use_normal, use_tex;
    enum impact_replace replace;
    bool eye;		/* positions multiplied by the modelview here */
@@ -204,9 +214,38 @@ emit_pos(struct impact_cmdbuf *cb, const struct impact_vsrc *s, GLuint i)
    }
 }
 
-static inline void
-emit_vertex(struct impact_cmdbuf *cb, const struct impact_vsrc *s, GLuint i)
+/* glMaterial between Begin and End: 0x1118 {face, pname, v0..v3} in the
+ * vertex stream without closing the primitive [T: mat-in-begin-*], sent
+ * when the value changes
+ */
+static void
+emit_vmat(struct impact_cmdbuf *cb, struct impact_vsrc *s, GLuint i)
 {
+   unsigned k;
+
+   for (k = 0; k < s->nmat; k++) {
+      struct impact_vmat *m = &s->mat[k];
+      const GLfloat *v = attr_at(&m->attr, i);
+      uint32_t *p;
+      unsigned c;
+
+      if (!memcmp(m->last, v, m->n * sizeof(GLfloat)))
+         continue;
+      memcpy(m->last, v, m->n * sizeof(GLfloat));
+      p = impact_cmd_space(cb, 7);
+      p[0] = IMP_HDR(IMP_OP_MATERIAL, 24);
+      p[1] = m->face;
+      p[2] = m->pname;
+      for (c = 0; c < 4; c++)
+         p[3 + c] = c < m->n ? impact_fui(v[c]) : 0;
+   }
+}
+
+static inline void
+emit_vertex(struct impact_cmdbuf *cb, struct impact_vsrc *s, GLuint i)
+{
+   if (s->nmat)
+      emit_vmat(cb, s, i);
    if (s->use_color && (s->color.stride || s->use_spec))
       emit_color(cb, s, i);
    if (s->use_normal && s->normal.stride)
@@ -224,7 +263,7 @@ vidx(const struct vertex_buffer *VB, GLuint j)
 
 static void
 emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
-           const struct impact_vsrc *s)
+           struct impact_vsrc *s)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
    GLuint i, j;
@@ -268,16 +307,33 @@ emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
    }
 }
 
-/* Material inside Begin/End: no traced GE sequence, tnl lights it */
-static bool
-material_per_vertex(const struct vertex_buffer *VB)
+/* Per-vertex materials for the GE: front/back AMBIENT, DIFFUSE, SPECULAR,
+ * EMISSION, SHININESS (the current values were sent with the material
+ * state, so the first vertex sends only what differs)
+ */
+static void
+setup_vmat(struct gl_context *ctx, const struct vertex_buffer *VB,
+           struct impact_vsrc *s)
 {
-   unsigned i;
+   static const GLenum pname[] = {
+      GL_AMBIENT, GL_DIFFUSE, GL_SPECULAR, GL_EMISSION, GL_SHININESS
+   };
+   unsigned a;
 
-   for (i = _TNL_FIRST_MAT; i <= _TNL_LAST_MAT; i++)
-      if (VB->AttribPtr[i] && VB->AttribPtr[i]->stride)
-         return true;
-   return false;
+   s->nmat = 0;
+   for (a = 0; a < MAT_ATTRIB_FRONT_INDEXES; a++) {
+      const GLvector4f *v = VB->AttribPtr[_TNL_FIRST_MAT + a];
+      struct impact_vmat *m;
+
+      if (!v || !v->stride)
+         continue;
+      m = &s->mat[s->nmat++];
+      attr_from(&m->attr, v);
+      m->face = (a & 1) ? GL_BACK : GL_FRONT;
+      m->pname = pname[a / 2];
+      m->n = pname[a / 2] == GL_SHININESS ? 1 : 4;
+      memcpy(m->last, ctx->Light.Material.Attrib[a], sizeof(m->last));
+   }
 }
 
 static bool
@@ -364,7 +420,7 @@ impact_run_hwtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    if (ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
        impact_check_fallback(imp))
       return GL_TRUE;
-   if (!impact_hw_tcl_possible(ctx) || material_per_vertex(VB)) {
+   if (!impact_hw_tcl_possible(ctx)) {
       impact_set_tcl_mode(imp, IMPACT_TCL_SW);
       return GL_TRUE;
    }
@@ -388,6 +444,8 @@ impact_run_hwtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    s.use_tex = impact_texture_enabled(ctx);
    s.nscale = s.use_normal ? rescale_factor(ctx) : 1.0f;
    s.tex_size = tex_coord_size(ctx);
+   if (ctx->Light.Enabled && !imp->tex_replace_white)
+      setup_vmat(ctx, VB, &s);
 
    emit_prims(imp, VB, &s);
    return GL_FALSE;
