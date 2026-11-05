@@ -114,7 +114,7 @@ enum {
    IMPACT_FALLBACK_MIRROR	= 1 << 1,	/* MIRRORED_REPEAT wrap */
    IMPACT_FALLBACK_OFFSET	= 1 << 2,	/* POLYGON_OFFSET_LINE/POINT */
    IMPACT_FALLBACK_FOGCOORD	= 1 << 3,	/* FOG_COORD_SRC = FOG_COORD */
-   IMPACT_FALLBACK_TEX3D	= 1 << 4,	/* untraced 3D texture shape */
+   IMPACT_FALLBACK_TEX3D	= 1 << 4,	/* 3D mipmaps, CLAMP_TO_EDGE on R, ... */
    IMPACT_FALLBACK_NOTRAM	= 1 << 5,	/* texture not resident, no TRAM */
 };
 
@@ -196,8 +196,6 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_NO_TEX3D	0x20
 #define IMPACT_DEBUG_NO_BORDER	0x40
 #define IMPACT_DEBUG_WHITE_REPLACE 0x80
-/* hardware 3D textures beyond the traced shape [I] */
-#define IMPACT_DEBUG_TEX3D_ANY	0x100
 /* send every pixel-path block, no cache */
 #define IMPACT_DEBUG_NO_PP_CACHE	0x200
 

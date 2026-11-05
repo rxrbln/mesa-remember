@@ -297,52 +297,49 @@ assign_slots(struct impact_screen *screen, struct impact_texobj *t,
    return true;
 }
 
-/* 3D texture words: 0x181 2D dims with log2w + 1 and log2d << 19, 0x1a2
- * likewise, 0x18a constant, 0xe3d word 5 in 4096-texel units; traced for
- * 16x16x16 only (teximage3d-16: 0x204445, 0x450, 0x0c001110, 1) [I rule]
+/* 3D texture words [T: t3-size-* 2x1x1 .. 64x64x4]: 0x18a bits 13:10 log2
+ * depth, 9:6 log2 height, 5:2 log2 width, 29:24 by depth (meaning open);
+ * 0x181 2D dims with log2 width + 1 in the low nibble and log2 depth at
+ * 22:19, 0x1a2 likewise; 0xe3d word 5 = units of a slice pair, at least 1
+ * (2D rule on the 2W x H pair [I: fits the 7 sizes])
  */
 struct impact_tex3d {
    uint32_t r181, r1a2, r18a, w5;
 };
 
 static void
-tex3d_words(unsigned W, unsigned H, unsigned D, struct impact_tex3d *w)
+tex3d_words(const struct impact_tex_class *cls, unsigned W, unsigned H,
+            unsigned D, struct impact_tex3d *w)
 {
+   static const uint8_t r18a_depth[5] = { 0x3c, 0, 0xd, 8, 0xc };
    const unsigned lw = util_logbase2(W), lh = util_logbase2(H);
    const unsigned ld = util_logbase2(D);
 
    w->r181 = (lh << 12) | (lw << 8) | (lh << 4) | (lw + 1) | (ld << 19);
    w->r1a2 = (lh << 8) | ((lw + 1) << 4);
-   w->r18a = 0x0c001110;
-   w->w5 = MAX2(W * H * D / 4096, 1);
+   w->r18a = ((uint32_t) r18a_depth[MIN2(ld, 4)] << 24) | (ld << 10) |
+             (lh << 6) | (lw << 2);
+   w->w5 = MAX2(level_w5(cls, 2 * W, H), 1);
 }
 
-static bool
-tex3d_traced(const struct gl_texture_image *img)
-{
-   return img->Width == 16 && img->Height == 16 && img->Depth == 16 &&
-          img->_BaseFormat == GL_RGBA &&
-          tex_class(img->_BaseFormat, img->InternalFormat) == &class_rgba;
-}
-
-/* One level in whole 8 KiB pages; slot word with bit 8, word 4 the slot
- * (teximage3d-16: 0x100, 0) [I]
+/* Slices are allocated in pairs: w5 units per pair; slot word with bit 8,
+ * word 4 the start unit (depth 1, sent as a 2D level: the unit before)
+ * [T: t3-size-*, t3-fmt-*]
  */
 static bool
 assign_slots_3d(struct impact_screen *screen, struct impact_texobj *t,
                 unsigned W, unsigned H, unsigned D)
 {
-   const uint64_t bytes = (uint64_t) W * H * D * 4;
    struct impact_tex3d w;
    unsigned cur;
 
-   if (!tram_alloc(screen, t, DIV_ROUND_UP(bytes, IMPACT_TRAM_PAGE)))
+   tex3d_words(t->cls, W, H, D, &w);
+   if (!tram_alloc(screen, t, w.w5 * MAX2(D / 2, 1)))
       return false;
-   tex3d_words(W, H, D, &w);
    cur = t->offset / IMPACT_TRAM_PAGE;
    t->nlevels = 1;
    t->level[0].slot = cur | 0x100;
-   t->level[0].w4 = cur;
+   t->level[0].w4 = D > 1 ? cur : cur - 1;
    t->level[0].w5 = w.w5;
    return true;
 }
@@ -554,7 +551,7 @@ ilog2(unsigned v)
 static void
 upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
              const struct impact_host_fmt *f, int sel, unsigned W,
-             unsigned H, unsigned x0, unsigned tw)
+             unsigned H, unsigned D, unsigned x0, unsigned tw)
 {
    const unsigned rowbytes = tw * f->cpp;
    const bool dma_coalesce = tw == W && !(rowbytes % 8);
@@ -590,11 +587,12 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
    }
    impact_gemem(&imp->cmd, false, 0xe34, e34, 5, NULL, 0);
    impact_gemem(&imp->cmd, false, 0xe43, e43, 6, NULL, 0);
-   impact_emit_xfer(imp, wpl, lines, 1, 0x511a, true);
+   /* 3D: one DMA of the volume, lines per slice, word 5 = depth [T] */
+   impact_emit_xfer(imp, wpl, lines, D, 0x511a, true);
    if (dma_coalesce)
-      impact_emit_dma_write(imp, sel, H * rowbytes, 0, 1, H * rowbytes);
+      impact_emit_dma_write(imp, sel, H * D * rowbytes, 0, 1, H * D * rowbytes);
    else
-      impact_emit_dma_write(imp, sel, W * f->cpp, x0 * f->cpp, H, rowbytes);
+      impact_emit_dma_write(imp, sel, W * f->cpp, x0 * f->cpp, H * D, rowbytes);
    impact_reglist_b(&imp->cmd, r156, 1);
 }
 
@@ -618,8 +616,8 @@ env_bits(GLenum mode)
 static void
 emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
                   const struct impact_host_fmt *f, int sel, unsigned W,
-                  unsigned H, unsigned hwlevel, unsigned last, unsigned lastw,
-                  unsigned lasth, bool mip, uint32_t env)
+                  unsigned H, unsigned hwlevel, uint32_t r1a2, bool mip,
+                  uint32_t env)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
    const uint32_t pre[3][3] = {
@@ -638,8 +636,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    impact_reglist(cb, pre, 3);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
    impact_reg1(cb, 0x1a1, t->cls->r1a1 | (mip ? 0xe00 : 0), 0x30a);
-   impact_reg1(cb, 0x1a2, (ilog2(lasth) << 8) | (ilog2(lastw) << 4) | last,
-               0x30c);
+   impact_reg1(cb, 0x1a2, r1a2, 0x30c);
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
    impact_gemem(cb, false, 0xe3d, e3d, 6, NULL, 0);
    impact_op0(cb, IMP_OP_TEXLOAD_BEGIN);
@@ -652,61 +649,54 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    /* strips of 64 texels for wide levels [T: 128, 256] */
    tw = W > 64 ? 64 : W;
    for (x = 0; x < W; x += tw)
-      upload_strip(imp, t->cls, f, sel, W, H, x, tw);
+      upload_strip(imp, t->cls, f, sel, W, H, 1, x, tw);
 
    impact_op0(cb, IMP_OP_TEXLOAD_END);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
    impact_reg1(cb, 0x181, 0, 0x2f0);
 }
 
-/* TexImage3DEXT of the vendor client: 2D setup, the volume in one DMA row,
- * 0x8d20 word 5 = depth and mode bit 8, no 0x9b/0x9c brackets (teximage3d-16)
- * [T]; the 0x111 written first is the traced 0x40400
+/* TexImage3DEXT of the vendor client: 2D setup with the 3D 0x1a2, chain
+ * and 0xe3d without the 0x9b/0x9c brackets, the volume in one DMA (0x8d20
+ * word 5 = depth); the 0x111 written first is 0x40400 in all but the
+ * 2x2x2 case (stale register value [T]).  Depth 1 goes up as a 2D level
+ * (t3-size-2x1x1) [T]
  */
 static void
 emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
-               int sel, unsigned W, unsigned H, unsigned D)
+               const struct impact_host_fmt *f, int sel, unsigned W,
+               unsigned H, unsigned D)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
    static const uint32_t pre[3][3] = {
       { 0x1a0, 0, 0x308 }, { 0x18b, 0, 0x302 }, { 0x111, 0x40400, 0x284 }
    };
-   static const uint32_t chain[8] = {
-      0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x352d, 0xdf3
-   };
    static const uint32_t e31e[1] = { 0x152 };
    static const uint32_t save_rss[5] = { 0xffffffff, 0x01400000, 0, 0, 3 };
-   static const uint32_t e43[6] = { 0, 0, 0, 0, 1, 0 };
-   static const uint32_t r156[1][2] = { { 0x156, 0xffffffff } };
    const uint32_t e3d[6] = {
       W, 0, 0, t->level[0].slot, t->level[0].w4, t->level[0].w5
    };
-   const uint32_t e34[5] = { 0, 0, W, H, (H << 16) | W };
-   const unsigned wpl = MIN2(W * H, 64), lines = W * H / wpl;
-   const unsigned bytes = wpl * 4;
-   const uint32_t r159[1][2] = {
-      { 0x159, ((bytes % 8) ? 0x00c10000 : 0x00c00000) | t->cls->r159 }
-   };
-   const uint32_t total = W * H * D * 4;
    struct impact_tex3d w;
 
-   tex3d_words(W, H, D, &w);
+   tex3d_words(t->cls, W, H, D, &w);
+   if (D == 1) {
+      emit_level_upload(imp, t, f, sel, W, H, 0, w.r1a2, false,
+                        env_bits(impact_env_mode(&imp->glCtx)));
+      return;
+   }
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
    impact_reg1(cb, 0x1a1, t->cls->r1a1, 0x30a);
    impact_reg1(cb, 0x1a2, w.r1a2, 0x30c);
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
-   impact_emit_chain(imp, chain, 8);
+   if (f == &host_rgba)
+      impact_emit_chain(imp, chain_rgba, 8);
+   else
+      impact_emit_chain(imp, chain_expand, 12);
    impact_gemem(cb, false, 0xe3d, e3d, 6, NULL, 0);
    impact_gemem(cb, false, 0x31e, e31e, 1, NULL, 0);
-   impact_emit_rgba_ub_path(imp, wpl, MAX2(wpl / W, 1));
-   impact_reglist_b(cb, r159, 1);
-   impact_gemem(cb, false, 0xe34, e34, 5, NULL, 0);
-   impact_gemem(cb, false, 0xe43, e43, 6, NULL, 0);
-   impact_emit_xfer(imp, wpl, lines, D, 0x511a, true);
-   impact_emit_dma_write(imp, sel, total, 0, 1, total);
-   impact_reglist_b(cb, r156, 1);
+   upload_strip(imp, t->cls, f, sel, W, H, D, 0, W);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
 }
 
@@ -770,12 +760,14 @@ upload_3d(struct impact_context *imp, struct impact_texobj *t,
    unsigned z;
    int sel;
 
-   bo = impact_staging_get(imp, (uint64_t) W * H * D * 4);
+   const struct impact_host_fmt *f = upload_fmt(img);
+
+   bo = impact_staging_get(imp, (uint64_t) W * H * D * f->cpp);
    if (!bo)
       return false;
    for (z = 0; z < D; z++) {
-      if (!copy_slice(ctx, img, z, &host_rgba,
-                      (GLubyte *) bo->map + (size_t) z * W * H * 4)) {
+      if (!copy_slice(ctx, img, z, f,
+                      (GLubyte *) bo->map + (size_t) z * W * H * f->cpp)) {
          impact_staging_put(imp, bo);
          return false;
       }
@@ -783,7 +775,7 @@ upload_3d(struct impact_context *imp, struct impact_texobj *t,
 
    sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_READ);
    if (sel >= 0)
-      emit_upload_3d(imp, t, sel, W, H, D);
+      emit_upload_3d(imp, t, f, sel, W, H, D);
    impact_staging_put(imp, bo);
    return sel >= 0;
 }
@@ -809,21 +801,34 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
 
    sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_READ);
    if (sel >= 0)
-      emit_level_upload(imp, t, f, sel, W, H, hwlevel, last, lastw, lasth,
-                        mip, env_bits(impact_env_mode(ctx)));
+      emit_level_upload(imp, t, f, sel, W, H, hwlevel,
+                        (ilog2(lasth) << 8) | (ilog2(lastw) << 4) | last, mip,
+                        env_bits(impact_env_mode(ctx)));
    impact_staging_put(imp, bo);
    return sel >= 0;
 }
 
-/* 3D textures on the board: the traced shape, others with tex3dany */
+static bool is_mipmap_filter(GLenum f);
+
+/* 3D textures on the board as the vendor takes them: one level, width
+ * >= 2, power-of-two sides, depth <= 16 (0x18a table), MIN NEAREST or
+ * LINEAR, WRAP_R REPEAT/CLAMP/CLAMP_TO_BORDER [T: t3-*]; mipmap filters
+ * and CLAMP_TO_EDGE on R (vendor: INVALID_ENUM) and the rest draw in swrast
+ */
 static bool
-tex3d_hw(const struct gl_texture_object *t)
+tex3d_hw(struct gl_context *ctx, const struct gl_texture_object *t)
 {
    const struct gl_texture_image *img = t->Image[0][t->Attrib.BaseLevel];
+   const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, 0);
 
    if ((IMPACT_DEBUG & IMPACT_DEBUG_NO_TEX3D) || !img)
       return false;
-   return tex3d_traced(img) || (IMPACT_DEBUG & IMPACT_DEBUG_TEX3D_ANY);
+   return img->Width >= 2 && img->Depth <= 16 &&
+          util_is_power_of_two_nonzero(img->Width) &&
+          util_is_power_of_two_nonzero(img->Height) &&
+          util_is_power_of_two_nonzero(img->Depth) &&
+          !is_mipmap_filter(samp->Attrib.MinFilter) &&
+          samp->Attrib.WrapR != GL_CLAMP_TO_EDGE;
 }
 
 static bool
@@ -899,7 +904,7 @@ impact_tex_fallback(struct gl_context *ctx)
 
    if (!(ctx->Texture._EnabledCoordUnits & 1) || !t)
       return 0;
-   if (t->Target == GL_TEXTURE_3D && !tex3d_hw(t))
+   if (t->Target == GL_TEXTURE_3D && !tex3d_hw(ctx, t))
       fb |= IMPACT_FALLBACK_TEX3D;
    else if (impact_texture_enabled(ctx) &&
             !tex_make_resident(IMPACT_CONTEXT(ctx),
@@ -922,7 +927,7 @@ impact_texture_enabled(struct gl_context *ctx)
    if (!(ctx->Texture._EnabledCoordUnits & 1) || !t)
       return false;
    if (t->Target == GL_TEXTURE_3D)
-      return tex3d_hw(t);
+      return tex3d_hw(ctx, t);
    return t->Target == GL_TEXTURE_2D || t->Target == GL_TEXTURE_1D;
 }
 
@@ -997,8 +1002,8 @@ border_word(const struct gl_sampler_object *samp, unsigned c)
    return impact_color12(bc[c + 1]) << 12 | impact_color12(bc[c]);
 }
 
-/* Draw setup of a 3D texture (teximage3d-16) [T]: one level, the MIN
- * filter's base-level part as the vendor client sends it, 0x180 bit 23
+/* Draw setup of a 3D texture [T: t3-*]: 0x18a, 0x180 with bit 23, MIN
+ * LINEAR bits 8 and 6, WRAP_R CLAMP bits 13 + 14, CLAMP_TO_BORDER 13
  */
 static void
 emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
@@ -1011,16 +1016,24 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
    const GLenum min = samp->Attrib.MinFilter;
    const unsigned W = img->Width, H = img->Height, D = img->Depth;
    struct impact_tex3d w;
+   uint32_t wrap_r = 0;
 
-   tex3d_words(W, H, D, &w);
+   switch (samp->Attrib.WrapR) {
+   case GL_CLAMP_TO_BORDER:
+      wrap_r = (IMPACT_DEBUG & IMPACT_DEBUG_NO_BORDER) ? 0x6000 : 0x2000;
+      break;
+   case GL_CLAMP:
+      wrap_r = 0x6000;
+      break;
+   }
+   tex3d_words(t->cls, W, H, D, &w);
    imp->tex_on = true;
    {
-      const GLenum min0 = min == GL_LINEAR || min == GL_LINEAR_MIPMAP_NEAREST ||
-                          min == GL_LINEAR_MIPMAP_LINEAR ? GL_LINEAR : GL_NEAREST;
       const uint32_t setup[2][3] = {
          { 0x18a, w.r18a, 0x300 },
-         { 0x180, 0x800000 | t->cls->r180 |
-                  impact_tex_filter_word(min0, samp->Attrib.MagFilter,
+         { 0x180, 0x800000 | t->cls->r180 | wrap_r |
+                  (min == GL_LINEAR ? 0x40 : 0) |
+                  impact_tex_filter_word(min, samp->Attrib.MagFilter,
                                          samp->Attrib.WrapS, samp->Attrib.WrapT),
            0x2ee },
       };

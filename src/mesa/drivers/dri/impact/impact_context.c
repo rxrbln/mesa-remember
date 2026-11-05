@@ -309,10 +309,9 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
    ctx->Const.MaxTextureCoordUnits = 1;
    ctx->Const.MaxCombinedTextureImageUnits = 1;
    ctx->Const.MaxTextureSize = 1 << (levels - 1);
-   /* 3D textures: 16 traced (teximage3d-16), 32 with tex3dany [I] */
+   /* 3D textures up to 64 (t3-size-64x64x4); depth above 16 in swrast */
    ctx->Const.Max3DTextureLevels =
-      (IMPACT_DEBUG & IMPACT_DEBUG_NO_TEX3D) ? 1 :
-      (IMPACT_DEBUG & IMPACT_DEBUG_TEX3D_ANY) ? 6 : 5;
+      (IMPACT_DEBUG & IMPACT_DEBUG_NO_TEX3D) ? 1 : 7;
    ctx->Const.MaxCubeTextureLevels = 1;
    ctx->Const.StripTextureBorder = GL_TRUE;
    ctx->Const.MaxLights = 8;
