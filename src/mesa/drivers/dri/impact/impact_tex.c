@@ -988,13 +988,6 @@ impact_color12(float c)
 }
 
 static uint32_t
-rotr16(uint32_t v, unsigned n)
-{
-   v &= 0xffff;
-   return ((v >> n) | (v << (16 - n))) & 0xffff;
-}
-
-static uint32_t
 border_word(const struct gl_sampler_object *samp, unsigned c)
 {
    const float *bc = samp->Attrib.state.border_color.f;
@@ -1044,7 +1037,7 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
       const uint32_t dims[3][3] = {
          { 0x181, w.r181, 0x2f0 },
          { 0x183, 1, 0x2f4 },
-         { 0x18c, (rotr16(W, 3) << 16) | H, 0x304 },
+         { 0x18c, (W << 13) | H, 0x304 },
       };
 
       impact_reglist(cb, setup, 2);
@@ -1192,8 +1185,8 @@ impact_emit_texture_state(struct impact_context *imp)
          { 0x181, (ilog2(h[0]) << 12) | (ilog2(w[0]) << 8) |
                   (ilog2(h[0]) << 4) | ilog2(w[0]), 0x2f0 },
          { 0x183, MAX2(nlevels - 1, 1), 0x2f4 },
-         /* width rotated right by 3 in 16 bits [I: fits 13 sizes] */
-         { 0x18c, (rotr16(w[0], 3) << 16) | h[0], 0x304 },
+         /* width at bit 13 [T: t-size-*, t-host-1x16 0x2010, t3 4x8 0x8008] */
+         { 0x18c, (w[0] << 13) | h[0], 0x304 },
       };
 
       impact_reg1(cb, 0x180, t->cls->r180 |
