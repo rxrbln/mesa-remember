@@ -115,6 +115,7 @@ enum {
    IMPACT_FALLBACK_OFFSET	= 1 << 2,	/* POLYGON_OFFSET_LINE/POINT */
    IMPACT_FALLBACK_FOGCOORD	= 1 << 3,	/* FOG_COORD_SRC = FOG_COORD */
    IMPACT_FALLBACK_TEX3D	= 1 << 4,	/* untraced 3D texture shape */
+   IMPACT_FALLBACK_NOTRAM	= 1 << 5,	/* texture not resident, no TRAM */
 };
 
 /* Fragment colour sent for TexEnv REPLACE (MODULATE word) */

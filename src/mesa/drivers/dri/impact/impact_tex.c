@@ -739,6 +739,9 @@ mirrored(GLenum wrap)
    return wrap == GL_MIRRORED_REPEAT;
 }
 
+static bool tex_make_resident(struct impact_context *imp,
+                              struct gl_texture_object *tobj);
+
 /* Texture state without a board path: the draw goes to swrast */
 GLbitfield
 impact_tex_fallback(struct gl_context *ctx)
@@ -751,6 +754,10 @@ impact_tex_fallback(struct gl_context *ctx)
       return 0;
    if (t->Target == GL_TEXTURE_3D && !tex3d_hw(t))
       fb |= IMPACT_FALLBACK_TEX3D;
+   else if (impact_texture_enabled(ctx) &&
+            !tex_make_resident(IMPACT_CONTEXT(ctx),
+                               (struct gl_texture_object *) t))
+      fb |= IMPACT_FALLBACK_NOTRAM;
    if (impact_env_mode(ctx) == GL_NONE)
       fb |= IMPACT_FALLBACK_TEXENV;
    samp = _mesa_get_samplerobj(ctx, 0);
@@ -865,19 +872,6 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
    const unsigned W = img->Width, H = img->Height, D = img->Depth;
    struct impact_tex3d w;
 
-   t->last_use = ++imp->screen->tram.clock;
-   if (t->base.dirty || !t->resident) {
-      t->cls = tex_class(img->_BaseFormat, img->InternalFormat);
-      tram_release(imp->screen, t);
-      if (!assign_slots_3d(imp->screen, t, W, H, D)) {
-         fprintf(stderr, "impact: 3D texture of %ux%ux%u exceeds texture memory\n",
-                 W, H, D);
-         return;
-      }
-      upload_3d(imp, t, img);
-      t->base.dirty = false;
-   }
-
    tex3d_words(W, H, D, &w);
    imp->tex_on = true;
    {
@@ -916,6 +910,79 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
    }
 }
 
+/* Levels the draw samples from the base level on, with their sizes */
+static unsigned
+tex_levels(const struct gl_texture_object *tobj,
+           const struct gl_sampler_object *samp, unsigned *w, unsigned *h)
+{
+   const unsigned base = tobj->Attrib.BaseLevel;
+   unsigned nlevels, l;
+
+   nlevels = is_mipmap_filter(samp->Attrib.MinFilter) ?
+             tobj->_MaxLevel - base + 1 : 1;
+   nlevels = MIN2(nlevels, MAX_TEXTURE_LEVELS - base);
+   for (l = 0; l < nlevels; l++) {
+      const struct gl_texture_image *img = tobj->Image[0][base + l];
+      w[l] = img ? img->Width : 1;
+      h[l] = img ? img->Height : 1;
+   }
+   return nlevels;
+}
+
+/* Texture memory for the bound texture and its upload when changed; false
+ * without texture memory or when it cannot be made resident: that draw
+ * goes to swrast instead of going out untextured
+ */
+static bool
+tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   struct impact_texobj *t = (struct impact_texobj *) tobj;
+   const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, 0);
+   const unsigned base = tobj->Attrib.BaseLevel;
+   struct gl_texture_image *img0 = tobj->Image[0][base];
+   unsigned w[MAX_TEXTURE_LEVELS], h[MAX_TEXTURE_LEVELS];
+   unsigned nlevels, l;
+
+   if (!imp->screen->tex_mem || !img0)
+      return false;
+   t->last_use = ++imp->screen->tram.clock;
+
+   if (tobj->Target == GL_TEXTURE_3D) {
+      if (!t->base.dirty && t->resident)
+         return true;
+      t->cls = tex_class(img0->_BaseFormat, img0->InternalFormat);
+      tram_release(imp->screen, t);
+      if (!assign_slots_3d(imp->screen, t, img0->Width, img0->Height,
+                           img0->Depth) || !upload_3d(imp, t, img0)) {
+         tram_release(imp->screen, t);
+         return false;
+      }
+   } else {
+      const bool mip = is_mipmap_filter(samp->Attrib.MinFilter);
+
+      nlevels = tex_levels(tobj, samp, w, h);
+      if (!t->base.dirty && t->resident && t->nlevels == nlevels)
+         return true;
+      t->cls = tex_class(img0->_BaseFormat, img0->InternalFormat);
+      tram_release(imp->screen, t);
+      if (!assign_slots(imp->screen, t, w, h, nlevels))
+         return false;
+      for (l = 0; l < nlevels; l++) {
+         if (!upload_level(imp, t, tobj->Image[0][base + l], l, nlevels - 1,
+                           w[nlevels - 1], h[nlevels - 1], mip)) {
+            tram_release(imp->screen, t);
+            return false;
+         }
+      }
+   }
+   t->base.dirty = false;
+   /* the upload left texturing off in the GE */
+   imp->tex_on = false;
+   imp->dirty |= IMPACT_ST_TEXTURE;
+   return true;
+}
+
 void
 impact_emit_texture_state(struct impact_context *imp)
 {
@@ -926,9 +993,8 @@ impact_emit_texture_state(struct impact_context *imp)
    struct impact_texobj *t;
    const struct gl_sampler_object *samp;
    unsigned w[MAX_TEXTURE_LEVELS], h[MAX_TEXTURE_LEVELS];
-   unsigned base, nlevels, l;
+   unsigned nlevels, l;
    uint32_t env;
-   bool mip;
 
    if (!impact_texture_enabled(ctx)) {
       /* __glMgrSaveTexmode / mgrTM_DrawSetup with texturing off [T] */
@@ -945,38 +1011,14 @@ impact_emit_texture_state(struct impact_context *imp)
 
    t = (struct impact_texobj *) tobj;
    samp = _mesa_get_samplerobj(ctx, 0);
+   /* impact_tex_fallback made it resident or took swrast */
+   if (!t->resident)
+      return;
    if (tobj->Target == GL_TEXTURE_3D) {
       emit_texture_state_3d(imp, t, samp);
       return;
    }
-   base = tobj->Attrib.BaseLevel;
-   mip = is_mipmap_filter(samp->Attrib.MinFilter);
-   nlevels = mip ? tobj->_MaxLevel - base + 1 : 1;
-   nlevels = MIN2(nlevels, MAX_TEXTURE_LEVELS);
-   for (l = 0; l < nlevels; l++) {
-      const struct gl_texture_image *img = tobj->Image[0][base + l];
-      w[l] = img ? img->Width : 1;
-      h[l] = img ? img->Height : 1;
-   }
-
-   t->last_use = ++imp->screen->tram.clock;
-   if (t->base.dirty || !t->resident || t->nlevels != nlevels) {
-      const struct gl_texture_image *img0 = tobj->Image[0][base];
-
-      t->cls = img0 ? tex_class(img0->_BaseFormat, img0->InternalFormat) :
-                      &class_rgba;
-      tram_release(imp->screen, t);
-      if (!assign_slots(imp->screen, t, w, h, nlevels)) {
-         fprintf(stderr, "impact: texture of %ux%u exceeds texture memory\n",
-                 w[0], h[0]);
-         return;
-      }
-      for (l = 0; l < nlevels; l++)
-         if (!upload_level(imp, t, tobj->Image[0][base + l], l, nlevels - 1,
-                           w[nlevels - 1], h[nlevels - 1], mip))
-            break;
-      t->base.dirty = false;
-   }
+   nlevels = tex_levels(tobj, samp, w, h);
 
    /* register 0x111: class word, env bits, bit 0 enabled [T] */
    env = t->cls->r111 | env_bits(impact_env_mode(ctx));

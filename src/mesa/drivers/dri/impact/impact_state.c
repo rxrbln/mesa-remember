@@ -583,7 +583,7 @@ impact_hw_tcl_possible(struct gl_context *ctx)
 
 static const char *const fallback_names[] = {
    "texture env", "MIRRORED_REPEAT", "POLYGON_OFFSET_LINE/POINT",
-   "fog coordinate", "untraced 3D texture",
+   "fog coordinate", "untraced 3D texture", "texture not in texture memory",
 };
 
 /* GL state without a board path: swrast draws into the DMA-mapped window
