@@ -635,6 +635,7 @@ int rcommonFlushCmdBufLocked(radeonContextPtr rmesa, const char *caller)
 		rmesa->hw.all_dirty = GL_TRUE;
 	}
 	radeon_cs_erase(rmesa->cmdbuf.cs);
+	rmesa->cmdbuf.flush_gen++;
 	rmesa->cmdbuf.flushing = 0;
 
 	if (!rmesa->vtbl.revalidate_all_buffers(&rmesa->glCtx))

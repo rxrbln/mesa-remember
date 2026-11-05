@@ -260,6 +260,8 @@ static void radeonRenderStart( struct gl_context *ctx )
     if (rmesa->radeon.dma.flush != 0 &&
             rmesa->radeon.dma.flush != rcommon_flush_last_swtcl_prim)
         rmesa->radeon.dma.flush( ctx );
+
+    rmesa->swtcl.elt_mode = 0;
 }
 
 
@@ -993,9 +995,93 @@ static void radeon_triangle_run(struct gl_context *ctx, const GLuint *elt,
    }
 }
 
+/*
+ * Unclipped triangle runs of a clipped batch on the hw index walk: the
+ * batch's vertices are uploaded once and each run of at least
+ * RADEON_ELT_RUN_MIN indices becomes index packets, like the unclipped
+ * path (radeon_render_hw_elts).  Clipped triangles still go through the
+ * clipper and the copy path in between.  Batches without enough vertex
+ * reuse, short runs, flat shading and the first vertex convention keep
+ * copying.
+ */
+#define RADEON_ELT_RUN_MIN 24
+
+static GLboolean radeon_index_run(struct gl_context *ctx, GLuint start, GLuint count)
+{
+   r100ContextPtr rmesa = R100_CONTEXT(ctx);
+   struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+   const GLuint *e = VB->Elts;
+   const GLuint vsz = rmesa->radeon.swtcl.vertex_size * 4;
+   GLuint i, j, n, dwords;
+
+   /* flat shading: the clipper's CopyPV rewrites uploaded vertices in place */
+   if (!rmesa->swtcl.hw_elts || ctx->Light.ProvokingVertex != GL_LAST_VERTEX_CONVENTION_EXT ||
+       ctx->Light.ShadeModel != GL_SMOOTH || VB->Count > 0xffff)
+      return GL_FALSE;
+
+   if (!rmesa->swtcl.elt_mode) {
+      GLuint tri = 0;
+
+      for (i = 0; i < VB->PrimitiveCount; i++)
+         if ((VB->Primitive[i].mode & PRIM_MODE_MASK) == GL_TRIANGLES)
+            tri += VB->Primitive[i].count;
+      rmesa->swtcl.elt_mode = (VB->Count >= RADEON_HW_ELTS_MIN_VERTS &&
+                               tri >= 2 * VB->Count) ? 1 : 2;
+   }
+   if (rmesa->swtcl.elt_mode != 1)
+      return GL_FALSE;
+
+   count -= (count - start) % 3;
+   n = count - start;
+   if (n < RADEON_ELT_RUN_MIN)
+      return GL_FALSE;
+
+   /* room for this run first: a flush in between would recycle the region */
+   dwords = radeonCountStateEmitSize(&rmesa->radeon) + DIV_ROUND_UP(n, RADEON_HW_ELTS_CHUNK) * 24 + n / 2;
+   if (dwords + 256 > rmesa->radeon.cmdbuf.size)
+      return GL_FALSE;
+   RADEON_NEWPRIM(rmesa);
+   rcommonEnsureCmdBufSpace(&rmesa->radeon, dwords, __func__);
+
+   if (!rmesa->swtcl.elt_bo || rmesa->swtcl.elt_gen != rmesa->radeon.cmdbuf.flush_gen) {
+      struct radeon_bo *bo;
+      int offset;
+
+      if (rmesa->swtcl.elt_bo)
+         radeon_bo_unref(rmesa->swtcl.elt_bo);
+      radeonAllocDmaRegion(&rmesa->radeon, &bo, &offset, VB->Count * vsz, 32);
+      radeon_bo_map(bo, 1);
+      radeon_copy_dwords((GLuint *)((GLubyte *)bo->ptr + offset), rmesa->radeon.swtcl.verts,
+                         VB->Count * vsz / 4);
+      radeon_bo_unmap(bo);
+      rmesa->swtcl.elt_bo = bo;
+      rmesa->swtcl.elt_offset = offset;
+      rmesa->swtcl.elt_gen = rmesa->radeon.cmdbuf.flush_gen;
+   }
+
+   /* the copy path's flushes repoint the vertex buffer: set ours per run */
+   rmesa->ioctl.bo = rmesa->swtcl.elt_bo;
+   rmesa->ioctl.vertex_offset = rmesa->swtcl.elt_offset;
+   rmesa->ioctl.vertex_max = VB->Count;
+
+   for (j = start; j < count; j += i) {
+      const GLuint nr = MIN2(RADEON_HW_ELTS_CHUNK, count - j);
+      GLushort *dst = radeonAllocEltsOpenEnded(rmesa, rmesa->swtcl.vertex_format,
+                                               RADEON_CP_VC_CNTL_PRIM_TYPE_TRI_LIST |
+                                               RADEON_CP_VC_CNTL_PRIM_WALK_IND, nr);
+
+      for (i = 0; i < nr; i++)
+         dst[i] = e[j + i];
+      rmesa->radeon.dma.flush(ctx);
+   }
+   return GL_TRUE;
+}
+
 static void radeon_render_triangle_run_elts(struct gl_context *ctx, GLuint start,
 					    GLuint count, GLuint flags)
 {
+   if (radeon_index_run(ctx, start, count))
+      return;
    radeon_triangle_run(ctx, TNL_CONTEXT(ctx)->vb.Elts, start, count);
 }
 
@@ -1078,6 +1164,12 @@ static void radeonRenderPrimitive( struct gl_context *ctx, GLenum prim )
 
 static void radeonRenderFinish( struct gl_context *ctx )
 {
+   r100ContextPtr rmesa = R100_CONTEXT(ctx);
+
+   if (rmesa->swtcl.elt_bo) {
+      radeon_bo_unref(rmesa->swtcl.elt_bo);
+      rmesa->swtcl.elt_bo = NULL;
+   }
 }
 
 static void radeonResetLineStipple( struct gl_context *ctx )

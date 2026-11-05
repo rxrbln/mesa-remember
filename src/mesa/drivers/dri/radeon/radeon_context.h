@@ -363,6 +363,13 @@ struct r100_swtcl_info {
 	GLuint vertex_format;
 	GLboolean hw_elts;	/* indexed draws on the hw index walk */
 
+	/* clipped batches: vertices uploaded once for index runs (elt_mode 0
+	 * undecided, 1 index runs, 2 copy), valid while elt_gen is current */
+	struct radeon_bo *elt_bo;
+	int elt_offset;
+	unsigned int elt_gen;
+	int elt_mode;
+
 	GLubyte *verts;
 
 	/* Fallback rasterization functions

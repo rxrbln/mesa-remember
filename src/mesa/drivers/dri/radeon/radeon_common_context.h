@@ -1,4 +1,6 @@
 
+/* Copyright 2026 René Rebe <rene@exactco.de> */
+
 #ifndef COMMON_CONTEXT_H
 #define COMMON_CONTEXT_H
 
@@ -374,6 +376,7 @@ struct radeon_cmdbuf {
 	struct radeon_cs            *cs;
 	int size; /** # of dwords total */
 	unsigned int flushing:1; /** whether we're currently in FlushCmdBufLocked */
+	unsigned int flush_gen; /** counts submissions: DMA regions of older ones may be recycled */
 };
 
 struct radeon_context {
