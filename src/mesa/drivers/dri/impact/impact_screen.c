@@ -66,6 +66,7 @@ static const struct debug_control debug_control[] = {
    { "noborder", IMPACT_DEBUG_NO_BORDER },
    { "whitereplace", IMPACT_DEBUG_WHITE_REPLACE },
    { "tex3dany", IMPACT_DEBUG_TEX3D_ANY },
+   { "nopxcache", IMPACT_DEBUG_NO_PP_CACHE },
    { NULL,   0 }
 };
 

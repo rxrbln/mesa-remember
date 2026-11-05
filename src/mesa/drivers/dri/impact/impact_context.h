@@ -197,6 +197,8 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_WHITE_REPLACE 0x80
 /* hardware 3D textures beyond the traced shape [I] */
 #define IMPACT_DEBUG_TEX3D_ANY	0x100
+/* send every pixel-path block, no cache */
+#define IMPACT_DEBUG_NO_PP_CACHE	0x200
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 
@@ -217,6 +219,7 @@ void impact_bind_drawable(struct impact_context *imp,
                           struct impact_framebuffer *fb);
 void impact_emit_initial_state(struct impact_context *imp,
                                unsigned width, unsigned height);
+
 
 /* impact_screen.c */
 void impact_update_renderbuffers(__DRIcontext *context,
@@ -242,6 +245,16 @@ void impact_emit_texture_state(struct impact_context *imp);
 bool impact_texture_enabled(struct gl_context *ctx);
 GLenum impact_env_mode(struct gl_context *ctx);
 GLbitfield impact_tex_fallback(struct gl_context *ctx);
+void impact_emit_chain(struct impact_context *imp, const uint32_t *chain,
+                       unsigned n);
+void impact_emit_rgba_ub_path(struct impact_context *imp, unsigned wpl,
+                              uint32_t cleanup_w6);
+void impact_emit_xfer(struct impact_context *imp, unsigned wpl,
+                      unsigned lines, unsigned depth, uint32_t entry,
+                      bool dma_store);
+void impact_emit_dma_write(struct impact_context *imp, int sel,
+                           uint32_t pitch, uint32_t offset, uint32_t rows,
+                           uint32_t bytes);
 
 /* impact_pixels.c */
 void impactInitPixelFuncs(struct dd_function_table *functions);

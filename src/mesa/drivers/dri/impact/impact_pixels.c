@@ -47,14 +47,6 @@
 
 #include "impact_context.h"
 
-void impact_emit_rgba_ub_path(struct impact_context *imp, unsigned bytes,
-                              uint32_t cleanup_w6);
-void impact_emit_xfer(struct impact_context *imp, unsigned wpl,
-                      unsigned lines, uint32_t entry, uint32_t mode);
-void impact_emit_dma_write(struct impact_context *imp, int sel,
-                           uint32_t pitch, uint32_t offset, uint32_t rows,
-                           uint32_t bytes);
-
 /* readback chunks: single-chunk reads go up to 32 pixels [T] */
 #define IMPACT_READ_CHUNK 32
 /* DrawPixels column chunks of the RGBA-ub path: 69 pixels [T] */
@@ -156,14 +148,14 @@ impact_draw_rect(struct impact_context *imp, struct impact_bo *src,
    static const uint32_t chain[8] = {
       0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x352d, 0xdf3
    };
-   static const uint32_t zero1[1] = { 0 };
    static const uint32_t texoff[4] = { 1, 0, 0, 0 };
    static const uint32_t save_rss[5] = { 0x01e03929, 0x01400000, 0, 0, 3 };
    static const uint32_t e31e[1] = { 0x18d };
    static const uint32_t h2rss[2] = { 0, 0x3f800000 };
    static const uint32_t e43[6] = { 0, 0, 0, 0, 1, 0 };
+   /* X zoom step registers, unused at zoom 1: the integer step 0x100 [I] */
    static const uint32_t r155[2][3] = {
-      { 0x155, 0x00010000, 0x2b6 }, { 0x154, 0x01010000, 0x2b4 }
+      { 0x155, 0x100, 0x2b6 }, { 0x154, 0x100, 0x2b4 }
    };
    static const uint32_t r156[1][2] = { { 0x156, 0xffffffff } };
    int cx, sel;
@@ -172,8 +164,7 @@ impact_draw_rect(struct impact_context *imp, struct impact_bo *src,
    if (sel < 0)
       return false;
 
-   impact_gemem(cb, true, 0x13b, chain, 8, chain, 8);
-   impact_gemem(cb, true, 0x132, zero1, 1, NULL, 0);
+   impact_emit_chain(imp, chain, 8);
    impact_opv(cb, IMP_OP_TEXMODE_SAVE, 4, texoff);
    imp->tex_on = false;
    imp->dirty |= IMPACT_ST_TEXTURE;
@@ -190,15 +181,14 @@ impact_draw_rect(struct impact_context *imp, struct impact_bo *src,
          cx, 0, cx + cw - 1, h - 1, ((uint32_t) h << 16) | cw, 1
       };
 
-      impact_emit_rgba_ub_path(imp, bytes, 1);
+      impact_emit_rgba_ub_path(imp, cw, 1);
       impact_gemem(cb, true, 0x191, h2rss, 2, NULL, 0);
       impact_reglist(cb, r155, 2);
       impact_reglist_b(cb, r159, 1);
       impact_op0(cb, IMP_OP_DRAW_PIX_D7);
       impact_gemem(cb, false, 0xe34, e34, 6, NULL, 0);
       impact_gemem(cb, false, 0xe43, e43, 6, NULL, 0);
-      /* mode bit 0: rows not a multiple of 8 bytes [I: fits all traced] */
-      impact_emit_xfer(imp, cw, h, 0x49d0, (bytes % 8) ? 0x99 : 0x98);
+      impact_emit_xfer(imp, cw, h, 1, 0x49d0, true);
       impact_emit_dma_write(imp, sel, src_pitch, src_offset + cx * 4, h,
                             bytes);
       impact_reglist_b(cb, r156, 1);

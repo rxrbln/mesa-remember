@@ -330,31 +330,46 @@ assign_slots_3d(struct impact_screen *screen, struct impact_texobj *t,
    return true;
 }
 
-/* RGBA-ub pixel-path words for B bytes per transfer line: I2F 0xd91 {B|4,
- * 0x4064, 0x464, B/24, B%24, 1/255}, colour matrix 0x1b4 {B/8, B%8, ...},
- * clamp 0xdf3, cleanup 0x187 [T values; I: B rules fit every traced width]
+/* The pixel-path program, pairs (GE entry, stage parameters), in both
+ * lists, and the cleared 0x132 word [T]; cached like the stage block
  */
-void impact_emit_rgba_ub_path(struct impact_context *imp, unsigned bytes,
-                              uint32_t cleanup_w6);
-
 void
-impact_emit_rgba_ub_path(struct impact_context *imp, unsigned bytes,
+impact_emit_chain(struct impact_context *imp, const uint32_t *chain,
+                  unsigned n)
+{
+   static const uint32_t zero1[1] = { 0 };
+   const unsigned start = imp->cmd.used;
+
+   impact_gemem(&imp->cmd, true, 0x13b, chain, n, chain, n);
+   impact_gemem(&imp->cmd, true, 0x132, zero1, 1, NULL, 0);
+   impact_pp_end(&imp->cmd, IMPACT_PP_CHAIN, start);
+}
+
+/* RGBA-ub pixel-path stages for wpl words per GE line (3D §6b, §6c):
+ * I2F 0xd91 {4 (wpl | 1), 0x4064, 0x464, comps / 24, comps % 24, 1/255},
+ * colour matrix 0x1b4 {bytes / 8, bytes % 8}, clamp 0xdf3, cleanup 0x187
+ * with w0 32.0 for lines that are no multiple of 8 bytes [T]
+ */
+void
+impact_emit_rgba_ub_path(struct impact_context *imp, unsigned wpl,
                          uint32_t cleanup_w6)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
+   const unsigned comps = 4 * wpl, bytes = 4 * wpl;
    const uint32_t i2f[6] = {
-      bytes | 4, 0x4064, 0x464, bytes / 24, bytes % 24, 0x3b808081
+      4 * (wpl | 1), 0x4064, 0x464, comps / 24, comps % 24, 0x3b808081
    };
    const uint32_t cmat[5] = { bytes / 8, bytes % 8, 0, 0x464, 0x464 };
-   uint32_t clamp[17] = { 0x464, 0x1a000, 0x464, bytes / 24, bytes % 24 };
+   uint32_t clamp[17] = { 0x464, 0x1a000, 0x464, comps / 24, comps % 24 };
    const uint32_t cleanup[7] = {
-      (bytes % 8) ? 0x42000000 : 0, 0x42010000, bytes | 4, 1, 0x34000, 0,
+      (bytes % 8) ? 0x42000000 : 0, 0x42010000, 4 * (wpl | 1), 1, 0x34000, 0,
       cleanup_w6
    };
    static const uint32_t s19b[1] = { 0x352d };
    static const uint32_t pack[8] = {
       0x83800, 0x83000, 0x82800, 0x82000, 0x81800, 0x81000, 0x80800, 0x40080000
    };
+   const unsigned start = imp->cmd.used;
    unsigned i;
 
    for (i = 5; i < 17; i++)
@@ -366,28 +381,38 @@ impact_emit_rgba_ub_path(struct impact_context *imp, unsigned bytes,
    impact_gemem(cb, true, 0x187, cleanup, 7, NULL, 0);
    impact_gemem(cb, true, 0x19b, s19b, 1, NULL, 0);
    impact_gemem(cb, true, 0x1ef, pack, 8, NULL, 0);
+   impact_pp_end(&imp->cmd, IMPACT_PP_STAGES, start);
 }
 
-/* 0x8d20 {words per line, 0, 0, lines % 3, lines / 3, 1, entry, mode}:
- * the lines % 3 / lines / 3 split fits every traced transfer [I]
+/* 0x8d20 {words per line, 0, 0, lines % 3, lines / 3, depth, entry, flags}
+ * (__glMgrSendPixels div 3 [S]); flags from words 0..2 and 5: bit 0 w0 + w2
+ * odd, 1 w1 + w2 odd, 2 w0 = 0, 3 w2 = 0, 4 w1 = 0, 7 DMA through the RSS
+ * store (not PIO, not the Y-zoom store), 8 depth >= 2 [S, T values]
  */
-void impact_emit_xfer(struct impact_context *imp, unsigned wpl,
-                      unsigned lines, uint32_t entry, uint32_t mode);
-
 void
 impact_emit_xfer(struct impact_context *imp, unsigned wpl, unsigned lines,
-                 uint32_t entry, uint32_t mode)
+                 unsigned depth, uint32_t entry, bool dma_store)
 {
-   const uint32_t x[8] = { wpl, 0, 0, lines % 3, lines / 3, 1, entry, mode };
+   uint32_t f = 0x18;	/* words 1 and 2 are 0 */
 
-   impact_opv(&imp->cmd, IMP_OP_PIXEL_XFER, 8, x);
+   if (wpl & 1)
+      f |= 0x01;
+   if (!wpl)
+      f |= 0x04;
+   if (dma_store)
+      f |= 0x80;
+   if (depth >= 2)
+      f |= 0x100;
+   {
+      const uint32_t x[8] = {
+         wpl, 0, 0, lines % 3, lines / 3, depth, entry, f
+      };
+
+      impact_opv(&imp->cmd, IMP_OP_PIXEL_XFER, 8, x);
+   }
 }
 
 /* Host->board DMA of rows from a listed host object, then start [T] */
-void impact_emit_dma_write(struct impact_context *imp, int sel,
-                           uint32_t pitch, uint32_t offset, uint32_t rows,
-                           uint32_t bytes);
-
 void
 impact_emit_dma_write(struct impact_context *imp, int sel, uint32_t pitch,
                       uint32_t offset, uint32_t rows, uint32_t bytes)
@@ -423,7 +448,6 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
    const unsigned row_words = coalesce ? W * H : tw;
    const unsigned wpl = W == 1 ? 1 : MIN2(row_words, 64);
    const unsigned lines = coalesce ? (W * H) / wpl : H;
-   const uint32_t mode = W == 1 ? 0x99 : 0x98;
    const unsigned bytes = wpl * 4;
    uint32_t w6, mul;
    const uint32_t e34[5] = { x0, 0, tw, H, (H << 16) | tw };
@@ -439,11 +463,11 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
 
    /* the pixel path is set once per level, the strips follow [T] */
    if (x0 == 0)
-      impact_emit_rgba_ub_path(imp, bytes, w6);
+      impact_emit_rgba_ub_path(imp, wpl, w6);
    impact_reglist_b(&imp->cmd, r159, 1);
    impact_gemem(&imp->cmd, false, 0xe34, e34, 5, NULL, 0);
    impact_gemem(&imp->cmd, false, 0xe43, e43, 6, NULL, 0);
-   impact_emit_xfer(imp, wpl, lines, 0x511a, mode);
+   impact_emit_xfer(imp, wpl, lines, 1, 0x511a, true);
    if (coalesce)
       impact_emit_dma_write(imp, sel, W * H * 4, base_offset, 1, W * H * 4);
    else
@@ -486,7 +510,6 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    static const uint32_t chain[8] = {
       0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x352d, 0xdf3
    };
-   static const uint32_t zero1[1] = { 0 };
    static const uint32_t e31e[1] = { 0x152 };
    static const uint32_t save_rss[5] = { 0xffffffff, 0x01400000, 0, 0, 3 };
    unsigned x, tw;
@@ -500,8 +523,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
    impact_gemem(cb, false, 0xe3d, e3d, 6, NULL, 0);
    impact_op0(cb, IMP_OP_TEXLOAD_BEGIN);
-   impact_gemem(cb, true, 0x13b, chain, 8, chain, 8);
-   impact_gemem(cb, true, 0x132, zero1, 1, NULL, 0);
+   impact_emit_chain(imp, chain, 8);
    impact_gemem(cb, false, 0x31e, e31e, 1, NULL, 0);
 
    /* strips of 64 texels for wide levels [T: 128, 256] */
@@ -529,7 +551,6 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    static const uint32_t chain[8] = {
       0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x352d, 0xdf3
    };
-   static const uint32_t zero1[1] = { 0 };
    static const uint32_t e31e[1] = { 0x152 };
    static const uint32_t save_rss[5] = { 0xffffffff, 0x01400000, 0, 0, 3 };
    static const uint32_t e43[6] = { 0, 0, 0, 0, 1, 0 };
@@ -543,9 +564,6 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    const uint32_t r159[1][2] = {
       { 0x159, ((bytes % 8) ? 0x00c10000 : 0x00c00000) | t->cls->r159 }
    };
-   const uint32_t xfer[8] = {
-      wpl, 0, 0, lines % 3, lines / 3, D, 0x511a, 0x198
-   };
    const uint32_t total = W * H * D * 4;
    struct impact_tex3d w;
 
@@ -556,15 +574,14 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    impact_reg1(cb, 0x1a1, t->cls->r1a1, 0x30a);
    impact_reg1(cb, 0x1a2, w.r1a2, 0x30c);
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
-   impact_gemem(cb, true, 0x13b, chain, 8, chain, 8);
-   impact_gemem(cb, true, 0x132, zero1, 1, NULL, 0);
+   impact_emit_chain(imp, chain, 8);
    impact_gemem(cb, false, 0xe3d, e3d, 6, NULL, 0);
    impact_gemem(cb, false, 0x31e, e31e, 1, NULL, 0);
-   impact_emit_rgba_ub_path(imp, bytes, MAX2(wpl / W, 1));
+   impact_emit_rgba_ub_path(imp, wpl, MAX2(wpl / W, 1));
    impact_reglist_b(cb, r159, 1);
    impact_gemem(cb, false, 0xe34, e34, 5, NULL, 0);
    impact_gemem(cb, false, 0xe43, e43, 6, NULL, 0);
-   impact_opv(cb, IMP_OP_PIXEL_XFER, 8, xfer);
+   impact_emit_xfer(imp, wpl, lines, D, 0x511a, true);
    impact_emit_dma_write(imp, sel, total, 0, 1, total);
    impact_reglist_b(cb, r156, 1);
    impact_op0(cb, IMP_OP_RSS_RESTORE);

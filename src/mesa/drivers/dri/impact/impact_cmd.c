@@ -56,6 +56,8 @@ impact_cmd_fini(struct impact_cmdbuf *cb)
 
    for (i = 0; i < cb->nr_bos; i++)
       impact_bo_unref(cb->bo_refs[i]);
+   for (i = 0; i < IMPACT_PP_NUM; i++)
+      free(cb->pp[i].words);
    free(cb->words);
    free(cb->bos);
    free(cb->bo_refs);
@@ -258,4 +260,41 @@ impact_gemem(struct impact_cmdbuf *cb, bool cram, uint32_t addr,
    p[7 + na] = nb;
    if (nb)
       memcpy(p + 8 + na, b, 4 * nb);
+}
+
+/* A pixel-path block emitted from start on; equal to the last block of its
+ * slot it is taken out of the stream again
+ */
+void
+impact_pp_end(struct impact_cmdbuf *cb, unsigned slot, unsigned start)
+{
+   struct impact_pp_cache *c = &cb->pp[slot];
+   const unsigned n = cb->used - start;
+   const uint32_t *w = cb->words + start;
+
+   if (!cb->pp_off && c->len == n && !memcmp(c->words, w, 4 * n)) {
+      cb->used = start;
+      return;
+   }
+   if (n > c->max) {
+      uint32_t *nw = realloc(c->words, 4 * n);
+
+      if (!nw) {
+         c->len = 0;
+         return;
+      }
+      c->words = nw;
+      c->max = n;
+   }
+   memcpy(c->words, w, 4 * n);
+   c->len = n;
+}
+
+void
+impact_pp_invalidate(struct impact_cmdbuf *cb)
+{
+   unsigned i;
+
+   for (i = 0; i < IMPACT_PP_NUM; i++)
+      cb->pp[i].len = 0;
 }

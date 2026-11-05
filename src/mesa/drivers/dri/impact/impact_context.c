@@ -81,7 +81,9 @@ impact_flush_cmds(struct impact_context *imp)
       fprintf(stderr, "\n");
    }
 
-   impact_cmd_submit(&imp->cmd);
+   /* a rejected stream leaves the board state unknown */
+   if (impact_cmd_submit(&imp->cmd))
+      impact_pp_invalidate(&imp->cmd);
 }
 
 void
@@ -225,6 +227,7 @@ impact_emit_initial_state(struct impact_context *imp, unsigned width,
    p[IMPACT_MC_SCISSOR + 1] = width - 1;
    p[IMPACT_MC_SCISSOR + 3] = height - 1;
    imp->dirty = IMPACT_ST_ALL;
+   impact_pp_invalidate(&imp->cmd);
 }
 
 GLboolean
@@ -272,6 +275,7 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
       goto fail_hw;
    }
    imp->cmd.hw_ctx = imp->hw_ctx;
+   imp->cmd.pp_off = IMPACT_DEBUG & IMPACT_DEBUG_NO_PP_CACHE;
 
    _mesa_init_driver_functions(&functions);
    _tnl_init_driver_draw_function(&functions);

@@ -40,6 +40,9 @@
 #include "drm-uapi/impact_drm.h"
 #include "impact_bo.h"
 
+/* Cached pixel-path blocks: the program chain, the stage parameters */
+enum { IMPACT_PP_CHAIN, IMPACT_PP_STAGES, IMPACT_PP_NUM };
+
 struct impact_cmdbuf {
    int fd;
    uint32_t hw_ctx;
@@ -51,6 +54,15 @@ struct impact_cmdbuf {
    unsigned nr_bos, max_bos;
    unsigned next_sel, max_sel;
    uint64_t last_seq;
+
+   /* last pixel-path blocks sent, skipped when unchanged as the vendor
+    * client does (sweeps t-mip-16-nmn, pt-all-128) [T]
+    */
+   struct impact_pp_cache {
+      uint32_t *words;
+      unsigned len, max;
+   } pp[IMPACT_PP_NUM];
+   bool pp_off;
 };
 
 bool impact_cmd_init(struct impact_cmdbuf *cb, int fd, unsigned max_sel);
@@ -61,6 +73,8 @@ int impact_cmd_add_bo(struct impact_cmdbuf *cb, struct impact_bo *bo,
 bool impact_cmd_selectors_left(const struct impact_cmdbuf *cb, unsigned n);
 int impact_cmd_submit(struct impact_cmdbuf *cb);
 int impact_cmd_wait_seq(struct impact_cmdbuf *cb, uint64_t seq, bool nowait);
+void impact_pp_end(struct impact_cmdbuf *cb, unsigned slot, unsigned start);
+void impact_pp_invalidate(struct impact_cmdbuf *cb);
 
 static inline uint32_t *
 impact_cmd_space(struct impact_cmdbuf *cb, unsigned n)
