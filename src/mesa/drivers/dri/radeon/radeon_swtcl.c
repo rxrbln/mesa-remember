@@ -399,6 +399,29 @@ static void* radeon_alloc_verts( r100ContextPtr rmesa , GLuint nr, GLuint size )
 #define EMIT_VERTS( ctx, j, nr, buf ) \
   _tnl_emit_vertices_to_buffer(ctx, j, (j)+(nr), buf)
 
+/* dword stores into the DMA buffer, as COPY_DWORDS in t_dd_triemit.h: glibc's
+ * SSE memcpy is many times slower into AGP memory */
+static inline GLuint *
+radeon_copy_dwords(GLuint *dst, const void *src, GLuint n)
+{
+#if defined(USE_X86_ASM)
+   int tmp;
+
+   __asm__ __volatile__("rep ; movsl"
+                        : "=c" (n), "=D" (dst), "=S" (tmp)
+                        : "0" (n), "1" (dst), "2" (src)
+                        : "memory");
+   return dst;
+#else
+   const GLuint *s = src;
+   GLuint i;
+
+   for (i = 0; i < n; i++)
+      dst[i] = s[i];
+   return dst + n;
+#endif
+}
+
 /* indexed draws (glDrawElements, display lists): vertices built once by
  * radeon_run_render, gathered by index instead of per triangle swtnl */
 static void *
@@ -406,12 +429,13 @@ radeon_emit_elt_verts(struct gl_context *ctx, const GLuint *elts,
                       GLuint start, GLuint count, void *buf)
 {
    const GLuint vsz = TNL_CONTEXT(ctx)->clipspace.vertex_size;
-   GLubyte *dst = buf;
+   const GLubyte *verts = TNL_CONTEXT(ctx)->clipspace.vertex_buf;
+   GLuint *vb = buf;
    GLuint i;
 
-   for (i = 0; i < count; i++, dst += vsz)
-      memcpy(dst, _tnl_get_vertex(ctx, elts[start + i]), vsz);
-   return dst;
+   for (i = 0; i < count; i++)
+      vb = radeon_copy_dwords(vb, verts + elts[start + i] * vsz, vsz / 4);
+   return vb;
 }
 
 #define HAVE_ELT_GATHER 1
@@ -706,6 +730,61 @@ static void init_rast_tab( void )
 #define ELT(x) elt[x]
 #include "tnl/t_vb_rendertmp.h"
 
+/*
+ * Runs of unclipped triangles, which the tnl clipper hands over between the
+ * clipped ones: one DMA allocation per run instead of one per triangle.
+ * Only for render index 0 (filled, one sided), where a triangle is a plain
+ * copy of its three vertices.
+ */
+static void radeon_triangle_run(struct gl_context *ctx, const GLuint *elt,
+				GLuint start, GLuint count)
+{
+   r100ContextPtr rmesa = R100_CONTEXT(ctx);
+   const GLuint vdw = rmesa->radeon.swtcl.vertex_size;
+   const GLuint vsz = vdw * 4;
+   const GLubyte *verts = (const GLubyte *)rmesa->radeon.swtcl.verts;
+   const GLboolean last_pv = ctx->Light.ProvokingVertex == GL_LAST_VERTEX_CONVENTION_EXT;
+   const GLuint maxv = GET_SUBSEQUENT_VB_MAX_VERTS() / 3 * 3;
+   GLuint j, nr;
+
+   radeonRenderPrimitive(ctx, GL_TRIANGLES);
+   count -= (count - start) % 3;
+
+   for (j = start; j < count; j += nr) {
+      GLuint *vb;
+      GLuint i;
+
+      nr = MIN2(maxv, count - j);
+      vb = radeon_alloc_verts(rmesa, nr, vsz);
+      if (!elt && last_pv) {
+	 radeon_copy_dwords(vb, verts + j * vsz, nr * vdw);
+	 continue;
+      }
+      for (i = 0; i < nr; i += 3) {
+	 const GLuint v0 = elt ? elt[j + i] : j + i;
+	 const GLuint v1 = elt ? elt[j + i + 1] : j + i + 1;
+	 const GLuint v2 = elt ? elt[j + i + 2] : j + i + 2;
+
+	 /* first vertex convention: rotate as t_vb_rendertmp.h */
+	 vb = radeon_copy_dwords(vb, verts + (last_pv ? v0 : v1) * vsz, vdw);
+	 vb = radeon_copy_dwords(vb, verts + (last_pv ? v1 : v2) * vsz, vdw);
+	 vb = radeon_copy_dwords(vb, verts + (last_pv ? v2 : v0) * vsz, vdw);
+      }
+   }
+}
+
+static void radeon_render_triangle_run_elts(struct gl_context *ctx, GLuint start,
+					    GLuint count, GLuint flags)
+{
+   radeon_triangle_run(ctx, TNL_CONTEXT(ctx)->vb.Elts, start, count);
+}
+
+static void radeon_render_triangle_run_verts(struct gl_context *ctx, GLuint start,
+					     GLuint count, GLuint flags)
+{
+   radeon_triangle_run(ctx, NULL, start, count);
+}
+
 
 
 /**********************************************************************/
@@ -880,6 +959,8 @@ void radeonInitSwtcl( struct gl_context *ctx )
 
    if (firsttime) {
       init_rast_tab();
+      radeon_render_tab_elts[GL_TRIANGLES] = radeon_render_triangle_run_elts;
+      radeon_render_tab_verts[GL_TRIANGLES] = radeon_render_triangle_run_verts;
       firsttime = 0;
    }
    rmesa->radeon.swtcl.emit_prediction = 0;
