@@ -34,6 +34,8 @@
 #include "main/framebuffer.h"
 #include "main/state.h"
 #include "main/macros.h"
+#include "math/m_matrix.h"
+#include "math/m_xform.h"
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
@@ -327,6 +329,7 @@ emit_texgen(struct impact_context *imp)
    const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
    const struct gl_texgen *gen[4] = { &u->GenS, &u->GenT, &u->GenR, &u->GenQ };
    struct impact_cmdbuf *cb = &imp->cmd;
+   bool ge_mv = false;
    unsigned i;
 
    load_identity_modelview(cb);
@@ -346,11 +349,28 @@ emit_texgen(struct impact_context *imp)
          impact_opv(cb, IMP_OP_TEXGEN_PLANE_SEL, 2, sel);
          impact_opf(cb, IMP_OP_TEXGEN_PLANE, 4, u->ObjectPlane[i]);
       } else if (gen[i]->Mode == GL_EYE_LINEAR) {
-         /* plane token traced at MakeCurrent (identity modelview) only [I] */
          const uint32_t sel[2] = { GL_S + i, GL_EYE_PLANE };
+         GLfloat plane[4];
 
+         /* The vendor sends the plane as given after the modelview [T
+          * tg-eye-*]; whether the GE transforms it is open: by default the
+          * plane Mesa transformed goes with an identity modelview (exact
+          * either way), geeyeplane sends p_eye * M after M [I]
+          */
+         if (IMPACT_DEBUG & IMPACT_DEBUG_GE_EYEPLANE) {
+            const GLmatrix *mv = ctx->ModelviewMatrixStack.Top;
+
+            if (!ge_mv) {
+               impact_op1(cb, IMP_OP_MATRIX_MODE, GL_MODELVIEW);
+               impact_opf(cb, IMP_OP_LOAD_MATRIX, 16, mv->m);
+               ge_mv = true;
+            }
+            _mesa_transform_vector(plane, u->EyePlane[i], mv->m);
+         } else {
+            COPY_4V(plane, u->EyePlane[i]);
+         }
          impact_opv(cb, IMP_OP_TEXGEN_PLANE_SEL, 2, sel);
-         impact_opf(cb, IMP_OP_TEXGEN_PLANE, 4, u->EyePlane[i]);
+         impact_opf(cb, IMP_OP_TEXGEN_PLANE, 4, plane);
       }
       impact_op1(cb, IMP_OP_TEXGEN_ON, GL_TEXTURE_GEN_S + i);
    }

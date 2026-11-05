@@ -195,6 +195,8 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_NO_TEX3D	0x20
 #define IMPACT_DEBUG_NO_BORDER	0x40
 #define IMPACT_DEBUG_WHITE_REPLACE 0x80
+/* EYE_LINEAR planes through the GE plane transform [I] */
+#define IMPACT_DEBUG_GE_EYEPLANE	0x100
 /* send every pixel-path block, no cache */
 #define IMPACT_DEBUG_NO_PP_CACHE	0x200
 
