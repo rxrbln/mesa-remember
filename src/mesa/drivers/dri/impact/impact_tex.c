@@ -29,15 +29,18 @@
  * (3D command reference §5.3, §6b, §6c) before the first draw that uses it;
  * texture state is the register list of §4.6, sent at the draw.
  *
- * Mesa stores every image as RGBA bytes and the traced RGBA pixel-path chain
- * uploads all sizes; the register words select the board's texel class per
- * internal format (RGB, RGBA, 4/8/12-bit luminance, luminance-alpha), as the
- * vendor client sends them for RGBA host data (sweeps t-fmt-*).
+ * Mesa stores L, LA and RGB images as host bytes, uploaded by the expand
+ * path (one source row per GE line, expanded to RGBA and compressed again on
+ * the GE), everything else as RGBA bytes by the RGBA-ub path; the register
+ * words select the board's texel class per internal format (RGB, RGBA,
+ * 4/8/12-bit luminance, luminance-alpha) as the vendor client sends them
+ * (sweeps t-fmt-*, t-host-*).  IMPACT_DEBUG=rgbatex keeps every image RGBA.
  */
 
 #include <errno.h>
 #include <xf86drm.h>
 
+#include "main/glformats.h"
 #include "main/macros.h"
 #include "util/u_memory.h"
 #include "main/samplerobj.h"
@@ -344,6 +347,102 @@ assign_slots_3d(struct impact_screen *screen, struct impact_texobj *t,
    return true;
 }
 
+/* Packing 0x1ef of RGBA results, LA swaps the halves [T] */
+static const uint32_t pack_rgba[8] = {
+   0x83800, 0x83000, 0x82800, 0x82000, 0x81800, 0x81000, 0x80800, 0x40080000
+};
+static const uint32_t pack_la[8] = {
+   0x83000, 0x83800, 0x82000, 0x82800, 0x81000, 0x81800, 0x80000, 0x40080800
+};
+
+/* Host layout of uploaded texels: RGBA through the RGBA-ub path, L/LA/RGB
+ * bytes through the expand path (I2F code 0xd91 w1, expand 0x1d6 words
+ * 5.., compress 0x193 w5 = stored components) [T: t-host-*]
+ */
+struct impact_host_fmt {
+   unsigned cpp;
+   uint32_t i2f;
+   uint32_t expand[4];
+   unsigned nexpand;
+   uint32_t store;
+   const uint32_t *pack;
+};
+
+static const struct impact_host_fmt host_rgba = { 4, 0x4064 };
+static const struct impact_host_fmt host_l = {
+   1, 0x420c, { 4, 0xfffffcb0, 0x3f800000, 0x3f800000 }, 4, 1, pack_rgba
+};
+static const struct impact_host_fmt host_la = {
+   2, 0x417e, { 5, 0xfffffdcc, 0x3f800000, 0x3f800000 }, 4, 2, pack_la
+};
+static const struct impact_host_fmt host_rgb = {
+   3, 0x40f2, { 6, 0xfffffee4, 0x3f800000 }, 3, 4, pack_rgba
+};
+
+static const struct impact_host_fmt *
+host_fmt(mesa_format f)
+{
+   switch (f) {
+   case MESA_FORMAT_L_UNORM8:
+      return &host_l;
+   case MESA_FORMAT_LA_UNORM8:
+      return &host_la;
+   case MESA_FORMAT_RGB_UNORM8:
+      return &host_rgb;
+   default:
+      return &host_rgba;
+   }
+}
+
+static const uint32_t chain_rgba[8] = {
+   0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x352d, 0xdf3
+};
+static const uint32_t chain_expand[12] = {
+   0x1f44, 0, 0x1655, 0xd91, 0x3e65, 0x1d6, 0x156a, 0x1b4, 0x399a, 0xdf3,
+   0x352d, 0x193
+};
+
+/* Expand-path stages for n texels per GE line (one source row): I2F of
+ * the host components, expand to RGBA (w3/w4 RGBA components div 24 and
+ * remainder in texels), colour matrix, clamp, compress to the stored
+ * components (texels div/mod 8) [T: t-host-*, 1x16 .. 128x128]
+ */
+static void
+emit_expand_path(struct impact_context *imp, const struct impact_host_fmt *f,
+                 unsigned n)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const unsigned comps = n * f->cpp, wpl = DIV_ROUND_UP(comps, 4);
+   const unsigned rgba = 4 * n;
+   const uint32_t i2f[6] = {
+      4 * (wpl | 1), f->i2f, 0x464, comps / 24, comps % 24, 0x3b808081
+   };
+   uint32_t expand[9] = { 0x464, 0, 0x464, rgba / 24, (rgba % 24) / 4 };
+   const uint32_t cmat[5] = { rgba / 8, rgba % 8, 0, 0x464, 0x464 };
+   uint32_t clamp[17] = { 0x464, 0, 0x464, rgba / 24, rgba % 24 };
+   const uint32_t compress[6] = { 0x1a000, 0x464, 0x464, n / 8, n % 8, f->store };
+   const uint32_t cleanup[7] = {
+      (comps % 8) ? 0x42000000 : 0, 0x42010000, 4 * (wpl | 1), 1, 0x34000, 0, 1
+   };
+   static const uint32_t s19b[1] = { 0x352d };
+   const unsigned start = cb->used;
+   unsigned i;
+
+   memcpy(expand + 5, f->expand, 4 * f->nexpand);
+   for (i = 5; i < 17; i++)
+      clamp[i] = 0x437f0000;
+
+   impact_gemem(cb, false, 0xd91, i2f, 6, NULL, 0);
+   impact_gemem(cb, true, 0x1d6, expand, 5 + f->nexpand, NULL, 0);
+   impact_gemem(cb, true, 0x1b4, cmat, 5, NULL, 0);
+   impact_gemem(cb, false, 0xdf3, clamp, 17, NULL, 0);
+   impact_gemem(cb, true, 0x193, compress, 6, NULL, 0);
+   impact_gemem(cb, true, 0x187, cleanup, 7, NULL, 0);
+   impact_gemem(cb, true, 0x19b, s19b, 1, NULL, 0);
+   impact_gemem(cb, true, 0x1ef, f->pack, 8, NULL, 0);
+   impact_pp_end(cb, IMPACT_PP_STAGES, start);
+}
+
 /* The pixel-path program, pairs (GE entry, stage parameters), in both
  * lists, and the cleared 0x132 word [T]; cached like the stage block
  */
@@ -380,9 +479,6 @@ impact_emit_rgba_ub_path(struct impact_context *imp, unsigned wpl,
       cleanup_w6
    };
    static const uint32_t s19b[1] = { 0x352d };
-   static const uint32_t pack[8] = {
-      0x83800, 0x83000, 0x82800, 0x82000, 0x81800, 0x81000, 0x80800, 0x40080000
-   };
    const unsigned start = imp->cmd.used;
    unsigned i;
 
@@ -394,7 +490,7 @@ impact_emit_rgba_ub_path(struct impact_context *imp, unsigned wpl,
    impact_gemem(cb, false, 0xdf3, clamp, 17, NULL, 0);
    impact_gemem(cb, true, 0x187, cleanup, 7, NULL, 0);
    impact_gemem(cb, true, 0x19b, s19b, 1, NULL, 0);
-   impact_gemem(cb, true, 0x1ef, pack, 8, NULL, 0);
+   impact_gemem(cb, true, 0x1ef, pack_rgba, 8, NULL, 0);
    impact_pp_end(&imp->cmd, IMPACT_PP_STAGES, start);
 }
 
@@ -449,43 +545,56 @@ ilog2(unsigned v)
    return util_logbase2(MAX2(v, 1));
 }
 
-/* One transfer of a level: strip x0..x0+tw-1, all rows; coalesced into one
- * DMA row when the strip is the whole image, except one texel wide images
- * (mode 0x99, rows kept) [T]
+/* One transfer of a level: strip x0..x0+tw-1, all rows.  RGBA: GE lines
+ * of up to 64 words over the coalesced rows, except one texel wide images
+ * (rows kept) [T]; expand path: one source row per GE line, unused bytes
+ * of the last word in 0x159 bits 15:14 [T: t-host-*].  The DMA coalesces
+ * whole-width rows of 8-byte multiples into one row [T]
  */
 static void
 upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
-             int sel, uint32_t base_offset, unsigned W, unsigned H,
-             unsigned x0, unsigned tw)
+             const struct impact_host_fmt *f, int sel, unsigned W,
+             unsigned H, unsigned x0, unsigned tw)
 {
-   const bool coalesce = tw == W && W > 1;
-   const unsigned row_words = coalesce ? W * H : tw;
-   const unsigned wpl = W == 1 ? 1 : MIN2(row_words, 64);
-   const unsigned lines = coalesce ? (W * H) / wpl : H;
-   const unsigned bytes = wpl * 4;
-   uint32_t w6, mul;
+   const unsigned rowbytes = tw * f->cpp;
+   const bool dma_coalesce = tw == W && !(rowbytes % 8);
+   unsigned wpl, lines;
+   uint32_t r159v;
    const uint32_t e34[5] = { x0, 0, tw, H, (H << 16) | tw };
    static const uint32_t e43[6] = { 0, 0, 0, 0, 1, 0 };
-   const uint32_t r159[1][2] = {
-      { 0x159, ((bytes % 8) ? 0x00c10000 : 0x00c00000) | cls->r159 }
-   };
    static const uint32_t r156[1][2] = { { 0x156, 0xffffffff } };
 
-   /* cleanup word 6: image rows per transfer line [I: fits all traced] */
-   mul = wpl / MAX2(tw, 1);
-   w6 = mul > 1 ? mul : (coalesce ? H : 1);
+   if (f == &host_rgba) {
+      const bool coalesce = tw == W && W > 1;
+      const unsigned mul = (W == 1 ? 1 : MIN2(coalesce ? W * H : tw, 64)) /
+                           MAX2(tw, 1);
 
-   /* the pixel path is set once per level, the strips follow [T] */
-   if (x0 == 0)
-      impact_emit_rgba_ub_path(imp, wpl, w6);
-   impact_reglist_b(&imp->cmd, r159, 1);
+      wpl = W == 1 ? 1 : MIN2(coalesce ? W * H : tw, 64);
+      lines = coalesce ? (W * H) / wpl : H;
+      /* cleanup word 6: image rows per transfer line [I: fits all traced] */
+      if (x0 == 0)
+         impact_emit_rgba_ub_path(imp, wpl, mul > 1 ? mul : (coalesce ? H : 1));
+   } else {
+      wpl = DIV_ROUND_UP(rowbytes, 4);
+      lines = H;
+      if (x0 == 0)
+         emit_expand_path(imp, f, tw);
+   }
+   r159v = 0x00c00000 | cls->r159 | ((wpl & 1) << 16);
+   if (f != &host_rgba)
+      r159v |= (4 * wpl - rowbytes) << 14;
+   {
+      const uint32_t r159[1][2] = { { 0x159, r159v } };
+
+      impact_reglist_b(&imp->cmd, r159, 1);
+   }
    impact_gemem(&imp->cmd, false, 0xe34, e34, 5, NULL, 0);
    impact_gemem(&imp->cmd, false, 0xe43, e43, 6, NULL, 0);
    impact_emit_xfer(imp, wpl, lines, 1, 0x511a, true);
-   if (coalesce)
-      impact_emit_dma_write(imp, sel, W * H * 4, base_offset, 1, W * H * 4);
+   if (dma_coalesce)
+      impact_emit_dma_write(imp, sel, H * rowbytes, 0, 1, H * rowbytes);
    else
-      impact_emit_dma_write(imp, sel, W * 4, base_offset + x0 * 4, H, tw * 4);
+      impact_emit_dma_write(imp, sel, W * f->cpp, x0 * f->cpp, H, rowbytes);
    impact_reglist_b(&imp->cmd, r156, 1);
 }
 
@@ -508,9 +617,9 @@ env_bits(GLenum mode)
 
 static void
 emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
-                  int sel, unsigned W, unsigned H, unsigned hwlevel,
-                  unsigned last, unsigned lastw, unsigned lasth, bool mip,
-                  uint32_t env)
+                  const struct impact_host_fmt *f, int sel, unsigned W,
+                  unsigned H, unsigned hwlevel, unsigned last, unsigned lastw,
+                  unsigned lasth, bool mip, uint32_t env)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
    const uint32_t pre[3][3] = {
@@ -520,9 +629,6 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    const uint32_t e3d[6] = {
       W, 0, hwlevel, t->level[hwlevel].slot, t->level[hwlevel].w4,
       t->level[hwlevel].w5
-   };
-   static const uint32_t chain[8] = {
-      0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x352d, 0xdf3
    };
    static const uint32_t e31e[1] = { 0x152 };
    static const uint32_t save_rss[5] = { 0xffffffff, 0x01400000, 0, 0, 3 };
@@ -537,13 +643,16 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
    impact_gemem(cb, false, 0xe3d, e3d, 6, NULL, 0);
    impact_op0(cb, IMP_OP_TEXLOAD_BEGIN);
-   impact_emit_chain(imp, chain, 8);
+   if (f == &host_rgba)
+      impact_emit_chain(imp, chain_rgba, 8);
+   else
+      impact_emit_chain(imp, chain_expand, 12);
    impact_gemem(cb, false, 0x31e, e31e, 1, NULL, 0);
 
    /* strips of 64 texels for wide levels [T: 128, 256] */
    tw = W > 64 ? 64 : W;
    for (x = 0; x < W; x += tw)
-      upload_strip(imp, t->cls, sel, 0, W, H, x, tw);
+      upload_strip(imp, t->cls, f, sel, W, H, x, tw);
 
    impact_op0(cb, IMP_OP_TEXLOAD_END);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
@@ -601,6 +710,56 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    impact_op0(cb, IMP_OP_RSS_RESTORE);
 }
 
+/* Host layout an image goes up in: L/LA/RGB storage by the expand path,
+ * except non-power-of-two images (traced only as INVALID_VALUE) [T]
+ */
+static const struct impact_host_fmt *
+upload_fmt(const struct gl_texture_image *img)
+{
+   if (!util_is_power_of_two_nonzero(img->Width) ||
+       !util_is_power_of_two_nonzero(img->Height))
+      return &host_rgba;
+   return host_fmt(img->TexFormat);
+}
+
+/* One slice of an image as packed rows of the host layout f */
+static bool
+copy_slice(struct gl_context *ctx, struct gl_texture_image *img,
+           unsigned slice, const struct impact_host_fmt *f, GLubyte *dst)
+{
+   const unsigned W = img->Width, H = img->Height;
+   const struct impact_host_fmt *src = host_fmt(img->TexFormat);
+   GLubyte *map;
+   GLint stride;
+   unsigned x, y;
+
+   ctx->Driver.MapTextureImage(ctx, img, slice, 0, 0, W, H, GL_MAP_READ_BIT,
+                               &map, &stride);
+   if (!map)
+      return false;
+   for (y = 0; y < H; y++, dst += W * f->cpp) {
+      const GLubyte *s = map + y * stride;
+
+      if (src == f) {
+         memcpy(dst, s, W * f->cpp);
+      } else {
+         /* L, LA, RGB storage as RGBA for the RGBA path */
+         for (x = 0; x < W; x++, s += src->cpp) {
+            dst[4 * x + 0] = s[0];
+            dst[4 * x + 1] = src == &host_rgb ? s[1] : s[0];
+            dst[4 * x + 2] = src == &host_rgb ? s[2] : s[0];
+            dst[4 * x + 3] = src == &host_la ? s[1] : 0xff;
+         }
+      }
+      /* ALPHA images are stored with zero colour, the board sees RGBA */
+      if (f == &host_rgba && img->_BaseFormat == GL_ALPHA)
+         for (x = 0; x < W; x++)
+            dst[4 * x + 0] = dst[4 * x + 1] = dst[4 * x + 2] = 0xff;
+   }
+   ctx->Driver.UnmapTextureImage(ctx, img, slice);
+   return true;
+}
+
 static bool
 upload_3d(struct impact_context *imp, struct impact_texobj *t,
           struct gl_texture_image *img)
@@ -608,29 +767,18 @@ upload_3d(struct impact_context *imp, struct impact_texobj *t,
    struct gl_context *ctx = &imp->glCtx;
    const unsigned W = img->Width, H = img->Height, D = img->Depth;
    struct impact_bo *bo;
-   GLubyte *map;
-   GLint stride;
-   unsigned y, z;
+   unsigned z;
    int sel;
 
    bo = impact_staging_get(imp, (uint64_t) W * H * D * 4);
    if (!bo)
       return false;
    for (z = 0; z < D; z++) {
-      GLubyte *dst = (GLubyte *) bo->map + (size_t) z * W * H * 4;
-
-      ctx->Driver.MapTextureImage(ctx, img, z, 0, 0, W, H, GL_MAP_READ_BIT,
-                                  &map, &stride);
-      if (!map) {
+      if (!copy_slice(ctx, img, z, &host_rgba,
+                      (GLubyte *) bo->map + (size_t) z * W * H * 4)) {
          impact_staging_put(imp, bo);
          return false;
       }
-      for (y = 0; y < H; y++)
-         memcpy(dst + y * W * 4, map + y * stride, W * 4);
-      ctx->Driver.UnmapTextureImage(ctx, img, z);
-      if (img->_BaseFormat == GL_ALPHA)
-         for (y = 0; y < W * H; y++)
-            dst[y * 4 + 0] = dst[y * 4 + 1] = dst[y * 4 + 2] = 0xff;
    }
 
    sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_READ);
@@ -646,38 +794,23 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
              unsigned lastw, unsigned lasth, bool mip)
 {
    struct gl_context *ctx = &imp->glCtx;
+   const struct impact_host_fmt *f = upload_fmt(img);
    const unsigned W = img->Width, H = img->Height;
    struct impact_bo *bo;
-   GLubyte *map, *dst;
-   GLint stride;
-   unsigned y, x;
    int sel;
 
-   bo = impact_staging_get(imp, (uint64_t) W * H * 4);
+   bo = impact_staging_get(imp, (uint64_t) W * H * f->cpp);
    if (!bo)
       return false;
-
-   ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, W, H, GL_MAP_READ_BIT,
-                               &map, &stride);
-   if (!map) {
+   if (!copy_slice(ctx, img, 0, f, bo->map)) {
       impact_staging_put(imp, bo);
       return false;
    }
-   dst = bo->map;
-   for (y = 0; y < H; y++) {
-      memcpy(dst + y * W * 4, map + y * stride, W * 4);
-      /* ALPHA images are stored with zero colour, the board sees RGBA */
-      if (img->_BaseFormat == GL_ALPHA)
-         for (x = 0; x < W; x++)
-            dst[(y * W + x) * 4 + 0] = dst[(y * W + x) * 4 + 1] =
-               dst[(y * W + x) * 4 + 2] = 0xff;
-   }
-   ctx->Driver.UnmapTextureImage(ctx, img, 0);
 
    sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_READ);
    if (sel >= 0)
-      emit_level_upload(imp, t, sel, W, H, hwlevel, last, lastw, lasth, mip,
-                        env_bits(impact_env_mode(ctx)));
+      emit_level_upload(imp, t, f, sel, W, H, hwlevel, last, lastw, lasth,
+                        mip, env_bits(impact_env_mode(ctx)));
    impact_staging_put(imp, bo);
    return sel >= 0;
 }
@@ -1091,6 +1224,19 @@ static mesa_format
 impactChooseTextureFormat(struct gl_context *ctx, GLenum target,
                           GLint internalFormat, GLenum format, GLenum type)
 {
+   /* L/LA/RGB go up as host bytes through the expand path; rgbatex keeps
+    * the RGBA images of the earlier path
+    */
+   if (!(IMPACT_DEBUG & IMPACT_DEBUG_RGBA_TEX)) {
+      switch (_mesa_base_tex_format(ctx, internalFormat)) {
+      case GL_LUMINANCE:
+         return MESA_FORMAT_L_UNORM8;
+      case GL_LUMINANCE_ALPHA:
+         return MESA_FORMAT_LA_UNORM8;
+      case GL_RGB:
+         return MESA_FORMAT_RGB_UNORM8;
+      }
+   }
    return MESA_FORMAT_RGBA_UNORM8;
 }
 
