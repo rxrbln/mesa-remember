@@ -331,6 +331,9 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
    /* Traced blend tokens take raw enums (0x6004, 0xd910) [T] */
    ctx->Extensions.EXT_blend_color = true;
    ctx->Extensions.EXT_blend_minmax = true;
+   /* SGIS_texture_border_clamp of the vendor list: 0x180 bits, 0x184/0x185 */
+   ctx->Extensions.ARB_texture_border_clamp =
+      !(IMPACT_DEBUG & IMPACT_DEBUG_NO_BORDER);
 
    impact_init_pipeline(ctx);
    impact_init_span_funcs(ctx);

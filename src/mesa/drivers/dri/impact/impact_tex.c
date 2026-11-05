@@ -29,8 +29,10 @@
  * (3D command reference §5.3, §6b, §6c) before the first draw that uses it;
  * texture state is the register list of §4.6, sent at the draw.
  *
- * Every internal format is stored and uploaded as RGBA: the traced RGBA
- * pixel-path chain covers all sizes, other formats take other chains.
+ * Mesa stores every image as RGBA bytes and the traced RGBA pixel-path chain
+ * uploads all sizes; the register words select the board's texel class per
+ * internal format (RGB, RGBA, 4/8/12-bit luminance, luminance-alpha), as the
+ * vendor client sends them for RGBA host data (sweeps t-fmt-*).
  */
 
 #include <errno.h>
@@ -58,8 +60,66 @@ struct impact_tex_level {
    uint32_t slot, w4, w5;
 };
 
+/* Register words of a texel class [T: t-fmt-*, 16x16 RGBA-ub host data] */
+struct impact_tex_class {
+   uint32_t r111;	/* class bits of 0x111, env and enable added */
+   uint32_t r180;	/* luminance size bits 3:2 of 0x180 */
+   uint32_t r1a1;	/* 0x1a1 without the mipmap field */
+   uint32_t r159;	/* pixel format bits 7:0 of RSS 0x159 */
+};
+
+static const struct impact_tex_class class_rgba = { 0x40818, 0, 0x34006, 0x80 };
+static const struct impact_tex_class class_rgb = { 0x40810, 0, 0x34004, 0x70 };
+static const struct impact_tex_class class_l4 = { 0x40400, 0, 0x34000, 0x90 };
+static const struct impact_tex_class class_l8 = { 0x40400, 0x4, 0x34020, 0x90 };
+static const struct impact_tex_class class_l12 = { 0x10400, 0x8, 0x34040, 0x91 };
+static const struct impact_tex_class class_la4 = { 0x40408, 0, 0x34002, 0xa0 };
+static const struct impact_tex_class class_la8 = { 0x40408, 0x4, 0x34022, 0xa0 };
+
+/* Traced internal formats only; ALPHA and INTENSITY formats emit nothing in
+ * the vendor client [T] and stay RGBA images (colour white for ALPHA)
+ */
+static const struct impact_tex_class *
+tex_class(GLenum base, GLint ifmt)
+{
+   if (IMPACT_DEBUG & IMPACT_DEBUG_RGBA_TEX)
+      return &class_rgba;
+   switch (base) {
+   case GL_RGB:
+      return &class_rgb;
+   case GL_LUMINANCE:
+      switch (ifmt) {
+      case GL_LUMINANCE4:
+         return &class_l4;
+      case GL_LUMINANCE12:
+      case GL_LUMINANCE16:
+         return &class_l12;
+      case 1:
+      case GL_LUMINANCE:
+      case GL_LUMINANCE8:
+         return &class_l8;
+      }
+      break;
+   case GL_LUMINANCE_ALPHA:
+      switch (ifmt) {
+      case GL_LUMINANCE4_ALPHA4:
+         return &class_la4;
+      case 2:
+      case GL_LUMINANCE_ALPHA:
+      case GL_LUMINANCE6_ALPHA2:
+      case GL_LUMINANCE8_ALPHA8:
+      case GL_LUMINANCE12_ALPHA12:
+      case GL_LUMINANCE16_ALPHA16:
+         return &class_la8;
+      }
+      break;
+   }
+   return &class_rgba;
+}
+
 struct impact_texobj {
    struct impact_texture_object base;
+   const struct impact_tex_class *cls;
    bool resident;		/* owns a TEX_ALLOC range */
    uint32_t offset;		/* bytes in texture memory */
    unsigned npages;
@@ -304,8 +364,9 @@ ilog2(unsigned v)
  * (mode 0x99, rows kept) [T]
  */
 static void
-upload_strip(struct impact_context *imp, int sel, uint32_t base_offset,
-             unsigned W, unsigned H, unsigned x0, unsigned tw)
+upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
+             int sel, uint32_t base_offset, unsigned W, unsigned H,
+             unsigned x0, unsigned tw)
 {
    const bool coalesce = tw == W && W > 1;
    const unsigned row_words = coalesce ? W * H : tw;
@@ -316,7 +377,9 @@ upload_strip(struct impact_context *imp, int sel, uint32_t base_offset,
    uint32_t w6, mul;
    const uint32_t e34[5] = { x0, 0, tw, H, (H << 16) | tw };
    static const uint32_t e43[6] = { 0, 0, 0, 0, 1, 0 };
-   const uint32_t r159[1][2] = { { 0x159, (bytes % 8) ? 0x00c10080 : 0x00c00080 } };
+   const uint32_t r159[1][2] = {
+      { 0x159, ((bytes % 8) ? 0x00c10000 : 0x00c00000) | cls->r159 }
+   };
    static const uint32_t r156[1][2] = { { 0x156, 0xffffffff } };
 
    /* cleanup word 6: image rows per transfer line [I: fits all traced] */
@@ -340,14 +403,30 @@ upload_strip(struct impact_context *imp, int sel, uint32_t base_offset,
 /* TexImage sequence of mgrTM_SendTexmode1 / mgrTM_DoTexLoad for one level
  * of W x H RGBA-ub texels at offset 0 of the host object on selector sel [T]
  */
+/* 0x111 env bits 2:1: DECAL 1, BLEND 2, MODULATE and REPLACE 0 [T] */
+static uint32_t
+env_bits(GLenum mode)
+{
+   switch (mode) {
+   case GL_DECAL:
+      return 1 << 1;
+   case GL_BLEND:
+      return 2 << 1;
+   default:
+      return 0;
+   }
+}
+
 static void
 emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
                   int sel, unsigned W, unsigned H, unsigned hwlevel,
-                  unsigned last, unsigned lastw, unsigned lasth, bool mip)
+                  unsigned last, unsigned lastw, unsigned lasth, bool mip,
+                  uint32_t env)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
    const uint32_t pre[3][3] = {
-      { 0x1a0, 0, 0x308 }, { 0x18b, 0, 0x302 }, { 0x111, 0x40818, 0x284 }
+      { 0x1a0, 0, 0x308 }, { 0x18b, 0, 0x302 },
+      { 0x111, t->cls->r111 | env, 0x284 }
    };
    const uint32_t e3d[6] = {
       W, 0, hwlevel, t->level[hwlevel].slot, t->level[hwlevel].w4,
@@ -364,7 +443,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
-   impact_reg1(cb, 0x1a1, mip ? 0x34e06 : 0x34006, 0x30a);
+   impact_reg1(cb, 0x1a1, t->cls->r1a1 | (mip ? 0xe00 : 0), 0x30a);
    impact_reg1(cb, 0x1a2, (ilog2(lasth) << 8) | (ilog2(lastw) << 4) | last,
                0x30c);
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
@@ -377,7 +456,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    /* strips of 64 texels for wide levels [T: 128, 256] */
    tw = W > 64 ? 64 : W;
    for (x = 0; x < W; x += tw)
-      upload_strip(imp, sel, 0, W, H, x, tw);
+      upload_strip(imp, t->cls, sel, 0, W, H, x, tw);
 
    impact_op0(cb, IMP_OP_TEXLOAD_END);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
@@ -420,7 +499,8 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
 
    sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_READ);
    if (sel >= 0)
-      emit_level_upload(imp, t, sel, W, H, hwlevel, last, lastw, lasth, mip);
+      emit_level_upload(imp, t, sel, W, H, hwlevel, last, lastw, lasth, mip,
+                        env_bits(ctx->Texture.FixedFuncUnit[0].EnvMode));
    impact_staging_put(imp, bo);
    return sel >= 0;
 }
@@ -440,14 +520,35 @@ is_mipmap_filter(GLenum f)
    return f != GL_NEAREST && f != GL_LINEAR;
 }
 
-/* Register 0x180: bit 16 always, 5 mipmap + 19, 6 linear between levels,
- * 7 MAG linear, 8 MIN linear, 11/12 + 14 S/T CLAMP; CLAMP_TO_EDGE has no
- * word of its own (REPEAT's), CLAMP is used for it [I]
+/* Wrap bits of 0x180: S CLAMP 11+14, T CLAMP 12+14, CLAMP_TO_BORDER both
+ * 11+12 [T]; one axis to border 11 or 12 alone, CLAMP_TO_EDGE (vendor:
+ * REPEAT's word) and MIRRORED_REPEAT as CLAMP / REPEAT [I]
  */
 static uint32_t
-filter_word(const struct gl_sampler_object *samp)
+wrap_bits(GLenum wrap, uint32_t axis)
 {
-   const GLenum min = samp->Attrib.MinFilter;
+   switch (wrap) {
+   case GL_CLAMP_TO_BORDER:
+      if (!(IMPACT_DEBUG & IMPACT_DEBUG_NO_BORDER))
+         return axis;
+      /* fallthrough */
+   case GL_CLAMP:
+   case GL_CLAMP_TO_EDGE:
+      return axis | 0x4000;
+   default:
+      return 0;
+   }
+}
+
+/* Register 0x180: bit 16 always, 5 mipmap + 19, 6 linear between levels,
+ * 7 MAG linear, 8 MIN linear, wrap bits 11/12/14 [T]
+ */
+uint32_t impact_tex_filter_word(GLenum min, GLenum mag, GLenum wrap_s,
+                                GLenum wrap_t);
+
+uint32_t
+impact_tex_filter_word(GLenum min, GLenum mag, GLenum wrap_s, GLenum wrap_t)
+{
    uint32_t w = 0x10000;
 
    if (is_mipmap_filter(min))
@@ -457,13 +558,21 @@ filter_word(const struct gl_sampler_object *samp)
    if (min == GL_LINEAR || min == GL_LINEAR_MIPMAP_NEAREST ||
        min == GL_LINEAR_MIPMAP_LINEAR)
       w |= 0x100;
-   if (samp->Attrib.MagFilter == GL_LINEAR)
+   if (mag == GL_LINEAR)
       w |= 0x80;
-   if (samp->Attrib.WrapS != GL_REPEAT)
-      w |= 0x800 | 0x4000;
-   if (samp->Attrib.WrapT != GL_REPEAT)
-      w |= 0x1000 | 0x4000;
-   return w;
+   return w | wrap_bits(wrap_s, 0x800) | wrap_bits(wrap_t, 0x1000);
+}
+
+/* Colours in 12-bit fractions, truncated: env colour 0x142 = G<<12 | R,
+ * 0x143 = B; border colour 0x184 = G<<12 | R, 0x185 = A<<12 | B [T:
+ * texenv-color, t-border-color]
+ */
+uint32_t impact_color12(float c);
+
+uint32_t
+impact_color12(float c)
+{
+   return (uint32_t)(CLAMP(c, 0.0f, 1.0f) * 4095.0f);
 }
 
 static uint32_t
@@ -514,6 +623,10 @@ impact_emit_texture_state(struct impact_context *imp)
 
    t->last_use = ++imp->screen->tram.clock;
    if (t->base.dirty || !t->resident || t->nlevels != nlevels) {
+      const struct gl_texture_image *img0 = tobj->Image[0][base];
+
+      t->cls = img0 ? tex_class(img0->_BaseFormat, img0->InternalFormat) :
+                      &class_rgba;
       tram_release(imp->screen, t);
       if (!assign_slots(imp->screen, t, w, h, nlevels)) {
          fprintf(stderr, "impact: texture of %ux%u exceeds texture memory\n",
@@ -527,22 +640,14 @@ impact_emit_texture_state(struct impact_context *imp)
       t->base.dirty = false;
    }
 
-   /* register 0x111: RGBA class word, env bits 2:1 DECAL 1 / BLEND 2,
-    * bit 0 enabled; REPLACE uses the MODULATE word [T]
-    */
-   env = 0x40818;
-   if (u->EnvMode == GL_DECAL)
-      env |= 1 << 1;
-   else if (u->EnvMode == GL_BLEND)
-      env |= 2 << 1;
+   /* register 0x111: class word, env bits, bit 0 enabled [T] */
+   env = t->cls->r111 | env_bits(u->EnvMode);
 
    if (u->EnvMode == GL_BLEND) {
-      /* 0x142 = G<<12 | R, 0x143 = B in 12-bit fractions (texenv-color) [I] */
-      const uint32_t r = lroundf(CLAMP(u->EnvColor[0], 0.0f, 1.0f) * 4095.0f);
-      const uint32_t g = lroundf(CLAMP(u->EnvColor[1], 0.0f, 1.0f) * 4095.0f);
-      const uint32_t b = lroundf(CLAMP(u->EnvColor[2], 0.0f, 1.0f) * 4095.0f);
       const uint32_t ec[2][3] = {
-         { 0x142, (g << 12) | r, 0x296 }, { 0x143, b, 0x298 }
+         { 0x142, impact_color12(u->EnvColor[1]) << 12 |
+                  impact_color12(u->EnvColor[0]), 0x296 },
+         { 0x143, impact_color12(u->EnvColor[2]), 0x298 }
       };
       impact_reglist(cb, ec, 2);
    }
@@ -551,8 +656,14 @@ impact_emit_texture_state(struct impact_context *imp)
    imp->tex_on = true;
    {
       const uint32_t r111[3] = { 0x111, env | 1, 0x284 };
-      static const uint32_t r184[3][3] = {
-         { 0x184, 0, 0x2f6 }, { 0x185, 0, 0x2f8 }, { 0x190, 0, 0xc52 }
+      const float *bc = samp->Attrib.state.border_color.f;
+      const bool border = !(IMPACT_DEBUG & IMPACT_DEBUG_NO_BORDER);
+      const uint32_t r184[3][3] = {
+         { 0x184, border ? impact_color12(bc[1]) << 12 | impact_color12(bc[0]) : 0,
+           0x2f6 },
+         { 0x185, border ? impact_color12(bc[3]) << 12 | impact_color12(bc[2]) : 0,
+           0x2f8 },
+         { 0x190, 0, 0xc52 }
       };
       const uint32_t dims[3][3] = {
          { 0x181, (ilog2(h[0]) << 12) | (ilog2(w[0]) << 8) |
@@ -562,7 +673,11 @@ impact_emit_texture_state(struct impact_context *imp)
          { 0x18c, (rotr16(w[0], 3) << 16) | h[0], 0x304 },
       };
 
-      impact_reg1(cb, 0x180, filter_word(samp), 0x2ee);
+      impact_reg1(cb, 0x180, t->cls->r180 |
+                  impact_tex_filter_word(samp->Attrib.MinFilter,
+                                         samp->Attrib.MagFilter,
+                                         samp->Attrib.WrapS,
+                                         samp->Attrib.WrapT), 0x2ee);
       impact_op0(cb, IMP_OP_TEX_ENABLE);
       impact_reglist(cb, &r111, 1);
       impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
@@ -599,6 +714,7 @@ impactNewTextureObject(struct gl_context *ctx, GLuint name, GLenum target)
    _mesa_initialize_texture_object(ctx, &t->base.base, name, target);
    t->base.slot = IMPACT_SLOT_NONE;
    t->base.dirty = true;
+   t->cls = &class_rgba;
    return &t->base.base;
 }
 
