@@ -284,6 +284,9 @@ impactInitScreen(__DRIscreen *sPriv)
    if (impact_getparam(sPriv->fd, IMPACT_PARAM_MAX_SELECTORS, &v) || !v)
       goto fail;
    screen->max_sel = MIN2(v, 3);
+   /* libGLcore: IMPACT/<GEs>/<RSSs>/<TRAM MiB per RSS> */
+   snprintf(screen->renderer, sizeof(screen->renderer), "IMPACT/%u/%u/%u",
+            screen->num_ge, screen->num_rss, (unsigned) (screen->tex_mem >> 20));
 
    if (!impact_bo_manager_init(&screen->bom, sPriv->fd))
       goto fail;

@@ -93,6 +93,19 @@ impact_finish(struct impact_context *imp)
    impact_cmd_wait_seq(&imp->cmd, imp->cmd.last_seq, false);
 }
 
+static const GLubyte *
+impactGetString(struct gl_context *ctx, GLenum name)
+{
+   switch (name) {
+   case GL_VENDOR:
+      return (const GLubyte *) "SGI";
+   case GL_RENDERER:
+      return (const GLubyte *) IMPACT_CONTEXT(ctx)->screen->renderer;
+   default:
+      return NULL;
+   }
+}
+
 /* glFlush: 0x3600 [T]; IMPACT_SUBMIT_FLUSH has the kernel write the
  * 0x20010 flag of the vendor client after the stream
  */
@@ -300,6 +313,7 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
 
    _mesa_init_driver_functions(&functions);
    _tnl_init_driver_draw_function(&functions);
+   functions.GetString = impactGetString;
    functions.Flush = impactFlush;
    functions.Finish = impactFinish;
    impactInitStateFuncs(&functions);

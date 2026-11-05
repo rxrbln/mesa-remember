@@ -52,6 +52,7 @@ struct impact_screen {
    unsigned max_sel;
    bool ge_ucode;
    struct impact_tram tram;
+   char renderer[40];	/* vendor GL_RENDERER "IMPACT/<GE>/<RSS>/<TRAM>" */
 };
 
 #define IMPACT_RB_CLASS 0x696d7063	/* "impc" */
