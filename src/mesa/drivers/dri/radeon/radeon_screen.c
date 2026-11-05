@@ -86,6 +86,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
                   DRI_CONF_ENUM(2,"Bypass the TCL pipeline") \
                   DRI_CONF_ENUM(3,"Bypass the TCL pipeline with state-based machine code generated on-the-fly"))
 
+#define DRI_CONF_TEXTURE_TILING(def) \
+   DRI_CONF_OPT_B(texture_tiling, def, "Macro tile single level 2D textures")
+
 #define DRI_CONF_NO_NEG_LOD_BIAS(def) \
    DRI_CONF_OPT_B(no_neg_lod_bias, def, "Forbid negative texture LOD bias")
 
@@ -100,6 +103,7 @@ static const driOptionDescription radeon_driconf[] = {
         DRI_CONF_FTHROTTLE_MODE(DRI_CONF_FTHROTTLE_IRQS)
         DRI_CONF_MAX_TEXTURE_UNITS(3,2,3)
         DRI_CONF_HYPERZ(false)
+        DRI_CONF_TEXTURE_TILING(false)
         DRI_CONF_COMMAND_BUFFER_SIZE(8, 8, 32)
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_QUALITY
@@ -119,6 +123,7 @@ static const driOptionDescription radeon_driconf[] = {
         DRI_CONF_FTHROTTLE_MODE(DRI_CONF_FTHROTTLE_IRQS)
         DRI_CONF_MAX_TEXTURE_UNITS(6,2,6)
         DRI_CONF_HYPERZ(false)
+        DRI_CONF_TEXTURE_TILING(false)
         DRI_CONF_COMMAND_BUFFER_SIZE(8, 8, 32)
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_QUALITY

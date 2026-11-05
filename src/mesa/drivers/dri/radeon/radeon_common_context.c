@@ -190,6 +190,7 @@ GLboolean radeonInitContext(radeonContextPtr radeon,
 	radeon->texture_row_align = 32;
 	radeon->texture_rect_row_align = 64;
 	radeon->texture_compressed_row_align = 32;
+	radeon->texture_tiling = driQueryOptionb(&radeon->optionCache, "texture_tiling");
 
 	radeon_init_dma(radeon);
 

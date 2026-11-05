@@ -1,6 +1,7 @@
 /*
  * Copyright (C) 2009 Maciej Cencora.
  * Copyright (C) 2008 Nicolai Haehnle.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -84,13 +85,8 @@ unsigned get_texture_image_size(
 
 		return rowStride * ((height + blockHeight - 1) / blockHeight) * depth;
 	} else if (tiling) {
-		/* Need to align height to tile height */
-		unsigned tileWidth, tileHeight;
-
-		get_tile_size(format, &tileWidth, &tileHeight);
-		tileHeight--;
-
-		height = (height + tileHeight) & ~tileHeight;
+		/* R100/R200 macro tiles: 16 rows, as the DDX (drmmode_get_height_align) */
+		height = ALIGN(height, RADEON_MACRO_TILE_ROWS);
 	}
 
 	return rowStride * height * depth;
@@ -106,9 +102,7 @@ unsigned get_texture_image_row_stride(radeonContextPtr rmesa, mesa_format format
 		if (!util_is_power_of_two_or_zero(width) || target == GL_TEXTURE_RECTANGLE) {
 			row_align = rmesa->texture_rect_row_align - 1;
 		} else if (tiling) {
-			unsigned tileWidth, tileHeight;
-			get_tile_size(format, &tileWidth, &tileHeight);
-			row_align = tileWidth * _mesa_get_format_bytes(format) - 1;
+			row_align = RADEON_MACRO_TILE_PITCH - 1;
 		} else {
 			row_align = rmesa->texture_row_align - 1;
 		}
@@ -182,9 +176,6 @@ radeon_mipmap_tree* radeon_miptree_create(radeonContextPtr rmesa,
 {
 	radeon_mipmap_tree *mt = CALLOC_STRUCT(_radeon_mipmap_tree);
 
-	radeon_print(RADEON_TEXTURE, RADEON_NORMAL,
-		"%s(%p) new tree is %p.\n",
-		__func__, rmesa, mt);
 
 	mt->mesaFormat = mesaFormat;
 	mt->refcount = 1;
@@ -203,6 +194,19 @@ radeon_mipmap_tree* radeon_miptree_create(radeonContextPtr rmesa,
                             0, mt->totalsize, 1024,
                             RADEON_GEM_DOMAIN_VRAM,
                             0);
+
+	/* the kernel sets the TXOFFSET and color pitch tile bits from the bo */
+	if (mt->bo && tilebits) {
+		if (radeon_bo_set_tiling(mt->bo, RADEON_TILING_MACRO,
+					 mt->levels[baseLevel].rowstride))
+			mt->tilebits = 0;
+		else
+			mt->bo->flags |= RADEON_BO_FLAGS_MACRO_TILE;
+	}
+
+	radeon_print(RADEON_TEXTURE, RADEON_NORMAL,
+		"%s(%p) new tree is %p, %ux%u, %u levels, tilebits %x.\n",
+		__func__, rmesa, mt, width0, height0, numLevels, mt->tilebits);
 
 	return mt;
 }
@@ -390,7 +394,8 @@ radeon_miptree_image_offset(radeon_mipmap_tree *mt,
 /**
  * Ensure that the given image is stored in the given miptree from now on.
  */
-static void migrate_image_to_miptree(radeon_mipmap_tree *mt,
+static void migrate_image_to_miptree(radeonContextPtr rmesa,
+									 radeon_mipmap_tree *mt,
 									 radeon_texture_image *image,
 									 int face, int level)
 {
@@ -406,6 +411,24 @@ static void migrate_image_to_miptree(radeon_mipmap_tree *mt,
 	radeon_print(RADEON_TEXTURE, RADEON_VERBOSE,
 			"%s miptree %p, image %p, face %d, level %d.\n",
 			__func__, mt, image, face, level);
+
+	/* tiled levels are copied by the engine, which tiles and untiles */
+	if (image->mt && (mt->tilebits || image->mt->tilebits)) {
+		radeon_mipmap_level *srclvl = &image->mt->levels[image->base.Base.Level];
+		mesa_format format = mt->mesaFormat;
+		unsigned cpp = _mesa_get_format_bytes(format);
+
+		if (!rmesa->vtbl.blit(&rmesa->glCtx, image->mt->bo, srclvl->faces[face].offset,
+				      format, srclvl->rowstride / cpp, srclvl->width, srclvl->height,
+				      0, 0, mt->bo, dstlvl->faces[face].offset, format,
+				      dstlvl->rowstride / cpp, dstlvl->width, dstlvl->height, 0, 0,
+				      dstlvl->width, dstlvl->height, GL_FALSE))
+			fprintf(stderr, "%s: tiled level %d blit failed\n", __func__, level);
+
+		radeon_miptree_unreference(&image->mt);
+		radeon_miptree_reference(mt, &image->mt);
+		return;
+	}
 
 	radeon_bo_map(mt->bo, GL_TRUE);
 	dest = mt->bo->ptr + dstlvl->faces[face].offset;
@@ -559,7 +582,7 @@ int radeon_validate_texture_miptree(struct gl_context * ctx,
 				if (src_bo && radeon_bo_is_referenced_by_cs(src_bo, rmesa->cmdbuf.cs)) {
 					radeon_firevertices(rmesa);
 				}
-				migrate_image_to_miptree(t->mt, img, face, level);
+				migrate_image_to_miptree(rmesa, t->mt, img, face, level);
 			} else
 				radeon_print(RADEON_TEXTURE, RADEON_TRACE, "OK\n");
 		}

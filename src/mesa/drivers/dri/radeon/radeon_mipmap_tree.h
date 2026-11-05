@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2008 Nicolai Haehnle.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * All Rights Reserved.
  *
@@ -50,6 +51,10 @@ struct _radeon_mipmap_level {
 
 /* store the max possible in the miptree */
 #define RADEON_MIPTREE_MAX_TEXTURE_LEVELS 15
+
+/* pre-R600 macro tiled surfaces: pitch and row alignment as the DDX uses */
+#define RADEON_MACRO_TILE_PITCH 256
+#define RADEON_MACRO_TILE_ROWS 16
 
 /**
  * A mipmap tree contains texture images in the layout that the hardware

@@ -167,6 +167,11 @@ struct _radeon_texture_image {
 	struct _radeon_mipmap_tree *mt;
 	struct radeon_bo *bo;
 	GLboolean used_as_render_target;
+
+	/* linear staging of a mapped region of a tiled miptree level */
+	struct radeon_bo *map_bo;
+	GLuint map_x, map_y, map_w, map_h, map_pitch;
+	GLbitfield map_mode;
 };
 
 
@@ -383,6 +388,7 @@ struct radeon_context {
    uint32_t              texture_row_align;
    uint32_t              texture_rect_row_align;
    uint32_t              texture_compressed_row_align;
+   GLboolean             texture_tiling;
 
   struct radeon_dma dma;
   struct radeon_hw_state hw;

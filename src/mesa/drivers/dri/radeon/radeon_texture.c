@@ -1,6 +1,7 @@
 /*
  * Copyright (C) 2009 Maciej Cencora.
  * Copyright (C) 2008 Nicolai Haehnle.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * Copyright (C) The Weather Channel, Inc.  2002.  All Rights Reserved.
  *
  * The Weather Channel (TM) funded Tungsten Graphics to develop the
@@ -178,6 +179,32 @@ radeon_map_texture_image(struct gl_context *ctx,
 		radeon_bo_map(image->bo, write);
 		*stride = get_texture_image_row_stride(rmesa, texImage->TexFormat, width, 0, texImage->TexObject->Target);
 		*map = bo->ptr;
+	} else if (likely(mt) && mt->tilebits) {
+		radeon_mipmap_level *lvl = &mt->levels[texImage->Level];
+		const GLuint face_offset = lvl->faces[image->base.Base.Face].offset;
+		const GLuint cpp = _mesa_get_format_bytes(texImage->TexFormat);
+
+		/* engine blits tile and untile; pitch >= 32 pixels for the blit target */
+		assert(!image->map_bo);
+		image->map_x = x;
+		image->map_y = y;
+		image->map_w = w;
+		image->map_h = h;
+		image->map_pitch = MAX2(ALIGN(w, 32), 32);
+		image->map_mode = mode;
+		image->map_bo = radeon_bo_open(rmesa->radeonScreen->bom, 0,
+					       image->map_pitch * cpp * h, 4096,
+					       RADEON_GEM_DOMAIN_GTT, 0);
+		if (!(mode & GL_MAP_INVALIDATE_RANGE_BIT) &&
+		    !rmesa->vtbl.blit(ctx, mt->bo, face_offset, texImage->TexFormat,
+				      lvl->rowstride / cpp, lvl->width, lvl->height, x, y,
+				      image->map_bo, 0, texImage->TexFormat, image->map_pitch,
+				      w, h, 0, 0, w, h, GL_FALSE))
+			fprintf(stderr, "%s: tiled level readback failed\n", __func__);
+		radeon_bo_map(image->map_bo, write);
+		*stride = image->map_pitch * cpp;
+		*map = image->map_bo->ptr;
+		return;
 	} else if (likely(mt)) {
 		void *base;
 		radeon_mipmap_level *lvl = &image->mt->levels[texImage->Level];
@@ -205,7 +232,23 @@ radeon_unmap_texture_image(struct gl_context *ctx,
 {
 	radeon_texture_image *image = get_radeon_texture_image(texImage);
 
-	if (image->bo)
+	if (image->map_bo) {
+		radeonContextPtr rmesa = RADEON_CONTEXT(ctx);
+		radeon_mipmap_tree *mt = image->mt;
+		radeon_mipmap_level *lvl = &mt->levels[texImage->Level];
+		const GLuint cpp = _mesa_get_format_bytes(texImage->TexFormat);
+
+		radeon_bo_unmap(image->map_bo);
+		if ((image->map_mode & GL_MAP_WRITE_BIT) &&
+		    !rmesa->vtbl.blit(ctx, image->map_bo, 0, texImage->TexFormat, image->map_pitch,
+				      image->map_w, image->map_h, 0, 0, mt->bo,
+				      lvl->faces[image->base.Base.Face].offset, texImage->TexFormat,
+				      lvl->rowstride / cpp, lvl->width, lvl->height,
+				      image->map_x, image->map_y, image->map_w, image->map_h, GL_FALSE))
+			fprintf(stderr, "%s: tiled level upload failed\n", __func__);
+		radeon_bo_unref(image->map_bo);
+		image->map_bo = NULL;
+	} else if (image->bo)
 		radeon_bo_unmap(image->bo);
 	else if (image->mt)
 		radeon_bo_unmap(image->mt->bo);
@@ -637,6 +680,25 @@ radeon_init_common_texture_funcs(radeonContextPtr radeon,
 	radeonInitTextureFormats();
 }
 
+/*
+ * Macro tiling for single level 2D textures: the sampler derives the pitch of
+ * power of two textures from the width, so rows must already be a multiple of
+ * the macro tile pitch.  Mip chains stay linear: the hw level placement in a
+ * tiled chain is not known.  Uploads and readbacks go through engine blits.
+ */
+static GLboolean radeon_texture_tiling(radeonContextPtr rmesa, GLenum target,
+				       mesa_format format, GLboolean single_level,
+				       int width, int height)
+{
+	const GLuint row = width * _mesa_get_format_bytes(format);
+
+	return rmesa->texture_tiling && single_level && target == GL_TEXTURE_2D &&
+	       !_mesa_is_format_compressed(format) &&
+	       util_is_power_of_two_nonzero(width) && util_is_power_of_two_nonzero(height) &&
+	       row % RADEON_MACRO_TILE_PITCH == 0 && height >= RADEON_MACRO_TILE_ROWS &&
+	       rmesa->vtbl.check_blit(format, width);
+}
+
 static radeon_mipmap_tree *radeon_miptree_create_for_teximage(radeonContextPtr rmesa,
 						       struct gl_texture_object *texObj,
 						       struct gl_texture_image *texImage)
@@ -687,5 +749,7 @@ static radeon_mipmap_tree *radeon_miptree_create_for_teximage(radeonContextPtr r
 	return  radeon_miptree_create(rmesa, texObj->Target,
 				      texImage->TexFormat, firstLevel, lastLevel - firstLevel + 1,
 				      width, height, depth,
-				      t->tile_bits);
+				      radeon_texture_tiling(rmesa, texObj->Target, texImage->TexFormat,
+							    firstLevel == lastLevel, width, height) ?
+				      RADEON_TXO_MACRO_TILE : t->tile_bits);
 }
