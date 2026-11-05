@@ -40,6 +40,7 @@
 #define ODY_R_DEPTHFUNC		0x00010420
 #define ODY_R_LOGICOP		0x00010422
 #define ODY_R_POLYMODE		0x00010415
+#define ODY_R_POLYOFS		0x00010458
 #define ODY_R_BLEND		0x00010c21	/* 3 words */
 #define ODY_R_MASKS		0x00010452
 #define ODY_R_SCISSOR		0x0001081d	/* 2 words */

@@ -71,7 +71,7 @@ struct ody_xform {
 
 struct ody_hw {
 	uint32_t enables, enables2;
-	uint32_t stencil, alpha, depthfunc, logicop, polymode;
+	uint32_t stencil, alpha, depthfunc, logicop, polymode, polyofs;
 	uint32_t blend[3], masks, scissor[2], widths[2], lstipple[3];
 	uint32_t pstipple_en, pstipple[32];
 	uint32_t texenv[5], fog[6];
@@ -217,6 +217,7 @@ void ody_xform_blocks(const struct ody_xform *xf, const GLfloat *mvp, const GLfl
 		      const GLfloat *P, uint32_t comb[16], uint32_t v1df[4]);
 void ody_fog_words(struct gl_context *ctx, const struct ody_xform *xf, uint32_t w[4]);
 float ody_window_to_norm_eye_z(const struct ody_xform *xf, float wz);
+uint32_t ody_polygon_offset_word(struct gl_context *ctx, const struct ody_xform *xf);
 bool ody_tcl_capable(struct gl_context *ctx);
 
 /* odyssey_render.c */
@@ -227,6 +228,7 @@ extern const struct tnl_pipeline_stage *ody_pipeline[];
 /* odyssey_tex.c */
 void ody_init_texture_funcs(struct dd_function_table *functions);
 bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw);
+void ody_tex_use_bos(struct ody_context *octx);
 
 /* odyssey_pixel.c */
 void ody_init_pixel_funcs(struct dd_function_table *functions);

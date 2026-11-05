@@ -236,6 +236,8 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		e |= 1u << 3;
 	if (ctx->Polygon.StippleFlag)
 		e |= 1u << 4;
+	if (ctx->Polygon.OffsetFill)
+		e |= 1u << 7;
 	if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode != GL_FRONT_AND_BACK)
 		e |= 1u << 8;
 	if (ctx->Light.ShadeModel == GL_FLAT)
@@ -310,6 +312,7 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 			n->scissor[1] = ody_scissor_word(y0, y1);
 		}
 	}
+	n->polyofs = ody_polygon_offset_word(ctx, &octx->xf);
 	n->polymode = ctx->Polygon.FrontMode == GL_LINE && ctx->Polygon.BackMode == GL_LINE ?
 		      0x5 : 0xa;
 	n->widths[0] = (uint32_t)(CLAMP(ctx->Line.Width, ctx->Const.MinLineWidth,
@@ -483,6 +486,7 @@ void ody_validate(struct gl_context *ctx)
 
 	raster = force || CHANGED(enables) || CHANGED(enables2) || CHANGED(depthfunc) ||
 		 CHANGED(stencil) || CHANGED(alpha) || CHANGED(logicop) || CHANGED(polymode) ||
+		 CHANGED(polyofs) ||
 		 CHANGED(blend) || CHANGED(masks) || CHANGED(scissor) || CHANGED(widths) ||
 		 CHANGED(lstipple) || CHANGED(pstipple) || CHANGED(texenv) || CHANGED(fog);
 	if (raster) {
@@ -521,6 +525,11 @@ void ody_validate(struct gl_context *ctx)
 			ody_cmd_space(octx, 2);
 			ody_out(octx, ODY_R_POLYMODE);
 			ody_out(octx, n->polymode);
+		}
+		if (CHANGED(polyofs)) {
+			ody_cmd_space(octx, 2);
+			ody_out(octx, ODY_R_POLYOFS);
+			ody_out(octx, n->polyofs);
 		}
 		if (CHANGED(blend))
 			ody_out_pkt(octx, ODY_R_BLEND, n->blend, 3);
@@ -609,7 +618,7 @@ void ody_serialize_restore(struct ody_context *octx)
 	ody_rst_out(octx, s->texsetup, 7);
 	ody_rst_out(octx, raster_const, ARRAY_SIZE(raster_const));
 	RST(ODY_R_BLEND, s->blend[0], s->blend[1], s->blend[2], ODY_R_DEPTHFUNC, s->depthfunc,
-	    ODY_R_STENCIL, s->stencil, ODY_R_ALPHA, s->alpha, ODY_R_FOG);
+	    ODY_R_STENCIL, s->stencil, ODY_R_ALPHA, s->alpha, ODY_R_POLYOFS, s->polyofs, ODY_R_FOG);
 	ody_rst_out(octx, s->fog, 6);
 	if (s->textured) {
 		RST(ODY_R_TEX13);

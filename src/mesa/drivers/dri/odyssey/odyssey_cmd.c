@@ -25,6 +25,8 @@
 
 #define ODY_CMD_INITIAL		8192
 #define ODY_CMD_DEFAULT_MAX	65536
+/* words a primitive may run past the batch limit (one vertex and End) */
+#define ODY_CMD_PRIM_SLACK	64
 
 static bool ody_grow(uint32_t **buf, unsigned *size, unsigned need)
 {
@@ -43,8 +45,8 @@ static bool ody_grow(uint32_t **buf, unsigned *size, unsigned need)
 
 bool ody_cmd_init(struct ody_context *octx)
 {
-	octx->max_dw = octx->screen->max_submit_dw ? octx->screen->max_submit_dw
-						   : ODY_CMD_DEFAULT_MAX;
+	octx->max_dw = (octx->screen->max_submit_dw ? octx->screen->max_submit_dw
+						    : ODY_CMD_DEFAULT_MAX) - ODY_CMD_PRIM_SLACK;
 	octx->first_submit = true;
 	return ody_grow(&octx->cmd, &octx->cmd_size, MIN2(ODY_CMD_INITIAL, octx->max_dw)) &&
 	       ody_grow(&octx->rst, &octx->rst_size, 1024) &&
@@ -83,6 +85,7 @@ static void ody_batch_begin(struct ody_context *octx)
 	ody_serialize_restore(octx);
 	if (octx->target)
 		ody_cmd_use_bo(octx, octx->target->bo);
+	ody_tex_use_bos(octx);
 }
 
 bool ody_cmd_fits(struct ody_context *octx, unsigned n)
@@ -90,13 +93,15 @@ bool ody_cmd_fits(struct ody_context *octx, unsigned n)
 	return octx->cmd_count + n <= octx->max_dw;
 }
 
-/* room for n more words; a full batch is submitted first */
+/*
+ * Room for n more words; a full batch is submitted first, except inside a
+ * primitive: the primitive code sizes its pieces to the limit and the
+ * slack below the kernel's maximum takes the rest.
+ */
 void ody_cmd_space(struct ody_context *octx, unsigned n)
 {
-	if (octx->cmd_count && octx->cmd_count + n > octx->max_dw) {
-		assert(!octx->in_prim);
+	if (octx->cmd_count && octx->cmd_count + n > octx->max_dw && !octx->in_prim)
 		ody_cmd_flush(octx);
-	}
 	if (octx->cmd_count + n > octx->cmd_size &&
 	    !ody_grow(&octx->cmd, &octx->cmd_size, octx->cmd_count + n)) {
 		fprintf(stderr, "odyssey: out of memory for %u command words\n",

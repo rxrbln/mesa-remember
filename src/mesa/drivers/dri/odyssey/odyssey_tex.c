@@ -233,8 +233,9 @@ static bool ody_upload_level(struct ody_context *octx, struct ody_tex_obj *t,
 	ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, w, h, GL_MAP_READ_BIT, &map, &stride);
 	if (!map)
 		return false;
-	/* a PIO transfer never spans two batches */
-	ody_cmd_space(octx, 256 + 5 * w * h);
+	/* a PIO transfer never spans two batches: the setup words and the rows */
+	ody_cmd_space(octx, 192 + (st->alpha8 ? h * (w / 16) * 5 :
+				   w >= 16 ? h * (w / 16) * 17 : h * (4 + w)));
 
 	ody_cmd_space(octx, 6);
 	ody_out(octx, ODY_R_PIXMODE);
@@ -548,6 +549,19 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 	hw->texlevels = levels;
 	octx->tex_bound = tObj;
 	return true;
+}
+
+/* a new batch names the levels the board samples */
+void ody_tex_use_bos(struct ody_context *octx)
+{
+	struct ody_tex_obj *t;
+	unsigned i;
+
+	if (!octx->hw.textured || !octx->tex_bound)
+		return;
+	t = ody_tex_obj(octx->tex_bound);
+	for (i = 0; i < ODY_TEX_LEVELS; i++)
+		ody_cmd_use_bo(octx, t->level[i]);
 }
 
 void ody_init_texture_funcs(struct dd_function_table *functions)

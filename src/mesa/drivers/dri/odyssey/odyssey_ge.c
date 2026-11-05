@@ -16,6 +16,7 @@
  * store GL element (r, c) at index 4c + r.
  */
 #include <math.h>
+#include <string.h>
 
 #include "main/glheader.h"
 #include "main/context.h"
@@ -328,6 +329,46 @@ void ody_fog_words(struct gl_context *ctx, const struct ody_xform *xf, uint32_t 
 	w[1] = ((shift << 12) & 0x7000) | ((uint32_t)(int)(float)(256.0f * o) & 0xfff);
 	w[2] = (trunc12(p[0]) << 12) | trunc12(p[1]);
 	w[3] = (trunc12(p[2]) << 12) | trunc12(p[3]);
+}
+
+/*
+ * glPolygonOffset word 0x10458 (__glOdyim_PolygonOffset 0xd961a84 and
+ * ...EXT 0xd961af4, S): the factor scaled by the eye-space x extent at the
+ * far plane times tan(70 degrees) (GL_POLYGON_OFFSET_LIMIT_ANGLE default,
+ * ValidateContext 0xd96dea0) over 2^-23 * width * (f - n), / 16, plus
+ * 2 * units, clamped to 25 bits.  Matches the eight identity-projection
+ * sweep cases (T); the perspective case of gl-scene is not reproduced
+ * (NOTES.md "Open").
+ */
+uint32_t ody_polygon_offset_word(struct gl_context *ctx, const struct ody_xform *xf)
+{
+	const GLfloat *P = ctx->ProjectionMatrixStack.Top->m;
+	const float u0 = 1.0f / 8388608.0f;
+	const float tan_limit = (float)tan(70.0 * 3.141592653589793 / 180.0);
+	const float width = ctx->DrawBuffer ? (float)ctx->DrawBuffer->Width : 0.0f;
+	const float ff = (float)-xf->f;
+	const float wf = P[15] + P[11] * ff, zf = (P[14] + P[10] * ff) / wf;
+	float Q[16], x1, x2, w1, w2, scale, v;
+
+	_math_matrix_analyse(ctx->ProjectionMatrixStack.Top);
+	/* the inverse in GL order: Q[4c + r] = P^-1 (r, c) */
+	memcpy(Q, ctx->ProjectionMatrixStack.Top->inv, sizeof(Q));
+	w1 = Q[15] + -Q[3] + Q[11] * zf;
+	x1 = (Q[12] + -Q[0] + Q[8] * zf) / w1;
+	w2 = Q[15] + Q[3] + Q[11] * zf;
+	x2 = (Q[12] + Q[0] + Q[8] * zf) / w2;
+	scale = u0;
+	if (width > 0.0f)
+		scale *= width;
+	if (xf->n != xf->f)
+		scale = (float)((double)scale * (xf->f - xf->n));
+	scale = (float)(fabs((double)(x2 - x1)) * (double)tan_limit / (double)scale);
+	v = ctx->Polygon.OffsetFactor * scale / 16.0f + ctx->Polygon.OffsetUnits * 2.0f;
+	if (v > 16777215.0f)
+		v = 16777215.0f;
+	else if (v < -16777216.0f)
+		v = -16777216.0f;
+	return (uint32_t)(int)v & 0x1ffffff;
 }
 
 /*
