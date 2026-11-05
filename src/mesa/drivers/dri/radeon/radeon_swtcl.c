@@ -451,6 +451,211 @@ radeon_emit_elt_verts(struct gl_context *ctx, const GLuint *elts,
 /**********************************************************************/
 
 
+/*
+ * Indexed draws on the hw index walk: each vertex once into a DMA region,
+ * then 3D_RNDR_GEN_INDX_PRIM with PRIM_WALK_IND over 16 bit indices, as the
+ * TCL path emits them, here with TCL bypassed.  Primitives keep the hw
+ * primitive and vertex order of the non-indexed DMA path (t_dd_dmatmp.h):
+ * smooth strips, fans and polygons as indexed strips and fans; the others as
+ * triangle lists in the order of t_vb_rendertmp.h and the t_dd_triemit.h quad.
+ */
+#define RADEON_HW_ELTS_CHUNK 300
+#define RADEON_HW_ELTS_MIN_VERTS 32
+
+enum radeon_elt_kind { ELT_NONE, ELT_LIST, ELT_STRIP, ELT_FAN };
+
+/* how a primitive goes out and how many indices it emits as a list */
+static enum radeon_elt_kind radeon_hw_elts_kind(struct gl_context *ctx, GLenum mode, GLuint n,
+                                                GLuint *list_idx)
+{
+   const GLboolean smooth = ctx->Light.ShadeModel == GL_SMOOTH;
+
+   *list_idx = 0;
+   switch (mode) {
+   case GL_TRIANGLES:
+      *list_idx = n / 3 * 3;
+      return ELT_LIST;
+   case GL_TRIANGLE_STRIP:
+      return n >= 3 ? ELT_STRIP : ELT_NONE;
+   case GL_QUAD_STRIP:
+      if (smooth)
+         return n >= 4 ? ELT_STRIP : ELT_NONE;
+      *list_idx = n >= 4 ? (n - 2) / 2 * 6 : 0;
+      return ELT_LIST;
+   case GL_TRIANGLE_FAN:
+      return n >= 3 ? ELT_FAN : ELT_NONE;
+   case GL_POLYGON:
+      if (smooth)
+         return n >= 3 ? ELT_FAN : ELT_NONE;
+      *list_idx = n >= 3 ? (n - 2) * 3 : 0;
+      return ELT_LIST;
+   case GL_QUADS:
+      *list_idx = n / 4 * 6;
+      return ELT_LIST;
+   default:
+      return ~0;
+   }
+}
+
+/* index packets and indices of a strip or fan in chunks: strips overlap 2 at
+ * even steps (parity kept), fans repeat the first index */
+static GLuint radeon_hw_elts_chunks(enum radeon_elt_kind kind, GLuint n, GLuint *nidx)
+{
+   const GLuint step = RADEON_HW_ELTS_CHUNK - 2;
+   const GLuint packets = n <= RADEON_HW_ELTS_CHUNK ? 1 : 1 + DIV_ROUND_UP(n - RADEON_HW_ELTS_CHUNK, step);
+
+   *nidx = n + 2 * (packets - 1);
+   return packets;
+}
+
+struct radeon_elt_sink {
+   struct gl_context *ctx;
+   GLushort *dst;
+   GLuint left, total_left;
+};
+
+static inline void radeon_elt_tri(struct radeon_elt_sink *s, GLuint a, GLuint b, GLuint c)
+{
+   r100ContextPtr rmesa = R100_CONTEXT(s->ctx);
+
+   if (!s->left) {
+      s->left = MIN2(RADEON_HW_ELTS_CHUNK, s->total_left);
+      s->total_left -= s->left;
+      s->dst = radeonAllocEltsOpenEnded(rmesa, rmesa->swtcl.vertex_format,
+                                        RADEON_CP_VC_CNTL_PRIM_TYPE_TRI_LIST |
+                                        RADEON_CP_VC_CNTL_PRIM_WALK_IND, s->left);
+   }
+   s->dst[0] = a;
+   s->dst[1] = b;
+   s->dst[2] = c;
+   s->dst += 3;
+   s->left -= 3;
+   if (!s->left)
+      rmesa->radeon.dma.flush(s->ctx);
+}
+
+static void radeon_elt_strip_fan(struct gl_context *ctx, enum radeon_elt_kind kind,
+                                 const GLuint *e, GLuint start, GLuint n)
+{
+   r100ContextPtr rmesa = R100_CONTEXT(ctx);
+   const GLuint hwprim = kind == ELT_STRIP ? RADEON_CP_VC_CNTL_PRIM_TYPE_TRI_STRIP :
+                                             RADEON_CP_VC_CNTL_PRIM_TYPE_TRI_FAN;
+   GLuint j = 0;
+
+   /* a strip chunk needs 3 indices from j, a fan continuation 2 after its first */
+   while (j + (kind == ELT_FAN && j ? 1 : 2) < n) {
+      const GLuint nr = MIN2(RADEON_HW_ELTS_CHUNK, kind == ELT_FAN && j ? n - j + 1 : n - j);
+      GLushort *dst = radeonAllocEltsOpenEnded(rmesa, rmesa->swtcl.vertex_format,
+                                               hwprim | RADEON_CP_VC_CNTL_PRIM_WALK_IND, nr);
+      GLuint k = 0;
+
+      if (kind == ELT_FAN && j)
+         dst[k++] = e[start];
+      for (; k < nr; k++)
+         dst[k] = e[start + j++];
+      rmesa->radeon.dma.flush(ctx);
+      /* overlap: the strip's last two (even step), the fan's last index */
+      j -= kind == ELT_STRIP ? 2 : 1;
+   }
+}
+
+static GLboolean radeon_render_hw_elts(struct gl_context *ctx, struct vertex_buffer *VB)
+{
+   r100ContextPtr rmesa = R100_CONTEXT(ctx);
+   const GLuint *e = VB->Elts;
+   const GLuint vsz = rmesa->radeon.swtcl.vertex_size * 4;
+   GLuint packets = 0, nidx = 0, dwords, i;
+   struct radeon_bo *bo;
+   int offset;
+
+   if (VB->Count > 0xffff || ctx->Light.ProvokingVertex != GL_LAST_VERTEX_CONVENTION_EXT)
+      return GL_FALSE;
+   for (i = 0; i < VB->PrimitiveCount; i++) {
+      GLuint list_idx, n;
+      const enum radeon_elt_kind kind =
+         radeon_hw_elts_kind(ctx, VB->Primitive[i].mode & PRIM_MODE_MASK,
+                             VB->Primitive[i].count, &list_idx);
+
+      if (kind == (enum radeon_elt_kind)~0)
+         return GL_FALSE;
+      if (kind == ELT_LIST && list_idx) {
+         packets += DIV_ROUND_UP(list_idx, RADEON_HW_ELTS_CHUNK);
+         nidx += list_idx;
+      } else if (kind == ELT_STRIP || kind == ELT_FAN) {
+         packets += radeon_hw_elts_chunks(kind, VB->Primitive[i].count, &n);
+         nidx += n;
+      }
+   }
+   /* each batch costs its own draw packets (relocation, kernel state check),
+    * while the gather path merges batches: only batches with real vertex reuse */
+   if (!packets || VB->Count < RADEON_HW_ELTS_MIN_VERTS || nidx < 2 * VB->Count)
+      return GL_FALSE;
+
+   /* room for every index packet: no flush may recycle the vertex region in between */
+   dwords = radeonCountStateEmitSize(&rmesa->radeon) + packets * 24 + nidx / 2;
+   if (dwords + 256 > rmesa->radeon.cmdbuf.size)
+      return GL_FALSE;
+
+   RADEON_NEWPRIM(rmesa);
+   rcommonEnsureCmdBufSpace(&rmesa->radeon, dwords, __func__);
+
+   /* build in cached memory, then one sequential dword copy: per attribute
+    * stores straight into AGP memory cost more than the indices save */
+   _tnl_build_vertices(ctx, 0, VB->Count, ~0);
+   radeonAllocDmaRegion(&rmesa->radeon, &bo, &offset, VB->Count * vsz, 32);
+   radeon_bo_map(bo, 1);
+   radeon_copy_dwords((GLuint *)((GLubyte *)bo->ptr + offset), rmesa->radeon.swtcl.verts,
+                      VB->Count * vsz / 4);
+   radeon_bo_unmap(bo);
+   rmesa->ioctl.bo = bo;
+   rmesa->ioctl.vertex_offset = offset;
+   rmesa->ioctl.vertex_max = VB->Count;
+
+   for (i = 0; i < VB->PrimitiveCount; i++) {
+      const GLuint start = VB->Primitive[i].start;
+      const GLuint end = start + VB->Primitive[i].count;
+      const GLenum mode = VB->Primitive[i].mode & PRIM_MODE_MASK;
+      GLuint list_idx, j;
+      const enum radeon_elt_kind kind =
+         radeon_hw_elts_kind(ctx, mode, VB->Primitive[i].count, &list_idx);
+      struct radeon_elt_sink sink = { ctx, NULL, 0, list_idx };
+
+      if (kind == ELT_STRIP || kind == ELT_FAN) {
+         radeon_elt_strip_fan(ctx, kind, e, start, VB->Primitive[i].count);
+         continue;
+      }
+      if (kind != ELT_LIST || !list_idx)
+         continue;
+
+      switch (mode) {
+      case GL_TRIANGLES:
+         for (j = start + 2; j < end; j += 3)
+            radeon_elt_tri(&sink, e[j - 2], e[j - 1], e[j]);
+         break;
+      case GL_POLYGON:
+         for (j = start + 2; j < end; j++)
+            radeon_elt_tri(&sink, e[j - 1], e[j], e[start]);
+         break;
+      case GL_QUADS:
+         for (j = start + 3; j < end; j += 4) {
+            radeon_elt_tri(&sink, e[j - 3], e[j - 2], e[j]);
+            radeon_elt_tri(&sink, e[j - 2], e[j - 1], e[j]);
+         }
+         break;
+      case GL_QUAD_STRIP:
+         /* quad (j-1, j-3, j-2, j) as render_quad_strip */
+         for (j = start + 3; j < end; j += 2) {
+            radeon_elt_tri(&sink, e[j - 1], e[j - 3], e[j]);
+            radeon_elt_tri(&sink, e[j - 3], e[j - 2], e[j]);
+         }
+         break;
+      }
+   }
+
+   radeon_bo_unref(bo);
+   return GL_TRUE;
+}
+
 static GLboolean radeon_run_render( struct gl_context *ctx,
 				    struct tnl_pipeline_stage *stage )
 {
@@ -460,8 +665,23 @@ static GLboolean radeon_run_render( struct gl_context *ctx,
    const tnl_render_func *tab = TAG(render_tab_verts);
    GLuint i;
 
-   if (rmesa->radeon.swtcl.RenderIndex != 0 ||
-       !radeon_dma_validate_render( ctx, VB ))
+   if (rmesa->radeon.swtcl.RenderIndex != 0)
+      return GL_TRUE;
+
+   /* unclipped indexed batches: hw index walk over one copy of the vertices */
+   if (VB->Elts && !(VB->ClipOrMask & ~CLIP_CULL_BIT) && rmesa->swtcl.hw_elts) {
+      radeon_prepare_render(&rmesa->radeon);
+      if (rmesa->radeon.NewGLState)
+         radeonValidateState( ctx );
+      tnl->Driver.Render.Start( ctx );
+      if (radeon_render_hw_elts(ctx, VB)) {
+         tnl->Driver.Render.Finish( ctx );
+         return GL_FALSE;
+      }
+      tnl->Driver.Render.Finish( ctx );
+   }
+
+   if (!radeon_dma_validate_render( ctx, VB ))
       return GL_TRUE;
 
    radeon_prepare_render(&rmesa->radeon);

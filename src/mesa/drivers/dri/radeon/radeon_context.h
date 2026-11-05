@@ -3,6 +3,7 @@
 Copyright 2000, 2001 ATI Technologies Inc., Ontario, Canada, and
                      VA Linux Systems Inc., Fremont, California.
 Copyright (C) The Weather Channel, Inc.  2002.  All Rights Reserved.
+Copyright 2026 René Rebe <rene@exactco.de>
 
 The Weather Channel (TM) funded Tungsten Graphics to develop the
 initial release of the Radeon 8500 driver under the XFree86 license.
@@ -360,6 +361,7 @@ struct r100_tcl_info {
  */
 struct r100_swtcl_info {
 	GLuint vertex_format;
+	GLboolean hw_elts;	/* indexed draws on the hw index walk */
 
 	GLubyte *verts;
 

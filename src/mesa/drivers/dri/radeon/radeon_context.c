@@ -2,6 +2,7 @@
 
 Copyright 2000, 2001 ATI Technologies Inc., Ontario, Canada, and
                      VA Linux Systems Inc., Fremont, California.
+Copyright 2026 René Rebe <rene@exactco.de>
 
 All Rights Reserved.
 
@@ -318,6 +319,7 @@ r100CreateContext( gl_api api,
    radeonInitStateFuncs( ctx );
    radeonInitState( rmesa );
    radeonInitSwtcl( ctx );
+   rmesa->swtcl.hw_elts = driQueryOptionb(&rmesa->radeon.optionCache, "swtcl_hw_elts");
 
    _mesa_vector4f_alloc( &rmesa->tcl.ObjClean, 0,
 			 ctx->Const.MaxArrayLockSize, 32 );
