@@ -186,10 +186,7 @@ impact_cmd_wait_seq(struct impact_cmdbuf *cb, uint64_t seq, bool nowait)
    return 0;
 }
 
-/* 0x7c08 {n, 3n+1} + raw block of n (index, value, tag) triples and one
- * trailing word; the trailing word differs between traces (stale buffer
- * contents), 0 here [I]
- */
+/* 0x7c08 {n, words} + raw block of n (index, value, tag) triples */
 void
 impact_reglist(struct impact_cmdbuf *cb, const uint32_t (*trip)[3],
                unsigned n)
@@ -197,16 +194,20 @@ impact_reglist(struct impact_cmdbuf *cb, const uint32_t (*trip)[3],
    uint32_t *p = impact_cmd_space(cb, 3);
    unsigned i;
 
+   /* 3n words padded to even, count field included [T: n = 1, 2, 3, 5,
+    * 33]; the pad word holds stale vendor data, 0 here
+    */
    p[0] = IMP_HDR(IMP_OP_REGLIST, 8);
    p[1] = n;
-   p[2] = 3 * n + 1;
-   p = impact_raw(cb, 3 * n + 1);
+   p[2] = (3 * n + 1) & ~1u;
+   p = impact_raw(cb, (3 * n + 1) & ~1u);
    for (i = 0; i < n; i++) {
       p[3 * i + 0] = trip[i][0];
       p[3 * i + 1] = trip[i][1];
       p[3 * i + 2] = trip[i][2];
    }
-   p[3 * n] = 0;
+   if (n & 1)
+      p[3 * n] = 0;
 }
 
 /* 0x7f08 {n, 2n} + raw block of n (index, value) pairs [T] */
