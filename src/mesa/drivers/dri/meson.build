@@ -139,6 +139,11 @@ if with_dri_wildcat2
   _dri_drivers += libwildcat2
   _dri_link += 'wildcat2_dri.so'
 endif
+if with_dri_impact
+  subdir('impact')
+  _dri_drivers += libimpact
+  _dri_link += 'impact_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

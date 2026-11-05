@@ -225,6 +225,7 @@ with_dri_verite = dri_drivers.contains('verite')
 with_dri_laguna = dri_drivers.contains('laguna')
 with_dri_trident = dri_drivers.contains('trident')
 with_dri_wildcat2 = dri_drivers.contains('wildcat2')
+with_dri_impact = dri_drivers.contains('impact')
 
 with_dri = dri_drivers.length() != 0
 
