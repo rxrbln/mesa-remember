@@ -49,8 +49,12 @@ static void ody_flush(struct gl_context *ctx, unsigned gallium_flush_flags)
 		for (i = 0; i < BUFFER_COUNT; i++) {
 			struct gl_renderbuffer *rb = fb->Attachment[i].Renderbuffer;
 
-			if (rb && i <= BUFFER_BACK_LEFT)
+			if (rb && i <= BUFFER_BACK_LEFT) {
 				ody_rb_sync_board(octx, ody_renderbuffer(rb));
+				/* the X server may draw into the pixmap before the next batch */
+				if (ody_rb_ximage(ody_renderbuffer(rb)))
+					ody_rb_invalidate_host(ody_renderbuffer(rb));
+			}
 		}
 	}
 	ody_cmd_flush(octx);
@@ -204,6 +208,7 @@ void ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 		rb->pitch = buffers[k].pitch;
 		if (rb->bo && rb->bo->name == buffers[k].name)
 			continue;
+		rb->fbo = false;
 		if (other && other->bo && other->bo->name == buffers[k].name)
 			ody_bo_reference(&bo, other->bo);
 		else
@@ -212,9 +217,12 @@ void ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 		ody_bo_reference(&rb->bo, bo);
 		ody_bo_reference(&bo, NULL);
 		rb->host_valid = rb->host_dirty = false;
-		if (rb->bo && !ody_rb_board_target(rb))
+		/* the host copy layout of the buffer kind */
+		rb->base.Base.Format = ody_rb_ximage(rb) ? ODY_FORMAT_XBGR :
+				       fb->Visual.alphaBits ? ODY_FORMAT_RGBA : ODY_FORMAT_RGBX;
+		if (rb->bo && !ody_rb_board_target(rb) && !ody_rb_ximage(rb))
 			fprintf(stderr, "odyssey: DRI2 buffer of domain %u, %u bytes per pixel: "
-				"rendering in software\n", rb->bo->domain, rb->cpp);
+				"no CPU access\n", rb->bo->domain, rb->cpp);
 	}
 	driUpdateFramebufferSize(&octx->ctx, drawable);
 }

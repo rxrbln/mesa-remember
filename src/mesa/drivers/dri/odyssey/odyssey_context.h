@@ -259,6 +259,17 @@ void ody_tex_use_bos(struct ody_context *octx);
 void ody_tex_image_changed(struct gl_context *ctx, struct gl_texture_image *img);
 
 /* odyssey_pixel.c */
+/*
+ * GLX pixmaps and pbuffers: X driver EXA pixmaps (BOARD, 4 bytes per pixel),
+ * drawn by swrast over an X image transfer copy (ODYSSEY_FMT_XBGR8888, words
+ * 0xXXBBGGRR, red in the low byte), rows top first as the X driver moves them.
+ */
+#define ODY_FORMAT_XBGR		MESA_FORMAT_R8G8B8X8_UNORM
+static inline bool ody_rb_ximage(const struct ody_renderbuffer *rb)
+{
+	return rb && rb->bo && rb->bo->domain == ODYSSEY_GEM_DOMAIN_BOARD && !rb->fbo &&
+	       rb->cpp == 4;
+}
 void ody_window_origin(struct ody_context *octx, const struct ody_renderbuffer *rb, int *x,
 		       int *y);
 static inline bool ody_rb_window(const struct ody_renderbuffer *rb)

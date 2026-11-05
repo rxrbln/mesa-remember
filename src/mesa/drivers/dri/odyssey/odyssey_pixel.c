@@ -100,6 +100,19 @@ static bool ody_rb_fetch_rows(struct ody_context *octx, struct ody_renderbuffer 
 		return true;
 	ody_window_origin(octx, orb, &ox, &oy);
 	ody_cmd_finish(octx);
+	/* X images: host rows top first like the board's */
+	if (ody_rb_ximage(orb)) {
+		const uint32_t top = rb->Height - y0 - h;
+
+		if (ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_HOST, ODYSSEY_FMT_XBGR8888,
+			     orb->bo->handle, orb->stage,
+			     (uint64_t)top * ody_rb_host_pitch(orb) + x * 4, ody_rb_host_pitch(orb),
+			     x, top, w, h, ODYSSEY_XFER_FLAG_WAIT, NULL)) {
+			fprintf(stderr, "odyssey: X image readback failed\n");
+			return false;
+		}
+		return true;
+	}
 	if (ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_HOST, ODYSSEY_FMT_RGBA8888, orb->bo->handle,
 		     orb->stage, (uint64_t)y0 * ody_rb_host_pitch(orb) + x * 4,
 		     ody_rb_host_pitch(orb), x + ox, rb->Height - y0 - h + oy, w, h,
@@ -273,6 +286,15 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 		return;
 	rb = &orb->base.Base;
 	ody_prim_end(octx);
+	if (ody_rb_ximage(orb)) {
+		ody_cmd_finish(octx);
+		if (ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, ODYSSEY_FMT_XBGR8888,
+			     orb->bo->handle, orb->stage, 0, ody_rb_host_pitch(orb), 0, 0, rb->Width,
+			     rb->Height, ODYSSEY_XFER_FLAG_WAIT, NULL))
+			fprintf(stderr, "odyssey: X image upload failed\n");
+		orb->host_dirty = false;
+		return;
+	}
 	if (ody_rb_window(orb) && octx->screen->main_depth == 32) {
 		const uint32_t sc[2] = { ody_scissor_word(0, rb->Width - 1),
 					 ody_scissor_word(0, rb->Height - 1) };
@@ -338,9 +360,15 @@ static void ody_map_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer 
 		*out_stride = 0;
 		return;
 	}
-	/* host rows are in GL order */
-	*out_map = (GLubyte *)orb->stage->map + (GLint)y * pitch + x * 4;
-	*out_stride = pitch;
+	if (ody_rb_ximage(orb)) {
+		/* top first: GL rows flipped */
+		*out_map = (GLubyte *)orb->stage->map + (GLint)(rb->Height - 1 - y) * pitch + x * 4;
+		*out_stride = -pitch;
+	} else {
+		/* GL pixel path transfers: host rows in GL order */
+		*out_map = (GLubyte *)orb->stage->map + (GLint)y * pitch + x * 4;
+		*out_stride = pitch;
+	}
 	orb->map_mode = mode;
 }
 
