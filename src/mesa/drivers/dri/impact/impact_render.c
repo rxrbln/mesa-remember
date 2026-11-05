@@ -34,12 +34,15 @@
  * objects (textures in host memory) run through swsetup/swrast.
  */
 
+#include "main/glheader.h"
 #include "main/accum.h"
 #include "main/context.h"
 #include "main/fbobject.h"
 #include "main/framebuffer.h"
 #include "main/macros.h"
 #include "main/state.h"
+#include "main/dispatch.h"
+#include "main/draw.h"
 #include "math/m_matrix.h"
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
@@ -524,6 +527,274 @@ impact_init_pipeline(struct gl_context *ctx)
    _tnl_destroy_pipeline(ctx);
    _tnl_install_pipeline(ctx, impact_pipeline);
    tnl->Driver.RunPipeline = impact_run_pipeline;
+}
+
+/* Evaluators on the GE (3D reference §4.9, §5.10 item 6) [T]: map
+ * descriptors 0xb030 (1D) / 0xb144 (2D, word 0 AUTO_NORMAL) with {order(s),
+ * dim, bytes} for vertex, texcoord, colour, normal; per enabled map the
+ * parameters 0xb218 / 0xb324 {map * 4, u1, u2, 1/(u2-u1), ...} (map 0
+ * vertex, 1 colour, 2 normal, 3 texcoord) and the control points as a raw
+ * block, component-planar with u running fastest; grids 0xae10 / 0xaf20,
+ * meshes 0xa90c / 0xaa18.  VERTEX_4 overrides VERTEX_3, the largest
+ * texcoord map wins, index maps send nothing.  Everything is sent at each
+ * mesh (cached), so AUTO_NORMAL changes reach the board, which IRIX's lazy
+ * descriptor does not do.  EvalCoord/EvalPoint inside Begin/End are
+ * evaluated by vbo; IMPACT_DEBUG=sweval takes vbo for the meshes too.
+ */
+struct impact_emap {
+   unsigned index, dim;
+   const struct gl_1d_map *m1;
+   const struct gl_2d_map *m2;
+};
+
+static unsigned
+eval_maps(const struct gl_context *ctx, bool two_d, struct impact_emap e[4])
+{
+   const struct gl_eval_attrib *a = &ctx->Eval;
+   const struct gl_evaluators *m = &ctx->EvalMap;
+   unsigned n = 0;
+
+#define MAP(on1, on2, map1, map2, idx, d) \
+   if (two_d ? a->on2 : a->on1) { \
+      e[n].index = idx; e[n].dim = d; \
+      e[n].m1 = &m->map1; e[n].m2 = &m->map2; n++; }
+
+   if (two_d ? a->Map2Vertex4 : a->Map1Vertex4) {
+      MAP(Map1Vertex4, Map2Vertex4, Map1Vertex4, Map2Vertex4, 0, 4)
+   } else {
+      MAP(Map1Vertex3, Map2Vertex3, Map1Vertex3, Map2Vertex3, 0, 3)
+   }
+   MAP(Map1Color4, Map2Color4, Map1Color4, Map2Color4, 1, 4)
+   MAP(Map1Normal, Map2Normal, Map1Normal, Map2Normal, 2, 3)
+   if (two_d ? a->Map2TextureCoord4 : a->Map1TextureCoord4) {
+      MAP(Map1TextureCoord4, Map2TextureCoord4, Map1Texture4, Map2Texture4, 3, 4)
+   } else if (two_d ? a->Map2TextureCoord3 : a->Map1TextureCoord3) {
+      MAP(Map1TextureCoord3, Map2TextureCoord3, Map1Texture3, Map2Texture3, 3, 3)
+   } else if (two_d ? a->Map2TextureCoord2 : a->Map1TextureCoord2) {
+      MAP(Map1TextureCoord2, Map2TextureCoord2, Map1Texture2, Map2Texture2, 3, 2)
+   } else {
+      MAP(Map1TextureCoord1, Map2TextureCoord1, Map1Texture1, Map2Texture1, 3, 1)
+   }
+#undef MAP
+   return n;
+}
+
+/* descriptor slot of a map: vertex 0, texcoord 1, colour 2, normal 3 */
+static unsigned
+desc_slot(unsigned index)
+{
+   static const unsigned slot[4] = { 0, 2, 3, 1 };
+
+   return slot[index];
+}
+
+static void
+emit_eval_state(struct impact_context *imp, bool two_d)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   struct impact_cmdbuf *cb = &imp->cmd;
+   struct impact_emap e[4];
+   const unsigned n = eval_maps(ctx, two_d, e);
+   uint32_t desc[17];
+   unsigned k, i, j, c;
+
+   memset(desc, 0, sizeof(desc));
+   if (two_d)
+      desc[0] = ctx->Eval.AutoNormal;
+   for (k = 0; k < n; k++) {
+      uint32_t *d = two_d ? desc + 1 + 4 * desc_slot(e[k].index) :
+                            desc + 3 * desc_slot(e[k].index);
+
+      if (two_d) {
+         d[0] = e[k].m2->Uorder;
+         d[1] = e[k].m2->Vorder;
+         d[2] = e[k].dim;
+         d[3] = 4 * e[k].m2->Uorder * e[k].m2->Vorder * e[k].dim;
+      } else {
+         d[0] = e[k].m1->Order;
+         d[1] = e[k].dim;
+         d[2] = 4 * e[k].m1->Order * e[k].dim;
+      }
+   }
+   impact_opv(cb, two_d ? 0xb1 : 0xb0, two_d ? 17 : 12, desc);
+
+   for (k = 0; k < n; k++) {
+      const unsigned dim = e[k].dim;
+      uint32_t *p;
+
+      if (two_d) {
+         const struct gl_2d_map *m = e[k].m2;
+         const unsigned uo = m->Uorder, vo = m->Vorder, np = uo * vo * dim;
+         const float prm[9] = {
+            0, m->u1, m->u2, m->du, m->v1, m->v2, m->dv, 0, 0
+         };
+         uint32_t w[9];
+
+         memcpy(w, prm, sizeof(w));
+         w[0] = 4 * e[k].index;
+         w[7] = w[8] = np;
+         impact_opv(cb, 0xb3, 9, w);
+         p = impact_raw(cb, np);
+         for (c = 0; c < dim; c++)
+            for (j = 0; j < vo; j++)
+               for (i = 0; i < uo; i++)
+                  *p++ = impact_fui(m->Points[(i * vo + j) * dim + c]);
+      } else {
+         const struct gl_1d_map *m = e[k].m1;
+         const unsigned np = m->Order * dim;
+         const float prm[6] = { 0, m->u1, m->u2, m->du, 0, 0 };
+         uint32_t w[6];
+
+         memcpy(w, prm, sizeof(w));
+         w[0] = 4 * e[k].index;
+         w[4] = w[5] = np;
+         impact_opv(cb, 0xb2, 6, w);
+         p = impact_raw(cb, np);
+         for (c = 0; c < dim; c++)
+            for (i = 0; i < m->Order; i++)
+               *p++ = impact_fui(m->Points[i * dim + c]);
+      }
+   }
+}
+
+/* GE evaluation needs the GE vertex path with a vertex map of the traced
+ * orders (up to 8) and no CPU-side colour or normal adjustments
+ */
+static bool
+eval_on_ge(struct gl_context *ctx, bool two_d)
+{
+   struct impact_context *imp = IMPACT_CONTEXT(ctx);
+   struct impact_emap e[4];
+   unsigned n, k;
+
+   if (IMPACT_DEBUG & IMPACT_DEBUG_SW_EVAL)
+      return false;
+   FLUSH_VERTICES(ctx, 0, 0);
+   impact_prepare_render(imp);
+   if (ctx->NewState)
+      _mesa_update_state(ctx);
+   if (ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
+       impact_check_fallback(imp) || !impact_hw_tcl_possible(ctx) ||
+       replace_mode(ctx) != IMPACT_REPLACE_NONE || rescale_factor(ctx) != 1.0f ||
+       scissor_empty(ctx))
+      return false;
+   n = eval_maps(ctx, two_d, e);
+   if (!n || e[0].index)
+      return false;
+   for (k = 0; k < n; k++)
+      if ((two_d ? MAX2(e[k].m2->Uorder, e[k].m2->Vorder) : e[k].m1->Order) > 8)
+         return false;
+
+   impact_set_tcl_mode(imp, IMPACT_TCL_HW);
+   update_replace(imp);
+   impact_validate_state(imp);
+   return true;
+}
+
+/* current colour, normal and texcoord: the GE takes them where no map is */
+static void
+emit_eval_current(struct impact_context *imp)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const GLfloat *c = ctx->Current.Attrib[VERT_ATTRIB_COLOR0];
+   const GLfloat *nrm = ctx->Current.Attrib[VERT_ATTRIB_NORMAL];
+   const GLfloat *t = ctx->Current.Attrib[VERT_ATTRIB_TEX0];
+   uint32_t *p = impact_cmd_space(&imp->cmd, 14);
+
+   p[0] = IMP_COLOR4F;
+   p[1] = impact_fui(c[0]);
+   p[2] = impact_fui(c[1]);
+   p[3] = impact_fui(c[2]);
+   p[4] = impact_fui(c[3]);
+   p[5] = IMP_NORMAL3F;
+   p[6] = impact_fui(nrm[0]);
+   p[7] = impact_fui(nrm[1]);
+   p[8] = impact_fui(nrm[2]);
+   p[9] = IMP_TEXCOORD4F;
+   p[10] = impact_fui(t[0]);
+   p[11] = impact_fui(t[1]);
+   p[12] = impact_fui(t[2]);
+   p[13] = impact_fui(t[3]);
+}
+
+static void
+emit_eval_mesh(struct impact_context *imp, bool two_d, const uint32_t *w,
+               unsigned n)
+{
+   const unsigned start = imp->cmd.used;
+
+   emit_eval_state(imp, two_d);
+   impact_pp_end(&imp->cmd, IMPACT_PP_EVAL, start);
+   emit_eval_current(imp);
+   impact_opv(&imp->cmd, two_d ? 0xaa : 0xa9, n, w);
+   if (imp->cmd.used > IMPACT_FLUSH_WORDS)
+      impact_flush_cmds(imp);
+}
+
+static void GLAPIENTRY
+impact_EvalMesh1(GLenum mode, GLint i1, GLint i2)
+{
+   GET_CURRENT_CONTEXT(ctx);
+
+   if ((mode != GL_POINT && mode != GL_LINE) || !eval_on_ge(ctx, false)) {
+      _mesa_EvalMesh1(mode, i1, i2);
+      return;
+   }
+   if (i2 < i1)
+      return;
+   {
+      const float g[4] = {
+         0, ctx->Eval.MapGrid1u1, ctx->Eval.MapGrid1u2,
+         (ctx->Eval.MapGrid1u2 - ctx->Eval.MapGrid1u1) / ctx->Eval.MapGrid1un
+      };
+      uint32_t gw[4];
+      const uint32_t m[3] = { mode - GL_POINT, (uint32_t) i1, (uint32_t) (i2 - i1 + 1) };
+
+      memcpy(gw, g, sizeof(gw));
+      gw[0] = ctx->Eval.MapGrid1un;
+      impact_opv(&IMPACT_CONTEXT(ctx)->cmd, 0xae, 4, gw);
+      emit_eval_mesh(IMPACT_CONTEXT(ctx), false, m, 3);
+   }
+}
+
+static void GLAPIENTRY
+impact_EvalMesh2(GLenum mode, GLint i1, GLint i2, GLint j1, GLint j2)
+{
+   GET_CURRENT_CONTEXT(ctx);
+
+   if ((mode != GL_POINT && mode != GL_LINE && mode != GL_FILL) ||
+       !eval_on_ge(ctx, true)) {
+      _mesa_EvalMesh2(mode, i1, i2, j1, j2);
+      return;
+   }
+   if (i2 < i1 || j2 < j1)
+      return;
+   {
+      const struct gl_eval_attrib *a = &ctx->Eval;
+      const float g[8] = {
+         0, a->MapGrid2u1, a->MapGrid2u2, (a->MapGrid2u2 - a->MapGrid2u1) / a->MapGrid2un,
+         0, a->MapGrid2v1, a->MapGrid2v2, (a->MapGrid2v2 - a->MapGrid2v1) / a->MapGrid2vn
+      };
+      uint32_t gw[8];
+      /* word 1 the constant 0x13 [T, meaning open] */
+      const uint32_t m[6] = {
+         mode - GL_POINT, 0x13, (uint32_t) i1, (uint32_t) (i2 - i1 + 1),
+         (uint32_t) j1, (uint32_t) (j2 - j1 + 1)
+      };
+
+      memcpy(gw, g, sizeof(gw));
+      gw[0] = a->MapGrid2un;
+      gw[4] = a->MapGrid2vn;
+      impact_opv(&IMPACT_CONTEXT(ctx)->cmd, 0xaf, 8, gw);
+      emit_eval_mesh(IMPACT_CONTEXT(ctx), true, m, 6);
+   }
+}
+
+void
+impact_init_eval(struct gl_context *ctx)
+{
+   SET_EvalMesh1(ctx->Exec, impact_EvalMesh1);
+   SET_EvalMesh2(ctx->Exec, impact_EvalMesh2);
 }
 
 /* Clear values 0xba10 / 0xbc04 trunc(d * 0xffffff) / 0xbe04, then the

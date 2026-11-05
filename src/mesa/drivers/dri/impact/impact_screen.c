@@ -69,6 +69,7 @@ static const struct debug_control debug_control[] = {
    { "geeyeplane", IMPACT_DEBUG_GE_EYEPLANE },
    { "metapixels", IMPACT_DEBUG_META_PIXELS },
    { "zoomany", IMPACT_DEBUG_ZOOM_ANY },
+   { "sweval", IMPACT_DEBUG_SW_EVAL },
    { NULL,   0 }
 };
 

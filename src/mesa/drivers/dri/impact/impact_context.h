@@ -208,6 +208,8 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_META_PIXELS	0x400
 /* board pixel zoom for every factor of the traced rules [I] */
 #define IMPACT_DEBUG_ZOOM_ANY	0x800
+/* evaluator meshes by vbo instead of the GE */
+#define IMPACT_DEBUG_SW_EVAL	0x1000
 /* send every pixel-path block, no cache */
 #define IMPACT_DEBUG_NO_PP_CACHE	0x200
 
@@ -249,6 +251,7 @@ void impact_emit_passthrough_fragment(struct impact_context *imp,
 /* impact_render.c */
 void impact_init_pipeline(struct gl_context *ctx);
 void impactInitRenderFuncs(struct dd_function_table *functions);
+void impact_init_eval(struct gl_context *ctx);
 
 /* impact_tex.c */
 void impactInitTextureFuncs(struct dd_function_table *functions);

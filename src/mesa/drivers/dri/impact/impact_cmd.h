@@ -40,8 +40,10 @@
 #include "drm-uapi/impact_drm.h"
 #include "impact_bo.h"
 
-/* Cached pixel-path blocks: the program chain, the stage parameters */
-enum { IMPACT_PP_CHAIN, IMPACT_PP_STAGES, IMPACT_PP_NUM };
+/* Cached GE memory/state blocks: pixel-path chain and stage parameters,
+ * evaluator maps
+ */
+enum { IMPACT_PP_CHAIN, IMPACT_PP_STAGES, IMPACT_PP_EVAL, IMPACT_PP_NUM };
 
 struct impact_cmdbuf {
    int fd;
