@@ -1,6 +1,7 @@
 /**************************************************************************
 
 Copyright (C) The Weather Channel, Inc.  2002.  All Rights Reserved.
+Copyright 2026 René Rebe <rene@exactco.de>
 
 The Weather Channel (TM) funded Tungsten Graphics to develop the
 initial release of the Radeon 8500 driver under the XFree86 license.
@@ -367,7 +368,11 @@ void radeon_viewport(struct gl_context *ctx)
 	__DRIcontext *driContext = radeon->driContext;
 	void (*old_viewport)(struct gl_context *ctx);
 
-	if (_mesa_is_winsys_fbo(ctx->DrawBuffer)) {
+	/* without invalidate events a resize is only seen here; with them
+	 * radeon_prepare_render() updates, no X round trip per glViewport */
+	if (_mesa_is_winsys_fbo(ctx->DrawBuffer) &&
+	    !driContext->driScreenPriv->dri2.useInvalidate &&
+	    !driContext->driScreenPriv->image.loader) {
 		if (_mesa_is_front_buffer_drawing(ctx->DrawBuffer)) {
 			ctx->Driver.Flush(ctx, 0);
 		}
@@ -548,10 +553,13 @@ flush_front:
 	    radeon->front_buffer_dirty) {
 		__DRIscreen *const screen = radeon->radeonScreen->driScreen;
 
-		if (screen->dri2.loader && (screen->dri2.loader->base.version >= 2)
-			&& (screen->dri2.loader->flushFrontBuffer != NULL)) {
-			__DRIdrawable * drawable = radeon_get_drawable(radeon);
+		__DRIdrawable * drawable = radeon_get_drawable(radeon);
 
+		if (screen->image.loader && screen->image.loader->flushFrontBuffer) {
+			radeon->front_buffer_dirty = GL_FALSE;
+			screen->image.loader->flushFrontBuffer(drawable, drawable->loaderPrivate);
+		} else if (screen->dri2.loader && (screen->dri2.loader->base.version >= 2)
+			&& (screen->dri2.loader->flushFrontBuffer != NULL)) {
 			/* We set the dirty bit in radeon_prepare_render() if we're
 			 * front buffer rendering once we get there.
 			 */

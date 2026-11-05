@@ -2,6 +2,7 @@
 
 Copyright 2000, 2001 ATI Technologies Inc., Ontario, Canada, and
                      VA Linux Systems Inc., Fremont, California.
+Copyright 2026 René Rebe <rene@exactco.de>
 
 All Rights Reserved.
 
@@ -60,6 +61,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "utils.h"
 
 #include "GL/internal/dri_interface.h"
+#include "drm-uapi/drm_fourcc.h"
 
 /* Radeon configuration
  */
@@ -363,9 +365,15 @@ radeon_create_image(__DRIscreen *screen,
    image->height = height;
    image->pitch = ((image->cpp * image->width + 255) & ~255) / image->cpp;
 
+   /* DRI3 back buffers flip only with the tiling of the X screen (macro, as the DDX) */
+   if ((use & (__DRI_IMAGE_USE_SCANOUT | __DRI_IMAGE_USE_BACKBUFFER)) &&
+       !(use & __DRI_IMAGE_USE_LINEAR))
+      image->tiling = RADEON_TILING_MACRO;
+
    image->bo = radeon_bo_open(radeonScreen->bom,
                               0,
-                              image->pitch * image->height * image->cpp,
+                              image->pitch * ALIGN(image->height, image->tiling ? 16 : 1) *
+                              image->cpp,
                               0,
                               RADEON_GEM_DOMAIN_VRAM,
                               0);
@@ -375,7 +383,98 @@ radeon_create_image(__DRIscreen *screen,
       return NULL;
    }
 
+   if (image->tiling) {
+      if (radeon_bo_set_tiling(image->bo, image->tiling, image->pitch * image->cpp))
+         image->tiling = 0;
+      else
+         image->bo->flags |= RADEON_BO_FLAGS_MACRO_TILE;
+   }
+
    return image;
+}
+
+static int
+radeon_image_fourcc(const __DRIimage *image)
+{
+   switch (image->dri_format) {
+   case __DRI_IMAGE_FORMAT_RGB565:
+      return DRM_FORMAT_RGB565;
+   case __DRI_IMAGE_FORMAT_XRGB8888:
+      return DRM_FORMAT_XRGB8888;
+   case __DRI_IMAGE_FORMAT_ARGB8888:
+      return DRM_FORMAT_ARGB8888;
+   default:
+      return 0;
+   }
+}
+
+/* a single plane dma-buf, e.g. a DRI3 front pixmap or a buffer of another process */
+static __DRIimage *
+radeon_create_image_from_fds(__DRIscreen *screen, int width, int height, int fourcc,
+                             int *fds, int num_fds, int *strides, int *offsets,
+                             void *loaderPrivate)
+{
+   radeonScreenPtr radeonScreen = screen->driverPrivate;
+   uint32_t tiling = 0, pitch;
+   __DRIimage *image;
+
+   if (num_fds != 1 || offsets[0] != 0)
+      return NULL;
+
+   image = calloc(1, sizeof *image);
+   if (image == NULL)
+      return NULL;
+
+   switch (fourcc) {
+   case DRM_FORMAT_RGB565:
+      image->dri_format = __DRI_IMAGE_FORMAT_RGB565;
+      image->format = MESA_FORMAT_B5G6R5_UNORM;
+      image->internal_format = GL_RGB;
+      break;
+   case DRM_FORMAT_XRGB8888:
+      image->dri_format = __DRI_IMAGE_FORMAT_XRGB8888;
+      image->format = MESA_FORMAT_B8G8R8X8_UNORM;
+      image->internal_format = GL_RGB;
+      break;
+   case DRM_FORMAT_ARGB8888:
+      image->dri_format = __DRI_IMAGE_FORMAT_ARGB8888;
+      image->format = MESA_FORMAT_B8G8R8A8_UNORM;
+      image->internal_format = GL_RGBA;
+      break;
+   default:
+      free(image);
+      return NULL;
+   }
+
+   image->data_type = GL_UNSIGNED_BYTE;
+   image->data = loaderPrivate;
+   image->cpp = _mesa_get_format_bytes(image->format);
+   image->width = width;
+   image->height = height;
+   image->pitch = strides[0] / image->cpp;
+
+   image->bo = radeon_gem_bo_open_prime(radeonScreen->bom, fds[0], strides[0] * height);
+   if (image->bo == NULL) {
+      free(image);
+      return NULL;
+   }
+
+   if (!radeon_bo_get_tiling(image->bo, &tiling, &pitch)) {
+      image->tiling = tiling & (RADEON_TILING_MACRO | RADEON_TILING_MICRO);
+      if (tiling & RADEON_TILING_MACRO)
+         image->bo->flags |= RADEON_BO_FLAGS_MACRO_TILE;
+      if (tiling & RADEON_TILING_MICRO)
+         image->bo->flags |= RADEON_BO_FLAGS_MICRO_TILE;
+   }
+
+   return image;
+}
+
+static __DRIimage *
+radeon_from_planar(__DRIimage *parent, int plane, void *loaderPrivate)
+{
+   /* single plane formats only: the caller uses the parent */
+   return NULL;
 }
 
 static GLboolean
@@ -391,19 +490,41 @@ radeon_query_image(__DRIimage *image, int attrib, int *value)
    case __DRI_IMAGE_ATTRIB_NAME:
       radeon_gem_get_kernel_name(image->bo, (uint32_t *) value);
       return GL_TRUE;
+   case __DRI_IMAGE_ATTRIB_FD:
+      return radeon_gem_prime_share_bo(image->bo, value) == 0;
+   case __DRI_IMAGE_ATTRIB_FORMAT:
+      *value = image->dri_format;
+      return GL_TRUE;
+   case __DRI_IMAGE_ATTRIB_WIDTH:
+      *value = image->width;
+      return GL_TRUE;
+   case __DRI_IMAGE_ATTRIB_HEIGHT:
+      *value = image->height;
+      return GL_TRUE;
+   case __DRI_IMAGE_ATTRIB_FOURCC:
+      *value = radeon_image_fourcc(image);
+      return *value != 0;
+   case __DRI_IMAGE_ATTRIB_NUM_PLANES:
+      *value = 1;
+      return GL_TRUE;
+   case __DRI_IMAGE_ATTRIB_OFFSET:
+      *value = 0;
+      return GL_TRUE;
    default:
       return GL_FALSE;
    }
 }
 
 static const __DRIimageExtension radeonImageExtension = {
-   .base = { __DRI_IMAGE, 1 },
+   .base = { __DRI_IMAGE, 7 },
 
    .createImageFromName         = radeon_create_image_from_name,
    .createImageFromRenderbuffer = radeon_create_image_from_renderbuffer,
    .destroyImage                = radeon_destroy_image,
    .createImage                 = radeon_create_image,
-   .queryImage                  = radeon_query_image
+   .queryImage                  = radeon_query_image,
+   .fromPlanar                  = radeon_from_planar,
+   .createImageFromFds          = radeon_create_image_from_fds,
 };
 
 static int radeon_set_screen_flags(radeonScreenPtr screen, int device_id)
@@ -894,6 +1015,8 @@ static const struct __DRIDriverVtableExtensionRec radeon_vtable = {
 /* This is the table of extensions that the loader will dlsym() for. */
 static const __DRIextension *radeon_driver_extensions[] = {
     &driCoreExtension.base,
+    /* DRI3: buffers from the image loader, flips through Present */
+    &driImageDriverExtension.base,
     &driDRI2Extension.base,
     &radeon_config_options.base,
     &radeon_vtable.base,

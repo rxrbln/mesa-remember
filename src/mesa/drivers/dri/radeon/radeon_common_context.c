@@ -3,6 +3,7 @@
 Copyright 2000, 2001 ATI Technologies Inc., Ontario, Canada, and
                      VA Linux Systems Inc., Fremont, California.
 Copyright (C) The Weather Channel, Inc.  2002.  All Rights Reserved.
+Copyright 2026 René Rebe <rene@exactco.de>
 
 The Weather Channel (TM) funded Tungsten Graphics to develop the
 initial release of the Radeon 8500 driver under the XFree86 license.
@@ -336,7 +337,7 @@ void radeon_prepare_render(radeonContextPtr radeon)
     __DRIscreen *screen;
 
     screen = driContext->driScreenPriv;
-    if (!screen->dri2.loader)
+    if (!screen->dri2.loader && !screen->image.loader)
         return;
 
     drawable = driContext->driDrawablePriv;
@@ -365,6 +366,117 @@ void radeon_prepare_render(radeonContextPtr radeon)
 	radeon->front_buffer_dirty = GL_TRUE;
 }
 
+/* DRI3: a color buffer from the image loader */
+static void
+radeon_update_image_buffer(struct radeon_renderbuffer *rb, __DRIimage *image)
+{
+	if (rb == NULL || image == NULL)
+		return;
+
+	rb->base.Base.Width = image->width;
+	rb->base.Base.Height = image->height;
+	rb->has_surface = 0;
+	if (rb->bo == image->bo)
+		return;
+
+	rb->cpp = image->cpp;
+	rb->pitch = image->pitch * image->cpp;
+	radeon_renderbuffer_set_bo(rb, image->bo);
+}
+
+/* DRI3 has no X allocated depth: one depth/stencil bo in the DDX's DRI2 layout */
+static void
+radeon_update_winsys_depth(radeonContextPtr radeon, struct radeon_framebuffer *draw,
+			   int width, int height)
+{
+	struct radeon_renderbuffer *depth = radeon_get_renderbuffer(&draw->base, BUFFER_DEPTH);
+	struct radeon_renderbuffer *stencil = radeon_get_renderbuffer(&draw->base, BUFFER_STENCIL);
+	struct radeon_renderbuffer *rb = depth ? depth : stencil;
+	struct radeon_bo *bo;
+	unsigned int cpp, pitch;
+
+	if (rb == NULL || width <= 0 || height <= 0)
+		return;
+	if (rb->bo && rb->base.Base.Width == width && rb->base.Base.Height == height)
+		return;
+
+	cpp = draw->base.Visual.depthBits == 16 && !stencil ? 2 : 4;
+	pitch = ALIGN(width * cpp, 256);
+	bo = radeon_bo_open(radeon->radeonScreen->bom, 0, pitch * ALIGN(height, 16), 0,
+			    RADEON_GEM_DOMAIN_VRAM, 0);
+	if (bo == NULL) {
+		fprintf(stderr, "failed to allocate a %dx%d depth buffer\n", width, height);
+		return;
+	}
+
+	for (int i = 0; i < 2; i++) {
+		struct radeon_renderbuffer *r = i ? stencil : depth;
+
+		if (r == NULL)
+			continue;
+		r->cpp = cpp;
+		r->pitch = pitch;
+		r->base.Base.Width = width;
+		r->base.Base.Height = height;
+		r->has_surface = 0;
+		radeon_renderbuffer_set_bo(r, bo);
+	}
+	radeon_bo_unref(bo);
+}
+
+static unsigned int
+radeon_image_format(const struct radeon_renderbuffer *rb)
+{
+	switch (rb->base.Base.Format) {
+	case MESA_FORMAT_B5G6R5_UNORM:
+		return __DRI_IMAGE_FORMAT_RGB565;
+	case MESA_FORMAT_B8G8R8A8_UNORM:
+		return __DRI_IMAGE_FORMAT_ARGB8888;
+	default:
+		return __DRI_IMAGE_FORMAT_XRGB8888;
+	}
+}
+
+static void
+radeon_update_image_buffers(radeonContextPtr radeon, __DRIdrawable *drawable,
+			    GLboolean front_only)
+{
+	__DRIscreen *screen = radeon->driContext->driScreenPriv;
+	struct radeon_framebuffer *draw = drawable->driverPrivate;
+	struct radeon_renderbuffer *front = draw->color_rb[0];
+	struct radeon_renderbuffer *back = draw->color_rb[1];
+	struct __DRIimageList images;
+	uint32_t mask = 0;
+
+	if (back && !front_only)
+		mask |= __DRI_IMAGE_BUFFER_BACK;
+	if (front && (front_only || !back || _mesa_is_front_buffer_drawing(&draw->base) ||
+		      _mesa_is_front_buffer_reading(&draw->base)))
+		mask |= __DRI_IMAGE_BUFFER_FRONT;
+	if (!mask)
+		return;
+
+	if (!screen->image.loader->getBuffers(drawable, radeon_image_format(back ? back : front),
+					      &drawable->dri2.stamp, drawable->loaderPrivate,
+					      mask, &images))
+		return;
+
+	if (images.image_mask & __DRI_IMAGE_BUFFER_FRONT) {
+		drawable->w = images.front->width;
+		drawable->h = images.front->height;
+		radeon_update_image_buffer(front, images.front);
+	}
+	if (images.image_mask & __DRI_IMAGE_BUFFER_BACK) {
+		drawable->w = images.back->width;
+		drawable->h = images.back->height;
+		radeon_update_image_buffer(back, images.back);
+	}
+	if (!front_only)
+		radeon_update_winsys_depth(radeon, draw, drawable->w, drawable->h);
+
+	driUpdateFramebufferSize(&radeon->glCtx, drawable);
+}
+
 void
 radeon_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable,
 			    GLboolean front_only)
@@ -390,6 +502,11 @@ radeon_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable,
 	 * while we're getting new buffers, we don't clobber the stamp and
 	 * thus ignore the invalidate. */
 	drawable->lastStamp = drawable->dri2.stamp;
+
+	if (screen->image.loader) {
+		radeon_update_image_buffers(radeon, drawable, front_only);
+		return;
+	}
 
 	if (screen->dri2.loader
 	   && (screen->dri2.loader->base.version > 2)
