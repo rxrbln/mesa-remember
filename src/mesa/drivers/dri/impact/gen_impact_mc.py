@@ -7,8 +7,9 @@ client (3D command reference §2, capture scene-1ge case make-current [T]).
 usage: gen_impact_mc.py <scene-1ge.json.gz> > impact_mc.h
 
 Register-list triples of window state the kernel owns for the bound display
-ID (CONFIG 0x112, XYWIN 0x115, clip 0x147/0x148, WINMODE 0x14f, PP1 0x161,
-DRBPOINTERS 0x16d) are dropped.  Window size words are exported as indices.
+ID (CONFIG 0x112, window size 0x113/0x114, XYWIN 0x115, clip 0x147/0x148,
+WINMODE 0x14f, PP1 0x161, DRBPOINTERS 0x16d) are dropped.  Viewport and
+scissor words are exported as indices.
 """
 
 import gzip
@@ -16,7 +17,7 @@ import json
 import sys
 
 FIFO = (0x120400, 0x120404)
-KERNEL_REGS = {0x112, 0x115, 0x147, 0x148, 0x14f, 0x161, 0x16d}
+KERNEL_REGS = {0x112, 0x113, 0x114, 0x115, 0x147, 0x148, 0x14f, 0x161, 0x16d}
 
 
 def fifo_words(cap, case):
@@ -65,11 +66,6 @@ def main():
             body = [w for x in keep for w in x] + [trail]
             out += [0x7c08, len(keep), 3 * len(keep) + 1, 0x80000000 | (4 * len(body))]
             for x in keep:
-                base = len(out)
-                if x[0] == 0x113:
-                    idx['REG113'] = base + 1
-                if x[0] == 0x114:
-                    idx['REG114'] = base + 1
                 out += x
             out.append(trail)
             if len(body) & 1:
@@ -96,7 +92,7 @@ def main():
     print()
     print('#include <stdint.h>')
     print()
-    for key in ('VIEWPORT', 'SCISSOR', 'REG113', 'REG114'):
+    for key in ('VIEWPORT', 'SCISSOR'):
         print('#define IMPACT_MC_%s %d' % (key, idx[key]))
     print()
     print('static const uint32_t impact_mc_words[%d] = {' % len(out))

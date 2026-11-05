@@ -91,8 +91,8 @@ impact_finish(struct impact_context *imp)
    impact_cmd_wait_seq(&imp->cmd, imp->cmd.last_seq, false);
 }
 
-/* glFlush: 0x3600 [T]; the 0x20010 flag write of the vendor client is
- * kernel work
+/* glFlush: 0x3600 [T]; IMPACT_SUBMIT_FLUSH has the kernel write the
+ * 0x20010 flag of the vendor client after the stream
  */
 static void
 impactFlush(struct gl_context *ctx, unsigned gallium_flush_flags)
@@ -100,8 +100,10 @@ impactFlush(struct gl_context *ctx, unsigned gallium_flush_flags)
    struct impact_context *imp = IMPACT_CONTEXT(ctx);
 
    FLUSH_VERTICES(ctx, 0, 0);
-   if (imp->cmd.used)
+   if (imp->cmd.used) {
       impact_op0(&imp->cmd, IMP_OP_FLUSH);
+      imp->cmd.flags |= IMPACT_SUBMIT_FLUSH;
+   }
    impact_flush_cmds(imp);
    imp->front_buffer_dirty = GL_FALSE;
 }
@@ -206,9 +208,8 @@ impact_bind_drawable(struct impact_context *imp, struct impact_framebuffer *ifb)
    impact_bo_reference(&imp->bound_bo, rb->bo);
 }
 
-/* The MakeCurrent stream of the vendor client with this window's size
- * (viewport, scissor box, registers 0x113/0x114 = width - 1 / height - 1
- * in both traced window sizes) [T]
+/* The MakeCurrent stream of the vendor client with this window's viewport
+ * and scissor box [T]; the window size registers are kernel state
  */
 void
 impact_emit_initial_state(struct impact_context *imp, unsigned width,
@@ -223,8 +224,6 @@ impact_emit_initial_state(struct impact_context *imp, unsigned width,
    p[IMPACT_MC_VIEWPORT + 3] = height;
    p[IMPACT_MC_SCISSOR + 1] = width - 1;
    p[IMPACT_MC_SCISSOR + 3] = height - 1;
-   p[IMPACT_MC_REG113] = width - 1;
-   p[IMPACT_MC_REG114] = height - 1;
    imp->dirty = IMPACT_ST_ALL;
 }
 

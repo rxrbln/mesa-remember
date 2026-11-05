@@ -223,7 +223,7 @@ impactDestroyScreen(__DRIscreen *sPriv)
    if (!screen)
       return;
 
-   free(screen->tram.used);
+   free(screen->tram.resident);
    impact_bo_manager_fini(&screen->bom);
    driDestroyOptionInfo(&screen->optionCache);
    free(screen);

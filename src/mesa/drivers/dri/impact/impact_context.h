@@ -34,11 +34,11 @@
 #include "impact_bo.h"
 #include "impact_cmd.h"
 
-/* TRAM pages of the board as this process uses them [I] */
+/* Textures of this process holding TEX_ALLOC ranges, for LRU eviction */
 struct impact_tram {
-   uint8_t *used;
-   unsigned npages;
-   unsigned gen;
+   void **resident;
+   unsigned nr, max;
+   uint64_t clock;
 };
 
 struct impact_screen {

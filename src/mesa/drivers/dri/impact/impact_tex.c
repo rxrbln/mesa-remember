@@ -33,6 +33,9 @@
  * pixel-path chain covers all sizes, other formats take other chains.
  */
 
+#include <errno.h>
+#include <xf86drm.h>
+
 #include "main/macros.h"
 #include "util/u_memory.h"
 #include "main/samplerobj.h"
@@ -45,9 +48,11 @@
 
 #include "impact_context.h"
 
-/* TRAM is managed in 8 KiB pages (2048 RGBA texels) [I] */
+/* Texture memory in 8 KiB pages (2048 RGBA texels) [I]; slot words hold
+ * the page index, bit 8 marks odd levels [T]
+ */
 #define IMPACT_TRAM_PAGE 8192
-#define IMPACT_TRAM_MAX_PAGES 256	/* slot word bit 8 marks odd levels [T] */
+#define IMPACT_TRAM_MAX_PAGES 256
 
 struct impact_tex_level {
    uint32_t slot, w4, w5;
@@ -55,53 +60,98 @@ struct impact_tex_level {
 
 struct impact_texobj {
    struct impact_texture_object base;
-   unsigned gen;			/* TRAM generation of the upload */
-   unsigned first_page, npages;
+   bool resident;		/* owns a TEX_ALLOC range */
+   uint32_t offset;		/* bytes in texture memory */
+   unsigned npages;
    unsigned nlevels;
+   uint64_t last_use;
    struct impact_tex_level level[MAX_TEXTURE_LEVELS];
 };
 
-static struct impact_tram *
-impact_tram(struct impact_context *imp)
+static void
+tram_release(struct impact_screen *screen, struct impact_texobj *t)
 {
-   struct impact_tram *tram = &imp->screen->tram;
+   struct impact_tram *tram = &screen->tram;
+   struct drm_impact_tex_free req;
+   unsigned i;
 
-   if (!tram->used) {
-      tram->npages = imp->screen->tex_mem ?
-         MIN2(imp->screen->tex_mem / IMPACT_TRAM_PAGE, IMPACT_TRAM_MAX_PAGES) :
-         IMPACT_TRAM_MAX_PAGES;
-      tram->npages = MAX2(tram->npages, 1);
-      tram->used = calloc(tram->npages, 1);
-      tram->gen = 1;
-      if (!tram->used)
-         return NULL;
+   if (!t->resident)
+      return;
+   memset(&req, 0, sizeof(req));
+   req.offset = t->offset;
+   drmIoctl(screen->sPriv->fd, DRM_IOCTL_IMPACT_TEX_FREE, &req);
+   t->resident = false;
+   for (i = 0; i < tram->nr; i++) {
+      if (tram->resident[i] == t) {
+         tram->resident[i] = tram->resident[--tram->nr];
+         break;
+      }
    }
-   return tram;
 }
 
 static bool
-tram_alloc(struct impact_tram *tram, unsigned n, unsigned *first)
+tram_track(struct impact_tram *tram, struct impact_texobj *t)
 {
-   unsigned i, run = 0;
+   if (tram->nr == tram->max) {
+      unsigned max = tram->max ? tram->max * 2 : 32;
+      void **r = realloc(tram->resident, max * sizeof(*r));
 
-   for (i = 0; i < tram->npages; i++) {
-      run = tram->used[i] ? 0 : run + 1;
-      if (run == n) {
-         *first = i + 1 - n;
-         memset(tram->used + *first, 1, n);
-         return true;
-      }
+      if (!r)
+         return false;
+      tram->resident = r;
+      tram->max = max;
    }
-   return false;
+   tram->resident[tram->nr++] = t;
+   return true;
 }
 
-static void
-tram_free(struct impact_tram *tram, struct impact_texobj *t)
+/* A kernel range of texture memory; full memory evicts the least recently
+ * used textures of this process, which upload again at their next use
+ */
+static bool
+tram_alloc(struct impact_screen *screen, struct impact_texobj *t,
+           unsigned pages)
 {
-   if (t->npages && t->gen == tram->gen)
-      memset(tram->used + t->first_page, 0, t->npages);
-   t->npages = 0;
-   t->gen = 0;
+   struct impact_tram *tram = &screen->tram;
+   struct drm_impact_tex_alloc req;
+
+   for (;;) {
+      memset(&req, 0, sizeof(req));
+      req.size = pages * IMPACT_TRAM_PAGE;
+      req.align = IMPACT_TRAM_PAGE;
+      if (drmIoctl(screen->sPriv->fd, DRM_IOCTL_IMPACT_TEX_ALLOC, &req) == 0)
+         break;
+      if (errno != ENOMEM && errno != ENOSPC) {
+         fprintf(stderr, "impact: TEX_ALLOC of %u bytes failed: %s\n",
+                 req.size, strerror(errno));
+         return false;
+      }
+      {
+         struct impact_texobj *lru = NULL;
+         unsigned i;
+
+         for (i = 0; i < tram->nr; i++) {
+            struct impact_texobj *o = tram->resident[i];
+            if (o != t && (!lru || o->last_use < lru->last_use))
+               lru = o;
+         }
+         if (!lru)
+            return false;
+         tram_release(screen, lru);
+      }
+   }
+
+   t->offset = req.offset;
+   t->npages = pages;
+   t->resident = true;
+   if (req.offset / IMPACT_TRAM_PAGE + pages > IMPACT_TRAM_MAX_PAGES ||
+       !tram_track(tram, t)) {
+      fprintf(stderr, "impact: texture memory at %u not addressable\n",
+              req.offset);
+      tram_release(screen, t);
+      return false;
+   }
+   return true;
 }
 
 /* 0xe3d word 5: 8 KiB pages of the level, 1 for small levels with a
@@ -123,7 +173,7 @@ level_w5(unsigned w, unsigned h)
  * [I: reproduces the traced single sizes and the 16, 64 and 32x8 chains]
  */
 static bool
-assign_slots(struct impact_tram *tram, struct impact_texobj *t,
+assign_slots(struct impact_screen *screen, struct impact_texobj *t,
              const unsigned *w, const unsigned *h, unsigned nlevels)
 {
    unsigned pages = 0, small = 0, l, cur;
@@ -139,19 +189,11 @@ assign_slots(struct impact_tram *tram, struct impact_texobj *t,
    }
    pages += small;
 
-   if (pages > tram->npages)
+   if (!tram_alloc(screen, t, pages))
       return false;
-   if (!tram_alloc(tram, pages, &t->first_page)) {
-      tram->gen++;
-      memset(tram->used, 0, tram->npages);
-      if (!tram_alloc(tram, pages, &t->first_page))
-         return false;
-   }
-   t->npages = pages;
-   t->gen = tram->gen;
    t->nlevels = nlevels;
 
-   cur = t->first_page;
+   cur = t->offset / IMPACT_TRAM_PAGE;
    if (nlevels == 1) {
       t->level[0].slot = cur;
       t->level[0].w4 = cur ? cur - 1 : 0xffffffffu;
@@ -436,7 +478,6 @@ impact_emit_texture_state(struct impact_context *imp)
 {
    struct gl_context *ctx = &imp->glCtx;
    struct impact_cmdbuf *cb = &imp->cmd;
-   struct impact_tram *tram = impact_tram(imp);
    struct gl_texture_object *tobj = ctx->Texture.Unit[0]._Current;
    const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
    struct impact_texobj *t;
@@ -446,7 +487,7 @@ impact_emit_texture_state(struct impact_context *imp)
    uint32_t env;
    bool mip;
 
-   if (!impact_texture_enabled(ctx) || !tram) {
+   if (!impact_texture_enabled(ctx)) {
       /* __glMgrSaveTexmode / mgrTM_DrawSetup with texturing off [T] */
       static const uint32_t off[4] = { 1, 0, 0, 0 };
 
@@ -471,9 +512,10 @@ impact_emit_texture_state(struct impact_context *imp)
       h[l] = img ? img->Height : 1;
    }
 
-   if (t->base.dirty || t->gen != tram->gen || t->nlevels != nlevels) {
-      tram_free(tram, t);
-      if (!assign_slots(tram, t, w, h, nlevels)) {
+   t->last_use = ++imp->screen->tram.clock;
+   if (t->base.dirty || !t->resident || t->nlevels != nlevels) {
+      tram_release(imp->screen, t);
+      if (!assign_slots(imp->screen, t, w, h, nlevels)) {
          fprintf(stderr, "impact: texture of %ux%u exceeds texture memory\n",
                  w[0], h[0]);
          return;
@@ -563,10 +605,7 @@ impactNewTextureObject(struct gl_context *ctx, GLuint name, GLenum target)
 static void
 impactDeleteTexture(struct gl_context *ctx, struct gl_texture_object *tobj)
 {
-   struct impact_tram *tram = impact_tram(IMPACT_CONTEXT(ctx));
-
-   if (tram)
-      tram_free(tram, (struct impact_texobj *) tobj);
+   tram_release(IMPACT_CONTEXT(ctx)->screen, (struct impact_texobj *) tobj);
    _mesa_delete_texture_object(ctx, tobj);
 }
 

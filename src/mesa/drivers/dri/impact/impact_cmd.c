@@ -147,6 +147,10 @@ impact_cmd_submit(struct impact_cmdbuf *cb)
       req.bos = (uintptr_t) cb->bos;
       req.nr_bos = cb->nr_bos;
       req.ctx = cb->hw_ctx;
+      req.flags = cb->flags;
+      if (cb->used > IMPACT_SUBMIT_MAX_DW)
+         fprintf(stderr, "impact: submission of %u words above the limit\n",
+                 cb->used);
       if (drmIoctl(cb->fd, DRM_IOCTL_IMPACT_SUBMIT, &req)) {
          ret = -errno;
          fprintf(stderr, "impact: SUBMIT of %u words failed: %s\n",
@@ -161,6 +165,7 @@ impact_cmd_submit(struct impact_cmdbuf *cb)
       impact_bo_unref(cb->bo_refs[i]);
    }
    cb->nr_bos = 0;
+   cb->flags = 0;
    cb->next_sel = 1;
    cb->used = 0;
    return ret;

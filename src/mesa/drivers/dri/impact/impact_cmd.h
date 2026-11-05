@@ -43,6 +43,7 @@
 struct impact_cmdbuf {
    int fd;
    uint32_t hw_ctx;
+   uint32_t flags;		/* IMPACT_SUBMIT_* of the next submission */
    uint32_t *words;
    unsigned used, size;
    struct drm_impact_submit_bo *bos;
