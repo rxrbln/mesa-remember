@@ -150,6 +150,12 @@ struct impact_context {
    bool tex_on;			/* texturing enabled in the GE */
    GLbitfield fallback;		/* IMPACT_FALLBACK_* of the last draw */
 
+   /* ERAM block of the pixel-map LUT (ERAM_ALLOC index) and its tables */
+   bool lut_valid;
+   uint32_t lut_index, lut_addr;
+   uint32_t *lut_words;
+   unsigned lut_len, lut_max;
+
    /* staging host objects for DMA */
    struct impact_bo **staging;
    unsigned nr_staging, max_staging;
@@ -198,6 +204,10 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_WHITE_REPLACE 0x80
 /* EYE_LINEAR planes through the GE plane transform [I] */
 #define IMPACT_DEBUG_GE_EYEPLANE	0x100
+/* DrawPixels/CopyPixels through meta (earlier path) */
+#define IMPACT_DEBUG_META_PIXELS	0x400
+/* board pixel zoom for every factor of the traced rules [I] */
+#define IMPACT_DEBUG_ZOOM_ANY	0x800
 /* send every pixel-path block, no cache */
 #define IMPACT_DEBUG_NO_PP_CACHE	0x200
 
@@ -233,7 +243,8 @@ void impact_set_tcl_mode(struct impact_context *imp,
                          enum impact_tcl_mode mode);
 bool impact_hw_tcl_possible(struct gl_context *ctx);
 bool impact_check_fallback(struct impact_context *imp);
-void impact_emit_passthrough_fragment(struct impact_context *imp);
+void impact_emit_passthrough_fragment(struct impact_context *imp,
+                                      unsigned plane);
 
 /* impact_render.c */
 void impact_init_pipeline(struct gl_context *ctx);
@@ -252,20 +263,51 @@ void impact_emit_rgba_ub_path(struct impact_context *imp, unsigned wpl,
 void impact_emit_xfer(struct impact_context *imp, unsigned wpl,
                       unsigned lines, unsigned depth, uint32_t entry,
                       bool dma_store);
+void impact_dma_setup(struct impact_cmdbuf *cb, uint32_t pitch,
+                      uint32_t offset, uint32_t rows, uint32_t bytes);
+void impact_dma_coalesce(uint32_t *rows, uint32_t *bytes);
+void impact_emit_dma_rows(struct impact_context *imp, int sel,
+                          uint32_t offset, uint32_t rows, uint32_t rowbytes);
 void impact_emit_dma_write(struct impact_context *imp, int sel,
                            uint32_t pitch, uint32_t offset, uint32_t rows,
                            uint32_t bytes);
 
 /* impact_pixels.c */
+
+/* Host pixel types of the board's DrawPixels path [T: sweeps2 zd-*] */
+enum impact_pix {
+   IMPACT_PIX_RGBA_UB,
+   IMPACT_PIX_DEPTH_UB, IMPACT_PIX_DEPTH_US, IMPACT_PIX_DEPTH_UI,
+   IMPACT_PIX_DEPTH_F,
+   IMPACT_PIX_STENCIL_UB, IMPACT_PIX_STENCIL_US, IMPACT_PIX_STENCIL_UI,
+   IMPACT_PIX_STENCIL_F,
+};
+
+/* One DrawPixels transfer of w x h host pixels (rows of pitch bytes at
+ * offset 0 of the source object) at the GE raster position
+ */
+struct impact_pix_draw {
+   enum impact_pix type;
+   unsigned w, h, pitch;
+   float zx, zy;		/* RGBA only */
+   bool dma;			/* CopyPixels: always DMA */
+   bool scale_bias;		/* 0xcf4 (bias, scale) floats */
+   GLfloat sb[24];
+   bool lut;			/* RGBA pixel maps in ERAM at lut_base */
+   uint32_t lut_base;
+   unsigned lut_n[2];		/* entries of table 0 (R|G) and 1 (B|A) */
+   const uint32_t *lut_tab[2];
+   GLfloat lut_scale[4];	/* map size - 1 per channel */
+};
 void impactInitPixelFuncs(struct dd_function_table *functions);
 void impact_init_span_funcs(struct gl_context *ctx);
 bool impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
                       uint32_t dst_offset, uint32_t dst_pitch,
                       GLenum buffer, unsigned plane,
                       int x, int y, int w, int h);
-bool impact_draw_rect(struct impact_context *imp, struct impact_bo *src,
-                      uint32_t src_offset, uint32_t src_pitch,
-                      int w, int h);
+bool impact_draw_pixels(struct impact_context *imp,
+                        const struct impact_pix_draw *d,
+                        struct impact_bo *src);
 void impact_set_raster_window(struct impact_context *imp,
                               float x, float y, float z);
 

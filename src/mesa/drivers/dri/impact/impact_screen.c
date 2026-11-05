@@ -67,6 +67,8 @@ static const struct debug_control debug_control[] = {
    { "whitereplace", IMPACT_DEBUG_WHITE_REPLACE },
    { "nopxcache", IMPACT_DEBUG_NO_PP_CACHE },
    { "geeyeplane", IMPACT_DEBUG_GE_EYEPLANE },
+   { "metapixels", IMPACT_DEBUG_META_PIXELS },
+   { "zoomany", IMPACT_DEBUG_ZOOM_ANY },
    { NULL,   0 }
 };
 

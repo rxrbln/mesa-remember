@@ -628,23 +628,32 @@ impact_check_fallback(struct impact_context *imp)
    return fb != 0;
 }
 
-/* Raw pixel writes (renderbuffer write-back): every fragment operation off,
- * the GL groups are re-sent at the next validation
+/* Raw pixel writes (renderbuffer write-back): every fragment operation off
+ * but the plane written: colour all channels; depth with the test at
+ * ALWAYS and writes on (GL updates depth only with the test enabled),
+ * colour masked; stencil with writes on, colour masked.  The GL groups are
+ * re-sent at the next validation
  */
 void
-impact_emit_passthrough_fragment(struct impact_context *imp)
+impact_emit_passthrough_fragment(struct impact_context *imp, unsigned plane)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
 
-   impact_op1(cb, IMP_OP_DEPTH_ENABLE, 0);
+   impact_op1(cb, IMP_OP_DEPTH_ENABLE, plane == IMPACT_PLANE_DEPTH);
+   if (plane == IMPACT_PLANE_DEPTH) {
+      impact_op1(cb, IMP_OP_DEPTH_FUNC, GL_ALWAYS - GL_NEVER);
+      impact_op1(cb, IMP_OP_DEPTH_MASK, 1);
+   }
    impact_op1(cb, IMP_OP_STENCIL_ENABLE, 0);
+   if (plane == IMPACT_PLANE_STENCIL)
+      impact_op1(cb, IMP_OP_STENCIL_MASK, 0xff);
    impact_op1(cb, IMP_OP_ALPHA_ENABLE, 0);
    impact_op1(cb, IMP_OP_BLEND_ENABLE, 0);
    impact_op1(cb, IMP_OP_LOGIC_OP_ENABLE, 0);
    impact_op1(cb, IMP_OP_DITHER_ENABLE, 0);
    impact_op1(cb, IMP_OP_FOG_ENABLE, 0);
    impact_op1(cb, IMP_OP_SCISSOR_ENABLE, 0);
-   impact_op1(cb, IMP_OP_COLOR_MASK, 0xf);
+   impact_op1(cb, IMP_OP_COLOR_MASK, plane == IMPACT_PLANE_RGBA ? 0xf : 0);
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    imp->tex_on = false;
    imp->dirty |= IMPACT_ST_DEPTH | IMPACT_ST_STENCIL | IMPACT_ST_COLOR |

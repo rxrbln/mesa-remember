@@ -24,17 +24,25 @@
 
 /**
  * \file impact_pixels.c
- * Pixel transfers by DMA: window readback (3D command reference §5.4, §6d)
- * and host->board draws at the GE raster position (§5.5), the renderbuffer
- * mappings swrast and the core pixel paths use, ReadPixels, DrawPixels and
- * CopyPixels (readback + draw, as the vendor client: no on-board copy).
- * The accumulation buffer is a host buffer (§5.6): Mesa's software accum
- * reads and writes the colour buffer through these mappings.
+ * Pixel transfers (3D command reference §5.4, §5.5, §5.10 items 7/8, §6d):
+ * window readback by DMA, host->board DrawPixels through the GE pixel path
+ * at the GE raster position: RGBA ub with zoom (X in the raster subsystem,
+ * Y by the GE store 0x3663, fractional X > 1 by stage 0x3ef5), scale/bias
+ * (0xcf4) and pixel maps (LUT in an ERAM block), depth ub/us/ui/f and
+ * stencil ub/us/ui/f by their per-type chains, PIO up to 4 KiB and DMA
+ * above, the stencil fast path for DMA.  CopyPixels is readback + draw (no
+ * on-board copy).  The renderbuffer mappings swrast and the core use read
+ * by DMA and write colour, depth and stencil back by the same draws.  The
+ * accumulation buffer is a host buffer (§5.6).
  */
+
+#include <math.h>
+#include <xf86drm.h>
 
 #include "main/bufferobj.h"
 #include "main/fbobject.h"
 #include "main/framebuffer.h"
+#include "main/glformats.h"
 #include "main/image.h"
 #include "main/macros.h"
 #include "main/pbo.h"
@@ -80,7 +88,9 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
       { 0x11e23929, 0x01000000, 0x01e000ff, 0x01c00000, 2 },
       { 0x11e23929, 0x01000000, 0x01e000ff, 0x01800000, 2 },
    };
-   /* pixel descriptor bits 7:4 format, 3:0 type; depth as 32-bit [I] */
+   /* pixel descriptor bits 7:4 format, 3:0 type: RGBA ub, depth as
+    * 32-bit, stencil ub [T: zr-*]
+    */
    static const uint32_t desc[3] = { 0x00c00080, 0x00c00023, 0x00c00010 };
    static const unsigned cpp[3] = { 4, 4, 1 };
    static const uint32_t e31e[1] = { 0x18d };
@@ -95,7 +105,13 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
       /* (rows << 16) | pixels: p-read-size-16x8 0x00080010 [T] */
       const uint32_t size = ((uint32_t) h << 16) | cw;
       const uint32_t r153[1][3] = { { 0x153, size, 0x2b2 } };
-      const uint32_t r158[2][2] = { { 0x158, size }, { 0x159, desc[plane] } };
+      /* chunk bits: 10:8 host start offset mod 8, 15:14 unused bytes of
+       * the last word, 16 odd words per row [T: zr-*-64 41 + 23]
+       */
+      const unsigned bytes = cw * cpp[plane], words = DIV_ROUND_UP(bytes, 4);
+      const uint32_t dsc = desc[plane] | ((dst_offset + cx * cpp[plane]) % 8) << 8 |
+                           (4 * words - bytes) << 14 | (words & 1) << 16;
+      const uint32_t r158[2][2] = { { 0x158, size }, { 0x159, dsc } };
       const uint32_t rect[2][3] = {
          { 0x46, ((uint32_t)(x + cx) << 16) | y, 0x31a },
          { 0x47, ((uint32_t)(x + cx + cw - 1) << 16) | (y + h - 1), 0x31c },
@@ -114,15 +130,17 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
       impact_op1(cb, IMP_OP_READ_DB, 0x4009);
       impact_op0(cb, IMP_OP_READ_WAIT);
       impact_unit1(cb, IMP_HQ_0C, 0x200);
-      impact_unit1(cb, IMP_DMA_MODE, 0x80000000);
-      impact_unit1(cb, IMP_DMA_PITCH, dst_pitch);
-      impact_unit1(cb, IMP_DMA_05, 0);
-      impact_unit1(cb, IMP_DMA_OFFSET, dst_offset + cx * cpp[plane]);
-      impact_unit1(cb, IMP_DMA_ROWS, h);
-      impact_unit1(cb, IMP_DMA_BYTES, cw * cpp[plane]);
+      if (cw == w && dst_pitch == bytes && !(bytes % 8)) {
+         uint32_t rows = h, rb = bytes;
+
+         impact_dma_coalesce(&rows, &rb);
+         impact_dma_setup(cb, rb, dst_offset, rows, rb);
+      } else {
+         impact_dma_setup(cb, dst_pitch, dst_offset + cx * cpp[plane], h, bytes);
+      }
       impact_unit1(cb, IMP_RD_BYTES, cw * cpp[plane]);
       impact_unit1(cb, IMP_RD_SIZE, size);
-      impact_unit1(cb, IMP_RD_DESC, desc[plane]);
+      impact_unit1(cb, IMP_RD_DESC, dsc);
       impact_unit1(cb, IMP_RD_06, 0xa);
       impact_unit1(cb, IMP_DMA_CTRL, IMP_DMA_CTRL_READ(sel));
       impact_unit1(cb, IMP_RD_05, 0x4009);
@@ -137,61 +155,474 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
    return true;
 }
 
-/* Host->board RGBA-ub rows at the GE raster position through the DrawPixels
- * DMA path (p-draw-rgba-ub-128), in 69-pixel column chunks; fragment
- * operations as the GE state says, texturing off as the vendor client does
+/* Per host type: bytes per pixel, GE line limit in words (256 components,
+ * at most 128 words; stencil 128 [I: fits all zd-* and pz-* cases]),
+ * components per word, descriptor bits 7:0, 0xe43 word 4, stencil
+ * fast-path type, SaveRSS words 2/3 (§5.10 item 8) [T]
  */
-bool
-impact_draw_rect(struct impact_context *imp, struct impact_bo *src,
-                 uint32_t src_offset, uint32_t src_pitch, int w, int h)
+static const struct impact_pix_type {
+   unsigned cpp, cap, cpw;
+   uint8_t desc, e43, fast;
+   uint32_t save2, save3;
+} pix_types[] = {
+   [IMPACT_PIX_RGBA_UB] = { 4, 64, 4, 0x80, 1, 0, 0, 0 },
+   [IMPACT_PIX_DEPTH_UB] = { 1, 64, 4, 0x20, 1, 0, 0x001fc0cf, 0x001c0000 },
+   [IMPACT_PIX_DEPTH_US] = { 2, 128, 2, 0x21, 3, 0, 0x001fc0cf, 0x001c0000 },
+   [IMPACT_PIX_DEPTH_UI] = { 4, 128, 1, 0x23, 4, 0, 0x001fc0cf, 0x001c0000 },
+   [IMPACT_PIX_DEPTH_F] = { 4, 128, 1, 0x23, 4, 0, 0x001fc0cf, 0x001c0000 },
+   [IMPACT_PIX_STENCIL_UB] = { 1, 128, 4, 0x10, 4, 1, 0x001fc0ff, 0x00180000 },
+   [IMPACT_PIX_STENCIL_US] = { 2, 128, 2, 0x11, 4, 2, 0x001fc0ff, 0x00180000 },
+   [IMPACT_PIX_STENCIL_UI] = { 4, 128, 1, 0x13, 4, 3, 0x001fc0ff, 0x00180000 },
+   [IMPACT_PIX_STENCIL_F] = { 4, 128, 1, 0x13, 4, 0, 0x001fc0ff, 0x00180000 },
+};
+
+#define F_ONE		0x3f800000u
+#define F_255		0x437f0000u
+#define F_1_255		0x3b808081u
+#define F_1_65535	0x37800080u
+
+static const uint32_t pack_rgba8[8] = {
+   0x83800, 0x83000, 0x82800, 0x82000, 0x81800, 0x81000, 0x80800, 0x40080000
+};
+static const uint32_t pack_z32[8] = {
+   0x202000, 0x40200000, 0x202000, 0x40200000, 0x202000, 0x40200000,
+   0x202000, 0x40200000
+};
+static const uint32_t pack_z16[8] = {
+   0x103000, 0x102000, 0x101000, 0x40100000, 0x103000, 0x102000, 0x101000,
+   0x40100000
+};
+static const uint32_t pack_s8[8] = {
+   0x2202000, 0x42200000, 0x2202000, 0x42200000, 0x2202000, 0x42200000,
+   0x2202000, 0x42200000
+};
+
+/* Zoom classes of the RGBA path (§5.10 item 7) */
+static bool
+zoom_y(const struct impact_pix_draw *d)
 {
-   struct impact_cmdbuf *cb = &imp->cmd;
-   static const uint32_t chain[8] = {
+   return d->zy != 1.0f && d->zy != -1.0f;
+}
+
+static bool
+zoom_x_frac(const struct impact_pix_draw *d)
+{
+   return fabsf(d->zx) != floorf(fabsf(d->zx));
+}
+
+/* zoomed extent of n source pixels: ceil(n |z|) [T: 17 x 0.5 = 9, x 1.5 = 26] */
+static unsigned
+zext(unsigned n, float z)
+{
+   return (unsigned) ceilf(n * fabsf(z));
+}
+
+/* PIO up to 4 KiB of host bytes, DMA above; zoom_x != +-1 and CopyPixels
+ * always DMA, the stencil fast path DMA [T: zd-*, pz-*, rule I]
+ */
+static bool
+pix_dma(const struct impact_pix_draw *d)
+{
+   return d->dma || (uint64_t) d->pitch * d->h > 4096 ||
+          fabsf(d->zx) != 1.0f;
+}
+
+static void
+emit_block(struct impact_cmdbuf *cb, bool cram, uint32_t addr,
+           const uint32_t *w, unsigned n)
+{
+   impact_gemem(cb, cram, addr, w, n, NULL, 0);
+}
+
+/* LUT load 0x8904 {n / 4} + raw {n % 4, 4n, ERAM base, 0, table offset,
+ * n, entries} [T: pm-*]
+ */
+static void
+emit_lut_table(struct impact_cmdbuf *cb, uint32_t base, uint32_t off,
+               unsigned n, const uint32_t *e)
+{
+   uint32_t *p;
+
+   impact_op1(cb, 0x89, n / 4);
+   p = impact_raw(cb, 6 + n);
+   p[0] = n % 4;
+   p[1] = 4 * n;
+   p[2] = base;
+   p[3] = 0;
+   p[4] = off;
+   p[5] = n;
+   memcpy(p + 6, e, 4 * n);
+}
+
+/* The stage parameters of one GE line format: wpl words, rows_per source
+ * rows per line (negative for flipped Y), lbytes host bytes per line
+ */
+static void
+emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_pix_draw *d,
+                unsigned wpl, int rows_per, unsigned lbytes)
+{
+   const struct impact_pix_type *t = &pix_types[d->type];
+   const unsigned c = wpl * t->cpw, c24 = c / 24, m24 = c % 24;
+   const uint32_t w0 = 4 * (wpl | 1);
+   const bool yz = zoom_y(d), xf = zoom_x_frac(d) && fabsf(d->zx) > 1.0f;
+   const uint32_t cleanup[7] = {
+      (lbytes % 8) ? 0x42000000 : 0, 0x42010000, w0, 1, 0x34000, 0,
+      (uint32_t) rows_per
+   };
+   const uint32_t store[1] = { 0x352d }, ystore[1] = { 0x3663 };
+   uint32_t v[29];
+   const uint32_t *pack;
+   unsigned i;
+
+   switch (d->type) {
+   case IMPACT_PIX_RGBA_UB: {
+      const uint32_t i2f[6] = { w0, 0x4064, 0x464, c24, m24, F_1_255 };
+      const uint32_t cmat[5] = { (4 * wpl) / 8, (4 * wpl) % 8, 0, 0x464, 0x464 };
+
+      emit_block(cb, false, 0xd91, i2f, 6);
+      if (d->scale_bias) {
+         v[0] = 0x464; v[1] = 0; v[2] = 0x464; v[3] = c24; v[4] = m24;
+         memcpy(v + 5, d->sb, 24 * 4);
+         emit_block(cb, false, 0xcf4, v, 29);
+      }
+      if (d->lut) {
+         const uint32_t lut[14] = {
+            0x464, 0, 0x464, c24, m24, 0xc, d->lut_base, 0, 0x100, 0, 0x100,
+            0, 0x100, 0x4b000000
+         };
+         const uint32_t i2f16[6] = { 0x464, 0, 0x464, c24, m24, F_1_65535 };
+
+         v[0] = 0x464; v[1] = 0; v[2] = 0x464; v[3] = c24; v[4] = m24;
+         for (i = 0; i < 12; i++)
+            memcpy(&v[5 + i], &d->lut_scale[i % 4], 4);
+         emit_block(cb, false, 0xdaf, v, 17);
+         emit_lut_table(cb, d->lut_base, 0, d->lut_n[0], d->lut_tab[0]);
+         emit_lut_table(cb, d->lut_base, 0x100, d->lut_n[1], d->lut_tab[1]);
+         emit_block(cb, false, 0xd4b, lut, 14);
+         emit_block(cb, false, 0xd97, i2f16, 6);
+      }
+      emit_block(cb, true, 0x1b4, cmat, 5);
+      v[0] = 0x464; v[1] = (yz || xf) ? 0 : 0x1a000; v[2] = 0x464;
+      v[3] = c24; v[4] = m24;
+      for (i = 5; i < 17; i++)
+         v[i] = F_255;
+      emit_block(cb, false, 0xdf3, v, 17);
+      pack = pack_rgba8;
+      break;
+   }
+   case IMPACT_PIX_DEPTH_UI: {
+      const uint32_t sa[7] = { w0, 0x4064, 0x464, 0x10, 0, 0xffffffff, 0 };
+      const uint32_t i2f[6] = { 0x464, 0, 0x464, c24, m24, 0x30000001 };
+
+      emit_block(cb, true, 0x1c9, sa, 7);
+      emit_block(cb, false, 0xd91, i2f, 6);
+      if (d->scale_bias) {
+         v[0] = 0x464; v[1] = 0; v[2] = 0x464; v[3] = c24; v[4] = m24;
+         memcpy(v + 5, d->sb, 24 * 4);
+         emit_block(cb, false, 0xcf4, v, 29);
+      }
+   }
+      /* fallthrough */
+   case IMPACT_PIX_DEPTH_F:
+      v[0] = d->type == IMPACT_PIX_DEPTH_F ? w0 : 0x464;
+      v[1] = 0x1a000; v[2] = 0x464; v[3] = c24; v[4] = m24;
+      for (i = 5; i < 17; i++)
+         v[i] = 0x4f7fffff;	/* 4294967040.0 */
+      emit_block(cb, false, 0xdaf, v, 17);
+      pack = pack_z32;
+      break;
+   case IMPACT_PIX_DEPTH_US:
+   case IMPACT_PIX_DEPTH_UB: {
+      const bool us = d->type == IMPACT_PIX_DEPTH_US;
+      const uint32_t i2f[6] = {
+         w0, 0x4064, 0x464, c24, m24, us ? F_1_65535 : F_1_255
+      };
+
+      emit_block(cb, false, 0xd91, i2f, 6);
+      v[0] = 0x464; v[1] = 0x1a000; v[2] = 0x464; v[3] = c24; v[4] = m24;
+      for (i = 5; i < 17; i++)
+         v[i] = us ? 0x477fff00 : F_255;	/* 65535.0 / 255.0 */
+      emit_block(cb, false, 0xdaf, v, 17);
+      pack = us ? pack_z16 : pack_rgba8;
+      break;
+   }
+   case IMPACT_PIX_STENCIL_F: {
+      const uint32_t i2f[6] = { w0, 0x4064, 0x464, c24, m24, F_ONE };
+      const uint32_t mask[6] = { 0x464, 0x1a000, 0x464, c24, m24, 0x1ff };
+
+      emit_block(cb, true, 0x1e0, i2f, 6);
+      emit_block(cb, true, 0x1d6, mask, 6);
+      pack = pack_s8;
+      break;
+   }
+   default: {
+      const uint32_t mask[6] = {
+         w0, 0x1a000, 0, wpl / 24, wpl % 24, 0xffffffff
+      };
+
+      emit_block(cb, true, 0x1d6, mask, 6);
+      pack = pack_s8;
+      break;
+   }
+   }
+
+   if (xf) {
+      /* __glMgrInitXZoomState 0xe1c [T]: b = line components % 24 / 2 */
+      for (i = 0; i < 19; i++)
+         v[i] = 0;
+      v[0] = yz ? 0 : 0x1a000; v[1] = 0x464; v[2] = 0x464; v[3] = c24;
+      v[4] = m24 / 2; v[5] = 4; v[6] = 0x60;
+      for (i = 1; i < 6; i++)
+         v[7 + 2 * i] = v[8 + 2 * i] = 0x10 * i;
+      if (!yz)
+         emit_block(cb, false, 0xe1c, v, 19);
+   }
+   emit_block(cb, true, 0x187, cleanup, 7);
+   emit_block(cb, true, 0x19b, store, 1);
+   if (yz) {
+      const float rz = 1.0f / fabsf(d->zy);
+      const uint32_t z18e[5] = { 0x464, c / 16, c % 16, 0, impact_fui(rz) };
+
+      emit_block(cb, true, 0x18e, z18e, 5);
+      emit_block(cb, true, 0x19b, ystore, 1);
+      if (xf) {
+         static const uint32_t e1c0[1] = { 0x1a000 };
+
+         uint32_t cleanup2[7];
+
+         /* the second cleanup has word 0 cleared [T: pz-1.5-17, -128] */
+         memcpy(cleanup2, cleanup, sizeof(cleanup2));
+         cleanup2[0] = 0;
+         emit_block(cb, false, 0xe1c, v, 19);
+         emit_block(cb, true, 0x187, cleanup2, 7);
+         emit_block(cb, true, 0x19b, store, 1);
+         emit_block(cb, false, 0xe1c, e1c0, 1);
+         emit_block(cb, true, 0x19b, ystore, 1);
+      }
+   }
+   emit_block(cb, true, 0x1ef, pack, 8);
+}
+
+/* The pixel-path program of a draw [T: chains of pz-*, pt-*, pm-*, zd-*] */
+static void
+emit_pix_chain(struct impact_context *imp, const struct impact_pix_draw *d)
+{
+   static const uint32_t rgba[8] = {
       0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x352d, 0xdf3
    };
-   static const uint32_t texoff[4] = { 1, 0, 0, 0 };
-   static const uint32_t save_rss[5] = { 0x01e03929, 0x01400000, 0, 0, 3 };
-   static const uint32_t e31e[1] = { 0x18d };
-   static const uint32_t h2rss[2] = { 0, 0x3f800000 };
-   static const uint32_t e43[6] = { 0, 0, 0, 0, 1, 0 };
-   /* X zoom step registers, unused at zoom 1: the integer step 0x100 [I] */
-   static const uint32_t r155[2][3] = {
-      { 0x155, 0x100, 0x2b6 }, { 0x154, 0x100, 0x2b4 }
+   static const uint32_t rgba_y[8] = {
+      0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x3663, 0xdf3
    };
+   static const uint32_t rgba_xf[10] = {
+      0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x3ef5, 0xdf3, 0x352d, 0xe1c
+   };
+   static const uint32_t rgba_xyf[12] = {
+      0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x3715, 0xdf3, 0x3ef5, 0x18e,
+      0x374a, 0xe1c
+   };
+   static const uint32_t rgba_sb[10] = {
+      0x1f44, 0, 0x1e3e, 0xd91, 0x3e65, 0xcf4, 0x156a, 0x1b4, 0x352d, 0xdf3
+   };
+   static const uint32_t rgba_lut[14] = {
+      0x1f44, 0, 0x156a, 0xd91, 0x1ac4, 0xdaf, 0x1f44, 0xd4b, 0x3e65, 0xd97,
+      0x156a, 0x1b4, 0x352d, 0xdf3
+   };
+   static const uint32_t z32[8] = {
+      0x1865, 0, 0x1f44, 0x1c9, 0x156a, 0xd91, 0x352d, 0xdaf
+   };
+   static const uint32_t z32_sb[10] = {
+      0x1865, 0, 0x1f44, 0x1c9, 0x1e3e, 0xd91, 0x156a, 0xcf4, 0x352d, 0xdaf
+   };
+   static const uint32_t z16[6] = { 0x1f44, 0, 0x156a, 0xd91, 0x352d, 0xdaf };
+   static const uint32_t zf[4] = { 0x156a, 0, 0x352d, 0xdaf };
+   static const uint32_t s8[4] = { 0x1a3e, 0, 0x352d, 0x1d6 };
+   static const uint32_t sf[6] = { 0x268a, 0, 0x1a3e, 0x1e0, 0x352d, 0x1d6 };
+   const bool xf = zoom_x_frac(d) && fabsf(d->zx) > 1.0f;
+
+   switch (d->type) {
+   case IMPACT_PIX_RGBA_UB:
+      if (d->scale_bias)
+         impact_emit_chain(imp, rgba_sb, 10);
+      else if (d->lut)
+         impact_emit_chain(imp, rgba_lut, 14);
+      else if (xf)
+         impact_emit_chain(imp, zoom_y(d) ? rgba_xyf : rgba_xf,
+                           zoom_y(d) ? 12 : 10);
+      else
+         impact_emit_chain(imp, zoom_y(d) ? rgba_y : rgba, 8);
+      break;
+   case IMPACT_PIX_DEPTH_UI:
+      impact_emit_chain(imp, d->scale_bias ? z32_sb : z32, d->scale_bias ? 10 : 8);
+      break;
+   case IMPACT_PIX_DEPTH_F:
+      impact_emit_chain(imp, zf, 4);
+      break;
+   case IMPACT_PIX_DEPTH_US:
+   case IMPACT_PIX_DEPTH_UB:
+      impact_emit_chain(imp, z16, 6);
+      break;
+   case IMPACT_PIX_STENCIL_F:
+      impact_emit_chain(imp, sf, 6);
+      break;
+   default:
+      impact_emit_chain(imp, s8, 4);
+      break;
+   }
+}
+
+/* X zoom step registers 0x155/0x154: integer zoom 0x100 |z|, fractional
+ * floor(K src / dst) with K 256 below 1, 512 above [T: 0.5, 1.5]; at zoom 1
+ * they are unused (stale in the traces): the integer step 0x100 [I]
+ */
+static uint32_t
+zoom_step(const struct impact_pix_draw *d, unsigned src, unsigned dst)
+{
+   const float z = fabsf(d->zx);
+
+   if (z == floorf(z))
+      return 0x100 * (uint32_t) z;
+   return (z < 1.0f ? 256 : 512) * src / MAX2(dst, 1);
+}
+
+/* Host->board pixels at the GE raster position (DrawPixels, CopyPixels
+ * draw, mapped buffer write-back) in 69-pixel column chunks [T 128 ->
+ * 69 + 59]; the e34 rectangle is relative to the raster position, zoomed,
+ * negative zoom running from raster - 1 downwards (§5.10 item 7, 8)
+ */
+bool
+impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
+                   struct impact_bo *src)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_pix_type *t = &pix_types[d->type];
+   const bool dma = pix_dma(d), yz = zoom_y(d);
+   const bool fast = dma && t->fast;
+   static const uint32_t texoff[4] = { 1, 0, 0, 0 };
+   const uint32_t save_rss[5] = { 0x01e03929, 0x01400000, t->save2, t->save3, 3 };
+   static const uint32_t e31e[1] = { 0x18d };
    static const uint32_t r156[1][2] = { { 0x156, 0xffffffff } };
-   int cx, sel;
+   const unsigned dst_h = zext(d->h, d->zy);
+   const uint32_t r191[2] = {
+      (d->h * fabsf(d->zy) != (float) dst_h) ? impact_fui(-1.0f / d->zy) : 0,
+      impact_fui(1.0f / fabsf(d->zy))
+   };
+   const unsigned chunk = fast ? d->w : 69;
+   unsigned cx;
+   int sel = -1;
 
-   sel = impact_dma_bo(imp, src, IMPACT_SUBMIT_BO_READ);
-   if (sel < 0)
-      return false;
+   if (dma) {
+      sel = impact_dma_bo(imp, src, IMPACT_SUBMIT_BO_READ);
+      if (sel < 0)
+         return false;
+   }
 
-   impact_emit_chain(imp, chain, 8);
+   emit_pix_chain(imp, d);
    impact_opv(cb, IMP_OP_TEXMODE_SAVE, 4, texoff);
    imp->tex_on = false;
    imp->dirty |= IMPACT_ST_TEXTURE;
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
    impact_gemem(cb, false, 0x31e, e31e, 1, NULL, 0);
 
-   for (cx = 0; cx < w; cx += IMPACT_DRAW_CHUNK) {
-      const int cw = MIN2(w - cx, IMPACT_DRAW_CHUNK);
-      const unsigned bytes = cw * 4;
-      const uint32_t r159[1][2] = {
-         { 0x159, (bytes % 8) ? 0x00c10080 : 0x00c00080 }
-      };
-      const uint32_t e34[6] = {
-         cx, 0, cx + cw - 1, h - 1, ((uint32_t) h << 16) | cw, 1
-      };
+   for (cx = 0; cx < d->w; cx += chunk) {
+      const unsigned cw = MIN2(d->w - cx, chunk);
+      const unsigned rowbytes = cw * t->cpp, row_words = DIV_ROUND_UP(rowbytes, 4);
+      const unsigned total = row_words * d->h;
+      const bool whole = cw == d->w && d->pitch == rowbytes && !(rowbytes % 8);
+      unsigned wpl = MIN2(total, t->cap), lines, rows_per;
+      const unsigned x0 = zext(cx, d->zx), x1 = zext(cx + cw, d->zx);
+      uint32_t r159v;
 
-      impact_emit_rgba_ub_path(imp, cw, 1);
-      impact_gemem(cb, true, 0x191, h2rss, 2, NULL, 0);
-      impact_reglist(cb, r155, 2);
-      impact_reglist_b(cb, r159, 1);
+      if (!yz && whole && !(wpl % row_words) && !(total % wpl)) {
+         rows_per = wpl / row_words;
+         lines = total / wpl;
+      } else {
+         wpl = row_words;
+         rows_per = 1;
+         lines = d->h;
+      }
+
+      if (!fast) {
+         const unsigned start = cb->used;
+
+         emit_pix_stages(cb, d, wpl, d->zy < 0 ? -(int) rows_per : (int) rows_per,
+                         rows_per > 1 ? 4 * wpl : rowbytes);
+         impact_pp_end(cb, IMPACT_PP_STAGES, start);
+      }
+      impact_gemem(cb, true, 0x191, r191, 2, NULL, 0);
+      {
+         const uint32_t step = zoom_step(d, cw, x1 - x0);
+         const uint32_t r155[2][3] = {
+            { 0x155, step, 0x2b6 }, { 0x154, step, 0x2b4 }
+         };
+
+         impact_reglist(cb, r155, 2);
+      }
+      r159v = 0x00c00000 | t->desc | ((wpl & 1) << 16) |
+              ((4 * row_words - rowbytes) << 14);
+      if (fabsf(d->zx) != 1.0f)
+         r159v |= zoom_x_frac(d) ? 1u << 20 : 1u << 19;
+      {
+         const uint32_t r159[1][2] = { { 0x159, r159v } };
+
+         impact_reglist_b(cb, r159, 1);
+      }
       impact_op0(cb, IMP_OP_DRAW_PIX_D7);
-      impact_gemem(cb, false, 0xe34, e34, 6, NULL, 0);
-      impact_gemem(cb, false, 0xe43, e43, 6, NULL, 0);
-      impact_emit_xfer(imp, cw, h, 1, 0x49d0, true);
-      impact_emit_dma_write(imp, sel, src_pitch, src_offset + cx * 4, h,
-                            bytes);
+      {
+         const uint32_t e34[6] = {
+            d->zx < 0 ? -1 - (int) x0 : x0, d->zy < 0 ? (uint32_t) -1 : 0,
+            d->zx < 0 ? -(int) x1 : x1 - 1,
+            d->zy < 0 ? -(int) dst_h : dst_h - 1,
+            /* source width doubled with the 0x3ef5 stage [T: pz-1.5-*] */
+            (dst_h << 16) | (zoom_x_frac(d) && fabsf(d->zx) > 1.0f ? 2 * cw : cw),
+            1
+         };
+
+         impact_gemem(cb, false, 0xe34, e34, 6, NULL, 0);
+      }
+      if (fast) {
+         /* __glMgrFastSendPixels: 0x000c0004 0x600 | t, 0x9d10 {0, a, b,
+          * 0x49d0} with a/b = bytes / 2048, bytes % 2048 / 4 [T values, I]
+          */
+         const uint32_t bytes = rowbytes * d->h;
+         const uint32_t fsp[4] = { 0, bytes / 2048, (bytes % 2048) / 4, 0x49d0 };
+
+         impact_unit1(cb, IMP_HQ_0C, 0x600 | t->fast);
+         impact_opv(cb, 0x9d, 4, fsp);
+         if (d->pitch == rowbytes)
+            impact_emit_dma_rows(imp, sel, 0, d->h, rowbytes);
+         else
+            impact_emit_dma_write(imp, sel, d->pitch, 0, d->h, rowbytes);
+         impact_unit1(cb, IMP_HQ_0C, 0xe00);
+         impact_reglist_b(cb, r156, 1);
+         {
+            static const uint32_t zero1[1] = { 0 };
+
+            impact_gemem(cb, true, 0x19c, zero1, 1, NULL, 0);
+         }
+         continue;
+      }
+      {
+         const uint32_t e43[6] = { 0, 0, 0, 0, t->e43, 0 };
+
+         impact_gemem(cb, false, 0xe43, e43, 6, NULL, 0);
+      }
+      impact_emit_xfer(imp, wpl, lines, 1, 0x49d0, dma && !yz);
+      if (dma) {
+         if (whole)
+            impact_emit_dma_rows(imp, sel, 0, d->h, rowbytes);
+         else
+            impact_emit_dma_write(imp, sel, d->pitch, cx * t->cpp, d->h, rowbytes);
+      } else {
+         const GLubyte *row = (const GLubyte *) src->map + cx * t->cpp;
+         unsigned y;
+
+         for (y = 0; y < d->h; y++, row += d->pitch) {
+            uint32_t *p = impact_raw(cb, row_words);
+
+            p[row_words - 1] = 0;
+            memcpy(p, row, rowbytes);
+         }
+      }
       impact_reglist_b(cb, r156, 1);
    }
    impact_op0(cb, IMP_OP_RSS_RESTORE);
@@ -331,31 +762,37 @@ impactUnmapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
    if (!irb->map_bo)
       return;
 
+   /* raw write-back of what swrast or the core wrote: fragment operations
+    * off except the written plane, colour into the mapped bank only, depth
+    * as 32-bit and stencil as byte DrawPixels (§5.10 item 8)
+    */
    if (irb->map_mode & GL_MAP_WRITE_BIT) {
-      if (rb_plane(rb) == IMPACT_PLANE_RGBA) {
-         /* raw write-back: fragment operations off, the mapped bank only */
-         impact_set_raster_window(imp, irb->map_x, irb->map_y, 0.0f);
-         impact_emit_passthrough_fragment(imp);
-         {
-            const uint32_t sel[2] = { 0xc15, rb_buffer(irb) };
-            const uint32_t dw[3] = {
-               rb_buffer(irb) == GL_FRONT ? 1 : 4,
-               rb_buffer(irb) == GL_FRONT ? 4 : 1, 0
-            };
-            impact_opv(&imp->cmd, IMP_OP_BUFFER_SEL, 2, sel);
-            impact_opv(&imp->cmd, IMP_OP_DRAW_BUFFER, 3, dw);
-            imp->dirty |= IMPACT_ST_BUFFERS;
-         }
-         impact_draw_rect(imp, irb->map_bo, 0, irb->map_stride,
-                          irb->map_w, irb->map_h);
-      } else {
-         static bool warned;
+      static const enum impact_pix type[3] = {
+         IMPACT_PIX_RGBA_UB, IMPACT_PIX_DEPTH_UI, IMPACT_PIX_STENCIL_UB
+      };
+      const unsigned plane = rb_plane(rb);
+      struct impact_pix_draw d;
 
-         /* no traced raw depth/stencil write path */
-         if (!warned && (IMPACT_DEBUG & IMPACT_DEBUG_FALLBACK))
-            fprintf(stderr, "impact: depth/stencil write-back not supported\n");
-         warned = true;
+      memset(&d, 0, sizeof(d));
+      d.type = type[plane];
+      d.w = irb->map_w;
+      d.h = irb->map_h;
+      d.pitch = irb->map_stride;
+      d.zx = d.zy = 1.0f;
+      impact_set_raster_window(imp, irb->map_x, irb->map_y, 0.0f);
+      impact_emit_passthrough_fragment(imp, plane);
+      if (plane == IMPACT_PLANE_RGBA) {
+         const uint32_t sel[2] = { 0xc15, rb_buffer(irb) };
+         const uint32_t dw[3] = {
+            rb_buffer(irb) == GL_FRONT ? 1 : 4,
+            rb_buffer(irb) == GL_FRONT ? 4 : 1, 0
+         };
+
+         impact_opv(&imp->cmd, IMP_OP_BUFFER_SEL, 2, sel);
+         impact_opv(&imp->cmd, IMP_OP_DRAW_BUFFER, 3, dw);
+         imp->dirty |= IMPACT_ST_BUFFERS;
       }
+      impact_draw_pixels(imp, &d, irb->map_bo);
    }
 
    impact_staging_put(imp, irb->map_bo);
@@ -455,8 +892,188 @@ impactReadPixels(struct gl_context *ctx, GLint x, GLint y,
    impact_staging_put(imp, bo);
 }
 
-/* DrawPixels: RGBA unsigned byte at zoom 1 by DMA, everything else through
- * meta's textured quad
+/* Board pixel type of a DrawPixels format/type [T: zd-*] */
+static bool
+pix_type(GLenum format, GLenum type, enum impact_pix *out)
+{
+   static const struct { GLenum format, type; enum impact_pix pix; } t[] = {
+      { GL_RGBA, GL_UNSIGNED_BYTE, IMPACT_PIX_RGBA_UB },
+      { GL_DEPTH_COMPONENT, GL_UNSIGNED_BYTE, IMPACT_PIX_DEPTH_UB },
+      { GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, IMPACT_PIX_DEPTH_US },
+      { GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, IMPACT_PIX_DEPTH_UI },
+      { GL_DEPTH_COMPONENT, GL_FLOAT, IMPACT_PIX_DEPTH_F },
+      { GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, IMPACT_PIX_STENCIL_UB },
+      { GL_STENCIL_INDEX, GL_UNSIGNED_SHORT, IMPACT_PIX_STENCIL_US },
+      { GL_STENCIL_INDEX, GL_UNSIGNED_INT, IMPACT_PIX_STENCIL_UI },
+      { GL_STENCIL_INDEX, GL_FLOAT, IMPACT_PIX_STENCIL_F },
+   };
+   unsigned i;
+
+   for (i = 0; i < ARRAY_SIZE(t); i++) {
+      if (t[i].format == format && t[i].type == type) {
+         *out = t[i].pix;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* Traced zoom factors (pz-*, pz2-*): x +-1, 0.5, 1.5, 2, 3, 4 (mirror -1
+ * only), y +-1, 0.5, 1.5, 2, 3, 4, -2; zoomany takes every factor of the
+ * same rules (fractional x below 2, integer x, negative y integer) [I]
+ */
+static bool
+zoom_ok(float zx, float zy)
+{
+   static const float traced[] = { 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f };
+   const float ax = fabsf(zx), ay = fabsf(zy);
+   bool tx = false, ty = false;
+   unsigned i;
+
+   if (zx == 0.0f || zy == 0.0f || (zx < 0.0f && zx != -1.0f) ||
+       (zy < 0.0f && zy != floorf(zy)) || (ax != floorf(ax) && ax > 2.0f))
+      return false;
+   for (i = 0; i < ARRAY_SIZE(traced); i++) {
+      tx |= ax == traced[i];
+      ty |= ay == traced[i];
+   }
+   return (tx && ty && (zy > 0.0f || ay <= 2.0f)) ||
+          (IMPACT_DEBUG & IMPACT_DEBUG_ZOOM_ANY);
+}
+
+static uint32_t
+lut16(const struct gl_pixelmap *m, unsigned i)
+{
+   return i < (unsigned) m->Size ?
+          (uint32_t)(CLAMP(m->Map[i], 0.0f, 1.0f) * 65535.0f) : 0xffff;
+}
+
+/* RGBA pixel maps as the board LUT: table 0 R << 16 | G, table 1 B | A
+ * with n = the larger map of the pair, 0xffff past a map's end; ERAM
+ * released and allocated again whenever the maps change, as IRIX does
+ * per PixelMap call [T: pm-*]
+ */
+static bool
+lut_prepare(struct impact_context *imp, struct impact_pix_draw *d)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const struct gl_pixelmap *m[4] = {
+      &ctx->PixelMaps.RtoR, &ctx->PixelMaps.GtoG, &ctx->PixelMaps.BtoB,
+      &ctx->PixelMaps.AtoA
+   };
+   const unsigned n0 = MAX2(m[0]->Size, m[1]->Size);
+   const unsigned n1 = MAX2(m[2]->Size, m[3]->Size);
+   uint32_t *w;
+   unsigned i;
+
+   if (imp->lut_max < n0 + n1) {
+      w = realloc(imp->lut_words, 4 * (n0 + n1));
+      if (!w)
+         return false;
+      imp->lut_words = w;
+      imp->lut_max = n0 + n1;
+   }
+   w = imp->lut_words;
+   {
+      bool same = imp->lut_valid && imp->lut_len == n0 + n1;
+
+      for (i = 0; i < n0 + n1; i++) {
+         const uint32_t v = i < n0 ? lut16(m[0], i) << 16 | lut16(m[1], i) :
+                            lut16(m[2], i - n0) << 16 | lut16(m[3], i - n0);
+
+         same = same && w[i] == v;
+         w[i] = v;
+      }
+      imp->lut_len = n0 + n1;
+
+      if (!same) {
+         const int fd = imp->screen->sPriv->fd;
+         struct drm_impact_eram_alloc req;
+
+         if (imp->lut_valid) {
+            struct drm_impact_eram_free fr = {
+               .ctx = imp->hw_ctx, .index = imp->lut_index
+            };
+
+            impact_flush_cmds(imp);
+            drmIoctl(fd, DRM_IOCTL_IMPACT_ERAM_FREE, &fr);
+            imp->lut_valid = false;
+         }
+         memset(&req, 0, sizeof(req));
+         req.ctx = imp->hw_ctx;
+         req.size = 0x200;	/* pixel map block of the vendor client [T] */
+         if (drmIoctl(fd, DRM_IOCTL_IMPACT_ERAM_ALLOC, &req))
+            return false;
+         imp->lut_index = req.index;
+         imp->lut_addr = req.addr;
+         imp->lut_valid = true;
+      }
+   }
+   d->lut = true;
+   d->lut_base = imp->lut_addr;
+   d->lut_n[0] = n0;
+   d->lut_n[1] = n1;
+   d->lut_tab[0] = w;
+   d->lut_tab[1] = w + n0;
+   for (i = 0; i < 4; i++)
+      d->lut_scale[i] = m[i]->Size - 1;
+   return true;
+}
+
+/* Pixel transfer of the board: RGBA scale/bias (0xcf4), RGBA maps (LUT),
+ * depth scale/bias for 32-bit depth; zoom only without transfer; stencil
+ * shift/offset and maps stay in meta/swrast [T: pt-*, pm-*]
+ */
+static bool
+pix_transfer(struct impact_context *imp, struct impact_pix_draw *d)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const struct gl_pixel_attrib *p = &ctx->Pixel;
+   const bool zoom = p->ZoomX != 1.0f || p->ZoomY != 1.0f;
+   unsigned i;
+
+   d->zx = p->ZoomX;
+   d->zy = p->ZoomY;
+   switch (d->type) {
+   case IMPACT_PIX_RGBA_UB:
+      if (!zoom_ok(d->zx, d->zy))
+         return false;
+      if (ctx->_ImageTransferState == IMAGE_SCALE_BIAS_BIT && !zoom) {
+         const GLfloat sb[8] = {
+            p->RedBias, p->RedScale, p->GreenBias, p->GreenScale,
+            p->BlueBias, p->BlueScale, p->AlphaBias, p->AlphaScale
+         };
+
+         d->scale_bias = true;
+         for (i = 0; i < 24; i++)
+            d->sb[i] = sb[i % 8];
+         return true;
+      }
+      if (ctx->_ImageTransferState == IMAGE_MAP_COLOR_BIT && !zoom)
+         return lut_prepare(imp, d);
+      return !ctx->_ImageTransferState;
+   case IMPACT_PIX_DEPTH_UB:
+   case IMPACT_PIX_DEPTH_US:
+   case IMPACT_PIX_DEPTH_UI:
+   case IMPACT_PIX_DEPTH_F:
+      if (zoom)
+         return false;
+      if (p->DepthScale != 1.0f || p->DepthBias != 0.0f) {
+         if (d->type != IMPACT_PIX_DEPTH_UI)
+            return false;
+         d->scale_bias = true;
+         for (i = 0; i < 24; i++)
+            d->sb[i] = (i & 1) ? p->DepthScale : p->DepthBias;
+      }
+      return true;
+   default:
+      return !zoom && !p->IndexShift && !p->IndexOffset && !p->MapStencilFlag;
+   }
+}
+
+/* DrawPixels of RGBA ub (zoom, scale/bias, maps), depth and stencil on the
+ * board (§5.10 items 7, 8); everything else through meta (and swrast,
+ * which writes depth/stencil through the mapped buffers)
  */
 static void
 impactDrawPixels(struct gl_context *ctx, GLint x, GLint y,
@@ -466,74 +1083,114 @@ impactDrawPixels(struct gl_context *ctx, GLint x, GLint y,
 {
    struct impact_context *imp = IMPACT_CONTEXT(ctx);
    struct gl_pixelstore_attrib clip = *unpack;
+   struct impact_pix_draw d;
    struct impact_bo *bo;
+   unsigned cpp;
    GLint row;
 
    impact_prepare_render(imp);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
-   if (format != GL_RGBA || type != GL_UNSIGNED_BYTE ||
-       ctx->_ImageTransferState || unpack->BufferObj ||
-       !simple_pixelstore(unpack) || ctx->Pixel.ZoomX != 1.0f ||
-       ctx->Pixel.ZoomY != 1.0f || ctx->Fog.Enabled ||
-       !_mesa_is_winsys_fbo(ctx->DrawBuffer)) {
+   memset(&d, 0, sizeof(d));
+   if ((IMPACT_DEBUG & IMPACT_DEBUG_META_PIXELS) ||
+       !pix_type(format, type, &d.type) || unpack->BufferObj ||
+       !simple_pixelstore(unpack) || ctx->Fog.Enabled ||
+       !_mesa_is_winsys_fbo(ctx->DrawBuffer) || !pix_transfer(imp, &d)) {
       _mesa_meta_DrawPixels(ctx, x, y, width, height, format, type, unpack,
                             pixels);
       return;
    }
-
-   if (!_mesa_clip_drawpixels(ctx, &x, &y, &width, &height, &clip))
+   if (d.zx == 1.0f && d.zy == 1.0f &&
+       !_mesa_clip_drawpixels(ctx, &x, &y, &width, &height, &clip))
+      return;
+   if (width <= 0 || height <= 0)
       return;
 
-   bo = impact_staging_get(imp, (uint64_t) width * height * 4);
+   cpp = _mesa_bytes_per_pixel(format, type);
+   bo = impact_staging_get(imp, (uint64_t) width * height * cpp);
    if (!bo)
       return;
    for (row = 0; row < height; row++)
-      memcpy((GLubyte *) bo->map + row * width * 4,
+      memcpy((GLubyte *) bo->map + row * width * cpp,
              _mesa_image_address2d(&clip, pixels, width, height, format, type,
-                                   row, 0), width * 4);
+                                   row, 0), width * cpp);
 
+   d.w = width;
+   d.h = height;
+   d.pitch = width * cpp;
    impact_set_raster_window(imp, x, y, ctx->Current.RasterPos[2]);
    impact_validate_state(imp);
-   impact_draw_rect(imp, bo, 0, width * 4, width, height);
+   impact_draw_pixels(imp, &d, bo);
    impact_staging_put(imp, bo);
 }
 
-/* CopyPixels: readback by DMA into host memory, then a draw [T §5.5] */
+/* CopyPixels: readback by DMA into host memory, then a DMA draw of the
+ * same plane [T §5.5, pz-copy-*, zt-copy-*]: colour, 32-bit depth, byte
+ * stencil (fast path)
+ */
 static void
 impactCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
                  GLsizei width, GLsizei height, GLint dstx, GLint dsty,
                  GLenum type)
 {
    struct impact_context *imp = IMPACT_CONTEXT(ctx);
-   struct gl_renderbuffer *rb = ctx->ReadBuffer->_ColorReadBuffer;
+   struct gl_renderbuffer *rb;
+   struct impact_pix_draw d;
    struct impact_bo *bo;
+   unsigned plane;
+   GLenum buffer;
 
    impact_prepare_render(imp);
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
-   if (type != GL_COLOR || ctx->_ImageTransferState ||
-       ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
-       ctx->Fog.Enabled || !winsys_color_rb(rb) ||
-       !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
-       !_mesa_clip_copytexsubimage(ctx, &dstx, &dsty, &srcx, &srcy,
-                                   &width, &height)) {
+   memset(&d, 0, sizeof(d));
+   switch (type) {
+   case GL_COLOR:
+      rb = ctx->ReadBuffer->_ColorReadBuffer;
+      plane = IMPACT_PLANE_RGBA;
+      d.type = IMPACT_PIX_RGBA_UB;
+      break;
+   case GL_DEPTH:
+      rb = ctx->ReadBuffer->Attachment[BUFFER_DEPTH].Renderbuffer;
+      plane = IMPACT_PLANE_DEPTH;
+      d.type = IMPACT_PIX_DEPTH_UI;
+      break;
+   default:
+      rb = ctx->ReadBuffer->Attachment[BUFFER_STENCIL].Renderbuffer;
+      plane = IMPACT_PLANE_STENCIL;
+      d.type = IMPACT_PIX_STENCIL_UB;
+      break;
+   }
+
+   if ((IMPACT_DEBUG & IMPACT_DEBUG_META_PIXELS) || ctx->Fog.Enabled ||
+       !impact_renderbuffer(rb) || !_mesa_is_winsys_fbo(ctx->ReadBuffer) ||
+       (plane == IMPACT_PLANE_RGBA && !winsys_color_rb(rb)) ||
+       !_mesa_is_winsys_fbo(ctx->DrawBuffer) || !pix_transfer(imp, &d) ||
+       (d.zx == 1.0f && d.zy == 1.0f &&
+        !_mesa_clip_copytexsubimage(ctx, &dstx, &dsty, &srcx, &srcy,
+                                    &width, &height))) {
       _mesa_meta_CopyPixels(ctx, srcx, srcy, width, height, dstx, dsty, type);
       return;
    }
    if (width <= 0 || height <= 0)
       return;
 
-   bo = impact_staging_get(imp, (uint64_t) width * height * 4);
+   d.w = width;
+   d.h = height;
+   d.pitch = width * pix_types[d.type].cpp;
+   d.dma = true;
+   bo = impact_staging_get(imp, (uint64_t) d.pitch * height);
    if (!bo)
       return;
-   impact_read_rect(imp, bo, 0, width * 4, rb_buffer(impact_renderbuffer(rb)),
-                    IMPACT_PLANE_RGBA, srcx, srcy, width, height);
+   buffer = plane == IMPACT_PLANE_RGBA ? rb_buffer(impact_renderbuffer(rb)) :
+                                         read_buffer_of(ctx, rb);
+   impact_read_rect(imp, bo, 0, d.pitch, buffer, plane, srcx, srcy, width,
+                    height);
    impact_set_raster_window(imp, dstx, dsty, ctx->Current.RasterPos[2]);
    impact_validate_state(imp);
-   impact_draw_rect(imp, bo, 0, width * 4, width, height);
+   impact_draw_pixels(imp, &d, bo);
    impact_staging_put(imp, bo);
 }
 

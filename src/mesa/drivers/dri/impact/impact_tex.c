@@ -521,19 +521,55 @@ impact_emit_xfer(struct impact_context *imp, unsigned wpl, unsigned lines,
 
 /* Host->board DMA of rows from a listed host object, then start [T] */
 void
-impact_emit_dma_write(struct impact_context *imp, int sel, uint32_t pitch,
-                      uint32_t offset, uint32_t rows, uint32_t bytes)
+impact_dma_setup(struct impact_cmdbuf *cb, uint32_t pitch, uint32_t offset,
+                 uint32_t rows, uint32_t bytes)
 {
-   struct impact_cmdbuf *cb = &imp->cmd;
-
    impact_unit1(cb, IMP_DMA_MODE, 0x80000000);
    impact_unit1(cb, IMP_DMA_PITCH, pitch);
    impact_unit1(cb, IMP_DMA_05, 0);
    impact_unit1(cb, IMP_DMA_OFFSET, offset);
    impact_unit1(cb, IMP_DMA_ROWS, rows);
    impact_unit1(cb, IMP_DMA_BYTES, bytes);
+}
+
+/* Contiguous rows as the vendor client sends them: one row below 1 MiB,
+ * else the row doubled and the rows halved while below 512 KiB
+ * (__glMgr_WriteDMAHQSetup / ReadDMAHQSetup loop [S, T one-row cases])
+ */
+void
+impact_dma_coalesce(uint32_t *rows, uint32_t *bytes)
+{
+   if ((uint64_t) *rows * *bytes < (1u << 20)) {
+      *bytes *= *rows;
+      *rows = 1;
+      return;
+   }
+   while (*bytes < (512u << 10) && !(*rows & 1)) {
+      *bytes *= 2;
+      *rows /= 2;
+   }
+}
+
+void
+impact_emit_dma_write(struct impact_context *imp, int sel, uint32_t pitch,
+                      uint32_t offset, uint32_t rows, uint32_t bytes)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+
+   impact_dma_setup(cb, pitch, offset, rows, bytes);
    impact_unit1(cb, IMP_DMA_CTRL, IMP_DMA_CTRL_TEX(sel));
    impact_out(cb, IMP_DMA_START);
+}
+
+/* Host->board DMA of rows rows of rowbytes contiguous bytes from offset */
+void
+impact_emit_dma_rows(struct impact_context *imp, int sel, uint32_t offset,
+                     uint32_t rows, uint32_t rowbytes)
+{
+   uint32_t r = rows, b = rowbytes;
+
+   impact_dma_coalesce(&r, &b);
+   impact_emit_dma_write(imp, sel, b, offset, r, b);
 }
 
 static uint32_t
@@ -590,7 +626,7 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
    /* 3D: one DMA of the volume, lines per slice, word 5 = depth [T] */
    impact_emit_xfer(imp, wpl, lines, D, 0x511a, true);
    if (dma_coalesce)
-      impact_emit_dma_write(imp, sel, H * D * rowbytes, 0, 1, H * D * rowbytes);
+      impact_emit_dma_rows(imp, sel, 0, H * D, rowbytes);
    else
       impact_emit_dma_write(imp, sel, W * f->cpp, x0 * f->cpp, H * D, rowbytes);
    impact_reglist_b(&imp->cmd, r156, 1);
