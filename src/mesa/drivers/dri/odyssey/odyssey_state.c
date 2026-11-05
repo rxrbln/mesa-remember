@@ -1,0 +1,685 @@
+// SPDX-License-Identifier: MIT
+/*
+ * SGI VPro (Odyssey) raster, fragment and geometry engine state
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * The register words of 3D 9 (T) are computed from the GL state and sent
+ * when they differ from what the board has; the restore stream of every
+ * batch is the complete state in the order of the traced IRIX context
+ * restore (3D 8, x-gl-share-gl "gl-pbuffer-make-current", T).
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "main/glheader.h"
+#include "main/context.h"
+#include "main/framebuffer.h"
+#include "main/macros.h"
+#include "main/state.h"
+#include "main/stencil.h"
+#include "main/viewport.h"
+#include "math/m_matrix.h"
+#include "swrast/swrast.h"
+#include "swrast_setup/swrast_setup.h"
+#include "tnl/tnl.h"
+#include "tnl/t_context.h"
+
+#include "odyssey_context.h"
+
+void ody_rst_out(struct ody_context *octx, const uint32_t *w, unsigned n);
+
+/* upper bound of the words ody_validate emits besides texture uploads */
+#define ODY_VALIDATE_DW	2048
+
+/* GE program words of the untextured and the textured state (T) */
+static const uint32_t ge_prologue_plain[] = { 0x28008000, 0x6080801e, 0x60008203, 0x60808062 };
+static const uint32_t ge_prologue_tex[] = {
+	0x28008000, 0x60808037, 0x28008001, 0x60008203, 0x28008002, 0x60808062,
+};
+static const uint32_t ge_stubs[] = {
+	0x27808062, 0x40008002, 0x40008008, 0x40008000, 0x40008000, 0x40008000, 0x40008000,
+	0x27808062, 0x40008002, 0x40008008, 0x40008000, 0x40008000, 0x40008000, 0x40008000,
+	0x29008203, 0x33008002, 0x90808800, 0x00000000, 0x00000000, 0x33008000,
+};
+static const uint32_t ge_entry_plain[] = { 0x290080d6, 0x2a0080e0, 0x2c0080ea };
+static const uint32_t ge_entry_tex[] = { 0x290080f3, 0x2a008100, 0x2c00810c };
+
+/* unit resets of the context restore (3D 8, T) */
+static const uint32_t ge_units[] = {
+	0x20008003, 0x21008010, 0x22008000, 0x23008002, 0x2400800a, 0x2500800e, 0x27008000,
+	0x28008000,
+};
+static const uint32_t ge_units_tail[] = {
+	0x2e008380, 0x31008000, 0x32008000, 0x33008000, 0x34008000, 0x35008000,
+};
+
+/* restart after the state (3D 8, T) */
+static const uint32_t restart[] = {
+	ODY_R_UNIT, 0x00110000, ODY_BEGIN, 0x00000000, ODY_END, 0x00000740, 0x000001eb,
+	0x00000f41, 0x00000000, 0x00000000, 0x00000000, ODY_R_ROW, 0x00000000,
+	ODY_R_PIXFMT, 0x00000000, 0x34008000,
+};
+static const uint32_t attr_tail[] = {
+	0xce80c406, 0x00000000, 0xc580cc0d, 0x00000000, 0x00000000, 0x00000000, 0x3000c02e,
+};
+/* the restore's copy of the stubs: 0x33008002 before 0x29008203 (T) */
+static const uint32_t rst_stubs[] = {
+	0x27808062, 0x40008002, 0x40008008, 0x40008000, 0x40008000, 0x40008000, 0x40008000,
+	0x27808062, 0x40008002, 0x40008008, 0x40008000, 0x40008000, 0x40008000, 0x40008000,
+	0x33008002, 0x29008203, 0x90808800, 0x00000000, 0x00000000, 0x33008000,
+};
+static const uint32_t attr_tail_end[] = {
+	0x278083ff, 0x280080ff, ODY_R_UNIT, 0x00120000, 0x34008000,
+};
+
+/* texture upload clipping: no window rectangles (3D 12, t-base-16, T) */
+static const uint32_t clip_none[] = {
+	ODY_R_CLIPCTL, 0, 0,
+	ODY_R_CLIPRECTS, 0, 0x00ffffff, 0, 0, 0, 0, 0, 0,
+	ODY_R_CLIPBASE, 0, 0,
+};
+
+static const uint32_t raster_const[] = {
+	ODY_R_51, 0x00000001, ODY_R_4C, 0x00000000, ODY_R_3D, 0x00001000, 0x00000000,
+	ODY_R_3A, 0, 0, 0, 0,
+};
+static const uint32_t tex_const[] = {
+	ODY_R_3E, 0, 0, 0,
+	ODY_R_3B, 0x1000, 0, 0x1000, 0, 0x1000, 0, 0x1000, 0,
+};
+static const uint32_t tex_1c[] = { ODY_R_TEX1C, 0x00333333, 0x03333aaa, 0x000002aa };
+static const uint32_t untex_setup[7] = { 0x08000000, 0, 0, 0, 0x00000082, 0, 0 };
+
+static const uint32_t sync_short[] = { ODY_SYNC_A, ODY_SYNC_A_LONG, ODY_SEP, ODY_SEP };
+static const uint32_t sync_long[] = {
+	ODY_SYNC_A, ODY_SYNC_A_LONG, ODY_SEP, ODY_SEP, ODY_SYNC_B, ODY_SYNC_A, ODY_SYNC_A_SHORT,
+	ODY_SEP, ODY_SEP, ODY_SEP, ODY_SEP, ODY_SYNC_A, ODY_SYNC_A_LONG, ODY_SEP, ODY_SEP,
+};
+static const uint32_t sync_after[] = {
+	ODY_SYNC_A, ODY_SYNC_A_SHORT, ODY_SEP, ODY_SEP, ODY_SEP, ODY_SEP, ODY_SYNC_A,
+	ODY_SYNC_A_LONG, ODY_SEP, ODY_SEP,
+};
+
+/* defaults of a fresh context (3D 8 restore and 3D 9, T) */
+void ody_hw_defaults(struct ody_hw *hw)
+{
+	static const float ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	unsigned i;
+
+	memset(hw, 0, sizeof(*hw));
+	hw->enables = 0x02042200;
+	hw->enables2 = 0x00002000;
+	hw->stencil = 0x0e00ff00;
+	hw->depthfunc = 1;
+	hw->logicop = 3;
+	hw->polymode = 0xa;
+	hw->blend[0] = 0x200;
+	hw->masks = 0x01fff000;
+	hw->widths[0] = hw->widths[1] = 0x80;
+	hw->lstipple[0] = hw->lstipple[1] = 0xffff;
+	memset(hw->pstipple, 0xff, sizeof(hw->pstipple));
+	hw->texenv[0] = 2;
+	memcpy(hw->texsetup, untex_setup, sizeof(untex_setup));
+	for (i = 0; i < 16; i++) {
+		hw->mv[i] = ody_fui(ident[(i % 4) * 4 + i / 4]);
+		hw->norm[i] = i < 12 ? hw->mv[i] : 0;
+	}
+}
+
+uint32_t ody_scissor_word(int lo, int hi)
+{
+	return ((uint32_t)CLAMP(lo, 0, 0xfff) << 12) | (uint32_t)CLAMP(hi, 0, 0xfff);
+}
+
+static uint32_t ody_blend_src(GLenum f)
+{
+	switch (f) {
+	case GL_ZERO: return 0;
+	case GL_ONE: return 8;
+	case GL_SRC_ALPHA: return 0x18;
+	case GL_ONE_MINUS_SRC_ALPHA: return 0x39;
+	case GL_DST_ALPHA: return 0x20;
+	case GL_ONE_MINUS_DST_ALPHA: return 0x3a;
+	case GL_DST_COLOR: return 0x10;
+	case GL_ONE_MINUS_DST_COLOR: return 0x38;
+	case GL_SRC_ALPHA_SATURATE: return 0x40;
+	case GL_CONSTANT_COLOR: return 0x28;
+	case GL_ONE_MINUS_CONSTANT_COLOR: return 0x3b;
+	case GL_CONSTANT_ALPHA: return 0x30;
+	case GL_ONE_MINUS_CONSTANT_ALPHA: return 0x3c;
+	default: return ~0u;
+	}
+}
+
+static uint32_t ody_blend_dst(GLenum f)
+{
+	switch (f) {
+	case GL_ZERO: return 0;
+	case GL_ONE: return 8;
+	case GL_SRC_COLOR: return 0x10;
+	case GL_ONE_MINUS_SRC_COLOR: return 0x38;
+	case GL_SRC_ALPHA: return 0x18;
+	case GL_ONE_MINUS_SRC_ALPHA: return 0x39;
+	case GL_DST_ALPHA: return 0x20;
+	case GL_ONE_MINUS_DST_ALPHA: return 0x3a;
+	case GL_CONSTANT_COLOR: return 0x28;
+	case GL_ONE_MINUS_CONSTANT_COLOR: return 0x3b;
+	case GL_CONSTANT_ALPHA: return 0x30;
+	case GL_ONE_MINUS_CONSTANT_ALPHA: return 0x3c;
+	default: return ~0u;
+	}
+}
+
+static uint32_t ody_blend_eq(GLenum e)
+{
+	switch (e) {
+	case GL_FUNC_ADD: return 0;
+	case GL_MIN: return 1;
+	case GL_MAX: return 2;
+	case GL_FUNC_SUBTRACT: return 6;
+	case GL_FUNC_REVERSE_SUBTRACT: return 7;
+	default: return ~0u;
+	}
+}
+
+static uint32_t ody_stencil_op(GLenum op)
+{
+	switch (op) {
+	case GL_KEEP: return 0;
+	case GL_ZERO: return 1;
+	case GL_REPLACE: return 2;
+	case GL_INCR: return 3;
+	case GL_DECR: return 4;
+	case GL_INVERT: return 5;
+	default: return ~0u;
+	}
+}
+
+static void ody_identity_words(uint32_t w[16])
+{
+	unsigned i;
+
+	for (i = 0; i < 16; i++)
+		w[i] = ody_fui(i % 5 ? 0.0f : 1.0f);
+}
+
+/* the register words of the GL state; false when it cannot run on the board */
+static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	const GLfloat *bc = ctx->Color.BlendColorUnclamped;
+	const GLfloat *fc = ctx->Fog.Color;
+	struct ody_renderbuffer *rt = octx->target;
+	uint32_t e = 0x02002200;
+	unsigned i;
+	bool blend_ok = true, stencil_ok = true;
+
+	/* buffer */
+	if (rt && rt->bo) {
+		n->base = rt->bo->board_base;
+		n->buffer[0] = rt->bo->board_base;
+		n->buffer[1] = rt->bo->pitch16;
+		n->buffer[2] = ODY_RT_MODE;
+		n->buffer[3] = 0;
+	}
+	n->height = fb ? fb->Height : 0;
+
+	/* enables */
+	if (ctx->Point.SmoothFlag)
+		e |= 1u << 0;
+	if (ctx->Line.SmoothFlag)
+		e |= 1u << 1;
+	if (ctx->Polygon.SmoothFlag)
+		e |= 1u << 2;
+	if (ctx->Line.StippleFlag)
+		e |= 1u << 3;
+	if (ctx->Polygon.StippleFlag)
+		e |= 1u << 4;
+	if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode != GL_FRONT_AND_BACK)
+		e |= 1u << 8;
+	if (ctx->Light.ShadeModel == GL_FLAT)
+		e |= 1u << 12;
+	if (ctx->Color.AlphaEnabled)
+		e |= 1u << 14;
+	if (_mesa_stencil_is_enabled(ctx))
+		e |= 1u << 15;
+	if (ctx->Depth.Test && fb && fb->Visual.depthBits)
+		e |= 1u << 16;
+	if (ctx->Color.BlendEnabled & 1 && !ctx->Color.ColorLogicOpEnabled)
+		e |= 1u << 17;
+	if (ctx->Color.DitherFlag)
+		e |= 1u << 18;
+	if (ctx->Color.ColorLogicOpEnabled)
+		e |= 1u << 20;
+	if (ctx->Fog.Enabled)
+		e |= 1u << 22;
+	/* GL_FRONT culling is GL_BACK culling of the other winding */
+	if ((ctx->Polygon.FrontFace == GL_CW) !=
+	    (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT))
+		e |= 1u << 23;
+	n->enables = e;
+	n->enables2 = n->textured ? 0x00002410 : 0x00002000;
+
+	n->depthfunc = ctx->Depth.Func - GL_NEVER;
+	{
+		const uint32_t fail = ody_stencil_op(ctx->Stencil.FailFunc[0]);
+		const uint32_t zfail = ody_stencil_op(ctx->Stencil.ZFailFunc[0]);
+		const uint32_t zpass = ody_stencil_op(ctx->Stencil.ZPassFunc[0]);
+
+		stencil_ok = fail != ~0u && zfail != ~0u && zpass != ~0u;
+		if (stencil_ok)
+			n->stencil = ((ctx->Stencil.Function[0] - GL_NEVER) << 25) | (fail << 22) |
+				     (zfail << 19) | (zpass << 16) |
+				     ((ctx->Stencil.ValueMask[0] & 0xff) << 8) |
+				     (CLAMP(ctx->Stencil.Ref[0], 0, 0xff));
+	}
+	n->alpha = ((ctx->Color.AlphaFunc - GL_NEVER) << 12) |
+		   (uint32_t)(CLAMP(ctx->Color.AlphaRefUnclamped, 0.0f, 1.0f) * 4095.0f + 0.5f);
+	n->logicop = (ctx->Color.LogicOp - GL_CLEAR) & 0xf;
+	{
+		const uint32_t src = ody_blend_src(ctx->Color.Blend[0].SrcRGB);
+		const uint32_t dst = ody_blend_dst(ctx->Color.Blend[0].DstRGB);
+		const uint32_t eq = ody_blend_eq(ctx->Color.Blend[0].EquationRGB);
+
+		blend_ok = src != ~0u && dst != ~0u && eq != ~0u &&
+			   ctx->Color.Blend[0].SrcRGB == ctx->Color.Blend[0].SrcA &&
+			   ctx->Color.Blend[0].DstRGB == ctx->Color.Blend[0].DstA &&
+			   ctx->Color.Blend[0].EquationRGB == ctx->Color.Blend[0].EquationA;
+		if (blend_ok)
+			n->blend[0] = (eq << 13) | (src << 6) | dst;
+		n->blend[1] = (ody_c12(bc[0]) << 12) | ody_c12(bc[1]);
+		n->blend[2] = (ody_c12(bc[2]) << 12) | ody_c12(bc[3]);
+	}
+	n->masks = (ctx->Color.ColorMask & 0x1 ? 1u << 20 : 0) |
+		   (ctx->Color.ColorMask & 0x2 ? 1u << 21 : 0) |
+		   (ctx->Color.ColorMask & 0x4 ? 1u << 22 : 0) |
+		   (ctx->Color.ColorMask & 0x8 ? 1u << 23 : 0) |
+		   (ctx->Depth.Mask ? 1u << 24 : 0) |
+		   ((ctx->Stencil.WriteMask[0] & 0xff) << 12) | 0xfff;
+	if (fb) {
+		/* inclusive bounds, rows from the top */
+		const int x0 = fb->_Xmin, x1 = fb->_Xmax - 1;
+		const int y0 = (int)fb->Height - fb->_Ymax, y1 = (int)fb->Height - 1 - fb->_Ymin;
+
+		if (x1 < x0 || y1 < y0) {
+			n->scissor[0] = ody_scissor_word(1, 0);
+			n->scissor[1] = ody_scissor_word(1, 0);
+		} else {
+			n->scissor[0] = ody_scissor_word(x0, x1);
+			n->scissor[1] = ody_scissor_word(y0, y1);
+		}
+	}
+	n->polymode = ctx->Polygon.FrontMode == GL_LINE && ctx->Polygon.BackMode == GL_LINE ?
+		      0x5 : 0xa;
+	n->widths[0] = (uint32_t)(CLAMP(ctx->Line.Width, ctx->Const.MinLineWidth,
+					ctx->Const.MaxLineWidth) * 128.0f);
+	n->widths[1] = (uint32_t)(CLAMP(ctx->Point.Size, ctx->Const.MinPointSize,
+					ctx->Const.MaxPointSize) * 128.0f);
+	n->lstipple[0] = n->lstipple[1] = ctx->Line.StipplePattern;
+	n->lstipple[2] = ctx->Line.StippleFactor - 1;
+	n->pstipple_en = 0;
+	for (i = 0; i < 32; i++)
+		n->pstipple[i] = ctx->PolygonStipple[i];
+
+	n->fog[0] = (ody_c12(fc[0]) << 12) | ody_c12(fc[1]);
+	n->fog[1] = (ody_c12(fc[2]) << 12) | ody_c12(fc[3]);
+	ody_fog_words(ctx, &octx->xf, &n->fog[2]);
+
+	/* geometry engine blocks */
+	if (octx->hw_tcl) {
+		const GLfloat *mv = ctx->ModelviewMatrixStack.Top->m;
+		const GLfloat *inv;
+
+		ody_xform_blocks(&octx->xf, ctx->_ModelProjectMatrix.m, mv,
+				 ctx->ProjectionMatrixStack.Top->m, n->comb, n->v1df);
+		for (i = 0; i < 16; i++)
+			n->mv[i] = ody_fui(mv[(i % 4) * 4 + i / 4]);
+		_math_matrix_analyse(ctx->ModelviewMatrixStack.Top);
+		inv = ctx->ModelviewMatrixStack.Top->inv;
+		for (i = 0; i < 16; i++)
+			n->norm[i] = i < 12 ? ody_fui(inv[(i % 4) * 4 + i / 4]) : 0;
+	} else {
+		static const GLfloat ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+
+		ody_xform_blocks(&octx->xf, ident, ident, NULL, n->comb, n->v1df);
+		ody_identity_words(n->mv);
+		ody_identity_words(n->norm);
+		n->norm[15] = 0;
+	}
+
+	ody_fallback(octx, ODY_FALLBACK_BLEND, (ctx->Color.BlendEnabled & 1) && !blend_ok);
+	ody_fallback(octx, ODY_FALLBACK_STENCIL, _mesa_stencil_is_enabled(ctx) && !stencil_ok);
+}
+
+static void ody_out_n(struct ody_context *octx, const uint32_t *w, unsigned n)
+{
+	ody_cmd_space(octx, n);
+	memcpy(octx->cmd + octx->cmd_count, w, n * sizeof(uint32_t));
+	octx->cmd_count += n;
+}
+
+static void ody_out_pkt(struct ody_context *octx, uint32_t hdr, const uint32_t *w, unsigned n)
+{
+	ody_cmd_space(octx, n + 1);
+	ody_out(octx, hdr);
+	memcpy(octx->cmd + octx->cmd_count, w, n * sizeof(uint32_t));
+	octx->cmd_count += n;
+}
+
+#define CHANGED(f)	(force || memcmp(&o->f, &n->f, sizeof(n->f)))
+
+static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *n, bool variant, bool mv)
+{
+	if (variant) {
+		if (n->textured)
+			ody_out_n(octx, ge_prologue_tex, ARRAY_SIZE(ge_prologue_tex));
+		else
+			ody_out_n(octx, ge_prologue_plain, ARRAY_SIZE(ge_prologue_plain));
+	}
+	ody_cmd_space(octx, 1);
+	ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
+	ody_out_pkt(octx, ODY_GE_MATRIX, n->comb, 16);
+	ody_cmd_space(octx, 1);
+	ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_1DF));
+	ody_out_pkt(octx, ODY_GE_VEC1DF, n->v1df, 4);
+	ody_cmd_space(octx, 1);
+	ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
+	if (mv || variant) {
+		ody_cmd_space(octx, 1);
+		ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_MV));
+		ody_out_pkt(octx, ODY_GE_MATRIX, n->mv, 16);
+		ody_cmd_space(octx, 2);
+		ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
+		ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_NORM));
+		ody_out_pkt(octx, ODY_GE_MATRIX, n->norm, 16);
+		ody_cmd_space(octx, 1);
+		ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
+	}
+	if (variant) {
+		ody_out_n(octx, ge_stubs, ARRAY_SIZE(ge_stubs));
+		if (n->textured)
+			ody_out_n(octx, ge_entry_tex, ARRAY_SIZE(ge_entry_tex));
+		else
+			ody_out_n(octx, ge_entry_plain, ARRAY_SIZE(ge_entry_plain));
+	}
+}
+
+static void ody_emit_buffer(struct ody_context *octx, const struct ody_hw *n)
+{
+	ody_emit_sync_long(octx);
+	ody_cmd_space(octx, 1);
+	ody_out(octx, ODY_PRE_BUFFER);
+	ody_out_pkt(octx, ODY_R_BUFFER, n->buffer, 4);
+	ody_emit_sync_after(octx);
+	ody_cmd_space(octx, 6);
+	ody_out(octx, ODY_R_DRAWSEL);
+	ody_out(octx, 4);
+	ody_out(octx, ODY_K_BASE0);
+	ody_out(octx, ODY_K_BASE_VALID | n->base);
+	ody_out(octx, ODY_K_BASE1);
+	ody_out(octx, ODY_K_BASE_VALID | n->base);
+}
+
+static void ody_emit_tex(struct ody_context *octx, const struct ody_hw *n, bool tables,
+			 unsigned levels)
+{
+	unsigned i;
+
+	ody_out_pkt(octx, ODY_R_TEXSETUP, n->texsetup, 7);
+	if (!n->textured)
+		return;
+	ody_out_pkt(octx, ODY_R_TEX13, n->tex13, 4);
+	if (tables) {
+		for (i = 0; i < 16; i++) {
+			uint32_t lut[16];
+			unsigned j;
+
+			/* constant in every trace: i << 17 below 128, 0x00fff000 above */
+			for (j = 0; j < 16; j++)
+				lut[j] = 16 * i + j < 128 ? (16 * i + j) << 17 : 0x00fff000;
+			ody_out_pkt(octx, ODY_R_TEXLUT(i), lut, 16);
+		}
+		ody_out_n(octx, tex_const, ARRAY_SIZE(tex_const));
+	}
+	for (i = 0; i < levels; i++)
+		ody_out_pkt(octx, ODY_R_TEXLEVEL(i), n->texlevel[i], 3);
+	ody_cmd_space(octx, 3);
+	ody_out(octx, ODY_R_06);
+	ody_out(octx, 0);
+	ody_out(octx, ODY_R_18);
+	ody_out_n(octx, tex_1c, ARRAY_SIZE(tex_1c));
+}
+
+/* bring the board to the GL state: called before every draw */
+void ody_validate(struct gl_context *ctx)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct ody_hw *o = &octx->hw, nw = octx->hw, *n = &nw;
+	const bool force = !octx->hw_valid;
+	bool variant, raster;
+
+	if (ctx->NewState)
+		_mesa_update_state(ctx);
+	octx->hw_tcl = !octx->no_tcl && ody_tcl_capable(ctx);
+	ody_xform_update(ctx, &octx->xf);
+	/* texture uploads first: each level keeps the shadow consistent */
+	ody_fallback(octx, ODY_FALLBACK_TEXTURE, !ody_tex_validate(ctx, n));
+	/* the state words of one validation stay in one batch with its restore stream */
+	ody_cmd_space(octx, ODY_VALIDATE_DW);
+	ody_compute(ctx, n);
+
+	if (force || o->base != n->base || CHANGED(buffer))
+		ody_emit_buffer(octx, n);
+	if (force || o->height != n->height) {
+		ody_cmd_space(octx, 2);
+		ody_out(octx, ODY_R_HEIGHT);
+		ody_out(octx, n->height);
+	}
+
+	variant = force || o->textured != n->textured;
+	if (variant || CHANGED(comb) || CHANGED(v1df) || CHANGED(mv) || CHANGED(norm))
+		ody_emit_ge(octx, n, variant, force || CHANGED(mv) || CHANGED(norm));
+
+	raster = force || CHANGED(enables) || CHANGED(enables2) || CHANGED(depthfunc) ||
+		 CHANGED(stencil) || CHANGED(alpha) || CHANGED(logicop) || CHANGED(polymode) ||
+		 CHANGED(blend) || CHANGED(masks) || CHANGED(scissor) || CHANGED(widths) ||
+		 CHANGED(lstipple) || CHANGED(pstipple) || CHANGED(texenv) || CHANGED(fog);
+	if (raster) {
+		ody_emit_sync(octx);
+		if (CHANGED(enables)) {
+			ody_cmd_space(octx, 2);
+			ody_out(octx, ODY_R_ENABLES);
+			ody_out(octx, n->enables);
+		}
+		if (CHANGED(enables2)) {
+			ody_cmd_space(octx, 2);
+			ody_out(octx, ODY_R_ENABLES2);
+			ody_out(octx, n->enables2);
+		}
+		if (CHANGED(depthfunc)) {
+			ody_cmd_space(octx, 2);
+			ody_out(octx, ODY_R_DEPTHFUNC);
+			ody_out(octx, n->depthfunc);
+		}
+		if (CHANGED(stencil)) {
+			ody_cmd_space(octx, 2);
+			ody_out(octx, ODY_R_STENCIL);
+			ody_out(octx, n->stencil);
+		}
+		if (CHANGED(alpha)) {
+			ody_cmd_space(octx, 2);
+			ody_out(octx, ODY_R_ALPHA);
+			ody_out(octx, n->alpha);
+		}
+		if (CHANGED(logicop)) {
+			ody_cmd_space(octx, 2);
+			ody_out(octx, ODY_R_LOGICOP);
+			ody_out(octx, n->logicop);
+		}
+		if (CHANGED(polymode)) {
+			ody_cmd_space(octx, 2);
+			ody_out(octx, ODY_R_POLYMODE);
+			ody_out(octx, n->polymode);
+		}
+		if (CHANGED(blend))
+			ody_out_pkt(octx, ODY_R_BLEND, n->blend, 3);
+		if (CHANGED(masks)) {
+			ody_cmd_space(octx, 2);
+			ody_out(octx, ODY_R_MASKS);
+			ody_out(octx, n->masks);
+		}
+		if (CHANGED(scissor))
+			ody_out_pkt(octx, ODY_R_SCISSOR, n->scissor, 2);
+		if (CHANGED(widths))
+			ody_out_pkt(octx, ODY_R_WIDTHS, n->widths, 2);
+		if (CHANGED(lstipple))
+			ody_out_pkt(octx, ODY_R_LSTIPPLE, n->lstipple, 3);
+		if (CHANGED(pstipple)) {
+			ody_out_pkt(octx, ODY_R_PSTIPPLE0, n->pstipple, 16);
+			ody_out_pkt(octx, ODY_R_PSTIPPLE1, n->pstipple + 16, 16);
+		}
+		if (CHANGED(texenv))
+			ody_out_pkt(octx, ODY_R_TEXENV, n->texenv, 5);
+		if (CHANGED(fog))
+			ody_out_pkt(octx, ODY_R_FOG, n->fog, 6);
+	}
+
+	if (variant || CHANGED(texsetup) || CHANGED(tex13) || CHANGED(texlevel)) {
+		/* clear the entries of a previous texture with more levels */
+		const unsigned levels = MAX2(n->texlevels, force ? ODY_TEXLEVELS : o->texlevels);
+
+		ody_emit_sync(octx);
+		ody_emit_tex(octx, n, variant && n->textured, levels);
+	}
+
+	*o = *n;
+	octx->hw_valid = true;
+	if (octx->target)
+		ody_cmd_use_bo(octx, octx->target->bo);
+}
+
+/* the complete state as the board has it, the restore stream of a batch */
+void ody_serialize_restore(struct ody_context *octx)
+{
+	const struct ody_hw *s = &octx->hw;
+	uint32_t w[24];
+	unsigned i;
+
+#define RST(...) do { const uint32_t _w[] = { __VA_ARGS__ }; ody_rst_out(octx, _w, ARRAY_SIZE(_w)); } while (0)
+	ody_rst_out(octx, sync_long, ARRAY_SIZE(sync_long));
+	ody_rst_out(octx, sync_after, ARRAY_SIZE(sync_after));
+	RST(ODY_K_BASE(0), s->base, ODY_K_BASE(2), 0, ODY_K_BASE(1), s->base, ODY_K_BASE(3), 0,
+	    ODY_K_BASE(4), 0, ODY_K_BASE(5), 0, ODY_K_BASE(6), 0, ODY_K_BASE(7), 0);
+	if (s->textured)
+		ody_rst_out(octx, ge_prologue_tex, ARRAY_SIZE(ge_prologue_tex));
+	else
+		ody_rst_out(octx, ge_prologue_plain, ARRAY_SIZE(ge_prologue_plain));
+	RST(ODY_GE_SELECT(ODY_GE_SEL_COMB), ODY_GE_MATRIX);
+	ody_rst_out(octx, s->comb, 16);
+	RST(ODY_GE_SELECT(ODY_GE_SEL_1DF), ODY_GE_VEC1DF);
+	ody_rst_out(octx, s->v1df, 4);
+	RST(ODY_GE_SELECT(ODY_GE_SEL_COMB), ODY_GE_SELECT(ODY_GE_SEL_MV), ODY_GE_MATRIX);
+	ody_rst_out(octx, s->mv, 16);
+	RST(ODY_GE_SELECT(ODY_GE_SEL_COMB), ODY_GE_SELECT(ODY_GE_SEL_NORM), ODY_GE_MATRIX);
+	ody_rst_out(octx, s->norm, 16);
+	RST(ODY_GE_SELECT(ODY_GE_SEL_COMB));
+	ody_rst_out(octx, ge_units, ARRAY_SIZE(ge_units));
+	ody_rst_out(octx, s->textured ? ge_entry_tex : ge_entry_plain, 3);
+	ody_rst_out(octx, ge_units_tail, ARRAY_SIZE(ge_units_tail));
+
+	ody_rst_out(octx, sync_long, ARRAY_SIZE(sync_long));
+	RST(ODY_PRE_BUFFER, ODY_R_BUFFER, s->buffer[0], s->buffer[1], s->buffer[2], s->buffer[3]);
+	ody_rst_out(octx, sync_after, ARRAY_SIZE(sync_after));
+	RST(ODY_R_PLANEMASK, 0x00ffffff, 0x00ffffff, 0x00ffffff, 0x000000ff);
+	ody_rst_out(octx, sync_short, ARRAY_SIZE(sync_short));
+	RST(ODY_R_MASKS, s->masks, ODY_R_SCISSOR, s->scissor[0], s->scissor[1], ODY_SEP, ODY_SEP,
+	    ODY_SEP, ODY_R_PIXMODE, 0, 0, 0, 0, 0);
+	ody_rst_out(octx, sync_short, ARRAY_SIZE(sync_short));
+	RST(ODY_R_ENABLES, s->enables, ODY_R_ENABLES2, s->enables2, ODY_R_LOGICOP, s->logicop,
+	    ODY_R_POLYMODE, s->polymode, ODY_R_HEIGHT, s->height, ODY_R_LSTIPPLE,
+	    s->lstipple[0], s->lstipple[1], s->lstipple[2], ODY_R_PSTIPPLE_EN, s->pstipple_en,
+	    ODY_R_PSTIPPLE0);
+	ody_rst_out(octx, s->pstipple, 16);
+	RST(ODY_R_PSTIPPLE1);
+	ody_rst_out(octx, s->pstipple + 16, 16);
+	RST(ODY_R_WIDTHS, s->widths[0], s->widths[1], ODY_R_TEXENV);
+	ody_rst_out(octx, s->texenv, 5);
+	RST(ODY_R_TEXSETUP);
+	ody_rst_out(octx, s->texsetup, 7);
+	ody_rst_out(octx, raster_const, ARRAY_SIZE(raster_const));
+	RST(ODY_R_BLEND, s->blend[0], s->blend[1], s->blend[2], ODY_R_DEPTHFUNC, s->depthfunc,
+	    ODY_R_STENCIL, s->stencil, ODY_R_ALPHA, s->alpha, ODY_R_FOG);
+	ody_rst_out(octx, s->fog, 6);
+	if (s->textured) {
+		RST(ODY_R_TEX13);
+		ody_rst_out(octx, s->tex13, 4);
+		for (i = 0; i < 16; i++) {
+			unsigned j;
+
+			w[0] = ODY_R_TEXLUT(i);
+			for (j = 0; j < 16; j++)
+				w[1 + j] = 16 * i + j < 128 ? (16 * i + j) << 17 : 0x00fff000;
+			ody_rst_out(octx, w, 17);
+		}
+		ody_rst_out(octx, tex_const, ARRAY_SIZE(tex_const));
+		for (i = 0; i < ODY_TEXLEVELS; i++) {
+			w[0] = ODY_R_TEXLEVEL(i);
+			memcpy(w + 1, s->texlevel[i], 3 * sizeof(uint32_t));
+			ody_rst_out(octx, w, 4);
+		}
+		RST(ODY_R_06, 0, ODY_R_18);
+		ody_rst_out(octx, tex_1c, ARRAY_SIZE(tex_1c));
+	}
+	ody_rst_out(octx, clip_none, ARRAY_SIZE(clip_none));
+
+	ody_rst_out(octx, sync_long, ARRAY_SIZE(sync_long));
+	RST(ODY_R_DRAWSEL, 4);
+	ody_rst_out(octx, sync_after, ARRAY_SIZE(sync_after));
+	RST(ODY_K_BASE0, ODY_K_BASE_VALID | s->base, ODY_K_BASE1, ODY_K_BASE_VALID | s->base);
+	ody_rst_out(octx, sync_after, ARRAY_SIZE(sync_after));
+	ody_rst_out(octx, restart, ARRAY_SIZE(restart));
+	ody_rst_out(octx, sync_long, ARRAY_SIZE(sync_long));
+	RST(ODY_PRE_BUFFER, ODY_R_BUFFER, s->buffer[0], s->buffer[1], s->buffer[2], s->buffer[3]);
+	ody_rst_out(octx, sync_after, ARRAY_SIZE(sync_after));
+	ody_rst_out(octx, attr_tail, ARRAY_SIZE(attr_tail));
+	ody_rst_out(octx, rst_stubs, ARRAY_SIZE(rst_stubs));
+	ody_rst_out(octx, s->textured ? ge_entry_tex : ge_entry_plain, 3);
+	RST(0x33008000);
+	ody_rst_out(octx, s->textured ? ge_entry_tex : ge_entry_plain, 3);
+	ody_rst_out(octx, attr_tail_end, ARRAY_SIZE(attr_tail_end));
+#undef RST
+}
+
+/* ---- GL state callbacks: everything is recomputed at the next draw ---- */
+
+static void ody_invalidate_state(struct gl_context *ctx)
+{
+	GLuint new_state = ctx->NewState;
+
+	_swrast_InvalidateState(ctx, new_state);
+	_swsetup_InvalidateState(ctx, new_state);
+	_tnl_InvalidateState(ctx, new_state);
+	ody_render_state_changed(ctx);
+}
+
+void ody_update_fallbacks(struct gl_context *ctx)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+
+	ody_fallback(octx, ODY_FALLBACK_RENDERMODE, ctx->RenderMode != GL_RENDER);
+	ody_fallback(octx, ODY_FALLBACK_DRAWBUFFER,
+		     !fb || fb->_NumColorDrawBuffers != 1);
+	ody_fallback(octx, ODY_FALLBACK_TARGET, !octx->target || !octx->target->bo);
+	/* the colour sum after texturing has no hardware stage */
+	ody_fallback(octx, ODY_FALLBACK_SPECULAR,
+		     ctx->Light.Enabled &&
+		     ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR &&
+		     ctx->Texture._EnabledCoordUnits);
+}
+
+void ody_init_state_funcs(struct dd_function_table *functions)
+{
+	functions->UpdateState = ody_invalidate_state;
+}

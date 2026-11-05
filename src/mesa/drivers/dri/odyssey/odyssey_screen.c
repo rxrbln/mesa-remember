@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: MIT
+/*
+ * SGI VPro (Odyssey) classic DRI driver: screen, configs, DRI2
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xf86drm.h>
+
+#include "main/formats.h"
+#include "main/framebuffer.h"
+#include "main/renderbuffer.h"
+#include "swrast/s_renderbuffer.h"
+#include "util/u_memory.h"
+#include "utils.h"
+#include "GL/internal/dri_interface.h"
+#include "drm-uapi/odyssey_drm.h"
+
+#include "odyssey_context.h"
+
+static const driOptionDescription ody_driconf[] = {
+	DRI_CONF_SECTION_DEBUG
+		DRI_CONF_OPT_B(no_rast, false, "Disable 3D acceleration")
+		DRI_CONF_OPT_B(odyssey_no_tcl, false,
+			       "Transform in software also where the geometry engine could")
+	DRI_CONF_SECTION_END
+};
+
+static char *ody_driconf_get_xml(const char *driver_name)
+{
+	return driGetOptionsXml(ody_driconf, ARRAY_SIZE(ody_driconf));
+}
+
+static const __DRIconfigOptionsExtension ody_config_options = {
+	.base = { __DRI_CONFIG_OPTIONS, 2 },
+	.xml = NULL,
+	.getXml = ody_driconf_get_xml,
+};
+
+static int ody_getparam(int fd, uint32_t param, uint64_t *value)
+{
+	struct drm_odyssey_getparam gp = { .param = param };
+
+	if (drmIoctl(fd, DRM_IOCTL_ODYSSEY_GETPARAM, &gp))
+		return -errno;
+	*value = gp.value;
+	return 0;
+}
+
+static void ody_dri2_flush(__DRIdrawable *drawable)
+{
+	struct ody_context *octx;
+
+	if (!drawable->driContextPriv || !(octx = drawable->driContextPriv->driverPrivate))
+		return;
+	octx->ctx.Driver.Flush(&octx->ctx, 0);
+}
+
+static const struct __DRI2flushExtensionRec ody_flush_extension = {
+	.base = { __DRI2_FLUSH, 3 },
+	.flush = ody_dri2_flush,
+	.invalidate = dri2InvalidateDrawable,
+};
+
+static int ody_query_renderer_integer(__DRIscreen *psp, int param, unsigned int *value)
+{
+	struct ody_screen *os = psp->driverPrivate;
+
+	switch (param) {
+	case __DRI2_RENDERER_VENDOR_ID:
+		value[0] = 0x10a9;	/* SGI */
+		return 0;
+	case __DRI2_RENDERER_DEVICE_ID:
+		value[0] = (unsigned)(os->board & 0xffff);
+		return 0;
+	case __DRI2_RENDERER_ACCELERATED:
+		value[0] = os->ucode;
+		return 0;
+	case __DRI2_RENDERER_VIDEO_MEMORY:
+		value[0] = os->board_mem >> 20;
+		return 0;
+	case __DRI2_RENDERER_UNIFIED_MEMORY_ARCHITECTURE:
+		value[0] = 0;
+		return 0;
+	default:
+		return driQueryRendererIntegerCommon(psp, param, value);
+	}
+}
+
+static int ody_query_renderer_string(__DRIscreen *psp, int param, const char **value)
+{
+	switch (param) {
+	case __DRI2_RENDERER_VENDOR_ID:
+		value[0] = "SGI";
+		return 0;
+	case __DRI2_RENDERER_DEVICE_ID:
+		value[0] = "VPro (Odyssey)";
+		return 0;
+	default:
+		return -1;
+	}
+}
+
+static const __DRI2rendererQueryExtension ody_renderer_query_extension = {
+	.base = { __DRI2_RENDERER_QUERY, 1 },
+	.queryInteger = ody_query_renderer_integer,
+	.queryString = ody_query_renderer_string,
+};
+
+static const __DRIextension *ody_screen_extensions[] = {
+	&dri2ConfigQueryExtension.base,
+	&ody_flush_extension.base,
+	&ody_renderer_query_extension.base,
+	&dri2NoErrorExtension.base,
+	NULL
+};
+
+/*
+ * TrueColor visuals of the X server (red in bits 23..16 of the pixel
+ * value); depth 24 / stencil 8 as the board's 0x1041f stencil word has
+ * 8 bit fields (T).  Colour index visuals (3D 12d) are not offered.
+ */
+static const __DRIconfig **ody_fill_in_modes(void)
+{
+	static const mesa_format formats[] = {
+		MESA_FORMAT_B8G8R8X8_UNORM, MESA_FORMAT_B8G8R8A8_UNORM,
+	};
+	static const GLenum back_buffer_modes[] = { __DRI_ATTRIB_SWAP_UNDEFINED,
+						    __DRI_ATTRIB_SWAP_NONE };
+	static const uint8_t depth_bits[] = { 0, 24, 24 };
+	static const uint8_t stencil_bits[] = { 0, 0, 8 };
+	uint8_t msaa_samples[1] = { 0 };
+	__DRIconfig **configs = NULL;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(formats); i++)
+		configs = driConcatConfigs(configs,
+			driCreateConfigs(formats[i], depth_bits, stencil_bits, ARRAY_SIZE(depth_bits),
+					 back_buffer_modes, ARRAY_SIZE(back_buffer_modes),
+					 msaa_samples, ARRAY_SIZE(msaa_samples), GL_TRUE, GL_FALSE));
+	if (!configs)
+		fprintf(stderr, "odyssey: error creating FBConfig\n");
+	return (const __DRIconfig **)configs;
+}
+
+static const __DRIconfig **ody_init_screen(__DRIscreen *driScreen)
+{
+	struct ody_screen *os;
+	drmVersionPtr version;
+	uint64_t ucode = 0;
+
+	version = drmGetVersion(driScreen->fd);
+	if (!version || strcmp(version->name, "odyssey")) {
+		if (version)
+			drmFreeVersion(version);
+		return NULL;
+	}
+	drmFreeVersion(version);
+	os = calloc(1, sizeof(*os));
+	if (!os)
+		return NULL;
+	os->dri = driScreen;
+	os->fd = driScreen->fd;
+	if (ody_getparam(os->fd, ODYSSEY_PARAM_BOARD, &os->board) ||
+	    ody_getparam(os->fd, ODYSSEY_PARAM_BOARD_MEM, &os->board_mem)) {
+		fprintf(stderr, "odyssey: kernel driver without parameters\n");
+		free(os);
+		return NULL;
+	}
+	if (ody_getparam(os->fd, ODYSSEY_PARAM_TEX_MEM, &os->tex_mem))
+		os->tex_mem = os->board_mem;
+	if (ody_getparam(os->fd, ODYSSEY_PARAM_MAX_SUBMIT_DW, &os->max_submit_dw))
+		os->max_submit_dw = 0;
+	if (!ody_getparam(os->fd, ODYSSEY_PARAM_UCODE, &ucode))
+		os->ucode = ucode == 1;
+	if (!os->ucode)
+		fprintf(stderr, "odyssey: no Buzz microcode loaded, rendering in software\n");
+	driParseOptionInfo(&os->optionCache, ody_driconf, ARRAY_SIZE(ody_driconf));
+	driScreen->driverPrivate = os;
+	driScreen->extensions = ody_screen_extensions;
+	driScreen->max_gl_compat_version = 13;
+	return ody_fill_in_modes();
+}
+
+static void ody_destroy_screen(__DRIscreen *driScreen)
+{
+	struct ody_screen *os = driScreen->driverPrivate;
+
+	if (!os)
+		return;
+	driDestroyOptionInfo(&os->optionCache);
+	free(os);
+	driScreen->driverPrivate = NULL;
+}
+
+static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawable,
+				   const struct gl_config *visual, GLboolean is_pixmap)
+{
+	const mesa_format format = visual->alphaBits ? ODY_FORMAT_RGBA : ODY_FORMAT_RGBX;
+	struct gl_framebuffer *fb;
+	struct ody_renderbuffer *rb;
+
+	if (is_pixmap)
+		return GL_FALSE;
+	fb = CALLOC_STRUCT(gl_framebuffer);
+	if (!fb)
+		return GL_FALSE;
+	_mesa_initialize_window_framebuffer(fb, visual);
+	rb = ody_create_renderbuffer(format, false);
+	if (!rb)
+		goto fail;
+	_mesa_attach_and_own_rb(fb, BUFFER_FRONT_LEFT, &rb->base.Base);
+	if (visual->doubleBufferMode) {
+		rb = ody_create_renderbuffer(format, false);
+		if (!rb)
+			goto fail;
+		_mesa_attach_and_own_rb(fb, BUFFER_BACK_LEFT, &rb->base.Base);
+	}
+	/* the software rasterizer's own depth, stencil and accumulation buffers */
+	_swrast_add_soft_renderbuffers(fb, GL_FALSE, visual->depthBits > 0,
+				       visual->stencilBits > 0, visual->accumRedBits > 0,
+				       GL_FALSE);
+	drawable->driverPrivate = fb;
+	return GL_TRUE;
+fail:
+	_mesa_reference_framebuffer(&fb, NULL);
+	return GL_FALSE;
+}
+
+static void ody_destroy_buffer(__DRIdrawable *drawable)
+{
+	_mesa_reference_framebuffer((struct gl_framebuffer **)&drawable->driverPrivate, NULL);
+}
+
+static const struct __DriverAPIRec ody_driver_api = {
+	.InitScreen = ody_init_screen,
+	.DestroyScreen = ody_destroy_screen,
+	.CreateContext = ody_create_context,
+	.DestroyContext = ody_destroy_context,
+	.CreateBuffer = ody_create_buffer,
+	.DestroyBuffer = ody_destroy_buffer,
+	.MakeCurrent = ody_make_current,
+	.UnbindContext = ody_unbind_context,
+};
+
+static const struct __DRIDriverVtableExtensionRec ody_vtable = {
+	.base = { __DRI_DRIVER_VTABLE, 1 },
+	.vtable = &ody_driver_api,
+};
+
+static const __DRIextension *ody_driver_extensions[] = {
+	&driCoreExtension.base,
+	&driDRI2Extension.base,
+	&ody_config_options.base,
+	&ody_vtable.base,
+	NULL
+};
+
+PUBLIC const __DRIextension **__driDriverGetExtensions_odyssey(void)
+{
+	globalDriverAPI = &ody_driver_api;
+	return ody_driver_extensions;
+}

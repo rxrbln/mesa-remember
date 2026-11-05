@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: MIT
+/*
+ * SGI VPro (Odyssey) primitives
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * Immediate primitive packets (3D 11, T): Begin with the GL mode, per
+ * vertex the colour (Color4f 0xc580d015), texture coordinates (TexCoord4f
+ * 0xc380d025) and the vertex (Vertex4f 0x8080d005), End.  Two paths:
+ * - geometry engine: object coordinates with the model-projection blocks
+ *   (ody_tcl_stage), for the state ody_tcl_capable accepts;
+ * - software transform: tnl's clip coordinates with blocks built for an
+ *   identity model-projection, the same depth/fog parameters (odyssey_ge.c).
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "main/glheader.h"
+#include "main/context.h"
+#include "main/macros.h"
+#include "main/state.h"
+#include "math/m_xform.h"
+#include "swrast/swrast.h"
+#include "swrast_setup/swrast_setup.h"
+#include "tnl/tnl.h"
+#include "tnl/t_context.h"
+#include "tnl/t_pipeline.h"
+#include "tnl/t_vertex.h"
+
+#include "odyssey_context.h"
+
+/* layout of the software path's vertices (floats) */
+#define V_POS		0
+#define V_COL		4
+#define V_SPEC		8
+#define V_TEX		12
+#define V_BCOL		16
+#define V_BSPEC		20
+#define V_SIZE		24
+
+#define ODY_A_TEX	(1 << 0)
+#define ODY_A_SPEC	(1 << 1)
+#define ODY_A_BACK	(1 << 2)
+
+static inline float ody_clamp01(float c)
+{
+	return c < 0.0f ? 0.0f : c > 1.0f ? 1.0f : c;
+}
+
+/* ---- emission ---- */
+
+static inline unsigned ody_vertex_words(struct gl_context *ctx)
+{
+	return ctx->Texture._EnabledCoordUnits ? 15 : 10;
+}
+
+static inline void ody_out_vertex(struct ody_context *octx, const GLfloat *pos,
+				  const GLfloat *col, const GLfloat *tex)
+{
+	uint32_t *w = octx->cmd + octx->cmd_count;
+
+	w[0] = ODY_COLOR4F;
+	w[1] = ody_fui(ody_clamp01(col[0]));
+	w[2] = ody_fui(ody_clamp01(col[1]));
+	w[3] = ody_fui(ody_clamp01(col[2]));
+	w[4] = ody_fui(ody_clamp01(col[3]));
+	w += 5;
+	if (tex) {
+		w[0] = ODY_TEXCOORD4F;
+		w[1] = ody_fui(tex[0]);
+		w[2] = ody_fui(tex[1]);
+		w[3] = ody_fui(tex[2]);
+		w[4] = ody_fui(tex[3]);
+		w += 5;
+	}
+	w[0] = ODY_VERTEX4F;
+	w[1] = ody_fui(pos[0]);
+	w[2] = ody_fui(pos[1]);
+	w[3] = ody_fui(pos[2]);
+	w[4] = ody_fui(pos[3]);
+	octx->cmd_count = w + 5 - octx->cmd;
+}
+
+/* a vertex of the current path: index into the VB / tnl vertex store */
+typedef void (*ody_vert_fn)(struct gl_context *ctx, GLuint e);
+
+static unsigned ody_avail_vertices(struct ody_context *octx, unsigned vsize)
+{
+	const unsigned used = octx->cmd_count + 8;
+
+	return octx->max_dw > used ? (octx->max_dw - used) / vsize : 0;
+}
+
+/*
+ * One GL primitive of count vertices (VB indices through elts) as hardware
+ * primitives, split where a batch is full.  Pieces repeat what the mode
+ * needs: the last vertex of strips and loops, the last two of triangle and
+ * quad strips at an even offset (winding), the first vertex of fans and
+ * polygons (also the polygon's provoking vertex).
+ */
+static void ody_emit_prim(struct gl_context *ctx, GLenum mode, const GLuint *elts,
+			  GLuint start, GLuint count, ody_vert_fn vert)
+{
+	struct ody_context *octx = ody_context(ctx);
+	const unsigned vsize = ody_vertex_words(ctx);
+	const bool fan = mode == GL_TRIANGLE_FAN || mode == GL_POLYGON;
+	const GLuint end = start + count;
+	unsigned min, piece_min, step, keep;
+	GLuint pos = start, v0, k;
+	bool first = true, split = false;
+
+#define IDX(i) (elts ? elts[i] : (i))
+	switch (mode) {
+	case GL_POINTS: min = piece_min = 1; step = 1; keep = 0; break;
+	case GL_LINES: min = piece_min = 2; step = 2; keep = 0; break;
+	case GL_LINE_STRIP:
+	case GL_LINE_LOOP: min = piece_min = 2; step = 1; keep = 1; break;
+	case GL_TRIANGLES: min = piece_min = 3; step = 3; keep = 0; break;
+	case GL_TRIANGLE_STRIP: min = 3; piece_min = 4; step = 2; keep = 2; break;
+	case GL_TRIANGLE_FAN:
+	case GL_POLYGON: min = piece_min = 3; step = 1; keep = 1; break;
+	case GL_QUADS: min = piece_min = 4; step = 4; keep = 0; break;
+	case GL_QUAD_STRIP: min = piece_min = 4; step = 2; keep = 2; break;
+	default: return;
+	}
+	if (count < min)
+		return;
+	v0 = IDX(start);
+
+	for (;;) {
+		const unsigned extra = fan && !first ? 1 : 0;
+		unsigned n = end - pos, avail;
+
+		ody_prim_end(octx);
+		avail = ody_avail_vertices(octx, vsize);
+		if (avail < piece_min + extra + step && n + extra > avail) {
+			ody_cmd_flush(octx);
+			avail = ody_avail_vertices(octx, vsize);
+		}
+		if (n + extra > avail) {
+			n = avail - extra;
+			n = n < piece_min ? piece_min : piece_min + ((n - piece_min) / step) * step;
+			split = true;
+		}
+		ody_prim_begin(octx, mode == GL_LINE_LOOP && split ? GL_LINE_STRIP : mode);
+		if (extra)
+			vert(ctx, v0);
+		for (k = pos; k < pos + n; k++)
+			vert(ctx, IDX(k));
+		ody_prim_end(octx);
+		if (pos + n >= end)
+			break;
+		pos += n - keep;
+		first = false;
+	}
+	if (mode == GL_LINE_LOOP && split) {
+		/* closing segment of a loop drawn as strips */
+		ody_cmd_space(octx, 3 + 2 * vsize);
+		ody_prim_begin(octx, GL_LINES);
+		vert(ctx, IDX(end - 1));
+		vert(ctx, v0);
+		ody_prim_end(octx);
+	}
+#undef IDX
+}
+
+/* ---- software transform path: tnl vertices ---- */
+
+static inline GLfloat *ody_sw_vertex(struct gl_context *ctx, GLuint e)
+{
+	struct tnl_clipspace *vtx = GET_VERTEX_STATE(ctx);
+
+	return (GLfloat *)(vtx->vertex_buf + e * vtx->vertex_size);
+}
+
+static void ody_sw_vert(struct gl_context *ctx, GLuint e)
+{
+	struct ody_context *octx = ody_context(ctx);
+	const unsigned attrs = octx->vtx_attrs;
+	const GLfloat *v = ody_sw_vertex(ctx, e);
+	GLfloat col[4];
+
+	COPY_4V(col, v + V_COL);
+	if (attrs & ODY_A_SPEC) {
+		col[0] += v[V_SPEC + 0];
+		col[1] += v[V_SPEC + 1];
+		col[2] += v[V_SPEC + 2];
+	}
+	ody_cmd_space(octx, 15);
+	ody_out_vertex(octx, v + V_POS, col, attrs & ODY_A_TEX ? v + V_TEX : NULL);
+}
+
+/* one vertex with the colour of pv (flat shading) and the face chosen */
+static void ody_sw_vert_face(struct gl_context *ctx, GLuint e, GLuint pv, bool back)
+{
+	struct ody_context *octx = ody_context(ctx);
+	const unsigned attrs = octx->vtx_attrs;
+	const GLfloat *v = ody_sw_vertex(ctx, e);
+	const GLfloat *c = ody_sw_vertex(ctx, ctx->Light.ShadeModel == GL_FLAT ? pv : e);
+	const unsigned col = back && (attrs & ODY_A_BACK) ? V_BCOL : V_COL;
+	const unsigned spec = back && (attrs & ODY_A_BACK) ? V_BSPEC : V_SPEC;
+	GLfloat rgba[4];
+
+	COPY_4V(rgba, c + col);
+	if (attrs & ODY_A_SPEC) {
+		rgba[0] += c[spec + 0];
+		rgba[1] += c[spec + 1];
+		rgba[2] += c[spec + 2];
+	}
+	ody_cmd_space(octx, 15);
+	ody_out_vertex(octx, v + V_POS, rgba, attrs & ODY_A_TEX ? v + V_TEX : NULL);
+}
+
+/* an open list primitive of mode with room for n vertices */
+static void ody_list_prim(struct ody_context *octx, GLenum mode, unsigned n)
+{
+	const unsigned vsize = ody_vertex_words(&octx->ctx);
+
+	if (octx->in_prim && octx->prim == mode && ody_cmd_fits(octx, n * vsize + 1))
+		return;
+	ody_prim_end(octx);
+	if (!ody_cmd_fits(octx, n * vsize + 3))
+		ody_cmd_flush(octx);
+	ody_prim_begin(octx, mode);
+}
+
+/* signed area in normalized device coordinates: > 0 counter-clockwise */
+static float ody_area(struct gl_context *ctx, const GLuint *e, unsigned n)
+{
+	float a = 0.0f;
+	unsigned i;
+
+	for (i = 0; i < n; i++) {
+		const GLfloat *p = ody_sw_vertex(ctx, e[i]) + V_POS;
+		const GLfloat *q = ody_sw_vertex(ctx, e[(i + 1) % n]) + V_POS;
+
+		a += p[0] / p[3] * (q[1] / q[3]) - q[0] / q[3] * (p[1] / p[3]);
+	}
+	return a;
+}
+
+/* polygon with software facing: two-sided colours, unfilled modes, culling */
+static void ody_sw_polygon(struct gl_context *ctx, const GLuint *e, unsigned n, GLuint pv)
+{
+	struct ody_context *octx = ody_context(ctx);
+	const struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	const float area = ody_area(ctx, e, n);
+	const bool front = (area > 0.0f) == (ctx->Polygon.FrontFace == GL_CCW);
+	const GLenum mode = front ? ctx->Polygon.FrontMode : ctx->Polygon.BackMode;
+	const bool back = !front && ctx->Light.Enabled && ctx->Light.Model.TwoSide;
+	unsigned i;
+
+	if (ctx->Polygon.CullFlag &&
+	    (ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK ||
+	     (ctx->Polygon.CullFaceMode == GL_FRONT) == front))
+		return;
+	if (mode == GL_FILL) {
+		ody_prim_end(octx);
+		ody_list_prim(octx, GL_POLYGON, n);
+		for (i = 0; i < n; i++)
+			ody_sw_vert_face(ctx, e[i], pv, back);
+		ody_prim_end(octx);
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		const GLuint a = e[i], b = e[(i + 1) % n];
+
+		if (VB->EdgeFlag && !VB->EdgeFlag[a])
+			continue;
+		if (mode == GL_LINE) {
+			ody_list_prim(octx, GL_LINES, 2);
+			ody_sw_vert_face(ctx, a, pv, back);
+			ody_sw_vert_face(ctx, b, pv, back);
+		} else {
+			ody_list_prim(octx, GL_POINTS, 1);
+			ody_sw_vert_face(ctx, a, pv, back);
+		}
+	}
+}
+
+static void ody_sw_points(struct gl_context *ctx, GLuint first, GLuint last)
+{
+	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	GLuint i;
+
+	for (i = first; i < last; i++) {
+		const GLuint e = VB->Elts ? VB->Elts[i] : i;
+
+		if (VB->ClipMask[e])
+			continue;
+		ody_list_prim(ody_context(ctx), GL_POINTS, 1);
+		ody_sw_vert(ctx, e);
+	}
+}
+
+static void ody_sw_line(struct gl_context *ctx, GLuint v0, GLuint v1)
+{
+	ody_list_prim(ody_context(ctx), GL_LINES, 2);
+	ody_sw_vert(ctx, v0);
+	ody_sw_vert(ctx, v1);
+}
+
+static void ody_sw_triangle(struct gl_context *ctx, GLuint v0, GLuint v1, GLuint v2)
+{
+	struct ody_context *octx = ody_context(ctx);
+
+	if (octx->tri_flags) {
+		const GLuint e[3] = { v0, v1, v2 };
+
+		ody_sw_polygon(ctx, e, 3, v2);
+		return;
+	}
+	ody_list_prim(octx, GL_TRIANGLES, 3);
+	ody_sw_vert(ctx, v0);
+	ody_sw_vert(ctx, v1);
+	ody_sw_vert(ctx, v2);
+}
+
+static void ody_sw_quad(struct gl_context *ctx, GLuint v0, GLuint v1, GLuint v2, GLuint v3)
+{
+	struct ody_context *octx = ody_context(ctx);
+
+	if (octx->tri_flags) {
+		const GLuint e[4] = { v0, v1, v2, v3 };
+
+		ody_sw_polygon(ctx, e, 4, v3);
+		return;
+	}
+	ody_list_prim(octx, GL_QUADS, 4);
+	ody_sw_vert(ctx, v0);
+	ody_sw_vert(ctx, v1);
+	ody_sw_vert(ctx, v2);
+	ody_sw_vert(ctx, v3);
+}
+
+static void ody_sw_clipped_line(struct gl_context *ctx, GLuint v0, GLuint v1)
+{
+	ody_sw_line(ctx, v0, v1);
+}
+
+/* tnl copied the provoking colour into elts[0] for flat shading */
+static void ody_sw_clipped_polygon(struct gl_context *ctx, const GLuint *elts, GLuint n)
+{
+	struct ody_context *octx = ody_context(ctx);
+	unsigned i;
+
+	if (n < 3)
+		return;
+	if (octx->tri_flags) {
+		ody_sw_polygon(ctx, elts, n, elts[0]);
+		return;
+	}
+	ody_prim_end(octx);
+	ody_list_prim(octx, GL_POLYGON, n);
+	for (i = 0; i < n; i++)
+		ody_sw_vert(ctx, elts[i]);
+	ody_prim_end(octx);
+}
+
+/* unclipped primitives in one piece */
+static void ody_sw_render_verts(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
+{
+	struct ody_context *octx = ody_context(ctx);
+	const GLenum mode = flags & PRIM_MODE_MASK;
+
+	if (mode >= GL_TRIANGLES && octx->tri_flags) {
+		/* per polygon facing: through the generic tnl decomposition */
+		_tnl_render_tab_verts[mode](ctx, start, count, flags);
+		return;
+	}
+	if (mode == GL_LINE_LOOP && !(flags & PRIM_BEGIN)) {
+		GLuint i;
+
+		for (i = start + 2; i < count; i++)
+			ody_sw_line(ctx, i - 1, i);
+		if (flags & PRIM_END)
+			ody_sw_line(ctx, count - 1, start);
+		return;
+	}
+	if (mode == GL_LINE_LOOP && !(flags & PRIM_END)) {
+		ody_emit_prim(ctx, GL_LINE_STRIP, NULL, start, count - start, ody_sw_vert);
+		return;
+	}
+	ody_emit_prim(ctx, mode, NULL, start, count - start, ody_sw_vert);
+}
+
+static void ody_sw_render_elts(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
+{
+	struct ody_context *octx = ody_context(ctx);
+	const GLuint *elts = TNL_CONTEXT(ctx)->vb.Elts;
+	const GLenum mode = flags & PRIM_MODE_MASK;
+
+	if ((mode >= GL_TRIANGLES && octx->tri_flags) ||
+	    (mode == GL_LINE_LOOP && (flags & (PRIM_BEGIN | PRIM_END)) != (PRIM_BEGIN | PRIM_END))) {
+		_tnl_render_tab_elts[mode](ctx, start, count, flags);
+		return;
+	}
+	ody_emit_prim(ctx, mode, elts, start, count - start, ody_sw_vert);
+}
+
+static tnl_render_func ody_render_tab_verts[GL_POLYGON + 2];
+static tnl_render_func ody_render_tab_elts[GL_POLYGON + 2];
+
+static void ody_choose_vertex_format(struct gl_context *ctx)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct tnl_attr_map map[6];
+	unsigned n = 0, attrs = 0;
+
+	if (ctx->Texture._EnabledCoordUnits)
+		attrs |= ODY_A_TEX;
+	if (ctx->Light.Enabled && ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR)
+		attrs |= ODY_A_SPEC;
+	if (ctx->Light.Enabled && ctx->Light.Model.TwoSide)
+		attrs |= ODY_A_BACK;
+
+	/* fixed offsets; unused slots stay padding */
+	map[n++] = (struct tnl_attr_map){ _TNL_ATTRIB_POS, EMIT_4F, V_POS * 4 };
+	map[n++] = (struct tnl_attr_map){ _TNL_ATTRIB_COLOR0, EMIT_4F, V_COL * 4 };
+	if (attrs & ODY_A_SPEC)
+		map[n++] = (struct tnl_attr_map){ _TNL_ATTRIB_COLOR1, EMIT_4F, V_SPEC * 4 };
+	if (attrs & ODY_A_TEX)
+		map[n++] = (struct tnl_attr_map){ _TNL_ATTRIB_TEX0, EMIT_4F, V_TEX * 4 };
+	if (attrs & ODY_A_BACK) {
+		map[n++] = (struct tnl_attr_map){ _TNL_ATTRIB_GENERIC0, EMIT_4F, V_BCOL * 4 };
+		map[n++] = (struct tnl_attr_map){ _TNL_ATTRIB_GENERIC1, EMIT_4F, V_BSPEC * 4 };
+	}
+	if (attrs != octx->vtx_attrs || !(GET_VERTEX_STATE(ctx))->attr_count) {
+		_tnl_install_attrs(ctx, map, n, NULL, V_SIZE * 4);
+		octx->vtx_attrs = attrs;
+	}
+}
+
+static void ody_render_start(struct gl_context *ctx)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+
+	ody_choose_vertex_format(ctx);
+	VB->AttribPtr[VERT_ATTRIB_POS] = VB->ClipPtr;
+	if (octx->vtx_attrs & ODY_A_BACK) {
+		VB->AttribPtr[_TNL_ATTRIB_GENERIC0] = VB->BackfaceColorPtr ? VB->BackfaceColorPtr
+									  : VB->AttribPtr[_TNL_ATTRIB_COLOR0];
+		VB->AttribPtr[_TNL_ATTRIB_GENERIC1] = VB->BackfaceSecondaryColorPtr ?
+			VB->BackfaceSecondaryColorPtr : VB->AttribPtr[_TNL_ATTRIB_COLOR1];
+	}
+	octx->target->board_dirty = true;
+	ody_rb_invalidate_host(octx->target);
+}
+
+static void ody_render_finish(struct gl_context *ctx)
+{
+	ody_prim_end(ody_context(ctx));
+}
+
+static void ody_reset_line_stipple(struct gl_context *ctx)
+{
+	/* the line stipple restarts with every hardware primitive */
+	ody_prim_end(ody_context(ctx));
+}
+
+static void ody_primitive_notify(struct gl_context *ctx, GLenum mode)
+{
+	ody_context(ctx)->render_prim = mode;
+}
+
+static void ody_set_render_funcs(struct gl_context *ctx)
+{
+	TNLcontext *tnl = TNL_CONTEXT(ctx);
+
+	tnl->Driver.Render.Start = ody_render_start;
+	tnl->Driver.Render.Finish = ody_render_finish;
+	tnl->Driver.Render.PrimitiveNotify = ody_primitive_notify;
+	tnl->Driver.Render.ResetLineStipple = ody_reset_line_stipple;
+	tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
+	tnl->Driver.Render.CopyPV = _tnl_copy_pv;
+	tnl->Driver.Render.Interp = _tnl_interp;
+	tnl->Driver.Render.Points = ody_sw_points;
+	tnl->Driver.Render.Line = ody_sw_line;
+	tnl->Driver.Render.Triangle = ody_sw_triangle;
+	tnl->Driver.Render.Quad = ody_sw_quad;
+	tnl->Driver.Render.ClippedLine = ody_sw_clipped_line;
+	tnl->Driver.Render.ClippedPolygon = ody_sw_clipped_polygon;
+	tnl->Driver.Render.PrimTabVerts = ody_render_tab_verts;
+	tnl->Driver.Render.PrimTabElts = ody_render_tab_elts;
+}
+
+/* ---- geometry engine path ---- */
+
+static inline const GLfloat *ody_vec(const GLvector4f *v, GLuint i)
+{
+	return (const GLfloat *)((const GLubyte *)v->data + i * v->stride);
+}
+
+static void ody_tcl_vert(struct gl_context *ctx, GLuint e)
+{
+	struct ody_context *octx = ody_context(ctx);
+	const GLvector4f *vpos = octx->tcl_pos, *vcol = octx->tcl_col, *vtex = octx->tcl_tex;
+	const GLfloat *p = ody_vec(vpos, e), *c = ody_vec(vcol, e);
+	GLfloat pos[4] = { p[0], p[1], 0.0f, 1.0f }, col[4] = { c[0], c[1], c[2], 1.0f };
+	GLfloat tex[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+	if (vpos->size > 2)
+		pos[2] = p[2];
+	if (vpos->size > 3)
+		pos[3] = p[3];
+	if (vcol->size > 3)
+		col[3] = c[3];
+	if (vtex) {
+		const GLfloat *t = ody_vec(vtex, e);
+		unsigned k;
+
+		for (k = 0; k < vtex->size && k < 4; k++)
+			tex[k] = t[k];
+	}
+	ody_cmd_space(octx, 15);
+	ody_out_vertex(octx, pos, col, vtex ? tex : NULL);
+}
+
+static GLboolean ody_tcl_run(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	GLuint i;
+
+	(void)stage;
+	if (!octx->hw_tcl || octx->fallback)
+		return GL_TRUE;
+	if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
+		octx->tri_flags |= ODY_TRI_CULL_ALL;
+
+	octx->tcl_pos = VB->AttribPtr[_TNL_ATTRIB_POS];
+	octx->tcl_col = VB->AttribPtr[_TNL_ATTRIB_COLOR0];
+	octx->tcl_tex = ctx->Texture._EnabledCoordUnits ? VB->AttribPtr[_TNL_ATTRIB_TEX0] : NULL;
+	octx->target->board_dirty = true;
+	ody_rb_invalidate_host(octx->target);
+
+	for (i = 0; i < VB->PrimitiveCount; i++) {
+		const struct _mesa_prim *prim = &VB->Primitive[i];
+		const GLenum mode = prim->mode;
+		GLuint start = prim->start, count = prim->count;
+
+		if (!count)
+			continue;
+		if (mode >= GL_TRIANGLES && (octx->tri_flags & ODY_TRI_CULL_ALL))
+			continue;
+		if (mode == GL_LINE_LOOP && !(prim->begin && prim->end)) {
+			if (!prim->begin) {
+				start++;
+				count--;
+			}
+			ody_emit_prim(ctx, GL_LINE_STRIP, VB->Elts, start, count, ody_tcl_vert);
+			if (prim->end && count) {
+				const GLuint *el = VB->Elts;
+
+				ody_cmd_space(octx, 3 + 2 * 15);
+				ody_prim_begin(octx, GL_LINES);
+				ody_tcl_vert(ctx, el ? el[start + count - 1] : start + count - 1);
+				ody_tcl_vert(ctx, el ? el[prim->start] : prim->start);
+				ody_prim_end(octx);
+			}
+			continue;
+		}
+		ody_emit_prim(ctx, mode, VB->Elts, start, count, ody_tcl_vert);
+	}
+	ody_prim_end(octx);
+	return GL_FALSE;
+}
+
+static const struct tnl_pipeline_stage ody_tcl_stage = {
+	"odyssey geometry engine",
+	NULL, NULL, NULL, NULL,
+	ody_tcl_run,
+};
+
+const struct tnl_pipeline_stage *ody_pipeline[] = {
+	&ody_tcl_stage,
+	&_tnl_vertex_transform_stage,
+	&_tnl_normal_transform_stage,
+	&_tnl_lighting_stage,
+	&_tnl_fog_coordinate_stage,
+	&_tnl_texgen_stage,
+	&_tnl_texture_transform_stage,
+	&_tnl_point_attenuation_stage,
+	&_tnl_vertex_program_stage,
+	&_tnl_render_stage,
+	NULL,
+};
+
+/* ---- setup ---- */
+
+static void ody_run_pipeline(struct gl_context *ctx)
+{
+	struct ody_context *octx = ody_context(ctx);
+
+	ody_prepare_render(octx);
+	if (ctx->NewState)
+		_mesa_update_state_locked(ctx);
+	ody_update_fallbacks(ctx);
+	if (!(octx->fallback & ODY_FALLBACK_NO_BOARD))
+		ody_validate(ctx);
+	octx->tri_flags = 0;
+	if (!octx->fallback) {
+		if (ctx->Light.Enabled && ctx->Light.Model.TwoSide)
+			octx->tri_flags |= ODY_TRI_TWOSIDE;
+		if (ctx->Polygon.FrontMode != ctx->Polygon.BackMode ||
+		    ctx->Polygon.FrontMode == GL_POINT)
+			octx->tri_flags |= ODY_TRI_UNFILLED;
+		if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
+			octx->tri_flags |= ODY_TRI_CULL_ALL;
+		ody_rb_sync_board(octx, octx->target);
+	}
+	_tnl_run_pipeline(ctx);
+}
+
+void ody_render_state_changed(struct gl_context *ctx)
+{
+	(void)ctx;
+}
+
+void ody_init_render(struct gl_context *ctx)
+{
+	TNLcontext *tnl = TNL_CONTEXT(ctx);
+	unsigned i;
+
+	for (i = 0; i <= GL_POLYGON; i++) {
+		ody_render_tab_verts[i] = ody_sw_render_verts;
+		ody_render_tab_elts[i] = ody_sw_render_elts;
+	}
+	ody_render_tab_verts[GL_POLYGON + 1] = _tnl_render_tab_verts[GL_POLYGON + 1];
+	ody_render_tab_elts[GL_POLYGON + 1] = _tnl_render_tab_elts[GL_POLYGON + 1];
+	_tnl_init_vertices(ctx, ctx->Const.MaxArrayLockSize + 12, V_SIZE * sizeof(GLfloat));
+	ody_set_render_funcs(ctx);
+	_tnl_need_projected_coords(ctx, GL_FALSE);
+	tnl->Driver.RunPipeline = ody_run_pipeline;
+	_tnl_destroy_pipeline(ctx);
+	_tnl_install_pipeline(ctx, ody_pipeline);
+}
+
+/* the software rasterizer for state the board cannot draw */
+void ody_fallback(struct ody_context *octx, GLuint bit, bool on)
+{
+	struct gl_context *ctx = &octx->ctx;
+	const GLuint old = octx->fallback;
+
+	if (on)
+		octx->fallback |= bit;
+	else
+		octx->fallback &= ~bit;
+	if (!old == !octx->fallback)
+		return;
+	if (octx->fallback) {
+		ody_cmd_flush(octx);
+		_swsetup_Wakeup(ctx);
+		_tnl_need_projected_coords(ctx, GL_TRUE);
+		if (!octx->warned_fallback && getenv("ODYSSEY_DEBUG")) {
+			fprintf(stderr, "odyssey: software fallback 0x%x\n", octx->fallback);
+			octx->warned_fallback = true;
+		}
+	} else {
+		_swrast_flush(ctx);
+		ody_set_render_funcs(ctx);
+		_tnl_need_projected_coords(ctx, GL_FALSE);
+		_tnl_invalidate_vertex_state(ctx, ~0);
+		_tnl_invalidate_vertices(ctx, ~0);
+		octx->vtx_attrs = ~0u;
+	}
+}

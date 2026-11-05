@@ -144,6 +144,11 @@ if with_dri_impact
   _dri_drivers += libimpact
   _dri_link += 'impact_dri.so'
 endif
+if with_dri_odyssey
+  subdir('odyssey')
+  _dri_drivers += libodyssey
+  _dri_link += 'odyssey_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

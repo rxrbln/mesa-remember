@@ -1,0 +1,105 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * SGI VPro (Odyssey) command words
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * Values from /home/ai/src/sgi/docs/octane-odyssey-3d-command-reference.md
+ * (3D) and the emulator captures it cites; grades T traced, S static,
+ * I inference.  Header bits 9..0 register, 13..10 payload count (15 = 16
+ * words), bit 14 primitives, bit 15 attribute/immediate words (3D 2).
+ */
+#ifndef ODYSSEY_HW_H
+#define ODYSSEY_HW_H
+
+/* flush/sync preamble words (3D 2, meaning I) */
+#define ODY_SYNC_A		0x00010443
+#define ODY_SYNC_A_LONG		0x000000fa
+#define ODY_SYNC_A_SHORT	0x00000096
+#define ODY_SEP			0x00010046
+#define ODY_SYNC_B		0x00010019
+#define ODY_PRE_BUFFER		0x90008116	/* precedes every 0x11017 (T) */
+
+/* primitives (3D 11, T) */
+#define ODY_BEGIN		0x00014400
+#define ODY_END			0x00014001
+#define ODY_VERTEX3F		0x8080cc03
+#define ODY_VERTEX4F		0x8080d005
+#define ODY_VERTEX2F_RP		0x8080c800	/* raster position of pixel rectangles */
+#define ODY_COLOR4F		0xc580d015
+#define ODY_TEXCOORD2F		0xc380c821
+#define ODY_TEXCOORD4F		0xc380d025
+#define ODY_CLEAR_RECT		0x8f80a944	/* + R G B A x0 y0 z x1 y1 z */
+#define ODY_PIXEL_RECT		0xcf80a92f	/* + R G B A x0 y0 z x1 y1 z */
+#define ODY_PRIM_RECT		0x0a		/* Begin mode of pixel rectangles */
+
+/* raster and fragment state (3D 9, T) */
+#define ODY_R_ENABLES		0x00010404
+#define ODY_R_ENABLES2		0x00010405
+#define ODY_R_STENCIL		0x0001041f
+#define ODY_R_ALPHA		0x0001041e
+#define ODY_R_DEPTHFUNC		0x00010420
+#define ODY_R_LOGICOP		0x00010422
+#define ODY_R_POLYMODE		0x00010415
+#define ODY_R_BLEND		0x00010c21	/* 3 words */
+#define ODY_R_MASKS		0x00010452
+#define ODY_R_SCISSOR		0x0001081d	/* 2 words */
+#define ODY_R_WIDTHS		0x0001084a	/* 2 words */
+#define ODY_R_LSTIPPLE		0x00010c48	/* 3 words */
+#define ODY_R_PSTIPPLE_EN	0x0001043f
+#define ODY_R_PSTIPPLE0		0x00013c4e	/* 16 words */
+#define ODY_R_PSTIPPLE1		0x00013c4f	/* 16 words */
+#define ODY_R_TEXENV		0x0001141b	/* 5 words */
+#define ODY_R_FOG		0x0001181a	/* 6 words */
+#define ODY_R_BUFFER		0x00011017	/* 4 words */
+#define ODY_R_PLANEMASK		0x00011023	/* 4 words */
+#define ODY_R_PIXMODE		0x00011453	/* 5 words */
+#define ODY_R_HEIGHT		0x00010456
+#define ODY_R_51		0x00010451
+#define ODY_R_4C		0x0001044c
+#define ODY_R_3D		0x0001083d	/* 2 words */
+#define ODY_R_3A		0x0001103a	/* 4 words */
+#define ODY_R_3E		0x00010c3e	/* 3 words */
+#define ODY_R_3B		0x0001203b	/* 8 words */
+#define ODY_R_38		0x00013c38	/* 16 words */
+#define ODY_R_18		0x00010018
+#define ODY_R_06		0x00010406
+#define ODY_R_CLIPCTL		0x00010841	/* 2 words */
+#define ODY_R_CLIPBASE		0x00010840	/* 2 words */
+#define ODY_R_CLIPRECTS		0x0001204b	/* 8 words */
+#define ODY_R_DRAWSEL		0x00010424	/* 1 front, 4 back (T) */
+#define ODY_R_UNIT		0x00010658
+
+/* buffer bases bound by IRIX MakeCurrent/SetDrawBuffer (3D 12e, T) */
+#define ODY_K_BASE0		0x00000608
+#define ODY_K_BASE1		0x00000609
+#define ODY_K_BASE(i)		(0x00000608 + (i))
+#define ODY_K_BASE_VALID	0x80000000
+
+/* texture setup (3D 12b, T) */
+#define ODY_R_TEXSETUP		0x00011c16	/* 7 words */
+#define ODY_R_TEX13		0x00011013	/* 4 words */
+#define ODY_R_TEXLUT(i)		(0x00013e40 + (i))	/* 16 x 16 words */
+#define ODY_R_TEXLEVEL(i)	(0x00010e80 + (i))	/* 3 words, 64 entries */
+#define ODY_R_TEX1C		0x00010c1c	/* 3 words */
+#define ODY_TEXLEVELS		64
+
+/* PIO pixel rows (3D 12, T) */
+#define ODY_R_PIXFMT		0x000004b0
+#define ODY_R_ROW		0x00004570
+#define ODY_ROW_START		0x00000071
+#define ODY_PIXDATA(n)		(0x00014011 | ((n) == 16 ? (15 << 10) : ((n) << 10)))
+
+/* GE data packets (3D 10, T): select word, then the block */
+#define ODY_GE_SELECT(a)	(0x34008000 | ((a) & 0x3ff) | (((a) >> 10) << 23))
+#define ODY_GE_MATRIX		0x9080bdc8	/* 16 words */
+#define ODY_GE_VEC1DF		0x908091df	/* 4 words */
+#define ODY_GE_SEL_COMB		0x000
+#define ODY_GE_SEL_1DF		0x010
+#define ODY_GE_SEL_MV		0x024
+#define ODY_GE_SEL_NORM		0x034
+
+/* depth values of the clear rectangle and of the eye-linear depth scale (S) */
+#define ODY_DEPTH_SCALE		8589901824.0	/* libGLcore .rodata 0xdaed080 */
+#define ODY_DEPTH_MAX		0x1ffff800u	/* ctx+0x7a80 (S, 0xd96aaa0) */
+
+#endif

@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: MIT
+/*
+ * SGI VPro (Odyssey) command batches
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * A batch is one DRM_ODYSSEY_SUBMIT: the command words, the restore stream
+ * (the full state the batch starts from, replayed by the kernel when the
+ * board ran another context) and the BOARD objects addressed.  Batches end
+ * outside Begin/End and outside PIO pixel transfers.
+ */
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xf86drm.h>
+
+#include "main/glheader.h"
+#include "main/context.h"
+#include "main/framebuffer.h"
+#include "main/macros.h"
+#include "swrast/swrast.h"
+#include "drm-uapi/odyssey_drm.h"
+
+#include "odyssey_context.h"
+
+#define ODY_CMD_INITIAL		8192
+#define ODY_CMD_DEFAULT_MAX	65536
+
+static bool ody_grow(uint32_t **buf, unsigned *size, unsigned need)
+{
+	unsigned n = *size ? *size : 256;
+	uint32_t *p;
+
+	while (n < need)
+		n *= 2;
+	p = realloc(*buf, n * sizeof(uint32_t));
+	if (!p)
+		return false;
+	*buf = p;
+	*size = n;
+	return true;
+}
+
+bool ody_cmd_init(struct ody_context *octx)
+{
+	octx->max_dw = octx->screen->max_submit_dw ? octx->screen->max_submit_dw
+						   : ODY_CMD_DEFAULT_MAX;
+	octx->first_submit = true;
+	return ody_grow(&octx->cmd, &octx->cmd_size, MIN2(ODY_CMD_INITIAL, octx->max_dw)) &&
+	       ody_grow(&octx->rst, &octx->rst_size, 1024) &&
+	       ody_grow(&octx->bos, &octx->bos_size, 16);
+}
+
+void ody_cmd_fini(struct ody_context *octx)
+{
+	free(octx->cmd);
+	free(octx->rst);
+	free(octx->bos);
+	octx->cmd = octx->rst = octx->bos = NULL;
+	octx->cmd_size = octx->rst_size = octx->bos_size = 0;
+}
+
+void ody_cmd_use_bo(struct ody_context *octx, struct ody_bo *bo)
+{
+	unsigned i;
+
+	if (!bo || bo->domain != ODYSSEY_GEM_DOMAIN_BOARD)
+		return;
+	for (i = 0; i < octx->nbos; i++)
+		if (octx->bos[i] == bo->handle)
+			return;
+	if (octx->nbos == octx->bos_size &&
+	    !ody_grow(&octx->bos, &octx->bos_size, octx->nbos + 1))
+		return;
+	octx->bos[octx->nbos++] = bo->handle;
+}
+
+/* first word of a batch: the restore stream is the state the board has now */
+static void ody_batch_begin(struct ody_context *octx)
+{
+	octx->rst_count = 0;
+	octx->nbos = 0;
+	ody_serialize_restore(octx);
+	if (octx->target)
+		ody_cmd_use_bo(octx, octx->target->bo);
+}
+
+bool ody_cmd_fits(struct ody_context *octx, unsigned n)
+{
+	return octx->cmd_count + n <= octx->max_dw;
+}
+
+/* room for n more words; a full batch is submitted first */
+void ody_cmd_space(struct ody_context *octx, unsigned n)
+{
+	if (octx->cmd_count && octx->cmd_count + n > octx->max_dw) {
+		assert(!octx->in_prim);
+		ody_cmd_flush(octx);
+	}
+	if (octx->cmd_count + n > octx->cmd_size &&
+	    !ody_grow(&octx->cmd, &octx->cmd_size, octx->cmd_count + n)) {
+		fprintf(stderr, "odyssey: out of memory for %u command words\n",
+			octx->cmd_count + n);
+		abort();
+	}
+	if (!octx->cmd_count)
+		ody_batch_begin(octx);
+}
+
+/* restore stream words (odyssey_state.c) */
+void ody_rst_out(struct ody_context *octx, const uint32_t *w, unsigned n);
+
+void ody_rst_out(struct ody_context *octx, const uint32_t *w, unsigned n)
+{
+	if (octx->rst_count + n > octx->rst_size &&
+	    !ody_grow(&octx->rst, &octx->rst_size, octx->rst_count + n)) {
+		fprintf(stderr, "odyssey: out of memory for the restore stream\n");
+		abort();
+	}
+	memcpy(octx->rst + octx->rst_count, w, n * sizeof(uint32_t));
+	octx->rst_count += n;
+}
+
+void ody_cmd_flush(struct ody_context *octx)
+{
+	struct drm_odyssey_submit sub = { 0 };
+
+	if (!octx->cmd_count)
+		return;
+	assert(!octx->in_prim);
+	sub.cmds = (uintptr_t)octx->cmd;
+	sub.ndw = octx->cmd_count;
+	sub.restore = (uintptr_t)octx->rst;
+	sub.restore_ndw = octx->rst_count;
+	sub.bos = (uintptr_t)octx->bos;
+	sub.nbos = octx->nbos;
+	sub.ctx = octx->hwctx;
+	sub.flags = octx->first_submit ? ODYSSEY_SUBMIT_FLAG_RESTORE : 0;
+	if (drmIoctl(octx->screen->fd, DRM_IOCTL_ODYSSEY_SUBMIT, &sub)) {
+		fprintf(stderr, "odyssey: submit of %u words failed: %s\n", octx->cmd_count,
+			strerror(errno));
+	} else {
+		octx->last_fence = sub.fence;
+		octx->first_submit = false;
+	}
+	octx->cmd_count = 0;
+	octx->nbos = 0;
+}
+
+void ody_cmd_finish(struct ody_context *octx)
+{
+	ody_cmd_flush(octx);
+	ody_fence_wait(octx->screen->fd, octx->last_fence);
+}
+
+/* "0x10443 0xfa, 0x10046 x2" before state groups (T) */
+void ody_emit_sync(struct ody_context *octx)
+{
+	ody_cmd_space(octx, 4);
+	ody_out(octx, ODY_SYNC_A);
+	ody_out(octx, ODY_SYNC_A_LONG);
+	ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_SEP);
+}
+
+/* the preamble of buffer changes (T, every 0x11017 of the traces) */
+void ody_emit_sync_long(struct ody_context *octx)
+{
+	ody_cmd_space(octx, 15);
+	ody_out(octx, ODY_SYNC_A);
+	ody_out(octx, ODY_SYNC_A_LONG);
+	ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_SYNC_B);
+	ody_out(octx, ODY_SYNC_A);
+	ody_out(octx, ODY_SYNC_A_SHORT);
+	ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_SYNC_A);
+	ody_out(octx, ODY_SYNC_A_LONG);
+	ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_SEP);
+}
+
+void ody_emit_sync_after(struct ody_context *octx)
+{
+	ody_cmd_space(octx, 10);
+	ody_out(octx, ODY_SYNC_A);
+	ody_out(octx, ODY_SYNC_A_SHORT);
+	ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_SYNC_A);
+	ody_out(octx, ODY_SYNC_A_LONG);
+	ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_SEP);
+}
+
+void ody_prim_begin(struct ody_context *octx, GLenum mode)
+{
+	ody_cmd_space(octx, 2);
+	ody_out(octx, ODY_BEGIN);
+	ody_out(octx, mode);
+	octx->in_prim = true;
+	octx->prim = mode;
+}
+
+void ody_prim_end(struct ody_context *octx)
+{
+	if (!octx->in_prim)
+		return;
+	ody_cmd_space(octx, 1);
+	ody_out(octx, ODY_END);
+	octx->in_prim = false;
+}
+
+/*
+ * glClear (3D 9 "Clear", T): depth func ALWAYS, stencil REPLACE with the
+ * clear value, the clear masks, then Begin(QUADS) and the clear rectangle
+ * with the depth as normalized eye distance (libGLcore __glOdyim_Clear
+ * 0xd96702c: WindowToNormalizedEyeZ(ClearDepth) * 8589901824.0, S + T).
+ * The scissor register clips the rectangle.
+ */
+void ody_clear(struct gl_context *ctx, GLbitfield mask)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	GLbitfield hw = 0, soft;
+	uint32_t masks = 0;
+	float z;
+
+	ody_prepare_render(octx);
+	ody_update_fallbacks(ctx);
+	if (octx->target && !(octx->fallback & ODY_FALLBACK_NO_BOARD)) {
+		if (mask & BUFFER_BITS_COLOR) {
+			hw |= mask & BUFFER_BITS_COLOR;
+			masks |= (ctx->Color.ColorMask & 0x1 ? 1u << 20 : 0) |
+				 (ctx->Color.ColorMask & 0x2 ? 1u << 21 : 0) |
+				 (ctx->Color.ColorMask & 0x4 ? 1u << 22 : 0) |
+				 (ctx->Color.ColorMask & 0x8 ? 1u << 23 : 0);
+		}
+		if ((mask & BUFFER_BIT_DEPTH) && fb->Visual.depthBits) {
+			hw |= BUFFER_BIT_DEPTH;
+			masks |= ctx->Depth.Mask ? 1u << 24 : 0;
+		}
+		if ((mask & BUFFER_BIT_STENCIL) && fb->Visual.stencilBits) {
+			hw |= BUFFER_BIT_STENCIL;
+			masks |= (ctx->Stencil.WriteMask[0] & 0xff) << 12;
+		}
+	}
+	/* colour buffers other than the target and software buffers */
+	soft = mask & ~hw;
+	if (octx->soft_depth_used)
+		soft |= mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
+
+	if (hw) {
+		const GLfloat *c = ctx->Color.ClearColor.f;
+		struct ody_hw *s = &octx->hw;
+
+		ody_validate(ctx);
+		ody_rb_sync_board(octx, octx->target);
+		z = (float)((double)ody_window_to_norm_eye_z(&octx->xf, (float)ctx->Depth.Clear) *
+			    ODY_DEPTH_SCALE);
+
+		ody_emit_sync(octx);
+		ody_cmd_space(octx, 10);
+		s->depthfunc = 7;
+		s->stencil = (7u << 25) | (2u << 22) | (2u << 19) | (2u << 16) | (0xffu << 8) |
+			     (ctx->Stencil.Clear & 0xff);
+		s->polymode = 0xa;
+		s->enables = 0x0201b200;
+		s->enables2 = 0x00002000;
+		ody_out(octx, ODY_R_DEPTHFUNC);
+		ody_out(octx, s->depthfunc);
+		ody_out(octx, ODY_R_STENCIL);
+		ody_out(octx, s->stencil);
+		ody_out(octx, ODY_R_POLYMODE);
+		ody_out(octx, s->polymode);
+		ody_out(octx, ODY_R_ENABLES);
+		ody_out(octx, s->enables);
+		ody_out(octx, ODY_R_ENABLES2);
+		ody_out(octx, s->enables2);
+		ody_emit_sync_long(octx);
+		ody_cmd_space(octx, 6);
+		ody_out(octx, ODY_PRE_BUFFER);
+		ody_out(octx, ODY_R_BUFFER);
+		ody_out(octx, s->buffer[0]);
+		ody_out(octx, s->buffer[1]);
+		ody_out(octx, s->buffer[2]);
+		ody_out(octx, s->buffer[3]);
+		ody_emit_sync_after(octx);
+		ody_cmd_space(octx, 2 + 2 + 11 + 1);
+		s->masks = masks;
+		ody_out(octx, ODY_R_MASKS);
+		ody_out(octx, s->masks);
+		ody_prim_begin(octx, GL_QUADS);
+		ody_out(octx, ODY_CLEAR_RECT);
+		ody_outf(octx, CLAMP(c[0], 0.0f, 1.0f));
+		ody_outf(octx, CLAMP(c[1], 0.0f, 1.0f));
+		ody_outf(octx, CLAMP(c[2], 0.0f, 1.0f));
+		ody_outf(octx, CLAMP(c[3], 0.0f, 1.0f));
+		ody_outf(octx, 0.0f);
+		ody_outf(octx, 0.0f);
+		ody_outf(octx, z);
+		ody_outf(octx, (float)fb->Width);
+		ody_outf(octx, (float)fb->Height);
+		ody_outf(octx, z);
+		ody_prim_end(octx);
+		ody_emit_sync(octx);
+		octx->target->board_dirty = true;
+		ody_rb_invalidate_host(octx->target);
+	}
+	if (soft)
+		_swrast_Clear(ctx, soft);
+}
