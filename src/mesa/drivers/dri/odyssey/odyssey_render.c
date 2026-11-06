@@ -565,35 +565,48 @@ static void ody_tcl_vert(struct gl_context *ctx, GLuint e)
 
 struct ody_sc_vert {
 	GLfloat pos[4], col[4], tex[4], nrm[3];
-	bool gen;
+	GLfloat spec[3];	/* separate specular term */
+	GLfloat bcol[4];	/* two-sided: the back lit colour */
+	GLfloat mcol[4];	/* the vertex colour, unclamped */
+	bool gen, lit;
 };
 
 /*
- * Host-lit colour of a clip-path end point (GE reference 8, T for the
- * traced terms): in eye space with the unnormalised transformed normal,
- * c = e + a_m a_lm + sum att spot (a_m a_l + max(N.L, 0) d_m d_l +
- * [N.L > 0] max(N.H, 0)^s s_m s_l), each component clamped to [0, 1];
- * exact powers where IRIX uses a table (about 6e-4).
+ * Host-lit colour of one face at a clip-path end point (GE reference 8, T
+ * for the traced terms), in eye space with the unnormalised transformed
+ * normal (negated for the back face):
+ * primary e + a_m a_lm + sum att spot (a_m a_l + max(N.L, 0) d_m d_l),
+ * specular sum att spot [N.L > 0] max(N.H, 0)^s s_m s_l; exact powers
+ * where IRIX uses a table (about 6e-4).  Colour material replaces a_m
+ * and/or d_m by the vertex colour (unclamped, I).
  */
-static void ody_sc_light(struct gl_context *ctx, const GLfloat *n, const GLfloat *op, GLfloat *c)
+static void ody_sc_light(struct gl_context *ctx, const GLfloat *n, const GLfloat *op, unsigned face,
+			 const GLfloat *vcol, GLfloat *c, GLfloat *s)
 {
 	const GLfloat *inv = ctx->ModelviewMatrixStack.Top->inv;
 	const GLfloat *mv = ctx->ModelviewMatrixStack.Top->m;
-	const float shin = ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_SHININESS][0];
+	const GLfloat (*mat)[4] = ctx->Light.Material.Attrib;
+	const GLbitfield cmb = vcol ? ctx->Light._ColorMaterialBitmask : 0;
+	const GLfloat *am = cmb & MAT_BIT_FRONT_AMBIENT ? vcol : mat[MAT_ATTRIB_AMBIENT(face)];
+	const GLfloat *dm = cmb & MAT_BIT_FRONT_DIFFUSE ? vcol : mat[MAT_ATTRIB_DIFFUSE(face)];
+	const GLfloat *sm = mat[MAT_ATTRIB_SPECULAR(face)], *em = mat[MAT_ATTRIB_EMISSION(face)];
+	const GLfloat *lma = ctx->Light.Model.Ambient;
+	const float shin = mat[MAT_ATTRIB_SHININESS(face)][0], sign = face ? -1.0f : 1.0f;
 	GLbitfield mask = ctx->Light._EnabledLights;
-	GLfloat e[3], v[3], sum[3];
+	GLfloat e[3], v[3];
 	unsigned k;
 
 	for (k = 0; k < 3; k++) {
-		e[k] = n[0] * inv[4 * k] + n[1] * inv[4 * k + 1] + n[2] * inv[4 * k + 2];
+		e[k] = sign * (n[0] * inv[4 * k] + n[1] * inv[4 * k + 1] + n[2] * inv[4 * k + 2]);
 		v[k] = mv[k] * op[0] + mv[4 + k] * op[1] + mv[8 + k] * op[2] + mv[12 + k] * op[3];
-		sum[k] = ctx->Light._BaseColor[0][k];
+		c[k] = em[k] + am[k] * lma[k];
+		s[k] = 0.0f;
 	}
 	while (mask) {
 		const int i = u_bit_scan(&mask);
 		const struct gl_light *lt = &ctx->Light.Light[i];
 		const struct gl_light_uniforms *lu = &ctx->Light.LightSource[i];
-		GLfloat L[3], H[3], att = 1.0f, nl, nh;
+		GLfloat L[3], H[3], att = 1.0f, nl, sp;
 
 		if (lu->EyePosition[3] == 0.0f) {
 			COPY_3V(L, lt->_VP_inf_norm);
@@ -630,14 +643,41 @@ static void ody_sc_light(struct gl_context *ctx, const GLfloat *n, const GLfloat
 		}
 		NORMALIZE_3FV(H);
 		nl = DOT3(e, L);
-		nh = MAX2(DOT3(e, H), 0.0f);
-		for (k = 0; k < 3; k++)
-			sum[k] += att * (lt->_MatAmbient[0][k] + MAX2(nl, 0.0f) * lt->_MatDiffuse[0][k] +
-					 (nl > 0.0f ? powf(nh, shin) * lt->_MatSpecular[0][k] : 0.0f));
+		sp = nl > 0.0f ? att * powf(MAX2(DOT3(e, H), 0.0f), shin) : 0.0f;
+		for (k = 0; k < 3; k++) {
+			c[k] += att * (am[k] * lu->Ambient[k] + MAX2(nl, 0.0f) * dm[k] * lu->Diffuse[k]);
+			s[k] += sp * sm[k] * lu->Specular[k];
+		}
 	}
-	for (k = 0; k < 3; k++)
-		c[k] = ody_clamp01(sum[k]);
-	c[3] = ody_clamp01(ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_DIFFUSE][3]);
+	c[3] = dm[3];
+}
+
+/*
+ * The host-lit colours of an end point, each clamped to [0, 1] before the
+ * interpolation (T): front primary + specular, or apart with separate
+ * specular; two-sided also the back face
+ */
+static void ody_sc_light_vert(struct gl_context *ctx, struct ody_sc_vert *v)
+{
+	const struct ody_context *octx = ody_context(ctx);
+	const GLfloat *vcol = octx->hw.mat.colormat ? v->mcol : NULL;
+	const bool sep = ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR;
+	GLfloat c[4], s[3];
+	unsigned k;
+
+	ody_sc_light(ctx, v->nrm, v->pos, 0, vcol, c, s);
+	for (k = 0; k < 3; k++) {
+		v->col[k] = ody_clamp01(sep ? c[k] : c[k] + s[k]);
+		v->spec[k] = sep ? ody_clamp01(s[k]) : 0.0f;
+	}
+	v->col[3] = ody_clamp01(c[3]);
+	if (octx->hw.ge.twoside) {
+		ody_sc_light(ctx, v->nrm, v->pos, 1, NULL, c, s);
+		for (k = 0; k < 3; k++)
+			v->bcol[k] = ody_clamp01(c[k] + s[k]);
+		v->bcol[3] = ody_clamp01(c[3]);
+	}
+	v->lit = true;
 }
 
 static void ody_sc_fetch(struct gl_context *ctx, GLuint e, struct ody_sc_vert *v)
@@ -650,15 +690,16 @@ static void ody_sc_fetch(struct gl_context *ctx, GLuint e, struct ody_sc_vert *v
 	v->pos[1] = p[1];
 	v->pos[2] = octx->tcl_pos->size > 2 ? p[2] : 0.0f;
 	v->pos[3] = 1.0f;
-	/* colours clamped to [0, 1], original vertices too */
-	for (k = 0; k < 4; k++)
-		v->col[k] = k < octx->tcl_col->size ? ody_clamp01(c[k]) : 1.0f;
+	/* unlit colours clamped to [0, 1], original vertices too */
+	for (k = 0; k < 4; k++) {
+		v->mcol[k] = k < octx->tcl_col->size ? c[k] : 1.0f;
+		v->col[k] = ody_clamp01(v->mcol[k]);
+	}
 	if (octx->tcl_nrm) {
 		const GLfloat *nv = ody_vec(octx->tcl_nrm, e);
 
 		for (k = 0; k < 3; k++)
 			v->nrm[k] = nv[k];
-		ody_sc_light(ctx, v->nrm, v->pos, v->col);
 	}
 	v->tex[0] = v->tex[1] = v->tex[2] = 0.0f;
 	v->tex[3] = 1.0f;
@@ -668,25 +709,81 @@ static void ody_sc_fetch(struct gl_context *ctx, GLuint e, struct ody_sc_vert *v
 		for (k = 0; k < octx->tcl_tex->size && k < 4; k++)
 			v->tex[k] = t[k];
 	}
+	memset(v->spec, 0, sizeof(v->spec));
+	memset(v->bcol, 0, sizeof(v->bcol));
 	v->gen = false;
+	v->lit = false;
 }
 
-/* the front material packets ambient, specular, diffuse, emission (clip4-lit, T) */
-static void ody_sc_material(struct ody_context *octx, const struct ody_sc_vert *gen)
+/* material packet order of the clip path: ambient, specular, diffuse, emission (clip4-lit, T) */
+static const unsigned ody_sc_order[4] = { 0, 2, 1, 3 };
+
+/*
+ * The real material of a face; colour material: the vertex colour,
+ * unclamped, in the tracked packets of every vertex (clipl-colormat-*, T)
+ */
+static void ody_sc_real(struct ody_context *octx, unsigned face, const GLfloat *vcol)
 {
-	static const unsigned order[4] = { 0, 2, 1, 3 };
 	unsigned i, k;
 
 	ody_cmd_space(octx, 20);
 	for (i = 0; i < 4; i++) {
-		ody_out(octx, ODY_MAT_FRONT(order[i]));
+		const unsigned a = ody_sc_order[i];
+		const bool cm = vcol && (octx->hw.mat.colormat & (1u << a));
+
+		ody_out(octx, face ? ODY_MAT_BACK(a) : ODY_MAT_FRONT(a));
 		for (k = 0; k < 4; k++) {
-			if (!gen)
-				ody_out(octx, octx->hw.mat.mat[0][order[i]][k]);
-			else if (order[i] == 3)
-				ody_outf(octx, k < 3 ? gen->col[k] : 0.0f);
+			if (cm)
+				ody_outf(octx, vcol[k]);
 			else
-				ody_outf(octx, order[i] == 1 && k == 3 ? gen->col[3] : 0.0f);
+				ody_out(octx, octx->hw.mat.mat[face][a][k]);
+		}
+	}
+}
+
+/*
+ * The material of an original vertex: colour material per vertex, else
+ * the real material when the board holds another one; two-sided front
+ * then back after Begin 4, back then front inside a polygon (T)
+ */
+static void ody_sc_vert_material(struct ody_context *octx, const struct ody_sc_vert *v,
+				 bool back_first)
+{
+	if (octx->hw.mat.colormat) {
+		ody_sc_real(octx, 0, v->mcol);
+		octx->sc_mat_dirty = true;
+		return;
+	}
+	if (!octx->sc_mat_dirty)
+		return;
+	if (octx->hw.ge.twoside && back_first)
+		ody_sc_real(octx, 1, NULL);
+	ody_sc_real(octx, 0, NULL);
+	if (octx->hw.ge.twoside && !back_first)
+		ody_sc_real(octx, 1, NULL);
+	octx->sc_mat_dirty = false;
+}
+
+/*
+ * A generated vertex's face: ambient 0, specular 0 (separate specular:
+ * the specular term), diffuse (0, 0, 0, alpha), emission (lit colour, 0)
+ */
+static void ody_sc_gen(struct ody_context *octx, unsigned face, const GLfloat *c, const GLfloat *s)
+{
+	unsigned i, k;
+
+	ody_cmd_space(octx, 20);
+	for (i = 0; i < 4; i++) {
+		const unsigned a = ody_sc_order[i];
+
+		ody_out(octx, face ? ODY_MAT_BACK(a) : ODY_MAT_FRONT(a));
+		for (k = 0; k < 4; k++) {
+			if (a == 3)
+				ody_outf(octx, k < 3 ? c[k] : 0.0f);
+			else if (a == 2)
+				ody_outf(octx, s && k < 3 ? s[k] : 0.0f);
+			else
+				ody_outf(octx, a == 1 && k == 3 ? c[3] : 0.0f);
 		}
 	}
 }
@@ -726,20 +823,31 @@ static float ody_sc_dist(const GLfloat *pl, const GLfloat *p)
 	return pl[0] * p[0] + pl[1] * p[1] + pl[2] * p[2] + pl[3] * p[3];
 }
 
-static void ody_sc_lerp(const struct ody_sc_vert *a, const struct ody_sc_vert *b, float t,
-			struct ody_sc_vert *o)
+/* lit: the end points are lit on the host only when a vertex is generated from them */
+static void ody_sc_lerp(struct gl_context *ctx, struct ody_sc_vert *a, struct ody_sc_vert *b,
+			float t, struct ody_sc_vert *o)
 {
 	unsigned k;
 
+	if (ody_context(ctx)->tcl_nrm) {
+		if (!a->lit)
+			ody_sc_light_vert(ctx, a);
+		if (!b->lit)
+			ody_sc_light_vert(ctx, b);
+	}
 	for (k = 0; k < 4; k++) {
 		o->pos[k] = a->pos[k] + t * (b->pos[k] - a->pos[k]);
 		o->col[k] = a->col[k] + t * (b->col[k] - a->col[k]);
 		o->tex[k] = a->tex[k] + t * (b->tex[k] - a->tex[k]);
+		o->bcol[k] = a->bcol[k] + t * (b->bcol[k] - a->bcol[k]);
 		/* normals as a raw lerp, not renormalised (GE reference 8) */
-		if (k < 3)
+		if (k < 3) {
 			o->nrm[k] = a->nrm[k] + t * (b->nrm[k] - a->nrm[k]);
+			o->spec[k] = a->spec[k] + t * (b->spec[k] - a->spec[k]);
+		}
 	}
 	o->gen = true;
+	o->lit = true;
 }
 
 static void ody_sc_triangle(struct gl_context *ctx, const GLfloat (*pl)[4], unsigned npl,
@@ -747,6 +855,8 @@ static void ody_sc_triangle(struct gl_context *ctx, const GLfloat (*pl)[4], unsi
 {
 	struct ody_context *octx = ody_context(ctx);
 	struct ody_sc_vert buf[2][ODY_SC_MAXV], *in = buf[0], *out = buf[1], *tmp;
+	const bool lit = octx->tcl_nrm != NULL;
+	const bool sep = lit && ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR;
 	unsigned n = 3, m, i, p;
 	bool clipped = false;
 
@@ -771,10 +881,10 @@ static void ody_sc_triangle(struct gl_context *ctx, const GLfloat (*pl)[4], unsi
 
 			if (d[i] >= 0.0f) {
 				if (d[j] < 0.0f)
-					ody_sc_lerp(&in[j], &in[i], d[j] / (d[j] - d[i]), &out[m++]);
+					ody_sc_lerp(ctx, &in[j], &in[i], d[j] / (d[j] - d[i]), &out[m++]);
 				out[m++] = in[i];
 			} else if (d[j] >= 0.0f) {
-				ody_sc_lerp(&in[j], &in[i], d[j] / (d[j] - d[i]), &out[m++]);
+				ody_sc_lerp(ctx, &in[j], &in[i], d[j] / (d[j] - d[i]), &out[m++]);
 			}
 		}
 		n = m;
@@ -784,31 +894,33 @@ static void ody_sc_triangle(struct gl_context *ctx, const GLfloat (*pl)[4], unsi
 	}
 	if (n < 3)
 		return;
-	ody_cmd_space(octx, 64 + n * 80);
+	ody_cmd_space(octx, 64 + n * 120);
 	if (!clipped) {
 		ody_prim_begin(octx, GL_TRIANGLES);
-		/* lit: the real front material after every Begin 4 */
-		if (octx->tcl_nrm)
-			ody_sc_material(octx, NULL);
-		for (i = 0; i < 3; i++)
+		for (i = 0; i < 3; i++) {
+			if (lit)
+				ody_sc_vert_material(octx, &in[i], false);
 			ody_sc_out(octx, &in[i], i == 0 ? 1 : 2);
+		}
 		ody_prim_end(octx);
 		return;
 	}
 	ody_prim_begin(octx, GL_POLYGON);
-	for (i = 0, m = 0; i < n; i++) {
+	for (i = 0; i < n; i++) {
 		if (in[i].gen)
 			ody_ge_setprogram(octx, true);
-		if (octx->tcl_nrm && in[i].gen) {
-			/* generated: edge flag, the lit colour as emission, other materials zero */
+		if (lit && in[i].gen) {
+			/* generated: edge flag, the lit colours as emission (front, then back) */
 			ody_cmd_space(octx, 1);
 			ody_out(octx, 0x3000c02e);
-			ody_sc_material(octx, &in[i]);
+			ody_sc_gen(octx, 0, in[i].col, sep ? in[i].spec : NULL);
+			if (octx->hw.ge.twoside)
+				ody_sc_gen(octx, 1, in[i].bcol, NULL);
+			octx->sc_mat_dirty = true;
 			ody_sc_out(octx, &in[i], 0);
 		} else {
-			/* original lit vertices: the real material once before the first */
-			if (octx->tcl_nrm && !m++)
-				ody_sc_material(octx, NULL);
+			if (lit)
+				ody_sc_vert_material(octx, &in[i], true);
 			ody_sc_out(octx, &in[i], 1);
 		}
 		if (in[i].gen)
@@ -893,9 +1005,6 @@ static GLboolean ody_tcl_run(struct gl_context *ctx, struct tnl_pipeline_stage *
 	octx->tcl_nrm = octx->hw.ge.lit ? VB->AttribPtr[_TNL_ATTRIB_NORMAL] : NULL;
 	if (octx->hw.ge.sclip) {
 		ody_sclip_run(ctx);
-		/* the board's material is the clip path's now: all packets again next time */
-		if (octx->tcl_nrm)
-			memset(octx->hw.mat.mat, 0xff, sizeof(octx->hw.mat.mat));
 		return GL_FALSE;
 	}
 	ody_target_drawn(octx);
@@ -982,12 +1091,22 @@ static void ody_run_pipeline(struct gl_context *ctx)
 	/* materials changing per vertex are not in the GE captures */
 	octx->vtx_materials = false;
 	octx->vtx_lines = false;
+	octx->vtx_alpha = false;
 	for (a = 0; a < VB->PrimitiveCount; a++)
 		if (VB->Primitive[a].mode < GL_TRIANGLES)
 			octx->vtx_lines = true;
 	for (a = _TNL_FIRST_MAT; ctx->Light.Enabled && a <= _TNL_LAST_MAT; a++)
 		if (VB->AttribPtr[a] && VB->AttribPtr[a]->stride)
 			octx->vtx_materials = true;
+	/* colour material on the lit clip path: the lit alpha is the vertex alpha */
+	if (ctx->Light.Enabled && ctx->Light.ColorMaterialEnabled &&
+	    util_bitcount(ctx->Transform.ClipPlanesEnabled) > 1) {
+		const GLvector4f *c = VB->AttribPtr[_TNL_ATTRIB_COLOR0];
+
+		for (a = 0; c && c->size > 3 && a < (c->stride ? VB->Count : 1); a++)
+			if (ody_vec(c, a)[3] != 1.0f)
+				octx->vtx_alpha = true;
+	}
 
 	ody_prepare_render(octx);
 	if (ctx->NewState)

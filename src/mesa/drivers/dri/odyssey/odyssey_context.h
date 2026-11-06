@@ -107,11 +107,14 @@ static inline struct ody_renderbuffer *ody_renderbuffer(struct gl_renderbuffer *
 #define ODY_GE_OV_POS2_NRM	5
 #define ODY_GE_OV_POS1_LV	6
 #define ODY_GE_OV_POS1_NRM_LV	7
+#define ODY_GE_OV_SEPSPEC_CLIP	8
 #define ODY_GE_STUB_FA		1	/* stubs patched for texgen / clip planes */
 #define ODY_GE_STUB_5D4		2
 #define ODY_GE_STUB_6FF		3
 #define ODY_GE_STUB_64B		4
 #define ODY_GE_STUB_759		5
+#define ODY_GE_STUB_682		6
+#define ODY_GE_STUB_LAST	ODY_GE_STUB_682
 
 /* material attribute state, written when it changes (ge reference 5.4, 7) */
 struct ody_mat {
@@ -125,6 +128,8 @@ struct ody_ge {
 	unsigned nprog;
 	uint16_t entry[3];		/* 0x29 / 0x2a / 0x2c entries */
 	uint8_t sel33[2];
+	uint16_t entry2[3];		/* software clip path: the second pass's triple and 0x33 words */
+	uint8_t sel33_2[2];
 	uint8_t patch;			/* ODY_GE_STUB_* patched for texgen / clip planes, 0 none */
 	uint8_t overlay;		/* ODY_GE_OV_* overlay at 0x738..0x7fe, 0 none */
 	bool lit, twoside, texmat;
@@ -203,6 +208,8 @@ struct ody_context {
 	bool ge_lights_valid;
 	bool vtx_materials;		/* per-vertex materials in the vertex buffer */
 	bool vtx_lines;			/* points or lines in the vertex buffer */
+	bool vtx_alpha;			/* colour material: a vertex alpha other than 1 */
+	bool sc_mat_dirty;		/* clip path: the board's material is not the real one */
 	bool no_tcl;			/* driconf odyssey_no_tcl */
 	bool tex_downscale;		/* driconf odyssey_tex_downscale */
 	bool trace_marks;		/* ODYSSEY_TRACE_MARKS=1: stream markers for the kernel trace */

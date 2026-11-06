@@ -863,6 +863,52 @@ static void ody_ge_depth_planes(struct gl_context *ctx, struct ody_ge *ge)
 	ody_ge_colour(ge->clip[ge->nclip++], b);
 }
 
+/* s_m s_l of every enabled light is zero for the face */
+static bool ody_spec_zero(struct gl_context *ctx, unsigned face)
+{
+	const GLfloat *sm = ctx->Light.Material.Attrib[MAT_ATTRIB_SPECULAR(face)];
+	GLbitfield mask = ctx->Light._EnabledLights;
+
+	while (mask) {
+		const GLfloat *sl = ctx->Light.LightSource[u_bit_scan(&mask)].Specular;
+
+		if (sm[0] * sl[0] != 0.0f || sm[1] * sl[1] != 0.0f || sm[2] * sl[2] != 0.0f)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Software clip path with separate specular, texture, one directional
+ * light and specular material (clipl-sepspec, GE reference 4, T): overlay
+ * 2169, two different list halves, no clip stub; first pass 738 0 1a 446
+ * 203 467 48e 462 (triple 738 462 462, 33:5 33:1), second pass the
+ * general list 290 2b6 2cf 300 2f6 3be 0 1a 446 203 25e 462 (triple
+ * 290 462 462, 33:12 33:9).
+ */
+static bool ody_ge_sclip_sepspec(struct gl_context *ctx, struct ody_ge *ge)
+{
+	static const uint16_t p1[] = { 0x738, 0x0, 0x1a, 0x446, 0x203, 0x467, 0x48e, 0x462 };
+	static const uint16_t p2[] = { 0x290, 0x2b6, 0x2cf, 0x300, 0x2f6, 0x3be, 0x0, 0x1a,
+				       0x446, 0x203, 0x25e, 0x462 };
+	const GLfloat *sp = ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_SPECULAR];
+	struct ody_ge second;
+	unsigned l;
+
+	if (ctx->Light.Model.ColorControl != GL_SEPARATE_SPECULAR_COLOR || ody_spec_zero(ctx, 0) ||
+	    !(sp[0] || sp[1] || sp[2]))
+		return false;
+	ody_ge_set(ge, p1, ARRAY_SIZE(p1), 0x738, 0x462, 0x462, ODY_GE_OV_SEPSPEC_CLIP);
+	l = ge->nprog;
+	ody_ge_set(&second, p2, ARRAY_SIZE(p2), 0x290, 0x462, 0x462, 0);
+	ody_ge_list(ge, second.prog, second.nprog);
+	memcpy(ge->entry2, second.entry, sizeof(ge->entry2));
+	ge->sel33_2[0] = second.sel33[0] + l;
+	ge->sel33_2[1] = second.sel33[1] + l;
+	ge->patch = 0;
+	return true;
+}
+
 /*
  * The transform/lighting state as a traced GE program; false: the
  * combination is not in the captures and the software transform runs.
@@ -907,22 +953,28 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 		if (nplanes > 6 || depth || ody_context(ctx)->vtx_lines)
 			return false;
 		/*
-		 * lit: traced for one directional light, ambient + diffuse,
-		 * textured (tex-light-dir-clip2/3); generated vertices carry the
-		 * host-lit colour as emission
+		 * lit, textured (GE reference 8): generated vertices carry the
+		 * host-lit colour as emission.  Two-sided and colour material are
+		 * traced without specular, separate specular one-sided only;
+		 * lit alpha != 1 is not traced
 		 */
 		if (lit) {
 			const struct gl_lightmodel *lm = &ctx->Light.Model;
+			const bool two = lm->TwoSide, cm = ctx->Light.ColorMaterialEnabled;
+			const GLbitfield cmb = ctx->Light._ColorMaterialBitmask;
 
-			/*
-			 * host formula traced one-sided (GE reference 8); two-sided,
-			 * colour material and separate specular, lit alpha != 1:
-			 * software transform here
-			 */
-			if (!textured || lm->TwoSide || lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR ||
-			    ctx->Light.ColorMaterialEnabled || ctx->Transform.Normalize ||
-			    ctx->Transform.RescaleNormals ||
-			    ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_DIFFUSE][3] != 1.0f)
+			if (!textured || ctx->Transform.Normalize || ctx->Transform.RescaleNormals ||
+			    ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_DIFFUSE][3] != 1.0f ||
+			    (two && ctx->Light.Material.Attrib[MAT_ATTRIB_BACK_DIFFUSE][3] != 1.0f))
+				return false;
+			if ((two || cm) && (!ody_spec_zero(ctx, 0) || (two && !ody_spec_zero(ctx, 1))))
+				return false;
+			if (lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR && (two || cm))
+				return false;
+			/* clipl-colormat-ad / -d: FRONT AMBIENT_AND_DIFFUSE or DIFFUSE */
+			if (cm && (two || ody_context(ctx)->vtx_alpha ||
+				   (cmb != (MAT_BIT_FRONT_AMBIENT | MAT_BIT_FRONT_DIFFUSE) &&
+				    cmb != MAT_BIT_FRONT_DIFFUSE)))
 				return false;
 		}
 		ge->sclip = true;
@@ -957,18 +1009,25 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 	if (lit) {
 		const struct gl_lightmodel *lm = &ctx->Light.Model;
 		const GLbitfield l = ctx->Light._EnabledLights;
+		const bool dir1 = util_bitcount(l) == 1 && !lm->LocalViewer &&
+				  !ctx->Transform.Normalize &&
+				  ctx->Light.LightSource[ffs(l) - 1].EyePosition[3] == 0.0f;
 
 		if (!ody_ge_lit_core(ctx, texgen, &core, &ge->patch)) {
-			if (texgen || ge->sclip)
+			if (texgen)
 				return false;
 			ge->patch = 0;
-			/* two-sided, 1 directional + clip: 675 69a (GE reference 4); stub I */
-			if (lm->TwoSide && util_bitcount(l) == 1 && !textured && !lm->LocalViewer &&
-			    !ctx->Transform.Normalize &&
-			    ctx->Light.LightSource[ffs(l) - 1].EyePosition[3] == 0.0f) {
+			/*
+			 * two-sided, 1 directional + clip: 675 69a, stub 0x682
+			 * (clipl-two-side, T; untextured one pass I)
+			 */
+			if (lm->TwoSide && dir1 && (ge->sclip || !textured)) {
 				static const uint16_t l2s[] = { 0x43c, 0x203, 0x467, 0x48e, 0x462 };
 
 				ody_ge_set(&core, l2s, 5, 0x675, 0x688, 0x69a, 0);
+				ge->patch = ODY_GE_STUB_682;
+			} else if (ge->sclip) {
+				return !lm->TwoSide && dir1 && ody_ge_sclip_sepspec(ctx, ge);
 			} else if (ody_ge_light_program(ctx, textured, &core) &&
 				   core.entry[1] == 0x462) {
 				/* general list: the clip pre-programs between E and V (T); stub I */
@@ -1022,6 +1081,9 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 
 		memcpy(ge->prog + l, ge->prog, l * sizeof(ge->prog[0]));
 		ge->nprog = 2 * l;
+		memcpy(ge->entry2, ge->entry, sizeof(ge->entry2));
+		ge->sel33_2[0] = ge->sel33[0] + l;
+		ge->sel33_2[1] = ge->sel33[1] + l;
 	}
 	return true;
 }
