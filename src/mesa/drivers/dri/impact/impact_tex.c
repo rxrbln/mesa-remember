@@ -53,11 +53,17 @@
 
 #include "impact_context.h"
 
-/* Texture memory in 8 KiB pages (2048 RGBA texels) [I]; slot words hold
- * the page index, bit 8 marks odd levels [T]
+/* Texture memory in units of 2048 RGBA texels (8 KiB) with 1 MiB TRAM per
+ * RSS, of 4096 (16 KiB) from 2 MiB on [I; unit counts T]; slot words hold
+ * the unit index, bit 8 marks odd levels [T]
  */
-#define IMPACT_TRAM_PAGE 8192
 #define IMPACT_TRAM_MAX_PAGES 256
+
+static unsigned
+tram_unit(const struct impact_screen *screen)
+{
+   return screen->tram_big ? 16384 : 8192;
+}
 
 struct impact_tex_level {
    uint32_t slot, w4, w5;
@@ -69,24 +75,34 @@ struct impact_tex_class {
    uint32_t r180;	/* luminance size bits 3:2 of 0x180 */
    uint32_t r1a1;	/* 0x1a1 without the mipmap field */
    uint32_t r159;	/* pixel format bits 7:0 of RSS 0x159 */
+   bool big;		/* TRAM of 2 MiB and more per RSS */
 };
 
 static const struct impact_tex_class class_rgba = { 0x40818, 0, 0x34006, 0x80 };
+/* 2 and 4 MiB TRAM: RGBA and RGBA8 [T: 1ge-2rss-t2/-t4, octane-sit/-mxi];
+ * the other classes carry 0x111 bits 8:7 that the vendor client takes from
+ * its texture manager's state [S: mgrTM_SendTexmode1], stored as RGBA
+ */
+static const struct impact_tex_class class_rgba_big = {
+   0x40858, 0x4, 0x34026, 0x80, true
+};
 static const struct impact_tex_class class_rgb = { 0x40810, 0, 0x34004, 0x70 };
 static const struct impact_tex_class class_l4 = { 0x40400, 0, 0x34000, 0x90 };
 static const struct impact_tex_class class_l8 = { 0x40400, 0x4, 0x34020, 0x90 };
-static const struct impact_tex_class class_l12 = { 0x10400, 0x8, 0x34040, 0x91 };
 static const struct impact_tex_class class_la4 = { 0x40408, 0, 0x34002, 0xa0 };
 static const struct impact_tex_class class_la8 = { 0x40408, 0x4, 0x34022, 0xa0 };
 
 /* Traced internal formats only; ALPHA and INTENSITY formats emit nothing in
  * the vendor client [T] and stay RGBA images (colour white for ALPHA).  L8
  * takes half the RGBA texture memory from 64x64 up, LA8 and RGB8 the RGBA
- * amount [T: t-slot-*]; L4/L12/LA4 as RGBA [I]
+ * amount [T: t-slot-*]; L4/LA4 as RGBA [I]; L12/L16 as L8: their 16-bit
+ * texels need the 16-bit upload (clamp 65535, packing) [T, not done]
  */
 static const struct impact_tex_class *
-tex_class(GLenum base, GLint ifmt)
+tex_class(const struct impact_screen *screen, GLenum base, GLint ifmt)
 {
+   if (screen->tram_big)
+      return &class_rgba_big;
    if (IMPACT_DEBUG & IMPACT_DEBUG_RGBA_TEX)
       return &class_rgba;
    switch (base) {
@@ -96,12 +112,11 @@ tex_class(GLenum base, GLint ifmt)
       switch (ifmt) {
       case GL_LUMINANCE4:
          return &class_l4;
-      case GL_LUMINANCE12:
-      case GL_LUMINANCE16:
-         return &class_l12;
       case 1:
       case GL_LUMINANCE:
       case GL_LUMINANCE8:
+      case GL_LUMINANCE12:
+      case GL_LUMINANCE16:
          return &class_l8;
       }
       break;
@@ -182,8 +197,8 @@ tram_alloc(struct impact_screen *screen, struct impact_texobj *t,
 
    for (;;) {
       memset(&req, 0, sizeof(req));
-      req.size = pages * IMPACT_TRAM_PAGE;
-      req.align = IMPACT_TRAM_PAGE;
+      req.size = pages * tram_unit(screen);
+      req.align = tram_unit(screen);
       if (drmIoctl(screen->sPriv->fd, DRM_IOCTL_IMPACT_TEX_ALLOC, &req) == 0)
          break;
       if (errno != ENOMEM && errno != ENOSPC) {
@@ -209,7 +224,7 @@ tram_alloc(struct impact_screen *screen, struct impact_texobj *t,
    t->offset = req.offset;
    t->npages = pages;
    t->resident = true;
-   if (req.offset / IMPACT_TRAM_PAGE + pages > IMPACT_TRAM_MAX_PAGES ||
+   if (req.offset / tram_unit(screen) + pages > IMPACT_TRAM_MAX_PAGES ||
        !tram_track(tram, t)) {
       fprintf(stderr, "impact: texture memory at %u not addressable\n",
               req.offset);
@@ -219,17 +234,20 @@ tram_alloc(struct impact_screen *screen, struct impact_texobj *t,
    return true;
 }
 
-/* tex_load word 5: 8 KiB units of the level, 1 for small levels with a
- * side of 32 or more [I: fits all 20 traced sizes]; L8 takes half the
- * RGBA units from 64x64 up (t-slot-*: 64² 1, 128² 4) [T]
+/* tex_load word 5: units of the level, 1 for small levels with a side of
+ * 32 or more [I: fits all 20 traced sizes]; L8 takes half the RGBA units
+ * from 64x64 up (t-slot-*: 64² 1, 128² 4) [T].  L8 and 16 KiB units: small
+ * levels from a width of 32 on (8x32 none, 32x8 one) [T, rule I]
  */
 static unsigned
 level_w5(const struct impact_tex_class *cls, unsigned w, unsigned h)
 {
    const unsigned t = w * h;
 
-   if (cls == &class_l8 && t >= 4096)
+   if ((cls == &class_l8 || cls->big) && t >= 4096)
       return t / 4096;
+   if (cls == &class_l8 || cls->big)
+      return w >= 32 ? 1 : 0;
    if (t >= 2048)
       return t / 2048;
    return MAX2(w, h) >= 32 ? 1 : 0;
@@ -293,7 +311,7 @@ assign_slots(struct impact_screen *screen, struct impact_texobj *t,
    if (!tram_alloc(screen, t, layout_slots(t, w, h, nlevels, 0)))
       return false;
    t->nlevels = nlevels;
-   layout_slots(t, w, h, nlevels, t->offset / IMPACT_TRAM_PAGE);
+   layout_slots(t, w, h, nlevels, t->offset / tram_unit(screen));
    return true;
 }
 
@@ -336,7 +354,7 @@ assign_slots_3d(struct impact_screen *screen, struct impact_texobj *t,
    tex3d_words(t->cls, W, H, D, &w);
    if (!tram_alloc(screen, t, w.w5 * MAX2(D / 2, 1)))
       return false;
-   cur = t->offset / IMPACT_TRAM_PAGE;
+   cur = t->offset / tram_unit(screen);
    t->nlevels = 1;
    t->level[0].slot = cur | 0x100;
    t->level[0].w4 = D > 1 ? cur : cur - 1;
@@ -909,7 +927,11 @@ tex3d_hw(struct gl_context *ctx, const struct gl_texture_object *t)
    const struct gl_texture_image *img = t->Image[0][t->Attrib.BaseLevel];
    const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, 0);
 
-   if ((IMPACT_DEBUG & IMPACT_DEBUG_NO_TEX3D) || !img)
+   /* 2 and 4 MiB TRAM: the 3D class words follow the vendor's texture
+    * manager state [T: 0x111 0x40859 / 0x408d9 for RGBA8]: swrast
+    */
+   if ((IMPACT_DEBUG & IMPACT_DEBUG_NO_TEX3D) || !img ||
+       IMPACT_CONTEXT(ctx)->screen->tram_big)
       return false;
    return img->Width >= 2 && img->Depth <= 16 &&
           util_is_power_of_two_nonzero(img->Width) &&
@@ -1195,7 +1217,8 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
    if (tobj->Target == GL_TEXTURE_3D) {
       if (!t->base.dirty && t->resident)
          return true;
-      t->cls = tex_class(img0->_BaseFormat, img0->InternalFormat);
+      t->cls = tex_class(imp->screen, img0->_BaseFormat,
+                         img0->InternalFormat);
       tram_release(imp->screen, t);
       if (!assign_slots_3d(imp->screen, t, img0->Width, img0->Height,
                            img0->Depth) || !upload_3d(imp, t, img0)) {
@@ -1208,7 +1231,8 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
       nlevels = tex_levels(tobj, samp, w, h);
       if (!t->base.dirty && t->resident && t->nlevels == nlevels)
          return true;
-      t->cls = tex_class(img0->_BaseFormat, img0->InternalFormat);
+      t->cls = tex_class(imp->screen, img0->_BaseFormat,
+                         img0->InternalFormat);
       tram_release(imp->screen, t);
       if (!assign_slots(imp->screen, t, w, h, nlevels))
          return false;
@@ -1331,7 +1355,8 @@ impactChooseTextureFormat(struct gl_context *ctx, GLenum target,
    /* L/LA/RGB go up as host bytes through the expand path; rgbatex keeps
     * the RGBA images of the earlier path
     */
-   if (!(IMPACT_DEBUG & IMPACT_DEBUG_RGBA_TEX)) {
+   if (!(IMPACT_DEBUG & IMPACT_DEBUG_RGBA_TEX) &&
+       !IMPACT_CONTEXT(ctx)->screen->tram_big) {
       switch (_mesa_base_tex_format(ctx, internalFormat)) {
       case GL_LUMINANCE:
          return MESA_FORMAT_L_UNORM8;

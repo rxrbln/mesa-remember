@@ -15,6 +15,8 @@
 
 #define IMPACT_MC_VIEWPORT 906
 #define IMPACT_MC_SCISSOR 911
+/* 0x8c04 payload: number of RSS >> 1 [T: 1/1/x and 1/2/x captures] */
+#define IMPACT_MC_RSS 2
 
 static const uint32_t impact_mc_words[1413] = {
    0x00000600, 0x00008c04, 0x00000001, 0x00008204, 0x00000020, 0x80000214,

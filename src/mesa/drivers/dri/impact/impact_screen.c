@@ -321,6 +321,7 @@ impactInitScreen(__DRIscreen *sPriv)
       screen->num_ge = v;
    if (impact_getparam(sPriv->fd, IMPACT_PARAM_NUM_RSS, &v) == 0)
       screen->num_rss = v;
+   screen->mc_words[IMPACT_MC_RSS] = screen->num_rss >> 1;
    if (impact_getparam(sPriv->fd, IMPACT_PARAM_FB_WIDTH, &v) == 0)
       screen->fb_width = v;
    if (impact_getparam(sPriv->fd, IMPACT_PARAM_FB_HEIGHT, &v) == 0)
@@ -329,6 +330,7 @@ impactInitScreen(__DRIscreen *sPriv)
       screen->fb_banks = v;
    if (impact_getparam(sPriv->fd, IMPACT_PARAM_TEX_MEM, &v) == 0)
       screen->tex_mem = v;
+   screen->tram_big = screen->tex_mem >= (2u << 20);
    if (impact_getparam(sPriv->fd, IMPACT_PARAM_MAX_SELECTORS, &v) || !v)
       goto fail;
    screen->max_sel = MIN2(v, 3);

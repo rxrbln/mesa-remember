@@ -50,6 +50,7 @@ struct impact_screen {
    unsigned num_ge, num_rss;
    unsigned fb_width, fb_height, fb_banks;
    uint64_t tex_mem;
+   bool tram_big;		/* 2 MiB TRAM per RSS and more */
    unsigned max_sel;
    bool ge_ucode;
    struct impact_hq hq;		/* symbols of the loaded microcode */
