@@ -208,6 +208,11 @@ bool ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 		for (j = 0; j < 4; j++)
 			if (buffers[k].attachment == names[j])
 				rb = col[j];
+		/* single-buffered windows get the fake front: the same WINDOW object */
+		if (buffers[k].attachment == __DRI_BUFFER_FAKE_FRONT_LEFT)
+			rb = col[0];
+		else if (buffers[k].attachment == __DRI_BUFFER_FAKE_FRONT_RIGHT)
+			rb = col[2];
 		if (!rb)
 			continue;
 		/* another buffer of the window already holds the object */
