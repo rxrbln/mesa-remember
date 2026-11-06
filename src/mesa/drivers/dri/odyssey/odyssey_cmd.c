@@ -50,6 +50,8 @@ bool ody_cmd_init(struct ody_context *octx)
 	octx->max_dw = (octx->screen->max_submit_dw ? octx->screen->max_submit_dw
 						    : ODY_CMD_DEFAULT_MAX) - ODY_CMD_PRIM_SLACK;
 	octx->first_submit = true;
+	octx->edgeflag = -1;
+	octx->edge_override = -1;
 	/* the largest single reservation: one validation (odyssey_state.c) */
 	if (octx->max_dw < ODY_CMD_MIN_DW) {
 		fprintf(stderr, "odyssey: kernel batch limit %u words below %u\n", octx->max_dw,
@@ -182,6 +184,8 @@ void ody_cmd_flush(struct ody_context *octx)
 	octx->cmd_count = 0;
 	octx->nbos = 0;
 	octx->clip_clobbered = false;
+	/* a context restore between batches sets the edge flag of its stream */
+	octx->edgeflag = -1;
 }
 
 /*

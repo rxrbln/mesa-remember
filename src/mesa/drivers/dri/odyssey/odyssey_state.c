@@ -47,8 +47,9 @@ static const uint32_t restart[] = {
 	0x00000f41, 0x00000000, 0x00000000, 0x00000000, ODY_R_ROW, 0x00000000,
 	ODY_R_PIXFMT, 0x00000000, 0x34008000,
 };
+/* the edge-flag word follows from the current flag (ody_serialize_restore) */
 static const uint32_t attr_tail[] = {
-	0xce80c406, 0x00000000, 0xc580cc0d, 0x00000000, 0x00000000, 0x00000000, 0x3000c02e,
+	0xce80c406, 0x00000000, 0xc580cc0d, 0x00000000, 0x00000000, 0x00000000,
 };
 static const uint32_t attr_tail_end[] = {
 	0x278083ff, 0x280080ff, ODY_R_UNIT, 0x00120000, 0x34008000,
@@ -298,8 +299,10 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		}
 	}
 	n->polyofs = ody_polygon_offset_word(ctx, &octx->xf);
-	n->polymode = ctx->Polygon.FrontMode == GL_LINE && ctx->Polygon.BackMode == GL_LINE ?
-		      0x5 : 0xa;
+	/* front and back LINE 5, POINT 0, else FILL 0xa (GE reference 9, T) */
+	n->polymode = ctx->Polygon.FrontMode != ctx->Polygon.BackMode ? 0xa :
+		      ctx->Polygon.FrontMode == GL_LINE ? 0x5 :
+		      ctx->Polygon.FrontMode == GL_POINT ? 0x0 : 0xa;
 	n->widths[0] = (uint32_t)(CLAMP(ctx->Line.Width, ctx->Const.MinLineWidth,
 					ctx->Const.MaxLineWidth) * 128.0f);
 	{
@@ -673,8 +676,9 @@ static void ody_ge_put_leave(struct ody_context *octx, const struct ody_hw *n)
 	for (k = 0; k < 4; k++)
 		w[k] = ody_fui(tc[k]);
 	ody_out_pkt(octx, ODY_TEXCOORD4F, w, 4);
+	octx->edgeflag = octx->ctx.Current.Attrib[VERT_ATTRIB_EDGEFLAG][0] != 0.0f;
 	ody_cmd_space(octx, 1);
-	ody_out(octx, 0x3000c02e);
+	ody_out(octx, ODY_EDGEFLAG(octx->edgeflag));
 }
 
 /*
@@ -1044,6 +1048,8 @@ void ody_serialize_restore(struct ody_context *octx)
 	RST(ODY_PRE_BUFFER, ODY_R_BUFFER, s->buffer[0], s->buffer[1], s->buffer[2], s->buffer[3]);
 	ody_rst_out(octx, sync_after, ARRAY_SIZE(sync_after));
 	ody_rst_out(octx, attr_tail, ARRAY_SIZE(attr_tail));
+	/* libGLcore sends FALSE from a zero context byte here; the real flag (deliberate deviation) */
+	RST(ODY_EDGEFLAG(octx->ctx.Current.Attrib[VERT_ATTRIB_EDGEFLAG][0] != 0.0f));
 	/* another context may have changed stub 0xfa and the overlay area */
 	ody_ge_put_trailer(ody_rst_out, octx, ge, ge->sel33, -1, ge->overlay, true);
 	ody_ge_put_entries(ody_rst_out, octx, ge->entry);

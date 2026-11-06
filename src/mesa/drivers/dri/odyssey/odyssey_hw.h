@@ -151,6 +151,8 @@
 #define ODY_SHININESS_FRONT	0xd080c433
 #define ODY_SHININESS_BACK	0xd080c439
 #define ODY_NORMAL3F		0xc180cc19	/* lit vertex normal (gl-light, T) */
+/* edge flag, no payload: 0x2000c02e | v << 24, v 0x10 FALSE, 0x0f TRUE (GE reference 2, S + T) */
+#define ODY_EDGEFLAG(f)		((f) ? 0x2f00c02eu : 0x3000c02eu)
 
 /* depth values of the clear rectangle and of the eye-linear depth scale (S) */
 #define ODY_DEPTH_SCALE		8589901824.0	/* libGLcore .rodata 0xdaed080 */

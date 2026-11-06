@@ -219,6 +219,12 @@ struct ody_context {
 	GLenum prim;			/* open hardware primitive */
 	GLenum render_prim;		/* tnl primitive being rendered */
 	unsigned tri_flags;
+	/* polygon LINE / POINT on the board: edge-flag words with the vertices */
+	int edgeflag;			/* flag on the board, -1 unknown */
+	bool edge_hw;			/* this draw sends edge-flag words */
+	bool edge_every;		/* per-vertex flags: a word before every vertex (T) */
+	unsigned edge_prim;		/* 0 none, 1 vertex flags, 2 all edges (strips, fans) */
+	int edge_override;		/* flag of the next vertex, -1 its own */
 	unsigned vtx_attrs;		/* software path vertex attributes (odyssey_render.c) */
 	const GLvector4f *tcl_pos, *tcl_col, *tcl_tex, *tcl_nrm;
 

@@ -54,7 +54,33 @@ static inline unsigned ody_vertex_words(struct gl_context *ctx)
 	struct ody_context *octx = ody_context(ctx);
 
 	return (ctx->Texture._EnabledCoordUnits ? 15 : 10) +
-	       (octx->hw_tcl && octx->hw.ge.lit ? 4 : 0);
+	       (octx->hw_tcl && octx->hw.ge.lit ? 4 : 0) + octx->edge_hw;
+}
+
+/* edge-flag word when the board holds another flag; per-vertex flags: every vertex (T) */
+static inline void ody_edge_out(struct ody_context *octx, bool f)
+{
+	if (octx->edge_every || octx->edgeflag != (int)f) {
+		ody_out(octx, ODY_EDGEFLAG(f));
+		octx->edgeflag = f;
+	}
+}
+
+/* the edge flag of the next vertex of an independent triangle, quad or polygon, TRUE in strips and fans */
+static inline void ody_edge_vert(struct gl_context *ctx, GLuint e)
+{
+	struct ody_context *octx = ody_context(ctx);
+	bool f;
+
+	if (!octx->edge_prim)
+		return;
+	if (octx->edge_override >= 0) {
+		f = octx->edge_override;
+		octx->edge_override = -1;
+	} else {
+		f = octx->edge_prim == 2 || TNL_CONTEXT(ctx)->vb.EdgeFlag[e];
+	}
+	ody_edge_out(octx, f);
 }
 
 static inline void ody_out_vertex_n(struct ody_context *octx, const GLfloat *pos,
@@ -154,6 +180,9 @@ static void ody_emit_prim(struct gl_context *ctx, GLenum mode, const GLuint *elt
 	if (count < min)
 		return;
 	v0 = IDX(start);
+	if (octx->edge_hw)
+		octx->edge_prim = mode == GL_TRIANGLES || mode == GL_QUADS || mode == GL_POLYGON ? 1 :
+				  mode >= GL_TRIANGLES ? 2 : 0;
 
 	for (;;) {
 		const unsigned extra = fan && !first ? 1 : 0;
@@ -171,10 +200,18 @@ static void ody_emit_prim(struct gl_context *ctx, GLenum mode, const GLuint *elt
 			split = true;
 		}
 		ody_prim_begin(octx, mode == GL_LINE_LOOP && split ? GL_LINE_STRIP : mode);
-		if (extra)
+		/* a split polygon: the edges to and from the repeated first vertex are interior */
+		if (extra) {
+			if (octx->edge_prim == 1)
+				octx->edge_override = 0;
 			vert(ctx, v0);
-		for (k = pos; k < pos + n; k++)
+		}
+		for (k = pos; k < pos + n; k++) {
+			if (octx->edge_prim == 1 && mode == GL_POLYGON && k == pos + n - 1 &&
+			    pos + n < end)
+				octx->edge_override = 0;
 			vert(ctx, IDX(k));
+		}
 		ody_prim_end(octx);
 		if (pos + n >= end)
 			break;
@@ -189,6 +226,7 @@ static void ody_emit_prim(struct gl_context *ctx, GLenum mode, const GLuint *elt
 		vert(ctx, v0);
 		ody_prim_end(octx);
 	}
+	octx->edge_prim = 0;
 #undef IDX
 }
 
@@ -214,7 +252,8 @@ static void ody_sw_vert(struct gl_context *ctx, GLuint e)
 		col[1] += v[V_SPEC + 1];
 		col[2] += v[V_SPEC + 2];
 	}
-	ody_cmd_space(octx, 15);
+	ody_cmd_space(octx, 16);
+	ody_edge_vert(ctx, e);
 	ody_out_vertex(octx, v + V_POS, col, attrs & ODY_A_TEX ? v + V_TEX : NULL);
 }
 
@@ -465,6 +504,11 @@ static void ody_render_start(struct gl_context *ctx)
 	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
 
 	ody_choose_vertex_format(ctx);
+	/* tnl's clipper keeps no edge flags: clipped unfilled polygons go through the setup */
+	if (octx->edge_hw && VB->ClipOrMask) {
+		octx->edge_hw = false;
+		octx->tri_flags |= ODY_TRI_UNFILLED;
+	}
 	VB->AttribPtr[VERT_ATTRIB_POS] = VB->ClipPtr;
 	if (octx->vtx_attrs & ODY_A_BACK) {
 		VB->AttribPtr[_TNL_ATTRIB_GENERIC0] = VB->BackfaceColorPtr ? VB->BackfaceColorPtr
@@ -540,7 +584,9 @@ static void ody_tcl_vert(struct gl_context *ctx, GLuint e)
 		for (k = 0; k < vtex->size && k < 4; k++)
 			tex[k] = t[k];
 	}
-	ody_cmd_space(octx, 19);
+	ody_cmd_space(octx, 20);
+	/* the edge flag in call order before the attributes (edgeflag-poly, T) */
+	ody_edge_vert(ctx, e);
 	/* lit: the normal after the colour, before the vertex (gl-light l-base, T) */
 	if (octx->tcl_nrm) {
 		const GLfloat *nv = ody_vec(octx->tcl_nrm, e);
@@ -568,7 +614,7 @@ struct ody_sc_vert {
 	GLfloat spec[3];	/* separate specular term */
 	GLfloat bcol[4];	/* two-sided: the back lit colour */
 	GLfloat mcol[4];	/* the vertex colour, unclamped */
-	bool gen, lit;
+	bool gen, lit, ef;
 };
 
 /*
@@ -680,7 +726,7 @@ static void ody_sc_light_vert(struct gl_context *ctx, struct ody_sc_vert *v)
 	v->lit = true;
 }
 
-static void ody_sc_fetch(struct gl_context *ctx, GLuint e, struct ody_sc_vert *v)
+static void ody_sc_fetch(struct gl_context *ctx, GLuint e, bool ef, struct ody_sc_vert *v)
 {
 	struct ody_context *octx = ody_context(ctx);
 	const GLfloat *p = ody_vec(octx->tcl_pos, e), *c = ody_vec(octx->tcl_col, e);
@@ -713,6 +759,7 @@ static void ody_sc_fetch(struct gl_context *ctx, GLuint e, struct ody_sc_vert *v
 	memset(v->bcol, 0, sizeof(v->bcol));
 	v->gen = false;
 	v->lit = false;
+	v->ef = ef;
 }
 
 /* material packet order of the clip path: ambient, specular, diffuse, emission (clip4-lit, T) */
@@ -788,14 +835,22 @@ static void ody_sc_gen(struct ody_context *octx, unsigned face, const GLfloat *c
 	}
 }
 
+/* the vertex's own edge-flag word, one per soft-clip vertex (GE reference 8, T) */
+static void ody_sc_edge(struct ody_context *octx, const struct ody_sc_vert *v)
+{
+	ody_cmd_space(octx, 1);
+	ody_out(octx, ODY_EDGEFLAG(v->ef));
+	octx->edgeflag = v->ef;
+}
+
 /* vertex words; flag: 0 none (already sent), 1 edge-flag word first, 2 after the colour/normal */
 static void ody_sc_out(struct ody_context *octx, const struct ody_sc_vert *v, unsigned flag)
 {
 	unsigned k;
 
-	ody_cmd_space(octx, 1 + 5 + 5 + 5);
 	if (flag == 1)
-		ody_out(octx, 0x3000c02e);
+		ody_sc_edge(octx, v);
+	ody_cmd_space(octx, 5 + 5 + 5);
 	if (octx->tcl_nrm) {
 		/* lit: the normal, the GE lights it (or the emission of a generated vertex) */
 		ody_out(octx, ODY_NORMAL3F);
@@ -806,8 +861,10 @@ static void ody_sc_out(struct ody_context *octx, const struct ody_sc_vert *v, un
 		for (k = 0; k < 4; k++)
 			ody_outf(octx, v->col[k]);
 	}
-	if (flag == 2)
-		ody_out(octx, 0x3000c02e);
+	if (flag == 2) {
+		ody_out(octx, ODY_EDGEFLAG(v->ef));
+		octx->edgeflag = v->ef;
+	}
 	if (octx->tcl_tex) {
 		ody_out(octx, ODY_TEXCOORD4F);
 		for (k = 0; k < 4; k++)
@@ -823,9 +880,12 @@ static float ody_sc_dist(const GLfloat *pl, const GLfloat *p)
 	return pl[0] * p[0] + pl[1] * p[1] + pl[2] * p[2] + pl[3] * p[3];
 }
 
-/* lit: the end points are lit on the host only when a vertex is generated from them */
+/*
+ * lit: the end points are lit on the host only when a vertex is generated
+ * from them; ef: the generated vertex's edge flag
+ */
 static void ody_sc_lerp(struct gl_context *ctx, struct ody_sc_vert *a, struct ody_sc_vert *b,
-			float t, struct ody_sc_vert *o)
+			float t, bool ef, struct ody_sc_vert *o)
 {
 	unsigned k;
 
@@ -848,10 +908,11 @@ static void ody_sc_lerp(struct gl_context *ctx, struct ody_sc_vert *a, struct od
 	}
 	o->gen = true;
 	o->lit = true;
+	o->ef = ef;
 }
 
 static void ody_sc_triangle(struct gl_context *ctx, const GLfloat (*pl)[4], unsigned npl,
-			    GLuint e0, GLuint e1, GLuint e2)
+			    GLuint e0, GLuint e1, GLuint e2, const bool *ef)
 {
 	struct ody_context *octx = ody_context(ctx);
 	struct ody_sc_vert buf[2][ODY_SC_MAXV], *in = buf[0], *out = buf[1], *tmp;
@@ -860,9 +921,9 @@ static void ody_sc_triangle(struct gl_context *ctx, const GLfloat (*pl)[4], unsi
 	unsigned n = 3, m, i, p;
 	bool clipped = false;
 
-	ody_sc_fetch(ctx, e0, &in[0]);
-	ody_sc_fetch(ctx, e1, &in[1]);
-	ody_sc_fetch(ctx, e2, &in[2]);
+	ody_sc_fetch(ctx, e0, ef[0], &in[0]);
+	ody_sc_fetch(ctx, e1, ef[1], &in[1]);
+	ody_sc_fetch(ctx, e2, ef[2], &in[2]);
 	for (p = 0; p < npl && n; p++) {
 		float d[ODY_SC_MAXV];
 		unsigned nin = 0;
@@ -876,15 +937,20 @@ static void ody_sc_triangle(struct gl_context *ctx, const GLfloat (*pl)[4], unsi
 			break;
 		}
 		clipped = true;
+		/*
+		 * edge flags as GL (T): entering, the flag of the edge's start
+		 * vertex; leaving, FALSE for the edge along the plane
+		 */
 		for (i = 0, m = 0; i < n; i++) {
 			const unsigned j = i ? i - 1 : n - 1;
 
 			if (d[i] >= 0.0f) {
 				if (d[j] < 0.0f)
-					ody_sc_lerp(ctx, &in[j], &in[i], d[j] / (d[j] - d[i]), &out[m++]);
+					ody_sc_lerp(ctx, &in[j], &in[i], d[j] / (d[j] - d[i]), in[j].ef,
+						    &out[m++]);
 				out[m++] = in[i];
 			} else if (d[j] >= 0.0f) {
-				ody_sc_lerp(ctx, &in[j], &in[i], d[j] / (d[j] - d[i]), &out[m++]);
+				ody_sc_lerp(ctx, &in[j], &in[i], d[j] / (d[j] - d[i]), false, &out[m++]);
 			}
 		}
 		n = m;
@@ -911,8 +977,7 @@ static void ody_sc_triangle(struct gl_context *ctx, const GLfloat (*pl)[4], unsi
 			ody_ge_setprogram(octx, true);
 		if (lit && in[i].gen) {
 			/* generated: edge flag, the lit colours as emission (front, then back) */
-			ody_cmd_space(octx, 1);
-			ody_out(octx, 0x3000c02e);
+			ody_sc_edge(octx, &in[i]);
 			ody_sc_gen(octx, 0, in[i].col, sep ? in[i].spec : NULL);
 			if (octx->hw.ge.twoside)
 				ody_sc_gen(octx, 1, in[i].bcol, NULL);
@@ -929,6 +994,21 @@ static void ody_sc_triangle(struct gl_context *ctx, const GLfloat (*pl)[4], unsi
 	ody_prim_end(octx);
 }
 
+/* a vertex's edge flag: the unfilled-mode array, else the attribute */
+static bool ody_vb_edgeflag(struct gl_context *ctx, GLuint e)
+{
+	const struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+
+	if (VB->EdgeFlag)
+		return VB->EdgeFlag[e];
+	return ody_vec(VB->AttribPtr[_TNL_ATTRIB_EDGEFLAG], e)[0] != 0.0f;
+}
+
+/*
+ * Primitives split into triangles with GL's edges: the vertex flags in
+ * independent triangles, quads and polygons, FALSE on the split edges,
+ * TRUE in strips and fans (I: only triangles traced)
+ */
 static void ody_sclip_run(struct gl_context *ctx)
 {
 	struct ody_context *octx = ody_context(ctx);
@@ -955,34 +1035,66 @@ static void ody_sclip_run(struct gl_context *ctx)
 	for (i = 0; i < VB->PrimitiveCount; i++) {
 		const struct _mesa_prim *prim = &VB->Primitive[i];
 		const GLuint s = prim->start, c = prim->count;
+		const GLfloat (*cpl)[4] = (const GLfloat (*)[4])pl;
+		bool f[3];
 		GLuint k;
 #define E(x) (el ? el[s + (x)] : s + (x))
+#define F(x) ody_vb_edgeflag(ctx, E(x))
 
 		switch (prim->mode) {
 		case GL_TRIANGLES:
-			for (k = 0; k + 2 < c; k += 3)
-				ody_sc_triangle(ctx, (const GLfloat (*)[4])pl, npl, E(k), E(k + 1), E(k + 2));
+			for (k = 0; k + 2 < c; k += 3) {
+				f[0] = F(k);
+				f[1] = F(k + 1);
+				f[2] = F(k + 2);
+				ody_sc_triangle(ctx, cpl, npl, E(k), E(k + 1), E(k + 2), f);
+			}
 			break;
 		case GL_TRIANGLE_STRIP:
-		case GL_QUAD_STRIP:
+			f[0] = f[1] = f[2] = true;
 			for (k = 0; k + 2 < c; k++)
-				ody_sc_triangle(ctx, (const GLfloat (*)[4])pl, npl,
-						E(k + (k & 1)), E(k + 1 - (k & 1)), E(k + 2));
+				ody_sc_triangle(ctx, cpl, npl, E(k + (k & 1)), E(k + 1 - (k & 1)), E(k + 2),
+						f);
+			break;
+		case GL_QUAD_STRIP:
+			/* the diagonal is interior */
+			for (k = 0; k + 2 < c; k++) {
+				f[0] = !(k & 1);
+				f[1] = k & 1;
+				f[2] = true;
+				ody_sc_triangle(ctx, cpl, npl, E(k + (k & 1)), E(k + 1 - (k & 1)), E(k + 2),
+						f);
+			}
 			break;
 		case GL_TRIANGLE_FAN:
-		case GL_POLYGON:
+			f[0] = f[1] = f[2] = true;
 			for (k = 1; k + 1 < c; k++)
-				ody_sc_triangle(ctx, (const GLfloat (*)[4])pl, npl, E(0), E(k), E(k + 1));
+				ody_sc_triangle(ctx, cpl, npl, E(0), E(k), E(k + 1), f);
+			break;
+		case GL_POLYGON:
+			for (k = 1; k + 1 < c; k++) {
+				f[0] = k == 1 && F(0);
+				f[1] = F(k);
+				f[2] = k + 2 == c && F(k + 1);
+				ody_sc_triangle(ctx, cpl, npl, E(0), E(k), E(k + 1), f);
+			}
 			break;
 		case GL_QUADS:
 			for (k = 0; k + 3 < c; k += 4) {
-				ody_sc_triangle(ctx, (const GLfloat (*)[4])pl, npl, E(k), E(k + 1), E(k + 2));
-				ody_sc_triangle(ctx, (const GLfloat (*)[4])pl, npl, E(k), E(k + 2), E(k + 3));
+				f[0] = F(k);
+				f[1] = F(k + 1);
+				f[2] = false;
+				ody_sc_triangle(ctx, cpl, npl, E(k), E(k + 1), E(k + 2), f);
+				f[0] = false;
+				f[1] = F(k + 2);
+				f[2] = F(k + 3);
+				ody_sc_triangle(ctx, cpl, npl, E(k), E(k + 2), E(k + 3), f);
 			}
 			break;
 		default:
 			break;
 		}
+#undef F
 #undef E
 	}
 }
@@ -1064,22 +1176,16 @@ const struct tnl_pipeline_stage *ody_pipeline[] = {
 /* ---- setup ---- */
 
 /*
- * The board's polygon line mode (0x10415 5) draws every edge without
- * offset: hidden edges and line offset need the software triangle setup.
+ * Polygon LINE / POINT for front and back run on the board (0x10415 5 / 0,
+ * GE reference 9) with the edge-flag words; separate modes and line /
+ * point offset (not traced) need the software triangle setup
  */
-static bool ody_lines_need_setup(struct gl_context *ctx)
+static bool ody_poly_needs_setup(struct gl_context *ctx)
 {
-	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
-	GLuint i;
+	const GLenum fm = ctx->Polygon.FrontMode;
 
-	if (ctx->Polygon.FrontMode != GL_LINE || ctx->Polygon.BackMode != GL_LINE)
-		return false;
-	if (ctx->Polygon.OffsetLine)
-		return true;
-	for (i = 0; VB->EdgeFlag && i < VB->Count; i++)
-		if (!VB->EdgeFlag[i])
-			return true;
-	return false;
+	return fm != ctx->Polygon.BackMode || (fm == GL_LINE && ctx->Polygon.OffsetLine) ||
+	       (fm == GL_POINT && ctx->Polygon.OffsetPoint);
 }
 
 static void ody_run_pipeline(struct gl_context *ctx)
@@ -1118,12 +1224,17 @@ static void ody_run_pipeline(struct gl_context *ctx)
 		ody_validate(ctx);
 	}
 	octx->tri_flags = 0;
+	octx->edge_hw = false;
 	if (!octx->fallback) {
+		const GLvector4f *ef = VB->AttribPtr[_TNL_ATTRIB_EDGEFLAG];
+
 		if (ctx->Light.Enabled && ctx->Light.Model.TwoSide)
 			octx->tri_flags |= ODY_TRI_TWOSIDE;
-		if (ctx->Polygon.FrontMode != ctx->Polygon.BackMode ||
-		    ctx->Polygon.FrontMode == GL_POINT || ody_lines_need_setup(ctx))
+		if (ody_poly_needs_setup(ctx))
 			octx->tri_flags |= ODY_TRI_UNFILLED;
+		else
+			octx->edge_hw = VB->EdgeFlag != NULL;
+		octx->edge_every = ef && ef->stride;
 		if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
 			octx->tri_flags |= ODY_TRI_CULL_ALL;
 	}

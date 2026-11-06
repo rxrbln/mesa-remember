@@ -1045,10 +1045,10 @@ static void ody_bitmap(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsi
 		_mesa_update_state(ctx);
 	ody_update_fallbacks(ctx);
 	t = octx->target;
-	/* polygon line mode would outline the rectangles */
+	/* polygon line / point mode would outline the rectangles */
 	if (!t || !ody_rb_window(t) || octx->fallback || octx->screen->main_depth != 32 ||
 	    ctx->Texture._EnabledCoordUnits || ctx->Fog.Enabled || !ctx->Current.RasterPosValid ||
-	    (ctx->Polygon.FrontMode == GL_LINE && ctx->Polygon.BackMode == GL_LINE)) {
+	    (ctx->Polygon.FrontMode == ctx->Polygon.BackMode && ctx->Polygon.FrontMode != GL_FILL)) {
 		_swrast_Bitmap(ctx, x, y, w, h, unpack, bitmap);
 		return;
 	}
