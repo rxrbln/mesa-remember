@@ -613,12 +613,8 @@ static bool ody_acc_setup(struct gl_context *ctx, struct ody_acc *a)
 	front = fb->Attachment[BUFFER_FRONT_LEFT].Renderbuffer ?
 		ody_renderbuffer(fb->Attachment[BUFFER_FRONT_LEFT].Renderbuffer) : NULL;
 	/* traced for double-buffered windows of the 32 byte layer */
-	/* the right eye's 0x2031 bit is not traced: software accumulation there */
 	if (!front || !ody_rb_window(front) || !front->double_buffered || os->main_depth != 32 ||
-	    (octx->fallback & ODY_FALLBACK_NO_BOARD) ||
-	    (!ODY_COPY_RIGHT_OK && ((octx->draw_buffers & ODY_BUF_RIGHT) ||
-				    (fb->_ColorReadBuffer &&
-				     (ody_renderbuffer(fb->_ColorReadBuffer)->logical & ODY_BUF_RIGHT)))))
+	    (octx->fallback & ODY_FALLBACK_NO_BOARD))
 		return false;
 	memset(a, 0, sizeof(*a));
 	a->octx = octx;
@@ -649,9 +645,14 @@ static bool ody_acc_setup(struct gl_context *ctx, struct ody_acc *a)
 	a->x1 = fb->_Xmax;
 	a->y0 = (int)fb->Height - fb->_Ymax;
 	a->y1 = (int)fb->Height - fb->_Ymin;
+	/*
+	 * stereo (3D 12): LOAD reads front/back under the current select, the
+	 * write-back of RETURN under the draw buffer's eyes; the accumulation
+	 * buffer is not per eye.  The select stays the draw buffer's here.
+	 */
 	a->read_front = fb->_ColorReadBuffer &&
-			ody_renderbuffer(fb->_ColorReadBuffer)->logical == ODYSSEY_BUF_FRONT_LEFT;
-	a->draw_front = octx->draw_buffers == ODYSSEY_BUF_FRONT_LEFT;
+			(ody_renderbuffer(fb->_ColorReadBuffer)->logical & ODY_BUF_FRONT);
+	a->draw_front = (octx->draw_buffers & ODY_BUF_FRONT) && !(octx->draw_buffers & ODY_BUF_BACK);
 
 	ody_sync_framebuffer(octx, fb, true);
 	ody_prim_end(octx);

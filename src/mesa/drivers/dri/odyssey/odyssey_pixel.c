@@ -788,6 +788,7 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	const GLint x0 = x, y0 = y;
 	const GLsizei w0 = w, h0 = h;
 	uint32_t fmt, pitch, flags;
+	unsigned e;
 	int ox, oy, k;
 
 	ody_mark(octx, "drawpixels %dx%d 0x%x 0x%x", w, h, format, type);
@@ -807,11 +808,6 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 		return;
 	}
 	t = octx->target;
-	/* both eyes would need two transfers, a refused right one leaves a half-drawn image */
-	if ((octx->draw_buffers & ODY_BUF_RIGHT) && (octx->draw_buffers & ~ODY_BUF_RIGHT)) {
-		_swrast_DrawPixels(ctx, x, y, w, h, format, type, unpack, pixels);
-		return;
-	}
 	if (!octx->draw_buffers ||
 	    !_mesa_clip_drawpixels(ctx, &x, &y, &w, &h, &clip))
 		return;
@@ -819,8 +815,7 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	if (!src)
 		return;
 	flags = ODYSSEY_XFER_FLAG_WAIT |
-		(octx->draw_buffers & ODY_BUF_FRONT ? ODYSSEY_XFER_FLAG_FRONT : 0) |
-		(octx->draw_buffers & ODY_BUF_RIGHT ? ODYSSEY_XFER_FLAG_RIGHT : 0);
+		(octx->draw_buffers & ODY_BUF_FRONT ? ODYSSEY_XFER_FLAG_FRONT : 0);
 	stage = ody_draw_pixels_stage(ctx, w, h, format, type, &clip, src, &fmt, &pitch, &flags);
 	_mesa_unmap_pbo_source(ctx, &clip);
 	if (!stage) {
@@ -836,8 +831,16 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	ody_emit_pixel_end(octx, false);
 	ody_window_origin(octx, t, &ox, &oy);
 	ody_cmd_finish(octx);
-	k = ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, fmt, t->bo->handle, stage, 0, pitch,
-		     x + ox, t->base.Base.Height - y - h + oy, w, h, flags, NULL);
+	/*
+	 * the eye by the kernel's XFER_FLAG_RIGHT select; two-eye buffers are
+	 * one DMA with select 3 / c in libGLcore, here one per eye
+	 */
+	k = 0;
+	for (e = 1; !k && e <= 2; e++)
+		if (ody_eyes(octx->draw_buffers) & e)
+			k = ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, fmt, t->bo->handle,
+				     stage, 0, pitch, x + ox, t->base.Base.Height - y - h + oy, w,
+				     h, flags | (e == 2 ? ODYSSEY_XFER_FLAG_RIGHT : 0), NULL);
 	ody_target_drawn(octx);
 	/* descriptors the kernel has no trace for: the software path */
 	if (k == -EINVAL)
@@ -889,9 +892,13 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	t = octx->target;
 	r = rfb && _mesa_is_winsys_fbo(rfb) && rfb->_ColorReadBuffer ?
 	    ody_renderbuffer(rfb->_ColorReadBuffer) : NULL;
+	/*
+	 * stereo: the select names the destination eyes; the source eye
+	 * following it is I (coverage 9.7 item 11): other eyes on the host
+	 */
 	if (type != GL_COLOR || !ody_pixel_rect_ok(ctx) || !ody_rb_window(r) ||
 	    r->bo->pitch16 > 0xff || t->bo->pitch16 > 0xff ||
-	    (!ODY_COPY_RIGHT_OK && ((r->logical | octx->draw_buffers) & ODY_BUF_RIGHT))) {
+	    (octx->draw_buffers && ody_eyes(r->logical) != ody_eyes(octx->draw_buffers))) {
 		_swrast_CopyPixels(ctx, srcx, srcy, w, h, dstx, dsty, type);
 		return;
 	}
@@ -926,10 +933,10 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	}
 	spitch = r->bo->pitch16;
 	dpitch = t->bo->pitch16;
-	w2 = (octx->draw_buffers & ODYSSEY_BUF_FRONT_LEFT ? ODY_COPY_FRONT : 0) | dpitch << 16 |
+	w2 = (octx->draw_buffers & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0) | dpitch << 16 |
 	     ODY_COPY_PITCH_RGBA | spitch;
 	w4 = (r->double_buffered ? ODY_COPY_SRC_FMT : ODY_COPY_SRC_FMT_SINGLE) |
-	     (r->logical & ODYSSEY_BUF_FRONT_LEFT ? ODY_COPY_FRONT : 0);
+	     (r->logical & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0);
 	w7 = (t->double_buffered ? ODY_COPY_DST_FMT : ODY_COPY_DST_FMT_SINGLE) |
 	     (rtl ? ODY_COPY_RTL : 0) | (btt ? ODY_COPY_BTT : 0);
 	sc[0] = ody_scissor_word(MAX2(dx, dfb->_Xmin + ox), dx + w - 1);

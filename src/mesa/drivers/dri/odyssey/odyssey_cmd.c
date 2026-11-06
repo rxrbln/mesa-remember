@@ -429,21 +429,37 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 	}
 
 	if (hw) {
+		GLbitfield todo = hw & BUFFER_BITS_COLOR;
 		bool first = true;
 
 		ody_sync_framebuffer(octx, fb, false);
 		for (i = 0; i < BUFFER_COUNT; i++) {
 			struct ody_renderbuffer *rb;
+			uint32_t sel;
+			unsigned j;
 
-			if (!(hw & BUFFER_BITS_COLOR & (1u << i)))
+			if (!(todo & (1u << i)))
 				continue;
 			rb = ody_renderbuffer(fb->Attachment[i].Renderbuffer);
-			ody_rb_sync_board(octx, rb);
-			ody_cmd_select(octx, octx->draw_handle, octx->read_handle,
-				       ody_rb_window(t) ? rb->logical : octx->draw_buffers);
+			sel = ody_rb_window(t) ? rb->logical : octx->draw_buffers;
+			/* stereo windows: both eyes of the front or the back in one pass (3D 12) */
+			for (j = i; j < BUFFER_COUNT; j++) {
+				struct ody_renderbuffer *o;
+
+				if (!(todo & (1u << j)))
+					continue;
+				o = ody_renderbuffer(fb->Attachment[j].Renderbuffer);
+				if (j != i && (!ody_rb_window(t) ||
+					       !(o->logical & ODY_BUF_FRONT) != !(rb->logical & ODY_BUF_FRONT)))
+					continue;
+				sel |= ody_rb_window(t) ? o->logical : 0;
+				ody_rb_sync_board(octx, o);
+				o->board_dirty = true;
+				ody_rb_invalidate_host(o);
+				todo &= ~(1u << j);
+			}
+			ody_cmd_select(octx, octx->draw_handle, octx->read_handle, sel);
 			ody_clear_pass(ctx, cmask | (first ? dsmask : 0));
-			rb->board_dirty = true;
-			ody_rb_invalidate_host(rb);
 			first = false;
 		}
 		/* depth/stencil without colour */

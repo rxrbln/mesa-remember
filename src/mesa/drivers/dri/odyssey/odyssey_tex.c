@@ -1060,7 +1060,6 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 
 	/* a sub-rectangle of a stale host image would be merged into it: board only */
 	if (!ody_rb_window(r) || r->bo->pitch16 > 0xff || ctx->_ImageTransferState || i < 0 ||
-	    (!ODY_COPY_RIGHT_OK && (r->logical & ODY_BUF_RIGHT)) ||
 	    (t->dirty & (1u << i)) || _mesa_get_format_base_format(rb->Format) != GL_RGBA ||
 	    z < 0 || (unsigned)z >= img->Depth)
 		return false;
@@ -1071,14 +1070,15 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 		return false;
 
 	ody_rb_sync_board(octx, r);
-	ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
+	/* the source eye by the select (I, coverage 9.7 item 11): the read buffer's */
+	ody_cmd_select(octx, octx->draw_handle, octx->read_handle, r->logical);
 	ody_window_origin(octx, r, &rox, &roy);
 	cols = ody_tex_cols(lw);
 	addr = t->bo->board_base + t->off[i] +
 	       z * ody_level_units(lw, lh, 1, ody_storages[t->storage].cpp);
 	w2 = ODY_COPY_TEX | cols << 16 | r->bo->pitch16;
 	w4 = (r->double_buffered ? ODY_COPY_SRC_FMT : ODY_COPY_SRC_FMT_SINGLE) |
-	     (r->logical & ODYSSEY_BUF_FRONT_LEFT ? ODY_COPY_FRONT : 0);
+	     (r->logical & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0);
 	w7 = ODY_COPY_TEX_DST | (rtl ? ODY_COPY_RTL : 0);
 	sc[0] = ody_scissor_word(x, x + w - 1);
 	sc[1] = ody_scissor_word(y, y + h - 1);

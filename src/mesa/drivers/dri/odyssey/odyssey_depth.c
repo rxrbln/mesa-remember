@@ -83,7 +83,8 @@ static uint32_t ody_ds_flags(const struct ody_context *octx, const struct ody_re
 	return ODYSSEY_XFER_FLAG_WAIT |
 	       (!orb->double_buffered ||
 		((octx->draw_buffers & ODY_BUF_FRONT) && !(octx->draw_buffers & ODY_BUF_BACK)) ?
-		ODYSSEY_XFER_FLAG_FRONT : 0);
+		ODYSSEY_XFER_FLAG_FRONT : 0) |
+	       (ody_eyes(octx->draw_buffers) == 2 ? ODYSSEY_XFER_FLAG_RIGHT : 0);
 }
 
 static bool ody_zkey_equal(const struct ody_xform *a, const struct ody_xform *b)

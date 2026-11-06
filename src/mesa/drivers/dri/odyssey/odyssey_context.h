@@ -52,8 +52,13 @@ struct ody_screen {
 #define ODY_BUF_RIGHT		(ODYSSEY_BUF_FRONT_RIGHT | ODYSSEY_BUF_BACK_RIGHT)
 #define ODY_BUF_FRONT		(ODYSSEY_BUF_FRONT_LEFT | ODYSSEY_BUF_FRONT_RIGHT)
 #define ODY_BUF_BACK		(ODYSSEY_BUF_BACK_LEFT | ODYSSEY_BUF_BACK_RIGHT)
-/* the 0x2031 right-eye bit is not traced yet: right-eye copies take the host path */
-#define ODY_COPY_RIGHT_OK	0
+
+/* eyes of a buffer mask: 1 left, 2 right (the 0x10424 select picks them, 3D 12) */
+static inline unsigned ody_eyes(uint32_t m)
+{
+	return (m & (ODYSSEY_BUF_FRONT_LEFT | ODYSSEY_BUF_BACK_LEFT) ? 1 : 0) |
+	       (m & ODY_BUF_RIGHT ? 2 : 0);
+}
 
 /* geometry engine state: inputs of the transform model and its blocks */
 struct ody_xform {
