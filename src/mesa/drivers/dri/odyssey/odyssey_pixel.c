@@ -1146,6 +1146,8 @@ void ody_rb_detach(struct ody_context *octx, struct ody_renderbuffer *orb)
 
 static void ody_rb_release_board(struct gl_context *ctx, struct ody_renderbuffer *orb)
 {
+	ody_bo_reference(&orb->accum_sa, NULL);
+	ody_bo_reference(&orb->accum_sb, NULL);
 	/* the current batch names the object by handle */
 	if (orb->bo && ctx) {
 		ody_rb_detach(ody_context(ctx), orb);

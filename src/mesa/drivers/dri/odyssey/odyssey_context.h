@@ -42,6 +42,8 @@ struct ody_screen {
 	int fd;
 	uint64_t board, board_mem, tex_mem, max_submit_dw;
 	uint32_t main_depth;		/* DRM_ODYSSEY_SCREEN depth: 32, 16, 8, 0 unknown */
+	/* ConfigFb extras: E3, E4 hold 24-bit accumulation (texture reference 5) */
+	uint32_t extra_code, extra_base[ODYSSEY_SCREEN_EXTRAS], extra_pitch16[ODYSSEY_SCREEN_EXTRAS];
 	bool ucode;
 	driOptionCache optionCache;
 };
@@ -78,6 +80,8 @@ struct ody_renderbuffer {
 	bool board_valid;		/* render to texture: a full clear initialised the board copy */
 	bool soft;			/* moved to swrast storage for good */
 	bool noxfer;			/* the kernel refused its transfers: host storage only */
+	struct ody_bo *accum_sa, *accum_sb;	/* window: accumulation scratch, 8 bytes per pixel */
+	unsigned accum_w, accum_h;
 	GLbitfield map_mode;
 	/* depth/stencil: host values as fetched, and the transform they were converted with */
 	void *orig;
@@ -364,6 +368,10 @@ uint32_t ody_pixel_enables(uint32_t e);
 #define ODY_PIX_STATE_DW	160	/* words of the pixel path state and its end */
 #define ODY_VALIDATE_DW		4096	/* words of one state validation (overlay download included) */
 #define ODY_CMD_MIN_DW		(2 * ODY_VALIDATE_DW)
+
+/* odyssey_accum.c */
+void ody_init_accum_funcs(struct dd_function_table *functions);
+bool ody_accum_clear(struct gl_context *ctx);
 
 /* odyssey_depth.c */
 struct ody_renderbuffer *ody_create_ds_renderbuffer(enum ody_rb_kind kind);

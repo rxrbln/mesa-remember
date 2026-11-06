@@ -135,7 +135,33 @@ static const __DRIextension *ody_screen_extensions[] = {
  * layout); depth 24 / stencil 8 as the board's 0x1041f stencil word has
  * 8 bit fields (T).  Colour index visuals (3D 12d) are not offered.
  */
-static const __DRIconfig **ody_fill_in_modes(void)
+/*
+ * 24-bit accumulation visuals: the double-buffered accumulation configs
+ * again with 24 bits, the board path of texture reference 5 (libGLcore
+ * picks it by the visual's 24 accumulation bits); only with the ConfigFb
+ * extras E3 and E4.
+ */
+static __DRIconfig **ody_accum24_configs(__DRIconfig **c)
+{
+	unsigned i, n = 0;
+
+	if (!c)
+		return NULL;
+	for (i = 0; c[i]; i++) {
+		struct gl_config *m = &c[i]->modes;
+
+		if (!m->accumRedBits || !m->doubleBufferMode) {
+			free(c[i]);
+			continue;
+		}
+		m->accumRedBits = m->accumGreenBits = m->accumBlueBits = m->accumAlphaBits = 24;
+		c[n++] = c[i];
+	}
+	c[n] = NULL;
+	return c;
+}
+
+static const __DRIconfig **ody_fill_in_modes(const struct ody_screen *os)
 {
 	static const mesa_format formats[] = {
 		MESA_FORMAT_R8G8B8X8_UNORM, MESA_FORMAT_R8G8B8A8_UNORM,
@@ -153,6 +179,11 @@ static const __DRIconfig **ody_fill_in_modes(void)
 			driCreateConfigs(formats[i], depth_bits, stencil_bits, ARRAY_SIZE(depth_bits),
 					 back_buffer_modes, ARRAY_SIZE(back_buffer_modes),
 					 msaa_samples, ARRAY_SIZE(msaa_samples), GL_TRUE, GL_FALSE));
+	for (i = 0; os->extra_code >= 1 && i < ARRAY_SIZE(formats); i++)
+		configs = driConcatConfigs(configs, ody_accum24_configs(
+			driCreateConfigs(formats[i], depth_bits, stencil_bits, ARRAY_SIZE(depth_bits),
+					 back_buffer_modes, ARRAY_SIZE(back_buffer_modes),
+					 msaa_samples, ARRAY_SIZE(msaa_samples), GL_TRUE, GL_FALSE)));
 	if (!configs)
 		fprintf(stderr, "odyssey: error creating FBConfig\n");
 	return (const __DRIconfig **)configs;
@@ -192,8 +223,15 @@ static const __DRIconfig **ody_init_screen(__DRIscreen *driScreen)
 		struct drm_odyssey_screen sc = { 0 };
 
 		/* the main layer's ConfigFb depth picks the window buffer words */
-		if (!drmIoctl(os->fd, DRM_IOCTL_ODYSSEY_SCREEN, &sc))
+		if (!drmIoctl(os->fd, DRM_IOCTL_ODYSSEY_SCREEN, &sc)) {
 			os->main_depth = sc.depth;
+			os->extra_code = sc.extra_code;
+			memcpy(os->extra_base, sc.extra_base, sizeof(os->extra_base));
+			memcpy(os->extra_pitch16, sc.extra_pitch16, sizeof(os->extra_pitch16));
+			/* E3 and E4 must be there for the 24-bit accumulation */
+			if (!os->extra_base[0] || !os->extra_base[1])
+				os->extra_code = 0;
+		}
 		if (os->main_depth != 32 && os->main_depth != 16)
 			fprintf(stderr, "odyssey: display set depth %u: GL windows in software\n",
 				os->main_depth);
@@ -204,7 +242,7 @@ static const __DRIconfig **ody_init_screen(__DRIscreen *driScreen)
 	driScreen->driverPrivate = os;
 	driScreen->extensions = ody_screen_extensions;
 	driScreen->max_gl_compat_version = 13;
-	return ody_fill_in_modes();
+	return ody_fill_in_modes(os);
 }
 
 static void ody_destroy_screen(__DRIscreen *driScreen)

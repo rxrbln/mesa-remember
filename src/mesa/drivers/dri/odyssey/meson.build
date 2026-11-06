@@ -4,6 +4,7 @@
 # SGI VPro (Odyssey) classic DRI driver (drm/odyssey, DRI2).
 
 files_odyssey = files(
+  'odyssey_accum.c',
   'odyssey_bo.c',
   'odyssey_bo.h',
   'odyssey_cmd.c',

@@ -350,6 +350,7 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	ody_init_state_funcs(&functions);
 	ody_init_texture_funcs(&functions);
 	ody_init_pixel_funcs(&functions);
+	ody_init_accum_funcs(&functions);
 
 	ctx = &octx->ctx;
 	if (!_mesa_initialize_context(ctx, api, visual,

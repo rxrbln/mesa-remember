@@ -412,6 +412,9 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 			dsmask |= (ctx->Stencil.WriteMask[0] & 0xff) << 12;
 		}
 	}
+	/* 24-bit accumulation on the board (odyssey_accum.c) */
+	if ((mask & BUFFER_BIT_ACCUM) && ody_accum_clear(ctx))
+		mask &= ~BUFFER_BIT_ACCUM;
 	/* other colour buffers and the host-only depth/stencil */
 	soft = mask & ~hw;
 	if (octx->soft_depth_used) {
