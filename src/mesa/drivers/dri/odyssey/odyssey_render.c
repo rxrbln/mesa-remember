@@ -1175,19 +1175,6 @@ const struct tnl_pipeline_stage *ody_pipeline[] = {
 
 /* ---- setup ---- */
 
-/*
- * Polygon LINE / POINT for front and back run on the board (0x10415 5 / 0,
- * GE reference 9) with the edge-flag words; separate modes and line /
- * point offset (not traced) need the software triangle setup
- */
-static bool ody_poly_needs_setup(struct gl_context *ctx)
-{
-	const GLenum fm = ctx->Polygon.FrontMode;
-
-	return fm != ctx->Polygon.BackMode || (fm == GL_LINE && ctx->Polygon.OffsetLine) ||
-	       (fm == GL_POINT && ctx->Polygon.OffsetPoint);
-}
-
 static void ody_run_pipeline(struct gl_context *ctx)
 {
 	struct ody_context *octx = ody_context(ctx);
@@ -1230,10 +1217,8 @@ static void ody_run_pipeline(struct gl_context *ctx)
 
 		if (ctx->Light.Enabled && ctx->Light.Model.TwoSide)
 			octx->tri_flags |= ODY_TRI_TWOSIDE;
-		if (ody_poly_needs_setup(ctx))
-			octx->tri_flags |= ODY_TRI_UNFILLED;
-		else
-			octx->edge_hw = VB->EdgeFlag != NULL;
+		/* unfilled modes per face and their offsets on the board with edge-flag words (T) */
+		octx->edge_hw = VB->EdgeFlag != NULL;
 		octx->edge_every = ef && ef->stride;
 		if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
 			octx->tri_flags |= ODY_TRI_CULL_ALL;

@@ -188,6 +188,11 @@ static void ody_identity_words(uint32_t w[16])
 }
 
 /* the register words of the GL state; false when it cannot run on the board */
+static unsigned ody_polymode_code(GLenum mode)
+{
+	return mode == GL_POINT ? 0 : mode == GL_LINE ? 1 : 2;
+}
+
 static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 {
 	struct ody_context *octx = ody_context(ctx);
@@ -219,8 +224,13 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		e |= 1u << 3;
 	if (ctx->Polygon.StippleFlag)
 		e |= 1u << 4;
+	/* polygon offset fill / line / point (GE reference 9, T) */
 	if (ctx->Polygon.OffsetFill)
 		e |= 1u << 7;
+	if (ctx->Polygon.OffsetLine)
+		e |= 1u << 6;
+	if (ctx->Polygon.OffsetPoint)
+		e |= 1u << 5;
 	if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode != GL_FRONT_AND_BACK)
 		e |= 1u << 8;
 	if (ctx->Light.ShadeModel == GL_FLAT)
@@ -299,10 +309,18 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		}
 	}
 	n->polyofs = ody_polygon_offset_word(ctx, &octx->xf);
-	/* front and back LINE 5, POINT 0, else FILL 0xa (GE reference 9, T) */
-	n->polymode = ctx->Polygon.FrontMode != ctx->Polygon.BackMode ? 0xa :
-		      ctx->Polygon.FrontMode == GL_LINE ? 0x5 :
-		      ctx->Polygon.FrontMode == GL_POINT ? 0x0 : 0xa;
+	/*
+	 * front << 2 | back, POINT 0, LINE 1, FILL 2 (GE reference 9, all 9
+	 * pairs T); the board splits per face.  Front culling flips the
+	 * winding (bit 23), so the faces swap (I)
+	 */
+	{
+		const unsigned f = ody_polymode_code(ctx->Polygon.FrontMode);
+		const unsigned b = ody_polymode_code(ctx->Polygon.BackMode);
+
+		n->polymode = ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT ?
+			      b << 2 | f : f << 2 | b;
+	}
 	n->widths[0] = (uint32_t)(CLAMP(ctx->Line.Width, ctx->Const.MinLineWidth,
 					ctx->Const.MaxLineWidth) * 128.0f);
 	{

@@ -1124,17 +1124,13 @@ uint32_t ody_ge_normal_scale(struct gl_context *ctx)
 
 bool ody_tcl_capable(struct gl_context *ctx)
 {
-	const GLenum fm = ctx->Polygon.FrontMode;
-
 	/*
-	 * polygon LINE / POINT for front and back change no GE or vertex word,
-	 * only 0x10415 (edgeflag-*-line/-point, T); separate modes and line /
-	 * point offset are not traced.  Point attenuation is refused by
-	 * libGLcore (point-atten: INVALID_OPERATION)
+	 * polygon modes per face and offsets in every mode change no GE or
+	 * vertex word, only 0x10415 / 0x10404 (polymode-*, polyoffset-*, T).
+	 * Point attenuation is refused by libGLcore (point-atten:
+	 * INVALID_OPERATION)
 	 */
 	if (ctx->RenderMode != GL_RENDER || ctx->VertexProgram.Enabled ||
-	    fm != ctx->Polygon.BackMode || (fm == GL_LINE && ctx->Polygon.OffsetLine) ||
-	    (fm == GL_POINT && ctx->Polygon.OffsetPoint) ||
 	    ctx->Fog.FogCoordinateSource != GL_FRAGMENT_DEPTH_EXT ||
 	    ctx->Point._Attenuated || ody_context(ctx)->vtx_materials)
 		return false;
