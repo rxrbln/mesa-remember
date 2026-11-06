@@ -676,9 +676,6 @@ static bool ody_ge_light_program(struct gl_context *ctx, bool textured, struct o
 	const unsigned *n = &L.n;
 
 	ody_ge_light_setup(ctx, &L);
-	/* local viewer with directional and positional lights mixed: not traced */
-	if (lv && L.ndir && (L.npos || L.nposg))
-		return false;
 
 	if (sep) {
 		const GLfloat *sp = ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_SPECULAR];
@@ -796,38 +793,52 @@ static bool ody_ge_texgen(struct gl_context *ctx, struct ody_ge *ge)
 	const GLbitfield en = u->TexGenEnabled;
 	unsigned c;
 
-	if (en == (S_BIT | T_BIT) && g[0]->Mode == GL_SPHERE_MAP && g[1]->Mode == GL_SPHERE_MAP) {
-		ge->prog[ge->nprog++] = 0x91;
-	} else if (util_bitcount(en) == 1 && (en & (S_BIT | T_BIT)) &&
-		   g[ffs(en) - 1]->Mode == GL_SPHERE_MAP) {
-		ge->prog[ge->nprog++] = 0x91;
-		ge->prog[ge->nprog++] = sphere[ffs(en) - 1];
-	} else {
-		/* linear subsets traced: S, T, R, Q, S+T (33 6b 77), R+Q, S+T+R, S+T+R+Q */
-		if (en != S_BIT && en != T_BIT && en != R_BIT && en != Q_BIT &&
-		    en != (S_BIT | T_BIT) && en != (R_BIT | Q_BIT) &&
-		    en != (S_BIT | T_BIT | R_BIT) && en != (S_BIT | T_BIT | R_BIT | Q_BIT))
+	bool sph = false, lin = false;
+
+	for (c = 0; c < 4; c++) {
+		if (!(en & (1u << c)))
+			continue;
+		if (g[c]->Mode == GL_SPHERE_MAP && c < 2)
+			sph = true;
+		else if (g[c]->Mode == GL_EYE_LINEAR || g[c]->Mode == GL_OBJECT_LINEAR)
+			lin = true;
+		else
 			return false;
+	}
+	/* untraced: S+T sphere with R/Q, T sphere with linear S */
+	if ((en & (S_BIT | T_BIT)) == (S_BIT | T_BIT) && g[0]->Mode == GL_SPHERE_MAP &&
+	    g[1]->Mode == GL_SPHERE_MAP && (en & (R_BIT | Q_BIT)))
+		return false;
+	if ((en & (S_BIT | T_BIT)) == (S_BIT | T_BIT) && g[1]->Mode == GL_SPHERE_MAP &&
+	    g[0]->Mode != GL_SPHERE_MAP)
+		return false;
+	/*
+	 * GE reference 4 (T for all traced subsets): 91 if a sphere map, 33 if
+	 * a linear coordinate, then per coordinate S 4d/52, T 57/5c, R 61, Q 66,
+	 * then 6c 77; S+T linear alone 33 6b 77, S+T sphere alone 91 6c 77
+	 */
+	const bool pair = en == (S_BIT | T_BIT) &&
+			  (g[0]->Mode == GL_SPHERE_MAP) == (g[1]->Mode == GL_SPHERE_MAP);
+
+	if (sph)
+		ge->prog[ge->nprog++] = 0x91;
+	if (lin)
 		ge->prog[ge->nprog++] = 0x33;
-		for (c = 0; c < 4; c++) {
-			if (!(en & (1u << c)))
-				continue;
-			if (g[c]->Mode != GL_EYE_LINEAR && g[c]->Mode != GL_OBJECT_LINEAR)
-				return false;
-			if (en != (S_BIT | T_BIT))
-				ge->prog[ge->nprog++] = linear[c];
+	for (c = 0; c < 4; c++) {
+		if (!(en & (1u << c)))
+			continue;
+		if (g[c]->Mode != GL_SPHERE_MAP) {
 			ge->texgen_mask |= 1u << c;
 			if (g[c]->Mode == GL_EYE_LINEAR)
 				ody_ge_eye_plane(ctx, u->EyePlane[c], ge->texgen[c]);
 			else
 				ody_ge_colour(ge->texgen[c], u->ObjectPlane[c]);
 		}
+		if (pair)
+			continue;
+		ge->prog[ge->nprog++] = g[c]->Mode == GL_SPHERE_MAP ? sphere[c] : linear[c];
 	}
-	if (en == (S_BIT | T_BIT) && ge->texgen_mask) {
-		ge->prog[ge->nprog++] = 0x6b;
-	} else {
-		ge->prog[ge->nprog++] = 0x6c;
-	}
+	ge->prog[ge->nprog++] = pair && lin ? 0x6b : 0x6c;
 	ge->prog[ge->nprog++] = 0x77;
 	return true;
 }
@@ -902,15 +913,16 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 		 */
 		if (lit) {
 			const struct gl_lightmodel *lm = &ctx->Light.Model;
-			const GLbitfield l = ctx->Light._EnabledLights;
-			const GLfloat *ms = ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_SPECULAR];
 
-			if (!textured || util_bitcount(l) != 1 || lm->TwoSide || lm->LocalViewer ||
-			    lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR ||
+			/*
+			 * host formula traced one-sided (GE reference 8); two-sided,
+			 * colour material and separate specular, lit alpha != 1:
+			 * software transform here
+			 */
+			if (!textured || lm->TwoSide || lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR ||
 			    ctx->Light.ColorMaterialEnabled || ctx->Transform.Normalize ||
 			    ctx->Transform.RescaleNormals ||
-			    ctx->Light.LightSource[ffs(l) - 1].EyePosition[3] != 0.0f ||
-			    ms[0] || ms[1] || ms[2])
+			    ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_DIFFUSE][3] != 1.0f)
 				return false;
 		}
 		ge->sclip = true;
@@ -943,9 +955,42 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 	ody_ge_basic(true, &core);
 	ge->patch = ODY_GE_STUB_FA;
 	if (lit) {
+		const struct gl_lightmodel *lm = &ctx->Light.Model;
+		const GLbitfield l = ctx->Light._EnabledLights;
+
+		if (!ody_ge_lit_core(ctx, texgen, &core, &ge->patch)) {
+			if (texgen || ge->sclip)
+				return false;
+			ge->patch = 0;
+			/* two-sided, 1 directional + clip: 675 69a (GE reference 4); stub I */
+			if (lm->TwoSide && util_bitcount(l) == 1 && !textured && !lm->LocalViewer &&
+			    !ctx->Transform.Normalize &&
+			    ctx->Light.LightSource[ffs(l) - 1].EyePosition[3] == 0.0f) {
+				static const uint16_t l2s[] = { 0x43c, 0x203, 0x467, 0x48e, 0x462 };
+
+				ody_ge_set(&core, l2s, 5, 0x675, 0x688, 0x69a, 0);
+			} else if (ody_ge_light_program(ctx, textured, &core) &&
+				   core.entry[1] == 0x462) {
+				/* general list: the clip pre-programs between E and V (T); stub I */
+				unsigned v = 0;
+
+				while (core.prog[v + 1] != 0x203)
+					v++;
+				ge->nprog = 0;
+				ody_ge_list(ge, core.prog, v);
+				ge->prog[ge->nprog++] = 0x0;
+				ge->prog[ge->nprog++] = textured ? 0x1a : 0xc;
+				ody_ge_list(ge, core.prog + v, core.nprog - v);
+				ody_ge_entries(ge, core.entry[0], 0x462, 0x462);
+				ge->overlay = 0;
+				ody_ge_finish(ge, true);
+				return true;
+			} else {
+				return false;
+			}
+		}
 		/* texgen with planes traced lit with one light only (GE reference 4a) */
-		if (!ody_ge_lit_core(ctx, texgen, &core, &ge->patch) ||
-		    (texgen && nplanes && util_bitcount(ctx->Light._EnabledLights) != 1))
+		if (texgen && nplanes && util_bitcount(l) != 1)
 			return false;
 	}
 	if (texgen) {

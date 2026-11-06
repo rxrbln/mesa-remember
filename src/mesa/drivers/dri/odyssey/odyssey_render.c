@@ -569,24 +569,74 @@ struct ody_sc_vert {
 };
 
 /*
- * Host-lit colour of a vertex for the traced lit case (one directional
- * light, ambient + diffuse, front face): tnl's formula with Mesa's
- * precomputed base colour and light products, clamped as the GE.
+ * Host-lit colour of a clip-path end point (GE reference 8, T for the
+ * traced terms): in eye space with the unnormalised transformed normal,
+ * c = e + a_m a_lm + sum att spot (a_m a_l + max(N.L, 0) d_m d_l +
+ * [N.L > 0] max(N.H, 0)^s s_m s_l), each component clamped to [0, 1];
+ * exact powers where IRIX uses a table (about 6e-4).
  */
-static void ody_sc_light(struct gl_context *ctx, const GLfloat *n, GLfloat *c)
+static void ody_sc_light(struct gl_context *ctx, const GLfloat *n, const GLfloat *op, GLfloat *c)
 {
 	const GLfloat *inv = ctx->ModelviewMatrixStack.Top->inv;
-	const struct gl_light *lt = &ctx->Light.Light[ffs(ctx->Light._EnabledLights) - 1];
-	GLfloat e[3], d;
+	const GLfloat *mv = ctx->ModelviewMatrixStack.Top->m;
+	const float shin = ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_SHININESS][0];
+	GLbitfield mask = ctx->Light._EnabledLights;
+	GLfloat e[3], v[3], sum[3];
 	unsigned k;
 
-	/* eye normal as tnl's normal transform: the inverse, transposed */
-	for (k = 0; k < 3; k++)
+	for (k = 0; k < 3; k++) {
 		e[k] = n[0] * inv[4 * k] + n[1] * inv[4 * k + 1] + n[2] * inv[4 * k + 2];
-	d = MAX2(DOT3(e, lt->_VP_inf_norm), 0.0f);
+		v[k] = mv[k] * op[0] + mv[4 + k] * op[1] + mv[8 + k] * op[2] + mv[12 + k] * op[3];
+		sum[k] = ctx->Light._BaseColor[0][k];
+	}
+	while (mask) {
+		const int i = u_bit_scan(&mask);
+		const struct gl_light *lt = &ctx->Light.Light[i];
+		const struct gl_light_uniforms *lu = &ctx->Light.LightSource[i];
+		GLfloat L[3], H[3], att = 1.0f, nl, nh;
+
+		if (lu->EyePosition[3] == 0.0f) {
+			COPY_3V(L, lt->_VP_inf_norm);
+		} else {
+			float d;
+
+			for (k = 0; k < 3; k++)
+				L[k] = lu->EyePosition[k] / lu->EyePosition[3] - v[k];
+			d = sqrtf(DOT3(L, L));
+			if (d > 0.0f)
+				SELF_SCALE_SCALAR_3V(L, 1.0f / d);
+			att = 1.0f / (lu->ConstantAttenuation + lu->LinearAttenuation * d +
+				      lu->QuadraticAttenuation * d * d);
+			if (lu->SpotCutoff != 180.0f) {
+				GLfloat sd[3] = { lu->SpotDirection[0], lu->SpotDirection[1],
+						  lu->SpotDirection[2] };
+				float cs;
+
+				NORMALIZE_3FV(sd);
+				cs = -DOT3(L, sd);
+				att *= cs < cosf(lu->SpotCutoff * (float)M_PI / 180.0f) ? 0.0f :
+				       powf(cs, lu->SpotExponent);
+			}
+		}
+		if (ctx->Light.Model.LocalViewer) {
+			GLfloat vv[3] = { -v[0], -v[1], -v[2] };
+
+			NORMALIZE_3FV(vv);
+			ADD_3V(H, L, vv);
+		} else {
+			H[0] = L[0];
+			H[1] = L[1];
+			H[2] = L[2] + 1.0f;
+		}
+		NORMALIZE_3FV(H);
+		nl = DOT3(e, L);
+		nh = MAX2(DOT3(e, H), 0.0f);
+		for (k = 0; k < 3; k++)
+			sum[k] += att * (lt->_MatAmbient[0][k] + MAX2(nl, 0.0f) * lt->_MatDiffuse[0][k] +
+					 (nl > 0.0f ? powf(nh, shin) * lt->_MatSpecular[0][k] : 0.0f));
+	}
 	for (k = 0; k < 3; k++)
-		c[k] = ody_clamp01(ctx->Light._BaseColor[0][k] + lt->_MatAmbient[0][k] +
-				   d * lt->_MatDiffuse[0][k]);
+		c[k] = ody_clamp01(sum[k]);
 	c[3] = ody_clamp01(ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_DIFFUSE][3]);
 }
 
@@ -608,7 +658,7 @@ static void ody_sc_fetch(struct gl_context *ctx, GLuint e, struct ody_sc_vert *v
 
 		for (k = 0; k < 3; k++)
 			v->nrm[k] = nv[k];
-		ody_sc_light(ctx, v->nrm, v->col);
+		ody_sc_light(ctx, v->nrm, v->pos, v->col);
 	}
 	v->tex[0] = v->tex[1] = v->tex[2] = 0.0f;
 	v->tex[3] = 1.0f;
