@@ -87,15 +87,33 @@ bool ody_frontback_one_pass(const struct ody_context *octx, const struct ody_ren
 	return octx->frontback_octbytes || ((ody_buffer_mode(octx, rb) >> 10) & 7) != 3;
 }
 
-/* 0x2031 w4 of a window source (3D 12b; 8-byte layer: variants reference 5c, T) */
+/* 0x2031 w4 of a window source (3D 12b; 8 and 16-byte layers: variants reference 5c, T); 0: not traced */
 uint32_t ody_copy_src_fmt(const struct ody_context *octx, const struct ody_renderbuffer *r)
 {
-	if (octx->screen->main_depth == 8)
+	const uint32_t front = r->logical & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0;
+
+	switch (octx->screen->main_depth) {
+	case 8:
 		return (r->rgba4 ? ODY_COPY_SRC_FMT8_RGBA4 : ODY_COPY_SRC_FMT8) |
-		       (r->zpixel ? ODY_COPY_SRC_DEPTH8 : 0) |
-		       (r->logical & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0);
-	return (r->double_buffered ? ODY_COPY_SRC_FMT : ODY_COPY_SRC_FMT_SINGLE) |
-	       (r->logical & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0);
+		       (r->zpixel ? ODY_COPY_SRC_DEPTH8 : 0) | front;
+	case 16:
+		return r->double_buffered ? ODY_COPY_SRC_FMT16 | front : 0;
+	default:
+		return (r->double_buffered ? ODY_COPY_SRC_FMT : ODY_COPY_SRC_FMT_SINGLE) | front;
+	}
+}
+
+/* 0x2031 w7 of a window destination; 0: not traced */
+static uint32_t ody_copy_dst_fmt(const struct ody_context *octx, const struct ody_renderbuffer *t)
+{
+	switch (octx->screen->main_depth) {
+	case 8:
+		return t->rgba4 ? ODY_COPY_DST_FMT8_RGBA4 : ODY_COPY_DST_FMT8;
+	case 16:
+		return t->double_buffered ? ODY_COPY_DST_FMT16 : 0;
+	default:
+		return t->double_buffered ? ODY_COPY_DST_FMT : ODY_COPY_DST_FMT_SINGLE;
+	}
 }
 
 static bool ody_rb_is_board(struct gl_renderbuffer *rb)
@@ -768,8 +786,12 @@ static struct ody_bo *ody_draw_pixels_stage(struct gl_context *ctx, GLsizei w, G
 	void *temp = NULL;
 	GLint row, stride, i;
 	float *rgba;
+	bool rgba8;
 
 	*fmt = ody_pixel_format(format, type, &bpp);
+	/* 16-byte layer: only the RGBA8 draw descriptor is traced (gl-pix-targets) */
+	if (octx->screen->main_depth == 16 && *fmt != ODYSSEY_FMT_RGBA8888)
+		*fmt = 0;
 	if (*fmt && !ctx->_ImageTransferState) {
 		stride = _mesa_image_row_stride(unpack, w, format, type);
 		if (stride < 0 || (uint32_t)stride < w * bpp)
@@ -806,7 +828,8 @@ static struct ody_bo *ody_draw_pixels_stage(struct gl_context *ctx, GLsizei w, G
 		_mesa_swap_bytes_2d_image(format, type, unpack, w, h, temp, pixels);
 		pixels = temp;
 	}
-	stage = ody_scratch(octx, (uint64_t)w * h * 8);
+	rgba8 = octx->screen->main_depth == 16;
+	stage = ody_scratch(octx, (uint64_t)w * h * (rgba8 ? 4 : 8));
 	rgba = malloc((size_t)w * 4 * sizeof(float));
 	if (!stage || !rgba) {
 		free(rgba);
@@ -816,6 +839,7 @@ static struct ody_bo *ody_draw_pixels_stage(struct gl_context *ctx, GLsizei w, G
 	stride = _mesa_image_row_stride(unpack, w, format, type);
 	for (row = 0; row < h; row++) {
 		uint16_t *out = (uint16_t *)((GLubyte *)stage->map + (size_t)row * w * 8);
+		GLubyte *out8 = (GLubyte *)stage->map + (size_t)row * w * 4;
 
 		_mesa_format_convert(rgba, RGBA32_FLOAT, w * 4 * sizeof(float),
 				     (void *)_mesa_image_address2d(unpack, pixels, w, h, format, type,
@@ -823,13 +847,17 @@ static struct ody_bo *ody_draw_pixels_stage(struct gl_context *ctx, GLsizei w, G
 				     _mesa_format_from_format_and_type(format, type), stride, w, 1,
 				     NULL);
 		_mesa_apply_rgba_transfer_ops(ctx, ops, w, (GLfloat (*)[4])rgba);
-		for (i = 0; i < 4 * w; i++)
-			out[i] = (uint16_t)(CLAMP(rgba[i], 0.0f, 1.0f) * 65535.0f + 0.5f);
+		for (i = 0; i < 4 * w; i++) {
+			if (rgba8)
+				out8[i] = (GLubyte)(CLAMP(rgba[i], 0.0f, 1.0f) * 255.0f + 0.5f);
+			else
+				out[i] = (uint16_t)(CLAMP(rgba[i], 0.0f, 1.0f) * 65535.0f + 0.5f);
+		}
 	}
 	free(rgba);
 	free(temp);
-	*fmt = ODYSSEY_FMT_RGBA16;
-	*pitch = w * 8;
+	*fmt = rgba8 ? ODYSSEY_FMT_RGBA8888 : ODYSSEY_FMT_RGBA16;
+	*pitch = w * (rgba8 ? 4 : 8);
 	return stage;
 }
 
@@ -970,7 +998,8 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	 * following it is I (coverage 9.7 item 11): other eyes on the host
 	 */
 	if (type != GL_COLOR || !ody_pixel_rect_ok(ctx) || !ody_rb_window(r) ||
-	    r->bo->pitch16 > 0xff || t->bo->pitch16 > 0xff ||
+	    r->bo->pitch16 > 0xff || t->bo->pitch16 > 0xff || !ody_copy_src_fmt(octx, r) ||
+	    !ody_copy_dst_fmt(octx, t) ||
 	    (octx->draw_buffers && ody_eyes(r->logical) != ody_eyes(octx->draw_buffers))) {
 		_swrast_CopyPixels(ctx, srcx, srcy, w, h, dstx, dsty, type);
 		return;
@@ -1009,9 +1038,7 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	w2 = (octx->draw_buffers & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0) | dpitch << 16 | spitch |
 	     (octx->screen->main_depth != 8 || t->zpixel ? ODY_COPY_PITCH_RGBA : 0);
 	w4 = ody_copy_src_fmt(octx, r);
-	w7 = (octx->screen->main_depth == 8 ? (t->rgba4 ? ODY_COPY_DST_FMT8_RGBA4 : ODY_COPY_DST_FMT8) :
-	      t->double_buffered ? ODY_COPY_DST_FMT : ODY_COPY_DST_FMT_SINGLE) |
-	     (rtl ? ODY_COPY_RTL : 0) | (btt ? ODY_COPY_BTT : 0);
+	w7 = ody_copy_dst_fmt(octx, t) | (rtl ? ODY_COPY_RTL : 0) | (btt ? ODY_COPY_BTT : 0);
 	sc[0] = ody_scissor_word(MAX2(dx, dfb->_Xmin + ox), dx + w - 1);
 	sc[1] = ody_scissor_word(dy, dy + h - 1);
 

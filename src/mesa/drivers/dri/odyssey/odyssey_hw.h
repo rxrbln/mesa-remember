@@ -102,6 +102,9 @@
 #define ODY_COPY_SRC_FMT_SINGLE	0x12243042	/* w4 of single-buffered windows (gl-drawbuffer-single) */
 #define ODY_COPY_DST_FMT	0x3864204b	/* w7 of double-buffered windows */
 #define ODY_COPY_DST_FMT_SINGLE	0x3824204b	/* w7 of single-buffered windows (T) */
+/* 16-byte layer, double-buffered RGBA8 + Z (variants reference 5c table, V8 0x200023, T) */
+#define ODY_COPY_SRC_FMT16	0x12633042
+#define ODY_COPY_DST_FMT16	0x3863204b
 /* 8-byte layer (variants reference 5c, T): w2 bit 13 and w4 bit 25 only with depth in the pixel */
 #define ODY_COPY_SRC_FMT8	0x10223042
 #define ODY_COPY_DST_FMT8	0x3822204b

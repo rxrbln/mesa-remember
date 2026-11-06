@@ -75,10 +75,10 @@ static inline bool ody_buzz_a1(const struct ody_screen *os)
 	return os->buzz == 0x001;
 }
 
-/* pixel path, copy and depth/stencil descriptor words traced for the 32 and 8 byte layers */
+/* pixel path and depth/stencil descriptor words traced for the 32, 16 and 8 byte layers */
 static inline bool ody_layer_pixel_words(const struct ody_screen *os)
 {
-	return os->main_depth == 32 || os->main_depth == 8;
+	return os->main_depth == 32 || os->main_depth == 16 || os->main_depth == 8;
 }
 
 /* pixel copy tile: 32 on A minor 1 (T), 64 on later A (T), 128 on B (S, ctx+0x21ee4) */

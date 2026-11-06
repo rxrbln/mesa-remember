@@ -225,6 +225,14 @@ static void ody_teximage(struct gl_context *ctx, GLuint dims, struct gl_texture_
 	ody_tex_dirty(ctx, img);
 }
 
+/* a freed image (CopyTexImage reallocation) has no board level to read back */
+static void ody_free_teximage_buffer(struct gl_context *ctx, struct gl_texture_image *img)
+{
+	if (img->TexObject && !img->Face && img->Level < 32)
+		ody_tex_obj(img->TexObject)->stale &= ~(1u << img->Level);
+	_swrast_free_texture_image_buffer(ctx, img);
+}
+
 static void ody_texsubimage(struct gl_context *ctx, GLuint dims, struct gl_texture_image *img,
 			    GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d,
 			    GLenum format, GLenum type, const GLvoid *pixels,
@@ -1181,7 +1189,8 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 	int rox, roy, top;
 
 	/* a stale host image would be merged into a sub-rectangle: board only; not traced at 8 B */
-	if (!ody_rb_window(r) || octx->screen->main_depth == 8 || r->bo->pitch16 > 0xff ||
+	if (!ody_rb_window(r) || octx->screen->main_depth == 8 || !ody_copy_src_fmt(octx, r) ||
+	    r->bo->pitch16 > 0xff ||
 	    ctx->_ImageTransferState || i < 0 ||
 	    (t->dirty & (1u << i)) || _mesa_get_format_base_format(rb->Format) != GL_RGBA ||
 	    z < 0 || (unsigned)z >= img->Depth)
@@ -1200,8 +1209,7 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 	addr = t->bo->board_base + t->off[i] +
 	       z * ody_level_units(lw, lh, 1, ody_storages[t->storage].cpp);
 	w2 = ODY_COPY_TEX | cols << 16 | r->bo->pitch16;
-	w4 = (r->double_buffered ? ODY_COPY_SRC_FMT : ODY_COPY_SRC_FMT_SINGLE) |
-	     (r->logical & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0);
+	w4 = ody_copy_src_fmt(octx, r);
 	w7 = ODY_COPY_TEX_DST | (rtl ? ODY_COPY_RTL : 0);
 	sc[0] = ody_scissor_word(x, x + w - 1);
 	sc[1] = ody_scissor_word(y, y + h - 1);
@@ -1639,6 +1647,7 @@ void ody_init_texture_funcs(struct dd_function_table *functions)
 	functions->DeleteTexture = ody_delete_texture;
 	functions->TexImage = ody_teximage;
 	functions->TexSubImage = ody_texsubimage;
+	functions->FreeTextureImageBuffer = ody_free_teximage_buffer;
 	functions->CompressedTexImage = ody_compressed_teximage;
 	functions->CompressedTexSubImage = ody_compressed_texsubimage;
 	functions->GenerateMipmap = ody_generate_mipmap;
