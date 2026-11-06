@@ -249,10 +249,16 @@ static void ody_generate_mipmap(struct gl_context *ctx, GLenum target,
 	ody_tex_obj(tObj)->dirty = ~0u;
 }
 
+static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *img, GLint x,
+			       GLint y, GLint z, struct gl_renderbuffer *rb, GLint sx, GLint sy,
+			       GLsizei w, GLsizei h);
+
 /*
- * glCopyTex(Sub)Image: the read buffer region through its host copy (one
- * transfer of the rows) into the image, uploaded at the next validation,
- * instead of meta's round trip through a board render target.
+ * glCopyTex(Sub)Image: a level on the board gets the framebuffer copy
+ * (coverage 5.2); the host image, which swrast samples and re-uploads
+ * come from, takes the read buffer region through its host copy (one
+ * transfer of the rows), else uploaded at the next validation.  Until
+ * the kernel reads TEXTURE objects back, the host copy stays the master.
  */
 static void ody_copy_tex_sub_image(struct gl_context *ctx, GLuint dims,
 				   struct gl_texture_image *img, GLint x, GLint y, GLint z,
@@ -263,6 +269,7 @@ static void ody_copy_tex_sub_image(struct gl_context *ctx, GLuint dims,
 	float *buf;
 	GLubyte *map;
 	GLint stride, r;
+	bool board;
 
 	ody_mark(ody_context(ctx), "copytexsubimage %dx%d", w, h);
 	if (_mesa_is_format_compressed(img->TexFormat) ||
@@ -273,6 +280,7 @@ static void ody_copy_tex_sub_image(struct gl_context *ctx, GLuint dims,
 		return;
 	}
 	ody_prepare_render(ody_context(ctx));
+	board = !depth && ody_copy_tex_board(ctx, img, x, y, z, rb, sx, sy, w, h);
 	buf = malloc((size_t)w * h * comps * sizeof(float));
 	if (!buf) {
 		_mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyTexSubImage");
@@ -292,9 +300,13 @@ static void ody_copy_tex_sub_image(struct gl_context *ctx, GLuint dims,
 					      (GLfloat (*)[4])(buf + (size_t)r * w * 4));
 	}
 	ctx->Driver.UnmapRenderbuffer(ctx, rb);
-	ctx->Driver.TexSubImage(ctx, dims, img, x, y, z, w, h, 1,
-				depth ? GL_DEPTH_COMPONENT : GL_RGBA, GL_FLOAT, buf,
-				&ctx->DefaultPacking);
+	if (board)
+		_mesa_store_texsubimage(ctx, dims, img, x, y, z, w, h, 1, GL_RGBA, GL_FLOAT, buf,
+					&ctx->DefaultPacking);
+	else
+		ctx->Driver.TexSubImage(ctx, dims, img, x, y, z, w, h, 1,
+					depth ? GL_DEPTH_COMPONENT : GL_RGBA, GL_FLOAT, buf,
+					&ctx->DefaultPacking);
 	free(buf);
 }
 
@@ -421,9 +433,13 @@ static GLubyte *ody_box_filter(const GLubyte *src, unsigned sw, unsigned sh, uns
 }
 
 
-/* the pixel path state of a PIO upload into texture memory (1.4, T) */
+/*
+ * The pixel path state of a PIO upload into texture memory (1.4, T); sc:
+ * a framebuffer copy into the level, with the scissor on the destination
+ * rectangle and the CopyPixels pixel mode (coverage 5.2, T)
+ */
 static void ody_tex_pio_state(struct ody_context *octx, int storage, uint32_t addr,
-			      unsigned cols, unsigned w, unsigned h)
+			      unsigned cols, unsigned w, unsigned h, const uint32_t *sc)
 {
 	const struct ody_storage *st = &ody_storages[storage];
 	struct ody_hw *s = &octx->hw;
@@ -471,7 +487,7 @@ static void ody_tex_pio_state(struct ody_context *octx, int storage, uint32_t ad
 	ody_cmd_space(octx, 8 + 4 + 6 + 4 + 9 + 17);
 	ody_out(octx, ODY_R_TEXSETUP);
 	memset(s->texsetup, 0, sizeof(s->texsetup));
-	s->texsetup[4] = st->alpha8 ? 0x03640000 : 0x03644000;
+	s->texsetup[4] = st->alpha8 || sc ? 0x03640000 : 0x03644000;
 	for (x = 0; x < 7; x++)
 		ody_out(octx, s->texsetup[x]);
 	memset(s->blend, 0, sizeof(s->blend));
@@ -503,9 +519,9 @@ static void ody_tex_pio_state(struct ody_context *octx, int storage, uint32_t ad
 	s->masks = 0x01ffffff;
 	ody_out(octx, ODY_R_MASKS);
 	ody_out(octx, s->masks);
-	/* the level size, not inclusive bounds (T) */
-	s->scissor[0] = w;
-	s->scissor[1] = h;
+	/* uploads: the level size, not inclusive bounds; copies: the inclusive rectangle (T) */
+	s->scissor[0] = sc ? sc[0] : w;
+	s->scissor[1] = sc ? sc[1] : h;
 	ody_out(octx, ODY_R_SCISSOR);
 	ody_out(octx, s->scissor[0]);
 	ody_out(octx, s->scissor[1]);
@@ -539,7 +555,7 @@ static void ody_tex_pio(struct ody_context *octx, int storage, uint32_t addr, un
 	const unsigned bpp = st->alpha8 ? 1 : 4;
 	unsigned x0, y0, x, y, i;
 
-	ody_tex_pio_state(octx, storage, addr, cols, w, h);
+	ody_tex_pio_state(octx, storage, addr, cols, w, h, NULL);
 	for (x0 = 0; x0 < w; x0 += ODY_TEX_STRIP) {
 		const unsigned sw = MIN2(ODY_TEX_STRIP, w - x0);
 		const unsigned rw = ody_tex_row_words(st, sw);
@@ -551,7 +567,7 @@ static void ody_tex_pio(struct ody_context *octx, int storage, uint32_t addr, un
 
 			if (!ody_cmd_fits(octx, 24 + sh * rw)) {
 				ody_cmd_flush(octx);
-				ody_tex_pio_state(octx, storage, addr, cols, w, h);
+				ody_tex_pio_state(octx, storage, addr, cols, w, h, NULL);
 			}
 			ody_cmd_space(octx, 24 + sh * rw);
 			ody_prim_begin(octx, ODY_PRIM_RECT);
@@ -564,7 +580,7 @@ static void ody_tex_pio(struct ody_context *octx, int storage, uint32_t addr, un
 			ody_outf(octx, (float)(x0 + sw));
 			ody_outf(octx, (float)(y0 + sh));
 			ody_outf(octx, 0.0f);
-			ody_out(octx, ODY_VERTEX2F_RP);
+			ody_out(octx, ODY_VERTEX2I_RP);
 			ody_outf(octx, 0.0f);
 			ody_outf(octx, 0.0f);
 			if (st->alpha8 || sw >= 16) {
@@ -893,6 +909,125 @@ static uint32_t ody_log2(unsigned v)
  * Texture state of unit 0 into hw (texsetup, tex13, texlevel, texenv,
  * textured); loads levels that changed.  false: the software fallback.
  */
+/*
+ * CopyTex(Sub)Image into a level on the board (coverage 5.2, texture
+ * reference 1.4, T for RGBA8 levels from a double-buffered window): the
+ * upload pixel state with the copy mode and the destination scissor,
+ * then per 32x32 tile, from the top and from the right for a copy to the
+ * left, a pixel rectangle with one 0x2031 from the read buffer: w1 source
+ * row from the top << 16 | x, w2 texture | level columns << 16 | source
+ * pitch, w4 the source format as CopyPixels, w5 the level (3-D: slice)
+ * address, w6 texel row << 16 | x, w7 bit 31 for a destination x not left
+ * of the source (I).  false: the level is not on the board as it is.
+ */
+static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *img, GLint x,
+			       GLint y, GLint z, struct gl_renderbuffer *rb, GLint sx, GLint sy,
+			       GLsizei w, GLsizei h)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct ody_tex_obj *t = ody_tex_obj(img->TexObject);
+	struct ody_renderbuffer *r = ody_renderbuffer(rb);
+	const int i = (int)img->Level - (int)t->base_level;
+	const bool rtl = x >= sx;
+	unsigned lw, lh, cols, tx, ty, nx, ny, k;
+	uint32_t sc[2], w2, w4, w7, addr;
+	int rox, roy, top;
+
+	if (!ody_rb_window(r) || r->bo->pitch16 > 0xff || ctx->_ImageTransferState ||
+	    !t->bo || t->shift || i < 0 || i >= (int)t->nlevels || (i && t->nreduced) ||
+	    (t->dirty & (1u << i)) || (t->storage != ODY_ST_RGBA8 && t->storage != ODY_ST_RGB8) ||
+	    ody_storage_of(img) != t->storage || _mesa_get_format_base_format(rb->Format) != GL_RGBA)
+		return false;
+	lw = MAX2(t->w >> i, 1);
+	lh = MAX2(t->h >> i, 1);
+	if (img->Width != lw || img->Height != lh || img->Border || z < 0 ||
+	    (unsigned)z >= (img->TexObject->Target == GL_TEXTURE_3D ? t->d : 1))
+		return false;
+	ody_update_fallbacks(ctx);
+	if (octx->fallback & ODY_FALLBACK_NO_BOARD)
+		return false;
+
+	ody_rb_sync_board(octx, r);
+	ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
+	ody_window_origin(octx, r, &rox, &roy);
+	cols = ody_tex_cols(lw);
+	addr = t->bo->board_base + t->off[i] +
+	       z * ody_level_units(lw, lh, 1, ody_storages[t->storage].cpp);
+	w2 = ODY_COPY_TEX | cols << 16 | r->bo->pitch16;
+	w4 = (r->double_buffered ? ODY_COPY_SRC_FMT : ODY_COPY_SRC_FMT_SINGLE) |
+	     (r->logical & ODYSSEY_BUF_FRONT_LEFT ? ODY_COPY_FRONT : 0);
+	w7 = ODY_COPY_TEX_DST | (rtl ? ODY_COPY_RTL : 0);
+	sc[0] = ody_scissor_word(x, x + w - 1);
+	sc[1] = ody_scissor_word(y, y + h - 1);
+	/* source rows from the top of the window */
+	top = (int)r->base.Base.Height - sy - h + roy;
+	nx = (w + ODY_COPY_TILE - 1) / ODY_COPY_TILE;
+	ny = (h + ODY_COPY_TILE - 1) / ODY_COPY_TILE;
+
+	ody_cmd_use_bo(octx, t->bo);
+	ody_cmd_space(octx, 2);
+	ody_out(octx, ODY_R_UNIT);
+	ody_out(octx, 0x00120000);
+	ody_tex_pio_state(octx, t->storage, addr, cols, lw, lh, sc);
+	for (ty = 0; ty < ny; ty++) {
+		/* tiles from the top: GL rows from the last tile row down */
+		const unsigned y0 = (ny - 1 - ty) * ODY_COPY_TILE;
+		const unsigned th = MIN2(ODY_COPY_TILE, (unsigned)h - y0);
+
+		for (tx = 0; tx < nx; tx++) {
+			const unsigned x0 = (rtl ? nx - 1 - tx : tx) * ODY_COPY_TILE;
+			const unsigned tw = MIN2(ODY_COPY_TILE, (unsigned)w - x0);
+			const float l = (float)(x + x0), rr = (float)(x + x0 + tw);
+
+			if (!ody_cmd_fits(octx, 40)) {
+				ody_cmd_flush(octx);
+				ody_cmd_use_bo(octx, t->bo);
+				ody_tex_pio_state(octx, t->storage, addr, cols, lw, lh, sc);
+			}
+			ody_cmd_space(octx, 6);
+			ody_out(octx, ODY_R_PIXMODE);
+			ody_out(octx, 2);
+			for (k = 0; k < 4; k++)
+				ody_out(octx, 0);
+			ody_emit_sync(octx);
+			ody_cmd_space(octx, 30);
+			ody_prim_begin(octx, ODY_PRIM_RECT);
+			ody_out(octx, ODY_PIXEL_RECT);
+			for (k = 0; k < 4; k++)
+				ody_out(octx, 0);
+			ody_outf(octx, rtl ? rr : l);
+			ody_outf(octx, (float)(y + y0 + th));
+			ody_outf(octx, 0.0f);
+			ody_outf(octx, rtl ? l : rr);
+			ody_outf(octx, (float)(y + y0));
+			ody_outf(octx, 0.0f);
+			ody_out(octx, ODY_VERTEX2I_RP);
+			ody_out(octx, 0);
+			ody_out(octx, 0);
+			ody_out(octx, ODY_COPY);
+			ody_out(octx, ODY_COPY_READ_BUF);
+			ody_out(octx, (uint32_t)(top + (h - (int)(y0 + th))) << 16 |
+				      (uint32_t)(sx + rox + (int)x0));
+			ody_out(octx, w2);
+			ody_out(octx, th << 16 | tw);
+			ody_out(octx, w4);
+			ody_out(octx, addr);
+			ody_out(octx, (uint32_t)(y + y0) << 16 | (uint32_t)(x + x0));
+			ody_out(octx, w7);
+			ody_prim_end(octx);
+		}
+	}
+	ody_emit_sync(octx);
+	ody_cmd_space(octx, 7);
+	ody_out(octx, ODY_GE_CTL(ODY_GE_OP_SECTION, octx->hw.ge.entry[0]));
+	ody_out(octx, ODY_R_PIXMODE);
+	for (k = 0; k < 5; k++)
+		ody_out(octx, 0);
+	if (!i && t->nreduced)
+		ody_tex_reduce(octx, t, t->storage);
+	return true;
+}
+
 bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 {
 	struct ody_context *octx = ody_context(ctx);

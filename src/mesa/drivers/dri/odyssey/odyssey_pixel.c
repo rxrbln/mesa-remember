@@ -963,7 +963,7 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 			ody_outf(octx, (float)(dx + x0 + tw));
 			ody_outf(octx, (float)(dy + y0 + th));
 			ody_outf(octx, 0.0f);
-			ody_out(octx, ODY_VERTEX2F_RP);
+			ody_out(octx, ODY_VERTEX2I_RP);
 			ody_outf(octx, 0.0f);
 			ody_outf(octx, 0.0f);
 			ody_out(octx, ODY_COPY);

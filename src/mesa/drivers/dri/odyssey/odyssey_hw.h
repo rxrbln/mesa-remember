@@ -24,7 +24,7 @@
 #define ODY_END			0x00014001
 #define ODY_VERTEX3F		0x8080cc03
 #define ODY_VERTEX4F		0x8080d005
-#define ODY_VERTEX2F_RP		0x8080c800	/* raster position of pixel rectangles */
+#define ODY_VERTEX2I_RP		0x8080c800	/* Vertex2i (type code 00): raster position of pixel rectangles */
 #define ODY_COLOR4F		0xc580d015
 #define ODY_TEXCOORD2F		0xc380c821
 #define ODY_TEXCOORD4F		0xc380d025
@@ -102,6 +102,8 @@
 #define ODY_COPY_BTT		0x40000000	/* w7: bottom to top */
 #define ODY_COPY_FRONT		0x80000000	/* w2 / w4: logical front */
 #define ODY_COPY_TILE		32
+#define ODY_COPY_TEX_DST	0x3801204b	/* w7 into an RGBA8 texture level (coverage 5.2, T) */
+#define ODY_COPY_TEX		0x80000000	/* w2: texture destination */
 
 /* texture setup (3D 12b, T) */
 #define ODY_R_TEXSETUP		0x00011c16	/* 7 words */

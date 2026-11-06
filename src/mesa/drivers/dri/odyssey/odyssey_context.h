@@ -225,6 +225,8 @@ struct ody_context {
 	bool edge_every;		/* per-vertex flags: a word before every vertex (T) */
 	unsigned edge_prim;		/* 0 none, 1 vertex flags, 2 all edges (strips, fans) */
 	int edge_override;		/* flag of the next vertex, -1 its own */
+	struct ody_speclut *speclut;	/* soft clip power tables per exponent */
+	unsigned nspeclut, speclut_size;
 	unsigned vtx_attrs;		/* software path vertex attributes (odyssey_render.c) */
 	const GLvector4f *tcl_pos, *tcl_col, *tcl_tex, *tcl_nrm;
 

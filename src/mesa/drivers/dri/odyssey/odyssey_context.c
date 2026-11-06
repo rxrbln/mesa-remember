@@ -484,6 +484,7 @@ void ody_destroy_context(__DRIcontext *dri)
 	_swrast_DestroyContext(ctx);
 	_mesa_free_context_data(ctx, true);
 	ody_cmd_fini(octx);
+	free(octx->speclut);
 	driDestroyOptionCache(&octx->optionCache);
 	align_free(octx);
 	dri->driverPrivate = NULL;

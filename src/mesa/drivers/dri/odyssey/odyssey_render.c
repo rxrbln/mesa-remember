@@ -618,12 +618,66 @@ struct ody_sc_vert {
 };
 
 /*
+ * libGLcore's power function of the clip path (__glCreateSpecLUT, S + T,
+ * GE reference 8): per exponent e 256 entries powf(t + i / s, e) with
+ * t = 0.0007^(1/e) (0 for e = 0), s = 255 / (1 - t), t + i / s summed in
+ * double; x^e = 0 below t, table[trunc((x - t) s + 0.5)], 1 past the end.
+ */
+struct ody_speclut {
+	float e, t, s;
+	float tab[256];
+};
+
+static const struct ody_speclut *ody_speclut(struct ody_context *octx, float e)
+{
+	struct ody_speclut *l;
+	double scale, x;
+	unsigned i;
+
+	for (i = 0; i < octx->nspeclut; i++)
+		if (octx->speclut[i].e == e)
+			return &octx->speclut[i];
+	if (octx->nspeclut == octx->speclut_size) {
+		const unsigned n = MAX2(4, 2 * octx->speclut_size);
+		struct ody_speclut *p = realloc(octx->speclut, n * sizeof(*p));
+
+		if (!p)
+			return NULL;
+		octx->speclut = p;
+		octx->speclut_size = n;
+	}
+	l = &octx->speclut[octx->nspeclut++];
+	l->e = e;
+	l->t = e == 0.0f ? 0.0f : powf(0.0007f, (float)(1.0 / (double)e));
+	scale = 255.0 / (1.0 - (double)l->t);
+	l->s = (float)scale;
+	for (i = 0, x = l->t; i < 256; i++, x += 1.0 / scale)
+		l->tab[i] = powf((float)x, e);
+	return l;
+}
+
+static float ody_spec_pow(struct ody_context *octx, float x, float e)
+{
+	const struct ody_speclut *l = ody_speclut(octx, e);
+	float d;
+	int k;
+
+	if (!l)
+		return powf(x, e);
+	d = x - l->t;
+	if (d < 0.0f)
+		return 0.0f;
+	k = (int)(d * l->s + 0.5f);
+	return k < 256 ? l->tab[k] : 1.0f;
+}
+
+/*
  * Host-lit colour of one face at a clip-path end point (GE reference 8, T
  * for the traced terms), in eye space with the unnormalised transformed
  * normal (negated for the back face):
  * primary e + a_m a_lm + sum att spot (a_m a_l + max(N.L, 0) d_m d_l),
- * specular sum att spot [N.L > 0] max(N.H, 0)^s s_m s_l; exact powers
- * where IRIX uses a table (about 6e-4).  Colour material replaces a_m
+ * specular sum att spot [N.L > 0] max(N.H, 0)^s s_m s_l, the powers
+ * through libGLcore's table.  Colour material replaces a_m
  * and/or d_m by the vertex colour (unclamped, I).
  */
 static void ody_sc_light(struct gl_context *ctx, const GLfloat *n, const GLfloat *op, unsigned face,
@@ -674,7 +728,7 @@ static void ody_sc_light(struct gl_context *ctx, const GLfloat *n, const GLfloat
 				NORMALIZE_3FV(sd);
 				cs = -DOT3(L, sd);
 				att *= cs < cosf(lu->SpotCutoff * (float)M_PI / 180.0f) ? 0.0f :
-				       powf(cs, lu->SpotExponent);
+				       ody_spec_pow(ody_context(ctx), cs, lu->SpotExponent);
 			}
 		}
 		if (ctx->Light.Model.LocalViewer) {
@@ -689,7 +743,8 @@ static void ody_sc_light(struct gl_context *ctx, const GLfloat *n, const GLfloat
 		}
 		NORMALIZE_3FV(H);
 		nl = DOT3(e, L);
-		sp = nl > 0.0f ? att * powf(MAX2(DOT3(e, H), 0.0f), shin) : 0.0f;
+		sp = nl > 0.0f ?
+		     att * ody_spec_pow(ody_context(ctx), MAX2(DOT3(e, H), 0.0f), shin) : 0.0f;
 		for (k = 0; k < 3; k++) {
 			c[k] += att * (am[k] * lu->Ambient[k] + MAX2(nl, 0.0f) * dm[k] * lu->Diffuse[k]);
 			s[k] += sp * sm[k] * lu->Specular[k];

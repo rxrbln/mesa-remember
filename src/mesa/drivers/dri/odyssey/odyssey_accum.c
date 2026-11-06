@@ -286,7 +286,7 @@ static void ody_acc_pass(struct ody_acc *a, const struct ody_acc_pass *p, uint32
 			ody_outf(octx, (float)xl);
 			ody_outf(octx, (float)yt);
 			ody_outf(octx, 0.0f);
-			ody_out(octx, ODY_VERTEX2F_RP);
+			ody_out(octx, ODY_VERTEX2I_RP);
 			ody_outf(octx, 0.0f);
 			ody_outf(octx, 0.0f);
 			ody_out(octx, ODY_COPY);
