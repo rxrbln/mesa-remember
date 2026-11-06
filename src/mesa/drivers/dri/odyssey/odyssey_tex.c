@@ -43,7 +43,8 @@
 #define ODY_TEX_REDUCE_ENTRY	60	/* level table entry of the reduction source (1.2) */
 #define ODY_TEX_REDUCE_CUTOFF	5	/* GL_ODY_AUTO_MIPMAP_LEVELS_CUTOFF default: 32 */
 #define ODY_TEX_DMA_TEXELS	16384	/* vendor switch from PIO to DMA (1.4) */
-#define ODY_TEX_STRIP		48	/* PIO strip width (1.4) */
+/* PIO strip width (1.4): 48 texels on Buzz A, 112 on Buzz B (variants reference 4, T) */
+#define ODY_TEX_STRIP(os)	(ody_buzz_b(os) ? 112u : 48u)
 #define ODY_TEX_PIECE_DW	16384	/* PIO words of one rectangle */
 /* odyssey_tex_downscale (opt-in approximation): levels box filtered into this */
 #define ODY_TEX_DOWNSCALE_MAX	256
@@ -566,8 +567,8 @@ static void ody_tex_pio(struct ody_context *octx, int storage, uint32_t addr, un
 	unsigned x0, y0, x, y, i;
 
 	ody_tex_pio_state(octx, storage, addr, cols, w, h, NULL);
-	for (x0 = 0; x0 < w; x0 += ODY_TEX_STRIP) {
-		const unsigned sw = MIN2(ODY_TEX_STRIP, w - x0);
+	for (x0 = 0; x0 < w; x0 += ODY_TEX_STRIP(octx->screen)) {
+		const unsigned sw = MIN2(ODY_TEX_STRIP(octx->screen), w - x0);
 		const unsigned rw = ody_tex_row_words(st, sw);
 		const unsigned piece = MIN2(ODY_TEX_PIECE_DW, octx->max_dw / 2);
 		const unsigned rows = MAX2(1, MIN2(h, piece / rw));
@@ -1144,7 +1145,7 @@ static void ody_get_tex_sub_image(struct gl_context *ctx, GLint x, GLint y, GLin
  * CopyTex(Sub)Image into a level on the board (coverage 5.2, texture
  * reference 1.4, T for RGBA8 levels from a double-buffered window): the
  * upload pixel state with the copy mode and the destination scissor,
- * then per 32x32 tile, from the top and from the right for a copy to the
+ * then per copy tile (ody_copy_tile), from the top and from the right for a copy to the
  * left, a pixel rectangle with one 0x2031 from the read buffer: w1 source
  * row from the top << 16 | x, w2 texture | level columns << 16 | source
  * pitch, w4 the source format as CopyPixels, w5 the level (3-D: slice)
@@ -1160,6 +1161,7 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 	struct ody_renderbuffer *r = ody_renderbuffer(rb);
 	const int i = ody_tex_board_level(t, img);
 	const bool rtl = x >= sx;
+	const unsigned tile = ody_copy_tile(octx->screen);
 	unsigned lw, lh, cols, tx, ty, nx, ny, k;
 	uint32_t sc[2], w2, w4, w7, addr;
 	int rox, roy, top;
@@ -1190,8 +1192,8 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 	sc[1] = ody_scissor_word(y, y + h - 1);
 	/* source rows from the top of the window */
 	top = (int)r->base.Base.Height - sy - h + roy;
-	nx = (w + ODY_COPY_TILE - 1) / ODY_COPY_TILE;
-	ny = (h + ODY_COPY_TILE - 1) / ODY_COPY_TILE;
+	nx = (w + tile - 1) / tile;
+	ny = (h + tile - 1) / tile;
 
 	ody_cmd_use_bo(octx, t->bo);
 	ody_cmd_space(octx, 2);
@@ -1200,12 +1202,12 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 	ody_tex_pio_state(octx, t->storage, addr, cols, lw, lh, sc);
 	for (ty = 0; ty < ny; ty++) {
 		/* tiles from the top: GL rows from the last tile row down */
-		const unsigned y0 = (ny - 1 - ty) * ODY_COPY_TILE;
-		const unsigned th = MIN2(ODY_COPY_TILE, (unsigned)h - y0);
+		const unsigned y0 = (ny - 1 - ty) * tile;
+		const unsigned th = MIN2(tile, (unsigned)h - y0);
 
 		for (tx = 0; tx < nx; tx++) {
-			const unsigned x0 = (rtl ? nx - 1 - tx : tx) * ODY_COPY_TILE;
-			const unsigned tw = MIN2(ODY_COPY_TILE, (unsigned)w - x0);
+			const unsigned x0 = (rtl ? nx - 1 - tx : tx) * tile;
+			const unsigned tw = MIN2(tile, (unsigned)w - x0);
 			const float l = (float)(x + x0), rr = (float)(x + x0 + tw);
 
 			if (!ody_cmd_fits(octx, 40)) {

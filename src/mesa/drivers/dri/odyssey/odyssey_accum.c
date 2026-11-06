@@ -8,8 +8,9 @@
  * ConfigFb extras E3 and E4 (8 bytes per pixel), two window-sized scratch
  * objects SA and SB stage the values.  Every operation is a sequence of
  * passes: one 0x11017 target, the pixel path state with blend, scale/bias
- * and masks, then 0x2031 copies in 32x32 tiles from the bottom-right of
- * the scissor box.  What the board computes per pass is read from the
+ * and masks, then 0x2031 copies from the bottom-right of the scissor
+ * box: 32x32 tiles on Buzz A minor 1, full-height columns at multiples of
+ * 64 (later Buzz A) / 128 (Buzz B) on the others (variants reference 4, T).  What the board computes per pass is read from the
  * programmed factors (I); the fixed-point format, saturation, the w2 bits
  * 17/18/20 and whether a self-copy reads its own result are open on
  * hardware (marked HW where code depends on them).
@@ -231,6 +232,8 @@ static void ody_acc_pass(struct ody_acc *a, const struct ody_acc_pass *p, uint32
 	const struct ody_acc_buf *dst = p->dst ? p->dst : &a->colour;
 	const struct ody_acc_buf *src = p->src ? p->src : &a->colour;
 	uint32_t w0, w2, w4, w5, w7;
+	const bool a1 = ody_buzz_a1(octx->screen);
+	const int col = ody_copy_tile(octx->screen);
 	int xr, yb;
 	bool first = true;
 
@@ -257,11 +260,12 @@ static void ody_acc_pass(struct ody_acc *a, const struct ody_acc_pass *p, uint32
 		w7 = ODY_ACC_DSTF_E;
 	}
 	ody_acc_prologue(a, p, masks);
-	for (yb = a->y1; yb > a->y0; yb -= ODY_ACC_TILE) {
-		const int yt = MAX2(yb - ODY_ACC_TILE, a->y0);
+	for (yb = a->y1; yb > a->y0; yb = a1 ? yb - ODY_ACC_TILE : a->y0) {
+		const int yt = a1 ? MAX2(yb - ODY_ACC_TILE, a->y0) : a->y0;
+		int xl;
 
-		for (xr = a->x1; xr > a->x0; xr -= ODY_ACC_TILE) {
-			const int xl = MAX2(xr - ODY_ACC_TILE, a->x0);
+		for (xr = a->x1; xr > a->x0; xr = xl) {
+			xl = a1 ? MAX2(xr - ODY_ACC_TILE, a->x0) : MAX2((xr - 1) / col * col, a->x0);
 			const uint32_t pos = (uint32_t)yt << 16 | (uint32_t)xl;
 			unsigned i;
 

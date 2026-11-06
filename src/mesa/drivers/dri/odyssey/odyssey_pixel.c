@@ -867,7 +867,7 @@ static void ody_copy_state(struct ody_context *octx, uint32_t enables, uint32_t 
 }
 
 /*
- * CopyPixels of colour between windows: 0x2031 copies in 32x32 tiles after
+ * CopyPixels of colour between windows: 0x2031 copies in tiles (ody_copy_tile) after
  * the pixel path state with the scissor on the destination (3D 12b,
  * x-copypixels-64, T); the logical front of source (w4) and destination
  * (w2) as memory reference 2a.2; overlapping copies run right to left / bottom
@@ -880,6 +880,7 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	struct gl_framebuffer *dfb = ctx->DrawBuffer, *rfb = ctx->ReadBuffer;
 	struct ody_renderbuffer *t, *r;
 	int sx, sy, dx, dy, ox, oy, rox, roy, sw, dh, rh, tx, ty, tw, th, k;
+	int tile;
 	uint32_t sc[2], w7, w2, w4, spitch, dpitch, enables, masks;
 	bool rtl = false, btt = false;
 	unsigned i;
@@ -947,16 +948,17 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	enables = ody_pixel_enables(octx->hw.enables);
 	masks = octx->hw.masks;
 	ody_copy_state(octx, enables, masks, sc);
-	sw = (w + ODY_COPY_TILE - 1) / ODY_COPY_TILE;
-	for (ty = 0; ty < (h + ODY_COPY_TILE - 1) / ODY_COPY_TILE; ty++) {
-		const int row = btt ? (h - 1) / ODY_COPY_TILE - ty : ty;
+	tile = ody_copy_tile(octx->screen);
+	sw = (w + tile - 1) / tile;
+	for (ty = 0; ty < (h + tile - 1) / tile; ty++) {
+		const int row = btt ? (h - 1) / tile - ty : ty;
 
 		for (tx = 0; tx < sw; tx++) {
 			const int col = rtl ? sw - 1 - tx : tx;
-			const int x0 = col * ODY_COPY_TILE, y0 = row * ODY_COPY_TILE;
+			const int x0 = col * tile, y0 = row * tile;
 
-			tw = MIN2(ODY_COPY_TILE, w - x0);
-			th = MIN2(ODY_COPY_TILE, h - y0);
+			tw = MIN2(tile, w - x0);
+			th = MIN2(tile, h - y0);
 			/* a new batch starts with the pixel path state again */
 			if (!ody_cmd_fits(octx, ODY_COPY_TILE_DW + 16)) {
 				ody_emit_pixel_end(octx, true);

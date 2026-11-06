@@ -48,6 +48,7 @@ struct ody_screen {
 	uint32_t extra_code, extra_base[ODYSSEY_SCREEN_EXTRAS], extra_pitch16[ODYSSEY_SCREEN_EXTRAS];
 	bool ucode;
 	bool stereo;			/* DRM_ODYSSEY_SCREEN: stereo video format at screen creation */
+	uint32_t buzz;			/* ODYSSEY_PARAM_BUZZ: major << 8 | minor */
 	/* board memory: bytes of our BOARD objects against tex_mem, textures in LRU order */
 	uint64_t board_used;
 	simple_mtx_t lru_lock;
@@ -58,6 +59,26 @@ struct ody_screen {
 #define ODY_BUF_RIGHT		(ODYSSEY_BUF_FRONT_RIGHT | ODYSSEY_BUF_BACK_RIGHT)
 #define ODY_BUF_FRONT		(ODYSSEY_BUF_FRONT_LEFT | ODYSSEY_BUF_FRONT_RIGHT)
 #define ODY_BUF_BACK		(ODYSSEY_BUF_BACK_LEFT | ODYSSEY_BUF_BACK_RIGHT)
+
+/*
+ * Board variants (variants reference 4): Buzz A minor 1 keeps the copy and
+ * stencil workarounds, Buzz B takes the larger tiles and strips
+ */
+static inline bool ody_buzz_b(const struct ody_screen *os)
+{
+	return (os->buzz >> 8) >= 1;
+}
+
+static inline bool ody_buzz_a1(const struct ody_screen *os)
+{
+	return os->buzz == 0x001;
+}
+
+/* pixel copy tile: 32 on A minor 1 (T), 64 on later A (T), 128 on B (S, ctx+0x21ee4) */
+static inline unsigned ody_copy_tile(const struct ody_screen *os)
+{
+	return ody_buzz_b(os) ? 128 : ody_buzz_a1(os) ? 32 : 64;
+}
 
 /* eyes of a buffer mask: 1 left, 2 right (the 0x10424 select picks them, 3D 12) */
 static inline unsigned ody_eyes(uint32_t m)

@@ -371,7 +371,8 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	ctx->Const.MaxTextureCoordUnits = 1;
 	ctx->Const.MaxCombinedTextureImageUnits = 1;
 	ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 1;
-	ctx->Const.MaxTextureSize = 2048;
+	/* 512 below 128 MiB, 2048 at 128 MiB (variants reference 3.2, S + T) */
+	ctx->Const.MaxTextureSize = octx->screen->board_mem < (128ull << 20) ? 512 : 2048;
 	ctx->Const.StripTextureBorder = GL_TRUE;
 	ctx->Const.MaxDrawBuffers = 1;
 	ctx->Const.MaxColorAttachments = 1;

@@ -101,7 +101,6 @@
 #define ODY_COPY_RTL		0x80000000	/* w7: right to left */
 #define ODY_COPY_BTT		0x40000000	/* w7: bottom to top */
 #define ODY_COPY_FRONT		0x80000000	/* w2 / w4: logical front */
-#define ODY_COPY_TILE		32
 #define ODY_COPY_TEX_DST	0x3801204b	/* w7 into an RGBA8 texture level (coverage 5.2, T) */
 #define ODY_COPY_TEX		0x80000000	/* w2: texture destination */
 

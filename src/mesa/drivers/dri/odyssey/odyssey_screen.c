@@ -245,6 +245,12 @@ static const __DRIconfig **ody_init_screen(__DRIscreen *driScreen)
 		os->tex_mem = os->board_mem;
 	if (ody_getparam(os->fd, ODYSSEY_PARAM_MAX_SUBMIT_DW, &os->max_submit_dw))
 		os->max_submit_dw = 0;
+	/* a kernel without the parameter: the traced default, Buzz A minor 1 */
+	{
+		uint64_t buzz = 0;
+
+		os->buzz = ody_getparam(os->fd, ODYSSEY_PARAM_BUZZ, &buzz) ? 0x001 : (uint32_t)buzz;
+	}
 	if (!ody_getparam(os->fd, ODYSSEY_PARAM_UCODE, &ucode))
 		os->ucode = ucode == 1;
 	{

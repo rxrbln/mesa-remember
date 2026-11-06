@@ -289,12 +289,18 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		n->blend[1] = (ody_c12(bc[0]) << 12) | ody_c12(bc[1]);
 		n->blend[2] = (ody_c12(bc[2]) << 12) | ody_c12(bc[3]);
 	}
-	n->masks = (ctx->Color.ColorMask & 0x1 ? 1u << 20 : 0) |
-		   (ctx->Color.ColorMask & 0x2 ? 1u << 21 : 0) |
-		   (ctx->Color.ColorMask & 0x4 ? 1u << 22 : 0) |
-		   (ctx->Color.ColorMask & 0x8 ? 1u << 23 : 0) |
-		   (ctx->Depth.Mask ? 1u << 24 : 0) |
-		   ((ctx->Stencil.WriteMask[0] & 0xff) << 12);
+	{
+		uint32_t sm = ctx->Stencil.WriteMask[0] & 0xff;
+
+		/* Buzz A minor 1: libGLcore writes a partial stencil mask as the full mask (T) */
+		if (ody_buzz_a1(octx->screen) && sm && sm != 0xff)
+			sm = 0xff;
+		n->masks = (ctx->Color.ColorMask & 0x1 ? 1u << 20 : 0) |
+			   (ctx->Color.ColorMask & 0x2 ? 1u << 21 : 0) |
+			   (ctx->Color.ColorMask & 0x4 ? 1u << 22 : 0) |
+			   (ctx->Color.ColorMask & 0x8 ? 1u << 23 : 0) |
+			   (ctx->Depth.Mask ? 1u << 24 : 0) | sm << 12;
+	}
 	if (fb) {
 		/* inclusive bounds, rows from the top */
 		const int x0 = fb->_Xmin, x1 = fb->_Xmax - 1;
