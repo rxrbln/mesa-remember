@@ -115,9 +115,10 @@ void ody_update_target(struct ody_context *octx)
 		if (!t && !m && fb->_NumColorDrawBuffers == 1 && !fb->_ColorDrawBuffers[0] &&
 		    _mesa_is_winsys_fbo(fb) && ody_rb_board_target(ody_fb_rb(fb, BUFFER_FRONT_LEFT)))
 			t = ody_fb_rb(fb, BUFFER_FRONT_LEFT);
-		if (t && ody_rb_window(t) && m == (ODYSSEY_BUF_FRONT_LEFT | ODYSSEY_BUF_BACK_LEFT) &&
-		    !octx->frontback_octbytes)
-			m = ODYSSEY_BUF_FRONT_LEFT;
+		/* FRONT_AND_BACK as the front of each eye drawn (mono FL | BL, stereo all four) */
+		if (t && ody_rb_window(t) && (m & ODY_BUF_FRONT) &&
+		    (m & ODY_BUF_BACK) == (m & ODY_BUF_FRONT) << 2 && !octx->frontback_octbytes)
+			m &= ODY_BUF_FRONT;
 	}
 	if (t != octx->target) {
 		ody_prim_end(octx);
@@ -163,8 +164,12 @@ bool ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 {
 	__DRIscreen *screen = octx->dri->driScreenPriv;
 	struct gl_framebuffer *fb = drawable->driverPrivate;
-	struct ody_renderbuffer *front, *back, *ds;
-	unsigned attachments[4], i = 0;
+	struct ody_renderbuffer *front, *ds, *col[4];
+	static const unsigned names[4] = { __DRI_BUFFER_FRONT_LEFT, __DRI_BUFFER_BACK_LEFT,
+					   __DRI_BUFFER_FRONT_RIGHT, __DRI_BUFFER_BACK_RIGHT };
+	static const gl_buffer_index idx[4] = { BUFFER_FRONT_LEFT, BUFFER_BACK_LEFT,
+						BUFFER_FRONT_RIGHT, BUFFER_BACK_RIGHT };
+	unsigned attachments[8], i = 0, j;
 	__DRIbuffer *buffers;
 	bool ok = true;
 	int count, k;
@@ -174,18 +179,19 @@ bool ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 		drawable->lastStamp = drawable->dri2.stamp;
 		return true;
 	}
-	front = ody_fb_rb(fb, BUFFER_FRONT_LEFT);
-	back = ody_fb_rb(fb, BUFFER_BACK_LEFT);
+	for (j = 0; j < 4; j++)
+		col[j] = ody_fb_rb(fb, idx[j]);
+	front = col[0];
 
 	ody_prim_end(octx);
 	ody_sync_framebuffer(octx, fb, false);
 	ody_cmd_flush(octx);
 
-	/* a GL window: both names are its WINDOW object (DESIGN "GL windows") */
-	attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
-	attachments[i++] = 32;
-	if (back) {
-		attachments[i++] = __DRI_BUFFER_BACK_LEFT;
+	/* a GL window: all names are its WINDOW object (DESIGN "GL windows"), stereo 4 */
+	for (j = 0; j < 4; j++) {
+		if (!col[j])
+			continue;
+		attachments[i++] = names[j];
 		attachments[i++] = 32;
 	}
 	buffers = screen->dri2.loader->getBuffersWithFormat(drawable, &drawable->w, &drawable->h,
@@ -195,23 +201,19 @@ bool ody_update_buffers(struct ody_context *octx, __DRIdrawable *drawable)
 		return false;
 
 	for (k = 0; k < count; k++) {
-		struct ody_renderbuffer *rb, *other;
+		struct ody_renderbuffer *rb = NULL, *other = NULL;
 		struct ody_bo *bo = NULL;
 
-		switch (buffers[k].attachment) {
-		case __DRI_BUFFER_FRONT_LEFT:
-			rb = front;
-			other = back;
-			break;
-		case __DRI_BUFFER_BACK_LEFT:
-			rb = back;
-			other = front;
-			break;
-		default:
-			continue;
-		}
+		for (j = 0; j < 4; j++)
+			if (buffers[k].attachment == names[j])
+				rb = col[j];
 		if (!rb)
 			continue;
+		/* another buffer of the window already holds the object */
+		for (j = 0; j < 4; j++)
+			if (col[j] && col[j] != rb && col[j]->bo &&
+			    col[j]->bo->name == buffers[k].name)
+				other = col[j];
 		rb->cpp = buffers[k].cpp;
 		rb->pitch = buffers[k].pitch;
 		if (rb->bo && rb->bo->name == buffers[k].name)

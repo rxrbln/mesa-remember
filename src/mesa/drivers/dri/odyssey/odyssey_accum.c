@@ -613,8 +613,12 @@ static bool ody_acc_setup(struct gl_context *ctx, struct ody_acc *a)
 	front = fb->Attachment[BUFFER_FRONT_LEFT].Renderbuffer ?
 		ody_renderbuffer(fb->Attachment[BUFFER_FRONT_LEFT].Renderbuffer) : NULL;
 	/* traced for double-buffered windows of the 32 byte layer */
+	/* the right eye's 0x2031 bit is not traced: software accumulation there */
 	if (!front || !ody_rb_window(front) || !front->double_buffered || os->main_depth != 32 ||
-	    (octx->fallback & ODY_FALLBACK_NO_BOARD))
+	    (octx->fallback & ODY_FALLBACK_NO_BOARD) ||
+	    (!ODY_COPY_RIGHT_OK && ((octx->draw_buffers & ODY_BUF_RIGHT) ||
+				    (fb->_ColorReadBuffer &&
+				     (ody_renderbuffer(fb->_ColorReadBuffer)->logical & ODY_BUF_RIGHT)))))
 		return false;
 	memset(a, 0, sizeof(*a));
 	a->octx = octx;

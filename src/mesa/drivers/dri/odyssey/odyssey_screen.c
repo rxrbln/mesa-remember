@@ -161,6 +161,25 @@ static __DRIconfig **ody_accum24_configs(__DRIconfig **c)
 	return c;
 }
 
+/* quad-buffered stereo: the double-buffered configs with left and right buffers */
+static __DRIconfig **ody_stereo_configs(__DRIconfig **c)
+{
+	unsigned i, n = 0;
+
+	if (!c)
+		return NULL;
+	for (i = 0; c[i]; i++) {
+		if (!c[i]->modes.doubleBufferMode) {
+			free(c[i]);
+			continue;
+		}
+		c[i]->modes.stereoMode = GL_TRUE;
+		c[n++] = c[i];
+	}
+	c[n] = NULL;
+	return c;
+}
+
 static const __DRIconfig **ody_fill_in_modes(const struct ody_screen *os)
 {
 	static const mesa_format formats[] = {
@@ -181,6 +200,12 @@ static const __DRIconfig **ody_fill_in_modes(const struct ody_screen *os)
 					 msaa_samples, ARRAY_SIZE(msaa_samples), GL_TRUE, GL_FALSE));
 	for (i = 0; os->extra_code >= 1 && i < ARRAY_SIZE(formats); i++)
 		configs = driConcatConfigs(configs, ody_accum24_configs(
+			driCreateConfigs(formats[i], depth_bits, stencil_bits, ARRAY_SIZE(depth_bits),
+					 back_buffer_modes, ARRAY_SIZE(back_buffer_modes),
+					 msaa_samples, ARRAY_SIZE(msaa_samples), GL_TRUE, GL_FALSE)));
+	/* only while the CRTC runs a stereo video format (STEREO windows) */
+	for (i = 0; os->stereo && i < ARRAY_SIZE(formats); i++)
+		configs = driConcatConfigs(configs, ody_stereo_configs(
 			driCreateConfigs(formats[i], depth_bits, stencil_bits, ARRAY_SIZE(depth_bits),
 					 back_buffer_modes, ARRAY_SIZE(back_buffer_modes),
 					 msaa_samples, ARRAY_SIZE(msaa_samples), GL_TRUE, GL_FALSE)));
@@ -225,6 +250,7 @@ static const __DRIconfig **ody_init_screen(__DRIscreen *driScreen)
 		/* the main layer's ConfigFb depth picks the window buffer words */
 		if (!drmIoctl(os->fd, DRM_IOCTL_ODYSSEY_SCREEN, &sc)) {
 			os->main_depth = sc.depth;
+			os->stereo = sc.flags & ODYSSEY_SCREEN_STEREO;
 			os->extra_code = sc.extra_code;
 			memcpy(os->extra_base, sc.extra_base, sizeof(os->extra_base));
 			memcpy(os->extra_pitch16, sc.extra_pitch16, sizeof(os->extra_pitch16));
@@ -282,6 +308,23 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 		rb->logical = ODYSSEY_BUF_BACK_LEFT;
 		rb->double_buffered = true;
 		_mesa_attach_and_own_rb(fb, BUFFER_BACK_LEFT, &rb->base.Base);
+	}
+	/* stereo: the right eye of the same WINDOW object, logical FR 2 / BR 8 */
+	if (visual->stereoMode) {
+		rb = ody_create_renderbuffer(format, false);
+		if (!rb)
+			goto fail;
+		rb->logical = ODYSSEY_BUF_FRONT_RIGHT;
+		rb->double_buffered = visual->doubleBufferMode;
+		_mesa_attach_and_own_rb(fb, BUFFER_FRONT_RIGHT, &rb->base.Base);
+		if (visual->doubleBufferMode) {
+			rb = ody_create_renderbuffer(format, false);
+			if (!rb)
+				goto fail;
+			rb->logical = ODYSSEY_BUF_BACK_RIGHT;
+			rb->double_buffered = true;
+			_mesa_attach_and_own_rb(fb, BUFFER_BACK_RIGHT, &rb->base.Base);
+		}
 	}
 	/* depth and stencil in the window's main pixel (odyssey_depth.c) */
 	if (visual->depthBits) {

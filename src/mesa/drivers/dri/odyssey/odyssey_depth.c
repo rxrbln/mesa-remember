@@ -81,7 +81,8 @@ bool ody_rb_ds_board(const struct ody_context *octx, const struct ody_renderbuff
 static uint32_t ody_ds_flags(const struct ody_context *octx, const struct ody_renderbuffer *orb)
 {
 	return ODYSSEY_XFER_FLAG_WAIT |
-	       (!orb->double_buffered || octx->draw_buffers == ODYSSEY_BUF_FRONT_LEFT ?
+	       (!orb->double_buffered ||
+		((octx->draw_buffers & ODY_BUF_FRONT) && !(octx->draw_buffers & ODY_BUF_BACK)) ?
 		ODYSSEY_XFER_FLAG_FRONT : 0);
 }
 

@@ -45,8 +45,15 @@ struct ody_screen {
 	/* ConfigFb extras: E3, E4 hold 24-bit accumulation (texture reference 5) */
 	uint32_t extra_code, extra_base[ODYSSEY_SCREEN_EXTRAS], extra_pitch16[ODYSSEY_SCREEN_EXTRAS];
 	bool ucode;
+	bool stereo;			/* DRM_ODYSSEY_SCREEN: stereo video format at screen creation */
 	driOptionCache optionCache;
 };
+
+#define ODY_BUF_RIGHT		(ODYSSEY_BUF_FRONT_RIGHT | ODYSSEY_BUF_BACK_RIGHT)
+#define ODY_BUF_FRONT		(ODYSSEY_BUF_FRONT_LEFT | ODYSSEY_BUF_FRONT_RIGHT)
+#define ODY_BUF_BACK		(ODYSSEY_BUF_BACK_LEFT | ODYSSEY_BUF_BACK_RIGHT)
+/* the 0x2031 right-eye bit is not traced yet: right-eye copies take the host path */
+#define ODY_COPY_RIGHT_OK	0
 
 /* geometry engine state: inputs of the transform model and its blocks */
 struct ody_xform {

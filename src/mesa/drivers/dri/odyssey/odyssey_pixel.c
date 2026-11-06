@@ -83,8 +83,10 @@ static uint32_t ody_rb_host_pitch(struct ody_renderbuffer *orb)
 
 static uint32_t ody_xfer_flags(const struct ody_renderbuffer *orb)
 {
+	/* the right eye: refused (-EINVAL) until its descriptor is traced; host storage then */
 	return ODYSSEY_XFER_FLAG_WAIT |
-	       (orb->logical & ODYSSEY_BUF_FRONT_LEFT ? ODYSSEY_XFER_FLAG_FRONT : 0);
+	       (orb->logical & ODY_BUF_FRONT ? ODYSSEY_XFER_FLAG_FRONT : 0) |
+	       (orb->logical & ODY_BUF_RIGHT ? ODYSSEY_XFER_FLAG_RIGHT : 0);
 }
 
 /* rows y0..y0+h-1 (GL) of the buffer into the host copy */
@@ -367,7 +369,8 @@ static struct ody_renderbuffer *ody_fb_ody_rb(struct gl_framebuffer *fb, gl_buff
 void ody_sync_framebuffer(struct ody_context *octx, struct gl_framebuffer *fb, bool invalidate)
 {
 	static const gl_buffer_index idx[] = {
-		BUFFER_FRONT_LEFT, BUFFER_BACK_LEFT, BUFFER_DEPTH, BUFFER_STENCIL,
+		BUFFER_FRONT_LEFT, BUFFER_BACK_LEFT, BUFFER_FRONT_RIGHT, BUFFER_BACK_RIGHT,
+		BUFFER_DEPTH, BUFFER_STENCIL,
 	};
 	unsigned i;
 
@@ -804,6 +807,11 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 		return;
 	}
 	t = octx->target;
+	/* both eyes would need two transfers, a refused right one leaves a half-drawn image */
+	if ((octx->draw_buffers & ODY_BUF_RIGHT) && (octx->draw_buffers & ~ODY_BUF_RIGHT)) {
+		_swrast_DrawPixels(ctx, x, y, w, h, format, type, unpack, pixels);
+		return;
+	}
 	if (!octx->draw_buffers ||
 	    !_mesa_clip_drawpixels(ctx, &x, &y, &w, &h, &clip))
 		return;
@@ -811,7 +819,8 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	if (!src)
 		return;
 	flags = ODYSSEY_XFER_FLAG_WAIT |
-		(octx->draw_buffers & ODYSSEY_BUF_FRONT_LEFT ? ODYSSEY_XFER_FLAG_FRONT : 0);
+		(octx->draw_buffers & ODY_BUF_FRONT ? ODYSSEY_XFER_FLAG_FRONT : 0) |
+		(octx->draw_buffers & ODY_BUF_RIGHT ? ODYSSEY_XFER_FLAG_RIGHT : 0);
 	stage = ody_draw_pixels_stage(ctx, w, h, format, type, &clip, src, &fmt, &pitch, &flags);
 	_mesa_unmap_pbo_source(ctx, &clip);
 	if (!stage) {
@@ -881,7 +890,8 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	r = rfb && _mesa_is_winsys_fbo(rfb) && rfb->_ColorReadBuffer ?
 	    ody_renderbuffer(rfb->_ColorReadBuffer) : NULL;
 	if (type != GL_COLOR || !ody_pixel_rect_ok(ctx) || !ody_rb_window(r) ||
-	    r->bo->pitch16 > 0xff || t->bo->pitch16 > 0xff) {
+	    r->bo->pitch16 > 0xff || t->bo->pitch16 > 0xff ||
+	    (!ODY_COPY_RIGHT_OK && ((r->logical | octx->draw_buffers) & ODY_BUF_RIGHT))) {
 		_swrast_CopyPixels(ctx, srcx, srcy, w, h, dstx, dsty, type);
 		return;
 	}

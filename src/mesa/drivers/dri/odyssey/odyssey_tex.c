@@ -1060,6 +1060,7 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 
 	/* a sub-rectangle of a stale host image would be merged into it: board only */
 	if (!ody_rb_window(r) || r->bo->pitch16 > 0xff || ctx->_ImageTransferState || i < 0 ||
+	    (!ODY_COPY_RIGHT_OK && (r->logical & ODY_BUF_RIGHT)) ||
 	    (t->dirty & (1u << i)) || _mesa_get_format_base_format(rb->Format) != GL_RGBA ||
 	    z < 0 || (unsigned)z >= img->Depth)
 		return false;
