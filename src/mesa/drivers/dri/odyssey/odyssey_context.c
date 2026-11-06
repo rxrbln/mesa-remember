@@ -302,8 +302,31 @@ static void ody_read_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	_mesa_readpixels(ctx, x, y, w, h, format, type, pack, pixels);
 }
 
+/* hinv model names (variants reference): Buzz A V6/V8, Buzz B V10/V12 by memory */
+static const GLubyte *ody_get_string(struct gl_context *ctx, GLenum name)
+{
+	struct ody_screen *os = ody_context(ctx)->screen;
+	unsigned mib = os->board_mem >> 20;
+	bool b = ody_buzz_b(os);
+	const char *model = mib == 32 ? (b ? "V10" : "V6") : mib == 128 ? (b ? "V12" : "V8") :
+			    (b ? "VPro+" : "VPro");
+
+	switch (name) {
+	case GL_VENDOR:
+		return (const GLubyte *)"SGI";
+	case GL_RENDERER:
+		if (!os->renderer[0])
+			snprintf(os->renderer, sizeof(os->renderer), "Mesa DRI SGI VPro %s (Buzz %c%u, %u MiB)",
+				 model, b ? 'B' : 'A', os->buzz & 0xff, mib);
+		return (const GLubyte *)os->renderer;
+	default:
+		return NULL;
+	}
+}
+
 static void ody_init_driver_funcs(struct dd_function_table *functions)
 {
+	functions->GetString = ody_get_string;
 	functions->Draw = ody_draw;
 	functions->ReadPixels = ody_read_pixels;
 	functions->Flush = ody_flush;

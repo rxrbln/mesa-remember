@@ -49,6 +49,7 @@ struct ody_screen {
 	bool ucode;
 	bool stereo;			/* DRM_ODYSSEY_SCREEN: stereo video format at screen creation */
 	uint32_t buzz;			/* ODYSSEY_PARAM_BUZZ: major << 8 | minor */
+	char renderer[64];		/* GL_RENDERER */
 	/* board memory: bytes of our BOARD objects against tex_mem, textures in LRU order */
 	uint64_t board_used;
 	simple_mtx_t lru_lock;
