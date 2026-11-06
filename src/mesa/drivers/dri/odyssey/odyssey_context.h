@@ -75,6 +75,12 @@ static inline bool ody_buzz_a1(const struct ody_screen *os)
 	return os->buzz == 0x001;
 }
 
+/* pixel path, copy and depth/stencil descriptor words traced for the 32 and 8 byte layers */
+static inline bool ody_layer_pixel_words(const struct ody_screen *os)
+{
+	return os->main_depth == 32 || os->main_depth == 8;
+}
+
 /* pixel copy tile: 32 on A minor 1 (T), 64 on later A (T), 128 on B (S, ctx+0x21ee4) */
 static inline unsigned ody_copy_tile(const struct ody_screen *os)
 {
@@ -109,6 +115,7 @@ struct ody_renderbuffer {
 	unsigned cpp, pitch;		/* as the X server reported them */
 	uint32_t logical;		/* ODYSSEY_BUF_* of this buffer of a window */
 	bool double_buffered;		/* the window has a back buffer */
+	bool zpixel;			/* the window's visual has depth in its pixel */
 	bool fbo;			/* user FBO colour buffer in the pbuffer layout */
 	struct gl_texture_image *rtt_image;	/* render to texture: the level drawn */
 	struct gl_framebuffer *rtt_fb;
@@ -432,6 +439,8 @@ static inline bool ody_rb_window(const struct ody_renderbuffer *rb)
 	return rb && rb->bo && rb->bo->domain == ODYSSEY_GEM_DOMAIN_WINDOW;
 }
 uint32_t ody_buffer_mode(const struct ody_context *octx, const struct ody_renderbuffer *rb);
+bool ody_frontback_one_pass(const struct ody_context *octx, const struct ody_renderbuffer *rb);
+uint32_t ody_copy_src_fmt(const struct ody_context *octx, const struct ody_renderbuffer *r);
 void ody_init_pixel_funcs(struct dd_function_table *functions);
 void ody_span_render_start(struct gl_context *ctx);
 void ody_span_render_finish(struct gl_context *ctx);

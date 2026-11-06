@@ -1165,8 +1165,9 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 	uint32_t sc[2], w2, w4, w7, addr;
 	int rox, roy, top;
 
-	/* a sub-rectangle of a stale host image would be merged into it: board only */
-	if (!ody_rb_window(r) || r->bo->pitch16 > 0xff || ctx->_ImageTransferState || i < 0 ||
+	/* a stale host image would be merged into a sub-rectangle: board only; not traced at 8 B */
+	if (!ody_rb_window(r) || octx->screen->main_depth == 8 || r->bo->pitch16 > 0xff ||
+	    ctx->_ImageTransferState || i < 0 ||
 	    (t->dirty & (1u << i)) || _mesa_get_format_base_format(rb->Format) != GL_RGBA ||
 	    z < 0 || (unsigned)z >= img->Depth)
 		return false;

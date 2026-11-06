@@ -73,7 +73,7 @@ static unsigned ody_ds_cpp(const struct ody_renderbuffer *orb)
 bool ody_rb_ds_board(const struct ody_context *octx, const struct ody_renderbuffer *orb)
 {
 	return orb && orb->kind != ODY_RB_COLOR && ody_rb_window(orb) &&
-	       octx->screen->main_depth == 32 && octx->screen->ucode &&
+	       ody_layer_pixel_words(octx->screen) && octx->screen->ucode &&
 	       !(octx->fallback & ODY_FALLBACK_DISABLE);
 }
 

@@ -66,9 +66,33 @@ uint32_t ody_buffer_mode(const struct ody_context *octx, const struct ody_render
 		return rb->double_buffered ? ODY_BUF_WINDOW32_DOUBLE : ODY_BUF_WINDOW32_SINGLE;
 	case 16:
 		return rb->double_buffered ? ODY_BUF_WINDOW16_DOUBLE : ODY_BUF_WINDOW16_SINGLE;
+	case 8:
+		/* the layer offers RGBA8 double without depth or single with it */
+		if (rb->double_buffered != rb->zpixel)
+			return rb->double_buffered ? ODY_BUF_WINDOW8_DOUBLE : ODY_BUF_WINDOW8_DEPTH;
+		return 0;
 	default:
 		return 0;
 	}
+}
+
+/*
+ * libGLcore's FRONT_AND_BACK rule (memory reference 2a.1, S + T): one pass
+ * with both buffers unless w2 field 12..10 is 3 and octbytes is off
+ */
+bool ody_frontback_one_pass(const struct ody_context *octx, const struct ody_renderbuffer *rb)
+{
+	return octx->frontback_octbytes || ((ody_buffer_mode(octx, rb) >> 10) & 7) != 3;
+}
+
+/* 0x2031 w4 of a window source (3D 12b; 8-byte layer: variants reference 5c, T) */
+uint32_t ody_copy_src_fmt(const struct ody_context *octx, const struct ody_renderbuffer *r)
+{
+	if (octx->screen->main_depth == 8)
+		return ODY_COPY_SRC_FMT8 | (r->zpixel ? ODY_COPY_SRC_DEPTH8 : 0) |
+		       (r->logical & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0);
+	return (r->double_buffered ? ODY_COPY_SRC_FMT : ODY_COPY_SRC_FMT_SINGLE) |
+	       (r->logical & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0);
 }
 
 static bool ody_rb_is_board(struct gl_renderbuffer *rb)
@@ -81,10 +105,18 @@ static uint32_t ody_rb_host_pitch(struct ody_renderbuffer *orb)
 	return orb->base.Base.Width * 4;
 }
 
-static uint32_t ody_xfer_flags(const struct ody_renderbuffer *orb)
+/* the 8-byte layer's colour descriptors depend on depth in the window pixel */
+static uint32_t ody_xfer_depth_flag(const struct ody_context *octx,
+				    const struct ody_renderbuffer *orb)
+{
+	return octx->screen->main_depth == 8 && ody_rb_window(orb) && orb->zpixel ?
+	       ODYSSEY_XFER_FLAG_DEPTH : 0;
+}
+
+static uint32_t ody_xfer_flags(const struct ody_context *octx, const struct ody_renderbuffer *orb)
 {
 	/* the right eye: refused (-EINVAL) until its descriptor is traced; host storage then */
-	return ODYSSEY_XFER_FLAG_WAIT |
+	return ODYSSEY_XFER_FLAG_WAIT | ody_xfer_depth_flag(octx, orb) |
 	       (orb->logical & ODY_BUF_FRONT ? ODYSSEY_XFER_FLAG_FRONT : 0) |
 	       (orb->logical & ODY_BUF_RIGHT ? ODYSSEY_XFER_FLAG_RIGHT : 0);
 }
@@ -128,7 +160,7 @@ static bool ody_rb_fetch_rows(struct ody_context *octx, struct ody_renderbuffer 
 	if (ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_HOST, ODYSSEY_FMT_RGBA8888, orb->bo->handle,
 		     orb->stage, (uint64_t)y0 * ody_rb_host_pitch(orb) + x * 4,
 		     ody_rb_host_pitch(orb), x + ox, rb->Height - y0 - h + oy, w, h,
-		     ody_xfer_flags(orb), NULL)) {
+		     ody_xfer_flags(octx, orb), NULL)) {
 		fprintf(stderr, "odyssey: colour buffer readback failed\n");
 		return false;
 	}
@@ -324,7 +356,7 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 		orb->host_dirty = false;
 		return;
 	}
-	if (ody_rb_window(orb) && octx->screen->main_depth == 32) {
+	if (ody_rb_window(orb) && ody_layer_pixel_words(octx->screen)) {
 		const uint32_t sc[2] = { ody_scissor_word(0, rb->Width - 1),
 					 ody_scissor_word(0, rb->Height - 1) };
 		struct ody_hw *hs = &octx->hw;
@@ -338,7 +370,7 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 		ody_emit_pixel_state(octx, ody_pixel_enables(0x02002200), 0x00f00000, ODY_PIX_DRAW,
 				     sc, 0);
 		ody_emit_pixel_end(octx, false);
-		flags = ody_xfer_flags(orb);
+		flags = ody_xfer_flags(octx, orb);
 	}
 	ody_window_origin(octx, orb, &ox, &oy);
 	ody_cmd_finish(octx);
@@ -683,8 +715,7 @@ static bool ody_pixel_rect_ok(struct gl_context *ctx)
 	struct ody_context *octx = ody_context(ctx);
 	const struct ody_renderbuffer *t = octx->target;
 
-	/* pixel path words traced for the 32 byte main layer */
-	return t && ody_rb_window(t) && !octx->fallback && octx->screen->main_depth == 32 &&
+	return t && ody_rb_window(t) && !octx->fallback && ody_layer_pixel_words(octx->screen) &&
 	       ctx->Pixel.ZoomX == 1.0f && ctx->Pixel.ZoomY == 1.0f &&
 	       !ctx->Texture._EnabledCoordUnits && !ctx->Fog.Enabled &&
 	       ctx->Current.RasterPosValid;
@@ -818,8 +849,7 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	src = _mesa_map_pbo_source(ctx, &clip, pixels);
 	if (!src)
 		return;
-	flags = ODYSSEY_XFER_FLAG_WAIT |
-		(octx->draw_buffers & ODY_BUF_FRONT ? ODYSSEY_XFER_FLAG_FRONT : 0);
+	flags = ODYSSEY_XFER_FLAG_WAIT | ody_xfer_depth_flag(octx, t);
 	stage = ody_draw_pixels_stage(ctx, w, h, format, type, &clip, src, &fmt, &pitch, &flags);
 	_mesa_unmap_pbo_source(ctx, &clip);
 	if (!stage) {
@@ -837,14 +867,24 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	ody_cmd_finish(octx);
 	/*
 	 * the eye by the kernel's XFER_FLAG_RIGHT select; two-eye buffers are
-	 * one DMA with select 3 / c in libGLcore, here one per eye
+	 * one DMA with select 3 / c in libGLcore, here one per eye; a
+	 * one-pass FRONT_AND_BACK one per buffer (the select of a transfer)
 	 */
 	k = 0;
-	for (e = 1; !k && e <= 2; e++)
-		if (ody_eyes(octx->draw_buffers) & e)
-			k = ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, fmt, t->bo->handle,
-				     stage, 0, pitch, x + ox, t->base.Base.Height - y - h + oy, w,
-				     h, flags | (e == 2 ? ODYSSEY_XFER_FLAG_RIGHT : 0), NULL);
+	for (e = 0; !k && e < 4; e++) {
+		static const uint32_t bufs[4] = {
+			ODYSSEY_BUF_FRONT_LEFT, ODYSSEY_BUF_FRONT_RIGHT,
+			ODYSSEY_BUF_BACK_LEFT, ODYSSEY_BUF_BACK_RIGHT,
+		};
+		const uint32_t b = bufs[e];
+
+		if (!(octx->draw_buffers & b))
+			continue;
+		k = ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, fmt, t->bo->handle,
+			     stage, 0, pitch, x + ox, t->base.Base.Height - y - h + oy, w, h,
+			     flags | (b & ODY_BUF_FRONT ? ODYSSEY_XFER_FLAG_FRONT : 0) |
+			     (b & ODY_BUF_RIGHT ? ODYSSEY_XFER_FLAG_RIGHT : 0), NULL);
+	}
 	ody_target_drawn(octx);
 	/* descriptors the kernel has no trace for: the software path */
 	if (k == -EINVAL)
@@ -938,11 +978,11 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	}
 	spitch = r->bo->pitch16;
 	dpitch = t->bo->pitch16;
-	w2 = (octx->draw_buffers & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0) | dpitch << 16 |
-	     ODY_COPY_PITCH_RGBA | spitch;
-	w4 = (r->double_buffered ? ODY_COPY_SRC_FMT : ODY_COPY_SRC_FMT_SINGLE) |
-	     (r->logical & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0);
-	w7 = (t->double_buffered ? ODY_COPY_DST_FMT : ODY_COPY_DST_FMT_SINGLE) |
+	w2 = (octx->draw_buffers & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0) | dpitch << 16 | spitch |
+	     (octx->screen->main_depth != 8 || t->zpixel ? ODY_COPY_PITCH_RGBA : 0);
+	w4 = ody_copy_src_fmt(octx, r);
+	w7 = (octx->screen->main_depth == 8 ? ODY_COPY_DST_FMT8 :
+	      t->double_buffered ? ODY_COPY_DST_FMT : ODY_COPY_DST_FMT_SINGLE) |
 	     (rtl ? ODY_COPY_RTL : 0) | (btt ? ODY_COPY_BTT : 0);
 	sc[0] = ody_scissor_word(MAX2(dx, dfb->_Xmin + ox), dx + w - 1);
 	sc[1] = ody_scissor_word(dy, dy + h - 1);

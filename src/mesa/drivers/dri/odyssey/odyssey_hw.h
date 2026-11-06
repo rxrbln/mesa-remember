@@ -78,13 +78,16 @@
 
 /*
  * 0x11017 w2 of the drawables (3D 12e, memory reference 2a.1, 2b.4, T):
- * bits 15..13 bytes per pixel code of the main layer (4 = 32 B, 3 = 16 B),
- * 12..10 3 double / 2 single buffered.
+ * bits 15..13 bytes per pixel code of the main layer (4 = 32 B, 3 = 16 B,
+ * 2 = 8 B), 12..10 3 double / 2 single buffered (2 for every 8 B window).
  */
 #define ODY_BUF_WINDOW32_DOUBLE	0x20408d50
 #define ODY_BUF_WINDOW32_SINGLE	0x20008950
 #define ODY_BUF_WINDOW16_DOUBLE	0x20406d50	/* x-gl-share GL window */
 #define ODY_BUF_WINDOW16_SINGLE	0x20006950	/* X TrueColor drawable */
+/* 8-byte layer visuals (variants reference 5c, T) */
+#define ODY_BUF_WINDOW8_DOUBLE	0x200048d0	/* RGBA8 double, no depth */
+#define ODY_BUF_WINDOW8_DEPTH	0x20004950	/* RGBA8 single, depth 24 (+ stencil 8) */
 #define ODY_BUF_PBUFFER		0x20404d50
 #define ODY_BUF_PIXEL_PATH	0x20000000	/* cleared for pixel rectangles (T) */
 
@@ -98,6 +101,10 @@
 #define ODY_COPY_SRC_FMT_SINGLE	0x12243042	/* w4 of single-buffered windows (gl-drawbuffer-single) */
 #define ODY_COPY_DST_FMT	0x3864204b	/* w7 of double-buffered windows */
 #define ODY_COPY_DST_FMT_SINGLE	0x3824204b	/* w7 of single-buffered windows (T) */
+/* 8-byte layer (variants reference 5c, T): w2 bit 13 and w4 bit 25 only with depth in the pixel */
+#define ODY_COPY_SRC_FMT8	0x10223042
+#define ODY_COPY_DST_FMT8	0x3822204b
+#define ODY_COPY_SRC_DEPTH8	0x02000000
 #define ODY_COPY_RTL		0x80000000	/* w7: right to left */
 #define ODY_COPY_BTT		0x40000000	/* w7: bottom to top */
 #define ODY_COPY_FRONT		0x80000000	/* w2 / w4: logical front */

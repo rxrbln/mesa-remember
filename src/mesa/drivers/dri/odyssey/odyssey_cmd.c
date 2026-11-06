@@ -385,7 +385,8 @@ static void ody_clear_pass(struct gl_context *ctx, uint32_t masks)
  * with the depth as normalized eye distance (libGLcore __glOdyim_Clear
  * 0xd96702c: WindowToNormalizedEyeZ(ClearDepth) * 8589901824.0, S + T).
  * The scissor register clips the rectangle.  Windows: one pass per logical
- * colour buffer (FRONT_AND_BACK clears both, memory reference 2a.1), depth
+ * colour buffer (FRONT_AND_BACK clears both, memory reference 2a.1; one pass
+ * with select 5 under ody_frontback_one_pass, variants reference 5c), depth
  * and stencil with the first pass (their main pixel, 2b.4).  The software
  * rasterizer's depth/stencil is cleared too once fallbacks used it.
  */
@@ -479,8 +480,10 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 				if (!(todo & (1u << j)))
 					continue;
 				o = ody_renderbuffer(fb->Attachment[j].Renderbuffer);
+				/* front and back in one pass where FRONT_AND_BACK primitives are */
 				if (j != i && (!ody_rb_window(t) ||
-					       !(o->logical & ODY_BUF_FRONT) != !(rb->logical & ODY_BUF_FRONT)))
+					       (!ody_frontback_one_pass(octx, t) &&
+						!(o->logical & ODY_BUF_FRONT) != !(rb->logical & ODY_BUF_FRONT))))
 					continue;
 				sel |= ody_rb_window(t) ? o->logical : 0;
 				ody_rb_sync_board(octx, o);

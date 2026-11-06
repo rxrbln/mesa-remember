@@ -84,8 +84,9 @@ bool ody_rb_board_target(const struct ody_renderbuffer *orb)
 /*
  * The drawable and logical buffers of the next batches.  Windows take
  * SetDrawBuffer's request m: FRONT_AND_BACK draws primitives into the
- * front only unless the octbytes option is set, glClear does both
- * (libGLcore __glOdyim_DrawBuffer, memory reference 2a.1, S + T).
+ * front only unless the octbytes option is set or the window's w2 field
+ * 12..10 is not 3 (8-byte layer), glClear does both (libGLcore
+ * __glOdyim_DrawBuffer, memory reference 2a.1, S + T).
  */
 void ody_update_target(struct ody_context *octx)
 {
@@ -117,7 +118,7 @@ void ody_update_target(struct ody_context *octx)
 			t = ody_fb_rb(fb, BUFFER_FRONT_LEFT);
 		/* FRONT_AND_BACK as the front of each eye drawn (mono FL | BL, stereo all four) */
 		if (t && ody_rb_window(t) && (m & ODY_BUF_FRONT) &&
-		    (m & ODY_BUF_BACK) == (m & ODY_BUF_FRONT) << 2 && !octx->frontback_octbytes)
+		    (m & ODY_BUF_BACK) == (m & ODY_BUF_FRONT) << 2 && !ody_frontback_one_pass(octx, t))
 			m &= ODY_BUF_FRONT;
 	}
 	if (t != octx->target) {

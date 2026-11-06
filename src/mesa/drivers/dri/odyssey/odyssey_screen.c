@@ -196,6 +196,28 @@ static const __DRIconfig **ody_fill_in_modes(const struct ody_screen *os)
 	__DRIconfig **configs = NULL;
 	unsigned int i;
 
+	/*
+	 * 8-byte layer (variants reference 5c, T): RGBA8 double without depth,
+	 * single with depth 24 and stencil 0 / 8, 16-bit accumulation in software
+	 */
+	if (os->main_depth == 8) {
+		static const GLenum db_mode[] = { __DRI_ATTRIB_SWAP_UNDEFINED };
+		static const GLenum sb_mode[] = { __DRI_ATTRIB_SWAP_NONE };
+		static const uint8_t db_depth[] = { 0 }, db_stencil[] = { 0 };
+
+		for (i = 0; i < ARRAY_SIZE(formats); i++) {
+			configs = driConcatConfigs(configs,
+				driCreateConfigs(formats[i], db_depth, db_stencil, 1, db_mode, 1,
+						 msaa_samples, ARRAY_SIZE(msaa_samples), GL_TRUE, GL_FALSE));
+			configs = driConcatConfigs(configs,
+				driCreateConfigs(formats[i], depth_bits + 1, stencil_bits + 1, 2, sb_mode,
+						 1, msaa_samples, ARRAY_SIZE(msaa_samples), GL_TRUE,
+						 GL_FALSE));
+		}
+		if (!configs)
+			fprintf(stderr, "odyssey: error creating FBConfig\n");
+		return (const __DRIconfig **)configs;
+	}
 	for (i = 0; i < ARRAY_SIZE(formats); i++)
 		configs = driConcatConfigs(configs,
 			driCreateConfigs(formats[i], depth_bits, stencil_bits, ARRAY_SIZE(depth_bits),
@@ -270,7 +292,7 @@ static const __DRIconfig **ody_init_screen(__DRIscreen *driScreen)
 			if (!os->extra_base[0] || !os->extra_base[1])
 				os->extra_code = 0;
 		}
-		if (os->main_depth != 32 && os->main_depth != 16)
+		if (os->main_depth != 32 && os->main_depth != 16 && os->main_depth != 8)
 			fprintf(stderr, "odyssey: display set depth %u: GL windows in software\n",
 				os->main_depth);
 	}
@@ -313,6 +335,7 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 		goto fail;
 	rb->logical = ODYSSEY_BUF_FRONT_LEFT;
 	rb->double_buffered = visual->doubleBufferMode;
+	rb->zpixel = visual->depthBits > 0;
 	_mesa_attach_and_own_rb(fb, BUFFER_FRONT_LEFT, &rb->base.Base);
 	if (visual->doubleBufferMode) {
 		rb = ody_create_renderbuffer(format, false);
@@ -320,6 +343,7 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 			goto fail;
 		rb->logical = ODYSSEY_BUF_BACK_LEFT;
 		rb->double_buffered = true;
+		rb->zpixel = visual->depthBits > 0;
 		_mesa_attach_and_own_rb(fb, BUFFER_BACK_LEFT, &rb->base.Base);
 	}
 	/* stereo: the right eye of the same WINDOW object, logical FR 2 / BR 8 */
@@ -329,6 +353,7 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 			goto fail;
 		rb->logical = ODYSSEY_BUF_FRONT_RIGHT;
 		rb->double_buffered = visual->doubleBufferMode;
+		rb->zpixel = visual->depthBits > 0;
 		_mesa_attach_and_own_rb(fb, BUFFER_FRONT_RIGHT, &rb->base.Base);
 		if (visual->doubleBufferMode) {
 			rb = ody_create_renderbuffer(format, false);
@@ -336,6 +361,7 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 				goto fail;
 			rb->logical = ODYSSEY_BUF_BACK_RIGHT;
 			rb->double_buffered = true;
+			rb->zpixel = visual->depthBits > 0;
 			_mesa_attach_and_own_rb(fb, BUFFER_BACK_RIGHT, &rb->base.Base);
 		}
 	}
@@ -345,6 +371,7 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 		if (!rb)
 			goto fail;
 		rb->double_buffered = visual->doubleBufferMode;
+		rb->zpixel = visual->depthBits > 0;
 		_mesa_attach_and_own_rb(fb, BUFFER_DEPTH, &rb->base.Base);
 	}
 	if (visual->stencilBits) {
@@ -352,6 +379,7 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 		if (!rb)
 			goto fail;
 		rb->double_buffered = visual->doubleBufferMode;
+		rb->zpixel = visual->depthBits > 0;
 		_mesa_attach_and_own_rb(fb, BUFFER_STENCIL, &rb->base.Base);
 	}
 	/*
