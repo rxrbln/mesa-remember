@@ -233,6 +233,9 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		e |= 1u << 5;
 	if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode != GL_FRONT_AND_BACK)
 		e |= 1u << 8;
+	/* two-sided lighting on the GE (lightmodel-twoside, disable-light0 / -lighting, T) */
+	if (n->ge.lit && n->ge.twoside)
+		e |= 1u << 11;
 	if (ctx->Light.ShadeModel == GL_FLAT)
 		e |= 1u << 12;
 	if (ctx->Color.AlphaEnabled)
