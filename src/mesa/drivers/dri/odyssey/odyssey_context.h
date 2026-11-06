@@ -264,7 +264,8 @@ struct ody_context {
 	int edgeflag;			/* flag on the board, -1 unknown */
 	bool edge_hw;			/* this draw sends edge-flag words */
 	bool edge_every;		/* per-vertex flags: a word before every vertex (T) */
-	unsigned edge_prim;		/* 0 none, 1 vertex flags, 2 all edges (strips, fans) */
+	unsigned edge_prim;		/* 0 none, 1 vertex flags, 2 all edges (strips, fans), 3 array words */
+	bool edge_array;		/* FILL with EDGE_FLAG_ARRAY on the GE path: a word per vertex (T) */
 	int edge_override;		/* flag of the next vertex, -1 its own */
 	struct ody_speclut *speclut;	/* soft clip power tables per exponent */
 	unsigned nspeclut, speclut_size;
@@ -279,6 +280,16 @@ struct ody_context {
 				  GLenum internalFormat, GLuint width, GLuint height);
 	uint32_t batch_draw, batch_read, batch_buffers;	/* of the open batch */
 	bool frontback_octbytes;		/* driconf: FRONT_AND_BACK in one pass */
+	bool setprogram_vendor;			/* driconf: SetProgram whenever libGLcore re-runs it */
+	/* GL state of libGLcore's dirty groups 0x4000, 0x0800, 0x1000 (GE reference 3a) */
+	struct ody_sp_key {
+		double near, far;
+		GLenum depthfunc, fogmode;
+		GLfloat linewidth, pointsize, fogdensity, fogstart, fogend;
+		uint32_t enables;
+	} sp_key;
+	bool sp_key_valid;
+	bool sp_dirty;			/* texture state or scissor calls since the last validation */
 	struct gl_texture_object *tex_bound;	/* texture of hw.texlevel */
 	unsigned tex_stamp;
 

@@ -437,6 +437,8 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	octx->trace_marks = env_var_as_boolean("ODYSSEY_TRACE_MARKS", false);
 	octx->frontback_octbytes = driQueryOptionb(&octx->optionCache,
 						   "odyssey_frontback_octbytes");
+	octx->setprogram_vendor = driQueryOptionb(&octx->optionCache,
+						  "odyssey_setprogram_vendor");
 
 	/* the traced blend factors, equations and constant colour (3D 9) */
 	ctx->Extensions.EXT_blend_color = true;

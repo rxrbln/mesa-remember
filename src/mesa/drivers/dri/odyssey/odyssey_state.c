@@ -717,7 +717,7 @@ static void ody_ge_put_leave(struct ody_context *octx, const struct ody_hw *n)
  * the eye planes only.
  */
 static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const struct ody_hw *n,
-			bool full, bool mv, bool force, bool leave)
+			bool full, bool mv, bool force, bool leave, bool setprog)
 {
 	const struct ody_ge *ge = &n->ge;
 	const bool planes_only = !force && full && ody_ge_same_but_planes(&o->ge, ge);
@@ -778,8 +778,8 @@ static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const 
 			octx->ge_lights_valid = true;
 		}
 	}
-	/* every validation ends with the SetProgram block (ge reference 3; frustum, ortho, T) */
-	{
+	/* the SetProgram block (ge reference 3, 3a) */
+	if (setprog) {
 		const bool overlay = ge->overlay && (force || octx->overlay_loaded != ge->overlay);
 
 		ody_ge_put_trailer(ody_put_cmd, octx, ge, ge->sel33, force ? -1 : o->ge.patch, overlay,
@@ -856,13 +856,46 @@ static void ody_emit_tex(struct ody_context *octx, const struct ody_hw *n, bool 
 	ody_out_n(octx, tex_1c, ARRAY_SIZE(tex_1c));
 }
 
+/*
+ * The GL state of libGLcore's dirty groups that re-run SetProgram besides
+ * the program, matrices and texture (GE reference 3a, S + T): depth range
+ * 0x4000; depth func, line width, point size, the enables of depth,
+ * stencil and alpha test, blend, logic op and smoothing 0x0800; fog mode,
+ * density, start, end 0x1000.  true: changed since the last validation.
+ */
+static bool ody_sp_key_update(struct gl_context *ctx, struct ody_context *octx)
+{
+	const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
+	struct ody_sp_key k;
+	bool changed;
+
+	memset(&k, 0, sizeof(k));
+	k.near = vp->Near;
+	k.far = vp->Far;
+	k.depthfunc = ctx->Depth.Func;
+	k.linewidth = ctx->Line.Width;
+	k.pointsize = ctx->Point.Size;
+	k.enables = (ctx->Depth.Test ? 1 : 0) | (_mesa_stencil_is_enabled(ctx) ? 2 : 0) |
+		    (ctx->Color.AlphaEnabled ? 4 : 0) | (ctx->Color.BlendEnabled & 1 ? 8 : 0) |
+		    (ctx->Color.ColorLogicOpEnabled ? 0x10 : 0) | (ctx->Line.SmoothFlag ? 0x20 : 0) |
+		    (ctx->Point.SmoothFlag ? 0x40 : 0) | (ctx->Polygon.SmoothFlag ? 0x80 : 0);
+	k.fogmode = ctx->Fog.Mode;
+	k.fogdensity = ctx->Fog.Density;
+	k.fogstart = ctx->Fog.Start;
+	k.fogend = ctx->Fog.End;
+	changed = !octx->sp_key_valid || memcmp(&k, &octx->sp_key, sizeof(k));
+	octx->sp_key = k;
+	octx->sp_key_valid = true;
+	return changed;
+}
+
 /* bring the board to the GL state: called before every draw */
 void ody_validate(struct gl_context *ctx)
 {
 	struct ody_context *octx = ody_context(ctx);
 	struct ody_hw *o = &octx->hw, nw = octx->hw, *n = &nw;
 	const bool force = !octx->hw_valid;
-	bool variant, raster, ge_full, leave, tex;
+	bool variant, raster, ge_full, leave, tex, prog, setprog;
 
 	if (ctx->NewState)
 		_mesa_update_state(ctx);
@@ -908,8 +941,21 @@ void ody_validate(struct gl_context *ctx)
 		 CHANGED(blend) || CHANGED(masks) || CHANGED(scissor) || CHANGED(widths) ||
 		 CHANGED(lstipple) || CHANGED(pstipple) || CHANGED(texenv) || CHANGED(fog);
 	tex = variant || CHANGED(texsetup) || CHANGED(tex13) || CHANGED(texlevel);
+	prog = force || o->ge.nprog != n->ge.nprog ||
+	       memcmp(o->ge.prog, n->ge.prog, sizeof(n->ge.prog)) ||
+	       memcmp(o->ge.entry, n->ge.entry, sizeof(n->ge.entry)) ||
+	       memcmp(o->ge.sel33, n->ge.sel33, sizeof(n->ge.sel33)) || o->ge.patch != n->ge.patch ||
+	       (n->ge.overlay && octx->overlay_loaded != n->ge.overlay);
+	/* libGLcore's dirty groups (GE reference 3a) or only a changed program (driconf) */
+	setprog = ody_sp_key_update(ctx, octx) || octx->sp_dirty;
+	octx->sp_dirty = false;
+	setprog = prog || (octx->setprogram_vendor && (setprog || tex || CHANGED(texenv)));
 	if (ge_full || CHANGED(comb) || CHANGED(v1df) || CHANGED(mv) || CHANGED(norm)) {
-		ody_emit_ge(octx, o, n, ge_full, force || CHANGED(mv) || CHANGED(norm), force, leave);
+		ody_emit_ge(octx, o, n, ge_full, force || CHANGED(mv) || CHANGED(norm), force, leave,
+			    setprog || octx->setprogram_vendor);
+	} else if (setprog) {
+		ody_ge_put_trailer(ody_put_cmd, octx, &n->ge, n->ge.sel33, o->ge.patch, false, false);
+		ody_ge_put_entries(ody_put_cmd, octx, n->ge.entry);
 	}
 	if (raster) {
 		ody_emit_sync(octx);
@@ -1100,6 +1146,9 @@ static void ody_invalidate_state(struct gl_context *ctx)
 {
 	GLuint new_state = ctx->NewState;
 
+	/* libGLcore's texture group 0x0200 and the scissor writer re-run SetProgram (GE reference 3a) */
+	if (new_state & (_NEW_TEXTURE_OBJECT | _NEW_TEXTURE_STATE | _NEW_SCISSOR))
+		ody_context(ctx)->sp_dirty = true;
 	/* the scissor and buffer bounds the validation and the pixel paths clip with */
 	if (new_state & (_NEW_BUFFERS | _NEW_SCISSOR | _NEW_VIEWPORT))
 		_mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);

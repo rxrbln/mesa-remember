@@ -33,6 +33,9 @@ static const driOptionDescription ody_driconf[] = {
 		DRI_CONF_OPT_B(odyssey_frontback_octbytes, false,
 			       "GL_FRONT_AND_BACK primitives into both buffers in one pass "
 			       "(IRIX GL_ODY_FRONTBACK_OCTBYTES)")
+		DRI_CONF_OPT_B(odyssey_setprogram_vendor, true,
+			       "Re-run the GE SetProgram block whenever libGLcore does "
+			       "(off: only when the program, stub or overlay changes)")
 	DRI_CONF_SECTION_END
 };
 
@@ -351,9 +354,18 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 		rb->double_buffered = visual->doubleBufferMode;
 		_mesa_attach_and_own_rb(fb, BUFFER_STENCIL, &rb->base.Base);
 	}
-	/* accumulation stays in swrast (3D 9b: host buffer or extra-buffer passes) */
-	_swrast_add_soft_renderbuffers(fb, GL_FALSE, GL_FALSE, GL_FALSE,
-				       visual->accumRedBits > 0, GL_FALSE);
+	/*
+	 * accumulation: the board's 24-bit path (odyssey_accum.c) or the
+	 * host's 16-bit storage; swrast's helper refuses 24-bit visuals
+	 */
+	if (visual->accumRedBits > 0) {
+		struct gl_renderbuffer *acc = _swrast_new_soft_renderbuffer(NULL, 0);
+
+		if (!acc)
+			goto fail;
+		acc->InternalFormat = GL_RGBA16_SNORM;
+		_mesa_attach_and_own_rb(fb, BUFFER_ACCUM, acc);
+	}
 	drawable->driverPrivate = fb;
 	return GL_TRUE;
 fail:

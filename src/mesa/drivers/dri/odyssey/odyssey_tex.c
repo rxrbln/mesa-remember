@@ -594,11 +594,10 @@ static void ody_tex_pio(struct ody_context *octx, int storage, uint32_t addr, un
 			ody_out(octx, ODY_VERTEX2I_RP);
 			ody_outf(octx, 0.0f);
 			ody_outf(octx, 0.0f);
-			if (st->alpha8 || sw >= 16) {
-				ody_out(octx, ODY_R_ROW);
-				ody_out(octx, st->alpha8 ? 0x0f001042 : 0x0f00104b);
-				ody_out(octx, ODY_ROW_START);
-			}
+			/* the rectangle's row word, also before rows narrower than 16 (tx-chain-64, T) */
+			ody_out(octx, ODY_R_ROW);
+			ody_out(octx, st->alpha8 ? 0x0f001042 : 0x0f00104b);
+			ody_out(octx, ODY_ROW_START);
 			for (y = y0; y < y0 + sh; y++) {
 				const GLubyte *row = texels + ((size_t)y * w + x0) * bpp;
 
@@ -1272,7 +1271,7 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 	bool mipmap, is3d;
 	unsigned i, w, h, d, nlevels, nreduced = 0, shift = 0, b, maxw;
 	int storage, st;
-	uint32_t env, entry0[3];
+	uint32_t env;
 	const GLfloat *ec = fu->EnvColor;
 	float lod;
 
@@ -1447,18 +1446,19 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 	} else {
 		hw->tex13[3] = nreduced << 8;
 	}
-	/* all 64 entries, unused ones naming level 0 (1.2) */
-	entry0[0] = t->bo->board_base + t->off[0];
-	entry0[1] = ody_storages[st].level_fmt << 16 | ody_tex_cols(w);
-	entry0[2] = 0;
+	/*
+	 * all 64 entries (1.2, T tx-sq-64): present levels with address and
+	 * format, absent ones up to log2 of the size with the format only,
+	 * the rest 0 (a fresh group page)
+	 */
 	for (i = 0; i < ODY_TEXLEVELS; i++) {
+		memset(hw->texlevel[i], 0, sizeof(hw->texlevel[i]));
 		if (i < nlevels && !(is3d && i)) {
 			hw->texlevel[i][0] = t->bo->board_base + t->off[i];
 			hw->texlevel[i][1] = ody_storages[st].level_fmt << 16 |
 					     ody_tex_cols(MAX2(w >> i, 1));
-			hw->texlevel[i][2] = 0;
-		} else {
-			memcpy(hw->texlevel[i], entry0, sizeof(entry0));
+		} else if (i <= ody_log2(maxw)) {
+			hw->texlevel[i][1] = ody_storages[st].level_fmt << 16;
 		}
 	}
 	hw->texlevels = ODY_TEXLEVELS;

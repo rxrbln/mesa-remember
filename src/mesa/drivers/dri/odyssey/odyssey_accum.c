@@ -694,6 +694,9 @@ static GLboolean ody_accum(struct gl_context *ctx, GLenum op, GLfloat value, GLi
 	(void)width;
 	(void)height;
 	ody_mark(ody_context(ctx), "accum 0x%x %g", op, value);
+	/* ACCUM 0, ADD 0 and MULT 1 send nothing (gl-accum a-accum-0, a-add-0, a-mult-1, T) */
+	if (((op == GL_ACCUM || op == GL_ADD) && value == 0.0f) || (op == GL_MULT && value == 1.0f))
+		return GL_TRUE;
 	if (!ody_acc_setup(ctx, &a))
 		return GL_FALSE;
 	if (a.x1 > a.x0 && a.y1 > a.y0) {

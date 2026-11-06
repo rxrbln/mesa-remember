@@ -54,7 +54,7 @@ static inline unsigned ody_vertex_words(struct gl_context *ctx)
 	struct ody_context *octx = ody_context(ctx);
 
 	return (ctx->Texture._EnabledCoordUnits ? 15 : 10) +
-	       (octx->hw_tcl && octx->hw.ge.lit ? 4 : 0) + octx->edge_hw;
+	       (octx->hw_tcl && octx->hw.ge.lit ? 4 : 0) + (octx->edge_hw || octx->edge_array);
 }
 
 /* edge-flag word when the board holds another flag; per-vertex flags: every vertex (T) */
@@ -78,7 +78,13 @@ static inline void ody_edge_vert(struct gl_context *ctx, GLuint e)
 		f = octx->edge_override;
 		octx->edge_override = -1;
 	} else {
-		f = octx->edge_prim == 2 || TNL_CONTEXT(ctx)->vb.EdgeFlag[e];
+		const struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+
+		f = octx->edge_prim == 2 ||
+		    (octx->edge_prim == 3 ?
+		     ((const GLfloat *)((const GLubyte *)VB->AttribPtr[_TNL_ATTRIB_EDGEFLAG]->data +
+					e * VB->AttribPtr[_TNL_ATTRIB_EDGEFLAG]->stride))[0] != 0.0f :
+		     VB->EdgeFlag[e]);
 	}
 	ody_edge_out(octx, f);
 }
@@ -180,7 +186,10 @@ static void ody_emit_prim(struct gl_context *ctx, GLenum mode, const GLuint *elt
 	if (count < min)
 		return;
 	v0 = IDX(start);
-	if (octx->edge_hw)
+	/* FILL with an edge flag array: libGLcore's ArrayElement sends the flag of every vertex */
+	if (octx->edge_array)
+		octx->edge_prim = 3;
+	else if (octx->edge_hw)
 		octx->edge_prim = mode == GL_TRIANGLES || mode == GL_QUADS || mode == GL_POLYGON ? 1 :
 				  mode >= GL_TRIANGLES ? 2 : 0;
 
@@ -1267,6 +1276,7 @@ static void ody_run_pipeline(struct gl_context *ctx)
 	}
 	octx->tri_flags = 0;
 	octx->edge_hw = false;
+	octx->edge_array = false;
 	if (!octx->fallback) {
 		const GLvector4f *ef = VB->AttribPtr[_TNL_ATTRIB_EDGEFLAG];
 
@@ -1275,6 +1285,8 @@ static void ody_run_pipeline(struct gl_context *ctx)
 		/* unfilled modes per face and their offsets on the board with edge-flag words (T) */
 		octx->edge_hw = VB->EdgeFlag != NULL;
 		octx->edge_every = ef && ef->stride;
+		/* the GE path only: tnl's clipped vertices have no attribute entry */
+		octx->edge_array = !VB->EdgeFlag && octx->edge_every && octx->hw_tcl;
 		if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
 			octx->tri_flags |= ODY_TRI_CULL_ALL;
 	}
