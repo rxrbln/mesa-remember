@@ -217,12 +217,13 @@ static double ody_window_to_eye_z(const struct ody_xform *xf, float wz)
 	}
 	ze = -(C - t * D) / (A - t * B);
 	pole = -D / B;
+	/* points on the far side of the pole clamp (0xd9f8204 / 0xd9f823c branch if not taken) */
 	if (B > 0.0) {
-		if (ze <= pole)
+		if (!(ze <= pole))
 			return (float)ze;
 		return (float)(ff < nn ? nn : ff);
 	}
-	if (pole <= ze)
+	if (!(pole <= ze))
 		return (float)ze;
 	return (float)(nn < ff ? nn : ff);
 }
@@ -644,6 +645,7 @@ struct ody_lights {
 	enum ody_lkind k[ODY_GE_LIGHTS];
 	bool att[ODY_GE_LIGHTS], spot[ODY_GE_LIGHTS];
 	unsigned n, ndir, npos, nposg;
+	bool dirspot;		/* a directional spot light: no GE program has its term */
 };
 
 static void ody_ge_light_setup(struct gl_context *ctx, struct ody_lights *L)
@@ -660,6 +662,7 @@ static void ody_ge_light_setup(struct gl_context *ctx, struct ody_lights *L)
 						     lu->LinearAttenuation != 0.0f ||
 						     lu->QuadraticAttenuation != 0.0f);
 		L->spot[i] = L->k[i] != ODY_L_DIR && lu->SpotCutoff != 180.0f;
+		L->dirspot |= L->k[i] == ODY_L_DIR && lu->SpotCutoff != 180.0f;
 		L->ndir += L->k[i] == ODY_L_DIR;
 		L->npos += L->k[i] == ODY_L_POS;
 		L->nposg += L->k[i] == ODY_L_POSG;
@@ -690,6 +693,9 @@ static bool ody_ge_light_program(struct gl_context *ctx, bool textured, struct o
 	const unsigned *n = &L.n;
 
 	ody_ge_light_setup(ctx, &L);
+	/* libGLcore drops the spot of directional lights; GL applies it (software transform) */
+	if (L.dirspot)
+		return false;
 
 	if (sep) {
 		const GLfloat *sp = ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_SPECULAR];
@@ -758,6 +764,8 @@ static bool ody_ge_lit_core(struct gl_context *ctx, bool texgen, struct ody_ge *
 	    lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR)
 		return false;
 	ody_ge_light_setup(ctx, &L);
+	if (L.dirspot)
+		return false;
 	if (L.n && L.ndir == L.n && L.n <= 4) {
 		*stub = L.n <= 2 ? ODY_GE_STUB_5D4 : ODY_GE_STUB_64B;
 		return L.n <= 2 ? ody_ge_set(core, l437, 4, 0x5c9, 0x5da, 0x5ea, 0) :
