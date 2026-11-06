@@ -27,6 +27,7 @@
 #include "main/texobj.h"
 #include "main/texstore.h"
 #include "main/texformat.h"
+#include "main/texgetimage.h"
 #include "main/texcompress.h"
 #include "main/format_unpack.h"
 #include "drivers/common/meta.h"
@@ -84,6 +85,7 @@ struct ody_tex_obj {
 	uint32_t off[ODY_TEX_MAX_LEVELS];	/* level starts in 16-byte units */
 	unsigned base_level, shift;		/* GL level of board level 0, downscale */
 	uint32_t dirty;				/* board levels to load, bit per level */
+	uint32_t stale;				/* GL levels whose host image the board holds newer */
 };
 
 /* texels handed to the PIO upload */
@@ -97,6 +99,8 @@ static inline struct ody_tex_obj *ody_tex_obj(struct gl_texture_object *t)
 {
 	return (struct ody_tex_obj *)t;
 }
+
+static void ody_tex_refresh_all(struct gl_context *ctx, struct ody_tex_obj *t);
 
 static int ody_storage_of(const struct gl_texture_image *img)
 {
@@ -209,6 +213,7 @@ static void ody_teximage(struct gl_context *ctx, GLuint dims, struct gl_texture_
 {
 	ody_mark(ody_context(ctx), "teximage %ux%u 0x%x", img->Width, img->Height,
 		 img->InternalFormat);
+	ody_tex_obj(img->TexObject)->stale &= ~(1u << img->Level);
 	_mesa_store_teximage(ctx, dims, img, format, type, pixels, packing);
 	ody_tex_dirty(ctx, img);
 }
@@ -228,6 +233,7 @@ static void ody_compressed_teximage(struct gl_context *ctx, GLuint dims,
 {
 	ody_mark(ody_context(ctx), "compressedteximage %ux%u 0x%x", img->Width, img->Height,
 		 img->InternalFormat);
+	ody_tex_obj(img->TexObject)->stale &= ~(1u << img->Level);
 	_mesa_store_compressed_teximage(ctx, dims, img, size, data);
 	ody_tex_dirty(ctx, img);
 }
@@ -255,10 +261,10 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 
 /*
  * glCopyTex(Sub)Image: a level on the board gets the framebuffer copy
- * (coverage 5.2); the host image, which swrast samples and re-uploads
- * come from, takes the read buffer region through its host copy (one
- * transfer of the rows), else uploaded at the next validation.  Until
- * the kernel reads TEXTURE objects back, the host copy stays the master.
+ * (coverage 5.2) and its host image goes stale, read back from the board
+ * when a host consumer maps it; otherwise the read buffer region through
+ * its host copy (one transfer of the rows) into the image, uploaded at
+ * the next validation.
  */
 static void ody_copy_tex_sub_image(struct gl_context *ctx, GLuint dims,
 				   struct gl_texture_image *img, GLint x, GLint y, GLint z,
@@ -269,7 +275,6 @@ static void ody_copy_tex_sub_image(struct gl_context *ctx, GLuint dims,
 	float *buf;
 	GLubyte *map;
 	GLint stride, r;
-	bool board;
 
 	ody_mark(ody_context(ctx), "copytexsubimage %dx%d", w, h);
 	if (_mesa_is_format_compressed(img->TexFormat) ||
@@ -280,7 +285,10 @@ static void ody_copy_tex_sub_image(struct gl_context *ctx, GLuint dims,
 		return;
 	}
 	ody_prepare_render(ody_context(ctx));
-	board = !depth && ody_copy_tex_board(ctx, img, x, y, z, rb, sx, sy, w, h);
+	if (!depth && ody_copy_tex_board(ctx, img, x, y, z, rb, sx, sy, w, h)) {
+		ody_tex_obj(img->TexObject)->stale |= 1u << img->Level;
+		return;
+	}
 	buf = malloc((size_t)w * h * comps * sizeof(float));
 	if (!buf) {
 		_mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyTexSubImage");
@@ -300,13 +308,9 @@ static void ody_copy_tex_sub_image(struct gl_context *ctx, GLuint dims,
 					      (GLfloat (*)[4])(buf + (size_t)r * w * 4));
 	}
 	ctx->Driver.UnmapRenderbuffer(ctx, rb);
-	if (board)
-		_mesa_store_texsubimage(ctx, dims, img, x, y, z, w, h, 1, GL_RGBA, GL_FLOAT, buf,
-					&ctx->DefaultPacking);
-	else
-		ctx->Driver.TexSubImage(ctx, dims, img, x, y, z, w, h, 1,
-					depth ? GL_DEPTH_COMPONENT : GL_RGBA, GL_FLOAT, buf,
-					&ctx->DefaultPacking);
+	ctx->Driver.TexSubImage(ctx, dims, img, x, y, z, w, h, 1,
+				depth ? GL_DEPTH_COMPONENT : GL_RGBA, GL_FLOAT, buf,
+				&ctx->DefaultPacking);
 	free(buf);
 }
 
@@ -811,6 +815,7 @@ static bool ody_tex_layout(struct ody_context *octx, struct ody_tex_obj *t, int 
 	if (t->bo && t->storage == storage && t->w == w && t->h == h && t->d == d &&
 	    t->nlevels == nlevels && t->nreduced == nreduced)
 		return true;
+	ody_tex_refresh_all(&octx->ctx, t);
 	ody_tex_release(octx, t);
 	for (i = 0; i < nlevels; i++) {
 		t->off[i] = units;
@@ -910,6 +915,126 @@ static uint32_t ody_log2(unsigned v)
  * textured); loads levels that changed.  false: the software fallback.
  */
 /*
+ * The board level of a GL image as an unscaled RGBA8 / RGB8 level of the
+ * current layout with the host format bytes R, G, B, A; -1 none
+ */
+static int ody_tex_board_level(const struct ody_tex_obj *t, const struct gl_texture_image *img)
+{
+	const int i = (int)img->Level - (int)t->base_level;
+	const GLenum target = img->TexObject->Target;
+
+	if (!t->bo || t->shift || i < 0 || i >= (int)t->nlevels || (i && t->nreduced) ||
+	    (t->storage != ODY_ST_RGBA8 && t->storage != ODY_ST_RGB8) ||
+	    ody_storage_of(img) != t->storage || img->TexFormat != ODY_FORMAT_RGBA ||
+	    img->Border || img->Face ||
+	    (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D && target != GL_TEXTURE_3D) ||
+	    img->Width != MAX2(t->w >> i, 1) || img->Height != MAX2(t->h >> i, 1) ||
+	    img->Depth != (i ? 1 : t->d))
+		return -1;
+	return i;
+}
+
+/*
+ * Host image from its board level: texture -> host DMA of RGBA8 storage
+ * (texture reference 5.7, kernel DRM_ODYSSEY_XFER TO_HOST), one per
+ * slice, rows from GL row 0 as the uploads; RGB levels get alpha 1
+ */
+static bool ody_tex_read_board(struct gl_context *ctx, struct ody_tex_obj *t,
+			       struct gl_texture_image *img)
+{
+	struct ody_context *octx = ody_context(ctx);
+	const int i = ody_tex_board_level(t, img);
+	const unsigned w = img->Width, h = img->Height;
+	struct ody_bo *stage;
+	unsigned k, r, x;
+	bool ok = true;
+
+	if (i < 0 || (t->dirty & (1u << i)))
+		return false;
+	stage = ody_bo_create_system(octx->screen->fd, (uint64_t)w * h * 4);
+	if (!stage || !ody_bo_map(stage)) {
+		ody_bo_reference(&stage, NULL);
+		return false;
+	}
+	ody_cmd_finish(octx);
+	for (k = 0; ok && k < img->Depth; k++) {
+		GLubyte *map;
+		GLint stride;
+
+		if (ody_xfer_tex(octx->screen->fd, ODYSSEY_XFER_TO_HOST, ODYSSEY_FMT_RGBA8888,
+				 t->bo->handle, stage, 0, w * 4, 0, 0, w, h, ODYSSEY_XFER_FLAG_WAIT,
+				 ODYSSEY_TEX_RGBA8,
+				 t->off[i] + k * ody_level_units(w, h, 1, ody_storages[t->storage].cpp),
+				 ody_tex_cols(w), NULL)) {
+			ok = false;
+			break;
+		}
+		_swrast_map_teximage(ctx, img, k, 0, 0, w, h, GL_MAP_WRITE_BIT, &map, &stride);
+		if (!map) {
+			ok = false;
+			break;
+		}
+		for (r = 0; r < h; r++) {
+			GLubyte *dst = map + (size_t)r * stride;
+
+			memcpy(dst, (const GLubyte *)stage->map + (size_t)r * w * 4, (size_t)w * 4);
+			if (img->_BaseFormat == GL_RGB)
+				for (x = 0; x < w; x++)
+					dst[4 * x + 3] = 0xff;
+		}
+		_swrast_unmap_teximage(ctx, img, k);
+	}
+	ody_bo_reference(&stage, NULL);
+	return ok;
+}
+
+/* a stale host image is read back before a host consumer touches it */
+static void ody_tex_refresh(struct gl_context *ctx, struct gl_texture_image *img)
+{
+	struct ody_tex_obj *t = ody_tex_obj(img->TexObject);
+
+	if (img->Level >= 32 || !(t->stale & (1u << img->Level)))
+		return;
+	t->stale &= ~(1u << img->Level);
+	if (!ody_tex_read_board(ctx, t, img))
+		fprintf(stderr, "odyssey: texture level %u read-back failed\n", img->Level);
+}
+
+/* every stale level, before the board layout or its level mapping changes */
+static void ody_tex_refresh_all(struct gl_context *ctx, struct ody_tex_obj *t)
+{
+	unsigned l;
+
+	for (l = 0; t->stale && l < MAX_TEXTURE_LEVELS && l < 32; l++)
+		if (t->base.Image[0][l])
+			ody_tex_refresh(ctx, t->base.Image[0][l]);
+	t->stale = 0;
+}
+
+static void ody_map_teximage(struct gl_context *ctx, struct gl_texture_image *img, GLuint slice,
+			     GLuint x, GLuint y, GLuint w, GLuint h, GLbitfield mode,
+			     GLubyte **map, GLint *stride)
+{
+	ody_tex_refresh(ctx, img);
+	_swrast_map_teximage(ctx, img, slice, x, y, w, h, mode, map, stride);
+}
+
+/* GetTexImage: RGBA8 / RGB8 levels from the board (texture reference 5.7), converted on the host */
+static void ody_get_tex_sub_image(struct gl_context *ctx, GLint x, GLint y, GLint z, GLsizei w,
+				  GLsizei h, GLsizei d, GLenum format, GLenum type, GLvoid *pixels,
+				  struct gl_texture_image *img)
+{
+	struct ody_tex_obj *t = ody_tex_obj(img->TexObject);
+	const int i = ody_tex_board_level(t, img);
+
+	if (img->Level < 32 && (t->stale & (1u << img->Level)))
+		ody_tex_refresh(ctx, img);
+	else if (i >= 0 && !(t->dirty & (1u << i)) && !ody_tex_read_board(ctx, t, img))
+		fprintf(stderr, "odyssey: GetTexImage read-back failed, host copy used\n");
+	_mesa_GetTexSubImage_sw(ctx, x, y, z, w, h, d, format, type, pixels, img);
+}
+
+/*
  * CopyTex(Sub)Image into a level on the board (coverage 5.2, texture
  * reference 1.4, T for RGBA8 levels from a double-buffered window): the
  * upload pixel state with the copy mode and the destination scissor,
@@ -927,22 +1052,19 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 	struct ody_context *octx = ody_context(ctx);
 	struct ody_tex_obj *t = ody_tex_obj(img->TexObject);
 	struct ody_renderbuffer *r = ody_renderbuffer(rb);
-	const int i = (int)img->Level - (int)t->base_level;
+	const int i = ody_tex_board_level(t, img);
 	const bool rtl = x >= sx;
 	unsigned lw, lh, cols, tx, ty, nx, ny, k;
 	uint32_t sc[2], w2, w4, w7, addr;
 	int rox, roy, top;
 
-	if (!ody_rb_window(r) || r->bo->pitch16 > 0xff || ctx->_ImageTransferState ||
-	    !t->bo || t->shift || i < 0 || i >= (int)t->nlevels || (i && t->nreduced) ||
-	    (t->dirty & (1u << i)) || (t->storage != ODY_ST_RGBA8 && t->storage != ODY_ST_RGB8) ||
-	    ody_storage_of(img) != t->storage || _mesa_get_format_base_format(rb->Format) != GL_RGBA)
+	/* a sub-rectangle of a stale host image would be merged into it: board only */
+	if (!ody_rb_window(r) || r->bo->pitch16 > 0xff || ctx->_ImageTransferState || i < 0 ||
+	    (t->dirty & (1u << i)) || _mesa_get_format_base_format(rb->Format) != GL_RGBA ||
+	    z < 0 || (unsigned)z >= img->Depth)
 		return false;
-	lw = MAX2(t->w >> i, 1);
-	lh = MAX2(t->h >> i, 1);
-	if (img->Width != lw || img->Height != lh || img->Border || z < 0 ||
-	    (unsigned)z >= (img->TexObject->Target == GL_TEXTURE_3D ? t->d : 1))
-		return false;
+	lw = img->Width;
+	lh = img->Height;
 	ody_update_fallbacks(ctx);
 	if (octx->fallback & ODY_FALLBACK_NO_BOARD)
 		return false;
@@ -1129,6 +1251,9 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 		}
 	}
 
+	/* the level mapping changes: stale host images from the old one first */
+	if (t->stale && (t->base_level != b || t->shift != shift))
+		ody_tex_refresh_all(ctx, t);
 	t->base_level = b;
 	t->shift = shift;
 	if (!ody_tex_layout(octx, t, st, w, h, d, nlevels, nreduced))
@@ -1239,6 +1364,8 @@ void ody_init_texture_funcs(struct dd_function_table *functions)
 	functions->CompressedTexSubImage = ody_compressed_texsubimage;
 	functions->GenerateMipmap = ody_generate_mipmap;
 	functions->CopyTexSubImage = ody_copy_tex_sub_image;
+	functions->MapTextureImage = ody_map_teximage;
+	functions->GetTexSubImage = ody_get_tex_sub_image;
 	functions->RenderTexture = ody_render_texture;
 	functions->FinishRenderTexture = ody_finish_render_texture;
 	functions->NewRenderbuffer = ody_new_renderbuffer;
