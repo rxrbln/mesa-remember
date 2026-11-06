@@ -240,6 +240,16 @@ float ody_window_to_norm_eye_z(const struct ody_xform *xf, float wz)
 	return r;
 }
 
+/* a window depth as fraction of the near..far eye distance: Frustum(.., 1, 100) 0.25 -> 1/301 */
+static double ody_range_norm_eye(const struct ody_xform *xf, double wz)
+{
+	const double t = wz + wz - 1.0, den = xf->A - t * xf->B;
+
+	if (den == 0.0 || xf->n == xf->f)
+		return wz;
+	return (float)((-(xf->C - t * xf->D) / den + xf->n) / (xf->n - xf->f));
+}
+
 /* fog curve words 0x1181a w2..w5 (3D 9a, odsy_fog.py) */
 #define S38_MAX	(2047.0f / 256.0f)
 
@@ -252,9 +262,9 @@ void ody_fog_words(struct gl_context *ctx, const struct ody_xform *xf, uint32_t 
 {
 	const float density = ctx->Fog.Density;
 	const float start = ctx->Fog.Start, end = ctx->Fog.End;
-	/* the depth range as normalized eye distances (libGLcore ctx+0x6a8/0x6b0, S + T v-depthrange) */
-	const double dn = ody_window_to_norm_eye_z(xf, ctx->ViewportArray[0].Near);
-	const double df = ody_window_to_norm_eye_z(xf, ctx->ViewportArray[0].Far);
+	/* the depth range as normalized eye distances (libGLcore ctx+0x6a8/0x6b0, T v-depthrange) */
+	const double dn = ody_range_norm_eye(xf, ctx->ViewportArray[0].Near);
+	const double df = ody_range_norm_eye(xf, ctx->ViewportArray[0].Far);
 	const float n = (float)xf->n, f = (float)xf->f;
 	float p[4], scale, base, span, off = 0.0f, zs, o, s;
 	unsigned shift = 0;
