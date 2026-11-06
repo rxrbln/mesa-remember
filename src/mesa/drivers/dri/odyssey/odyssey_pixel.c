@@ -260,7 +260,8 @@ void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t m
 		ody_out(octx, 0);
 	ody_emit_sync(octx);
 	s->enables = enables;
-	s->enables2 = 0x00002400;
+	/* bit 10 only for colour data; depth/stencil words (0x4b0 0x13c10) keep it clear (gl-pix, T) */
+	s->enables2 = pixfmt == ODY_PIXFMT_WORDS ? 0x00002000 : 0x00002400;
 	ody_cmd_space(octx, 6);
 	ody_out(octx, ODY_R_PIXFMT);
 	ody_out(octx, pixfmt);
