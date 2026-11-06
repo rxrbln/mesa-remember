@@ -93,37 +93,49 @@
    X(ent287, 287, 0)	/* 0x374a */ \
    /* 0x8d20 word 6 transfer entries (__glMgrSendPixels) */ \
    X(xfer_draw, 297, 0)	/* 0x49d0 */ \
-   X(xfer_tex, 298, 0)	/* 0x511a */
+   X(xfer_tex, 298, 0)	/* 0x511a */ \
+   /* pixel-pipe line memory split (__glMgrInitPixels, MakeCurrent) */ \
+   X(pp_split, 196, 0)	/* 0x400 / 0x480, hq3_revB.u 0x480 */
 
-/* host component layouts of the I2F / expand words */
-enum { IMPACT_HQ_HOST_L, IMPACT_HQ_HOST_LA, IMPACT_HQ_HOST_RGB, IMPACT_HQ_HOST_NUM };
+/* host components 1..4 of the I2F / expand words */
+enum {
+   IMPACT_HQ_HOST_L, IMPACT_HQ_HOST_LA, IMPACT_HQ_HOST_RGB, IMPACT_HQ_HOST_RGBA,
+   IMPACT_HQ_HOST_NUM
+};
 
 struct impact_hq {
 #define IMPACT_HQSYM_FIELD(name, n, add) uint32_t name;
    IMPACT_HQSYM_LIST(IMPACT_HQSYM_FIELD)
 #undef IMPACT_HQSYM_FIELD
    unsigned set;	/* IMPACT_UCODE_* */
-   /* stage-block words that are no .u symbol, per microcode set; false:
-    * the set has no traced values and the pixel path is refused
-    */
-   bool pp;
-   uint32_t pp_word;			/* 0x50c / 0x464 */
+   /* tile geometry of pp_split (3D command reference §9.2) */
+   uint32_t pp_word;			/* line capacity, 0x50c / 0x464 */
    uint32_t i2f_host[IMPACT_HQ_HOST_NUM];	/* I2F word 1 */
    uint32_t expand_host[IMPACT_HQ_HOST_NUM];	/* expand word 6 */
+   unsigned draw_chunk;			/* DrawPixels RGBA-ub columns, 1 GE */
 };
 
-/* [T values: hq3-* (hq3.u client on hq3.bin/ge11.bin, GE revision 1) and
- * every HQ4-client capture; I: that they follow the microcode set]
+/* __glMgrInitPixels / __glMgrMakeTiles without convolution (n = 3) [S, T
+ * values]; draw_chunk [I: fits 1 and 2 GE hq3.u and HQ4 chunks, 2 GE half - 1]
  */
-static const struct impact_hq_traced {
-   unsigned set;
-   uint32_t pp_word, i2f_host[IMPACT_HQ_HOST_NUM], expand_host[IMPACT_HQ_HOST_NUM];
-} impact_hq_traced[] = {
-   { IMPACT_UCODE_PLAIN, 0x50c, { 0x424a, 0x41a8, 0x4106 },
-     { 0xfffffc34, 0xfffffd78, 0xfffffebc } },
-   { IMPACT_UCODE_REVB_HQ4, 0x464, { 0x420c, 0x417e, 0x40f2 },
-     { 0xfffffcb0, 0xfffffdcc, 0xfffffee4 } },
-};
+static inline bool
+impact_hq_tiles(struct impact_hq *hq)
+{
+   const uint32_t t = hq->pp_split < 0x7ce ? (0x7ce - hq->pp_split) / 3 : 0;
+   unsigned c;
+
+   if (t < 9)
+      return false;
+   hq->pp_word = 4 * (t - !(t & 1));
+   for (c = 1; c <= IMPACT_HQ_HOST_NUM; c++) {
+      const uint32_t x = 4 * (((4 - c) * t + 3) / 4);
+
+      hq->i2f_host[c - 1] = (0x80c8 + x) >> 1;
+      hq->expand_host[c - 1] = -x;
+   }
+   hq->draw_chunk = (hq->pp_word / 4 - 4) / 4;
+   return true;
+}
 
 /* Resolves the symbols of the 512-word .u table sym; false when one used
  * slot is unused in the file
@@ -131,8 +143,6 @@ static const struct impact_hq_traced {
 static inline bool
 impact_hq_resolve(struct impact_hq *hq, const uint32_t *sym, unsigned set)
 {
-   unsigned i, j;
-
 #define IMPACT_HQSYM_SET(name, n, add) \
    if (sym[n] == IMPACT_HQSYM_UNUSED) \
       return false; \
@@ -140,21 +150,7 @@ impact_hq_resolve(struct impact_hq *hq, const uint32_t *sym, unsigned set)
    IMPACT_HQSYM_LIST(IMPACT_HQSYM_SET)
 #undef IMPACT_HQSYM_SET
    hq->set = set;
-   hq->pp = false;
-   for (i = 0; i < sizeof(impact_hq_traced) / sizeof(impact_hq_traced[0]); i++) {
-      const struct impact_hq_traced *t = &impact_hq_traced[i];
-
-      if (t->set != set)
-         continue;
-      hq->pp = true;
-      hq->pp_word = t->pp_word;
-      for (j = 0; j < IMPACT_HQ_HOST_NUM; j++) {
-         hq->i2f_host[j] = t->i2f_host[j];
-         hq->expand_host[j] = t->expand_host[j];
-      }
-      break;
-   }
-   return true;
+   return impact_hq_tiles(hq);
 }
 
 #endif

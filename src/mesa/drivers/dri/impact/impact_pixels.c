@@ -57,8 +57,6 @@
 
 /* readback chunks: single-chunk reads go up to 32 pixels [T] */
 #define IMPACT_READ_CHUNK 32
-/* DrawPixels column chunks of the RGBA-ub path: 69 pixels [T] */
-#define IMPACT_DRAW_CHUNK 69
 
 static void
 emit_read_buffer(struct impact_cmdbuf *cb, const struct impact_hq *hq,
@@ -266,6 +264,7 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
 {
    const struct impact_pix_type *t = &pix_types[d->type];
    const uint32_t pw = hq->pp_word;
+   const uint32_t i2f_rgba = hq->i2f_host[IMPACT_HQ_HOST_RGBA];
    const unsigned c = wpl * t->cpw, c24 = c / 24, m24 = c % 24;
    const uint32_t w0 = 4 * (wpl | 1);
    const bool yz = zoom_y(d), xf = zoom_x_frac(d) && fabsf(d->zx) > 1.0f;
@@ -280,7 +279,7 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
 
    switch (d->type) {
    case IMPACT_PIX_RGBA_UB: {
-      const uint32_t i2f[6] = { w0, 0x4064, pw, c24, m24, F_1_255 };
+      const uint32_t i2f[6] = { w0, i2f_rgba, pw, c24, m24, F_1_255 };
       const uint32_t cmat[5] = { (4 * wpl) / 8, (4 * wpl) % 8, 0, pw, pw };
 
       emit_block(cb, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F, idle);
@@ -315,7 +314,7 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
       break;
    }
    case IMPACT_PIX_DEPTH_UI: {
-      const uint32_t sa[7] = { w0, 0x4064, pw, 0x10, 0, 0xffffffff, 0 };
+      const uint32_t sa[7] = { w0, i2f_rgba, pw, 0x10, 0, 0xffffffff, 0 };
       const uint32_t i2f[6] = { pw, 0, pw, c24, m24, 0x30000001 };
 
       emit_block(cb, true, hq->pp_shift_add, sa, 7, IMP_PPZ_I2F, idle);
@@ -339,7 +338,7 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
    case IMPACT_PIX_DEPTH_UB: {
       const bool us = d->type == IMPACT_PIX_DEPTH_US;
       const uint32_t i2f[6] = {
-         w0, 0x4064, pw, c24, m24, us ? F_1_65535 : F_1_255
+         w0, i2f_rgba, pw, c24, m24, us ? F_1_65535 : F_1_255
       };
 
       emit_block(cb, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F, idle);
@@ -351,7 +350,7 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
       break;
    }
    case IMPACT_PIX_STENCIL_F: {
-      const uint32_t i2f[6] = { w0, 0x4064, pw, c24, m24, F_ONE };
+      const uint32_t i2f[6] = { w0, i2f_rgba, pw, c24, m24, F_ONE };
       const uint32_t mask[6] = { pw, 0x1a000, pw, c24, m24, 0x1ff };
 
       emit_block(cb, true, hq->pp_ci_head, i2f, 6, IMP_PPZ_I2F, idle);
@@ -520,9 +519,10 @@ zoom_step(const struct impact_pix_draw *d, unsigned src, unsigned dst)
 }
 
 /* Host->board pixels at the GE raster position (DrawPixels, CopyPixels
- * draw, mapped buffer write-back) in 69-pixel column chunks [T 128 ->
- * 69 + 59]; the e34 rectangle is relative to the raster position, zoomed,
- * negative zoom running from raster - 1 downwards (§5.10 item 7, 8)
+ * draw, mapped buffer write-back) in column chunks of the line capacity
+ * [T 128 -> 69 + 59 HQ4, 79 + 49 hq3.u]; the e34 rectangle is relative to
+ * the raster position, zoomed, negative zoom running from raster - 1
+ * downwards (§5.10 item 7, 8)
  */
 bool
 impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
@@ -543,8 +543,9 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
       impact_fui(1.0f / fabsf(d->zy))
    };
    const bool ge2 = cb->num_ge > 1;
-   /* column chunks: 69 pixels, 136 on two GEs [T: 128, 256, 640x1] */
-   const unsigned chunk = fast ? d->w : ge2 ? 136 : 69;
+   /* two GEs: one pixel less per GE [T: 128, 256, 640x1] */
+   const unsigned chunk = fast ? d->w :
+                          ge2 ? 2 * (hq->draw_chunk - 1) : hq->draw_chunk;
    unsigned cx, cw;
    int sel = -1;
 

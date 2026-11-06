@@ -746,7 +746,8 @@ emit_tex_chain(struct impact_context *imp, const struct impact_host_fmt *f)
 }
 
 /* RGBA-ub pixel-path stages for wpl words per GE line (3D §6b, §6c):
- * I2F {4 (wpl | 1), 0x4064, pp_word, comps / 24, comps % 24, 1/255},
+ * I2F {4 (wpl | 1), i2f_host RGBA (0x4064), pp_word, comps / 24,
+ * comps % 24, 1/255},
  * colour matrix {bytes / 8, bytes % 8}, clamp, cleanup with w0 32.0 for
  * lines that are no multiple of 8 bytes [T]
  */
@@ -757,9 +758,10 @@ impact_emit_rgba_ub_path(struct impact_context *imp, unsigned wpl,
    struct impact_cmdbuf *cb = &imp->cmd;
    const struct impact_hq *hq = imp->hq;
    const uint32_t pw = hq->pp_word;
+   const uint32_t i2f_rgba = hq->i2f_host[IMPACT_HQ_HOST_RGBA];
    const unsigned comps = 4 * wpl, bytes = 4 * wpl;
    const uint32_t i2f[6] = {
-      4 * (wpl | 1), 0x4064, pw, comps / 24, comps % 24, 0x3b808081
+      4 * (wpl | 1), i2f_rgba, pw, comps / 24, comps % 24, 0x3b808081
    };
    const uint32_t cmat[5] = { bytes / 8, bytes % 8, 0, pw, pw };
    uint32_t clamp[17] = { pw, 0x1a000, pw, comps / 24, comps % 24 };
@@ -793,9 +795,10 @@ emit_deep_path(struct impact_context *imp, const struct impact_host_fmt *f,
    struct impact_cmdbuf *cb = &imp->cmd;
    const struct impact_hq *hq = imp->hq;
    const uint32_t pw = hq->pp_word;
+   const uint32_t i2f_rgba = hq->i2f_host[IMPACT_HQ_HOST_RGBA];
    const unsigned comps = 4 * wpl, bytes = 4 * wpl;
    const uint32_t i2f[6] = {
-      4 * (wpl | 1), 0x4064, pw, comps / 24, comps % 24, 0x3b808081
+      4 * (wpl | 1), i2f_rgba, pw, comps / 24, comps % 24, 0x3b808081
    };
    const uint32_t cmat[5] = { bytes / 8, bytes % 8, 0, pw, pw };
    uint32_t clamp[17] = { pw, 0, pw, comps / 24, comps % 24 };

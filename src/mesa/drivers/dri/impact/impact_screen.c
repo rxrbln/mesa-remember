@@ -106,9 +106,8 @@ impact_getparam(int fd, uint32_t param, uint64_t *value)
    return 0;
 }
 
-/* The .u symbol table of the loaded microcode and what is taken from it.
- * Without traced stage-block words the pixel path is unusable, and with it
- * texture uploads and the write-back of mapped renderbuffers: no 3D.
+/* The .u symbol table of the loaded microcode and what is taken from it,
+ * including the pixel-path tile geometry; without it no 3D
  */
 static bool
 impact_init_symbols(struct impact_screen *screen, int fd)
@@ -135,9 +134,9 @@ impact_init_symbols(struct impact_screen *screen, int fd)
               set);
       return false;
    }
-   if (!screen->hq.pp) {
-      fprintf(stderr, "impact: pixel-path words of microcode set %u not "
-              "traced, no 3D\n", set);
+   /* tile geometry checked on hq3.u and HQ4 captures only */
+   if (set == IMPACT_UCODE_REVB) {
+      fprintf(stderr, "impact: microcode set %u not checked, no 3D\n", set);
       return false;
    }
    screen->mc_words = malloc(sizeof(impact_mc_words));
