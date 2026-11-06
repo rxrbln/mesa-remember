@@ -483,7 +483,7 @@ static void ody_ge_put_planes(ody_put_fn put, struct ody_context *octx, const st
  * the board unchanged, only the ambient part (ge reference 9).
  */
 static void ody_ge_put_lighting(ody_put_fn put, struct ody_context *octx, const struct ody_ge *ge,
-				uint16_t prev29, bool lights)
+				uint16_t prev29, bool lights, bool all)
 {
 	unsigned i, f;
 
@@ -491,10 +491,20 @@ static void ody_ge_put_lighting(ody_put_fn put, struct ody_context *octx, const 
 	ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COL, 0x18));
 	ody_put_pkt(put, octx, ODY_GE_COLOUR, ge->scene, 4);
 	for (i = 0; ge->lit && lights && i < ODY_GE_LIGHTS; i++) {
-		if (i < ge->nlights) {
+		/*
+		 * later validations: only changed slots, the block with a changed
+		 * block or colour, the colours when they changed (gl-light
+		 * l-light0-ambient, -atten-c2, T)
+		 */
+		const bool col = all || memcmp(octx->ge_lcol[i], ge->lcol[i], sizeof(ge->lcol[i]));
+		const bool blk = col || memcmp(octx->ge_slot[i], ge->slot[i], sizeof(ge->slot[i]));
+
+		if (i < ge->nlights && blk) {
 			ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_VEC, 16 * i));
 			ody_put_pkt(put, octx, ODY_GE_LIGHT, ge->slot[i], 16);
 		}
+		if (!col)
+			continue;
 		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_SECTION, ODY_GE_SEC_COLOURS));
 		for (f = 0; f < 3; f++) {
 			ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_COL, 3 * i + (f + 1) % 3));
@@ -761,7 +771,7 @@ static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const 
 				  ge->sep != o->ge.sep ||
 				  memcmp(ge->scene, o->ge.scene, sizeof(ge->scene)))))) {
 		ody_ge_put_lighting(ody_put_cmd, octx, ge, force ? ge->entry[0] : o->ge.entry[0],
-				    lights);
+				    lights, force || !octx->ge_lights_valid);
 		if (lights) {
 			memcpy(octx->ge_slot, ge->slot, sizeof(ge->slot));
 			memcpy(octx->ge_lcol, ge->lcol, sizeof(ge->lcol));
@@ -1013,7 +1023,7 @@ void ody_serialize_restore(struct ody_context *octx)
 		ody_ge_put_texmat(ody_rst_out, octx, ge);
 	ody_ge_put_planes(ody_rst_out, octx, ge);
 	if (ge->lit)
-		ody_ge_put_lighting(ody_rst_out, octx, ge, ge->entry[0], true);
+		ody_ge_put_lighting(ody_rst_out, octx, ge, ge->entry[0], true, true);
 	ody_put_materials(ody_rst_out, octx, &s->mat, &s->mat, true);
 	ody_rst_out(octx, ge_units, ARRAY_SIZE(ge_units));
 	ody_ge_put_entries(ody_rst_out, octx, ge->entry);
