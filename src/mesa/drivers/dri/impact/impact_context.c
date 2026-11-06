@@ -402,6 +402,7 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
 
 fail_mesa:
    driContextPriv->driverPrivate = NULL;
+   ctx->Driver.Flush = NULL;
    _swsetup_DestroyContext(ctx);
    _tnl_DestroyContext(ctx);
    _vbo_DestroyContext(ctx);
@@ -437,6 +438,8 @@ impactDestroyContext(__DRIcontext *driContextPriv)
    if (cur == ctx)
       _mesa_make_current(NULL, NULL, NULL);
 
+   /* _mesa_free_context_data flushes after vbo and swrast are gone */
+   ctx->Driver.Flush = NULL;
    _swsetup_DestroyContext(ctx);
    _tnl_DestroyContext(ctx);
    _vbo_DestroyContext(ctx);
