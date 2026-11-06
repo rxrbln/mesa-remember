@@ -362,8 +362,9 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		_math_matrix_analyse(ctx->ModelviewMatrixStack.Top);
 		inv = ctx->ModelviewMatrixStack.Top->inv;
 		scale = ody_ge_normal_scale(ctx);
+		/* inverse transpose, row major: GL element (c, r) of the inverse at word 4r + c */
 		for (i = 0; i < 16; i++) {
-			const float v = inv[(i % 4) * 4 + i / 4];
+			const float v = inv[i];
 
 			/* ValidateMatrixNorm: a copy for 1.0, else a product (S) */
 			n->norm[i] = i >= 12 ? 0 : scale == ody_fui(1.0f) ? ody_fui(v) :
