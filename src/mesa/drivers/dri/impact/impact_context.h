@@ -268,10 +268,10 @@ GLbitfield impact_tex_fallback(struct gl_context *ctx);
 void impact_emit_chain(struct impact_context *imp, const uint32_t *chain,
                        unsigned n);
 void impact_emit_rgba_ub_path(struct impact_context *imp, unsigned wpl,
-                              uint32_t cleanup_w6);
+                              uint32_t cleanup_w6, bool idle);
 void impact_emit_xfer(struct impact_context *imp, unsigned wpl,
-                      unsigned lines, unsigned depth, uint32_t entry,
-                      bool dma_store);
+                      unsigned wpl_b, unsigned lines, unsigned depth,
+                      uint32_t entry, bool dma_store);
 void impact_dma_setup(struct impact_cmdbuf *cb, uint32_t pitch,
                       uint32_t offset, uint32_t rows, uint32_t bytes);
 void impact_dma_coalesce(uint32_t *rows, uint32_t *bytes);

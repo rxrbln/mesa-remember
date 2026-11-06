@@ -399,7 +399,7 @@ host_fmt(mesa_format f)
  */
 static void
 emit_expand_path(struct impact_context *imp, const struct impact_host_fmt *f,
-                 unsigned n)
+                 unsigned n, bool idle)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
    const struct impact_hq *hq = imp->hq;
@@ -426,12 +426,14 @@ emit_expand_path(struct impact_context *imp, const struct impact_host_fmt *f,
    for (i = 5; i < 17; i++)
       clamp[i] = 0x437f0000;
 
-   impact_gemem(cb, false, hq->pp_i2f, i2f, 6, NULL, 0);
-   impact_gemem(cb, true, hq->pp_expand, expand, 5 + f->nexpand, NULL, 0);
-   impact_gemem(cb, true, hq->pp_cmat, cmat, 5, NULL, 0);
-   impact_gemem(cb, false, hq->pp_clamp, clamp, 17, NULL, 0);
-   impact_gemem(cb, true, hq->pp_compress, compress, 6, NULL, 0);
-   impact_gemem(cb, true, hq->pp_cleanup, cleanup, 7, NULL, 0);
+   impact_gemem_pp(cb, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F, idle);
+   impact_gemem_pp(cb, true, hq->pp_expand, expand, 5 + f->nexpand,
+                   IMP_PPZ_I2F, idle);
+   impact_gemem_pp(cb, true, hq->pp_cmat, cmat, 5, IMP_PPZ_CMAT, idle);
+   impact_gemem_pp(cb, false, hq->pp_clamp, clamp, 17, IMP_PPZ_I2F, idle);
+   impact_gemem_pp(cb, true, hq->pp_compress, compress, 6, IMP_PPZ_COMPRESS,
+                   idle);
+   impact_gemem_pp(cb, true, hq->pp_cleanup, cleanup, 7, IMP_PPZ_CLEANUP, idle);
    impact_gemem(cb, true, hq->pp_store, s19b, 1, NULL, 0);
    impact_gemem(cb, true, hq->pp_pack, f->pack, 8, NULL, 0);
    impact_pp_end(cb, IMPACT_PP_STAGES, start);
@@ -483,7 +485,7 @@ emit_tex_chain(struct impact_context *imp, const struct impact_host_fmt *f)
  */
 void
 impact_emit_rgba_ub_path(struct impact_context *imp, unsigned wpl,
-                         uint32_t cleanup_w6)
+                         uint32_t cleanup_w6, bool idle)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
    const struct impact_hq *hq = imp->hq;
@@ -505,37 +507,43 @@ impact_emit_rgba_ub_path(struct impact_context *imp, unsigned wpl,
    for (i = 5; i < 17; i++)
       clamp[i] = 0x437f0000;	/* 255.0 */
 
-   impact_gemem(cb, false, hq->pp_i2f, i2f, 6, NULL, 0);
-   impact_gemem(cb, true, hq->pp_cmat, cmat, 5, NULL, 0);
-   impact_gemem(cb, false, hq->pp_clamp, clamp, 17, NULL, 0);
-   impact_gemem(cb, true, hq->pp_cleanup, cleanup, 7, NULL, 0);
+   impact_gemem_pp(cb, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F, idle);
+   impact_gemem_pp(cb, true, hq->pp_cmat, cmat, 5, IMP_PPZ_CMAT, idle);
+   impact_gemem_pp(cb, false, hq->pp_clamp, clamp, 17, IMP_PPZ_I2F, idle);
+   impact_gemem_pp(cb, true, hq->pp_cleanup, cleanup, 7, IMP_PPZ_CLEANUP, idle);
    impact_gemem(cb, true, hq->pp_store, s19b, 1, NULL, 0);
    impact_gemem(cb, true, hq->pp_pack, pack_rgba, 8, NULL, 0);
    impact_pp_end(&imp->cmd, IMPACT_PP_STAGES, start);
 }
 
-/* 0x8d20 {words per line, 0, 0, lines % 3, lines / 3, depth, entry, flags}
- * (__glMgrSendPixels div 3 [S]); flags from words 0..2 and 5: bit 0 w0 + w2
- * odd, 1 w1 + w2 odd, 2 w0 = 0, 3 w2 = 0, 4 w1 = 0, 7 DMA through the RSS
- * store (not PIO, not the Y-zoom store), 8 depth >= 2 [S, T values]
+/* 0x8d20 {words per line of GE 0, of GE 1, 0, lines % 3, lines / 3, depth,
+ * entry, flags} (__glMgrSendPixels div 3 [S]); flags from words 0..2 and 5:
+ * bit 0 w0 + w2 odd, 1 w1 + w2 odd, 2 w0 = 0, 3 w2 = 0, 4 w1 = 0, 7 DMA
+ * through the RSS store (not PIO, not the Y-zoom store), 8 depth >= 2
+ * [S, T values; w1 T: 2 GE]
  */
 void
-impact_emit_xfer(struct impact_context *imp, unsigned wpl, unsigned lines,
-                 unsigned depth, uint32_t entry, bool dma_store)
+impact_emit_xfer(struct impact_context *imp, unsigned wpl, unsigned wpl_b,
+                 unsigned lines, unsigned depth, uint32_t entry,
+                 bool dma_store)
 {
-   uint32_t f = 0x18;	/* words 1 and 2 are 0 */
+   uint32_t f = 0x08;	/* word 2 is 0 */
 
    if (wpl & 1)
       f |= 0x01;
+   if (wpl_b & 1)
+      f |= 0x02;
    if (!wpl)
       f |= 0x04;
+   if (!wpl_b)
+      f |= 0x10;
    if (dma_store)
       f |= 0x80;
    if (depth >= 2)
       f |= 0x100;
    {
       const uint32_t x[8] = {
-         wpl, 0, 0, lines % 3, lines / 3, depth, entry, f
+         wpl, wpl_b, 0, lines % 3, lines / 3, depth, entry, f
       };
 
       impact_opv(&imp->cmd, IMP_OP_PIXEL_XFER, 8, x);
@@ -601,11 +609,20 @@ ilog2(unsigned v)
    return util_logbase2(MAX2(v, 1));
 }
 
+/* Texels per strip of a wide level: 64, 128 on two GEs [T: 128, 256] */
+static unsigned
+strip_texels(const struct impact_context *imp)
+{
+   return imp->cmd.num_ge > 1 ? 128 : 64;
+}
+
 /* One transfer of a level: strip x0..x0+tw-1, all rows.  RGBA: GE lines
  * of up to 64 words over the coalesced rows, except one texel wide images
  * (rows kept) [T]; expand path: one source row per GE line, unused bytes
  * of the last word in 0x159 bits 15:14 [T: t-host-*].  The DMA coalesces
- * whole-width rows of 8-byte multiples into one row [T]
+ * whole-width rows of 8-byte multiples into one row [T].  Two GEs share
+ * strip rows of 32 words and more: coalesced RGBA lines alternate between
+ * them, other rows are halved [T: t-size-*, t-slot-*, t-host-*-128]
  */
 static void
 upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
@@ -613,8 +630,10 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
              unsigned H, unsigned D, unsigned x0, unsigned tw)
 {
    const unsigned rowbytes = tw * f->cpp;
+   const unsigned row_words = DIV_ROUND_UP(rowbytes, 4);
    const bool dma_coalesce = tw == W && !(rowbytes % 8);
-   unsigned wpl, lines;
+   const bool split = imp->cmd.num_ge > 1 && row_words >= 32;
+   unsigned wpl, lines, gebytes;
    uint32_t r159v;
    const uint32_t e34[5] = { x0, 0, tw, H, (H << 16) | tw };
    static const uint32_t e43[6] = { 0, 0, 0, 0, 1, 0 };
@@ -622,23 +641,36 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
 
    if (f == &host_rgba) {
       const bool coalesce = tw == W && W > 1;
-      const unsigned mul = (W == 1 ? 1 : MIN2(coalesce ? W * H : tw, 64)) /
-                           MAX2(tw, 1);
+      unsigned rows;
 
       wpl = W == 1 ? 1 : MIN2(coalesce ? W * H : tw, 64);
       lines = coalesce ? (W * H) / wpl : H;
+      rows = wpl / MAX2(tw, 1);
+      if (split && coalesce && !(lines & 1)) {
+         lines /= 2;
+         rows *= 2;
+      } else if (split) {
+         /* halved rows of a coalesced level with an odd line count [I] */
+         wpl = tw / 2;
+         lines = H;
+         rows = 1;
+      }
       /* cleanup word 6: image rows per transfer line [I: fits all traced] */
       if (x0 == 0)
-         impact_emit_rgba_ub_path(imp, wpl, mul > 1 ? mul : (coalesce ? H : 1));
+         impact_emit_rgba_ub_path(imp, wpl, rows > 1 ? rows : (coalesce ? H : 1),
+                                  imp->cmd.num_ge > 1 && !split);
+      gebytes = 4 * wpl;
    } else {
-      wpl = DIV_ROUND_UP(rowbytes, 4);
+      wpl = split ? row_words / 2 : row_words;
+      gebytes = split ? rowbytes / 2 : rowbytes;
       lines = H;
       if (x0 == 0)
-         emit_expand_path(imp, f, tw);
+         emit_expand_path(imp, f, split ? tw / 2 : tw,
+                          imp->cmd.num_ge > 1 && !split);
    }
    r159v = 0x00c00000 | cls->r159 | ((wpl & 1) << 16);
    if (f != &host_rgba)
-      r159v |= (4 * wpl - rowbytes) << 14;
+      r159v |= (4 * wpl - gebytes) << 14;
    {
       const uint32_t r159[1][2] = { { 0x159, r159v } };
 
@@ -647,7 +679,8 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
    impact_gemem(&imp->cmd, false, imp->hq->pp_rect, e34, 5, NULL, 0);
    impact_gemem(&imp->cmd, false, imp->hq->pp_send, e43, 6, NULL, 0);
    /* 3D: one DMA of the volume, lines per slice, word 5 = depth [T] */
-   impact_emit_xfer(imp, wpl, lines, D, imp->hq->xfer_tex, true);
+   impact_emit_xfer(imp, wpl, split ? wpl : 0, lines, D, imp->hq->xfer_tex,
+                    true);
    if (dma_coalesce)
       impact_emit_dma_rows(imp, sel, 0, H * D, rowbytes);
    else
@@ -703,8 +736,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    emit_tex_chain(imp, f);
    impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
 
-   /* strips of 64 texels for wide levels [T: 128, 256] */
-   tw = W > 64 ? 64 : W;
+   tw = MIN2(W, strip_texels(imp));
    for (x = 0; x < W; x += tw)
       upload_strip(imp, t->cls, f, sel, W, H, 1, x, tw);
 

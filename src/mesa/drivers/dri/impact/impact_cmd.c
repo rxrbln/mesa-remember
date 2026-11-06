@@ -38,10 +38,12 @@
 #define IMPACT_CMD_INITIAL_WORDS 16384
 
 bool
-impact_cmd_init(struct impact_cmdbuf *cb, int fd, unsigned max_sel)
+impact_cmd_init(struct impact_cmdbuf *cb, int fd, unsigned max_sel,
+                unsigned num_ge)
 {
    memset(cb, 0, sizeof(*cb));
    cb->fd = fd;
+   cb->num_ge = num_ge;
    cb->max_sel = max_sel;
    cb->next_sel = 1;
    cb->size = IMPACT_CMD_INITIAL_WORDS;
@@ -231,16 +233,23 @@ impact_reglist_b(struct impact_cmdbuf *cb, const uint32_t (*pair)[2],
 }
 
 /* GE memory write: ERAM 0xcd / CRAM 0x80 packet, layout of
- * __glMgrInitPixelStateERAM/CRAM [S layout, T values] (3D §6c)
+ * __glMgrInitPixelStateERAM/CRAM [S layout, T values] (3D §6c); list B is
+ * the second GE's, a copy of list A unless given [T: 2 GE]
  */
-void
+uint32_t *
 impact_gemem(struct impact_cmdbuf *cb, bool cram, uint32_t addr,
              const uint32_t *a, unsigned na, const uint32_t *b, unsigned nb)
 {
-   const unsigned bytes = 4 * (na + nb) + 0x20;
    const unsigned op = cram ? IMP_OP_CRAM : IMP_OP_ERAM;
    const unsigned div = cram ? 5 : 4;
+   unsigned bytes;
    uint32_t *p;
+
+   if (cb->num_ge > 1 && !b) {
+      b = a;
+      nb = na;
+   }
+   bytes = 4 * (na + nb) + 0x20;
 
    if (bytes >= 0x100) {
       impact_op0(cb, op);
@@ -260,6 +269,24 @@ impact_gemem(struct impact_cmdbuf *cb, bool cram, uint32_t addr,
    p[7 + na] = nb;
    if (nb)
       memcpy(p + 8 + na, b, 4 * nb);
+   return p + 8 + na;
+}
+
+/* Stage block of a GE line; a second GE without data gets the block with
+ * the line words of zmask cleared [T: 2-GE captures]
+ */
+void
+impact_gemem_pp(struct impact_cmdbuf *cb, bool cram, uint32_t addr,
+                const uint32_t *a, unsigned n, uint32_t zmask, bool idle)
+{
+   uint32_t *b = impact_gemem(cb, cram, addr, a, n, NULL, 0);
+   unsigned i;
+
+   if (cb->num_ge < 2 || !idle)
+      return;
+   for (i = 0; i < n; i++)
+      if ((zmask >> i) & 1)
+         b[i] = 0;
 }
 
 /* A pixel-path block emitted from start on; equal to the last block of its

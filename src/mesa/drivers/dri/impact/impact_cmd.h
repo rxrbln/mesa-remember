@@ -56,6 +56,7 @@ struct impact_cmdbuf {
    unsigned nr_bos, max_bos;
    unsigned next_sel, max_sel;
    uint64_t last_seq;
+   unsigned num_ge;		/* GE memory writes carry one list per GE */
 
    /* last pixel-path blocks sent, skipped when unchanged as the vendor
     * client does (sweeps t-mip-16-nmn, pt-all-128) [T]
@@ -67,7 +68,8 @@ struct impact_cmdbuf {
    bool pp_off;
 };
 
-bool impact_cmd_init(struct impact_cmdbuf *cb, int fd, unsigned max_sel);
+bool impact_cmd_init(struct impact_cmdbuf *cb, int fd, unsigned max_sel,
+                     unsigned num_ge);
 void impact_cmd_fini(struct impact_cmdbuf *cb);
 uint32_t *impact_cmd_grow(struct impact_cmdbuf *cb, unsigned n);
 int impact_cmd_add_bo(struct impact_cmdbuf *cb, struct impact_bo *bo,
@@ -308,9 +310,23 @@ void impact_reglist(struct impact_cmdbuf *cb, const uint32_t (*trip)[3],
                     unsigned n);
 void impact_reglist_b(struct impact_cmdbuf *cb, const uint32_t (*pair)[2],
                       unsigned n);
-void impact_gemem(struct impact_cmdbuf *cb, bool cram, uint32_t addr,
-                  const uint32_t *a, unsigned na,
-                  const uint32_t *b, unsigned nb);
+uint32_t *impact_gemem(struct impact_cmdbuf *cb, bool cram, uint32_t addr,
+                       const uint32_t *a, unsigned na,
+                       const uint32_t *b, unsigned nb);
+void impact_gemem_pp(struct impact_cmdbuf *cb, bool cram, uint32_t addr,
+                     const uint32_t *a, unsigned n, uint32_t zmask,
+                     bool idle);
+
+/* Words of a pixel-path stage block that describe the GE's line (counts and
+ * the stage word); zero in the list of a GE that gets no data [T: 2 GE]
+ */
+#define IMP_PPZ_I2F	0x1du	/* I2F, LUT, clamp, expand, shift-add */
+#define IMP_PPZ_SB	0x19u	/* scale/bias */
+#define IMP_PPZ_CMAT	0x1bu
+#define IMP_PPZ_CLEANUP	0x05u
+#define IMP_PPZ_COMPRESS 0x1eu
+#define IMP_PPZ_XZOOM	0x1eu
+#define IMP_PPZ_YZOOM	0x07u
 
 static inline void
 impact_reg1(struct impact_cmdbuf *cb, uint32_t idx, uint32_t val,

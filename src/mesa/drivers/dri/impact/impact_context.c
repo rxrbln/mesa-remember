@@ -305,7 +305,8 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
    }
    imp->hw_ctx = creq.ctx;
 
-   if (!impact_cmd_init(&imp->cmd, sPriv->fd, screen->max_sel)) {
+   if (!impact_cmd_init(&imp->cmd, sPriv->fd, screen->max_sel,
+                        screen->num_ge)) {
       *error = __DRI_CTX_ERROR_NO_MEMORY;
       goto fail_hw;
    }
