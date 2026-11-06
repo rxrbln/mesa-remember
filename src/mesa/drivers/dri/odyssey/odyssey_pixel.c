@@ -67,7 +67,9 @@ uint32_t ody_buffer_mode(const struct ody_context *octx, const struct ody_render
 	case 16:
 		return rb->double_buffered ? ODY_BUF_WINDOW16_DOUBLE : ODY_BUF_WINDOW16_SINGLE;
 	case 8:
-		/* the layer offers RGBA8 double without depth or single with it */
+		/* the layer offers RGBA8 double without depth or single with it, RGBA4 double with it */
+		if (rb->rgba4)
+			return rb->double_buffered && rb->zpixel ? ODY_BUF_WINDOW8_RGBA4 : 0;
 		if (rb->double_buffered != rb->zpixel)
 			return rb->double_buffered ? ODY_BUF_WINDOW8_DOUBLE : ODY_BUF_WINDOW8_DEPTH;
 		return 0;
@@ -89,7 +91,8 @@ bool ody_frontback_one_pass(const struct ody_context *octx, const struct ody_ren
 uint32_t ody_copy_src_fmt(const struct ody_context *octx, const struct ody_renderbuffer *r)
 {
 	if (octx->screen->main_depth == 8)
-		return ODY_COPY_SRC_FMT8 | (r->zpixel ? ODY_COPY_SRC_DEPTH8 : 0) |
+		return (r->rgba4 ? ODY_COPY_SRC_FMT8_RGBA4 : ODY_COPY_SRC_FMT8) |
+		       (r->zpixel ? ODY_COPY_SRC_DEPTH8 : 0) |
 		       (r->logical & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0);
 	return (r->double_buffered ? ODY_COPY_SRC_FMT : ODY_COPY_SRC_FMT_SINGLE) |
 	       (r->logical & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0);
@@ -105,12 +108,13 @@ static uint32_t ody_rb_host_pitch(struct ody_renderbuffer *orb)
 	return orb->base.Base.Width * 4;
 }
 
-/* the 8-byte layer's colour descriptors depend on depth in the window pixel */
+/* the 8-byte layer's colour descriptors depend on depth and the colour format in the window pixel */
 static uint32_t ody_xfer_depth_flag(const struct ody_context *octx,
 				    const struct ody_renderbuffer *orb)
 {
-	return octx->screen->main_depth == 8 && ody_rb_window(orb) && orb->zpixel ?
-	       ODYSSEY_XFER_FLAG_DEPTH : 0;
+	if (octx->screen->main_depth != 8 || !ody_rb_window(orb))
+		return 0;
+	return (orb->zpixel ? ODYSSEY_XFER_FLAG_DEPTH : 0) | (orb->rgba4 ? ODYSSEY_XFER_FLAG_RGBA4 : 0);
 }
 
 static uint32_t ody_xfer_flags(const struct ody_context *octx, const struct ody_renderbuffer *orb)
@@ -142,6 +146,15 @@ static bool ody_rb_fetch_rows(struct ody_context *octx, struct ody_renderbuffer 
 	}
 	if (!w || !h)
 		return true;
+	/* 4/4/4/4 windows: staged through an RGBA8 level as libGLcore (variants reference 5c) */
+	if (ody_rb_window(orb) && orb->rgba4) {
+		if (!ody_rgba4_read(octx, orb, y0, h, orb->stage,
+				    (uint64_t)y0 * ody_rb_host_pitch(orb))) {
+			fprintf(stderr, "odyssey: colour buffer readback failed\n");
+			return false;
+		}
+		return true;
+	}
 	ody_window_origin(octx, orb, &ox, &oy);
 	ody_emit_read_drain(octx);
 	ody_cmd_finish(octx);
@@ -996,7 +1009,7 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	w2 = (octx->draw_buffers & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0) | dpitch << 16 | spitch |
 	     (octx->screen->main_depth != 8 || t->zpixel ? ODY_COPY_PITCH_RGBA : 0);
 	w4 = ody_copy_src_fmt(octx, r);
-	w7 = (octx->screen->main_depth == 8 ? ODY_COPY_DST_FMT8 :
+	w7 = (octx->screen->main_depth == 8 ? (t->rgba4 ? ODY_COPY_DST_FMT8_RGBA4 : ODY_COPY_DST_FMT8) :
 	      t->double_buffered ? ODY_COPY_DST_FMT : ODY_COPY_DST_FMT_SINGLE) |
 	     (rtl ? ODY_COPY_RTL : 0) | (btt ? ODY_COPY_BTT : 0);
 	sc[0] = ody_scissor_word(MAX2(dx, dfb->_Xmin + ox), dx + w - 1);

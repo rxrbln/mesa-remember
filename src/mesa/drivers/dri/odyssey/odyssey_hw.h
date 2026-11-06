@@ -88,6 +88,7 @@
 /* 8-byte layer visuals (variants reference 5c, T) */
 #define ODY_BUF_WINDOW8_DOUBLE	0x200048d0	/* RGBA8 double, no depth */
 #define ODY_BUF_WINDOW8_DEPTH	0x20004950	/* RGBA8 single, depth 24 (+ stencil 8) */
+#define ODY_BUF_WINDOW8_RGBA4	0x200049d0	/* RGBA4 double, depth 24 (+ stencil 8) */
 #define ODY_BUF_PBUFFER		0x20404d50
 #define ODY_BUF_PIXEL_PATH	0x20000000	/* cleared for pixel rectangles (T) */
 
@@ -105,10 +106,13 @@
 #define ODY_COPY_SRC_FMT8	0x10223042
 #define ODY_COPY_DST_FMT8	0x3822204b
 #define ODY_COPY_SRC_DEPTH8	0x02000000
+#define ODY_COPY_SRC_FMT8_RGBA4	0x10321069	/* RGBA4 windows: w4 (| bit 25), w7 */
+#define ODY_COPY_DST_FMT8_RGBA4	0x383200cb
 #define ODY_COPY_RTL		0x80000000	/* w7: right to left */
 #define ODY_COPY_BTT		0x40000000	/* w7: bottom to top */
 #define ODY_COPY_FRONT		0x80000000	/* w2 / w4: logical front */
 #define ODY_COPY_TEX_DST	0x3801204b	/* w7 into an RGBA8 texture level (coverage 5.2, T) */
+#define ODY_COPY_TEX_DST_RGBA4	0x380100cb	/* w7 into the RGBA8 staging level from an RGBA4 window (T) */
 #define ODY_COPY_TEX		0x80000000	/* w2: texture destination */
 
 /* texture setup (3D 12b, T) */

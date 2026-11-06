@@ -498,6 +498,7 @@ void ody_destroy_context(__DRIcontext *dri)
 	if (octx->cmd)
 		ody_cmd_finish(octx);
 	ody_bo_reference(&octx->scratch, NULL);
+	ody_bo_reference(&octx->rgba4_stage, NULL);
 	_mesa_reference_texobj(&octx->tex_bound, NULL);
 	if (octx->hwctx) {
 		struct drm_odyssey_ctx_destroy cd = { .ctx = octx->hwctx };

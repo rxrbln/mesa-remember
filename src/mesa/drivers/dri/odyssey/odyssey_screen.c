@@ -198,7 +198,8 @@ static const __DRIconfig **ody_fill_in_modes(const struct ody_screen *os)
 
 	/*
 	 * 8-byte layer (variants reference 5c, T): RGBA8 double without depth,
-	 * single with depth 24 and stencil 0 / 8, 16-bit accumulation in software
+	 * single with depth 24 and stencil 0 / 8, RGBA4 double with depth 24 and
+	 * stencil 0 / 8, 16-bit accumulation in software
 	 */
 	if (os->main_depth == 8) {
 		static const GLenum db_mode[] = { __DRI_ATTRIB_SWAP_UNDEFINED };
@@ -214,6 +215,10 @@ static const __DRIconfig **ody_fill_in_modes(const struct ody_screen *os)
 						 1, msaa_samples, ARRAY_SIZE(msaa_samples), GL_TRUE,
 						 GL_FALSE));
 		}
+		configs = driConcatConfigs(configs,
+			driCreateConfigs(MESA_FORMAT_R4G4B4A4_UNORM, depth_bits + 1, stencil_bits + 1, 2,
+					 db_mode, 1, msaa_samples, ARRAY_SIZE(msaa_samples), GL_TRUE,
+					 GL_FALSE));
 		if (!configs)
 			fprintf(stderr, "odyssey: error creating FBConfig\n");
 		return (const __DRIconfig **)configs;
@@ -321,6 +326,8 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 				   const struct gl_config *visual, GLboolean is_pixmap)
 {
 	const mesa_format format = visual->alphaBits ? ODY_FORMAT_RGBA : ODY_FORMAT_RGBX;
+	/* host copies of 4/4/4/4 windows are RGBA8 as the staged reads (odyssey_tex.c) */
+	const bool rgba4 = visual->redBits == 4;
 	struct gl_framebuffer *fb;
 	struct ody_renderbuffer *rb;
 
@@ -336,6 +343,7 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 	rb->logical = ODYSSEY_BUF_FRONT_LEFT;
 	rb->double_buffered = visual->doubleBufferMode;
 	rb->zpixel = visual->depthBits > 0;
+	rb->rgba4 = rgba4;
 	_mesa_attach_and_own_rb(fb, BUFFER_FRONT_LEFT, &rb->base.Base);
 	if (visual->doubleBufferMode) {
 		rb = ody_create_renderbuffer(format, false);
@@ -344,6 +352,7 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 		rb->logical = ODYSSEY_BUF_BACK_LEFT;
 		rb->double_buffered = true;
 		rb->zpixel = visual->depthBits > 0;
+		rb->rgba4 = rgba4;
 		_mesa_attach_and_own_rb(fb, BUFFER_BACK_LEFT, &rb->base.Base);
 	}
 	/* stereo: the right eye of the same WINDOW object, logical FR 2 / BR 8 */
@@ -354,6 +363,7 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 		rb->logical = ODYSSEY_BUF_FRONT_RIGHT;
 		rb->double_buffered = visual->doubleBufferMode;
 		rb->zpixel = visual->depthBits > 0;
+		rb->rgba4 = rgba4;
 		_mesa_attach_and_own_rb(fb, BUFFER_FRONT_RIGHT, &rb->base.Base);
 		if (visual->doubleBufferMode) {
 			rb = ody_create_renderbuffer(format, false);
@@ -362,6 +372,7 @@ static GLboolean ody_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawab
 			rb->logical = ODYSSEY_BUF_BACK_RIGHT;
 			rb->double_buffered = true;
 			rb->zpixel = visual->depthBits > 0;
+			rb->rgba4 = rgba4;
 			_mesa_attach_and_own_rb(fb, BUFFER_BACK_RIGHT, &rb->base.Base);
 		}
 	}

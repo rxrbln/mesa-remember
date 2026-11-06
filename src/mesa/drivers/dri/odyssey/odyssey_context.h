@@ -116,6 +116,7 @@ struct ody_renderbuffer {
 	uint32_t logical;		/* ODYSSEY_BUF_* of this buffer of a window */
 	bool double_buffered;		/* the window has a back buffer */
 	bool zpixel;			/* the window's visual has depth in its pixel */
+	bool rgba4;			/* 8-byte layer: the window's colour is 4/4/4/4 */
 	bool fbo;			/* user FBO colour buffer in the pbuffer layout */
 	struct gl_texture_image *rtt_image;	/* render to texture: the level drawn */
 	struct gl_framebuffer *rtt_fb;
@@ -284,6 +285,7 @@ struct ody_context {
 	uint32_t draw_handle, read_handle;	/* SUBMIT draw/read window wanted */
 	uint32_t draw_buffers;			/* SUBMIT buffers wanted */
 	struct ody_bo *scratch;			/* SYSTEM staging of pixel transfers */
+	struct ody_bo *rgba4_stage;		/* BOARD RGBA8 level of RGBA4 window reads */
 	GLboolean (*soft_storage)(struct gl_context *ctx, struct gl_renderbuffer *rb,
 				  GLenum internalFormat, GLuint width, GLuint height);
 	uint32_t batch_draw, batch_read, batch_buffers;	/* of the open batch */
@@ -419,6 +421,8 @@ void ody_tex_use_bos(struct ody_context *octx);
 struct ody_bo *ody_board_alloc(struct ody_context *octx, uint32_t type, uint32_t w, uint32_t h,
 			       uint32_t cpp, uint64_t size);
 void ody_tex_image_changed(struct gl_context *ctx, struct gl_texture_image *img);
+bool ody_rgba4_read(struct ody_context *octx, struct ody_renderbuffer *orb, unsigned y0,
+		    unsigned h, struct ody_bo *host, uint64_t host_offset);
 
 /* odyssey_pixel.c */
 /*

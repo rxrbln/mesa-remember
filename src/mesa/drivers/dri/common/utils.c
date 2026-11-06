@@ -224,6 +224,9 @@ driCreateConfigs(mesa_format format,
       /* MESA_FORMAT_A8R8G8B8_UNORM */
       {{ 0x0000FF00, 0x00FF0000, 0xFF000000, 0x000000FF },
        { 8, 16, 24, 0 }},
+      /* MESA_FORMAT_R4G4B4A4_UNORM */
+      {{ 0x0000000F, 0x000000F0, 0x00000F00, 0x0000F000 },
+       { 0, 4, 8, 12 }},
    };
 
    const uint32_t * masks;
@@ -256,6 +259,10 @@ driCreateConfigs(mesa_format format,
    case MESA_FORMAT_A8R8G8B8_UNORM:
       masks = format_table[13].masks;
       shifts = format_table[13].shifts;
+      break;
+   case MESA_FORMAT_R4G4B4A4_UNORM:
+      masks = format_table[14].masks;
+      shifts = format_table[14].shifts;
       break;
    case MESA_FORMAT_B8G8R8X8_UNORM:
    case MESA_FORMAT_B8G8R8X8_SRGB:

@@ -1259,6 +1259,149 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 	return true;
 }
 
+#define ODY_RGBA4_STAGE_W	512	/* staging level pitch 0x20 at every read size (T) */
+
+/*
+ * Rows y0..y0+h-1 (GL) of a 4/4/4/4 window into host rows bottom first as
+ * RGBA8888, as libGLcore's ReadPixels (variants reference 5c, gl-pix /
+ * gl-scene readpixels-rgba-* of 0x200017, T): per band of one copy tile
+ * from the bottom, per 512-pixel pass, the upload pixel state on a
+ * 512-wide RGBA8 level, tiles from the right (copy to the left: w7 bit 31
+ * for a destination x not left of the source, I) with 0x2031 w4 as
+ * CopyPixels and w7 380100cb, then the level by the texture DMA.
+ */
+bool ody_rgba4_read(struct ody_context *octx, struct ody_renderbuffer *orb, unsigned y0,
+		    unsigned h, struct ody_bo *host, uint64_t host_offset)
+{
+	const unsigned tile = ody_copy_tile(octx->screen), W = orb->base.Base.Width;
+	const unsigned H = orb->base.Base.Height, cols = ODY_RGBA4_STAGE_W / 16;
+	struct ody_bo *pass_host = NULL;
+	unsigned yb, xp, k;
+	int rox, roy;
+	bool ok = true;
+
+	if (!octx->rgba4_stage)
+		octx->rgba4_stage = ody_board_alloc(octx, ODYSSEY_GEM_TYPE_TEXTURE,
+						    ODY_RGBA4_STAGE_W, tile, 4, 0);
+	if (!octx->rgba4_stage)
+		return false;
+	/* passes narrower than the window: whole staged rows, the vendor reads without a host gap */
+	if (W > ODY_RGBA4_STAGE_W) {
+		pass_host = ody_bo_create_system(octx->screen->fd,
+						 (uint64_t)ODY_RGBA4_STAGE_W * tile * 4);
+		if (!pass_host || !ody_bo_map(pass_host) || !ody_bo_map(host)) {
+			ody_bo_reference(&pass_host, NULL);
+			return false;
+		}
+	}
+	ody_window_origin(octx, orb, &rox, &roy);
+	for (yb = y0; ok && yb < y0 + h; yb += tile) {
+		const unsigned th = MIN2(tile, y0 + h - yb);
+		const unsigned top = H - yb - th + roy;
+
+		for (xp = 0; ok && xp < W; xp += ODY_RGBA4_STAGE_W) {
+			const unsigned pw = MIN2(ODY_RGBA4_STAGE_W, W - xp);
+			const unsigned nx = (pw + tile - 1) / tile;
+			const bool rtl = xp == 0;
+			const uint32_t addr = octx->rgba4_stage->board_base;
+			const uint32_t w2 = ODY_COPY_TEX | cols << 16 | orb->bo->pitch16;
+			const uint32_t w4 = ody_copy_src_fmt(octx, orb);
+			const uint32_t w7 = ODY_COPY_TEX_DST_RGBA4 | (rtl ? ODY_COPY_RTL : 0);
+			const uint32_t sc[2] = { ody_scissor_word(0, pw - 1), ody_scissor_word(0, th - 1) };
+			unsigned tx;
+
+			ody_cmd_select(octx, octx->draw_handle, orb->bo->handle, orb->logical);
+			ody_cmd_use_bo(octx, octx->rgba4_stage);
+			/* the copies follow the drawing in the user stream, the DMA waits (T) */
+			ody_emit_read_drain(octx);
+			ody_cmd_space(octx, 3);
+			for (k = 0; k < 3; k++)
+				ody_out(octx, ODY_SEP);
+			ody_tex_pio_state(octx, ODY_ST_RGBA8, addr, cols, ODY_RGBA4_STAGE_W, tile, sc);
+			for (tx = 0; tx < nx; tx++) {
+				const unsigned x1 = (rtl ? nx - 1 - tx : tx) * tile;
+				const unsigned tw = MIN2(tile, pw - x1);
+				const float l = (float)x1, rr = (float)(x1 + tw);
+
+				if (!ody_cmd_fits(octx, 40)) {
+					ody_cmd_flush(octx);
+					ody_cmd_use_bo(octx, octx->rgba4_stage);
+					ody_tex_pio_state(octx, ODY_ST_RGBA8, addr, cols,
+							  ODY_RGBA4_STAGE_W, tile, sc);
+				}
+				/* between tiles the flush preamble and unit select again (T) */
+				if (tx) {
+					ody_emit_sync(octx);
+					ody_emit_read_drain(octx);
+				}
+				ody_cmd_space(octx, 9);
+				for (k = 0; k < 3; k++)
+					ody_out(octx, ODY_SEP);
+				ody_out(octx, ODY_R_PIXMODE);
+				ody_out(octx, 2);
+				for (k = 0; k < 4; k++)
+					ody_out(octx, 0);
+				ody_emit_sync(octx);
+				ody_cmd_space(octx, 30);
+				ody_prim_begin(octx, ODY_PRIM_RECT);
+				ody_out(octx, ODY_PIXEL_RECT);
+				for (k = 0; k < 4; k++)
+					ody_outf(octx, 1.0f);
+				ody_outf(octx, rtl ? rr : l);
+				ody_outf(octx, (float)th);
+				ody_outf(octx, 0.0f);
+				ody_outf(octx, rtl ? l : rr);
+				ody_outf(octx, 0.0f);
+				ody_outf(octx, 0.0f);
+				ody_out(octx, ODY_VERTEX2I_RP);
+				ody_out(octx, 0);
+				ody_out(octx, 0);
+				ody_out(octx, ODY_COPY);
+				ody_out(octx, ODY_COPY_READ_BUF);
+				ody_out(octx, top << 16 | (xp + x1 + rox));
+				ody_out(octx, w2);
+				ody_out(octx, th << 16 | tw);
+				ody_out(octx, w4);
+				ody_out(octx, addr);
+				ody_out(octx, x1);
+				ody_out(octx, w7);
+				ody_prim_end(octx);
+			}
+			/* band end as readpixels-rgba-128 (T); its user-port tokens are the SUBMIT's */
+			ody_emit_sync(octx);
+			ody_emit_read_drain(octx);
+			ody_cmd_space(octx, 10);
+			ody_out(octx, ODY_GE_CTL(ODY_GE_OP_SECTION, octx->hw.ge.entry[0]));
+			for (k = 0; k < 3; k++)
+				ody_out(octx, ODY_SEP);
+			ody_out(octx, ODY_R_PIXMODE);
+			for (k = 0; k < 5; k++)
+				ody_out(octx, 0);
+			ody_emit_sync(octx);
+			ody_emit_read_drain(octx);
+			ody_cmd_finish(octx);
+			if (!pass_host) {
+				ok = !ody_xfer_tex(octx->screen->fd, ODYSSEY_XFER_TO_HOST,
+						   ODYSSEY_FMT_RGBA8888, octx->rgba4_stage->handle, host,
+						   host_offset + (uint64_t)(yb - y0) * W * 4, W * 4, 0, 0,
+						   pw, th, ODYSSEY_XFER_FLAG_WAIT, ODYSSEY_TEX_RGBA8, 0,
+						   cols, NULL);
+				continue;
+			}
+			ok = !ody_xfer_tex(octx->screen->fd, ODYSSEY_XFER_TO_HOST, ODYSSEY_FMT_RGBA8888,
+					   octx->rgba4_stage->handle, pass_host, 0, pw * 4, 0, 0, pw, th,
+					   ODYSSEY_XFER_FLAG_WAIT, ODYSSEY_TEX_RGBA8, 0, cols, NULL);
+			for (k = 0; ok && k < th; k++)
+				memcpy((uint8_t *)host->map + host_offset +
+				       ((uint64_t)(yb - y0 + k) * W + xp) * 4,
+				       (const uint8_t *)pass_host->map + (size_t)k * pw * 4,
+				       (size_t)pw * 4);
+		}
+	}
+	ody_bo_reference(&pass_host, NULL);
+	return ok;
+}
+
 bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 {
 	struct ody_context *octx = ody_context(ctx);
