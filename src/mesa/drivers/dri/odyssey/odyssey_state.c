@@ -523,7 +523,7 @@ static void ody_ge_put_lighting(ody_put_fn put, struct ody_context *octx, const 
  * light-model vector, then the back face; changed packets only unless all.
  */
 static void ody_put_materials(ody_put_fn put, struct ody_context *octx, const struct ody_mat *n,
-			      const struct ody_mat *o, bool all)
+			      const struct ody_mat *o, bool all, uint32_t again)
 {
 	unsigned f, i;
 
@@ -531,7 +531,8 @@ static void ody_put_materials(ody_put_fn put, struct ody_context *octx, const st
 		bool shin;
 
 		for (i = 0; i < 4; i++)
-			if (all || memcmp(n->mat[f][i], o->mat[f][i], sizeof(n->mat[f][i])))
+			if (all || again & 1u << (4 * f + i) ||
+			    memcmp(n->mat[f][i], o->mat[f][i], sizeof(n->mat[f][i])))
 				ody_put_pkt(put, octx, f ? ODY_MAT_BACK(i) : ODY_MAT_FRONT(i),
 					    n->mat[f][i], 4);
 		shin = all || n->shin[f] != o->shin[f];
@@ -801,9 +802,12 @@ static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const 
 static void ody_emit_materials(struct ody_context *octx, const struct ody_hw *o,
 			       const struct ody_hw *n, bool force)
 {
-	if (force || memcmp(n->mat.mat, o->mat.mat, sizeof(n->mat.mat)) ||
+	/* attributes the GE tracked from vertex colours hold the last colour, not the shadow (ge reference 7) */
+	const uint32_t again = o->mat.colormat & ~n->mat.colormat;
+
+	if (force || again || memcmp(n->mat.mat, o->mat.mat, sizeof(n->mat.mat)) ||
 	    memcmp(n->mat.shin, o->mat.shin, sizeof(n->mat.shin))) {
-		ody_put_materials(ody_put_cmd, octx, &n->mat, &o->mat, force);
+		ody_put_materials(ody_put_cmd, octx, &n->mat, &o->mat, force, again);
 		if (!force && memcmp(n->mat.shin, o->mat.shin, sizeof(n->mat.shin)) &&
 		    o->ge.nprog) {
 			ody_ge_put_trailer(ody_put_cmd, octx, &o->ge, o->ge.sel33, o->ge.patch, false,
