@@ -36,8 +36,9 @@
 #include "impact_hqsym.h"
 
 /* Textures of this process holding TEX_ALLOC ranges, for LRU eviction */
+/* TEX_ALLOC blocks of this process (impact_tex.c), LRU eviction per block */
 struct impact_tram {
-   void **resident;
+   void **blocks;
    unsigned nr, max;
    uint64_t clock;
 };
@@ -217,6 +218,8 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_ZOOM_ANY	0x800
 /* evaluator meshes by vbo instead of the GE */
 #define IMPACT_DEBUG_SW_EVAL	0x1000
+/* every L/LA texture in a TRAM block of its own on channel 0 */
+#define IMPACT_DEBUG_TRAM_OWN	0x2000
 /* send every pixel-path block, no cache */
 #define IMPACT_DEBUG_NO_PP_CACHE	0x200
 
@@ -262,6 +265,7 @@ void impact_init_eval(struct gl_context *ctx);
 
 /* impact_tex.c */
 void impactInitTextureFuncs(struct dd_function_table *functions);
+void impact_tram_fini(struct impact_screen *screen);
 void impact_emit_texture_state(struct impact_context *imp);
 bool impact_texture_enabled(struct gl_context *ctx);
 GLenum impact_env_mode(struct gl_context *ctx);

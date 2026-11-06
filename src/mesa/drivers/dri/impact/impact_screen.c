@@ -71,6 +71,7 @@ static const struct debug_control debug_control[] = {
    { "metapixels", IMPACT_DEBUG_META_PIXELS },
    { "zoomany", IMPACT_DEBUG_ZOOM_ANY },
    { "sweval", IMPACT_DEBUG_SW_EVAL },
+   { "tramown", IMPACT_DEBUG_TRAM_OWN },
    { NULL,   0 }
 };
 
@@ -279,7 +280,7 @@ impactDestroyScreen(__DRIscreen *sPriv)
    if (!screen)
       return;
 
-   free(screen->tram.resident);
+   impact_tram_fini(screen);
    free(screen->mc_words);
    impact_bo_manager_fini(&screen->bom);
    driDestroyOptionInfo(&screen->optionCache);

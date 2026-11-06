@@ -54,8 +54,8 @@
 #include "impact_context.h"
 
 /* Texture memory in units of 2048 RGBA texels (8 KiB) with 1 MiB TRAM per
- * RSS, of 4096 (16 KiB) from 2 MiB on [I; unit counts T]; slot words hold
- * the unit index, bit 8 marks odd levels [T]
+ * RSS, of 4096 (16 KiB) from 2 MiB on [T: 256 units per 4 MiB]; slot words
+ * hold the unit index, bit 8 marks odd levels [T]
  */
 #define IMPACT_TRAM_MAX_PAGES 256
 
@@ -69,131 +69,266 @@ struct impact_tex_level {
    uint32_t slot, w4, w5;
 };
 
-/* Register words of a texel class [T: t-fmt-*, 16x16 RGBA-ub host data] */
-struct impact_tex_class {
-   uint32_t r111;	/* class bits of 0x111, env and enable added */
-   uint32_t r180;	/* luminance size bits 3:2 of 0x180 */
-   uint32_t r1a1;	/* 0x1a1 without the mipmap field */
-   uint32_t r159;	/* pixel format bits 7:0 of RSS 0x159 */
-   bool big;		/* TRAM of 2 MiB and more per RSS */
-};
-
-static const struct impact_tex_class class_rgba = { 0x40818, 0, 0x34006, 0x80 };
-/* 2 and 4 MiB TRAM: RGBA and RGBA8 [T: 1ge-2rss-t2/-t4, octane-sit/-mxi];
- * the other classes carry 0x111 bits 8:7 that the vendor client takes from
- * its texture manager's state [S: mgrTM_SendTexmode1], stored as RGBA
+/* Texel class (3D reference §4.6, §4.6.1): kind (0x111 bits 4:3, 0x1a1 bits
+ * 2:1), component storage size 0 4-bit, 1 8-bit, 2 12/16-bit (0x180 bits
+ * 3:2, 0x1a1 bits 6:5, 0x111 bits 18:16 4 / 1), TRAM configuration C =
+ * 0x111 bits 6:5, 2 with 2 MiB TRAM per RSS and more [S, T]
  */
-static const struct impact_tex_class class_rgba_big = {
-   0x40858, 0x4, 0x34026, 0x80, true
-};
-static const struct impact_tex_class class_rgb = { 0x40810, 0, 0x34004, 0x70 };
-static const struct impact_tex_class class_l4 = { 0x40400, 0, 0x34000, 0x90 };
-static const struct impact_tex_class class_l8 = { 0x40400, 0x4, 0x34020, 0x90 };
-static const struct impact_tex_class class_la4 = { 0x40408, 0, 0x34002, 0xa0 };
-static const struct impact_tex_class class_la8 = { 0x40408, 0x4, 0x34022, 0xa0 };
+enum { IMPACT_TEX_L, IMPACT_TEX_LA, IMPACT_TEX_RGB, IMPACT_TEX_RGBA };
 
-/* Traced internal formats only; ALPHA and INTENSITY formats emit nothing in
- * the vendor client [T] and stay RGBA images (colour white for ALPHA).  L8
- * takes half the RGBA texture memory from 64x64 up, LA8 and RGB8 the RGBA
- * amount [T: t-slot-*]; L4/LA4 as RGBA [I]; L12/L16 as L8: their 16-bit
- * texels need the 16-bit upload (clamp 65535, packing) [T, not done]
+struct impact_tex_class {
+   uint8_t kind, size;
+   bool big;		/* C = 2: 16 KiB units, L/LA channel-placed */
+   uint32_t r111;	/* 0x111 without env, enable and channel select */
+   uint32_t r180;	/* storage size bits of 0x180 */
+   uint32_t r1a1;	/* 0x1a1 without channel and mipmap field */
+   uint32_t r159;	/* pixel format bits 7:0 of RSS 0x159 */
+};
+
+#define TEX_CLASS(big, kind, size) { \
+   kind, size, big, \
+   ((size) < 2 ? 0x40000u : 0x10000u) | ((kind) >= 2 ? 0x800u : 0x400u) | \
+      (kind) << 3 | ((big) ? 0x40u : 0), \
+   (size) << 2, 0x34000u | (kind) << 1 | (size) << 5, \
+   ((kind) == IMPACT_TEX_L ? 0x90u : (kind) == IMPACT_TEX_LA ? 0xa0u : \
+    (kind) == IMPACT_TEX_RGB ? 0x70u : 0x80u) | ((size) == 2) }
+#define TEX_KIND(big, kind) \
+   { TEX_CLASS(big, kind, 0), TEX_CLASS(big, kind, 1), TEX_CLASS(big, kind, 2) }
+
+static const struct impact_tex_class tex_classes[2][4][3] = {
+   { TEX_KIND(false, IMPACT_TEX_L), TEX_KIND(false, IMPACT_TEX_LA),
+     TEX_KIND(false, IMPACT_TEX_RGB), TEX_KIND(false, IMPACT_TEX_RGBA) },
+   { TEX_KIND(true, IMPACT_TEX_L), TEX_KIND(true, IMPACT_TEX_LA),
+     TEX_KIND(true, IMPACT_TEX_RGB), TEX_KIND(true, IMPACT_TEX_RGBA) },
+};
+
+#define class_rgba	tex_classes[0][IMPACT_TEX_RGBA][0]
+#define class_rgb	tex_classes[0][IMPACT_TEX_RGB][0]
+#define class_l8	tex_classes[0][IMPACT_TEX_L][1]
+#define class_la8	tex_classes[0][IMPACT_TEX_LA][1]
+
+/* Storage size by internal format [T: rule 5 of §4.6.1, t-fmt-*]: 4-bit
+ * L4/LA4/RGB4/RGBA4/RGBA2, 12/16-bit L12..RGBA16, the rest 8-bit; with C =
+ * 0 every RGB/RGBA is stored 4-bit and LA12/LA16 8-bit
+ */
+static unsigned
+tex_size(bool big, unsigned kind, GLint ifmt)
+{
+   switch (ifmt) {
+   case GL_LUMINANCE4: case GL_LUMINANCE4_ALPHA4: case GL_RGB4:
+   case GL_RGBA4: case GL_RGBA2:
+      return 0;
+   case GL_LUMINANCE12: case GL_LUMINANCE16:
+      return 2;
+   case GL_LUMINANCE12_ALPHA12: case GL_LUMINANCE16_ALPHA16:
+   case GL_RGB10: case GL_RGB12: case GL_RGB16: case GL_RGB10_A2:
+   case GL_RGBA12: case GL_RGBA16:
+      return big ? 2 : (kind >= IMPACT_TEX_RGB ? 0 : 1);
+   default:
+      return big || kind < IMPACT_TEX_RGB ? 1 : 0;
+   }
+}
+
+/* Class of a texture: L, LA, RGB from the base format, everything else
+ * (ALPHA and INTENSITY emit nothing in the vendor client [T], white colour
+ * for ALPHA) RGBA.  12/16-bit storage is uploaded for luminance only, by the
+ * vendor's RGBA-host path with clamp 65535 and 16-bit packing (traced for
+ * one 16x16 level [T]); larger or mipmapped L12/L16 and 12/16-bit LA, RGB,
+ * RGBA are stored 8-bit [their deep upload not done]
  */
 static const struct impact_tex_class *
-tex_class(const struct impact_screen *screen, GLenum base, GLint ifmt)
+tex_class(const struct impact_screen *screen, GLenum base, GLint ifmt,
+          bool deep_ok)
 {
-   if (screen->tram_big)
-      return &class_rgba_big;
+   const bool big = screen->tram_big;
+   unsigned kind, size;
+
    if (IMPACT_DEBUG & IMPACT_DEBUG_RGBA_TEX)
-      return &class_rgba;
+      return &tex_classes[big][IMPACT_TEX_RGBA][big];
    switch (base) {
    case GL_RGB:
-      return &class_rgb;
+      kind = IMPACT_TEX_RGB;
+      break;
    case GL_LUMINANCE:
-      switch (ifmt) {
-      case GL_LUMINANCE4:
-         return &class_l4;
-      case 1:
-      case GL_LUMINANCE:
-      case GL_LUMINANCE8:
-      case GL_LUMINANCE12:
-      case GL_LUMINANCE16:
-         return &class_l8;
-      }
+      kind = IMPACT_TEX_L;
       break;
    case GL_LUMINANCE_ALPHA:
-      switch (ifmt) {
-      case GL_LUMINANCE4_ALPHA4:
-         return &class_la4;
-      case 2:
-      case GL_LUMINANCE_ALPHA:
-      case GL_LUMINANCE6_ALPHA2:
-      case GL_LUMINANCE8_ALPHA8:
-      case GL_LUMINANCE12_ALPHA12:
-      case GL_LUMINANCE16_ALPHA16:
-         return &class_la8;
-      }
+      kind = IMPACT_TEX_LA;
+      break;
+   default:
+      kind = IMPACT_TEX_RGBA;
       break;
    }
-   return &class_rgba;
+   size = kind == IMPACT_TEX_RGBA && base != GL_RGBA ? big :
+          tex_size(big, kind, ifmt);
+   if (size == 2 && (kind != IMPACT_TEX_L || !deep_ok))
+      size = 1;
+   return &tex_classes[big][kind][size];
 }
+
+struct impact_tram_block;
 
 struct impact_texobj {
    struct impact_texture_object base;
    const struct impact_tex_class *cls;
-   bool resident;		/* owns a TEX_ALLOC range */
+   bool resident;		/* holds a channel of a TEX_ALLOC block */
    uint32_t offset;		/* bytes in texture memory */
-   unsigned npages;
+   struct impact_tram_block *block;
+   unsigned unit, npages;	/* units of the block taken */
+   unsigned channel;		/* L 0..3, LA pair 0..1, else 0 */
    unsigned nlevels;
    uint64_t last_use;
    struct impact_tex_level level[MAX_TEXTURE_LEVELS];
 };
 
+/* Channel placement of L/LA textures with C = 2 (§4.6.1 rule 2) [S, T] */
+static bool
+tex_placed(const struct impact_texobj *t)
+{
+   return t->cls->big && t->cls->kind <= IMPACT_TEX_LA;
+}
+
+/* 0x111 without env and enable: the select of a placed texture is its
+ * channel (pair for LA); RGB/RGBA send 0, the vendor's fresh-context value
+ * [rule 7 S, T; that the board ignores it for RGB/RGBA I]
+ */
+static uint32_t
+tex_r111(const struct impact_texobj *t)
+{
+   return t->cls->r111 | (tex_placed(t) ? t->channel << 7 : 0);
+}
+
+/* 0x1a1 without the mipmap field: channel written by the load (rule 3) */
+static uint32_t
+tex_r1a1(const struct impact_texobj *t)
+{
+   return t->cls->r1a1 | t->channel << 3;
+}
+
+/* A TEX_ALLOC range.  With C = 2, L/LA textures are placed on channels of
+ * its units: a texture of k units takes channel c (pair for LA) of k
+ * consecutive units, so four L, L + LA or two LA textures share a unit
+ * (§4.6.1 rule 2); RGB/RGBA and C = 0 take a range whole.  Channel ranges
+ * stay allocated when emptied (the vendor reuses them: d-new-l8a8) and are
+ * returned first when memory runs out; then the least recently used range
+ * is evicted with all its textures (residency per range of units).
+ */
+struct impact_tram_block {
+   uint32_t offset;
+   unsigned npages;
+   bool whole;
+   uint64_t last_use;
+   uint8_t *chan;			/* channel mask per unit */
+   struct impact_texobj **user;
+   unsigned nuser, maxuser;
+};
+
+static unsigned
+chan_mask(const struct impact_texobj *t)
+{
+   return t->cls->kind == IMPACT_TEX_LA ? 3u << (2 * t->channel) :
+                                         1u << t->channel;
+}
+
 static void
-tram_release(struct impact_screen *screen, struct impact_texobj *t)
+block_free(struct impact_screen *screen, struct impact_tram_block *b)
 {
    struct impact_tram *tram = &screen->tram;
    struct drm_impact_tex_free req;
    unsigned i;
 
-   if (!t->resident)
-      return;
+   for (i = 0; i < b->nuser; i++) {
+      b->user[i]->block = NULL;
+      b->user[i]->resident = false;
+   }
    memset(&req, 0, sizeof(req));
-   req.offset = t->offset;
+   req.offset = b->offset;
    drmIoctl(screen->sPriv->fd, DRM_IOCTL_IMPACT_TEX_FREE, &req);
-   t->resident = false;
    for (i = 0; i < tram->nr; i++) {
-      if (tram->resident[i] == t) {
-         tram->resident[i] = tram->resident[--tram->nr];
+      if (tram->blocks[i] == b) {
+         tram->blocks[i] = tram->blocks[--tram->nr];
          break;
       }
    }
+   free(b->chan);
+   free(b->user);
+   free(b);
 }
 
-static bool
-tram_track(struct impact_tram *tram, struct impact_texobj *t)
+static void
+tram_release(struct impact_screen *screen, struct impact_texobj *t)
 {
-   if (tram->nr == tram->max) {
-      unsigned max = tram->max ? tram->max * 2 : 32;
-      void **r = realloc(tram->resident, max * sizeof(*r));
+   struct impact_tram_block *b = t->block;
+   unsigned i;
 
-      if (!r)
-         return false;
-      tram->resident = r;
-      tram->max = max;
+   if (!b)
+      return;
+   for (i = 0; i < b->nuser; i++) {
+      if (b->user[i] == t) {
+         b->user[i] = b->user[--b->nuser];
+         break;
+      }
    }
-   tram->resident[tram->nr++] = t;
+   for (i = 0; i < t->npages && !b->whole; i++)
+      b->chan[t->unit + i] &= ~chan_mask(t);
+   t->block = NULL;
+   t->resident = false;
+   if (b->whole)
+      block_free(screen, b);
+}
+
+/* Block records left at screen teardown (the kernel frees the ranges) */
+void
+impact_tram_fini(struct impact_screen *screen)
+{
+   unsigned i;
+
+   for (i = 0; i < screen->tram.nr; i++) {
+      struct impact_tram_block *b = screen->tram.blocks[i];
+
+      free(b->chan);
+      free(b->user);
+      free(b);
+   }
+   free(screen->tram.blocks);
+   screen->tram.blocks = NULL;
+   screen->tram.nr = screen->tram.max = 0;
+}
+
+/* Memory for a new range: emptied channel ranges first, then the least
+ * recently used range with its textures, which upload again at their next
+ * use
+ */
+static bool
+tram_evict(struct impact_screen *screen)
+{
+   struct impact_tram *tram = &screen->tram;
+   struct impact_tram_block *lru = NULL;
+   unsigned i;
+
+   for (i = 0; i < tram->nr; i++) {
+      struct impact_tram_block *b = tram->blocks[i];
+
+      if (!b->nuser) {
+         block_free(screen, b);
+         return true;
+      }
+      if (!lru || b->last_use < lru->last_use)
+         lru = b;
+   }
+   if (!lru)
+      return false;
+   block_free(screen, lru);
    return true;
 }
 
-/* A kernel range of texture memory; full memory evicts the least recently
- * used textures of this process, which upload again at their next use
- */
-static bool
-tram_alloc(struct impact_screen *screen, struct impact_texobj *t,
-           unsigned pages)
+static struct impact_tram_block *
+block_new(struct impact_screen *screen, unsigned pages, bool whole)
 {
    struct impact_tram *tram = &screen->tram;
    struct drm_impact_tex_alloc req;
+   struct drm_impact_tex_free fr;
+   struct impact_tram_block *b;
 
    for (;;) {
       memset(&req, 0, sizeof(req));
@@ -201,36 +336,128 @@ tram_alloc(struct impact_screen *screen, struct impact_texobj *t,
       req.align = tram_unit(screen);
       if (drmIoctl(screen->sPriv->fd, DRM_IOCTL_IMPACT_TEX_ALLOC, &req) == 0)
          break;
-      if (errno != ENOMEM && errno != ENOSPC) {
+      if ((errno != ENOMEM && errno != ENOSPC) || !tram_evict(screen)) {
          fprintf(stderr, "impact: TEX_ALLOC of %u bytes failed: %s\n",
                  req.size, strerror(errno));
+         return NULL;
+      }
+   }
+   b = calloc(1, sizeof(*b));
+   if (b)
+      b->chan = calloc(pages, 1);
+   if (b && tram->nr == tram->max) {
+      unsigned max = tram->max ? tram->max * 2 : 32;
+      void **r = realloc(tram->blocks, max * sizeof(*r));
+
+      if (r) {
+         tram->blocks = r;
+         tram->max = max;
+      }
+   }
+   if (!b || !b->chan || tram->nr == tram->max ||
+       req.offset / tram_unit(screen) + pages > IMPACT_TRAM_MAX_PAGES) {
+      fprintf(stderr, "impact: texture memory at %u not usable\n", req.offset);
+      memset(&fr, 0, sizeof(fr));
+      fr.offset = req.offset;
+      drmIoctl(screen->sPriv->fd, DRM_IOCTL_IMPACT_TEX_FREE, &fr);
+      if (b)
+         free(b->chan);
+      free(b);
+      return NULL;
+   }
+   b->offset = req.offset;
+   b->npages = pages;
+   b->whole = whole;
+   tram->blocks[tram->nr++] = b;
+   return b;
+}
+
+/* First unit of a channel range of pages units with channel mask m free,
+ * lowest in texture memory; -1 when none
+ */
+static int
+chan_find(const struct impact_screen *screen, unsigned pages, unsigned m,
+          struct impact_tram_block **found)
+{
+   const struct impact_tram *tram = &screen->tram;
+   int best = -1;
+   unsigned i, u, j;
+
+   for (i = 0; i < tram->nr; i++) {
+      struct impact_tram_block *b = tram->blocks[i];
+
+      if (b->whole || b->npages < pages)
+         continue;
+      for (u = 0; u + pages <= b->npages; u++) {
+         for (j = 0; j < pages && !(b->chan[u + j] & m); j++)
+            ;
+         if (j < pages)
+            continue;
+         if (best < 0 || b->offset / tram_unit(screen) + u <
+                         (*found)->offset / tram_unit(screen) + (unsigned) best) {
+            best = u;
+            *found = b;
+         }
+         break;
+      }
+   }
+   return best;
+}
+
+/* Channel search of the vendor's SearchAllSpaces [S]: an L texture takes
+ * channel 1, 3 or 2 of channel units in use, an LA texture pair 1, else a
+ * new range on channel / pair 0; IMPACT_DEBUG=tramown gives every L/LA
+ * texture a range of its own on channel 0
+ */
+static bool
+tram_place(struct impact_screen *screen, struct impact_texobj *t,
+           unsigned pages)
+{
+   static const uint8_t order_l[3] = { 1, 3, 2 }, order_la[1] = { 1 };
+   const bool share = tex_placed(t) && !(IMPACT_DEBUG & IMPACT_DEBUG_TRAM_OWN);
+   struct impact_tram_block *b = NULL;
+   int u = -1;
+   unsigned k, i;
+
+   t->channel = 0;
+   if (share) {
+      const bool la = t->cls->kind == IMPACT_TEX_LA;
+      const uint8_t *order = la ? order_la : order_l;
+
+      for (k = 0; k < (la ? 1u : 3u) && u < 0; k++) {
+         t->channel = order[k];
+         u = chan_find(screen, pages, chan_mask(t), &b);
+      }
+      if (u < 0)
+         t->channel = 0;
+   }
+   if (u < 0) {
+      b = block_new(screen, pages, !share);
+      if (!b)
+         return false;
+      u = 0;
+   }
+   if (b->nuser == b->maxuser) {
+      unsigned max = b->maxuser ? 2 * b->maxuser : 4;
+      struct impact_texobj **r = realloc(b->user, max * sizeof(*r));
+
+      if (!r) {
+         if (!b->nuser && b->whole)
+            block_free(screen, b);
          return false;
       }
-      {
-         struct impact_texobj *lru = NULL;
-         unsigned i;
-
-         for (i = 0; i < tram->nr; i++) {
-            struct impact_texobj *o = tram->resident[i];
-            if (o != t && (!lru || o->last_use < lru->last_use))
-               lru = o;
-         }
-         if (!lru)
-            return false;
-         tram_release(screen, lru);
-      }
+      b->user = r;
+      b->maxuser = max;
    }
-
-   t->offset = req.offset;
+   b->user[b->nuser++] = t;
+   for (i = 0; i < pages && share; i++)
+      b->chan[u + i] |= chan_mask(t);
+   b->last_use = MAX2(b->last_use, t->last_use);
+   t->block = b;
+   t->unit = u;
    t->npages = pages;
+   t->offset = b->offset + u * tram_unit(screen);
    t->resident = true;
-   if (req.offset / tram_unit(screen) + pages > IMPACT_TRAM_MAX_PAGES ||
-       !tram_track(tram, t)) {
-      fprintf(stderr, "impact: texture memory at %u not addressable\n",
-              req.offset);
-      tram_release(screen, t);
-      return false;
-   }
    return true;
 }
 
@@ -244,9 +471,11 @@ level_w5(const struct impact_tex_class *cls, unsigned w, unsigned h)
 {
    const unsigned t = w * h;
 
-   if ((cls == &class_l8 || cls->big) && t >= 4096)
+   const bool l8 = cls->kind == IMPACT_TEX_L && cls->size == 1;
+
+   if ((l8 || cls->big) && t >= 4096)
       return t / 4096;
-   if (cls == &class_l8 || cls->big)
+   if (l8 || cls->big)
       return w >= 32 ? 1 : 0;
    if (t >= 2048)
       return t / 2048;
@@ -308,7 +537,7 @@ static bool
 assign_slots(struct impact_screen *screen, struct impact_texobj *t,
              const unsigned *w, const unsigned *h, unsigned nlevels)
 {
-   if (!tram_alloc(screen, t, layout_slots(t, w, h, nlevels, 0)))
+   if (!tram_place(screen, t, layout_slots(t, w, h, nlevels, 0)))
       return false;
    t->nlevels = nlevels;
    layout_slots(t, w, h, nlevels, t->offset / tram_unit(screen));
@@ -316,7 +545,9 @@ assign_slots(struct impact_screen *screen, struct impact_texobj *t,
 }
 
 /* 3D texture words [T: t3-size-* 2x1x1 .. 64x64x4]: 0x18a bits 13:10 log2
- * depth, 9:6 log2 height, 5:2 log2 width, 29:24 by depth (meaning open);
+ * depth, 9:6 log2 height, 5:2 log2 width, bits 29:26 log2 depth - 1 + log2
+ * units per slice pair, 25:23 log2 units (mod 16 / 8) [T values of 1 and 4
+ * MiB, rule I: fits all 8 distinct];
  * 0x181 2D dims with log2 width + 1 in the low nibble and log2 depth at
  * 22:19, 0x1a2 likewise; tex_load word 5 = units of a slice pair, at least 1
  * (2D rule on the 2W x H pair [I: fits the 7 sizes])
@@ -329,15 +560,16 @@ static void
 tex3d_words(const struct impact_tex_class *cls, unsigned W, unsigned H,
             unsigned D, struct impact_tex3d *w)
 {
-   static const uint8_t r18a_depth[5] = { 0x3c, 0, 0xd, 8, 0xc };
    const unsigned lw = util_logbase2(W), lh = util_logbase2(H);
    const unsigned ld = util_logbase2(D);
+   unsigned lu;
 
+   w->w5 = MAX2(level_w5(cls, 2 * W, H), 1);
+   lu = util_logbase2(w->w5);
    w->r181 = (lh << 12) | (lw << 8) | (lh << 4) | (lw + 1) | (ld << 19);
    w->r1a2 = (lh << 8) | ((lw + 1) << 4);
-   w->r18a = ((uint32_t) r18a_depth[MIN2(ld, 4)] << 24) | (ld << 10) |
+   w->r18a = ((ld + lu - 1) & 0xf) << 26 | (lu & 7) << 23 | (ld << 10) |
              (lh << 6) | (lw << 2);
-   w->w5 = MAX2(level_w5(cls, 2 * W, H), 1);
 }
 
 /* Slices are allocated in pairs: w5 units per pair; slot word with bit 8,
@@ -352,7 +584,7 @@ assign_slots_3d(struct impact_screen *screen, struct impact_texobj *t,
    unsigned cur;
 
    tex3d_words(t->cls, W, H, D, &w);
-   if (!tram_alloc(screen, t, w.w5 * MAX2(D / 2, 1)))
+   if (!tram_place(screen, t, w.w5 * MAX2(D / 2, 1)))
       return false;
    cur = t->offset / tram_unit(screen);
    t->nlevels = 1;
@@ -385,6 +617,16 @@ struct impact_host_fmt {
 };
 
 static const struct impact_host_fmt host_rgba = { 4 };
+/* 12/16-bit luminance from RGBA host bytes: compress to one component,
+ * clamp 65535, 16-bit packing [T: t-fmt-lum12/-lum16, c-l12/c-l16]
+ */
+static const uint32_t pack_16[8] = {
+   0x103000, 0x102000, 0x101000, 0x40100000, 0x103000, 0x102000, 0x101000,
+   0x40100000
+};
+static const struct impact_host_fmt host_deep_l = {
+   4, 0, { 0 }, 0, 1, pack_16
+};
 static const struct impact_host_fmt host_l = {
    1, IMPACT_HQ_HOST_L, { 4, 0, 0x3f800000, 0x3f800000 }, 4, 1, pack_rgba
 };
@@ -485,6 +727,13 @@ emit_tex_chain(struct impact_context *imp, const struct impact_host_fmt *f)
       };
 
       impact_emit_chain(imp, c, 8);
+   } else if (f == &host_deep_l) {
+      const uint32_t c[10] = {
+         hq->ent229, 0, hq->ent223, hq->pp_i2f, hq->ent222, hq->pp_cmat,
+         hq->ent237, hq->pp_clamp, hq->ent234, hq->pp_compress
+      };
+
+      impact_emit_chain(imp, c, 10);
    } else {
       const uint32_t c[12] = {
          hq->ent229, 0, hq->ent226, hq->pp_i2f, hq->ent223, hq->pp_expand,
@@ -532,6 +781,46 @@ impact_emit_rgba_ub_path(struct impact_context *imp, unsigned wpl,
    impact_gemem(cb, true, hq->pp_store, s19b, 1, NULL, 0);
    impact_gemem(cb, true, hq->pp_pack, pack_rgba, 8, NULL, 0);
    impact_pp_end(&imp->cmd, IMPACT_PP_STAGES, start);
+}
+
+/* RGBA host bytes to one 12/16-bit component: the RGBA-ub stages with
+ * the compress stage and 65535.0 clamp [T: t-fmt-lum12, 16x16]
+ */
+static void
+emit_deep_path(struct impact_context *imp, const struct impact_host_fmt *f,
+               unsigned wpl, uint32_t cleanup_w6, bool idle)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_hq *hq = imp->hq;
+   const uint32_t pw = hq->pp_word;
+   const unsigned comps = 4 * wpl, bytes = 4 * wpl;
+   const uint32_t i2f[6] = {
+      4 * (wpl | 1), 0x4064, pw, comps / 24, comps % 24, 0x3b808081
+   };
+   const uint32_t cmat[5] = { bytes / 8, bytes % 8, 0, pw, pw };
+   uint32_t clamp[17] = { pw, 0, pw, comps / 24, comps % 24 };
+   const uint32_t compress[6] = {
+      0x1a000, pw, pw, wpl / 8, wpl % 8, f->store
+   };
+   const uint32_t cleanup[7] = {
+      (bytes % 8) ? 0x42000000 : 0, 0x42010000, 4 * (wpl | 1), 1, 0x34000, 0,
+      cleanup_w6
+   };
+   const uint32_t s19b[1] = { hq->ent234 };
+   const unsigned start = cb->used;
+   unsigned i;
+
+   for (i = 5; i < 17; i++)
+      clamp[i] = 0x477fff00;	/* 65535.0 */
+   impact_gemem_pp(cb, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F, idle);
+   impact_gemem_pp(cb, true, hq->pp_cmat, cmat, 5, IMP_PPZ_CMAT, idle);
+   impact_gemem_pp(cb, false, hq->pp_clamp, clamp, 17, IMP_PPZ_I2F, idle);
+   impact_gemem_pp(cb, true, hq->pp_compress, compress, 6, IMP_PPZ_COMPRESS,
+                   idle);
+   impact_gemem_pp(cb, true, hq->pp_cleanup, cleanup, 7, IMP_PPZ_CLEANUP, idle);
+   impact_gemem(cb, true, hq->pp_store, s19b, 1, NULL, 0);
+   impact_gemem(cb, true, hq->pp_pack, f->pack, 8, NULL, 0);
+   impact_pp_end(cb, IMPACT_PP_STAGES, start);
 }
 
 /* 0x8d20 {words per line of GE 0, of GE 1, 0, lines % 3, lines / 3, depth,
@@ -657,7 +946,7 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
    static const uint32_t e43[6] = { 0, 0, 0, 0, 1, 0 };
    static const uint32_t r156[1][2] = { { 0x156, 0xffffffff } };
 
-   if (f == &host_rgba) {
+   if (f == &host_rgba || f == &host_deep_l) {
       const bool coalesce = tw == W && W > 1;
       unsigned rows;
 
@@ -674,7 +963,10 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
          rows = 1;
       }
       /* cleanup word 6: image rows per transfer line [I: fits all traced] */
-      if (x0 == 0)
+      if (x0 == 0 && f == &host_deep_l)
+         emit_deep_path(imp, f, wpl, rows > 1 ? rows : (coalesce ? H : 1),
+                        imp->cmd.num_ge > 1 && !split);
+      else if (x0 == 0)
          impact_emit_rgba_ub_path(imp, wpl, rows > 1 ? rows : (coalesce ? H : 1),
                                   imp->cmd.num_ge > 1 && !split);
       gebytes = 4 * wpl;
@@ -687,7 +979,7 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
                           imp->cmd.num_ge > 1 && !split);
    }
    r159v = 0x00c00000 | cls->r159 | ((wpl & 1) << 16);
-   if (f != &host_rgba)
+   if (f != &host_rgba && f != &host_deep_l)
       r159v |= (4 * wpl - gebytes) << 14;
    {
       const uint32_t r159[1][2] = { { 0x159, r159v } };
@@ -733,7 +1025,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    const struct impact_hq *hq = imp->hq;
    const uint32_t pre[3][3] = {
       { 0x1a0, 0, hq->tag_1a0 }, { 0x18b, 0, hq->tag_18b },
-      { 0x111, t->cls->r111 | env, hq->tag_111 }
+      { 0x111, tex_r111(t) | env, hq->tag_111 }
    };
    const uint32_t e3d[6] = {
       W, 0, hwlevel, t->level[hwlevel].slot, t->level[hwlevel].w4,
@@ -746,7 +1038,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
-   impact_reg1(cb, 0x1a1, t->cls->r1a1 | (mip ? 0xe00 : 0), hq->tag_1a1);
+   impact_reg1(cb, 0x1a1, tex_r1a1(t) | (mip ? 0xe00 : 0), hq->tag_1a1);
    impact_reg1(cb, 0x1a2, r1a2, hq->tag_1a2);
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
    impact_gemem(cb, false, hq->tex_load, e3d, 6, NULL, 0);
@@ -778,7 +1070,8 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    const struct impact_hq *hq = imp->hq;
    const uint32_t pre[3][3] = {
       { 0x1a0, 0, hq->tag_1a0 }, { 0x18b, 0, hq->tag_18b },
-      { 0x111, 0x40400, hq->tag_111 }
+      /* stale class word [T], C bits with 2/4 MiB TRAM */
+      { 0x111, 0x40400 | (t->cls->big ? 0x40 : 0), hq->tag_111 }
    };
    static const uint32_t e31e[1] = { 0x152 };
    static const uint32_t save_rss[5] = { 0xffffffff, 0x01400000, 0, 0, 3 };
@@ -796,7 +1089,7 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
-   impact_reg1(cb, 0x1a1, t->cls->r1a1, hq->tag_1a1);
+   impact_reg1(cb, 0x1a1, tex_r1a1(t), hq->tag_1a1);
    impact_reg1(cb, 0x1a2, w.r1a2, hq->tag_1a2);
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
    emit_tex_chain(imp, f);
@@ -807,11 +1100,14 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
 }
 
 /* Host layout an image goes up in: L/LA/RGB storage by the expand path,
- * except non-power-of-two images (traced only as INVALID_VALUE) [T]
+ * except non-power-of-two images (traced only as INVALID_VALUE) [T];
+ * 12/16-bit luminance as RGBA host bytes
  */
 static const struct impact_host_fmt *
-upload_fmt(const struct gl_texture_image *img)
+upload_fmt(const struct impact_texobj *t, const struct gl_texture_image *img)
 {
+   if (t->cls->size == 2)
+      return &host_deep_l;
    if (!util_is_power_of_two_nonzero(img->Width) ||
        !util_is_power_of_two_nonzero(img->Height))
       return &host_rgba;
@@ -866,7 +1162,7 @@ upload_3d(struct impact_context *imp, struct impact_texobj *t,
    unsigned z;
    int sel;
 
-   const struct impact_host_fmt *f = upload_fmt(img);
+   const struct impact_host_fmt *f = upload_fmt(t, img);
 
    bo = impact_staging_get(imp, (uint64_t) W * H * D * f->cpp);
    if (!bo)
@@ -892,7 +1188,7 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
              unsigned lastw, unsigned lasth, bool mip)
 {
    struct gl_context *ctx = &imp->glCtx;
-   const struct impact_host_fmt *f = upload_fmt(img);
+   const struct impact_host_fmt *f = upload_fmt(t, img);
    const unsigned W = img->Width, H = img->Height;
    struct impact_bo *bo;
    int sel;
@@ -927,11 +1223,7 @@ tex3d_hw(struct gl_context *ctx, const struct gl_texture_object *t)
    const struct gl_texture_image *img = t->Image[0][t->Attrib.BaseLevel];
    const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, 0);
 
-   /* 2 and 4 MiB TRAM: the 3D class words follow the vendor's texture
-    * manager state [T: 0x111 0x40859 / 0x408d9 for RGBA8]: swrast
-    */
-   if ((IMPACT_DEBUG & IMPACT_DEBUG_NO_TEX3D) || !img ||
-       IMPACT_CONTEXT(ctx)->screen->tram_big)
+   if ((IMPACT_DEBUG & IMPACT_DEBUG_NO_TEX3D) || !img)
       return false;
    return img->Width >= 2 && img->Depth <= 16 &&
           util_is_power_of_two_nonzero(img->Width) &&
@@ -1149,7 +1441,7 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
            hq->tag_180 },
       };
       const uint32_t r111[3] = {
-         0x111, t->cls->r111 | env_bits(impact_env_mode(ctx)) | 1,
+         0x111, tex_r111(t) | env_bits(impact_env_mode(ctx)) | 1,
          hq->tag_111
       };
       const uint32_t r184[3][3] = {
@@ -1213,12 +1505,14 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
    if (!imp->screen->tex_mem || !img0)
       return false;
    t->last_use = ++imp->screen->tram.clock;
+   if (t->block)
+      t->block->last_use = t->last_use;
 
    if (tobj->Target == GL_TEXTURE_3D) {
       if (!t->base.dirty && t->resident)
          return true;
       t->cls = tex_class(imp->screen, img0->_BaseFormat,
-                         img0->InternalFormat);
+                         img0->InternalFormat, false);
       tram_release(imp->screen, t);
       if (!assign_slots_3d(imp->screen, t, img0->Width, img0->Height,
                            img0->Depth) || !upload_3d(imp, t, img0)) {
@@ -1227,12 +1521,15 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
       }
    } else {
       const bool mip = is_mipmap_filter(samp->Attrib.MinFilter);
+      const struct impact_tex_class *l8 =
+         &tex_classes[imp->screen->tram_big][IMPACT_TEX_L][1];
 
       nlevels = tex_levels(tobj, samp, w, h);
       if (!t->base.dirty && t->resident && t->nlevels == nlevels)
          return true;
-      t->cls = tex_class(imp->screen, img0->_BaseFormat,
-                         img0->InternalFormat);
+      /* 12/16-bit storage for one small level only (traced 16x16) */
+      t->cls = tex_class(imp->screen, img0->_BaseFormat, img0->InternalFormat,
+                         nlevels == 1 && !level_w5(l8, w[0], h[0]));
       tram_release(imp->screen, t);
       if (!assign_slots(imp->screen, t, w, h, nlevels))
          return false;
@@ -1290,7 +1587,7 @@ impact_emit_texture_state(struct impact_context *imp)
    nlevels = tex_levels(tobj, samp, w, h);
 
    /* register 0x111: class word, env bits, bit 0 enabled [T] */
-   env = t->cls->r111 | env_bits(impact_env_mode(ctx));
+   env = tex_r111(t) | env_bits(impact_env_mode(ctx));
 
    if (u->EnvMode == GL_BLEND) {
       const uint32_t ec[2][3] = {
@@ -1355,8 +1652,7 @@ impactChooseTextureFormat(struct gl_context *ctx, GLenum target,
    /* L/LA/RGB go up as host bytes through the expand path; rgbatex keeps
     * the RGBA images of the earlier path
     */
-   if (!(IMPACT_DEBUG & IMPACT_DEBUG_RGBA_TEX) &&
-       !IMPACT_CONTEXT(ctx)->screen->tram_big) {
+   if (!(IMPACT_DEBUG & IMPACT_DEBUG_RGBA_TEX)) {
       switch (_mesa_base_tex_format(ctx, internalFormat)) {
       case GL_LUMINANCE:
          return MESA_FORMAT_L_UNORM8;
