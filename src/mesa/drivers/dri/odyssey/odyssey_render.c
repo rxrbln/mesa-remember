@@ -644,98 +644,131 @@ static void ody_tcl_vert(struct gl_context *ctx, GLuint e)
 		      vtex ? tex : NULL, pos);
 }
 
+/* clamp to [0, 1] on the float's bits (NaN: 0 or 1) */
+static inline uint32_t ody_clamp01_bits(uint32_t u)
+{
+	return (int32_t)u < 0 ? 0 : u > 0x3f800000u ? 0x3f800000u : u;
+}
+
+static inline const uint32_t *ody_vecu(const GLvector4f *v, GLuint i)
+{
+	return (const uint32_t *)((const GLubyte *)v->data + i * v->stride);
+}
+
 /*
  * The vertices from..from+n-1 (through elts) of the GE path without edge
- * flags, as ody_tcl_vert: room once per piece, constant (stride 0) colour
- * and normal looked at only for the first vertex.
+ * flags, as ody_tcl_vert, on the attribute words: room once per piece,
+ * the colour/normal cache in locals, constant (stride 0) colour and normal
+ * looked at for the first vertex only.
  */
 static void ody_tcl_verts(struct ody_context *octx, const GLuint *elts, GLuint from, GLuint n,
 			  unsigned vsize)
 {
 	const GLvector4f *vp = octx->tcl_pos, *vc = octx->tcl_col, *vt = octx->tcl_tex;
 	const GLvector4f *vn = octx->tcl_nrm;
-	const GLuint psize = vp->size, tsize = vt ? MIN2(vt->size, 4) : 0;
+	const GLuint psize = vp->size, csize = vc->size, tsize = vt ? vt->size : 0;
+	const bool col_var = vc->stride != 0, nrm_var = vn && vn->stride != 0;
+	const uint32_t one = 0x3f800000u;
+	unsigned cur = octx->vtx_cur;
+	uint32_t c0 = octx->vtx_col[0], c1 = octx->vtx_col[1], c2 = octx->vtx_col[2];
+	uint32_t c3 = octx->vtx_col[3];
+	uint32_t n0 = octx->vtx_nrm[0], n1 = octx->vtx_nrm[1], n2 = octx->vtx_nrm[2];
 	uint32_t *w;
-	GLuint k, j;
+	GLuint k;
 
 	ody_cmd_space(octx, n * vsize);
 	w = octx->cmd + octx->cmd_count;
 	for (k = from; k < from + n; k++) {
 		const GLuint e = elts ? elts[k] : k;
 
-		if (vc->stride || !(octx->vtx_cur & 1)) {
-			const GLfloat *c = ody_vec(vc, e);
-			const uint32_t c0 = ody_fui(ody_clamp01(c[0])), c1 = ody_fui(ody_clamp01(c[1]));
-			const uint32_t c2 = ody_fui(ody_clamp01(c[2]));
-			const uint32_t c3 = vc->size > 3 ? ody_fui(ody_clamp01(c[3])) : ody_fui(1.0f);
-			uint32_t *o = octx->vtx_col;
+		if (col_var || !(cur & 1)) {
+			const uint32_t *c = ody_vecu(vc, e);
+			const uint32_t r = ody_clamp01_bits(c[0]), g = ody_clamp01_bits(c[1]);
+			const uint32_t bl = ody_clamp01_bits(c[2]);
+			const uint32_t a = csize > 3 ? ody_clamp01_bits(c[3]) : one;
 
-			if (!(octx->vtx_cur & 1) || c0 != o[0] || c1 != o[1] || c2 != o[2] || c3 != o[3]) {
+			if (!(cur & 1) || r != c0 || g != c1 || bl != c2 || a != c3) {
 				/* Color3f while the board's alpha is already 1 (GE reference 8, T) */
-				const bool opaque = c3 == ody_fui(1.0f) && (octx->vtx_cur & 1) &&
-						    o[3] == ody_fui(1.0f);
+				const bool c3f = a == one && (cur & 1) && c3 == one;
 
-				*w++ = opaque ? ODY_COLOR3F : ODY_COLOR4F;
-				*w++ = c0;
-				*w++ = c1;
-				*w++ = c2;
-				if (!opaque)
-					*w++ = c3;
-				o[0] = c0;
-				o[1] = c1;
-				o[2] = c2;
-				o[3] = c3;
-				octx->vtx_cur |= 1;
+				w[0] = c3f ? ODY_COLOR3F : ODY_COLOR4F;
+				w[1] = r;
+				w[2] = g;
+				w[3] = bl;
+				if (c3f) {
+					w += 4;
+				} else {
+					w[4] = a;
+					w += 5;
+				}
+				c0 = r;
+				c1 = g;
+				c2 = bl;
+				c3 = a;
+				cur |= 1;
 			}
 		}
-		if (vn && (vn->stride || !(octx->vtx_cur & 2))) {
-			const GLfloat *nf = ody_vec(vn, e);
-			const uint32_t n0 = ody_fui(nf[0]), n1 = ody_fui(nf[1]), n2 = ody_fui(nf[2]);
-			uint32_t *o = octx->vtx_nrm;
+		if (vn && (nrm_var || !(cur & 2))) {
+			const uint32_t *nf = ody_vecu(vn, e);
 
-			if (!(octx->vtx_cur & 2) || n0 != o[0] || n1 != o[1] || n2 != o[2]) {
-				*w++ = ODY_NORMAL3F;
-				*w++ = o[0] = n0;
-				*w++ = o[1] = n1;
-				*w++ = o[2] = n2;
-				octx->vtx_cur |= 2;
+			if (!(cur & 2) || nf[0] != n0 || nf[1] != n1 || nf[2] != n2) {
+				n0 = nf[0];
+				n1 = nf[1];
+				n2 = nf[2];
+				w[0] = ODY_NORMAL3F;
+				w[1] = n0;
+				w[2] = n1;
+				w[3] = n2;
+				w += 4;
+				cur |= 2;
 			}
 		}
 		if (vt) {
-			const GLfloat *t = ody_vec(vt, e);
-			GLfloat t4[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			const uint32_t *t = ody_vecu(vt, e);
+			const uint32_t t0 = t[0], t1 = tsize > 1 ? t[1] : 0;
+			const uint32_t t2 = tsize > 2 ? t[2] : 0, t3 = tsize > 3 ? t[3] : one;
 
-			for (j = 0; j < tsize; j++)
-				t4[j] = t[j];
-			if (t4[2] == 0.0f && t4[3] == 1.0f) {
-				*w++ = ODY_TEXCOORD2F;
-				*w++ = ody_fui(t4[0]);
-				*w++ = ody_fui(t4[1]);
+			/* r = +-0 and q = 1: TexCoord2f */
+			if (!(t2 << 1) && t3 == one) {
+				w[0] = ODY_TEXCOORD2F;
+				w[1] = t0;
+				w[2] = t1;
+				w += 3;
 			} else {
-				*w++ = ODY_TEXCOORD4F;
-				for (j = 0; j < 4; j++)
-					*w++ = ody_fui(t4[j]);
+				w[0] = ODY_TEXCOORD4F;
+				w[1] = t0;
+				w[2] = t1;
+				w[3] = t2;
+				w[4] = t3;
+				w += 5;
 			}
 		}
 		{
-			const GLfloat *p = ody_vec(vp, e);
-			const GLfloat z = psize > 2 ? p[2] : 0.0f;
+			const uint32_t *p = ody_vecu(vp, e);
+			const uint32_t z = psize > 2 ? p[2] : 0;
 
-			if (psize < 4 || p[3] == 1.0f) {
-				*w++ = ODY_VERTEX3F;
-				*w++ = ody_fui(p[0]);
-				*w++ = ody_fui(p[1]);
-				*w++ = ody_fui(z);
+			w[1] = p[0];
+			w[2] = p[1];
+			w[3] = z;
+			if (psize < 4 || p[3] == one) {
+				w[0] = ODY_VERTEX3F;
+				w += 4;
 			} else {
-				*w++ = ODY_VERTEX4F;
-				*w++ = ody_fui(p[0]);
-				*w++ = ody_fui(p[1]);
-				*w++ = ody_fui(z);
-				*w++ = ody_fui(p[3]);
+				w[0] = ODY_VERTEX4F;
+				w[4] = p[3];
+				w += 5;
 			}
 		}
 	}
 	octx->cmd_count = w - octx->cmd;
+	octx->vtx_cur = cur;
+	octx->vtx_col[0] = c0;
+	octx->vtx_col[1] = c1;
+	octx->vtx_col[2] = c2;
+	octx->vtx_col[3] = c3;
+	octx->vtx_nrm[0] = n0;
+	octx->vtx_nrm[1] = n1;
+	octx->vtx_nrm[2] = n2;
 }
 
 /*
