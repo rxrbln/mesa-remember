@@ -143,6 +143,7 @@ static bool ody_rb_fetch_rows(struct ody_context *octx, struct ody_renderbuffer 
 	if (!w || !h)
 		return true;
 	ody_window_origin(octx, orb, &ox, &oy);
+	ody_emit_read_drain(octx);
 	ody_cmd_finish(octx);
 	/* X images: host rows top first like the board's */
 	if (ody_rb_ximage(orb)) {
@@ -314,6 +315,20 @@ void ody_emit_pixel_end(struct ody_context *octx, bool unit)
 	for (i = 0; i < 5; i++)
 		ody_out(octx, 0);
 	ody_emit_sync(octx);
+}
+
+/*
+ * The user stream ahead of every board -> host transfer: flush preamble and
+ * 0x10658 0x120000 (gl-scene readpixels-rgba-16, p-read-* sweeps, T); without
+ * it the transfer overtakes the rasterization of the last primitives.
+ */
+void ody_emit_read_drain(struct ody_context *octx)
+{
+	ody_prim_end(octx);
+	ody_emit_sync_long(octx);
+	ody_cmd_space(octx, 2);
+	ody_out(octx, ODY_R_UNIT);
+	ody_out(octx, 0x00120000);
 }
 
 /* GL enables that apply to pixel rectangles (0x10404, 3D 9) */

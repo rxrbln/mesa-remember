@@ -132,7 +132,7 @@ static bool ody_ds_fetch_rows(struct ody_context *octx, struct ody_renderbuffer 
 		return false;
 	if (!h || !rb->Width)
 		return true;
-	ody_prim_end(octx);
+	ody_emit_read_drain(octx);
 	ody_cmd_finish(octx);
 	if (ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_HOST,
 		     orb->kind == ODY_RB_DEPTH ? ODYSSEY_FMT_DEPTH : ODYSSEY_FMT_STENCIL8,
