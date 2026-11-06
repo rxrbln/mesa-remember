@@ -30,7 +30,8 @@ static const driOptionDescription ody_driconf[] = {
 		DRI_CONF_OPT_B(odyssey_tex_downscale, false,
 			       "Box filter textures above 256 texels to 256 for faster uploads "
 			       "(approximation)")
-		DRI_CONF_OPT_B(odyssey_frontback_octbytes, false,
+		/* on by default: GL's FRONT_AND_BACK, select 5 verified on V6 at 16 B (libGLcore: front only) */
+		DRI_CONF_OPT_B(odyssey_frontback_octbytes, true,
 			       "GL_FRONT_AND_BACK primitives into both buffers in one pass "
 			       "(IRIX GL_ODY_FRONTBACK_OCTBYTES)")
 		DRI_CONF_OPT_B(odyssey_setprogram_vendor, true,
