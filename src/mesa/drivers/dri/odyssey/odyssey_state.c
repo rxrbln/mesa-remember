@@ -1039,6 +1039,11 @@ void ody_validate(struct gl_context *ctx)
 	ody_tex_use_bos(octx);
 }
 
+static const uint32_t ody_gl_consts[16] = {
+	0x3f800000, 0x3f000000, 0xbf800000, 0x00000000, 0x403504f3, 0x40400000, 0x3fb504f3, 0x3eb504f3,
+	0xc0000000, 0xbfb504f3, 0xbf3504f3, 0xbf000000, 0, 0, 0, 0,
+};
+
 /* the complete state as the board has it, the restore stream of a batch */
 void ody_serialize_restore(struct ody_context *octx)
 {
@@ -1068,10 +1073,18 @@ void ody_serialize_restore(struct ody_context *octx)
 	RST(ODY_GE_SELECT(ODY_GE_SEL_COMB));
 	if (s->textured)
 		ody_ge_put_texmat(ody_rst_out, octx, ge);
+	/*
+	 * libGLcore's GE constants at 31:1e0 (x-ctxswitch-create, T); the X
+	 * server's switch-in words load its own there (2^29 for 2*sqrt(2) ...),
+	 * with those specular terms and positional lights come out wrong
+	 */
+	RST(ODY_GE_CTL(ODY_GE_OP_VEC, 0x1e0), ODY_GE_LIGHT);
+	ody_rst_out(octx, ody_gl_consts, 16);
+	RST(ODY_GE_CTL(ODY_GE_OP_VEC, 0));
 	ody_ge_put_planes(ody_rst_out, octx, ge);
 	if (ge->lit)
 		ody_ge_put_lighting(ody_rst_out, octx, ge, ge->entry[0], true, true);
-	ody_put_materials(ody_rst_out, octx, &s->mat, &s->mat, true);
+	ody_put_materials(ody_rst_out, octx, &s->mat, &s->mat, true, 0);
 	ody_rst_out(octx, ge_units, ARRAY_SIZE(ge_units));
 	ody_ge_put_entries(ody_rst_out, octx, ge->entry);
 	ody_rst_out(octx, ge_units_tail, ARRAY_SIZE(ge_units_tail));
