@@ -456,7 +456,16 @@ static void ody_tex_pio_state(struct ody_context *octx, int storage, uint32_t ad
 	struct ody_hw *s = &octx->hw;
 	unsigned x;
 
-	ody_cmd_space(octx, 6);
+	/*
+	 * the primitives before drained first (the flush preamble of the
+	 * readback paths): without it the board locks up when a texture load
+	 * follows drawing in one batch at full port speed (decal, Quake)
+	 */
+	ody_emit_read_drain(octx);
+	/* three separators before the image mode word (x-teximage-*, T) */
+	ody_cmd_space(octx, 9);
+	for (x = 0; x < 3; x++)
+		ody_out(octx, ODY_SEP);
 	ody_out(octx, ODY_R_PIXMODE);
 	ody_out(octx, st->alpha8 ? 1 : 2);
 	for (x = 0; x < 4; x++)
@@ -634,12 +643,18 @@ static void ody_tex_pio(struct ody_context *octx, int storage, uint32_t addr, un
 			ody_prim_end(octx);
 		}
 	}
+	/* the end of x-teximage-*: sync, program section, sync, separators, image mode 0, sync (T) */
 	ody_emit_sync(octx);
-	ody_cmd_space(octx, 7);
+	ody_cmd_space(octx, 1);
 	ody_out(octx, ODY_GE_CTL(ODY_GE_OP_SECTION, octx->hw.ge.entry[0]));
+	ody_emit_sync(octx);
+	ody_cmd_space(octx, 9);
+	for (i = 0; i < 3; i++)
+		ody_out(octx, ODY_SEP);
 	ody_out(octx, ODY_R_PIXMODE);
 	for (i = 0; i < 5; i++)
 		ody_out(octx, 0);
+	ody_emit_sync(octx);
 }
 
 /* DMA upload of RGBA host texels into a level (1.4, 1.6; kernel descriptors) */
