@@ -252,7 +252,9 @@ void ody_fog_words(struct gl_context *ctx, const struct ody_xform *xf, uint32_t 
 {
 	const float density = ctx->Fog.Density;
 	const float start = ctx->Fog.Start, end = ctx->Fog.End;
-	const double dn = ctx->ViewportArray[0].Near, df = ctx->ViewportArray[0].Far;
+	/* the depth range as normalized eye distances (libGLcore ctx+0x6a8/0x6b0, S + T v-depthrange) */
+	const double dn = ody_window_to_norm_eye_z(xf, ctx->ViewportArray[0].Near);
+	const double df = ody_window_to_norm_eye_z(xf, ctx->ViewportArray[0].Far);
 	const float n = (float)xf->n, f = (float)xf->f;
 	float p[4], scale, base, span, off = 0.0f, zs, o, s;
 	unsigned shift = 0;
