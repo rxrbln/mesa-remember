@@ -511,6 +511,8 @@ static void ody_ge_lighting(struct gl_context *ctx, struct ody_ge *ge)
 	}
 	ge->lit = true;
 	ge->twoside = ctx->Light.Model.TwoSide;
+	ge->lv = ctx->Light.Model.LocalViewer;
+	ge->sep = ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR;
 	ge->nlights = n;
 }
 

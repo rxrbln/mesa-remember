@@ -134,6 +134,7 @@ struct ody_ge {
 	uint8_t patch;			/* ODY_GE_STUB_* patched for texgen / clip planes, 0 none */
 	uint8_t overlay;		/* ODY_GE_OV_* overlay at 0x738..0x7fe, 0 none */
 	bool lit, twoside, texmat;
+	bool lv, sep;			/* light model: local viewer, separate specular */
 	unsigned nlights, texgen_mask, nclip;
 	unsigned gep;			/* planes the GE clips (0x10405 bits 2..0) */
 	bool sclip;			/* libGLcore's software clip path: doubled list, host planes */

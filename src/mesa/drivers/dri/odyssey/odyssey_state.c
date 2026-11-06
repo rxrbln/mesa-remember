@@ -718,12 +718,21 @@ static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const 
 		ody_ge_put_texmat(ody_put_cmd, octx, ge);
 	if (full || planes_only)
 		ody_ge_put_planes(ody_put_cmd, octx, ge);
-	if (full && (ge->lit || o->ge.lit || force)) {
-		const bool lights = ge->lit &&
-			(force || !octx->ge_lights_valid ||
-			 memcmp(octx->ge_slot, ge->slot, sizeof(ge->slot)) ||
-			 memcmp(octx->ge_lcol, ge->lcol, sizeof(ge->lcol)));
+	/*
+	 * the lighting group only when lighting, a light or the light model
+	 * changed (T, 259 cases: off/on of LIGHTING, LOCAL_VIEWER, TWO_SIDE,
+	 * COLOR_CONTROL send it; clip planes, texgen, COLOR_MATERIAL,
+	 * NORMALIZE, RESCALE_NORMAL, depth range, polygon mode do not)
+	 */
+	const bool lights = ge->lit &&
+		(force || !octx->ge_lights_valid ||
+		 memcmp(octx->ge_slot, ge->slot, sizeof(ge->slot)) ||
+		 memcmp(octx->ge_lcol, ge->lcol, sizeof(ge->lcol)));
 
+	if (full && (force || ge->lit != o->ge.lit ||
+		     (ge->lit && (lights || ge->twoside != o->ge.twoside || ge->lv != o->ge.lv ||
+				  ge->sep != o->ge.sep ||
+				  memcmp(ge->scene, o->ge.scene, sizeof(ge->scene)))))) {
 		ody_ge_put_lighting(ody_put_cmd, octx, ge, force ? ge->entry[0] : o->ge.entry[0],
 				    lights);
 		if (lights) {
