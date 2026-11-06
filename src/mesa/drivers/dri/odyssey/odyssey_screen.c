@@ -27,6 +27,9 @@ static const driOptionDescription ody_driconf[] = {
 			       "Transform in software also where the geometry engine could")
 	DRI_CONF_SECTION_END
 	DRI_CONF_SECTION_QUALITY
+		DRI_CONF_OPT_B(odyssey_tex_reduce, false,
+			       "Board-rendered reduced levels of non-mipmapped textures as libGLcore "
+			       "(GL_ODY_AUTO_MIPMAP_LEVELS_CUTOFF 5)")
 		DRI_CONF_OPT_B(odyssey_tex_downscale, false,
 			       "Box filter textures above 256 texels to 256 for faster uploads "
 			       "(approximation)")

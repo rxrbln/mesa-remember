@@ -206,6 +206,8 @@ void ody_cmd_flush(struct ody_context *octx)
 		octx->last_fence = sub.fence;
 		octx->first_submit = false;
 	}
+	octx->st[ODY_ST_WORDS] += octx->cmd_count;
+	octx->st[ODY_ST_SUBMITS]++;
 	octx->cmd_count = 0;
 	octx->vtx_cur = 0;
 	ody_cmd_drop_bos(octx);

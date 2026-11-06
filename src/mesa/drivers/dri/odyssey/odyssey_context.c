@@ -124,7 +124,9 @@ void ody_update_target(struct ody_context *octx)
 	if (t != octx->target) {
 		ody_prim_end(octx);
 		octx->target = t;
+		octx->state_dirty = true;
 	}
+	octx->state_dirty |= octx->draw_buffers != m;
 	octx->draw_handle = t ? t->bo->handle : 0;
 	octx->draw_buffers = m;
 	r = rfb && rfb->_ColorReadBuffer ? ody_renderbuffer(rfb->_ColorReadBuffer) : NULL;
@@ -463,7 +465,9 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	}
 	octx->no_tcl = driQueryOptionb(&octx->optionCache, "odyssey_no_tcl");
 	octx->tex_downscale = driQueryOptionb(&octx->optionCache, "odyssey_tex_downscale");
+	octx->tex_reduce = driQueryOptionb(&octx->optionCache, "odyssey_tex_reduce");
 	octx->trace_marks = env_var_as_boolean("ODYSSEY_TRACE_MARKS", false);
+	octx->stats = env_var_as_boolean("ODYSSEY_STATS", false);
 	octx->frontback_octbytes = driQueryOptionb(&octx->optionCache,
 						   "odyssey_frontback_octbytes");
 	octx->setprogram_vendor = driQueryOptionb(&octx->optionCache,
@@ -502,6 +506,17 @@ void ody_destroy_context(__DRIcontext *dri)
 	ctx = &octx->ctx;
 	if (octx->cmd)
 		ody_cmd_finish(octx);
+	if (octx->stats) {
+		const uint64_t *st = octx->st;
+
+		fprintf(stderr, "odyssey stats: %llu words in %llu submits; validate %llu words / %llu "
+			"(ge %llu, raster %llu, texture %llu in %llu); GE vertices %llu words in %llu draws\n",
+			(unsigned long long)st[ODY_ST_WORDS], (unsigned long long)st[ODY_ST_SUBMITS],
+			(unsigned long long)st[ODY_ST_VALIDATE], (unsigned long long)st[ODY_ST_NVALIDATE],
+			(unsigned long long)st[ODY_ST_GE], (unsigned long long)st[ODY_ST_RASTER],
+			(unsigned long long)st[ODY_ST_TEX], (unsigned long long)st[ODY_ST_NTEX],
+			(unsigned long long)st[ODY_ST_TCL], (unsigned long long)st[ODY_ST_NTCL]);
+	}
 	ody_bo_reference(&octx->scratch, NULL);
 	ody_bo_reference(&octx->rgba4_stage, NULL);
 	_mesa_reference_texobj(&octx->tex_bound, NULL);

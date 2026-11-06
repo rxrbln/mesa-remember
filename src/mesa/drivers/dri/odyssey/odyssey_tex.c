@@ -182,6 +182,8 @@ static void ody_tex_dirty(struct gl_context *ctx, struct gl_texture_image *img)
 	struct ody_tex_obj *t = ody_tex_obj(img->TexObject);
 	const int i = (int)img->Level - (int)t->base_level;
 
+	/* the upload goes with the next validation */
+	ody_context(ctx)->state_dirty = true;
 	if (t->shift || t->nreduced || i < 0 || i >= ODY_TEX_MAX_LEVELS)
 		t->dirty = ~0u;
 	else
@@ -1496,8 +1498,13 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 			       (shift || b + nlevels <= (unsigned)tObj->_MaxLevel))
 				nlevels++;
 		} else {
-			/* reduced levels until both sizes are at most 2^cutoff (1.3) */
-			while (!is3d && ((w >> nreduced) > (1u << ODY_TEX_REDUCE_CUTOFF) ||
+			/*
+			 * reduced levels until both sizes are at most 2^cutoff (1.3): an
+			 * optimisation of libGLcore's, opt-in (the vendor runs without
+			 * them at cutoff 16; GL samples level 0 of these textures)
+			 */
+			while (octx->tex_reduce && !is3d &&
+			       ((w >> nreduced) > (1u << ODY_TEX_REDUCE_CUTOFF) ||
 					 (h >> nreduced) > (1u << ODY_TEX_REDUCE_CUTOFF)))
 				nreduced++;
 			nlevels = 1 + nreduced;

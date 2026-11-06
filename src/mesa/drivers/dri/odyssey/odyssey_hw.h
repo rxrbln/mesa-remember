@@ -25,6 +25,7 @@
 #define ODY_VERTEX3F		0x8080cc03
 #define ODY_VERTEX4F		0x8080d005
 #define ODY_VERTEX2I_RP		0x8080c800	/* Vertex2i (type code 00): raster position of pixel rectangles */
+#define ODY_COLOR3F		0xc580cc0e	/* Color3f r g b (T) */
 #define ODY_COLOR4F		0xc580d015
 #define ODY_TEXCOORD2F		0xc380c821
 #define ODY_TEXCOORD4F		0xc380d025

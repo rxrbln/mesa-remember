@@ -834,8 +834,8 @@ static void ody_emit_buffer(struct ody_context *octx, const struct ody_hw *n)
 	ody_emit_sync_after(octx);
 }
 
-static void ody_emit_tex(struct ody_context *octx, const struct ody_hw *n, bool tables,
-			 unsigned levels)
+static void ody_emit_tex(struct ody_context *octx, const struct ody_hw *o, const struct ody_hw *n,
+			 bool tables, unsigned levels, bool force)
 {
 	unsigned i;
 
@@ -855,8 +855,13 @@ static void ody_emit_tex(struct ody_context *octx, const struct ody_hw *n, bool 
 		}
 		ody_out_n(octx, tex_const, ARRAY_SIZE(tex_const));
 	}
+	/*
+	 * libGLcore sends all 64 entries (1.2); the board keeps them: the ones
+	 * that differ, entry 60 always (the reductions write it directly)
+	 */
 	for (i = 0; i < levels; i++)
-		ody_out_pkt(octx, ODY_R_TEXLEVEL(i), n->texlevel[i], 3);
+		if (force || i == 60 || memcmp(o->texlevel[i], n->texlevel[i], sizeof(n->texlevel[i])))
+			ody_out_pkt(octx, ODY_R_TEXLEVEL(i), n->texlevel[i], 3);
 	ody_cmd_space(octx, 3);
 	ody_out(octx, ODY_R_06);
 	ody_out(octx, 0);
@@ -901,12 +906,28 @@ static bool ody_sp_key_update(struct gl_context *ctx, struct ody_context *octx)
 void ody_validate(struct gl_context *ctx)
 {
 	struct ody_context *octx = ody_context(ctx);
-	struct ody_hw *o = &octx->hw, nw = octx->hw, *n = &nw;
-	const bool force = !octx->hw_valid;
-	bool variant, raster, ge_full, leave, tex, prog, setprog;
+	struct ody_hw *o, nw, *n = &nw;
+	bool force, variant, raster, ge_full, leave, tex, prog, setprog;
 
 	if (ctx->NewState)
 		_mesa_update_state(ctx);
+	/*
+	 * nothing changed since the last full validation (no GL state, no
+	 * texture image, target or out-of-band shadow change): only the
+	 * batch references
+	 */
+	if (octx->hw_valid && !octx->state_dirty && !octx->clip_clobbered &&
+	    !memcmp(&octx->hw, &octx->hw_last, sizeof(octx->hw))) {
+		if (octx->target)
+			ody_cmd_use_bo(octx, octx->target->bo);
+		ody_tex_use_bos(octx);
+		return;
+	}
+	o = &octx->hw;
+	nw = octx->hw;
+	force = !octx->hw_valid;
+	if (force)
+		octx->tex_tables = false;
 	ody_xform_update(ctx, &octx->xf);
 	/* texture uploads first: each level keeps the shadow consistent */
 	ody_fallback(octx, ODY_FALLBACK_TEXTURE, !ody_tex_validate(ctx, n));
@@ -923,6 +944,8 @@ void ody_validate(struct gl_context *ctx)
 	}
 	/* the state words of one validation stay in one batch (callers select first) */
 	ody_cmd_space(octx, ODY_VALIDATE_DW);
+	const uint64_t st0 = ody_st_pos(octx);
+	uint64_t st1;
 	ody_compute(ctx, n);
 
 	if (CHANGED(buffer))
@@ -958,6 +981,7 @@ void ody_validate(struct gl_context *ctx)
 	setprog = ody_sp_key_update(ctx, octx) || octx->sp_dirty;
 	octx->sp_dirty = false;
 	setprog = prog || (octx->setprogram_vendor && (setprog || tex || CHANGED(texenv)));
+	st1 = ody_st_pos(octx);
 	if (ge_full || CHANGED(comb) || CHANGED(v1df) || CHANGED(mv) || CHANGED(norm)) {
 		ody_emit_ge(octx, o, n, ge_full, force || CHANGED(mv) || CHANGED(norm), force, leave,
 			    setprog || octx->setprogram_vendor);
@@ -965,6 +989,8 @@ void ody_validate(struct gl_context *ctx)
 		ody_ge_put_trailer(ody_put_cmd, octx, &n->ge, n->ge.sel33, o->ge.patch, false, false);
 		ody_ge_put_entries(ody_put_cmd, octx, n->ge.entry);
 	}
+	octx->st[ODY_ST_GE] += ody_st_pos(octx) - st1;
+	st1 = ody_st_pos(octx);
 	if (raster) {
 		ody_emit_sync(octx);
 		if (CHANGED(enables)) {
@@ -1030,16 +1056,34 @@ void ody_validate(struct gl_context *ctx)
 			ody_out_pkt(octx, ODY_R_FOG, n->fog, 6);
 	}
 
+	octx->st[ODY_ST_RASTER] += ody_st_pos(octx) - st1;
+	st1 = ody_st_pos(octx);
 	if (tex) {
 		/* clear the entries of a previous texture with more levels */
 		const unsigned levels = MAX2(n->texlevels, force ? ODY_TEXLEVELS : o->texlevels);
 
+		/*
+		 * the constant LUT and table words: libGLcore sends them at every
+		 * untextured -> textured change; the board keeps them (the restore
+		 * stream of a context switch has them): once per full validation
+		 */
+		const bool tables = variant && n->textured && (force || !octx->tex_tables);
+
 		ody_emit_sync(octx);
-		ody_emit_tex(octx, n, variant && n->textured, levels);
+		ody_emit_tex(octx, o, n, tables, levels, force);
+		octx->tex_tables |= tables;
 	}
 
+	if (tex) {
+		octx->st[ODY_ST_TEX] += ody_st_pos(octx) - st1;
+		octx->st[ODY_ST_NTEX]++;
+	}
+	octx->st[ODY_ST_VALIDATE] += ody_st_pos(octx) - st0;
+	octx->st[ODY_ST_NVALIDATE]++;
 	*o = *n;
 	octx->hw_valid = true;
+	octx->hw_last = *o;
+	octx->state_dirty = false;
 	if (octx->target)
 		ody_cmd_use_bo(octx, octx->target->bo);
 	/* the reserve above may have started a batch without the texture */
@@ -1167,6 +1211,7 @@ static void ody_invalidate_state(struct gl_context *ctx)
 {
 	GLuint new_state = ctx->NewState;
 
+	ody_context(ctx)->state_dirty = true;
 	/* libGLcore's texture group 0x0200 and the scissor writer re-run SetProgram (GE reference 3a) */
 	if (new_state & (_NEW_TEXTURE_OBJECT | _NEW_TEXTURE_STATE | _NEW_SCISSOR))
 		ody_context(ctx)->sp_dirty = true;

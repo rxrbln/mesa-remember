@@ -561,8 +561,12 @@ static inline void ody_tcl_attrs(struct ody_context *octx, const GLfloat *col, c
 	for (k = 0; k < 4; k++)
 		c[k] = ody_fui(ody_clamp01(col[k]));
 	if (!(octx->vtx_cur & 1) || memcmp(c, octx->vtx_col, sizeof(c))) {
-		*w++ = ODY_COLOR4F;
-		for (k = 0; k < 4; k++)
+		/* Color3f while the board's alpha is already 1 (GE reference 8, T) */
+		const bool opaque = c[3] == ody_fui(1.0f) && (octx->vtx_cur & 1) &&
+				    octx->vtx_col[3] == ody_fui(1.0f);
+
+		*w++ = opaque ? ODY_COLOR3F : ODY_COLOR4F;
+		for (k = 0; k < (opaque ? 3u : 4u); k++)
 			*w++ = c[k];
 		memcpy(octx->vtx_col, c, sizeof(c));
 		octx->vtx_cur |= 1;
@@ -578,7 +582,11 @@ static inline void ody_tcl_attrs(struct ody_context *octx, const GLfloat *col, c
 			octx->vtx_cur |= 2;
 		}
 	}
-	if (tex) {
+	if (tex && tex[2] == 0.0f && tex[3] == 1.0f) {
+		*w++ = ODY_TEXCOORD2F;
+		*w++ = ody_fui(tex[0]);
+		*w++ = ody_fui(tex[1]);
+	} else if (tex) {
 		*w++ = ODY_TEXCOORD4F;
 		for (k = 0; k < 4; k++)
 			*w++ = ody_fui(tex[k]);
@@ -1202,6 +1210,7 @@ static GLboolean ody_tcl_run(struct gl_context *ctx, struct tnl_pipeline_stage *
 		return GL_FALSE;
 	}
 	ody_target_drawn(octx);
+	const uint64_t st0 = ody_st_pos(octx);
 
 	for (i = 0; i < VB->PrimitiveCount; i++) {
 		const struct _mesa_prim *prim = &VB->Primitive[i];
@@ -1232,6 +1241,8 @@ static GLboolean ody_tcl_run(struct gl_context *ctx, struct tnl_pipeline_stage *
 		ody_emit_prim(ctx, mode, VB->Elts, start, count, ody_tcl_vert);
 	}
 	ody_prim_end(octx);
+	octx->st[ODY_ST_TCL] += ody_st_pos(octx) - st0;
+	octx->st[ODY_ST_NTCL]++;
 	return GL_FALSE;
 }
 
@@ -1261,6 +1272,8 @@ static void ody_run_pipeline(struct gl_context *ctx)
 {
 	struct ody_context *octx = ody_context(ctx);
 	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	const bool old_mat = octx->vtx_materials, old_lines = octx->vtx_lines;
+	const bool old_alpha = octx->vtx_alpha;
 	unsigned a;
 
 	/* materials changing per vertex are not in the GE captures */
@@ -1282,6 +1295,10 @@ static void ody_run_pipeline(struct gl_context *ctx)
 			if (ody_vec(c, a)[3] != 1.0f)
 				octx->vtx_alpha = true;
 	}
+	/* inputs of the GE program choice: a change validates again */
+	if (old_mat != octx->vtx_materials || old_lines != octx->vtx_lines ||
+	    old_alpha != octx->vtx_alpha)
+		octx->state_dirty = true;
 
 	ody_prepare_render(octx);
 	if (ctx->NewState)

@@ -230,6 +230,12 @@ struct ody_hw {
 #define ODY_TRI_UNFILLED	(1 << 1)
 #define ODY_TRI_CULL_ALL	(1 << 2)
 
+/* ODYSSEY_STATS counters: words (and calls) per kind */
+enum ody_stat {
+	ODY_ST_WORDS, ODY_ST_SUBMITS, ODY_ST_VALIDATE, ODY_ST_NVALIDATE, ODY_ST_GE, ODY_ST_RASTER,
+	ODY_ST_TEX, ODY_ST_NTEX, ODY_ST_TCL, ODY_ST_NTCL, ODY_ST_N
+};
+
 struct ody_context {
 	struct gl_context ctx;		/* first: the Mesa context */
 	struct ody_screen *screen;
@@ -251,6 +257,9 @@ struct ody_context {
 	uint64_t last_fence;
 
 	struct ody_hw hw;		/* words last sent to the board */
+	/* the shadow after the last full validation, and GL state changed since */
+	struct ody_hw hw_last;
+	bool state_dirty;
 	bool hw_valid;			/* hw describes the board's state */
 	struct ody_xform xf;
 	bool hw_tcl;			/* the state runs on the geometry engine */
@@ -264,7 +273,12 @@ struct ody_context {
 	bool sc_mat_dirty;		/* clip path: the board's material is not the real one */
 	bool no_tcl;			/* driconf odyssey_no_tcl */
 	bool tex_downscale;		/* driconf odyssey_tex_downscale */
+	bool tex_reduce;		/* driconf odyssey_tex_reduce */
+	bool tex_tables;		/* the texture LUT/table words are on the board */
 	bool trace_marks;		/* ODYSSEY_TRACE_MARKS=1: stream markers for the kernel trace */
+	/* ODYSSEY_STATS=1: command words per kind, printed when the context goes */
+	bool stats;
+	uint64_t st[ODY_ST_N];
 	bool in_prim;
 	GLenum prim;			/* open hardware primitive */
 	GLenum render_prim;		/* tnl primitive being rendered */
@@ -312,6 +326,12 @@ struct ody_context {
 	bool soft_depth_used;		/* swrast depth/stencil written */
 	bool clip_clobbered;		/* the batch wrote the null clip into a window */
 };
+
+/* words emitted so far, flush-safe: submitted plus the open batch */
+static inline uint64_t ody_st_pos(const struct ody_context *octx)
+{
+	return octx->st[ODY_ST_WORDS] + octx->cmd_count;
+}
 
 static inline struct ody_context *ody_context(struct gl_context *ctx)
 {
