@@ -106,6 +106,7 @@ static inline struct ody_renderbuffer *ody_renderbuffer(struct gl_renderbuffer *
 #define ODY_GE_OV_SEPSPEC_TEX	4
 #define ODY_GE_OV_POS2_NRM	5
 #define ODY_GE_OV_POS1_LV	6
+#define ODY_GE_OV_POS1_NRM_LV	7
 #define ODY_GE_STUB_FA		1	/* stubs patched for texgen / clip planes */
 #define ODY_GE_STUB_5D4		2
 #define ODY_GE_STUB_6FF		3
@@ -128,6 +129,9 @@ struct ody_ge {
 	uint8_t overlay;		/* ODY_GE_OV_* overlay at 0x738..0x7fe, 0 none */
 	bool lit, twoside, texmat;
 	unsigned nlights, texgen_mask, nclip;
+	unsigned gep;			/* planes the GE clips (0x10405 bits 2..0) */
+	bool sclip;			/* libGLcore's software clip path: doubled list, host planes */
+	uint32_t sclip_colour[4];	/* Color4f of its validation */
 	uint32_t scene[4];
 	uint32_t slot[ODY_GE_LIGHTS][16];
 	uint32_t lcol[ODY_GE_LIGHTS][3][4];	/* diffuse, specular, ambient */
@@ -198,6 +202,7 @@ struct ody_context {
 	uint32_t ge_slot[ODY_GE_LIGHTS][16], ge_lcol[ODY_GE_LIGHTS][3][4];
 	bool ge_lights_valid;
 	bool vtx_materials;		/* per-vertex materials in the vertex buffer */
+	bool vtx_lines;			/* points or lines in the vertex buffer */
 	bool no_tcl;			/* driconf odyssey_no_tcl */
 	bool tex_downscale;		/* driconf odyssey_tex_downscale */
 	bool trace_marks;		/* ODYSSEY_TRACE_MARKS=1: stream markers for the kernel trace */
@@ -322,6 +327,7 @@ bool ody_tcl_capable(struct gl_context *ctx);
 bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge);
 void ody_ge_materials(struct gl_context *ctx, struct ody_mat *m);
 void ody_ge_basic(bool textured, struct ody_ge *ge);
+void ody_ge_setprogram(struct ody_context *octx, bool second);
 uint32_t ody_ge_normal_scale(struct gl_context *ctx);
 
 /* odyssey_render.c */

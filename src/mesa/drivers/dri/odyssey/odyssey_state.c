@@ -245,8 +245,8 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 	n->enables = e;
 	n->enables2 = n->textured ? 0x00002410 : 0x00002000;
 	/* user clip planes on the GE: bits 2..0 (1 plane 4, 2 planes 6, 3 planes 7; l-clip*, T) */
-	if (octx->hw_tcl && n->ge.nclip)
-		n->enables2 |= (0x7u << (3 - n->ge.nclip)) & 0x7;
+	if (octx->hw_tcl && n->ge.gep)
+		n->enables2 |= (0x7u << (3 - n->ge.gep)) & 0x7;
 
 	n->depthfunc = ctx->Depth.Func - GL_NEVER;
 	{
@@ -438,6 +438,13 @@ static void ody_ge_put_planes(ody_put_fn put, struct ody_context *octx, const st
 	}
 	if (ge->texgen_mask || ge->nclip)
 		ody_put1(put, octx, ODY_GE_CTL(ODY_GE_OP_VEC, 0));
+	/* software clip path: current colour and ScratchIndexf 0 (GE reference 8) */
+	if (ge->sclip) {
+		static const uint32_t scratch[] = { 0xce80c407, 0 };
+
+		ody_put_pkt(put, octx, ODY_COLOR4F, ge->sclip_colour, 4);
+		put(octx, scratch, 2);
+	}
 }
 
 /*
@@ -527,6 +534,7 @@ static void ody_ge_put_overlay(ody_put_fn put, struct ody_context *octx, unsigne
 		[ODY_GE_OV_SEPSPEC_TEX] = ody_ge_overlay_sepspec_tex,
 		[ODY_GE_OV_POS2_NRM] = ody_ge_overlay_pos2_nrm,
 		[ODY_GE_OV_POS1_LV] = ody_ge_overlay_pos1_lv,
+		[ODY_GE_OV_POS1_NRM_LV] = ody_ge_overlay_pos1_nrm_lv,
 	};
 	unsigned r;
 
@@ -597,6 +605,25 @@ static void ody_ge_put_trailer(ody_put_fn put, struct ody_context *octx, const s
 static void ody_put_cmd(struct ody_context *octx, const uint32_t *w, unsigned n)
 {
 	ody_out_n(octx, w, n);
+}
+
+/*
+ * SetProgram block of the software clip path around a host-generated
+ * vertex (GE reference 8, T): the stub's own record, its patch, 29:203,
+ * 33:(n + L) / 33:(m + L) for the second list half or 33:n / 33:m back,
+ * the triple.
+ */
+void ody_ge_setprogram(struct ody_context *octx, bool second)
+{
+	struct ody_ge ge = octx->hw.ge;
+	const unsigned l = ge.nprog / 2;
+
+	if (second) {
+		ge.sel33[0] += l;
+		ge.sel33[1] += l;
+	}
+	ody_ge_put_trailer(ody_put_cmd, octx, &ge, ge.patch, false, false);
+	ody_ge_put_entries(ody_put_cmd, octx, &ge);
 }
 
 static bool ody_ge_basic_list(const struct ody_ge *ge)

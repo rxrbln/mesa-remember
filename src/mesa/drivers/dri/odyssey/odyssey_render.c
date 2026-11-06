@@ -551,6 +551,206 @@ static void ody_tcl_vert(struct gl_context *ctx, GLuint e)
 	ody_out_vertex(octx, pos, col, vtex ? tex : NULL);
 }
 
+/*
+ * libGLcore's software clip path (GE reference 8, T for unlit textured 2-3
+ * planes; untextured 4-6 planes, host planes after the first three, I):
+ * the GE clips the first planes, the host the others per triangle,
+ * Sutherland-Hodgman per host plane in index order starting with the edge
+ * last -> first, attributes linear in t on object-space positions; a
+ * triangle inside all host planes goes as Begin 4, a clipped one as
+ * Begin 9 with the second-pass SetProgram block around each generated
+ * vertex.  Other primitive kinds are split into triangles (I).
+ */
+#define ODY_SC_MAXV	(3 + 6)
+
+struct ody_sc_vert {
+	GLfloat pos[4], col[4], tex[4];
+	bool gen;
+};
+
+static void ody_sc_fetch(struct gl_context *ctx, GLuint e, struct ody_sc_vert *v)
+{
+	struct ody_context *octx = ody_context(ctx);
+	const GLfloat *p = ody_vec(octx->tcl_pos, e), *c = ody_vec(octx->tcl_col, e);
+	unsigned k;
+
+	v->pos[0] = p[0];
+	v->pos[1] = p[1];
+	v->pos[2] = octx->tcl_pos->size > 2 ? p[2] : 0.0f;
+	v->pos[3] = 1.0f;
+	/* colours clamped to [0, 1], original vertices too */
+	for (k = 0; k < 4; k++)
+		v->col[k] = k < octx->tcl_col->size ? ody_clamp01(c[k]) : 1.0f;
+	v->tex[0] = v->tex[1] = v->tex[2] = 0.0f;
+	v->tex[3] = 1.0f;
+	if (octx->tcl_tex) {
+		const GLfloat *t = ody_vec(octx->tcl_tex, e);
+
+		for (k = 0; k < octx->tcl_tex->size && k < 4; k++)
+			v->tex[k] = t[k];
+	}
+	v->gen = false;
+}
+
+static void ody_sc_out(struct ody_context *octx, const struct ody_sc_vert *v, bool flag_first)
+{
+	unsigned k;
+
+	ody_cmd_space(octx, 1 + 5 + 5 + 5);
+	if (flag_first)
+		ody_out(octx, 0x3000c02e);
+	ody_out(octx, ODY_COLOR4F);
+	for (k = 0; k < 4; k++)
+		ody_outf(octx, v->col[k]);
+	if (!flag_first)
+		ody_out(octx, 0x3000c02e);
+	if (octx->tcl_tex) {
+		ody_out(octx, ODY_TEXCOORD4F);
+		for (k = 0; k < 4; k++)
+			ody_outf(octx, v->tex[k]);
+	}
+	ody_out(octx, ODY_VERTEX4F);
+	for (k = 0; k < 4; k++)
+		ody_outf(octx, v->pos[k]);
+}
+
+static float ody_sc_dist(const GLfloat *pl, const GLfloat *p)
+{
+	return pl[0] * p[0] + pl[1] * p[1] + pl[2] * p[2] + pl[3] * p[3];
+}
+
+static void ody_sc_lerp(const struct ody_sc_vert *a, const struct ody_sc_vert *b, float t,
+			struct ody_sc_vert *o)
+{
+	unsigned k;
+
+	for (k = 0; k < 4; k++) {
+		o->pos[k] = a->pos[k] + t * (b->pos[k] - a->pos[k]);
+		o->col[k] = a->col[k] + t * (b->col[k] - a->col[k]);
+		o->tex[k] = a->tex[k] + t * (b->tex[k] - a->tex[k]);
+	}
+	o->gen = true;
+}
+
+static void ody_sc_triangle(struct gl_context *ctx, const GLfloat (*pl)[4], unsigned npl,
+			    GLuint e0, GLuint e1, GLuint e2)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct ody_sc_vert buf[2][ODY_SC_MAXV], *in = buf[0], *out = buf[1], *tmp;
+	unsigned n = 3, m, i, p;
+	bool clipped = false;
+
+	ody_sc_fetch(ctx, e0, &in[0]);
+	ody_sc_fetch(ctx, e1, &in[1]);
+	ody_sc_fetch(ctx, e2, &in[2]);
+	for (p = 0; p < npl && n; p++) {
+		float d[ODY_SC_MAXV];
+		unsigned nin = 0;
+
+		for (i = 0; i < n; i++)
+			nin += (d[i] = ody_sc_dist(pl[p], in[i].pos)) >= 0.0f;
+		if (nin == n)
+			continue;
+		if (!nin) {
+			n = 0;
+			break;
+		}
+		clipped = true;
+		for (i = 0, m = 0; i < n; i++) {
+			const unsigned j = i ? i - 1 : n - 1;
+
+			if (d[i] >= 0.0f) {
+				if (d[j] < 0.0f)
+					ody_sc_lerp(&in[j], &in[i], d[j] / (d[j] - d[i]), &out[m++]);
+				out[m++] = in[i];
+			} else if (d[j] >= 0.0f) {
+				ody_sc_lerp(&in[j], &in[i], d[j] / (d[j] - d[i]), &out[m++]);
+			}
+		}
+		n = m;
+		tmp = in;
+		in = out;
+		out = tmp;
+	}
+	if (n < 3)
+		return;
+	ody_cmd_space(octx, 64 + n * 80);
+	if (!clipped) {
+		ody_prim_begin(octx, GL_TRIANGLES);
+		for (i = 0; i < 3; i++)
+			ody_sc_out(octx, &in[i], i == 0);
+		ody_prim_end(octx);
+		return;
+	}
+	ody_prim_begin(octx, GL_POLYGON);
+	for (i = 0; i < n; i++) {
+		if (in[i].gen)
+			ody_ge_setprogram(octx, true);
+		ody_sc_out(octx, &in[i], true);
+		if (in[i].gen)
+			ody_ge_setprogram(octx, false);
+	}
+	ody_prim_end(octx);
+}
+
+static void ody_sclip_run(struct gl_context *ctx)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	const GLfloat *mv = ctx->ModelviewMatrixStack.Top->m;
+	const GLuint *el = VB->Elts;
+	GLfloat pl[6][4];
+	GLbitfield mask = ctx->Transform.ClipPlanesEnabled;
+	unsigned npl = 0, skip = octx->hw.ge.gep, i, j;
+
+	/* host planes in object space: eye plane times the modelview */
+	while (mask) {
+		const GLfloat *pe = ctx->Transform.EyeUserPlane[u_bit_scan(&mask)];
+
+		if (skip) {
+			skip--;
+			continue;
+		}
+		for (j = 0; j < 4; j++)
+			pl[npl][j] = pe[0] * mv[4 * j] + pe[1] * mv[4 * j + 1] +
+				     pe[2] * mv[4 * j + 2] + pe[3] * mv[4 * j + 3];
+		npl++;
+	}
+	for (i = 0; i < VB->PrimitiveCount; i++) {
+		const struct _mesa_prim *prim = &VB->Primitive[i];
+		const GLuint s = prim->start, c = prim->count;
+		GLuint k;
+#define E(x) (el ? el[s + (x)] : s + (x))
+
+		switch (prim->mode) {
+		case GL_TRIANGLES:
+			for (k = 0; k + 2 < c; k += 3)
+				ody_sc_triangle(ctx, (const GLfloat (*)[4])pl, npl, E(k), E(k + 1), E(k + 2));
+			break;
+		case GL_TRIANGLE_STRIP:
+		case GL_QUAD_STRIP:
+			for (k = 0; k + 2 < c; k++)
+				ody_sc_triangle(ctx, (const GLfloat (*)[4])pl, npl,
+						E(k + (k & 1)), E(k + 1 - (k & 1)), E(k + 2));
+			break;
+		case GL_TRIANGLE_FAN:
+		case GL_POLYGON:
+			for (k = 1; k + 1 < c; k++)
+				ody_sc_triangle(ctx, (const GLfloat (*)[4])pl, npl, E(0), E(k), E(k + 1));
+			break;
+		case GL_QUADS:
+			for (k = 0; k + 3 < c; k += 4) {
+				ody_sc_triangle(ctx, (const GLfloat (*)[4])pl, npl, E(k), E(k + 1), E(k + 2));
+				ody_sc_triangle(ctx, (const GLfloat (*)[4])pl, npl, E(k), E(k + 2), E(k + 3));
+			}
+			break;
+		default:
+			break;
+		}
+#undef E
+	}
+}
+
 static GLboolean ody_tcl_run(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 {
 	struct ody_context *octx = ody_context(ctx);
@@ -567,6 +767,10 @@ static GLboolean ody_tcl_run(struct gl_context *ctx, struct tnl_pipeline_stage *
 	octx->tcl_col = VB->AttribPtr[_TNL_ATTRIB_COLOR0];
 	octx->tcl_tex = ctx->Texture._EnabledCoordUnits ? VB->AttribPtr[_TNL_ATTRIB_TEX0] : NULL;
 	octx->tcl_nrm = octx->hw.ge.lit ? VB->AttribPtr[_TNL_ATTRIB_NORMAL] : NULL;
+	if (octx->hw.ge.sclip) {
+		ody_sclip_run(ctx);
+		return GL_FALSE;
+	}
 	ody_target_drawn(octx);
 
 	for (i = 0; i < VB->PrimitiveCount; i++) {
@@ -650,6 +854,10 @@ static void ody_run_pipeline(struct gl_context *ctx)
 
 	/* materials changing per vertex are not in the GE captures */
 	octx->vtx_materials = false;
+	octx->vtx_lines = false;
+	for (a = 0; a < VB->PrimitiveCount; a++)
+		if (VB->Primitive[a].mode < GL_TRIANGLES)
+			octx->vtx_lines = true;
 	for (a = _TNL_FIRST_MAT; ctx->Light.Enabled && a <= _TNL_LAST_MAT; a++)
 		if (VB->AttribPtr[a] && VB->AttribPtr[a]->stride)
 			octx->vtx_materials = true;
