@@ -893,8 +893,26 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 	 */
 	ge->gep = MIN2(nplanes, textured ? 1u : 3u);
 	if (nplanes > ge->gep) {
-		if (nplanes > 6 || depth || lit || ody_context(ctx)->vtx_lines)
+		if (nplanes > 6 || depth || ody_context(ctx)->vtx_lines)
 			return false;
+		/*
+		 * lit: traced for one directional light, ambient + diffuse,
+		 * textured (tex-light-dir-clip2/3); generated vertices carry the
+		 * host-lit colour as emission
+		 */
+		if (lit) {
+			const struct gl_lightmodel *lm = &ctx->Light.Model;
+			const GLbitfield l = ctx->Light._EnabledLights;
+			const GLfloat *ms = ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_SPECULAR];
+
+			if (!textured || util_bitcount(l) != 1 || lm->TwoSide || lm->LocalViewer ||
+			    lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR ||
+			    ctx->Light.ColorMaterialEnabled || ctx->Transform.Normalize ||
+			    ctx->Transform.RescaleNormals ||
+			    ctx->Light.LightSource[ffs(l) - 1].EyePosition[3] != 0.0f ||
+			    ms[0] || ms[1] || ms[2])
+				return false;
+		}
 		ge->sclip = true;
 		ody_ge_colour(ge->sclip_colour, ctx->Current.Attrib[VERT_ATTRIB_COLOR0]);
 	}
