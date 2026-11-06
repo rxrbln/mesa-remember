@@ -562,6 +562,7 @@ static const struct { uint16_t target; uint8_t patch, own; } ody_ge_stubs[] = {
 	[ODY_GE_STUB_64B] = { 0x64b, 8, 7 },
 	[ODY_GE_STUB_759] = { 0x759, 11, 9 },
 	[ODY_GE_STUB_682] = { 0x682, 12, 13 },
+	[ODY_GE_STUB_6B7] = { 0x6b7, 14, 15 },
 };
 
 /*
@@ -650,13 +651,40 @@ static bool ody_ge_same_but_planes(const struct ody_ge *a, const struct ody_ge *
 }
 
 /*
+ * Leaving the software clip path (GE reference 8, T: clip4, clip4-lit,
+ * clipl-* draw-off): after the program list the real material, then
+ * Color4f, ScratchIndexf 0, Normal3f, TexCoord4f and the edge-flag word
+ * with the current values
+ */
+static void ody_ge_put_leave(struct ody_context *octx, const struct ody_hw *n)
+{
+	static const uint32_t scratch[2] = { 0xce80c407, 0 };
+	const GLfloat *nrm = octx->ctx.Current.Attrib[VERT_ATTRIB_NORMAL];
+	const GLfloat *tc = octx->ctx.Current.Attrib[VERT_ATTRIB_TEX0];
+	uint32_t w[4];
+	unsigned k;
+
+	ody_put_mat_colours(ody_put_cmd, octx, &n->mat);
+	ody_out_pkt(octx, ODY_COLOR4F, n->mat.colour, 4);
+	ody_out_n(octx, scratch, 2);
+	for (k = 0; k < 3; k++)
+		w[k] = ody_fui(nrm[k]);
+	ody_out_pkt(octx, ODY_NORMAL3F, w, 3);
+	for (k = 0; k < 4; k++)
+		w[k] = ody_fui(tc[k]);
+	ody_out_pkt(octx, ODY_TEXCOORD4F, w, 4);
+	ody_cmd_space(octx, 1);
+	ody_out(octx, 0x3000c02e);
+}
+
+/*
  * Geometry engine words of a validation in the order of ge reference 3:
  * program list, changed matrices (texture matrix last), planes, lighting,
  * SetProgram block and triple.  A modelview change with texgen re-sends
  * the eye planes only.
  */
 static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const struct ody_hw *n,
-			bool full, bool mv, bool force)
+			bool full, bool mv, bool force, bool leave)
 {
 	const struct ody_ge *ge = &n->ge;
 	const bool planes_only = !force && full && ody_ge_same_but_planes(&o->ge, ge);
@@ -665,6 +693,8 @@ static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const 
 		full = false;
 	if (full)
 		ody_ge_put_prog(ody_put_cmd, octx, ge);
+	if (leave)
+		ody_ge_put_leave(octx, n);
 	ody_cmd_space(octx, 1);
 	ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
 	ody_out_pkt(octx, ODY_GE_MATRIX, n->comb, 16);
@@ -785,7 +815,7 @@ void ody_validate(struct gl_context *ctx)
 	struct ody_context *octx = ody_context(ctx);
 	struct ody_hw *o = &octx->hw, nw = octx->hw, *n = &nw;
 	const bool force = !octx->hw_valid;
-	bool variant, raster, ge_full;
+	bool variant, raster, ge_full, leave;
 
 	if (ctx->NewState)
 		_mesa_update_state(ctx);
@@ -816,18 +846,17 @@ void ody_validate(struct gl_context *ctx)
 	}
 
 	variant = force || o->textured != n->textured;
-	/* leaving the lit software clip path: all eight material packets (T, clipl-* draw-off) */
-	if (!force && o->ge.sclip && o->ge.lit && !n->ge.sclip) {
-		ody_put_mat_colours(ody_put_cmd, octx, &n->mat);
+	/* leaving the software clip path: the material goes after the program list */
+	leave = !force && o->ge.sclip && !n->ge.sclip;
+	if (leave)
 		memcpy(o->mat.mat, n->mat.mat, sizeof(o->mat.mat));
-	}
 	ody_emit_materials(octx, o, n, force);
 	ge_full = force || CHANGED(ge);
 	/* the first triangle after a validation of the clip path re-sends the real material (T) */
 	if (n->ge.sclip && ge_full)
 		octx->sc_mat_dirty = true;
 	if (ge_full || CHANGED(comb) || CHANGED(v1df) || CHANGED(mv) || CHANGED(norm))
-		ody_emit_ge(octx, o, n, ge_full, force || CHANGED(mv) || CHANGED(norm), force);
+		ody_emit_ge(octx, o, n, ge_full, force || CHANGED(mv) || CHANGED(norm), force, leave);
 
 	raster = force || CHANGED(enables) || CHANGED(enables2) || CHANGED(depthfunc) ||
 		 CHANGED(stencil) || CHANGED(alpha) || CHANGED(logicop) || CHANGED(polymode) ||

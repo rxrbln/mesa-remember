@@ -916,9 +916,10 @@ static bool ody_ge_sclip_sepspec(struct gl_context *ctx, struct ody_ge *ge)
  * in front of their programs and patch the core's stub (ge reference 4,
  * 6): unlit core 437 203 462 (stub 0xfa), lit one directional light
  * 437 203 467 462 / 5c9 5da 5ea (0x5d4), one default positional light
- * 437 203 4ac 462 / 6e3 705 726 with its overlay (0x6ff).  Clip extras
- * 0 c, textured 0 1a, after texgen 0 28.  More than three planes are
- * clipped on the host by libGLcore: software here.
+ * 437 203 4ac 462 / 6e3 705 726 with its overlay (0x6ff), two-sided
+ * 675 688 69a (0x682) / 6a3 6bd 6d8 (0x6b7).  Clip extras 0 c, textured
+ * 0 1a, after texgen 0 28.  Planes beyond the GE's take libGLcore's
+ * software clip path with a doubled list.
  */
 bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 {
@@ -944,32 +945,33 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 	/*
 	 * one pass: 3 planes untextured, 1 textured; beyond, libGLcore's
 	 * software clip path (GE reference 8): the GE clips the first planes,
-	 * the host the others.  Traced unlit (and lit with one directional
-	 * light and host lighting, not done here); which planes the host clips
-	 * untextured (the ones after the first three) is I.
+	 * the host the others.  Untextured the host does not clip planes 0..2
+	 * (two-side-clip4, T); host clipping of planes 3..5 is I.
 	 */
 	ge->gep = MIN2(nplanes, textured ? 1u : 3u);
 	if (nplanes > ge->gep) {
 		if (nplanes > 6 || depth || ody_context(ctx)->vtx_lines)
 			return false;
 		/*
-		 * lit, textured (GE reference 8): generated vertices carry the
-		 * host-lit colour as emission.  Two-sided and colour material are
-		 * traced without specular, separate specular one-sided only;
-		 * lit alpha != 1 is not traced
+		 * lit (GE reference 8): generated vertices carry the host-lit
+		 * colour as emission (traced textured; untextured, clip4-lit and
+		 * two-side-clip4 send no generated vertex: their form is I).
+		 * Two-sided and colour material are traced without specular,
+		 * separate specular textured and one-sided only; lit alpha != 1
+		 * is not traced
 		 */
 		if (lit) {
 			const struct gl_lightmodel *lm = &ctx->Light.Model;
 			const bool two = lm->TwoSide, cm = ctx->Light.ColorMaterialEnabled;
 			const GLbitfield cmb = ctx->Light._ColorMaterialBitmask;
 
-			if (!textured || ctx->Transform.Normalize || ctx->Transform.RescaleNormals ||
+			if (ctx->Transform.Normalize || ctx->Transform.RescaleNormals ||
 			    ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_DIFFUSE][3] != 1.0f ||
 			    (two && ctx->Light.Material.Attrib[MAT_ATTRIB_BACK_DIFFUSE][3] != 1.0f))
 				return false;
 			if ((two || cm) && (!ody_spec_zero(ctx, 0) || (two && !ody_spec_zero(ctx, 1))))
 				return false;
-			if (lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR && (two || cm))
+			if (lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR && (two || cm || !textured))
 				return false;
 			/* clipl-colormat-ad / -d: FRONT AMBIENT_AND_DIFFUSE or DIFFUSE */
 			if (cm && (two || ody_context(ctx)->vtx_alpha ||
@@ -1009,28 +1011,39 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 	if (lit) {
 		const struct gl_lightmodel *lm = &ctx->Light.Model;
 		const GLbitfield l = ctx->Light._EnabledLights;
-		const bool dir1 = util_bitcount(l) == 1 && !lm->LocalViewer &&
-				  !ctx->Transform.Normalize &&
-				  ctx->Light.LightSource[ffs(l) - 1].EyePosition[3] == 0.0f;
+		struct ody_lights L;
+		bool dir1, dir2;
+
+		ody_ge_light_setup(ctx, &L);
+		dir1 = L.n == 1 && L.ndir == 1 && !lm->LocalViewer && !ctx->Transform.Normalize;
+		dir2 = L.n == 2 && L.ndir == 2 && !lm->LocalViewer && !ctx->Transform.Normalize;
 
 		if (!ody_ge_lit_core(ctx, texgen, &core, &ge->patch)) {
 			if (texgen)
 				return false;
 			ge->patch = 0;
 			/*
-			 * two-sided, 1 directional + clip: 675 69a, stub 0x682
-			 * (clipl-two-side, T; untextured one pass I)
+			 * two-sided + clip (GE reference 4, 6, T): 1 directional
+			 * 675 69a / 675 688 69a with @682, also textured and on the
+			 * software clip path (two-side-clip1/3/4, tex-two-side-clip1,
+			 * clipl-two-side); 2 directional untextured one pass 6a3 6d8 /
+			 * 6a3 6bd 6d8 with @6b7 (two-side-lights2-clip1)
 			 */
-			if (lm->TwoSide && dir1 && (ge->sclip || !textured)) {
+			if (lm->TwoSide && dir1) {
 				static const uint16_t l2s[] = { 0x43c, 0x203, 0x467, 0x48e, 0x462 };
 
 				ody_ge_set(&core, l2s, 5, 0x675, 0x688, 0x69a, 0);
 				ge->patch = ODY_GE_STUB_682;
+			} else if (lm->TwoSide && dir2 && !textured && !ge->sclip) {
+				static const uint16_t l2s[] = { 0x43c, 0x203, 0x467, 0x48e, 0x462 };
+
+				ody_ge_set(&core, l2s, 5, 0x6a3, 0x6bd, 0x6d8, 0);
+				ge->patch = ODY_GE_STUB_6B7;
 			} else if (ge->sclip) {
 				return !lm->TwoSide && dir1 && ody_ge_sclip_sepspec(ctx, ge);
 			} else if (ody_ge_light_program(ctx, textured, &core) &&
 				   core.entry[1] == 0x462) {
-				/* general list: the clip pre-programs between E and V (T); stub I */
+				/* general list: the clip pre-programs between E and V, no stub (T) */
 				unsigned v = 0;
 
 				while (core.prog[v + 1] != 0x203)

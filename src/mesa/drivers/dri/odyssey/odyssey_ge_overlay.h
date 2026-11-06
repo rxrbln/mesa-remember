@@ -1640,9 +1640,10 @@ static const uint16_t ody_ge_overlay_sepspec_clip[ODY_GE_OVERLAY_LEN][6] = {
 
 /*
  * Stub records (ge reference 6, T): 0x462 every SetProgram; 0x0fa for unlit
- * texgen/clip planes, 0x5d4 for the fast directional lit list and 0x6ff for
- * the positional one with texgen/clip planes, each restored with its own
- * record (the boot image holds record t at target t).
+ * texgen/clip planes, 0x5d4 for the fast directional lit list, 0x6ff for
+ * the positional one, 0x682 / 0x6b7 for the two-sided 1 / 2 directional
+ * lists with texgen/clip planes, each restored with its own record (the
+ * boot image holds record t at target t; patch = own + 5).
  */
 static const uint16_t ody_ge_stub_rec[][6] = {
 	{ 0x0000, 0x0000, 0x0000, 0x0000, 0x0008, 0x0002 },	/* 1122: 0x462 (its own record) */
@@ -1659,6 +1660,8 @@ static const uint16_t ody_ge_stub_rec[][6] = {
 	{ 0x0210, 0x15c8, 0x01e0, 0x9000, 0x0008, 0x0001 },	/* 2304: 0x759 patched */
 	{ 0x0b58, 0xc000, 0x0000, 0x7000, 0x1928, 0xb569 },	/* 1671: 0x682 patched (clipl-two-side) */
 	{ 0x0b58, 0xc000, 0x0000, 0x7000, 0x1928, 0xb56b },	/* 1666: 0x682 own */
+	{ 0x0c60, 0xc000, 0x0000, 0x7300, 0x1928, 0x0001 },	/* 1724: 0x6b7 patched (two-side-lights2-clip1) */
+	{ 0x0c60, 0xc000, 0x0000, 0x7300, 0x1928, 0x0003 },	/* 1719: 0x6b7 own */
 };
 
 #endif
