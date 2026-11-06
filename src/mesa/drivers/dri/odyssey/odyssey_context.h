@@ -280,6 +280,9 @@ struct ody_context {
 	unsigned nspeclut, speclut_size;
 	unsigned vtx_attrs;		/* software path vertex attributes (odyssey_render.c) */
 	const GLvector4f *tcl_pos, *tcl_col, *tcl_tex, *tcl_nrm;
+	/* GE current colour / normal words sent in this draw and batch (bit 0 colour, 1 normal) */
+	unsigned vtx_cur;
+	uint32_t vtx_col[4], vtx_nrm[3];
 
 	struct ody_renderbuffer *target;	/* colour buffer drawn into */
 	uint32_t draw_handle, read_handle;	/* SUBMIT draw/read window wanted */

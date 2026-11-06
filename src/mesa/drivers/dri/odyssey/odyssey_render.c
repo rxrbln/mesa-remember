@@ -89,31 +89,6 @@ static inline void ody_edge_vert(struct gl_context *ctx, GLuint e)
 	ody_edge_out(octx, f);
 }
 
-static inline void ody_out_vertex_n(struct ody_context *octx, const GLfloat *pos,
-				    const GLfloat *col, const GLfloat *nrm, const GLfloat *tex)
-{
-	uint32_t *w = octx->cmd + octx->cmd_count;
-	unsigned k;
-
-	w[0] = ODY_COLOR4F;
-	for (k = 0; k < 4; k++)
-		w[1 + k] = ody_fui(ody_clamp01(col[k]));
-	w[5] = ODY_NORMAL3F;
-	for (k = 0; k < 3; k++)
-		w[6 + k] = ody_fui(nrm[k]);
-	w += 9;
-	if (tex) {
-		w[0] = ODY_TEXCOORD4F;
-		for (k = 0; k < 4; k++)
-			w[1 + k] = ody_fui(tex[k]);
-		w += 5;
-	}
-	w[0] = ODY_VERTEX4F;
-	for (k = 0; k < 4; k++)
-		w[1 + k] = ody_fui(pos[k]);
-	octx->cmd_count = w + 5 - octx->cmd;
-}
-
 static inline void ody_out_vertex(struct ody_context *octx, const GLfloat *pos,
 				  const GLfloat *col, const GLfloat *tex)
 {
@@ -572,6 +547,54 @@ static inline const GLfloat *ody_vec(const GLvector4f *v, GLuint i)
 	return (const GLfloat *)((const GLubyte *)v->data + i * v->stride);
 }
 
+/*
+ * GE path vertex: colour and normal are GE current state like glColor /
+ * glNormal, sent when they change within the draw; Vertex3f when w = 1
+ * (0x8080cc03, T).  Order colour, normal, texcoord, vertex (gl-light, T).
+ */
+static inline void ody_tcl_attrs(struct ody_context *octx, const GLfloat *col, const GLfloat *nrm,
+				 const GLfloat *tex, const GLfloat *pos)
+{
+	uint32_t *w = octx->cmd + octx->cmd_count, c[4];
+	unsigned k;
+
+	for (k = 0; k < 4; k++)
+		c[k] = ody_fui(ody_clamp01(col[k]));
+	if (!(octx->vtx_cur & 1) || memcmp(c, octx->vtx_col, sizeof(c))) {
+		*w++ = ODY_COLOR4F;
+		for (k = 0; k < 4; k++)
+			*w++ = c[k];
+		memcpy(octx->vtx_col, c, sizeof(c));
+		octx->vtx_cur |= 1;
+	}
+	if (nrm) {
+		uint32_t n[3] = { ody_fui(nrm[0]), ody_fui(nrm[1]), ody_fui(nrm[2]) };
+
+		if (!(octx->vtx_cur & 2) || memcmp(n, octx->vtx_nrm, sizeof(n))) {
+			*w++ = ODY_NORMAL3F;
+			for (k = 0; k < 3; k++)
+				*w++ = n[k];
+			memcpy(octx->vtx_nrm, n, sizeof(n));
+			octx->vtx_cur |= 2;
+		}
+	}
+	if (tex) {
+		*w++ = ODY_TEXCOORD4F;
+		for (k = 0; k < 4; k++)
+			*w++ = ody_fui(tex[k]);
+	}
+	if (pos[3] == 1.0f) {
+		*w++ = ODY_VERTEX3F;
+		for (k = 0; k < 3; k++)
+			*w++ = ody_fui(pos[k]);
+	} else {
+		*w++ = ODY_VERTEX4F;
+		for (k = 0; k < 4; k++)
+			*w++ = ody_fui(pos[k]);
+	}
+	octx->cmd_count = w - octx->cmd;
+}
+
 static void ody_tcl_vert(struct gl_context *ctx, GLuint e)
 {
 	struct ody_context *octx = ody_context(ctx);
@@ -596,14 +619,8 @@ static void ody_tcl_vert(struct gl_context *ctx, GLuint e)
 	ody_cmd_space(octx, 20);
 	/* the edge flag in call order before the attributes (edgeflag-poly, T) */
 	ody_edge_vert(ctx, e);
-	/* lit: the normal after the colour, before the vertex (gl-light l-base, T) */
-	if (octx->tcl_nrm) {
-		const GLfloat *nv = ody_vec(octx->tcl_nrm, e);
-
-		ody_out_vertex_n(octx, pos, col, nv, vtex ? tex : NULL);
-		return;
-	}
-	ody_out_vertex(octx, pos, col, vtex ? tex : NULL);
+	ody_tcl_attrs(octx, col, octx->tcl_nrm ? ody_vec(octx->tcl_nrm, e) : NULL,
+		      vtex ? tex : NULL, pos);
 }
 
 /*
@@ -1175,6 +1192,7 @@ static GLboolean ody_tcl_run(struct gl_context *ctx, struct tnl_pipeline_stage *
 	if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
 		octx->tri_flags |= ODY_TRI_CULL_ALL;
 
+	octx->vtx_cur = 0;
 	octx->tcl_pos = VB->AttribPtr[_TNL_ATTRIB_POS];
 	octx->tcl_col = VB->AttribPtr[_TNL_ATTRIB_COLOR0];
 	octx->tcl_tex = ctx->Texture._EnabledCoordUnits ? VB->AttribPtr[_TNL_ATTRIB_TEX0] : NULL;

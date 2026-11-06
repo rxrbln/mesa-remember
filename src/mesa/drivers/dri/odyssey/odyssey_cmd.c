@@ -207,6 +207,7 @@ void ody_cmd_flush(struct ody_context *octx)
 		octx->first_submit = false;
 	}
 	octx->cmd_count = 0;
+	octx->vtx_cur = 0;
 	ody_cmd_drop_bos(octx);
 	octx->clip_clobbered = false;
 	/* a context restore between batches sets the edge flag of its stream */
