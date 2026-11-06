@@ -481,6 +481,8 @@ void ody_destroy_context(__DRIcontext *dri)
 	_mesa_meta_free(ctx);
 	if (cur == ctx)
 		_mesa_make_current(NULL, NULL, NULL);
+	/* _mesa_free_context_data flushes after swrast is gone */
+	ctx->Driver.Flush = NULL;
 	_swsetup_DestroyContext(ctx);
 	_tnl_DestroyContext(ctx);
 	_vbo_DestroyContext(ctx);

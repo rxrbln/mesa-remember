@@ -398,7 +398,12 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 	uint32_t cmask, dsmask = 0;
 	unsigned i;
 
-	ody_mark(octx, "clear 0x%x", mask);
+	/* the GL mask, as the IRIX references name the cases */
+	ody_mark(octx, "clear 0x%x",
+		 (mask & BUFFER_BITS_COLOR ? GL_COLOR_BUFFER_BIT : 0) |
+		 (mask & BUFFER_BIT_DEPTH ? GL_DEPTH_BUFFER_BIT : 0) |
+		 (mask & BUFFER_BIT_STENCIL ? GL_STENCIL_BUFFER_BIT : 0) |
+		 (mask & BUFFER_BIT_ACCUM ? GL_ACCUM_BUFFER_BIT : 0));
 	ody_prepare_render(octx);
 	/* a full colour clear makes a render-to-texture board copy valid */
 	if (fb && _mesa_is_user_fbo(fb) && fb->_NumColorDrawBuffers == 1 &&

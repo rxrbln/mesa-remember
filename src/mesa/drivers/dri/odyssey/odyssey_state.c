@@ -663,11 +663,6 @@ void ody_ge_setprogram(struct ody_context *octx, bool second)
 	ody_ge_put_entries(ody_put_cmd, octx, second ? ge->entry2 : ge->entry);
 }
 
-static bool ody_ge_basic_list(const struct ody_ge *ge)
-{
-	return !ge->lit && !ge->texgen_mask && !ge->nclip && !ge->patch;
-}
-
 /* the GE state apart from the eye-linear texgen planes (re-sent per modelview, 5.6) */
 static bool ody_ge_same_but_planes(const struct ody_ge *a, const struct ody_ge *b)
 {
@@ -723,15 +718,19 @@ static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const 
 		ody_ge_put_prog(ody_put_cmd, octx, ge);
 	if (leave)
 		ody_ge_put_leave(octx, n);
-	ody_cmd_space(octx, 1);
-	ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
-	ody_out_pkt(octx, ODY_GE_MATRIX, n->comb, 16);
-	ody_cmd_space(octx, 1);
-	ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_1DF));
-	ody_out_pkt(octx, ODY_GE_VEC1DF, n->v1df, 4);
-	ody_cmd_space(octx, 1);
-	ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
-	if (mv || full) {
+	/* changed matrices only (ge reference 3; gl-light: none at a lighting change, T) */
+	if (force || memcmp(o->comb, n->comb, sizeof(n->comb)) ||
+	    memcmp(o->v1df, n->v1df, sizeof(n->v1df))) {
+		ody_cmd_space(octx, 1);
+		ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
+		ody_out_pkt(octx, ODY_GE_MATRIX, n->comb, 16);
+		ody_cmd_space(octx, 1);
+		ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_1DF));
+		ody_out_pkt(octx, ODY_GE_VEC1DF, n->v1df, 4);
+		ody_cmd_space(octx, 1);
+		ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_COMB));
+	}
+	if (mv) {
 		ody_cmd_space(octx, 1);
 		ody_out(octx, ODY_GE_SELECT(ODY_GE_SEL_MV));
 		ody_out_pkt(octx, ODY_GE_MATRIX, n->mv, 16);
@@ -769,7 +768,8 @@ static void ody_emit_ge(struct ody_context *octx, const struct ody_hw *o, const 
 			octx->ge_lights_valid = true;
 		}
 	}
-	if (full || !ody_ge_basic_list(ge)) {
+	/* every validation ends with the SetProgram block (ge reference 3; frustum, ortho, T) */
+	{
 		const bool overlay = ge->overlay && (force || octx->overlay_loaded != ge->overlay);
 
 		ody_ge_put_trailer(ody_put_cmd, octx, ge, ge->sel33, force ? -1 : o->ge.patch, overlay,
@@ -852,7 +852,7 @@ void ody_validate(struct gl_context *ctx)
 	struct ody_context *octx = ody_context(ctx);
 	struct ody_hw *o = &octx->hw, nw = octx->hw, *n = &nw;
 	const bool force = !octx->hw_valid;
-	bool variant, raster, ge_full, leave;
+	bool variant, raster, ge_full, leave, tex;
 
 	if (ctx->NewState)
 		_mesa_update_state(ctx);
@@ -892,14 +892,15 @@ void ody_validate(struct gl_context *ctx)
 	/* the first triangle after a validation of the clip path re-sends the real material (T) */
 	if (n->ge.sclip && ge_full)
 		octx->sc_mat_dirty = true;
-	if (ge_full || CHANGED(comb) || CHANGED(v1df) || CHANGED(mv) || CHANGED(norm))
-		ody_emit_ge(octx, o, n, ge_full, force || CHANGED(mv) || CHANGED(norm), force, leave);
-
 	raster = force || CHANGED(enables) || CHANGED(enables2) || CHANGED(depthfunc) ||
 		 CHANGED(stencil) || CHANGED(alpha) || CHANGED(logicop) || CHANGED(polymode) ||
 		 CHANGED(polyofs) ||
 		 CHANGED(blend) || CHANGED(masks) || CHANGED(scissor) || CHANGED(widths) ||
 		 CHANGED(lstipple) || CHANGED(pstipple) || CHANGED(texenv) || CHANGED(fog);
+	tex = variant || CHANGED(texsetup) || CHANGED(tex13) || CHANGED(texlevel);
+	if (ge_full || CHANGED(comb) || CHANGED(v1df) || CHANGED(mv) || CHANGED(norm)) {
+		ody_emit_ge(octx, o, n, ge_full, force || CHANGED(mv) || CHANGED(norm), force, leave);
+	}
 	if (raster) {
 		ody_emit_sync(octx);
 		if (CHANGED(enables)) {
@@ -965,7 +966,7 @@ void ody_validate(struct gl_context *ctx)
 			ody_out_pkt(octx, ODY_R_FOG, n->fog, 6);
 	}
 
-	if (variant || CHANGED(texsetup) || CHANGED(tex13) || CHANGED(texlevel)) {
+	if (tex) {
 		/* clear the entries of a previous texture with more levels */
 		const unsigned levels = MAX2(n->texlevels, force ? ODY_TEXLEVELS : o->texlevels);
 
@@ -1089,6 +1090,9 @@ static void ody_invalidate_state(struct gl_context *ctx)
 {
 	GLuint new_state = ctx->NewState;
 
+	/* the scissor and buffer bounds the validation and the pixel paths clip with */
+	if (new_state & (_NEW_BUFFERS | _NEW_SCISSOR | _NEW_VIEWPORT))
+		_mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
 	_swrast_InvalidateState(ctx, new_state);
 	_swsetup_InvalidateState(ctx, new_state);
 	_tnl_InvalidateState(ctx, new_state);

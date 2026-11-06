@@ -89,11 +89,15 @@ static uint32_t ody_xfer_flags(const struct ody_renderbuffer *orb)
 	       (orb->logical & ODY_BUF_RIGHT ? ODYSSEY_XFER_FLAG_RIGHT : 0);
 }
 
-/* rows y0..y0+h-1 (GL) of the buffer into the host copy */
-static bool ody_rb_fetch_rows(struct ody_context *octx, struct ody_renderbuffer *orb, GLuint x,
-			      GLuint y0, GLuint w, GLuint h)
+/*
+ * Rows y0..y0+h-1 (GL) of the buffer into the host copy, whole rows: the
+ * vendor never reads with a host gap (descriptor +0x14 / 0x73010000)
+ */
+static bool ody_rb_fetch_rows(struct ody_context *octx, struct ody_renderbuffer *orb, GLuint y0,
+			      GLuint h)
 {
 	struct gl_renderbuffer *rb = &orb->base.Base;
+	const GLuint x = 0, w = rb->Width;
 	const uint64_t size = (uint64_t)ody_rb_host_pitch(orb) * rb->Height;
 	int ox, oy;
 
@@ -137,7 +141,7 @@ static bool ody_rb_fetch(struct ody_context *octx, struct ody_renderbuffer *orb)
 
 	if (orb->host_valid && orb->stage)
 		return true;
-	if (!ody_rb_fetch_rows(octx, orb, 0, 0, rb->Width, rb->Height))
+	if (!ody_rb_fetch_rows(octx, orb, 0, rb->Height))
 		return false;
 	orb->host_valid = true;
 	orb->board_dirty = false;
@@ -467,11 +471,11 @@ static void ody_map_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer 
 		return;
 	}
 	ody_rb_sync_board(octx, orb);
-	/* reads of a region (ReadPixels) fetch only that region */
+	/* reads of a region (ReadPixels) fetch only its rows */
 	if (orb->noxfer)
 		ok = true;
 	else if (mode == GL_MAP_READ_BIT && !orb->host_valid)
-		ok = ody_rb_fetch_rows(octx, orb, x, y, w, h);
+		ok = ody_rb_fetch_rows(octx, orb, y, h);
 	else
 		ok = ody_rb_fetch(octx, orb);
 	if (!ok) {
@@ -1272,7 +1276,7 @@ static void ody_rtt_readback(struct gl_context *ctx, struct ody_renderbuffer *or
 
 	if (!orb->board_dirty || !img)
 		return;
-	if (!ody_rb_fetch_rows(octx, orb, 0, 0, rb->Width, rb->Height)) {
+	if (!ody_rb_fetch_rows(octx, orb, 0, rb->Height)) {
 		orb->board_dirty = false;
 		return;
 	}
@@ -1311,7 +1315,7 @@ static void ody_rb_to_soft(struct gl_context *ctx, struct ody_renderbuffer *orb)
 		return;
 	}
 	buf = malloc((size_t)pitch * rb->Height);
-	if (buf && ody_rb_fetch_rows(octx, orb, 0, 0, rb->Width, rb->Height)) {
+	if (buf && ody_rb_fetch_rows(octx, orb, 0, rb->Height)) {
 		for (y = 0; y < rb->Height; y++)
 			memcpy(buf + (size_t)y * pitch,
 			       (GLubyte *)orb->stage->map + (size_t)y * ody_rb_host_pitch(orb), pitch);
