@@ -216,7 +216,7 @@ static void ody_ds_draw_state(struct ody_context *octx, struct ody_renderbuffer 
 	struct gl_renderbuffer *rb = &orb->base.Base;
 	const uint32_t sc[2] = { ody_scissor_word(0, rb->Width - 1),
 				 ody_scissor_word(0, rb->Height - 1) };
-	struct ody_hw *hs = &octx->hw;
+	struct ody_hw *hs = ody_hw_oob(octx);
 
 	ody_cmd_select(octx, orb->bo->handle, orb->bo->handle,
 		       ody_ds_flags(octx, orb) & ODYSSEY_XFER_FLAG_FRONT ? ODYSSEY_BUF_FRONT_LEFT

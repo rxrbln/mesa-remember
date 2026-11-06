@@ -257,8 +257,7 @@ struct ody_context {
 	uint64_t last_fence;
 
 	struct ody_hw hw;		/* words last sent to the board */
-	/* the shadow after the last full validation, and GL state changed since */
-	struct ody_hw hw_last;
+	/* GL state or the shadow changed since the last full validation */
 	bool state_dirty;
 	bool hw_valid;			/* hw describes the board's state */
 	struct ody_xform xf;
@@ -336,6 +335,13 @@ static inline uint64_t ody_st_pos(const struct ody_context *octx)
 static inline struct ody_context *ody_context(struct gl_context *ctx)
 {
 	return (struct ody_context *)ctx;
+}
+
+/* the shadow written outside ody_validate: the next draw validates in full */
+static inline struct ody_hw *ody_hw_oob(struct ody_context *octx)
+{
+	octx->state_dirty = true;
+	return &octx->hw;
 }
 
 static inline uint32_t ody_fui(float f)

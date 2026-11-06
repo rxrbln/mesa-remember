@@ -119,6 +119,10 @@ static inline void ody_out_vertex(struct ody_context *octx, const GLfloat *pos,
 /* a vertex of the current path: index into the VB / tnl vertex store */
 typedef void (*ody_vert_fn)(struct gl_context *ctx, GLuint e);
 
+static void ody_tcl_vert(struct gl_context *ctx, GLuint e);
+static void ody_tcl_verts(struct ody_context *octx, const GLuint *elts, GLuint from, GLuint n,
+			  unsigned vsize);
+
 static unsigned ody_avail_vertices(struct ody_context *octx, unsigned vsize)
 {
 	const unsigned used = octx->cmd_count + 8;
@@ -185,16 +189,23 @@ static void ody_emit_prim(struct gl_context *ctx, GLenum mode, const GLuint *elt
 		}
 		ody_prim_begin(octx, mode == GL_LINE_LOOP && split ? GL_LINE_STRIP : mode);
 		/* a split polygon: the edges to and from the repeated first vertex are interior */
-		if (extra) {
-			if (octx->edge_prim == 1)
-				octx->edge_override = 0;
-			vert(ctx, v0);
-		}
-		for (k = pos; k < pos + n; k++) {
-			if (octx->edge_prim == 1 && mode == GL_POLYGON && k == pos + n - 1 &&
-			    pos + n < end)
-				octx->edge_override = 0;
-			vert(ctx, IDX(k));
+		if (vert == ody_tcl_vert && !octx->edge_prim) {
+			/* the GE path without edge flags: one pass over the piece */
+			if (extra)
+				ody_tcl_verts(octx, NULL, v0, 1, vsize);
+			ody_tcl_verts(octx, elts, pos, n, vsize);
+		} else {
+			if (extra) {
+				if (octx->edge_prim == 1)
+					octx->edge_override = 0;
+				vert(ctx, v0);
+			}
+			for (k = pos; k < pos + n; k++) {
+				if (octx->edge_prim == 1 && mode == GL_POLYGON && k == pos + n - 1 &&
+				    pos + n < end)
+					octx->edge_override = 0;
+				vert(ctx, IDX(k));
+			}
 		}
 		ody_prim_end(octx);
 		if (pos + n >= end)
@@ -560,7 +571,8 @@ static inline void ody_tcl_attrs(struct ody_context *octx, const GLfloat *col, c
 
 	for (k = 0; k < 4; k++)
 		c[k] = ody_fui(ody_clamp01(col[k]));
-	if (!(octx->vtx_cur & 1) || memcmp(c, octx->vtx_col, sizeof(c))) {
+	if (!(octx->vtx_cur & 1) || c[0] != octx->vtx_col[0] || c[1] != octx->vtx_col[1] ||
+	    c[2] != octx->vtx_col[2] || c[3] != octx->vtx_col[3]) {
 		/* Color3f while the board's alpha is already 1 (GE reference 8, T) */
 		const bool opaque = c[3] == ody_fui(1.0f) && (octx->vtx_cur & 1) &&
 				    octx->vtx_col[3] == ody_fui(1.0f);
@@ -574,7 +586,8 @@ static inline void ody_tcl_attrs(struct ody_context *octx, const GLfloat *col, c
 	if (nrm) {
 		uint32_t n[3] = { ody_fui(nrm[0]), ody_fui(nrm[1]), ody_fui(nrm[2]) };
 
-		if (!(octx->vtx_cur & 2) || memcmp(n, octx->vtx_nrm, sizeof(n))) {
+		if (!(octx->vtx_cur & 2) || n[0] != octx->vtx_nrm[0] || n[1] != octx->vtx_nrm[1] ||
+		    n[2] != octx->vtx_nrm[2]) {
 			*w++ = ODY_NORMAL3F;
 			for (k = 0; k < 3; k++)
 				*w++ = n[k];
@@ -629,6 +642,100 @@ static void ody_tcl_vert(struct gl_context *ctx, GLuint e)
 	ody_edge_vert(ctx, e);
 	ody_tcl_attrs(octx, col, octx->tcl_nrm ? ody_vec(octx->tcl_nrm, e) : NULL,
 		      vtex ? tex : NULL, pos);
+}
+
+/*
+ * The vertices from..from+n-1 (through elts) of the GE path without edge
+ * flags, as ody_tcl_vert: room once per piece, constant (stride 0) colour
+ * and normal looked at only for the first vertex.
+ */
+static void ody_tcl_verts(struct ody_context *octx, const GLuint *elts, GLuint from, GLuint n,
+			  unsigned vsize)
+{
+	const GLvector4f *vp = octx->tcl_pos, *vc = octx->tcl_col, *vt = octx->tcl_tex;
+	const GLvector4f *vn = octx->tcl_nrm;
+	const GLuint psize = vp->size, tsize = vt ? MIN2(vt->size, 4) : 0;
+	uint32_t *w;
+	GLuint k, j;
+
+	ody_cmd_space(octx, n * vsize);
+	w = octx->cmd + octx->cmd_count;
+	for (k = from; k < from + n; k++) {
+		const GLuint e = elts ? elts[k] : k;
+
+		if (vc->stride || !(octx->vtx_cur & 1)) {
+			const GLfloat *c = ody_vec(vc, e);
+			const uint32_t c0 = ody_fui(ody_clamp01(c[0])), c1 = ody_fui(ody_clamp01(c[1]));
+			const uint32_t c2 = ody_fui(ody_clamp01(c[2]));
+			const uint32_t c3 = vc->size > 3 ? ody_fui(ody_clamp01(c[3])) : ody_fui(1.0f);
+			uint32_t *o = octx->vtx_col;
+
+			if (!(octx->vtx_cur & 1) || c0 != o[0] || c1 != o[1] || c2 != o[2] || c3 != o[3]) {
+				/* Color3f while the board's alpha is already 1 (GE reference 8, T) */
+				const bool opaque = c3 == ody_fui(1.0f) && (octx->vtx_cur & 1) &&
+						    o[3] == ody_fui(1.0f);
+
+				*w++ = opaque ? ODY_COLOR3F : ODY_COLOR4F;
+				*w++ = c0;
+				*w++ = c1;
+				*w++ = c2;
+				if (!opaque)
+					*w++ = c3;
+				o[0] = c0;
+				o[1] = c1;
+				o[2] = c2;
+				o[3] = c3;
+				octx->vtx_cur |= 1;
+			}
+		}
+		if (vn && (vn->stride || !(octx->vtx_cur & 2))) {
+			const GLfloat *nf = ody_vec(vn, e);
+			const uint32_t n0 = ody_fui(nf[0]), n1 = ody_fui(nf[1]), n2 = ody_fui(nf[2]);
+			uint32_t *o = octx->vtx_nrm;
+
+			if (!(octx->vtx_cur & 2) || n0 != o[0] || n1 != o[1] || n2 != o[2]) {
+				*w++ = ODY_NORMAL3F;
+				*w++ = o[0] = n0;
+				*w++ = o[1] = n1;
+				*w++ = o[2] = n2;
+				octx->vtx_cur |= 2;
+			}
+		}
+		if (vt) {
+			const GLfloat *t = ody_vec(vt, e);
+			GLfloat t4[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+			for (j = 0; j < tsize; j++)
+				t4[j] = t[j];
+			if (t4[2] == 0.0f && t4[3] == 1.0f) {
+				*w++ = ODY_TEXCOORD2F;
+				*w++ = ody_fui(t4[0]);
+				*w++ = ody_fui(t4[1]);
+			} else {
+				*w++ = ODY_TEXCOORD4F;
+				for (j = 0; j < 4; j++)
+					*w++ = ody_fui(t4[j]);
+			}
+		}
+		{
+			const GLfloat *p = ody_vec(vp, e);
+			const GLfloat z = psize > 2 ? p[2] : 0.0f;
+
+			if (psize < 4 || p[3] == 1.0f) {
+				*w++ = ODY_VERTEX3F;
+				*w++ = ody_fui(p[0]);
+				*w++ = ody_fui(p[1]);
+				*w++ = ody_fui(z);
+			} else {
+				*w++ = ODY_VERTEX4F;
+				*w++ = ody_fui(p[0]);
+				*w++ = ody_fui(p[1]);
+				*w++ = ody_fui(z);
+				*w++ = ody_fui(p[3]);
+			}
+		}
+	}
+	octx->cmd_count = w - octx->cmd;
 }
 
 /*

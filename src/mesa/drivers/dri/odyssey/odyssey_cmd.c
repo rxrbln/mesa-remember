@@ -326,11 +326,13 @@ static void ody_clear_pass(struct gl_context *ctx, uint32_t masks)
 	struct ody_context *octx = ody_context(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
 	const GLfloat *c = ctx->Color.ClearColor.f;
-	struct ody_hw *s = &octx->hw;
+	struct ody_hw *s;
 	float z;
 	int ox, oy;
 
 	ody_validate(ctx);
+	/* after the validation: it would take the mark back */
+	s = ody_hw_oob(octx);
 	z = (float)((double)ody_window_to_norm_eye_z(&octx->xf, (float)ctx->Depth.Clear) *
 		    ODY_DEPTH_SCALE);
 	ody_window_origin(octx, octx->target, &ox, &oy);

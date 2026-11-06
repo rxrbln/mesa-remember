@@ -120,7 +120,7 @@ static uint32_t ody_acc_mode(const struct ody_acc_pass *p)
 static void ody_acc_prologue(struct ody_acc *a, const struct ody_acc_pass *p, uint32_t masks)
 {
 	struct ody_context *octx = a->octx;
-	struct ody_hw *s = &octx->hw;
+	struct ody_hw *s = ody_hw_oob(octx);
 	const uint32_t m = ody_acc_mode(p);
 	unsigned i;
 
@@ -320,7 +320,7 @@ static void ody_acc_fill(struct ody_acc *a, const struct ody_acc_buf *dst, uint3
 			 int x0, int y0, int x1, int y1, bool scissor_off)
 {
 	struct ody_context *octx = a->octx;
-	struct ody_hw *s = &octx->hw;
+	struct ody_hw *s = ody_hw_oob(octx);
 	unsigned i;
 
 	ody_cmd_space(octx, ODY_PIX_STATE_DW + 32);

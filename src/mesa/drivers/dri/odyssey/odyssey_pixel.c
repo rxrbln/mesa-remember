@@ -244,7 +244,7 @@ void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t m
 			  uint32_t texsetup4, uint32_t pixfmt, const uint32_t *scissor,
 			  uint32_t buf_clear)
 {
-	struct ody_hw *s = &octx->hw;
+	struct ody_hw *s = ody_hw_oob(octx);
 	unsigned i;
 
 	ody_cmd_space(octx, ODY_PIX_STATE_DW);
@@ -407,7 +407,7 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 	if (ody_rb_window(orb) && ody_layer_pixel_words(octx->screen)) {
 		const uint32_t sc[2] = { ody_scissor_word(0, rb->Width - 1),
 					 ody_scissor_word(0, rb->Height - 1) };
-		struct ody_hw *hs = &octx->hw;
+		struct ody_hw *hs = ody_hw_oob(octx);
 
 		ody_cmd_select(octx, orb->bo->handle, orb->bo->handle, orb->logical);
 		ody_cmd_space(octx, ODY_PIX_STATE_DW);

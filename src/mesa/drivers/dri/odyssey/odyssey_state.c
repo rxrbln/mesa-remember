@@ -916,8 +916,7 @@ void ody_validate(struct gl_context *ctx)
 	 * texture image, target or out-of-band shadow change): only the
 	 * batch references
 	 */
-	if (octx->hw_valid && !octx->state_dirty && !octx->clip_clobbered &&
-	    !memcmp(&octx->hw, &octx->hw_last, sizeof(octx->hw))) {
+	if (octx->hw_valid && !octx->state_dirty && !octx->clip_clobbered) {
 		if (octx->target)
 			ody_cmd_use_bo(octx, octx->target->bo);
 		ody_tex_use_bos(octx);
@@ -1082,7 +1081,6 @@ void ody_validate(struct gl_context *ctx)
 	octx->st[ODY_ST_NVALIDATE]++;
 	*o = *n;
 	octx->hw_valid = true;
-	octx->hw_last = *o;
 	octx->state_dirty = false;
 	if (octx->target)
 		ody_cmd_use_bo(octx, octx->target->bo);

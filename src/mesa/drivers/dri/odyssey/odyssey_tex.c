@@ -151,6 +151,7 @@ static void ody_tex_release(struct ody_context *octx, struct ody_tex_obj *t)
 	t->dirty = ~0u;
 	/* the restore stream must not name the freed levels */
 	if (octx->tex_bound == &t->base && octx->hw.textured) {
+		ody_hw_oob(octx);
 		memset(octx->hw.texlevel, 0, sizeof(octx->hw.texlevel));
 		memcpy(octx->hw.texsetup, ody_texsetup_off, sizeof(octx->hw.texsetup));
 		octx->hw.textured = false;
@@ -463,7 +464,7 @@ static void ody_tex_pio_state(struct ody_context *octx, int storage, uint32_t ad
 			      unsigned cols, unsigned w, unsigned h, const uint32_t *sc)
 {
 	const struct ody_storage *st = &ody_storages[storage];
-	struct ody_hw *s = &octx->hw;
+	struct ody_hw *s = ody_hw_oob(octx);
 	unsigned x;
 
 	/*
@@ -714,7 +715,7 @@ static void ody_tex_reduce(struct ody_context *octx, struct ody_tex_obj *t, int 
 	static const uint32_t prologue[] = {
 		0x28008000, 0x60808037, 0x28008001, 0x60008203, 0x28008002, 0x60808062,
 	};
-	struct ody_hw *s = &octx->hw;
+	struct ody_hw *s = ody_hw_oob(octx);
 	unsigned j, i;
 
 	ody_cmd_space(octx, ARRAY_SIZE(prologue));
