@@ -205,9 +205,10 @@ static bool ody_ds_changed(const struct ody_renderbuffer *orb, GLuint *bx, GLuin
 }
 
 /*
- * Pixel path state of depth/stencil draws: no fragment test, the write
- * mask of the one buffer, the window word with bit 29 clear (and bit 22
- * for stencil) as the DrawPixels traces (3.1, 3.2).
+ * Pixel path state of depth/stencil draws as the DrawPixels traces (3.1,
+ * 3.2, gl-pix px-draw256-depth/stencil): the write mask of the one buffer,
+ * 0x4b0 0x13c10, the window word with bit 29 clear; stencil with only the
+ * stencil test enabled, ALWAYS / KEEP and w2 bit 22 clear.
  */
 static void ody_ds_draw_state(struct ody_context *octx, struct ody_renderbuffer *orb,
 			      uint32_t enables, uint32_t masks)
@@ -225,8 +226,16 @@ static void ody_ds_draw_state(struct ody_context *octx, struct ody_renderbuffer 
 	hs->buffer[1] = orb->bo->pitch16;
 	hs->buffer[2] = ody_buffer_mode(octx, orb);
 	hs->buffer[3] = orb->bo->board_base;
-	ody_emit_pixel_state(octx, enables, masks, ODY_PIX_DRAW, sc,
-			     orb->kind == ODY_RB_STENCIL ? 1u << 22 : 0);
+	if (orb->kind == ODY_RB_STENCIL) {
+		ody_emit_pixel_state(octx, ODY_PIX_STENCIL_ENABLES, masks, ODY_PIX_DS,
+				     ODY_PIXFMT_WORDS, sc, 1u << 22);
+		ody_cmd_space(octx, 2);
+		hs->stencil = ODY_PIX_STENCIL_FUNC;
+		ody_out(octx, ODY_R_STENCIL);
+		ody_out(octx, hs->stencil);
+	} else {
+		ody_emit_pixel_state(octx, enables, masks, ODY_PIX_DS, ODY_PIXFMT_WORDS, sc, 0);
+	}
 	ody_emit_pixel_end(octx, false);
 }
 

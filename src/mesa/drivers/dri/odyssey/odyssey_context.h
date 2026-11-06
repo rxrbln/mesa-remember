@@ -458,12 +458,21 @@ void ody_sync_framebuffer(struct ody_context *octx, struct gl_framebuffer *fb, b
 void ody_rb_detach(struct ody_context *octx, struct ody_renderbuffer *orb);
 bool ody_rb_board_target(const struct ody_renderbuffer *orb);
 void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t masks,
-			  uint32_t texsetup4, const uint32_t *scissor, uint32_t buf_clear);
+			  uint32_t texsetup4, uint32_t pixfmt, const uint32_t *scissor,
+			  uint32_t buf_clear);
 void ody_emit_pixel_end(struct ody_context *octx, bool unit);
 void ody_emit_read_drain(struct ody_context *octx);
 uint32_t ody_pixel_enables(uint32_t e);
 #define ODY_PIX_DRAW	0x03644000	/* 0x11c16 w4 of DrawPixels (T) */
 #define ODY_PIX_COPY	0x03640000	/* of CopyPixels (T) */
+#define ODY_PIX_DS	0x03640000	/* of depth / stencil DrawPixels (gl-pix px-draw256-depth/stencil, T) */
+/* 0x4b0 by host data (gl-pix): depth/stencil words, 8-bit components, 16/32-bit components (T) */
+#define ODY_PIXFMT_WORDS	0x00013c10
+#define ODY_PIXFMT_8		0x00013c11
+#define ODY_PIXFMT_16		0x00013c12
+/* stencil DrawPixels: enables stencil test only, 0x1041f ALWAYS / KEEP, mask 0xff (T) */
+#define ODY_PIX_STENCIL_ENABLES	0x00008000
+#define ODY_PIX_STENCIL_FUNC	0x0e00ff00
 #define ODY_PIX_STATE_DW	160	/* words of the pixel path state and its end */
 #define ODY_VALIDATE_DW		4096	/* words of one state validation (overlay download included) */
 #define ODY_CMD_MIN_DW		(2 * ODY_VALIDATE_DW)

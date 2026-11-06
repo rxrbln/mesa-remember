@@ -241,7 +241,8 @@ static void ody_out_words(struct ody_context *octx, const uint32_t *w, unsigned 
  * The state, the rectangles or transfer and the end stay in one batch.
  */
 void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t masks,
-			  uint32_t texsetup4, const uint32_t *scissor, uint32_t buf_clear)
+			  uint32_t texsetup4, uint32_t pixfmt, const uint32_t *scissor,
+			  uint32_t buf_clear)
 {
 	struct ody_hw *s = &octx->hw;
 	unsigned i;
@@ -262,7 +263,7 @@ void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t m
 	s->enables2 = 0x00002400;
 	ody_cmd_space(octx, 6);
 	ody_out(octx, ODY_R_PIXFMT);
-	ody_out(octx, 0x00013c11);
+	ody_out(octx, pixfmt);
 	ody_out(octx, ODY_R_ENABLES);
 	ody_out(octx, s->enables);
 	ody_out(octx, ODY_R_ENABLES2);
@@ -414,7 +415,7 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 		hs->buffer[2] = ody_buffer_mode(octx, orb);
 		hs->buffer[3] = orb->bo->board_base;
 		ody_emit_pixel_state(octx, ody_pixel_enables(0x02002200), 0x00f00000, ODY_PIX_DRAW,
-				     sc, 0);
+				     ODY_PIXFMT_8, sc, 0);
 		ody_emit_pixel_end(octx, false);
 		flags = ody_xfer_flags(octx, orb);
 	}
@@ -533,8 +534,9 @@ static void ody_map_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer 
 		ody_ds_map(ctx, orb, x, y, w, h, mode, out_map, out_stride);
 		return;
 	}
-	/* CPU writes into an FBO colour buffer: it moves to swrast storage */
-	if (ody_rb_is_board(rb) && orb->fbo && (mode & GL_MAP_WRITE_BIT))
+	/* CPU writes into an FBO colour buffer, reads of a level the board never got: swrast storage */
+	if (ody_rb_is_board(rb) && orb->fbo &&
+	    ((mode & GL_MAP_WRITE_BIT) || (orb->rtt_image && !orb->board_valid)))
 		ody_rb_to_soft(ctx, orb);
 	if (!ody_rb_is_board(rb)) {
 		/* window buffers without a DRI2 buffer (yet) */
@@ -755,6 +757,22 @@ static uint32_t ody_pixel_format(GLenum format, GLenum type, unsigned *bpp)
 	}
 }
 
+/* 0x4b0 of a DrawPixels host layout: 16-bit, 32-bit and 10/10/10/2 components (gl-pix, T) */
+static uint32_t ody_pixfmt_of(uint32_t fmt)
+{
+	switch (fmt) {
+	case ODYSSEY_FMT_RGBA16:
+	case ODYSSEY_FMT_RGB16:
+	case ODYSSEY_FMT_RGBA32:
+	case ODYSSEY_FMT_RGB32:
+	case ODYSSEY_FMT_RGBA1010102:
+	case ODYSSEY_FMT_BGRA1010102:
+		return ODY_PIXFMT_16;
+	default:
+		return ODY_PIXFMT_8;
+	}
+}
+
 /* fragment state the pixel rectangle path takes from the board's words */
 static bool ody_pixel_rect_ok(struct gl_context *ctx)
 {
@@ -917,7 +935,7 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
 	ody_validate(ctx);
 	ody_emit_pixel_state(octx, ody_pixel_enables(octx->hw.enables), octx->hw.masks,
-			     ODY_PIX_DRAW, NULL, 0);
+			     ODY_PIX_DRAW, ody_pixfmt_of(fmt), NULL, 0);
 	ody_emit_pixel_end(octx, false);
 	ody_window_origin(octx, t, &ox, &oy);
 	ody_cmd_finish(octx);
@@ -963,7 +981,7 @@ static void ody_copy_state(struct ody_context *octx, uint32_t enables, uint32_t 
 		for (j = 0; j < 16; j++)
 			ody_out(octx, 0);
 	}
-	ody_emit_pixel_state(octx, enables, masks, ODY_PIX_COPY, sc, 0);
+	ody_emit_pixel_state(octx, enables, masks, ODY_PIX_COPY, ODY_PIXFMT_8, sc, 0);
 }
 
 /*
@@ -1401,7 +1419,8 @@ static void ody_rb_to_soft(struct gl_context *ctx, struct ody_renderbuffer *orb)
 	GLuint y;
 
 	if (orb->rtt_image) {
-		orb->board_dirty = true;
+		/* before a full clear the image, not the board copy, holds the level */
+		orb->board_dirty = orb->board_valid;
 		ody_rtt_readback(ctx, orb);
 		ody_rb_release_board(ctx, orb);
 		orb->fbo = false;
