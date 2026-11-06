@@ -134,11 +134,6 @@ impact_init_symbols(struct impact_screen *screen, int fd)
               set);
       return false;
    }
-   /* tile geometry checked on hq3.u and HQ4 captures only */
-   if (set == IMPACT_UCODE_REVB) {
-      fprintf(stderr, "impact: microcode set %u not checked, no 3D\n", set);
-      return false;
-   }
    screen->mc_words = malloc(sizeof(impact_mc_words));
    if (!screen->mc_words)
       return false;
