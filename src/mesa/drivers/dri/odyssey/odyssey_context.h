@@ -104,9 +104,13 @@ static inline struct ody_renderbuffer *ody_renderbuffer(struct gl_renderbuffer *
 #define ODY_GE_OV_POS1_NRM	2
 #define ODY_GE_OV_POS2		3
 #define ODY_GE_OV_SEPSPEC_TEX	4
+#define ODY_GE_OV_POS2_NRM	5
+#define ODY_GE_OV_POS1_LV	6
 #define ODY_GE_STUB_FA		1	/* stubs patched for texgen / clip planes */
 #define ODY_GE_STUB_5D4		2
 #define ODY_GE_STUB_6FF		3
+#define ODY_GE_STUB_64B		4
+#define ODY_GE_STUB_759		5
 
 /* material attribute state, written when it changes (ge reference 5.4, 7) */
 struct ody_mat {
