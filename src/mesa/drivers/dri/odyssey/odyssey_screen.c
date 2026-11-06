@@ -279,6 +279,8 @@ static const __DRIconfig **ody_init_screen(__DRIscreen *driScreen)
 		os->tex_mem = os->board_mem;
 	if (ody_getparam(os->fd, ODYSSEY_PARAM_MAX_SUBMIT_DW, &os->max_submit_dw))
 		os->max_submit_dw = 0;
+	if (ody_getparam(os->fd, ODYSSEY_PARAM_FC_CPU, &os->fc_cpu))
+		os->fc_cpu = ~0ull;
 	/* a kernel without the parameter: the traced default, Buzz A minor 1 */
 	{
 		uint64_t buzz = 0;

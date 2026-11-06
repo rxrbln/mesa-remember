@@ -55,6 +55,8 @@ static void ody_flush(struct gl_context *ctx, unsigned gallium_flush_flags)
 	if (fb && _mesa_is_winsys_fbo(fb) && fb != ctx->WinSysDrawBuffer)
 		ody_sync_framebuffer(octx, fb, true);
 	ody_cmd_flush(octx);
+	/* X and other clients act on the drawable after a flush */
+	ody_cmd_drain(octx);
 }
 
 static void ody_finish(struct gl_context *ctx)
@@ -62,6 +64,7 @@ static void ody_finish(struct gl_context *ctx)
 	struct ody_context *octx = ody_context(ctx);
 
 	ody_flush(ctx, 0);
+	ody_cmd_drain(octx);
 	ody_fence_wait(octx->screen->fd, octx->last_fence);
 }
 
@@ -468,6 +471,7 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	octx->tex_reduce = driQueryOptionb(&octx->optionCache, "odyssey_tex_reduce");
 	octx->trace_marks = env_var_as_boolean("ODYSSEY_TRACE_MARKS", false);
 	octx->stats = env_var_as_boolean("ODYSSEY_STATS", false);
+	octx->dump = env_var_as_boolean("ODYSSEY_DUMP", false);
 	octx->frontback_octbytes = driQueryOptionb(&octx->optionCache,
 						   "odyssey_frontback_octbytes");
 	octx->setprogram_vendor = driQueryOptionb(&octx->optionCache,

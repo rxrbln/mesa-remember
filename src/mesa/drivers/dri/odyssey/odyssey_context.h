@@ -18,6 +18,7 @@
 
 #include "util/list.h"
 #include "util/simple_mtx.h"
+#include "util/u_queue.h"
 #include "drm-uapi/odyssey_drm.h"
 #include "odyssey_bo.h"
 #include "odyssey_hw.h"
@@ -43,6 +44,7 @@ struct ody_screen {
 	__DRIscreen *dri;
 	int fd;
 	uint64_t board, board_mem, tex_mem, max_submit_dw;
+	uint64_t fc_cpu;		/* ODYSSEY_PARAM_FC_CPU, ~0: none */
 	uint32_t main_depth;		/* DRM_ODYSSEY_SCREEN depth: 32, 16, 8, 0 unknown */
 	/* ConfigFb extras: E3, E4 hold 24-bit accumulation (texture reference 5) */
 	uint32_t extra_code, extra_base[ODYSSEY_SCREEN_EXTRAS], extra_pitch16[ODYSSEY_SCREEN_EXTRAS];
@@ -255,6 +257,11 @@ struct ody_context {
 	unsigned max_dw;
 	bool first_submit;
 	uint64_t last_fence;
+	/* asynchronous submission: batches queued to a submit thread (odyssey_cmd.c) */
+	bool async;
+	struct util_queue submit_q;
+	struct ody_batch *batches;
+	unsigned next_batch;
 
 	struct ody_hw hw;		/* words last sent to the board */
 	/* GL state or the shadow changed since the last full validation */
@@ -278,6 +285,7 @@ struct ody_context {
 	/* ODYSSEY_STATS=1: command words per kind, printed when the context goes */
 	bool stats;
 	uint64_t st[ODY_ST_N];
+	bool dump;			/* ODYSSEY_DUMP: batches to stderr */
 	bool in_prim;
 	GLenum prim;			/* open hardware primitive */
 	GLenum render_prim;		/* tnl primitive being rendered */
@@ -390,6 +398,7 @@ void ody_cmd_fini(struct ody_context *octx);
 void ody_cmd_space(struct ody_context *octx, unsigned n);
 bool ody_cmd_fits(struct ody_context *octx, unsigned n);
 void ody_cmd_flush(struct ody_context *octx);
+void ody_cmd_drain(struct ody_context *octx);
 void ody_cmd_finish(struct ody_context *octx);
 void ody_cmd_use_bo(struct ody_context *octx, struct ody_bo *bo);
 void ody_cmd_select(struct ody_context *octx, uint32_t draw, uint32_t read, uint32_t buffers);

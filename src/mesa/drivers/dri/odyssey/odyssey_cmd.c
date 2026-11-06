@@ -22,11 +22,30 @@
 #include "main/macros.h"
 #include "swrast/swrast.h"
 #include "drm-uapi/odyssey_drm.h"
+#include "util/debug.h"
+#include "util/u_thread.h"
 
 #include "odyssey_context.h"
 
 #define ODY_CMD_INITIAL		8192
 #define ODY_CMD_DEFAULT_MAX	65536
+/* asynchronous batches: small enough that building and writing overlap */
+#define ODY_CMD_ASYNC_MAX	16384
+#define ODY_CMD_BATCHES		3
+
+/* a queued batch: the arrays it was built in and the submit arguments */
+struct ody_batch {
+	struct util_queue_fence fence;
+	int fd;
+	uint64_t fc_cpu;
+	bool queued;
+	int err;
+	struct drm_odyssey_submit sub;
+	uint32_t *cmd, *rst, *bos;
+	unsigned cmd_size, rst_size, bos_size, nbos;
+	struct ody_bo **bo_refs;
+	unsigned bo_refs_size;
+};
 /* words a primitive may run past the batch limit (one vertex and End) */
 #define ODY_CMD_PRIM_SLACK	64
 
@@ -47,8 +66,26 @@ static bool ody_grow(uint32_t **buf, unsigned *size, unsigned need)
 
 bool ody_cmd_init(struct ody_context *octx)
 {
+	unsigned i;
+
 	octx->max_dw = (octx->screen->max_submit_dw ? octx->screen->max_submit_dw
 						    : ODY_CMD_DEFAULT_MAX) - ODY_CMD_PRIM_SLACK;
+	/* the GL thread builds the next batch while the submit thread writes one */
+	octx->async = !env_var_as_boolean("ODYSSEY_SYNC", false);
+	if (octx->async) {
+		octx->batches = calloc(ODY_CMD_BATCHES, sizeof(*octx->batches));
+		if (!octx->batches ||
+		    !util_queue_init(&octx->submit_q, "odysub", ODY_CMD_BATCHES, 1, 0, NULL)) {
+			free(octx->batches);
+			octx->batches = NULL;
+			octx->async = false;
+		}
+	}
+	if (octx->async) {
+		for (i = 0; i < ODY_CMD_BATCHES; i++)
+			util_queue_fence_init(&octx->batches[i].fence);
+		octx->max_dw = MIN2(octx->max_dw, ODY_CMD_ASYNC_MAX - ODY_CMD_PRIM_SLACK);
+	}
 	octx->first_submit = true;
 	octx->edgeflag = -1;
 	octx->edge_override = -1;
@@ -73,8 +110,28 @@ static void ody_cmd_drop_bos(struct ody_context *octx)
 	octx->nbos = 0;
 }
 
+static void ody_batch_retire(struct ody_context *octx, struct ody_batch *b);
+
 void ody_cmd_fini(struct ody_context *octx)
 {
+	unsigned i;
+
+	if (octx->async) {
+		ody_cmd_drain(octx);
+		util_queue_destroy(&octx->submit_q);
+		for (i = 0; i < ODY_CMD_BATCHES; i++) {
+			struct ody_batch *b = &octx->batches[i];
+
+			util_queue_fence_destroy(&b->fence);
+			free(b->bo_refs);
+			free(b->cmd);
+			free(b->rst);
+			free(b->bos);
+		}
+		free(octx->batches);
+		octx->batches = NULL;
+		octx->async = false;
+	}
 	ody_cmd_drop_bos(octx);
 	free(octx->bo_refs);
 	octx->bo_refs = NULL;
@@ -178,6 +235,98 @@ void ody_rst_out(struct ody_context *octx, const uint32_t *w, unsigned n)
 	octx->rst_count += n;
 }
 
+/* the submit thread: one batch */
+static void ody_batch_exec(void *job, void *gdata, int thread_index)
+{
+	struct ody_batch *b = job;
+
+	static __thread bool pinned;
+
+	(void)gdata;
+	(void)thread_index;
+	/* on the flow control CPU the kernel writes the stream without a hand-off */
+	if (!pinned && b->fc_cpu < UTIL_MAX_CPUS) {
+		uint32_t mask[UTIL_MAX_CPUS / 32] = { 0 };
+
+		mask[b->fc_cpu / 32] = 1u << (b->fc_cpu % 32);
+		util_set_current_thread_affinity(mask, NULL, UTIL_MAX_CPUS);
+		pinned = true;
+	}
+	b->err = drmIoctl(b->fd, DRM_IOCTL_ODYSSEY_SUBMIT, &b->sub) ? errno : 0;
+}
+
+static void ody_submit_result(struct ody_context *octx, int err, unsigned ndw, uint64_t fence)
+{
+	if (err) {
+		fprintf(stderr, "odyssey: submit of %u words failed: %s\n", ndw, strerror(err));
+		/* the board state is unknown: everything again, from the restore stream */
+		octx->hw_valid = false;
+		octx->first_submit = true;
+	} else {
+		octx->last_fence = fence;
+	}
+}
+
+/* a submitted batch: its result, and its object references dropped (GL thread) */
+static void ody_batch_retire(struct ody_context *octx, struct ody_batch *b)
+{
+	unsigned i;
+
+	if (!b->queued)
+		return;
+	util_queue_fence_wait(&b->fence);
+	ody_submit_result(octx, b->err, b->sub.ndw, b->sub.fence);
+	for (i = 0; i < b->nbos; i++)
+		ody_bo_reference(&b->bo_refs[i], NULL);
+	b->nbos = 0;
+	b->queued = false;
+}
+
+/* every queued batch in the kernel: before waits, transfers and other clients' work */
+void ody_cmd_drain(struct ody_context *octx)
+{
+	unsigned i;
+
+	if (!octx->async)
+		return;
+	for (i = 0; i < ODY_CMD_BATCHES; i++)
+		ody_batch_retire(octx, &octx->batches[(octx->next_batch + i) % ODY_CMD_BATCHES]);
+}
+
+#define ODY_SWAP(a, b) do { __typeof__(a) t_ = (a); (a) = (b); (b) = t_; } while (0)
+
+/* the current arrays go to the next free batch, the GL thread continues in its old ones */
+static void ody_cmd_queue(struct ody_context *octx, const struct drm_odyssey_submit *sub)
+{
+	struct ody_batch *b = &octx->batches[octx->next_batch];
+
+	ody_batch_retire(octx, b);
+	ODY_SWAP(octx->cmd, b->cmd);
+	ODY_SWAP(octx->cmd_size, b->cmd_size);
+	ODY_SWAP(octx->rst, b->rst);
+	ODY_SWAP(octx->rst_size, b->rst_size);
+	ODY_SWAP(octx->bos, b->bos);
+	ODY_SWAP(octx->bos_size, b->bos_size);
+	ODY_SWAP(octx->bo_refs, b->bo_refs);
+	ODY_SWAP(octx->bo_refs_size, b->bo_refs_size);
+	b->nbos = octx->nbos;
+	octx->nbos = 0;
+	b->sub = *sub;
+	b->fd = octx->screen->fd;
+	b->fc_cpu = octx->screen->fc_cpu;
+	b->err = 0;
+	b->queued = true;
+	util_queue_add_job(&octx->submit_q, b, &b->fence, ody_batch_exec, NULL, 0);
+	octx->next_batch = (octx->next_batch + 1) % ODY_CMD_BATCHES;
+	/* the arrays of a never used batch: room as at init */
+	if ((!octx->cmd || !octx->rst || !octx->bos) &&
+	    !(ody_grow(&octx->cmd, &octx->cmd_size, MIN2(ODY_CMD_INITIAL, octx->max_dw)) &&
+	      ody_grow(&octx->rst, &octx->rst_size, 1024) && ody_grow(&octx->bos, &octx->bos_size, 16))) {
+		fprintf(stderr, "odyssey: out of memory for a command batch\n");
+		abort();
+	}
+}
+
 void ody_cmd_flush(struct ody_context *octx)
 {
 	struct drm_odyssey_submit sub = { 0 };
@@ -196,21 +345,30 @@ void ody_cmd_flush(struct ody_context *octx)
 	sub.draw_window = octx->batch_draw;
 	sub.read_window = octx->batch_read;
 	sub.buffers = octx->batch_buffers;
-	if (drmIoctl(octx->screen->fd, DRM_IOCTL_ODYSSEY_SUBMIT, &sub)) {
-		fprintf(stderr, "odyssey: submit of %u words failed: %s\n", octx->cmd_count,
-			strerror(errno));
-		/* the board state is unknown: everything again, from the restore stream */
-		octx->hw_valid = false;
-		octx->first_submit = true;
-	} else {
-		octx->last_fence = sub.fence;
-		octx->first_submit = false;
+	if (unlikely(octx->dump)) {
+		unsigned i;
+
+		fprintf(stderr, "odyssey batch %u words, restore %u, draw %u buffers %x\n",
+			octx->cmd_count, octx->rst_count, octx->batch_draw, octx->batch_buffers);
+		for (i = 0; i < octx->cmd_count; i++)
+			fprintf(stderr, "%08x%c", octx->cmd[i], i % 8 == 7 ? '\n' : ' ');
+		fprintf(stderr, "\n");
 	}
 	octx->st[ODY_ST_WORDS] += octx->cmd_count;
 	octx->st[ODY_ST_SUBMITS]++;
+	if (octx->async) {
+		/* a failure shows when the batch retires: the next one restores then */
+		octx->first_submit = false;
+		ody_cmd_queue(octx, &sub);
+	} else {
+		const int err = drmIoctl(octx->screen->fd, DRM_IOCTL_ODYSSEY_SUBMIT, &sub) ? errno : 0;
+
+		octx->first_submit = false;
+		ody_submit_result(octx, err, octx->cmd_count, sub.fence);
+		ody_cmd_drop_bos(octx);
+	}
 	octx->cmd_count = 0;
 	octx->vtx_cur = 0;
-	ody_cmd_drop_bos(octx);
 	octx->clip_clobbered = false;
 	/* a context restore between batches sets the edge flag of its stream */
 	octx->edgeflag = -1;
@@ -230,6 +388,7 @@ void ody_mark_emit(struct ody_context *octx, const char *fmt, ...)
 
 	ody_prim_end(octx);
 	ody_cmd_flush(octx);
+	ody_cmd_drain(octx);
 	va_start(ap, fmt);
 	n = vsnprintf((char *)words, sizeof(words), fmt, ap);
 	va_end(ap);
@@ -246,6 +405,7 @@ void ody_mark_emit(struct ody_context *octx, const char *fmt, ...)
 void ody_cmd_finish(struct ody_context *octx)
 {
 	ody_cmd_flush(octx);
+	ody_cmd_drain(octx);
 	ody_fence_wait(octx->screen->fd, octx->last_fence);
 }
 
