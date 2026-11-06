@@ -255,12 +255,14 @@ emit_lut_table(struct impact_cmdbuf *cb, uint32_t base, uint32_t off,
 }
 
 /* The stage parameters of one GE line format: wpl words, rows_per source
- * rows per line (negative for flipped Y), lbytes host bytes per line
+ * rows per line (negative for flipped Y), lbytes host bytes per line; LUT
+ * tables and table words only with the first column chunk [T:
+ * px-map-rgba-all-draw128]
  */
 static void
 emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
                 const struct impact_pix_draw *d, unsigned wpl, int rows_per,
-                unsigned lbytes, bool idle)
+                unsigned lbytes, bool idle, bool tables)
 {
    const struct impact_pix_type *t = &pix_types[d->type];
    const uint32_t pw = hq->pp_word;
@@ -299,9 +301,12 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
          for (i = 0; i < 12; i++)
             memcpy(&v[5 + i], &d->lut_scale[i % 4], 4);
          emit_block(cb, false, hq->pp_map_clamp, v, 17, IMP_PPZ_I2F, idle);
-         emit_lut_table(cb, d->lut_base, 0, d->lut_n[0], d->lut_tab[0]);
-         emit_lut_table(cb, d->lut_base, 0x100, d->lut_n[1], d->lut_tab[1]);
-         emit_block(cb, false, hq->pp_lut, lut, 14, IMP_PPZ_I2F, idle);
+         if (tables) {
+            emit_lut_table(cb, d->lut_base, 0, d->lut_n[0], d->lut_tab[0]);
+            emit_lut_table(cb, d->lut_base, 0x100, d->lut_n[1], d->lut_tab[1]);
+         }
+         emit_block(cb, false, hq->pp_lut, lut, tables ? 14 : 5, IMP_PPZ_I2F,
+                    idle);
          emit_block(cb, false, hq->pp_i2f2, i2f16, 6, IMP_PPZ_I2F, idle);
       }
       emit_block(cb, true, hq->pp_cmat, cmat, 5, IMP_PPZ_CMAT, idle);
@@ -609,7 +614,8 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
          const unsigned start = cb->used;
 
          emit_pix_stages(cb, hq, d, wpl, d->zy < 0 ? -(int) rows_per : (int) rows_per,
-                         wpl != gewords ? 4 * wpl : gebytes, ge2 && !split);
+                         wpl != gewords ? 4 * wpl : gebytes, ge2 && !split,
+                         cx == 0);
          impact_pp_end(cb, IMPACT_PP_STAGES, start);
       }
       impact_gemem(cb, true, hq->pp_host_zoom, r191, 2, NULL, 0);
