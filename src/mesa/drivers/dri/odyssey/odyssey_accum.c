@@ -622,14 +622,17 @@ static bool ody_acc_setup(struct gl_context *ctx, struct ody_acc *a)
 	a->w = fb->Width;
 	a->h = fb->Height;
 	/* scratch objects of the window size, again after a resize (initScratchBufAccum) */
-	if (!front->accum_sa || front->accum_w != fb->Width || front->accum_h != fb->Height) {
+	/* a refused allocation (board memory full after eviction): host accumulation, retried */
+	if (!front->accum_sa || !front->accum_sb || front->accum_w != fb->Width ||
+	    front->accum_h != fb->Height) {
 		ody_cmd_flush(octx);
 		ody_bo_reference(&front->accum_sa, NULL);
 		ody_bo_reference(&front->accum_sb, NULL);
-		front->accum_sa = ody_bo_create_board(os->fd, ODYSSEY_GEM_TYPE_COLOR, fb->Width,
-						      fb->Height, 8);
-		front->accum_sb = ody_bo_create_board(os->fd, ODYSSEY_GEM_TYPE_COLOR, fb->Width,
-						      fb->Height, 8);
+		front->accum_sa = ody_board_alloc(octx, ODYSSEY_GEM_TYPE_COLOR, fb->Width,
+						  fb->Height, 8, 0);
+		front->accum_sb = front->accum_sa ?
+				  ody_board_alloc(octx, ODYSSEY_GEM_TYPE_COLOR, fb->Width,
+						  fb->Height, 8, 0) : NULL;
 		front->accum_w = fb->Width;
 		front->accum_h = fb->Height;
 	}

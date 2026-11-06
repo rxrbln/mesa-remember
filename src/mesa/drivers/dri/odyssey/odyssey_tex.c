@@ -31,6 +31,7 @@
 #include "main/texcompress.h"
 #include "main/format_unpack.h"
 #include "drivers/common/meta.h"
+#include "util/u_atomic.h"
 #include "util/u_memory.h"
 #include "swrast/swrast.h"
 #include "swrast/s_context.h"
@@ -86,6 +87,8 @@ struct ody_tex_obj {
 	unsigned base_level, shift;		/* GL level of board level 0, downscale */
 	uint32_t dirty;				/* board levels to load, bit per level */
 	uint32_t stale;				/* GL levels whose host image the board holds newer */
+	struct list_head lru;			/* screen eviction order, while on the board */
+	bool on_lru;
 };
 
 /* texels handed to the PIO upload */
@@ -134,8 +137,11 @@ static int ody_storage_of(const struct gl_texture_image *img)
 
 static const uint32_t ody_texsetup_off[7] = { 0x08000000, 0, 0, 0, 0x82, 0, 0 };
 
+static void ody_tex_lru_remove(struct ody_context *octx, struct ody_tex_obj *t);
+
 static void ody_tex_release(struct ody_context *octx, struct ody_tex_obj *t)
 {
+	ody_tex_lru_remove(octx, t);
 	/* the current batch names the object by handle */
 	if (t->bo)
 		ody_cmd_flush(octx);
@@ -805,6 +811,107 @@ static void ody_tex_reduce(struct ody_context *octx, struct ody_tex_obj *t, int 
 }
 
 /* (re)allocate the texture object for this layout */
+/* board bytes of a level chain as ody_tex_layout places it */
+static uint64_t ody_tex_bytes(int storage, unsigned w, unsigned h, unsigned d, unsigned nlevels)
+{
+	const unsigned cpp = ody_storages[storage].cpp;
+	uint64_t units = 0;
+	unsigned i;
+
+	for (i = 0; i < nlevels; i++)
+		units += ody_level_units(MAX2(w >> i, 1), MAX2(h >> i, 1), i ? 1 : d, cpp);
+	return units * 16;
+}
+
+/* the texture was used: last in the eviction order */
+static void ody_tex_touch(struct ody_context *octx, struct ody_tex_obj *t)
+{
+	struct ody_screen *os = octx->screen;
+
+	simple_mtx_lock(&os->lru_lock);
+	if (t->on_lru)
+		list_del(&t->lru);
+	list_addtail(&t->lru, &os->lru);
+	t->on_lru = true;
+	simple_mtx_unlock(&os->lru_lock);
+}
+
+static void ody_tex_lru_remove(struct ody_context *octx, struct ody_tex_obj *t)
+{
+	struct ody_screen *os = octx->screen;
+
+	simple_mtx_lock(&os->lru_lock);
+	if (t->on_lru)
+		list_del(&t->lru);
+	t->on_lru = false;
+	simple_mtx_unlock(&os->lru_lock);
+}
+
+/*
+ * Free the board copy of the least recently used texture no pending
+ * batch names (the own batch is submitted first; a batch's references
+ * keep its objects): the host image is the master again (stale levels
+ * read back first) and the texture reloads at its next use.
+ */
+static bool ody_tex_evict_one(struct ody_context *octx)
+{
+	struct ody_screen *os = octx->screen;
+	struct ody_tex_obj *t, *victim = NULL;
+
+	ody_prim_end(octx);
+	ody_cmd_flush(octx);
+	simple_mtx_lock(&os->lru_lock);
+	LIST_FOR_EACH_ENTRY(t, &os->lru, lru) {
+		if (t->bo && t->bo->refcount == 1) {
+			victim = t;
+			break;
+		}
+	}
+	if (victim) {
+		list_del(&victim->lru);
+		victim->on_lru = false;
+	}
+	simple_mtx_unlock(&os->lru_lock);
+	if (!victim)
+		return false;
+	ody_mark(octx, "evict texture %u, %llu bytes", victim->base.Name,
+		 (unsigned long long)victim->bo->size);
+	ody_tex_refresh_all(&octx->ctx, victim);
+	ody_tex_release(octx, victim);
+	return true;
+}
+
+/*
+ * A BOARD object from the pool of ODYSSEY_PARAM_TEX_MEM bytes: textures
+ * are evicted while our objects would exceed it, and again after each
+ * refused allocation (other clients share the pool); NULL when nothing
+ * is left to evict, the caller falls back then.
+ */
+struct ody_bo *ody_board_alloc(struct ody_context *octx, uint32_t type, uint32_t w, uint32_t h,
+			       uint32_t cpp, uint64_t size)
+{
+	struct ody_screen *os = octx->screen;
+	const uint64_t need = size ? size : (uint64_t)MAX2(2u, (w + 15) / 16) * ((h + 15) / 16) *
+					    256 * cpp;
+	struct ody_bo *bo;
+
+	if (os->tex_mem && need > os->tex_mem)
+		return NULL;
+	while (os->tex_mem && p_atomic_read(&os->board_used) + need > os->tex_mem &&
+	       ody_tex_evict_one(octx))
+		;
+	for (;;) {
+		bo = ody_bo_create_texture(os->fd, type, w, h, cpp, size);
+		if (bo) {
+			bo->pool_used = &os->board_used;
+			p_atomic_add(&os->board_used, bo->size);
+			return bo;
+		}
+		if (!ody_tex_evict_one(octx))
+			return NULL;
+	}
+}
+
 static bool ody_tex_layout(struct ody_context *octx, struct ody_tex_obj *t, int storage,
 			   unsigned w, unsigned h, unsigned d, unsigned nlevels, unsigned nreduced)
 {
@@ -821,8 +928,7 @@ static bool ody_tex_layout(struct ody_context *octx, struct ody_tex_obj *t, int 
 		t->off[i] = units;
 		units += ody_level_units(MAX2(w >> i, 1), MAX2(h >> i, 1), i ? 1 : d, cpp);
 	}
-	t->bo = ody_bo_create_texture(octx->screen->fd, ODYSSEY_GEM_TYPE_TEXTURE, w, h, cpp,
-				      (uint64_t)units * 16);
+	t->bo = ody_board_alloc(octx, ODYSSEY_GEM_TYPE_TEXTURE, w, h, cpp, (uint64_t)units * 16);
 	if (!t->bo)
 		return false;
 	t->storage = storage;
@@ -1208,23 +1314,33 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 		while ((base->Width >> shift) > ODY_TEX_DOWNSCALE_MAX ||
 		       (base->Height >> shift) > ODY_TEX_DOWNSCALE_MAX)
 			shift++;
-	w = MAX2(base->Width >> shift, 1);
-	h = MAX2(base->Height >> shift, 1);
-	d = is3d ? base->Depth : 1;
-	maxw = MAX2(w, h);
-	if (mipmap) {
-		if (!tObj->_MipmapComplete && !shift)
+	for (;;) {
+		w = MAX2(base->Width >> shift, 1);
+		h = MAX2(base->Height >> shift, 1);
+		d = is3d ? base->Depth : 1;
+		maxw = MAX2(w, h);
+		nreduced = 0;
+		if (mipmap) {
+			if (!tObj->_MipmapComplete && !shift)
+				return false;
+			nlevels = 1;
+			while (nlevels < ODY_TEX_MAX_LEVELS && (maxw >> nlevels) &&
+			       (shift || b + nlevels <= (unsigned)tObj->_MaxLevel))
+				nlevels++;
+		} else {
+			/* reduced levels until both sizes are at most 2^cutoff (1.3) */
+			while (!is3d && ((w >> nreduced) > (1u << ODY_TEX_REDUCE_CUTOFF) ||
+					 (h >> nreduced) > (1u << ODY_TEX_REDUCE_CUTOFF)))
+				nreduced++;
+			nlevels = 1 + nreduced;
+		}
+		/* larger than the whole board pool: the opt-in downscale, else swrast */
+		if (!octx->screen->tex_mem ||
+		    ody_tex_bytes(storage, w, h, d, nlevels) <= octx->screen->tex_mem)
+			break;
+		if (!octx->tex_downscale || is3d || maxw == 1)
 			return false;
-		nlevels = 1;
-		while (nlevels < ODY_TEX_MAX_LEVELS && (maxw >> nlevels) &&
-		       (shift || b + nlevels <= (unsigned)tObj->_MaxLevel))
-			nlevels++;
-	} else {
-		/* reduced levels until both sizes are at most 2^cutoff (1.3) */
-		while (!is3d && ((w >> nreduced) > (1u << ODY_TEX_REDUCE_CUTOFF) ||
-				 (h >> nreduced) > (1u << ODY_TEX_REDUCE_CUTOFF)))
-			nreduced++;
-		nlevels = 1 + nreduced;
+		shift++;
 	}
 
 	switch (fu->EnvMode) {
@@ -1289,6 +1405,7 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 		t->dirty = 0;
 	}
 	ody_cmd_use_bo(octx, t->bo);
+	ody_tex_touch(octx, t);
 
 	hw->textured = true;
 	hw->texenv[0] = env;

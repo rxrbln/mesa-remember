@@ -16,6 +16,8 @@
 #include "util/driconf.h"
 #include "util/u_endian.h"
 
+#include "util/list.h"
+#include "util/simple_mtx.h"
 #include "drm-uapi/odyssey_drm.h"
 #include "odyssey_bo.h"
 #include "odyssey_hw.h"
@@ -46,6 +48,10 @@ struct ody_screen {
 	uint32_t extra_code, extra_base[ODYSSEY_SCREEN_EXTRAS], extra_pitch16[ODYSSEY_SCREEN_EXTRAS];
 	bool ucode;
 	bool stereo;			/* DRM_ODYSSEY_SCREEN: stereo video format at screen creation */
+	/* board memory: bytes of our BOARD objects against tex_mem, textures in LRU order */
+	uint64_t board_used;
+	simple_mtx_t lru_lock;
+	struct list_head lru;
 	driOptionCache optionCache;
 };
 
@@ -208,6 +214,8 @@ struct ody_context {
 	unsigned rst_count, rst_size;
 	uint32_t *bos;
 	unsigned nbos, bos_size;
+	struct ody_bo **bo_refs;	/* the batch's objects, held until it is submitted */
+	unsigned bo_refs_size;
 	unsigned max_dw;
 	bool first_submit;
 	uint64_t last_fence;
@@ -368,6 +376,8 @@ extern const struct tnl_pipeline_stage *ody_pipeline[];
 void ody_init_texture_funcs(struct dd_function_table *functions);
 bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw);
 void ody_tex_use_bos(struct ody_context *octx);
+struct ody_bo *ody_board_alloc(struct ody_context *octx, uint32_t type, uint32_t w, uint32_t h,
+			       uint32_t cpp, uint64_t size);
 void ody_tex_image_changed(struct gl_context *ctx, struct gl_texture_image *img);
 
 /* odyssey_pixel.c */

@@ -1204,8 +1204,8 @@ static bool ody_rb_alloc_board(struct gl_context *ctx, struct ody_renderbuffer *
 
 	if (!width || !height || !octx->screen->ucode)
 		return false;
-	orb->bo = ody_bo_create_board(octx->screen->fd, ODYSSEY_GEM_TYPE_COLOR, width, height,
-				      ODY_RT_CPP);
+	/* board memory full after eviction: swrast storage (caller) */
+	orb->bo = ody_board_alloc(octx, ODYSSEY_GEM_TYPE_COLOR, width, height, ODY_RT_CPP, 0);
 	if (!orb->bo)
 		return false;
 	orb->cpp = ODY_RT_CPP;

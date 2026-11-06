@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <xf86drm.h>
 
+#include "util/u_atomic.h"
 #include "drm-uapi/odyssey_drm.h"
 #include "odyssey_bo.h"
 
@@ -55,12 +56,6 @@ struct ody_bo *ody_bo_create_system(int fd, uint64_t size)
 	if (drmIoctl(fd, DRM_IOCTL_ODYSSEY_GEM_CREATE, &gc))
 		return NULL;
 	return ody_bo_wrap(fd, gc.handle, 0);
-}
-
-struct ody_bo *ody_bo_create_board(int fd, uint32_t type, uint32_t width, uint32_t height,
-				   uint32_t cpp)
-{
-	return ody_bo_create_texture(fd, type, width, height, cpp, 0);
 }
 
 /* size: TEXTURE objects holding all levels (0: derived from level 0) */
@@ -118,7 +113,10 @@ static void ody_bo_destroy(struct ody_bo *bo)
 
 	if (bo->map)
 		munmap(bo->map, bo->size);
+	/* the kernel frees the board range after the board's last use */
 	drmIoctl(bo->fd, DRM_IOCTL_GEM_CLOSE, &cl);
+	if (bo->pool_used)
+		p_atomic_add(bo->pool_used, -(int64_t)bo->size);
 	free(bo);
 }
 

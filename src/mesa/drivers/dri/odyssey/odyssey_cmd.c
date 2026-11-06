@@ -63,8 +63,22 @@ bool ody_cmd_init(struct ody_context *octx)
 	       ody_grow(&octx->bos, &octx->bos_size, 16);
 }
 
+/* the batch's references: the objects outlive it although their owners drop them */
+static void ody_cmd_drop_bos(struct ody_context *octx)
+{
+	unsigned i;
+
+	for (i = 0; i < octx->nbos; i++)
+		ody_bo_reference(&octx->bo_refs[i], NULL);
+	octx->nbos = 0;
+}
+
 void ody_cmd_fini(struct ody_context *octx)
 {
+	ody_cmd_drop_bos(octx);
+	free(octx->bo_refs);
+	octx->bo_refs = NULL;
+	octx->bo_refs_size = 0;
 	free(octx->cmd);
 	free(octx->rst);
 	free(octx->bos);
@@ -84,14 +98,25 @@ void ody_cmd_use_bo(struct ody_context *octx, struct ody_bo *bo)
 	if (octx->nbos == octx->bos_size &&
 	    !ody_grow(&octx->bos, &octx->bos_size, octx->nbos + 1))
 		return;
+	if (octx->nbos == octx->bo_refs_size) {
+		const unsigned n = MAX2(16, 2 * octx->bo_refs_size);
+		struct ody_bo **p = realloc(octx->bo_refs, n * sizeof(*p));
+
+		if (!p)
+			return;
+		octx->bo_refs = p;
+		octx->bo_refs_size = n;
+	}
+	octx->bo_refs[octx->nbos] = NULL;
+	ody_bo_reference(&octx->bo_refs[octx->nbos], bo);
 	octx->bos[octx->nbos++] = bo->handle;
 }
 
 /* first word of a batch: the restore stream is the state the board has now */
 static void ody_batch_begin(struct ody_context *octx)
 {
+	/* objects named before the first word (copies into textures) stay listed */
 	octx->rst_count = 0;
-	octx->nbos = 0;
 	ody_serialize_restore(octx);
 	if (octx->target)
 		ody_cmd_use_bo(octx, octx->target->bo);
@@ -182,7 +207,7 @@ void ody_cmd_flush(struct ody_context *octx)
 		octx->first_submit = false;
 	}
 	octx->cmd_count = 0;
-	octx->nbos = 0;
+	ody_cmd_drop_bos(octx);
 	octx->clip_clobbered = false;
 	/* a context restore between batches sets the edge flag of its stream */
 	octx->edgeflag = -1;

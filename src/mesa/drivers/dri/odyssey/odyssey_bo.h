@@ -21,11 +21,10 @@ struct ody_bo {
 	uint64_t last_fence;	/* last submission that used it */
 	void *map;
 	int refcount;
+	uint64_t *pool_used;	/* board bytes accounted to this client, released with it */
 };
 
 struct ody_bo *ody_bo_create_system(int fd, uint64_t size);
-struct ody_bo *ody_bo_create_board(int fd, uint32_t type, uint32_t width, uint32_t height,
-				   uint32_t cpp);
 struct ody_bo *ody_bo_create_texture(int fd, uint32_t type, uint32_t width, uint32_t height,
 				     uint32_t cpp, uint64_t size);
 struct ody_bo *ody_bo_open_name(int fd, uint32_t name);

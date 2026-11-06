@@ -232,9 +232,12 @@ static const __DRIconfig **ody_init_screen(__DRIscreen *driScreen)
 		return NULL;
 	os->dri = driScreen;
 	os->fd = driScreen->fd;
+	simple_mtx_init(&os->lru_lock, mtx_plain);
+	list_inithead(&os->lru);
 	if (ody_getparam(os->fd, ODYSSEY_PARAM_BOARD, &os->board) ||
 	    ody_getparam(os->fd, ODYSSEY_PARAM_BOARD_MEM, &os->board_mem)) {
 		fprintf(stderr, "odyssey: kernel driver without parameters\n");
+		simple_mtx_destroy(&os->lru_lock);
 		free(os);
 		return NULL;
 	}
@@ -277,6 +280,7 @@ static void ody_destroy_screen(__DRIscreen *driScreen)
 
 	if (!os)
 		return;
+	simple_mtx_destroy(&os->lru_lock);
 	driDestroyOptionInfo(&os->optionCache);
 	free(os);
 	driScreen->driverPrivate = NULL;
