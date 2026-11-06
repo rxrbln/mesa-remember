@@ -49,6 +49,7 @@
 #include "util/driconf.h"
 
 #include "impact_context.h"
+#include "impact_mc.h"
 #include "utils.h"
 
 #include "GL/internal/dri_interface.h"
@@ -102,6 +103,50 @@ impact_getparam(int fd, uint32_t param, uint64_t *value)
       return -errno;
    *value = gp.value;
    return 0;
+}
+
+/* The .u symbol table of the loaded microcode and what is taken from it.
+ * Without traced stage-block words the pixel path is unusable, and with it
+ * texture uploads and the write-back of mapped renderbuffers: no 3D.
+ */
+static bool
+impact_init_symbols(struct impact_screen *screen, int fd)
+{
+   uint32_t sym[IMPACT_GE_SYMBOLS];
+   uint64_t v = 0;
+   unsigned set, n;
+
+   if (impact_getparam(fd, IMPACT_PARAM_GE_UCODE_SET, &v) ||
+       v == IMPACT_UCODE_NONE) {
+      fprintf(stderr, "impact: kernel reports no microcode set\n");
+      return false;
+   }
+   set = v;
+   for (n = 0; n < IMPACT_GE_SYMBOLS; n++) {
+      if (impact_getparam(fd, IMPACT_PARAM_GE_SYMBOL(n), &v)) {
+         fprintf(stderr, "impact: GE symbol %u not readable\n", n);
+         return false;
+      }
+      sym[n] = v;
+   }
+   if (!impact_hq_resolve(&screen->hq, sym, set)) {
+      fprintf(stderr, "impact: symbol table of microcode set %u incomplete\n",
+              set);
+      return false;
+   }
+   if (!screen->hq.pp) {
+      fprintf(stderr, "impact: pixel-path words of microcode set %u not "
+              "traced, no 3D\n", set);
+      return false;
+   }
+   screen->mc_words = malloc(sizeof(impact_mc_words));
+   if (!screen->mc_words)
+      return false;
+   impact_mc_relocate(screen->mc_words, sym);
+   screen->mc_len = ARRAY_SIZE(impact_mc_words);
+   screen->mc_viewport = IMPACT_MC_VIEWPORT;
+   screen->mc_scissor = IMPACT_MC_SCISSOR;
+   return true;
 }
 
 /* 24-bit TrueColor, single and double buffered, without and with the
@@ -235,6 +280,7 @@ impactDestroyScreen(__DRIscreen *sPriv)
       return;
 
    free(screen->tram.resident);
+   free(screen->mc_words);
    impact_bo_manager_fini(&screen->bom);
    driDestroyOptionInfo(&screen->optionCache);
    free(screen);
@@ -268,6 +314,8 @@ impactInitScreen(__DRIscreen *sPriv)
       goto fail;
    }
    screen->ge_ucode = true;
+   if (!impact_init_symbols(screen, sPriv->fd))
+      goto fail;
 
    if (impact_getparam(sPriv->fd, IMPACT_PARAM_NUM_GE, &v) == 0)
       screen->num_ge = v;
@@ -300,6 +348,7 @@ impactInitScreen(__DRIscreen *sPriv)
    return impact_fill_in_modes();
 
 fail:
+   free(screen->mc_words);
    free(screen);
    sPriv->driverPrivate = NULL;
    return NULL;

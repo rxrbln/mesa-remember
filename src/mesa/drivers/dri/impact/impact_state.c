@@ -469,7 +469,9 @@ emit_matrix(struct impact_context *imp)
                hw ? ctx->ModelviewMatrixStack.Top : NULL);
 }
 
-/* DrawBuffer / ReadBuffer: 0xed08 0xc15/0xc16 enum + 0x490c / 0x440c [T] */
+/* DrawBuffer / ReadBuffer: 0xed08 {draw_sel / read_sel, enum} + 0x490c /
+ * 0x440c [T]
+ */
 static void
 emit_buffers(struct impact_context *imp)
 {
@@ -504,7 +506,7 @@ emit_buffers(struct impact_context *imp)
       dw[0] = 0; dw[1] = 0; dw[2] = 0;
       break;
    }
-   sel[0] = 0xc15;
+   sel[0] = imp->hq->draw_sel;
    sel[1] = draw;
    impact_opv(cb, IMP_OP_BUFFER_SEL, 2, sel);
    impact_opv(cb, IMP_OP_DRAW_BUFFER, 3, dw);
@@ -512,7 +514,7 @@ emit_buffers(struct impact_context *imp)
    rw[0] = read == GL_FRONT ? 0 : 2;
    rw[1] = read == GL_FRONT ? 2 : 0;
    rw[2] = read;
-   sel[0] = 0xc16;
+   sel[0] = imp->hq->read_sel;
    sel[1] = read;
    impact_opv(cb, IMP_OP_BUFFER_SEL, 2, sel);
    impact_opv(cb, IMP_OP_READ_BUFFER, 3, rw);

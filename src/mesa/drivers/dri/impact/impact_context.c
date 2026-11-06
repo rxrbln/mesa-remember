@@ -52,7 +52,6 @@
 #include "util/driconf.h"
 
 #include "impact_context.h"
-#include "impact_mc.h"
 
 void
 impact_flush_cmds(struct impact_context *imp)
@@ -251,15 +250,16 @@ void
 impact_emit_initial_state(struct impact_context *imp, unsigned width,
                           unsigned height)
 {
-   uint32_t *p = impact_cmd_space(&imp->cmd, ARRAY_SIZE(impact_mc_words));
+   const struct impact_screen *screen = imp->screen;
+   uint32_t *p = impact_cmd_space(&imp->cmd, screen->mc_len);
 
    width = MAX2(width, 1);
    height = MAX2(height, 1);
-   memcpy(p, impact_mc_words, sizeof(impact_mc_words));
-   p[IMPACT_MC_VIEWPORT + 2] = width;
-   p[IMPACT_MC_VIEWPORT + 3] = height;
-   p[IMPACT_MC_SCISSOR + 1] = width - 1;
-   p[IMPACT_MC_SCISSOR + 3] = height - 1;
+   memcpy(p, screen->mc_words, 4 * screen->mc_len);
+   p[screen->mc_viewport + 2] = width;
+   p[screen->mc_viewport + 3] = height;
+   p[screen->mc_scissor + 1] = width - 1;
+   p[screen->mc_scissor + 3] = height - 1;
    imp->dirty = IMPACT_ST_ALL;
    impact_pp_invalidate(&imp->cmd);
 }
@@ -293,6 +293,7 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
       return GL_FALSE;
    }
    imp->screen = screen;
+   imp->hq = &screen->hq;
    imp->driContext = driContextPriv;
 
    memset(&creq, 0, sizeof(creq));

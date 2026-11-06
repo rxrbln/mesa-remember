@@ -25,6 +25,7 @@ files_impact = files(
   'impact_cmd.h',
   'impact_context.c',
   'impact_context.h',
+  'impact_hqsym.h',
   'impact_mc.h',
   'impact_pixels.c',
   'impact_render.c',

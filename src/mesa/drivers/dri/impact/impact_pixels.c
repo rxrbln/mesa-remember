@@ -27,8 +27,8 @@
  * Pixel transfers (3D command reference §5.4, §5.5, §5.10 items 7/8, §6d):
  * window readback by DMA, host->board DrawPixels through the GE pixel path
  * at the GE raster position: RGBA ub with zoom (X in the raster subsystem,
- * Y by the GE store 0x3663, fractional X > 1 by stage 0x3ef5), scale/bias
- * (0xcf4) and pixel maps (LUT in an ERAM block), depth ub/us/ui/f and
+ * Y by the GE store ent235, fractional X > 1 by stage ent277), scale/bias
+ * and pixel maps (LUT in an ERAM block), depth ub/us/ui/f and
  * stencil ub/us/ui/f by their per-type chains, PIO up to 4 KiB and DMA
  * above, the stencil fast path for DMA.  CopyPixels is readback + draw (no
  * on-board copy).  The renderbuffer mappings swrast and the core use read
@@ -61,9 +61,10 @@
 #define IMPACT_DRAW_CHUNK 69
 
 static void
-emit_read_buffer(struct impact_cmdbuf *cb, GLenum buffer)
+emit_read_buffer(struct impact_cmdbuf *cb, const struct impact_hq *hq,
+                 GLenum buffer)
 {
-   const uint32_t sel[2] = { 0xc16, buffer };
+   const uint32_t sel[2] = { hq->read_sel, buffer };
    const uint32_t rw[3] = {
       buffer == GL_FRONT ? 0 : 2, buffer == GL_FRONT ? 2 : 0, buffer
    };
@@ -83,6 +84,7 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
                  unsigned plane, int x, int y, int w, int h)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_hq *hq = imp->hq;
    static const uint32_t save[3][5] = {
       { 0x11e23929, 0x01000000, 0x000000ff, 0x00000000, 2 },
       { 0x11e23929, 0x01000000, 0x01e000ff, 0x01c00000, 2 },
@@ -97,14 +99,14 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
    int cx, sel;
 
    impact_validate_state(imp);
-   emit_read_buffer(cb, buffer);
+   emit_read_buffer(cb, hq, buffer);
    imp->dirty |= IMPACT_ST_BUFFERS;
 
    for (cx = 0; cx < w; cx += IMPACT_READ_CHUNK) {
       const int cw = MIN2(w - cx, IMPACT_READ_CHUNK);
       /* (rows << 16) | pixels: p-read-size-16x8 0x00080010 [T] */
       const uint32_t size = ((uint32_t) h << 16) | cw;
-      const uint32_t r153[1][3] = { { 0x153, size, 0x2b2 } };
+      const uint32_t r153[1][3] = { { 0x153, size, hq->tag_153 } };
       /* chunk bits: 10:8 host start offset mod 8, 15:14 unused bytes of
        * the last word, 16 odd words per row [T: zr-*-64 41 + 23]
        */
@@ -113,8 +115,8 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
                            (4 * words - bytes) << 14 | (words & 1) << 16;
       const uint32_t r158[2][2] = { { 0x158, size }, { 0x159, dsc } };
       const uint32_t rect[2][3] = {
-         { 0x46, ((uint32_t)(x + cx) << 16) | y, 0x31a },
-         { 0x47, ((uint32_t)(x + cx + cw - 1) << 16) | (y + h - 1), 0x31c },
+         { 0x46, ((uint32_t)(x + cx) << 16) | y, hq->tag_46 },
+         { 0x47, ((uint32_t)(x + cx + cw - 1) << 16) | (y + h - 1), hq->tag_47 },
       };
 
       sel = impact_dma_bo(imp, dst, IMPACT_SUBMIT_BO_WRITE);
@@ -123,7 +125,7 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
 
       impact_op0(cb, IMP_OP_READ_BEGIN);
       impact_opv(cb, IMP_OP_RSS_SAVE, 5, save[plane]);
-      impact_gemem(cb, false, 0x31e, e31e, 1, NULL, 0);
+      impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
       impact_reglist(cb, r153, 1);
       impact_reglist_b(cb, r158, 2);
       impact_reglist(cb, rect, 2);
@@ -157,7 +159,7 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
 
 /* Per host type: bytes per pixel, GE line limit in words (256 components,
  * at most 128 words; stencil 128 [I: fits all zd-* and pz-* cases]),
- * components per word, descriptor bits 7:0, 0xe43 word 4, stencil
+ * components per word, descriptor bits 7:0, pp_send word 4, stencil
  * fast-path type, SaveRSS words 2/3 (§5.10 item 8) [T]
  */
 static const struct impact_pix_type {
@@ -258,10 +260,12 @@ emit_lut_table(struct impact_cmdbuf *cb, uint32_t base, uint32_t off,
  * rows per line (negative for flipped Y), lbytes host bytes per line
  */
 static void
-emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_pix_draw *d,
-                unsigned wpl, int rows_per, unsigned lbytes)
+emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
+                const struct impact_pix_draw *d, unsigned wpl, int rows_per,
+                unsigned lbytes)
 {
    const struct impact_pix_type *t = &pix_types[d->type];
+   const uint32_t pw = hq->pp_word;
    const unsigned c = wpl * t->cpw, c24 = c / 24, m24 = c % 24;
    const uint32_t w0 = 4 * (wpl | 1);
    const bool yz = zoom_y(d), xf = zoom_x_frac(d) && fabsf(d->zx) > 1.0f;
@@ -269,89 +273,89 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_pix_draw *d,
       (lbytes % 8) ? 0x42000000 : 0, 0x42010000, w0, 1, 0x34000, 0,
       (uint32_t) rows_per
    };
-   const uint32_t store[1] = { 0x352d }, ystore[1] = { 0x3663 };
+   const uint32_t store[1] = { hq->ent234 }, ystore[1] = { hq->ent235 };
    uint32_t v[29];
    const uint32_t *pack;
    unsigned i;
 
    switch (d->type) {
    case IMPACT_PIX_RGBA_UB: {
-      const uint32_t i2f[6] = { w0, 0x4064, 0x464, c24, m24, F_1_255 };
-      const uint32_t cmat[5] = { (4 * wpl) / 8, (4 * wpl) % 8, 0, 0x464, 0x464 };
+      const uint32_t i2f[6] = { w0, 0x4064, pw, c24, m24, F_1_255 };
+      const uint32_t cmat[5] = { (4 * wpl) / 8, (4 * wpl) % 8, 0, pw, pw };
 
-      emit_block(cb, false, 0xd91, i2f, 6);
+      emit_block(cb, false, hq->pp_i2f, i2f, 6);
       if (d->scale_bias) {
-         v[0] = 0x464; v[1] = 0; v[2] = 0x464; v[3] = c24; v[4] = m24;
+         v[0] = pw; v[1] = 0; v[2] = pw; v[3] = c24; v[4] = m24;
          memcpy(v + 5, d->sb, 24 * 4);
-         emit_block(cb, false, 0xcf4, v, 29);
+         emit_block(cb, false, hq->pp_scale_bias, v, 29);
       }
       if (d->lut) {
          const uint32_t lut[14] = {
-            0x464, 0, 0x464, c24, m24, 0xc, d->lut_base, 0, 0x100, 0, 0x100,
+            pw, 0, pw, c24, m24, 0xc, d->lut_base, 0, 0x100, 0, 0x100,
             0, 0x100, 0x4b000000
          };
-         const uint32_t i2f16[6] = { 0x464, 0, 0x464, c24, m24, F_1_65535 };
+         const uint32_t i2f16[6] = { pw, 0, pw, c24, m24, F_1_65535 };
 
-         v[0] = 0x464; v[1] = 0; v[2] = 0x464; v[3] = c24; v[4] = m24;
+         v[0] = pw; v[1] = 0; v[2] = pw; v[3] = c24; v[4] = m24;
          for (i = 0; i < 12; i++)
             memcpy(&v[5 + i], &d->lut_scale[i % 4], 4);
-         emit_block(cb, false, 0xdaf, v, 17);
+         emit_block(cb, false, hq->pp_map_clamp, v, 17);
          emit_lut_table(cb, d->lut_base, 0, d->lut_n[0], d->lut_tab[0]);
          emit_lut_table(cb, d->lut_base, 0x100, d->lut_n[1], d->lut_tab[1]);
-         emit_block(cb, false, 0xd4b, lut, 14);
-         emit_block(cb, false, 0xd97, i2f16, 6);
+         emit_block(cb, false, hq->pp_lut, lut, 14);
+         emit_block(cb, false, hq->pp_i2f2, i2f16, 6);
       }
-      emit_block(cb, true, 0x1b4, cmat, 5);
-      v[0] = 0x464; v[1] = (yz || xf) ? 0 : 0x1a000; v[2] = 0x464;
+      emit_block(cb, true, hq->pp_cmat, cmat, 5);
+      v[0] = pw; v[1] = (yz || xf) ? 0 : 0x1a000; v[2] = pw;
       v[3] = c24; v[4] = m24;
       for (i = 5; i < 17; i++)
          v[i] = F_255;
-      emit_block(cb, false, 0xdf3, v, 17);
+      emit_block(cb, false, hq->pp_clamp, v, 17);
       pack = pack_rgba8;
       break;
    }
    case IMPACT_PIX_DEPTH_UI: {
-      const uint32_t sa[7] = { w0, 0x4064, 0x464, 0x10, 0, 0xffffffff, 0 };
-      const uint32_t i2f[6] = { 0x464, 0, 0x464, c24, m24, 0x30000001 };
+      const uint32_t sa[7] = { w0, 0x4064, pw, 0x10, 0, 0xffffffff, 0 };
+      const uint32_t i2f[6] = { pw, 0, pw, c24, m24, 0x30000001 };
 
-      emit_block(cb, true, 0x1c9, sa, 7);
-      emit_block(cb, false, 0xd91, i2f, 6);
+      emit_block(cb, true, hq->pp_shift_add, sa, 7);
+      emit_block(cb, false, hq->pp_i2f, i2f, 6);
       if (d->scale_bias) {
-         v[0] = 0x464; v[1] = 0; v[2] = 0x464; v[3] = c24; v[4] = m24;
+         v[0] = pw; v[1] = 0; v[2] = pw; v[3] = c24; v[4] = m24;
          memcpy(v + 5, d->sb, 24 * 4);
-         emit_block(cb, false, 0xcf4, v, 29);
+         emit_block(cb, false, hq->pp_scale_bias, v, 29);
       }
    }
       /* fallthrough */
    case IMPACT_PIX_DEPTH_F:
-      v[0] = d->type == IMPACT_PIX_DEPTH_F ? w0 : 0x464;
-      v[1] = 0x1a000; v[2] = 0x464; v[3] = c24; v[4] = m24;
+      v[0] = d->type == IMPACT_PIX_DEPTH_F ? w0 : pw;
+      v[1] = 0x1a000; v[2] = pw; v[3] = c24; v[4] = m24;
       for (i = 5; i < 17; i++)
          v[i] = 0x4f7fffff;	/* 4294967040.0 */
-      emit_block(cb, false, 0xdaf, v, 17);
+      emit_block(cb, false, hq->pp_map_clamp, v, 17);
       pack = pack_z32;
       break;
    case IMPACT_PIX_DEPTH_US:
    case IMPACT_PIX_DEPTH_UB: {
       const bool us = d->type == IMPACT_PIX_DEPTH_US;
       const uint32_t i2f[6] = {
-         w0, 0x4064, 0x464, c24, m24, us ? F_1_65535 : F_1_255
+         w0, 0x4064, pw, c24, m24, us ? F_1_65535 : F_1_255
       };
 
-      emit_block(cb, false, 0xd91, i2f, 6);
-      v[0] = 0x464; v[1] = 0x1a000; v[2] = 0x464; v[3] = c24; v[4] = m24;
+      emit_block(cb, false, hq->pp_i2f, i2f, 6);
+      v[0] = pw; v[1] = 0x1a000; v[2] = pw; v[3] = c24; v[4] = m24;
       for (i = 5; i < 17; i++)
          v[i] = us ? 0x477fff00 : F_255;	/* 65535.0 / 255.0 */
-      emit_block(cb, false, 0xdaf, v, 17);
+      emit_block(cb, false, hq->pp_map_clamp, v, 17);
       pack = us ? pack_z16 : pack_rgba8;
       break;
    }
    case IMPACT_PIX_STENCIL_F: {
-      const uint32_t i2f[6] = { w0, 0x4064, 0x464, c24, m24, F_ONE };
-      const uint32_t mask[6] = { 0x464, 0x1a000, 0x464, c24, m24, 0x1ff };
+      const uint32_t i2f[6] = { w0, 0x4064, pw, c24, m24, F_ONE };
+      const uint32_t mask[6] = { pw, 0x1a000, pw, c24, m24, 0x1ff };
 
-      emit_block(cb, true, 0x1e0, i2f, 6);
-      emit_block(cb, true, 0x1d6, mask, 6);
+      emit_block(cb, true, hq->pp_ci_head, i2f, 6);
+      emit_block(cb, true, hq->pp_ci_tail, mask, 6);
       pack = pack_s8;
       break;
    }
@@ -360,31 +364,31 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_pix_draw *d,
          w0, 0x1a000, 0, wpl / 24, wpl % 24, 0xffffffff
       };
 
-      emit_block(cb, true, 0x1d6, mask, 6);
+      emit_block(cb, true, hq->pp_ci_tail, mask, 6);
       pack = pack_s8;
       break;
    }
    }
 
    if (xf) {
-      /* __glMgrInitXZoomState 0xe1c [T]: b = line components % 24 / 2 */
+      /* __glMgrInitXZoomState [T]: b = line components % 24 / 2 */
       for (i = 0; i < 19; i++)
          v[i] = 0;
-      v[0] = yz ? 0 : 0x1a000; v[1] = 0x464; v[2] = 0x464; v[3] = c24;
+      v[0] = yz ? 0 : 0x1a000; v[1] = pw; v[2] = pw; v[3] = c24;
       v[4] = m24 / 2; v[5] = 4; v[6] = 0x60;
       for (i = 1; i < 6; i++)
          v[7 + 2 * i] = v[8 + 2 * i] = 0x10 * i;
       if (!yz)
-         emit_block(cb, false, 0xe1c, v, 19);
+         emit_block(cb, false, hq->pp_xzoom, v, 19);
    }
-   emit_block(cb, true, 0x187, cleanup, 7);
-   emit_block(cb, true, 0x19b, store, 1);
+   emit_block(cb, true, hq->pp_cleanup, cleanup, 7);
+   emit_block(cb, true, hq->pp_store, store, 1);
    if (yz) {
       const float rz = 1.0f / fabsf(d->zy);
-      const uint32_t z18e[5] = { 0x464, c / 16, c % 16, 0, impact_fui(rz) };
+      const uint32_t z18e[5] = { pw, c / 16, c % 16, 0, impact_fui(rz) };
 
-      emit_block(cb, true, 0x18e, z18e, 5);
-      emit_block(cb, true, 0x19b, ystore, 1);
+      emit_block(cb, true, hq->pp_yzoom, z18e, 5);
+      emit_block(cb, true, hq->pp_store, ystore, 1);
       if (xf) {
          static const uint32_t e1c0[1] = { 0x1a000 };
 
@@ -393,80 +397,111 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_pix_draw *d,
          /* the second cleanup has word 0 cleared [T: pz-1.5-17, -128] */
          memcpy(cleanup2, cleanup, sizeof(cleanup2));
          cleanup2[0] = 0;
-         emit_block(cb, false, 0xe1c, v, 19);
-         emit_block(cb, true, 0x187, cleanup2, 7);
-         emit_block(cb, true, 0x19b, store, 1);
-         emit_block(cb, false, 0xe1c, e1c0, 1);
-         emit_block(cb, true, 0x19b, ystore, 1);
+         emit_block(cb, false, hq->pp_xzoom, v, 19);
+         emit_block(cb, true, hq->pp_cleanup, cleanup2, 7);
+         emit_block(cb, true, hq->pp_store, store, 1);
+         emit_block(cb, false, hq->pp_xzoom, e1c0, 1);
+         emit_block(cb, true, hq->pp_store, ystore, 1);
       }
    }
-   emit_block(cb, true, 0x1ef, pack, 8);
+   emit_block(cb, true, hq->pp_pack, pack, 8);
 }
 
 /* The pixel-path program of a draw [T: chains of pz-*, pt-*, pm-*, zd-*] */
 static void
 emit_pix_chain(struct impact_context *imp, const struct impact_pix_draw *d)
 {
-   static const uint32_t rgba[8] = {
-      0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x352d, 0xdf3
-   };
-   static const uint32_t rgba_y[8] = {
-      0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x3663, 0xdf3
-   };
-   static const uint32_t rgba_xf[10] = {
-      0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x3ef5, 0xdf3, 0x352d, 0xe1c
-   };
-   static const uint32_t rgba_xyf[12] = {
-      0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x3715, 0xdf3, 0x3ef5, 0x18e,
-      0x374a, 0xe1c
-   };
-   static const uint32_t rgba_sb[10] = {
-      0x1f44, 0, 0x1e3e, 0xd91, 0x3e65, 0xcf4, 0x156a, 0x1b4, 0x352d, 0xdf3
-   };
-   static const uint32_t rgba_lut[14] = {
-      0x1f44, 0, 0x156a, 0xd91, 0x1ac4, 0xdaf, 0x1f44, 0xd4b, 0x3e65, 0xd97,
-      0x156a, 0x1b4, 0x352d, 0xdf3
-   };
-   static const uint32_t z32[8] = {
-      0x1865, 0, 0x1f44, 0x1c9, 0x156a, 0xd91, 0x352d, 0xdaf
-   };
-   static const uint32_t z32_sb[10] = {
-      0x1865, 0, 0x1f44, 0x1c9, 0x1e3e, 0xd91, 0x156a, 0xcf4, 0x352d, 0xdaf
-   };
-   static const uint32_t z16[6] = { 0x1f44, 0, 0x156a, 0xd91, 0x352d, 0xdaf };
-   static const uint32_t zf[4] = { 0x156a, 0, 0x352d, 0xdaf };
-   static const uint32_t s8[4] = { 0x1a3e, 0, 0x352d, 0x1d6 };
-   static const uint32_t sf[6] = { 0x268a, 0, 0x1a3e, 0x1e0, 0x352d, 0x1d6 };
+   const struct impact_hq *hq = imp->hq;
    const bool xf = zoom_x_frac(d) && fabsf(d->zx) > 1.0f;
 
    switch (d->type) {
    case IMPACT_PIX_RGBA_UB:
-      if (d->scale_bias)
-         impact_emit_chain(imp, rgba_sb, 10);
-      else if (d->lut)
-         impact_emit_chain(imp, rgba_lut, 14);
-      else if (xf)
-         impact_emit_chain(imp, zoom_y(d) ? rgba_xyf : rgba_xf,
-                           zoom_y(d) ? 12 : 10);
-      else
-         impact_emit_chain(imp, zoom_y(d) ? rgba_y : rgba, 8);
+      if (d->scale_bias) {
+         const uint32_t c[10] = {
+            hq->ent229, 0, hq->ent232, hq->pp_i2f, hq->ent223,
+            hq->pp_scale_bias, hq->ent222, hq->pp_cmat, hq->ent234, hq->pp_clamp
+         };
+
+         impact_emit_chain(imp, c, 10);
+      } else if (d->lut) {
+         const uint32_t c[14] = {
+            hq->ent229, 0, hq->ent222, hq->pp_i2f, hq->ent219, hq->pp_map_clamp,
+            hq->ent229, hq->pp_lut, hq->ent223, hq->pp_i2f2, hq->ent222,
+            hq->pp_cmat, hq->ent234, hq->pp_clamp
+         };
+
+         impact_emit_chain(imp, c, 14);
+      } else if (xf && zoom_y(d)) {
+         const uint32_t c[12] = {
+            hq->ent229, 0, hq->ent223, hq->pp_i2f, hq->ent222, hq->pp_cmat,
+            hq->ent286, hq->pp_clamp, hq->ent277, hq->pp_yzoom, hq->ent287,
+            hq->pp_xzoom
+         };
+
+         impact_emit_chain(imp, c, 12);
+      } else if (xf) {
+         const uint32_t c[10] = {
+            hq->ent229, 0, hq->ent223, hq->pp_i2f, hq->ent222, hq->pp_cmat,
+            hq->ent277, hq->pp_clamp, hq->ent234, hq->pp_xzoom
+         };
+
+         impact_emit_chain(imp, c, 10);
+      } else {
+         const uint32_t c[8] = {
+            hq->ent229, 0, hq->ent223, hq->pp_i2f, hq->ent222, hq->pp_cmat,
+            zoom_y(d) ? hq->ent235 : hq->ent234, hq->pp_clamp
+         };
+
+         impact_emit_chain(imp, c, 8);
+      }
       break;
    case IMPACT_PIX_DEPTH_UI:
-      impact_emit_chain(imp, d->scale_bias ? z32_sb : z32, d->scale_bias ? 10 : 8);
+      if (d->scale_bias) {
+         const uint32_t c[10] = {
+            hq->ent233, 0, hq->ent229, hq->pp_shift_add, hq->ent232,
+            hq->pp_i2f, hq->ent222, hq->pp_scale_bias, hq->ent234,
+            hq->pp_map_clamp
+         };
+
+         impact_emit_chain(imp, c, 10);
+      } else {
+         const uint32_t c[8] = {
+            hq->ent233, 0, hq->ent229, hq->pp_shift_add, hq->ent222,
+            hq->pp_i2f, hq->ent234, hq->pp_map_clamp
+         };
+
+         impact_emit_chain(imp, c, 8);
+      }
       break;
-   case IMPACT_PIX_DEPTH_F:
-      impact_emit_chain(imp, zf, 4);
+   case IMPACT_PIX_DEPTH_F: {
+      const uint32_t c[4] = { hq->ent222, 0, hq->ent234, hq->pp_map_clamp };
+
+      impact_emit_chain(imp, c, 4);
       break;
+   }
    case IMPACT_PIX_DEPTH_US:
-   case IMPACT_PIX_DEPTH_UB:
-      impact_emit_chain(imp, z16, 6);
+   case IMPACT_PIX_DEPTH_UB: {
+      const uint32_t c[6] = {
+         hq->ent229, 0, hq->ent222, hq->pp_i2f, hq->ent234, hq->pp_map_clamp
+      };
+
+      impact_emit_chain(imp, c, 6);
       break;
-   case IMPACT_PIX_STENCIL_F:
-      impact_emit_chain(imp, sf, 6);
+   }
+   case IMPACT_PIX_STENCIL_F: {
+      const uint32_t c[6] = {
+         hq->ent227, 0, hq->ent230, hq->pp_ci_head, hq->ent234, hq->pp_ci_tail
+      };
+
+      impact_emit_chain(imp, c, 6);
       break;
-   default:
-      impact_emit_chain(imp, s8, 4);
+   }
+   default: {
+      const uint32_t c[4] = { hq->ent230, 0, hq->ent234, hq->pp_ci_tail };
+
+      impact_emit_chain(imp, c, 4);
       break;
+   }
    }
 }
 
@@ -494,6 +529,7 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
                    struct impact_bo *src)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_hq *hq = imp->hq;
    const struct impact_pix_type *t = &pix_types[d->type];
    const bool dma = pix_dma(d), yz = zoom_y(d);
    const bool fast = dma && t->fast;
@@ -521,7 +557,7 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
    imp->tex_on = false;
    imp->dirty |= IMPACT_ST_TEXTURE;
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
-   impact_gemem(cb, false, 0x31e, e31e, 1, NULL, 0);
+   impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
 
    for (cx = 0; cx < d->w; cx += chunk) {
       const unsigned cw = MIN2(d->w - cx, chunk);
@@ -544,15 +580,15 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
       if (!fast) {
          const unsigned start = cb->used;
 
-         emit_pix_stages(cb, d, wpl, d->zy < 0 ? -(int) rows_per : (int) rows_per,
+         emit_pix_stages(cb, hq, d, wpl, d->zy < 0 ? -(int) rows_per : (int) rows_per,
                          rows_per > 1 ? 4 * wpl : rowbytes);
          impact_pp_end(cb, IMPACT_PP_STAGES, start);
       }
-      impact_gemem(cb, true, 0x191, r191, 2, NULL, 0);
+      impact_gemem(cb, true, hq->pp_host_zoom, r191, 2, NULL, 0);
       {
          const uint32_t step = zoom_step(d, cw, x1 - x0);
          const uint32_t r155[2][3] = {
-            { 0x155, step, 0x2b6 }, { 0x154, step, 0x2b4 }
+            { 0x155, step, hq->tag_155 }, { 0x154, step, hq->tag_154 }
          };
 
          impact_reglist(cb, r155, 2);
@@ -572,19 +608,21 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
             d->zx < 0 ? -1 - (int) x0 : x0, d->zy < 0 ? (uint32_t) -1 : 0,
             d->zx < 0 ? -(int) x1 : x1 - 1,
             d->zy < 0 ? -(int) dst_h : dst_h - 1,
-            /* source width doubled with the 0x3ef5 stage [T: pz-1.5-*] */
+            /* source width doubled with the X-zoom stage [T: pz-1.5-*] */
             (dst_h << 16) | (zoom_x_frac(d) && fabsf(d->zx) > 1.0f ? 2 * cw : cw),
             1
          };
 
-         impact_gemem(cb, false, 0xe34, e34, 6, NULL, 0);
+         impact_gemem(cb, false, hq->pp_rect, e34, 6, NULL, 0);
       }
       if (fast) {
          /* __glMgrFastSendPixels: 0x000c0004 0x600 | t, 0x9d10 {0, a, b,
-          * 0x49d0} with a/b = bytes / 2048, bytes % 2048 / 4 [T values, I]
+          * xfer_draw} with a/b = bytes / 2048, bytes % 2048 / 4 [T values, I]
           */
          const uint32_t bytes = rowbytes * d->h;
-         const uint32_t fsp[4] = { 0, bytes / 2048, (bytes % 2048) / 4, 0x49d0 };
+         const uint32_t fsp[4] = {
+            0, bytes / 2048, (bytes % 2048) / 4, hq->xfer_draw
+         };
 
          impact_unit1(cb, IMP_HQ_0C, 0x600 | t->fast);
          impact_opv(cb, 0x9d, 4, fsp);
@@ -597,16 +635,16 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
          {
             static const uint32_t zero1[1] = { 0 };
 
-            impact_gemem(cb, true, 0x19c, zero1, 1, NULL, 0);
+            impact_gemem(cb, true, hq->pp_fast, zero1, 1, NULL, 0);
          }
          continue;
       }
       {
          const uint32_t e43[6] = { 0, 0, 0, 0, t->e43, 0 };
 
-         impact_gemem(cb, false, 0xe43, e43, 6, NULL, 0);
+         impact_gemem(cb, false, hq->pp_send, e43, 6, NULL, 0);
       }
-      impact_emit_xfer(imp, wpl, lines, 1, 0x49d0, dma && !yz);
+      impact_emit_xfer(imp, wpl, lines, 1, hq->xfer_draw, dma && !yz);
       if (dma) {
          if (whole)
             impact_emit_dma_rows(imp, sel, 0, d->h, rowbytes);
@@ -782,7 +820,7 @@ impactUnmapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
       impact_set_raster_window(imp, irb->map_x, irb->map_y, 0.0f);
       impact_emit_passthrough_fragment(imp, plane);
       if (plane == IMPACT_PLANE_RGBA) {
-         const uint32_t sel[2] = { 0xc15, rb_buffer(irb) };
+         const uint32_t sel[2] = { imp->hq->draw_sel, rb_buffer(irb) };
          const uint32_t dw[3] = {
             rb_buffer(irb) == GL_FRONT ? 1 : 4,
             rb_buffer(irb) == GL_FRONT ? 4 : 1, 0
@@ -1020,7 +1058,7 @@ lut_prepare(struct impact_context *imp, struct impact_pix_draw *d)
    return true;
 }
 
-/* Pixel transfer of the board: RGBA scale/bias (0xcf4), RGBA maps (LUT),
+/* Pixel transfer of the board: RGBA scale/bias, RGBA maps (LUT),
  * depth scale/bias for 32-bit depth; zoom only without transfer; stencil
  * shift/offset and maps stay in meta/swrast [T: pt-*, pm-*]
  */

@@ -219,7 +219,7 @@ tram_alloc(struct impact_screen *screen, struct impact_texobj *t,
    return true;
 }
 
-/* 0xe3d word 5: 8 KiB units of the level, 1 for small levels with a
+/* tex_load word 5: 8 KiB units of the level, 1 for small levels with a
  * side of 32 or more [I: fits all 20 traced sizes]; L8 takes half the
  * RGBA units from 64x64 up (t-slot-*: 64² 1, 128² 4) [T]
  */
@@ -300,7 +300,7 @@ assign_slots(struct impact_screen *screen, struct impact_texobj *t,
 /* 3D texture words [T: t3-size-* 2x1x1 .. 64x64x4]: 0x18a bits 13:10 log2
  * depth, 9:6 log2 height, 5:2 log2 width, 29:24 by depth (meaning open);
  * 0x181 2D dims with log2 width + 1 in the low nibble and log2 depth at
- * 22:19, 0x1a2 likewise; 0xe3d word 5 = units of a slice pair, at least 1
+ * 22:19, 0x1a2 likewise; tex_load word 5 = units of a slice pair, at least 1
  * (2D rule on the 2W x H pair [I: fits the 7 sizes])
  */
 struct impact_tex3d {
@@ -353,27 +353,28 @@ static const uint32_t pack_la[8] = {
 };
 
 /* Host layout of uploaded texels: RGBA through the RGBA-ub path, L/LA/RGB
- * bytes through the expand path (I2F code 0xd91 w1, expand 0x1d6 words
- * 5.., compress 0x193 w5 = stored components) [T: t-host-*]
+ * bytes through the expand path (I2F word 1 and expand word 6 of the
+ * microcode set, expand words 5.., compress w5 = stored components)
+ * [T: t-host-*]
  */
 struct impact_host_fmt {
    unsigned cpp;
-   uint32_t i2f;
-   uint32_t expand[4];
+   unsigned host;	/* IMPACT_HQ_HOST_* */
+   uint32_t expand[4];	/* word 1 from the microcode set */
    unsigned nexpand;
    uint32_t store;
    const uint32_t *pack;
 };
 
-static const struct impact_host_fmt host_rgba = { 4, 0x4064 };
+static const struct impact_host_fmt host_rgba = { 4 };
 static const struct impact_host_fmt host_l = {
-   1, 0x420c, { 4, 0xfffffcb0, 0x3f800000, 0x3f800000 }, 4, 1, pack_rgba
+   1, IMPACT_HQ_HOST_L, { 4, 0, 0x3f800000, 0x3f800000 }, 4, 1, pack_rgba
 };
 static const struct impact_host_fmt host_la = {
-   2, 0x417e, { 5, 0xfffffdcc, 0x3f800000, 0x3f800000 }, 4, 2, pack_la
+   2, IMPACT_HQ_HOST_LA, { 5, 0, 0x3f800000, 0x3f800000 }, 4, 2, pack_la
 };
 static const struct impact_host_fmt host_rgb = {
-   3, 0x40f2, { 6, 0xfffffee4, 0x3f800000 }, 3, 4, pack_rgba
+   3, IMPACT_HQ_HOST_RGB, { 6, 0, 0x3f800000 }, 3, 4, pack_rgba
 };
 
 static const struct impact_host_fmt *
@@ -391,14 +392,6 @@ host_fmt(mesa_format f)
    }
 }
 
-static const uint32_t chain_rgba[8] = {
-   0x1f44, 0, 0x3e65, 0xd91, 0x156a, 0x1b4, 0x352d, 0xdf3
-};
-static const uint32_t chain_expand[12] = {
-   0x1f44, 0, 0x1655, 0xd91, 0x3e65, 0x1d6, 0x156a, 0x1b4, 0x399a, 0xdf3,
-   0x352d, 0x193
-};
-
 /* Expand-path stages for n texels per GE line (one source row): I2F of
  * the host components, expand to RGBA (w3/w4 RGBA components div 24 and
  * remainder in texels), colour matrix, clamp, compress to the stored
@@ -409,39 +402,43 @@ emit_expand_path(struct impact_context *imp, const struct impact_host_fmt *f,
                  unsigned n)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_hq *hq = imp->hq;
+   const uint32_t pw = hq->pp_word;
    const unsigned comps = n * f->cpp, wpl = DIV_ROUND_UP(comps, 4);
    const unsigned rgba = 4 * n;
    const uint32_t i2f[6] = {
-      4 * (wpl | 1), f->i2f, 0x464, comps / 24, comps % 24, 0x3b808081
+      4 * (wpl | 1), hq->i2f_host[f->host], pw, comps / 24, comps % 24,
+      0x3b808081
    };
-   uint32_t expand[9] = { 0x464, 0, 0x464, rgba / 24, (rgba % 24) / 4 };
-   const uint32_t cmat[5] = { rgba / 8, rgba % 8, 0, 0x464, 0x464 };
-   uint32_t clamp[17] = { 0x464, 0, 0x464, rgba / 24, rgba % 24 };
-   const uint32_t compress[6] = { 0x1a000, 0x464, 0x464, n / 8, n % 8, f->store };
+   uint32_t expand[9] = { pw, 0, pw, rgba / 24, (rgba % 24) / 4 };
+   const uint32_t cmat[5] = { rgba / 8, rgba % 8, 0, pw, pw };
+   uint32_t clamp[17] = { pw, 0, pw, rgba / 24, rgba % 24 };
+   const uint32_t compress[6] = { 0x1a000, pw, pw, n / 8, n % 8, f->store };
    const uint32_t cleanup[7] = {
       (comps % 8) ? 0x42000000 : 0, 0x42010000, 4 * (wpl | 1), 1, 0x34000, 0, 1
    };
-   static const uint32_t s19b[1] = { 0x352d };
+   const uint32_t s19b[1] = { hq->ent234 };
    const unsigned start = cb->used;
    unsigned i;
 
    memcpy(expand + 5, f->expand, 4 * f->nexpand);
+   expand[6] = hq->expand_host[f->host];
    for (i = 5; i < 17; i++)
       clamp[i] = 0x437f0000;
 
-   impact_gemem(cb, false, 0xd91, i2f, 6, NULL, 0);
-   impact_gemem(cb, true, 0x1d6, expand, 5 + f->nexpand, NULL, 0);
-   impact_gemem(cb, true, 0x1b4, cmat, 5, NULL, 0);
-   impact_gemem(cb, false, 0xdf3, clamp, 17, NULL, 0);
-   impact_gemem(cb, true, 0x193, compress, 6, NULL, 0);
-   impact_gemem(cb, true, 0x187, cleanup, 7, NULL, 0);
-   impact_gemem(cb, true, 0x19b, s19b, 1, NULL, 0);
-   impact_gemem(cb, true, 0x1ef, f->pack, 8, NULL, 0);
+   impact_gemem(cb, false, hq->pp_i2f, i2f, 6, NULL, 0);
+   impact_gemem(cb, true, hq->pp_expand, expand, 5 + f->nexpand, NULL, 0);
+   impact_gemem(cb, true, hq->pp_cmat, cmat, 5, NULL, 0);
+   impact_gemem(cb, false, hq->pp_clamp, clamp, 17, NULL, 0);
+   impact_gemem(cb, true, hq->pp_compress, compress, 6, NULL, 0);
+   impact_gemem(cb, true, hq->pp_cleanup, cleanup, 7, NULL, 0);
+   impact_gemem(cb, true, hq->pp_store, s19b, 1, NULL, 0);
+   impact_gemem(cb, true, hq->pp_pack, f->pack, 8, NULL, 0);
    impact_pp_end(cb, IMPACT_PP_STAGES, start);
 }
 
 /* The pixel-path program, pairs (GE entry, stage parameters), in both
- * lists, and the cleared 0x132 word [T]; cached like the stage block
+ * lists, and the cleared chain end word [T]; cached like the stage block
  */
 void
 impact_emit_chain(struct impact_context *imp, const uint32_t *chain,
@@ -450,44 +447,70 @@ impact_emit_chain(struct impact_context *imp, const uint32_t *chain,
    static const uint32_t zero1[1] = { 0 };
    const unsigned start = imp->cmd.used;
 
-   impact_gemem(&imp->cmd, true, 0x13b, chain, n, chain, n);
-   impact_gemem(&imp->cmd, true, 0x132, zero1, 1, NULL, 0);
+   impact_gemem(&imp->cmd, true, imp->hq->pp_chain, chain, n, chain, n);
+   impact_gemem(&imp->cmd, true, imp->hq->pp_chain_end, zero1, 1, NULL, 0);
    impact_pp_end(&imp->cmd, IMPACT_PP_CHAIN, start);
 }
 
+/* chain of a texture upload [T: t-base-16, t-host-*] */
+static void
+emit_tex_chain(struct impact_context *imp, const struct impact_host_fmt *f)
+{
+   const struct impact_hq *hq = imp->hq;
+
+   if (f == &host_rgba) {
+      const uint32_t c[8] = {
+         hq->ent229, 0, hq->ent223, hq->pp_i2f, hq->ent222, hq->pp_cmat,
+         hq->ent234, hq->pp_clamp
+      };
+
+      impact_emit_chain(imp, c, 8);
+   } else {
+      const uint32_t c[12] = {
+         hq->ent229, 0, hq->ent226, hq->pp_i2f, hq->ent223, hq->pp_expand,
+         hq->ent222, hq->pp_cmat, hq->ent237, hq->pp_clamp, hq->ent234,
+         hq->pp_compress
+      };
+
+      impact_emit_chain(imp, c, 12);
+   }
+}
+
 /* RGBA-ub pixel-path stages for wpl words per GE line (3D §6b, §6c):
- * I2F 0xd91 {4 (wpl | 1), 0x4064, 0x464, comps / 24, comps % 24, 1/255},
- * colour matrix 0x1b4 {bytes / 8, bytes % 8}, clamp 0xdf3, cleanup 0x187
- * with w0 32.0 for lines that are no multiple of 8 bytes [T]
+ * I2F {4 (wpl | 1), 0x4064, pp_word, comps / 24, comps % 24, 1/255},
+ * colour matrix {bytes / 8, bytes % 8}, clamp, cleanup with w0 32.0 for
+ * lines that are no multiple of 8 bytes [T]
  */
 void
 impact_emit_rgba_ub_path(struct impact_context *imp, unsigned wpl,
                          uint32_t cleanup_w6)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_hq *hq = imp->hq;
+   const uint32_t pw = hq->pp_word;
    const unsigned comps = 4 * wpl, bytes = 4 * wpl;
    const uint32_t i2f[6] = {
-      4 * (wpl | 1), 0x4064, 0x464, comps / 24, comps % 24, 0x3b808081
+      4 * (wpl | 1), 0x4064, pw, comps / 24, comps % 24, 0x3b808081
    };
-   const uint32_t cmat[5] = { bytes / 8, bytes % 8, 0, 0x464, 0x464 };
-   uint32_t clamp[17] = { 0x464, 0x1a000, 0x464, comps / 24, comps % 24 };
+   const uint32_t cmat[5] = { bytes / 8, bytes % 8, 0, pw, pw };
+   uint32_t clamp[17] = { pw, 0x1a000, pw, comps / 24, comps % 24 };
    const uint32_t cleanup[7] = {
       (bytes % 8) ? 0x42000000 : 0, 0x42010000, 4 * (wpl | 1), 1, 0x34000, 0,
       cleanup_w6
    };
-   static const uint32_t s19b[1] = { 0x352d };
+   const uint32_t s19b[1] = { hq->ent234 };
    const unsigned start = imp->cmd.used;
    unsigned i;
 
    for (i = 5; i < 17; i++)
       clamp[i] = 0x437f0000;	/* 255.0 */
 
-   impact_gemem(cb, false, 0xd91, i2f, 6, NULL, 0);
-   impact_gemem(cb, true, 0x1b4, cmat, 5, NULL, 0);
-   impact_gemem(cb, false, 0xdf3, clamp, 17, NULL, 0);
-   impact_gemem(cb, true, 0x187, cleanup, 7, NULL, 0);
-   impact_gemem(cb, true, 0x19b, s19b, 1, NULL, 0);
-   impact_gemem(cb, true, 0x1ef, pack_rgba, 8, NULL, 0);
+   impact_gemem(cb, false, hq->pp_i2f, i2f, 6, NULL, 0);
+   impact_gemem(cb, true, hq->pp_cmat, cmat, 5, NULL, 0);
+   impact_gemem(cb, false, hq->pp_clamp, clamp, 17, NULL, 0);
+   impact_gemem(cb, true, hq->pp_cleanup, cleanup, 7, NULL, 0);
+   impact_gemem(cb, true, hq->pp_store, s19b, 1, NULL, 0);
+   impact_gemem(cb, true, hq->pp_pack, pack_rgba, 8, NULL, 0);
    impact_pp_end(&imp->cmd, IMPACT_PP_STAGES, start);
 }
 
@@ -621,10 +644,10 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
 
       impact_reglist_b(&imp->cmd, r159, 1);
    }
-   impact_gemem(&imp->cmd, false, 0xe34, e34, 5, NULL, 0);
-   impact_gemem(&imp->cmd, false, 0xe43, e43, 6, NULL, 0);
+   impact_gemem(&imp->cmd, false, imp->hq->pp_rect, e34, 5, NULL, 0);
+   impact_gemem(&imp->cmd, false, imp->hq->pp_send, e43, 6, NULL, 0);
    /* 3D: one DMA of the volume, lines per slice, word 5 = depth [T] */
-   impact_emit_xfer(imp, wpl, lines, D, 0x511a, true);
+   impact_emit_xfer(imp, wpl, lines, D, imp->hq->xfer_tex, true);
    if (dma_coalesce)
       impact_emit_dma_rows(imp, sel, 0, H * D, rowbytes);
    else
@@ -656,9 +679,10 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
                   uint32_t env)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_hq *hq = imp->hq;
    const uint32_t pre[3][3] = {
-      { 0x1a0, 0, 0x308 }, { 0x18b, 0, 0x302 },
-      { 0x111, t->cls->r111 | env, 0x284 }
+      { 0x1a0, 0, hq->tag_1a0 }, { 0x18b, 0, hq->tag_18b },
+      { 0x111, t->cls->r111 | env, hq->tag_111 }
    };
    const uint32_t e3d[6] = {
       W, 0, hwlevel, t->level[hwlevel].slot, t->level[hwlevel].w4,
@@ -671,16 +695,13 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
-   impact_reg1(cb, 0x1a1, t->cls->r1a1 | (mip ? 0xe00 : 0), 0x30a);
-   impact_reg1(cb, 0x1a2, r1a2, 0x30c);
+   impact_reg1(cb, 0x1a1, t->cls->r1a1 | (mip ? 0xe00 : 0), hq->tag_1a1);
+   impact_reg1(cb, 0x1a2, r1a2, hq->tag_1a2);
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
-   impact_gemem(cb, false, 0xe3d, e3d, 6, NULL, 0);
+   impact_gemem(cb, false, hq->tex_load, e3d, 6, NULL, 0);
    impact_op0(cb, IMP_OP_TEXLOAD_BEGIN);
-   if (f == &host_rgba)
-      impact_emit_chain(imp, chain_rgba, 8);
-   else
-      impact_emit_chain(imp, chain_expand, 12);
-   impact_gemem(cb, false, 0x31e, e31e, 1, NULL, 0);
+   emit_tex_chain(imp, f);
+   impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
 
    /* strips of 64 texels for wide levels [T: 128, 256] */
    tw = W > 64 ? 64 : W;
@@ -689,11 +710,11 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
 
    impact_op0(cb, IMP_OP_TEXLOAD_END);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
-   impact_reg1(cb, 0x181, 0, 0x2f0);
+   impact_reg1(cb, 0x181, 0, hq->tag_181);
 }
 
 /* TexImage3DEXT of the vendor client: 2D setup with the 3D 0x1a2, chain
- * and 0xe3d without the 0x9b/0x9c brackets, the volume in one DMA (0x8d20
+ * and tex_load without the 0x9b/0x9c brackets, the volume in one DMA (0x8d20
  * word 5 = depth); the 0x111 written first is 0x40400 in all but the
  * 2x2x2 case (stale register value [T]).  Depth 1 goes up as a 2D level
  * (t3-size-2x1x1) [T]
@@ -704,8 +725,10 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
                unsigned H, unsigned D)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
-   static const uint32_t pre[3][3] = {
-      { 0x1a0, 0, 0x308 }, { 0x18b, 0, 0x302 }, { 0x111, 0x40400, 0x284 }
+   const struct impact_hq *hq = imp->hq;
+   const uint32_t pre[3][3] = {
+      { 0x1a0, 0, hq->tag_1a0 }, { 0x18b, 0, hq->tag_18b },
+      { 0x111, 0x40400, hq->tag_111 }
    };
    static const uint32_t e31e[1] = { 0x152 };
    static const uint32_t save_rss[5] = { 0xffffffff, 0x01400000, 0, 0, 3 };
@@ -723,15 +746,12 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
-   impact_reg1(cb, 0x1a1, t->cls->r1a1, 0x30a);
-   impact_reg1(cb, 0x1a2, w.r1a2, 0x30c);
+   impact_reg1(cb, 0x1a1, t->cls->r1a1, hq->tag_1a1);
+   impact_reg1(cb, 0x1a2, w.r1a2, hq->tag_1a2);
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
-   if (f == &host_rgba)
-      impact_emit_chain(imp, chain_rgba, 8);
-   else
-      impact_emit_chain(imp, chain_expand, 12);
-   impact_gemem(cb, false, 0xe3d, e3d, 6, NULL, 0);
-   impact_gemem(cb, false, 0x31e, e31e, 1, NULL, 0);
+   emit_tex_chain(imp, f);
+   impact_gemem(cb, false, hq->tex_load, e3d, 6, NULL, 0);
+   impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
    upload_strip(imp, t->cls, f, sel, W, H, D, 0, W);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
 }
@@ -1047,6 +1067,7 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
 {
    struct gl_context *ctx = &imp->glCtx;
    struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_hq *hq = imp->hq;
    struct gl_texture_object *tobj = &t->base.base;
    struct gl_texture_image *img = tobj->Image[0][tobj->Attrib.BaseLevel];
    const GLenum min = samp->Attrib.MinFilter;
@@ -1066,27 +1087,29 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
    imp->tex_on = true;
    {
       const uint32_t setup[2][3] = {
-         { 0x18a, w.r18a, 0x300 },
+         { 0x18a, w.r18a, hq->tag_18a },
          { 0x180, 0x800000 | t->cls->r180 | wrap_r |
                   (min == GL_LINEAR ? 0x40 : 0) |
                   impact_tex_filter_word(min, samp->Attrib.MagFilter,
                                          samp->Attrib.WrapS, samp->Attrib.WrapT),
-           0x2ee },
+           hq->tag_180 },
       };
       const uint32_t r111[3] = {
          0x111, t->cls->r111 | env_bits(impact_env_mode(ctx)) | 1,
-         0x284
+         hq->tag_111
       };
       const uint32_t r184[3][3] = {
-         { 0x184, border_word(samp, 0), 0x2f6 },
-         { 0x185, border_word(samp, 2), 0x2f8 },
-         { 0x190, 0, 0xc52 }
+         { 0x184, border_word(samp, 0), hq->tag_184 },
+         { 0x185, border_word(samp, 2), hq->tag_185 },
+         { 0x190, 0, hq->tag_190 }
       };
-      const uint32_t slot[4] = { 0xc52, 0xc53, 0x191, t->level[0].slot };
+      const uint32_t slot[4] = {
+         hq->slot_sel, hq->slot_level, 0x191, t->level[0].slot
+      };
       const uint32_t dims[3][3] = {
-         { 0x181, w.r181, 0x2f0 },
-         { 0x183, 1, 0x2f4 },
-         { 0x18c, (W << 13) | H, 0x304 },
+         { 0x181, w.r181, hq->tag_181 },
+         { 0x183, 1, hq->tag_183 },
+         { 0x18c, (W << 13) | H, hq->tag_18c },
       };
 
       impact_reglist(cb, setup, 2);
@@ -1177,6 +1200,7 @@ impact_emit_texture_state(struct impact_context *imp)
 {
    struct gl_context *ctx = &imp->glCtx;
    struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_hq *hq = imp->hq;
    struct gl_texture_object *tobj = ctx->Texture.Unit[0]._Current;
    const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
    struct impact_texobj *t;
@@ -1215,8 +1239,8 @@ impact_emit_texture_state(struct impact_context *imp)
    if (u->EnvMode == GL_BLEND) {
       const uint32_t ec[2][3] = {
          { 0x142, impact_color12(u->EnvColor[1]) << 12 |
-                  impact_color12(u->EnvColor[0]), 0x296 },
-         { 0x143, impact_color12(u->EnvColor[2]), 0x298 }
+                  impact_color12(u->EnvColor[0]), hq->tag_142 },
+         { 0x143, impact_color12(u->EnvColor[2]), hq->tag_143 }
       };
       impact_reglist(cb, ec, 2);
    }
@@ -1224,37 +1248,43 @@ impact_emit_texture_state(struct impact_context *imp)
    /* draw setup at glBegin (t-base-16, t-mip-64-lml) [T] */
    imp->tex_on = true;
    {
-      const uint32_t r111[3] = { 0x111, env | 1, 0x284 };
+      const uint32_t r111[3] = { 0x111, env | 1, hq->tag_111 };
       const uint32_t r184[3][3] = {
-         { 0x184, border_word(samp, 0), 0x2f6 },
-         { 0x185, border_word(samp, 2), 0x2f8 },
-         { 0x190, 0, 0xc52 }
+         { 0x184, border_word(samp, 0), hq->tag_184 },
+         { 0x185, border_word(samp, 2), hq->tag_185 },
+         { 0x190, 0, hq->tag_190 }
       };
       const uint32_t dims[3][3] = {
          { 0x181, (ilog2(h[0]) << 12) | (ilog2(w[0]) << 8) |
-                  (ilog2(h[0]) << 4) | ilog2(w[0]), 0x2f0 },
-         { 0x183, MAX2(nlevels - 1, 1), 0x2f4 },
+                  (ilog2(h[0]) << 4) | ilog2(w[0]), hq->tag_181 },
+         { 0x183, MAX2(nlevels - 1, 1), hq->tag_183 },
          /* width at bit 13 [T: t-size-*, t-host-1x16 0x2010, t3 4x8 0x8008] */
-         { 0x18c, (w[0] << 13) | h[0], 0x304 },
+         { 0x18c, (w[0] << 13) | h[0], hq->tag_18c },
       };
 
       impact_reg1(cb, 0x180, t->cls->r180 |
                   impact_tex_filter_word(samp->Attrib.MinFilter,
                                          samp->Attrib.MagFilter,
                                          samp->Attrib.WrapS,
-                                         samp->Attrib.WrapT), 0x2ee);
+                                         samp->Attrib.WrapT), hq->tag_180);
       impact_op0(cb, IMP_OP_TEX_ENABLE);
       impact_reglist(cb, &r111, 1);
       impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
       impact_reglist(cb, r184, 3);
       for (l = 0; l < nlevels; l++) {
-         const uint32_t s[4] = { 0xc52, 0xc53, 0x191, t->level[l].slot };
+         const uint32_t s[4] = {
+            hq->slot_sel, hq->slot_level, 0x191, t->level[l].slot
+         };
+
          impact_opv(cb, IMP_OP_TEX_SLOT, 4, s);
       }
       if (nlevels > 1) {
-         impact_reg1(cb, 0x190, 0, 0xc52);
+         impact_reg1(cb, 0x190, 0, hq->tag_190);
          for (l = 0; l < nlevels; l++) {
-            const uint32_t s[4] = { 0xc52, 0xc5c, 0x193, t->level[l].w4 };
+            const uint32_t s[4] = {
+               hq->slot_sel, hq->slot_mip, 0x193, t->level[l].w4
+            };
+
             impact_opv(cb, IMP_OP_TEX_SLOT, 4, s);
          }
       }

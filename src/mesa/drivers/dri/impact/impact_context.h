@@ -33,6 +33,7 @@
 
 #include "impact_bo.h"
 #include "impact_cmd.h"
+#include "impact_hqsym.h"
 
 /* Textures of this process holding TEX_ALLOC ranges, for LRU eviction */
 struct impact_tram {
@@ -51,6 +52,9 @@ struct impact_screen {
    uint64_t tex_mem;
    unsigned max_sel;
    bool ge_ucode;
+   struct impact_hq hq;		/* symbols of the loaded microcode */
+   uint32_t *mc_words;		/* MakeCurrent stream with them */
+   unsigned mc_len, mc_viewport, mc_scissor;
    struct impact_tram tram;
    char renderer[40];	/* vendor GL_RENDERER "IMPACT/<GE>/<RSS>/<TRAM>" */
 };
@@ -136,6 +140,7 @@ struct impact_context {
    struct gl_context glCtx;
    __DRIcontext *driContext;
    struct impact_screen *screen;
+   const struct impact_hq *hq;
 
    uint32_t hw_ctx;
    struct impact_cmdbuf cmd;
@@ -295,7 +300,7 @@ struct impact_pix_draw {
    unsigned w, h, pitch;
    float zx, zy;		/* RGBA only */
    bool dma;			/* CopyPixels: always DMA */
-   bool scale_bias;		/* 0xcf4 (bias, scale) floats */
+   bool scale_bias;		/* pp_scale_bias (bias, scale) floats */
    GLfloat sb[24];
    bool lut;			/* RGBA pixel maps in ERAM at lut_base */
    uint32_t lut_base;
