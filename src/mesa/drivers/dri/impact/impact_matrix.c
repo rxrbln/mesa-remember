@@ -33,6 +33,7 @@
  * stack follows Mesa's only for verified pushes, up to IMPACT_GE_STACK.
  */
 
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -68,6 +69,7 @@ static struct {
    void (GLAPIENTRYP Translated)(GLdouble, GLdouble, GLdouble);
    void (GLAPIENTRYP Frustum)(GLdouble, GLdouble, GLdouble, GLdouble, GLdouble, GLdouble);
    void (GLAPIENTRYP Ortho)(GLdouble, GLdouble, GLdouble, GLdouble, GLdouble, GLdouble);
+   void (GLAPIENTRYP ShadeModel)(GLenum);
 } orig;
 
 /* the matrix index of the current mode the GE follows: 0 projection, 2 modelview, -1 none */
@@ -300,6 +302,40 @@ impact_PopMatrix(void)
  * GE followed stay valid.  Software T&L (identity GE modelview) pushes
  * nothing.
  */
+/*
+ * libGLcore sends ShadeModel 0x4704 at every glShadeModel call [T: twice per
+ * glxgears gear]: sent at the call after the pending vertices, the atom's
+ * cache then holds it so validation does not send it again
+ */
+static void GLAPIENTRY
+impact_ShadeModel(GLenum mode)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   struct impact_context *imp = IMPACT_CONTEXT(ctx);
+   struct impact_atom_cache *c = &imp->atom_cache[ffs(IMPACT_ST_SHADE) - 1];
+   const uint32_t w[2] = { IMP_HDR(IMP_OP_SHADE_MODEL, 4), mode };
+
+   FLUSH_VERTICES(ctx, 0, 0);
+   orig.ShadeModel(mode);
+   if (ctx->Light.ShadeModel != mode || imp->tcl_mode != IMPACT_TCL_HW)
+      return;
+   impact_prim_close(imp);
+   impact_op1(&imp->cmd, IMP_OP_SHADE_MODEL, mode);
+   if (c->max < 2) {
+      uint32_t *n = realloc(c->words, sizeof(w));
+
+      if (!n) {
+         c->ok = false;
+         return;
+      }
+      c->words = n;
+      c->max = 2;
+   }
+   memcpy(c->words, w, sizeof(w));
+   c->len = 2;
+   c->ok = true;
+}
+
 void
 impact_init_matrix_dispatch(struct impact_context *imp)
 {
@@ -325,5 +361,6 @@ impact_init_matrix_dispatch(struct impact_context *imp)
    HOOK(Translated);
    HOOK(Frustum);
    HOOK(Ortho);
+   HOOK(ShadeModel);
 #undef HOOK
 }
