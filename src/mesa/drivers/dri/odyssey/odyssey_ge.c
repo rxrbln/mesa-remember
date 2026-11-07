@@ -32,7 +32,12 @@
 #define K_FAR		8589901824.0
 #define K_FAR1		8589901823.0
 #define K_COMB		0.99999999
-#define VIEWPORT_EPS	(1.0f / 256.0f)		/* ctx+0xe5c: 239.99609375 at 480 rows (T) */
+/*
+ * ctx+0xe5c: 239.99609375 at 480 rows (T).  With it a y-major line upwards
+ * from a pixel centre leaves out its first pixel and draws its last (a
+ * GL-allowed variant of the diamond exit rule, piglit linestipple)
+ */
+#define VIEWPORT_EPS	(1.0f / 256.0f)
 
 /* __glOdysseyUpdateTransform, branch without the ctx+0x19dc4 option */
 static void ody_update_nf(struct ody_xform *xf, const GLfloat *P)
