@@ -147,7 +147,7 @@ util_idalloc_free(struct util_idalloc *buf, unsigned id)
    assert(id / 32 < buf->num_elements);
    unsigned idx = id / 32;
    buf->lowest_free_idx = MIN2(idx, buf->lowest_free_idx);
-   buf->data[idx] &= ~(1 << (id % 32));
+   buf->data[idx] &= ~(1u << (id % 32));
 }
 
 void
