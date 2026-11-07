@@ -102,23 +102,52 @@ attr_at(const struct impact_attr *a, GLuint i)
    return (const GLfloat *)((const GLubyte *) a->data + i * a->stride);
 }
 
+/*
+ * libGLcore sends a colour or normal only where the application calls
+ * glColor / glNormal [T]; the GE keeps the current value, so a value it
+ * already holds in this submission is not sent again (Mesa's per-draw
+ * current values and per-vertex arrays repeat them; glxgears' culled back
+ * teeth and the colour inside its split outward strip hung the GE)
+ */
+static void
+put_current(struct impact_cmdbuf *cb, uint32_t hdr, const uint32_t *v, unsigned n,
+            uint32_t *cur, bool *ok)
+{
+   uint32_t *p;
+
+   if (*ok && !memcmp(cur, v, n * sizeof(*v)))
+      return;
+   memcpy(cur, v, n * sizeof(*v));
+   *ok = true;
+   p = impact_cmd_space(cb, n + 1);
+   p[0] = hdr;
+   memcpy(p + 1, v, n * sizeof(*v));
+}
+
+static void emit_color_rgba(const struct impact_vsrc *s, const GLfloat *c, GLuint i,
+                            uint32_t *p);
+
 static void
 emit_color(struct impact_cmdbuf *cb, const struct impact_vsrc *s, GLuint i)
 {
-   uint32_t *p = impact_cmd_space(cb, 5);
+   uint32_t w[5], *p = w;
    const GLfloat *c;
 
-   p[0] = IMP_COLOR4F;
    c = attr_at(&s->color, i);
    if (s->replace == IMPACT_REPLACE_WHITE) {
       p[1] = p[2] = p[3] = p[4] = impact_fui(1.0f);
-      return;
-   }
-   if (s->replace == IMPACT_REPLACE_WHITE_RGB) {
+   } else if (s->replace == IMPACT_REPLACE_WHITE_RGB) {
       p[1] = p[2] = p[3] = impact_fui(1.0f);
       p[4] = impact_fui(s->color.size > 3 ? c[3] : 1.0f);
-      return;
+   } else {
+      emit_color_rgba(s, c, i, p);
    }
+   put_current(cb, IMP_COLOR4F, w + 1, 4, cb->cur_color, &cb->cur_color_ok);
+}
+
+static void
+emit_color_rgba(const struct impact_vsrc *s, const GLfloat *c, GLuint i, uint32_t *p)
+{
    if (s->use_spec) {
       /* single colour: lit secondary colour added before texturing */
       const GLfloat *sp = attr_at(&s->spec, i);
@@ -138,12 +167,12 @@ static void
 emit_normal(struct impact_cmdbuf *cb, const struct impact_vsrc *s, GLuint i)
 {
    const GLfloat *n = attr_at(&s->normal, i);
-   uint32_t *p = impact_cmd_space(cb, 4);
+   const uint32_t w[3] = {
+      impact_fui(n[0] * s->nscale), impact_fui(n[1] * s->nscale),
+      impact_fui(n[2] * s->nscale)
+   };
 
-   p[0] = IMP_NORMAL3F;
-   p[1] = impact_fui(n[0] * s->nscale);
-   p[2] = impact_fui(n[1] * s->nscale);
-   p[3] = impact_fui(n[2] * s->nscale);
+   put_current(cb, IMP_NORMAL3F, w, 3, cb->cur_normal, &cb->cur_normal_ok);
 }
 
 static void
@@ -884,6 +913,7 @@ emit_eval_current(struct impact_context *imp)
    const GLfloat *t = ctx->Current.Attrib[VERT_ATTRIB_TEX0];
    uint32_t *p = impact_cmd_space(&imp->cmd, 14);
 
+   imp->cmd.cur_color_ok = imp->cmd.cur_normal_ok = false;
    p[0] = IMP_COLOR4F;
    p[1] = impact_fui(c[0]);
    p[2] = impact_fui(c[1]);

@@ -741,6 +741,7 @@ impact_set_raster_window(struct impact_context *imp, float x, float y, float z)
       impact_op1(cb, IMP_OP_CLIP_DISABLE, 0x3000 + i);
 
    p = impact_cmd_space(cb, 9);
+   cb->cur_color_ok = false;
    p[0] = IMP_COLOR4F;
    p[1] = impact_fui(c[0]);
    p[2] = impact_fui(c[1]);

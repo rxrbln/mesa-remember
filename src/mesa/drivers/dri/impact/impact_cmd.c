@@ -200,6 +200,7 @@ impact_cmd_submit(struct impact_cmdbuf *cb)
    cb->flags = 0;
    cb->next_sel = impact_sel_first(cb);
    cb->used = 0;
+   cb->cur_color_ok = cb->cur_normal_ok = false;
    return ret;
 }
 
