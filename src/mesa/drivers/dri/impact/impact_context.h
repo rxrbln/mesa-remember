@@ -140,6 +140,9 @@ enum impact_tcl_mode {
    IMPACT_TCL_SW,		/* eye coordinates, lit by tnl */
 };
 
+/* matrix stack levels the GE follows Mesa's pushes to [I: libGLcore's GE stacks, depth unknown] */
+#define IMPACT_GE_STACK 8
+
 struct impact_context {
    struct gl_context glCtx;
    __DRIcontext *driContext;
@@ -165,6 +168,8 @@ struct impact_context {
    GLfloat mat_sent[3][16];
    GLfloat matl_sent[2][5][4];	/* front, back x AMBIENT .. SHININESS */
    GLenum mat_mode;		/* the GE's matrix mode after the matrix atom */
+   bool mat_valid[3];		/* GE top equals mat_sent (impact_matrix.c) */
+   bool ge_pushed[2][IMPACT_GE_STACK + 1];	/* projection, modelview: push the GE followed */
    uint32_t clear_sent[7];	/* clear colour, depth, stencil words (valid as CLEARVAL) */
    enum impact_tcl_mode tcl_mode;
    enum impact_replace tex_replace;
@@ -246,6 +251,10 @@ extern int IMPACT_DEBUG;
  * comparison without board access
  */
 #define IMPACT_DEBUG_NO_SUBMIT	0x4000
+/* matrix calls as libGLcore's GE tokens (impact_matrix.c) instead of the
+ * computed matrices only [I: the GE stack depth, opt-in until board-verified]
+ */
+#define IMPACT_DEBUG_MAT_OPS	0x8000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 
@@ -258,6 +267,7 @@ void impactDestroyContext(__DRIcontext *driContextPriv);
 void impact_flush_cmds(struct impact_context *imp);
 void impact_prim_close(struct impact_context *imp);
 void impact_state_clobber(struct impact_context *imp, GLbitfield atoms);
+void impact_init_matrix_dispatch(struct impact_context *imp);
 void impact_finish(struct impact_context *imp);
 int impact_dma_bo(struct impact_context *imp, struct impact_bo *bo,
                   uint32_t flags);

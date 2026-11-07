@@ -511,9 +511,10 @@ emit_matrix(struct impact_context *imp)
    for (i = 0; i < 3; i++) {
       const GLfloat *v = m[i] ? m[i]->m : identity;
 
-      if (!all && !memcmp(imp->mat_sent[i], v, sizeof(imp->mat_sent[i])))
+      if (!all && imp->mat_valid[i] && !memcmp(imp->mat_sent[i], v, sizeof(imp->mat_sent[i])))
          continue;
       memcpy(imp->mat_sent[i], v, sizeof(imp->mat_sent[i]));
+      imp->mat_valid[i] = true;
       /* the mode only when the GE is in another one (libGLcore: per glMatrixMode) */
       if (mode[i] != cur)
          impact_op1(&imp->cmd, IMP_OP_MATRIX_MODE, mode[i]);
@@ -599,9 +600,9 @@ static const struct {
    { IMPACT_ST_STIPPLE, emit_stipple },
    { IMPACT_ST_LINE, emit_line },
    { IMPACT_ST_POINT, emit_point },
-   { IMPACT_ST_SHADE, emit_shade },
    { IMPACT_ST_LIGHT, emit_light },
    { IMPACT_ST_MATERIAL, emit_material },
+   { IMPACT_ST_SHADE, emit_shade },
    { IMPACT_ST_TRANSFORM, emit_transform },
    { IMPACT_ST_TEXGEN, emit_texgen },
    { IMPACT_ST_TEXTURE, emit_texture },

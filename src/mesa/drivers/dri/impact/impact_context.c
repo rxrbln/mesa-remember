@@ -401,6 +401,7 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
 
    _mesa_initialize_dispatch_tables(ctx);
    _mesa_initialize_vbo_vtxfmt(ctx);
+   impact_init_matrix_dispatch(imp);
    impact_init_eval(ctx);
 
    *error = __DRI_CTX_ERROR_SUCCESS;
