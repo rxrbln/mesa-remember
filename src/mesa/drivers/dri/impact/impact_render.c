@@ -290,6 +290,49 @@ trim_count(GLenum mode, GLuint n)
    }
 }
 
+/* Vertices vbo_copy_vertices copied from a split part of n vertices into
+ * the next part: sent already when the primitive stays open (a triangle
+ * strip part was cut to an even count, its odd vertex is new)
+ */
+static GLuint
+copied_count(GLenum mode, GLuint n)
+{
+   switch (mode) {
+   case GL_LINES:
+      return n % 2;
+   case GL_TRIANGLES:
+      return n % 3;
+   case GL_QUADS:
+      return n % 4;
+   case GL_LINE_STRIP:
+      return MIN2(n, 1);
+   case GL_TRIANGLE_STRIP:
+      return MIN2(n, 2);
+   case GL_QUAD_STRIP:
+      return n <= 1 ? n : 2 + n % 2;
+   case GL_TRIANGLE_FAN:
+   case GL_POLYGON:
+      return MIN2(n, 2);
+   default:
+      return 0;
+   }
+}
+
+/* The open primitive's End; below its minimum it is taken out again */
+void
+impact_prim_close(struct impact_context *imp)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+
+   if (imp->prim_mode < 0)
+      return;
+   if (!trim_count(imp->prim_mode, imp->prim_total) && imp->prim_begin_pos < cb->used)
+      cb->used = imp->prim_begin_pos;
+   else
+      impact_op0(cb, prim_end[imp->prim_mode]);
+   imp->prim_mode = -1;
+}
+
 static void
 emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
            struct impact_vsrc *s)
@@ -309,10 +352,56 @@ emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
       const struct _mesa_prim *prim = &VB->Primitive[i];
       GLuint start = prim->start, count = prim->count;
       GLenum mode = prim->mode;
-      bool close = false;
+      bool close = false, cont;
 
       if (!count || mode > GL_POLYGON)
          continue;
+
+      /*
+       * libGLcore sends one Begin/End per glBegin/glEnd [T]: a part Mesa's
+       * vertex buffer split leaves open stays open, its continuation goes
+       * on after the vertices copied into it, without a new Begin
+       */
+      if (mode != GL_LINE_LOOP) {
+         cont = !prim->begin && imp->prim_mode == (int) mode;
+         if (!cont)
+            impact_prim_close(imp);
+         /* display lists pad an open part to the minimum with its last index */
+         if (!prim->end && VB->Elts)
+            while (count > 1 && VB->Elts[start + count - 1] == VB->Elts[start + count - 2] &&
+                   count <= 4)
+               count--;
+         if (cont) {
+            GLuint skip = MIN2(copied_count(mode, imp->prim_part), count);
+
+            imp->prim_part = count;
+            start += skip;
+            count -= skip;
+         } else {
+            if (prim->end) {
+               count = trim_count(mode, count);
+               if (!count)
+                  continue;
+            }
+            imp->prim_part = count;
+            impact_op0(cb, prim_begin[mode]);
+            imp->prim_begin_pos = cb->used - 1;
+            imp->prim_total = 0;
+         }
+         for (j = start; j < start + count; j++)
+            emit_vertex(cb, s, vidx(VB, j));
+         imp->prim_total += count;
+         if (prim->end) {
+            impact_op0(cb, prim_end[mode]);
+            imp->prim_mode = -1;
+         } else {
+            imp->prim_mode = mode;
+         }
+         if (imp->prim_mode < 0 && cb->used > IMPACT_FLUSH_WORDS)
+            impact_flush_cmds(imp);
+         continue;
+      }
+      impact_prim_close(imp);
 
       /* a split line loop: strip, closed by tnl's copy of the first vertex */
       if (mode == GL_LINE_LOOP && !(prim->begin && prim->end)) {
@@ -450,9 +539,12 @@ impact_run_hwtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 
    /* feedback, selection, user framebuffers and fallbacks: tnl + swrast */
    if (ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
-       impact_check_fallback(imp))
+       impact_check_fallback(imp)) {
+      impact_prim_close(imp);
       return GL_TRUE;
+   }
    if (!impact_hw_tcl_possible(ctx)) {
+      impact_prim_close(imp);
       impact_set_tcl_mode(imp, IMPACT_TCL_SW);
       return GL_TRUE;
    }
@@ -699,6 +791,7 @@ eval_on_ge(struct gl_context *ctx, bool two_d)
    if (IMPACT_DEBUG & IMPACT_DEBUG_SW_EVAL)
       return false;
    FLUSH_VERTICES(ctx, 0, 0);
+   impact_prim_close(imp);
    impact_prepare_render(imp);
    if (ctx->NewState)
       _mesa_update_state(ctx);
@@ -838,6 +931,7 @@ impactClear(struct gl_context *ctx, GLbitfield mask)
    struct gl_framebuffer *fb = ctx->DrawBuffer;
 
    FLUSH_VERTICES(ctx, 0, 0);
+   impact_prim_close(imp);
    impact_prepare_render(imp);
    if (ctx->NewState)
       _mesa_update_state(ctx);

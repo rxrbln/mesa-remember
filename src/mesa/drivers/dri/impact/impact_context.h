@@ -157,6 +157,12 @@ struct impact_context {
    bool tex_replace_white;	/* GE lighting off for REPLACE (whitereplace) */
    bool tex_on;			/* texturing enabled in the GE */
    GLbitfield fallback;		/* IMPACT_FALLBACK_* of the last draw */
+   /* a GE primitive left open across a Mesa vertex buffer split (as
+    * libGLcore streams one Begin/End), its mode or -1, the split part's
+    * vertex count, the vertices since Begin and the Begin word's position
+    */
+   int prim_mode;
+   GLuint prim_part, prim_total, prim_begin_pos;
 
    /* ERAM block of the pixel-map LUT (ERAM_ALLOC index) and its tables */
    bool lut_valid;
@@ -232,6 +238,7 @@ GLboolean impactCreateContext(gl_api api, const struct gl_config *mesaVis,
                               unsigned *error, void *sharedContextPrivate);
 void impactDestroyContext(__DRIcontext *driContextPriv);
 void impact_flush_cmds(struct impact_context *imp);
+void impact_prim_close(struct impact_context *imp);
 void impact_finish(struct impact_context *imp);
 int impact_dma_bo(struct impact_context *imp, struct impact_bo *bo,
                   uint32_t flags);

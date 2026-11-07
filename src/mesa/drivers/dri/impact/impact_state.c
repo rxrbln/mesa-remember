@@ -555,6 +555,10 @@ impact_validate_state(struct impact_context *imp)
 {
    unsigned i;
 
+   /* state words only outside a primitive */
+   if (imp->dirty)
+      impact_prim_close(imp);
+
    for (i = 0; i < ARRAY_SIZE(atoms); i++) {
       if (imp->dirty & atoms[i].atom) {
          imp->dirty &= ~atoms[i].atom;

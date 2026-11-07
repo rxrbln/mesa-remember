@@ -59,6 +59,7 @@ impact_flush_cmds(struct impact_context *imp)
    struct gl_framebuffer *fb = imp->glCtx.DrawBuffer;
    unsigned i;
 
+   impact_prim_close(imp);
    if (!imp->cmd.used)
       return;
 
@@ -312,6 +313,7 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
    }
    imp->cmd.hw_ctx = imp->hw_ctx;
    imp->cmd.pp_off = IMPACT_DEBUG & IMPACT_DEBUG_NO_PP_CACHE;
+   imp->prim_mode = -1;
 
    _mesa_init_driver_functions(&functions);
    _tnl_init_driver_draw_function(&functions);
