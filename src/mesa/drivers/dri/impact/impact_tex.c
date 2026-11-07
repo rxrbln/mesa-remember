@@ -79,6 +79,7 @@ enum { IMPACT_TEX_L, IMPACT_TEX_LA, IMPACT_TEX_RGB, IMPACT_TEX_RGBA };
 struct impact_tex_class {
    uint8_t kind, size;
    bool big;		/* C = 2: 16 KiB units, L/LA channel-placed */
+   bool alpha;		/* ALPHA in an L channel: 0x111 bit 9, env field 3 */
    uint32_t r111;	/* 0x111 without env, enable and channel select */
    uint32_t r180;	/* storage size bits of 0x180 */
    uint32_t r1a1;	/* 0x1a1 without channel and mipmap field */
@@ -86,7 +87,7 @@ struct impact_tex_class {
 };
 
 #define TEX_CLASS(big, kind, size) { \
-   kind, size, big, \
+   kind, size, big, false, \
    ((size) < 2 ? 0x40000u : 0x10000u) | ((kind) >= 2 ? 0x800u : 0x400u) | \
       (kind) << 3 | ((big) ? 0x40u : 0), \
    (size) << 2, 0x34000u | (kind) << 1 | (size) << 5, \
@@ -100,6 +101,15 @@ static const struct impact_tex_class tex_classes[2][4][3] = {
      TEX_KIND(false, IMPACT_TEX_RGB), TEX_KIND(false, IMPACT_TEX_RGBA) },
    { TEX_KIND(true, IMPACT_TEX_L), TEX_KIND(true, IMPACT_TEX_LA),
      TEX_KIND(true, IMPACT_TEX_RGB), TEX_KIND(true, IMPACT_TEX_RGBA) },
+};
+
+/* ALPHA with C = 2 as libGLcore: the 8-bit L upload on a placed channel,
+ * 0x111 0x40000 | 0x200 (instead of L's 0x400) | 0x40 (irixemu texfmt,
+ * 0x111 0x402c7 = this | channel 1 << 7 | env 3 << 1 | enable [T])
+ */
+static const struct impact_tex_class class_alpha_big = {
+   IMPACT_TEX_L, 1, true, true, 0x40000u | 0x200u | 0x40u, 1 << 2,
+   0x34000u | 1 << 5, 0x90u
 };
 
 #define class_rgba	tex_classes[0][IMPACT_TEX_RGBA][0]
@@ -129,9 +139,10 @@ tex_size(bool big, unsigned kind, GLint ifmt)
    }
 }
 
-/* Class of a texture: L, LA, RGB from the base format, everything else
- * (ALPHA and INTENSITY emit nothing in the vendor client [T], white colour
- * for ALPHA) RGBA.  12/16-bit storage is uploaded for luminance only, by the
+/* Class of a texture: L, LA, RGB from the base format; ALPHA with C = 2 in
+ * an L channel as libGLcore uploads it (irixemu texfmt [T]), with C = 0 RGBA
+ * with white colour [no capture]; INTENSITY (refused by libGLcore as a
+ * pixel format [T]) RGBA.  12/16-bit storage is uploaded for luminance only, by the
  * vendor's RGBA-host path with clamp 65535 and 16-bit packing (traced for
  * one 16x16 level [T]); larger or mipmapped L12/L16 and 12/16-bit LA, RGB,
  * RGBA are stored 8-bit [their deep upload not done]
@@ -154,6 +165,11 @@ tex_class(const struct impact_screen *screen, GLenum base, GLint ifmt,
       break;
    case GL_LUMINANCE_ALPHA:
       kind = IMPACT_TEX_LA;
+      break;
+   case GL_ALPHA:
+      if (big)
+         return &class_alpha_big;
+      kind = IMPACT_TEX_RGBA;
       break;
    default:
       kind = IMPACT_TEX_RGBA;
@@ -647,6 +663,9 @@ host_fmt(mesa_format f)
       return &host_la;
    case MESA_FORMAT_RGB_UNORM8:
       return &host_rgb;
+   case MESA_FORMAT_A_UNORM8:
+      /* ALPHA texels go up as L bytes (libGLcore 0x159 0xc00090 [T]) */
+      return &host_l;
    default:
       return &host_rgba;
    }
@@ -1018,6 +1037,15 @@ env_bits(GLenum mode)
    }
 }
 
+/* The env field of 0x111: ALPHA in an L channel sends 3 for every mode
+ * (irixemu texfmt REPLACE / MODULATE / BLEND [T])
+ */
+static uint32_t
+tex_env(const struct impact_texobj *t, GLenum mode)
+{
+   return t->cls->alpha ? 3 << 1 : env_bits(mode);
+}
+
 static void
 emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
                   const struct impact_host_fmt *f, int sel, unsigned W,
@@ -1088,7 +1116,7 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    tex3d_words(t->cls, W, H, D, &w);
    if (D == 1) {
       emit_level_upload(imp, t, f, sel, W, H, 0, w.r1a2, false,
-                        env_bits(impact_env_mode(&imp->glCtx)));
+                        tex_env(t, impact_env_mode(&imp->glCtx)));
       return;
    }
    impact_ge_fence(cb);
@@ -1151,7 +1179,8 @@ copy_slice(struct gl_context *ctx, struct gl_texture_image *img,
          }
       }
       /* ALPHA images are stored with zero colour, the board sees RGBA */
-      if (f == &host_rgba && img->_BaseFormat == GL_ALPHA)
+      if (f == &host_rgba && img->_BaseFormat == GL_ALPHA &&
+          img->TexFormat != MESA_FORMAT_A_UNORM8)
          for (x = 0; x < W; x++)
             dst[4 * x + 0] = dst[4 * x + 1] = dst[4 * x + 2] = 0xff;
    }
@@ -1216,7 +1245,7 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
        */
       emit_level_upload(imp, t, f, sel, W, H, hwlevel,
                         (ilog2(H) << 8) | (ilog2(W) << 4) | hwlevel, mip,
-                        env_bits(impact_env_mode(ctx)));
+                        tex_env(t, impact_env_mode(ctx)));
    impact_staging_put(imp, bo);
    return sel >= 0;
 }
@@ -1399,10 +1428,13 @@ impact_tex_filter_word(GLenum min, GLenum mag, GLenum wrap_s, GLenum wrap_t)
  */
 uint32_t impact_color12(float c);
 
+/* libGLcore: trunc(c * 4096) (irixemu texfmt env colour 0.9 -> 3686 [T]),
+ * 1.0 held at the 12-bit maximum [I]
+ */
 uint32_t
 impact_color12(float c)
 {
-   return (uint32_t)(CLAMP(c, 0.0f, 1.0f) * 4095.0f);
+   return MIN2((uint32_t)(CLAMP(c, 0.0f, 1.0f) * 4096.0f), 4095u);
 }
 
 static uint32_t
@@ -1452,7 +1484,7 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
            hq->tag_180 },
       };
       const uint32_t r111[3] = {
-         0x111, tex_r111(t) | env_bits(impact_env_mode(ctx)) | 1,
+         0x111, tex_r111(t) | tex_env(t, impact_env_mode(ctx)) | 1,
          hq->tag_111
       };
       const uint32_t r184[3][3] = {
@@ -1598,7 +1630,7 @@ impact_emit_texture_state(struct impact_context *imp)
    nlevels = tex_levels(tobj, samp, w, h);
 
    /* register 0x111: class word, env bits, bit 0 enabled [T] */
-   env = tex_r111(t) | env_bits(impact_env_mode(ctx));
+   env = tex_r111(t) | tex_env(t, impact_env_mode(ctx));
 
    if (u->EnvMode == GL_BLEND) {
       const uint32_t ec[2][3] = {
@@ -1671,6 +1703,11 @@ impactChooseTextureFormat(struct gl_context *ctx, GLenum target,
          return MESA_FORMAT_LA_UNORM8;
       case GL_RGB:
          return MESA_FORMAT_RGB_UNORM8;
+      case GL_ALPHA:
+         /* C = 2: an L channel (tex_class) */
+         if (IMPACT_CONTEXT(ctx)->screen->tram_big)
+            return MESA_FORMAT_A_UNORM8;
+         break;
       }
    }
    return MESA_FORMAT_RGBA_UNORM8;
