@@ -10,7 +10,8 @@
  * PIO strips of at most 48 texels below (1.4), the level table 0x10e80+i
  * carries address and format | tile columns (1.2), non-mipmapped textures
  * wider or taller than 32 get the board-rendered reduced levels (1.3).
- * Texture state words as 2.1..2.4.  One unit; 1-D, 2-D and 3-D (level 0).
+ * Texture state words as 2.1..2.4.  One unit; 1-D, 2-D and 3-D (level 0,
+ * level table w2 the slice pitch).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -1644,6 +1645,9 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 			hw->texlevel[i][0] = t->bo->board_base + t->off[i];
 			hw->texlevel[i][1] = ody_storages[st].level_fmt << 16 |
 					     ody_tex_cols(MAX2(w >> i, 1));
+			/* 3-D: log2 of the tiles of one slice, the slice pitch (ts-3d-*, T) */
+			if (is3d)
+				hw->texlevel[i][2] = ody_log2(ody_tex_cols(w) * ((h + 15) / 16));
 		} else if (i <= ody_log2(maxw)) {
 			hw->texlevel[i][1] = ody_storages[st].level_fmt << 16;
 		}
