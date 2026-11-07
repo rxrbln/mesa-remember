@@ -856,12 +856,11 @@ static void ody_emit_tex(struct ody_context *octx, const struct ody_hw *o, const
 		ody_out_n(octx, tex_const, ARRAY_SIZE(tex_const));
 	}
 	/*
-	 * libGLcore sends all 64 entries (1.2); the board keeps them: the ones
-	 * that differ, entry 60 always (the reductions write it directly)
+	 * all entries as libGLcore (1.2): with only the changed ones a texture
+	 * switch samples texels of the texture before (two-pass lightmap scene)
 	 */
 	for (i = 0; i < levels; i++)
-		if (force || i == 60 || memcmp(o->texlevel[i], n->texlevel[i], sizeof(n->texlevel[i])))
-			ody_out_pkt(octx, ODY_R_TEXLEVEL(i), n->texlevel[i], 3);
+		ody_out_pkt(octx, ODY_R_TEXLEVEL(i), n->texlevel[i], 3);
 	ody_cmd_space(octx, 3);
 	ody_out(octx, ODY_R_06);
 	ody_out(octx, 0);
