@@ -264,6 +264,32 @@ vidx(const struct vertex_buffer *VB, GLuint j)
    return VB->Elts ? VB->Elts[j] : j;
 }
 
+/* Vertices of a primitive the GE can take: a buffer split leaves fragments
+ * such as a 2-vertex quad strip, which GL drops and which hung the GE
+ * (glxgears: culled teeth quads, then the split outward strip)
+ */
+static GLuint
+trim_count(GLenum mode, GLuint n)
+{
+   switch (mode) {
+   case GL_POINTS:
+      return n;
+   case GL_LINES:
+      return n & ~1u;
+   case GL_LINE_LOOP:
+   case GL_LINE_STRIP:
+      return n >= 2 ? n : 0;
+   case GL_TRIANGLES:
+      return n - n % 3;
+   case GL_QUADS:
+      return n & ~3u;
+   case GL_QUAD_STRIP:
+      return n >= 4 ? n & ~1u : 0;
+   default:
+      return n >= 3 ? n : 0;
+   }
+}
+
 static void
 emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
            struct impact_vsrc *s)
@@ -297,6 +323,9 @@ emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
             count--;
          }
       }
+      count = trim_count(mode, count);
+      if (!count)
+         continue;
 
       impact_op0(cb, prim_begin[mode]);
       for (j = start; j < start + count; j++)
