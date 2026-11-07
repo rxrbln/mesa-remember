@@ -64,11 +64,22 @@ op_if(struct impact_cmdbuf *cb, unsigned op, uint32_t i, unsigned n,
    impact_opv(cb, op, n + 1, w);
 }
 
+/* Eye-space light, clip and texgen words under an identity GE modelview: the
+ * matrix atom (after these atoms) loads the real one again, whatever it sent
+ * before (irixemu geom scenes 2/3: a skipped reload drew with identity [T])
+ */
 static void
-load_identity_modelview(struct impact_cmdbuf *cb)
+load_identity_modelview(struct impact_context *imp)
 {
-   impact_op1(cb, IMP_OP_MATRIX_MODE, GL_MODELVIEW);
-   impact_op0(cb, IMP_OP_LOAD_IDENTITY);
+   impact_op1(&imp->cmd, IMP_OP_MATRIX_MODE, GL_MODELVIEW);
+   impact_op0(&imp->cmd, IMP_OP_LOAD_IDENTITY);
+   imp->mat_mode = GL_MODELVIEW;
+   imp->mat_valid[2] = false;
+   /* the matrix atom's last words no longer hold on the GE, also when it
+    * was dirty before this atom (emit_atom clobbers only newly dirty ones)
+    */
+   imp->atom_cache[ffs(IMPACT_ST_MATRIX) - 1].ok = false;
+   imp->dirty |= IMPACT_ST_MATRIX;
 }
 
 /* Viewport 0x3310 x y w h (window coordinates), DepthRange 0x4808 [T] */
@@ -216,7 +227,7 @@ emit_light(struct impact_context *imp)
       return;
    }
 
-   load_identity_modelview(cb);
+   load_identity_modelview(imp);
    for (i = 0; i < ctx->Const.MaxLights; i++) {
       const struct gl_light_uniforms *l = &ctx->Light.LightSource[i];
       const float att[5] = {
@@ -350,7 +361,7 @@ emit_transform(struct impact_context *imp)
    impact_op1(cb, IMP_OP_NORMALIZE,
               imp->tcl_mode == IMPACT_TCL_HW && ctx->Transform.Normalize);
 
-   load_identity_modelview(cb);
+   load_identity_modelview(imp);
    for (i = 0; i < ctx->Const.MaxClipPlanes; i++) {
       if (ctx->Transform.ClipPlanesEnabled & (1 << i)) {
          op_if(cb, IMP_OP_CLIP_PLANE, 0x3000 + i, 4,
@@ -376,7 +387,7 @@ emit_texgen(struct impact_context *imp)
    bool ge_mv = false;
    unsigned i;
 
-   load_identity_modelview(cb);
+   load_identity_modelview(imp);
    for (i = 0; i < 4; i++) {
       const bool on = imp->tcl_mode == IMPACT_TCL_HW &&
                       (u->TexGenEnabled & (1 << i));
