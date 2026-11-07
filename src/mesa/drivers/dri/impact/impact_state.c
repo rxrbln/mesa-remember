@@ -162,7 +162,8 @@ emit_stencil(struct impact_context *imp)
               ctx->Stencil.Enabled && has_stencil);
    impact_opv(&imp->cmd, IMP_OP_STENCIL_FUNC, 3, func);
    impact_opv(&imp->cmd, IMP_OP_STENCIL_OP, 3, ops);
-   impact_op1(&imp->cmd, IMP_OP_STENCIL_MASK, ctx->Stencil.WriteMask[0] & 0xff);
+   /* the raw mask as libGLcore sends it (glStencilMask(~0u): 0xffffffff [T]) */
+   impact_op1(&imp->cmd, IMP_OP_STENCIL_MASK, ctx->Stencil.WriteMask[0]);
 }
 
 /* Alpha test, blend (raw enums), logic op, dither (enable value 3), mask */

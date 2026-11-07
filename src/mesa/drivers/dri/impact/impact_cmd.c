@@ -91,8 +91,12 @@ impact_cmd_grow(struct impact_cmdbuf *cb, unsigned n)
 /* Data selectors 1 and 3: IRIX keeps selector 2 for the kernel's texture
  * backing and its user DMA wrappers refuse it (mgras_dma.o [S])
  */
-/* libGLcore loads through selector 3 (0xa7 [T]); 1 serves a second host
- * object of a submission.  max_sel + 1: none left.
+/* libGLcore loads every texture through selector 3 (0xa7) and the IRIX X
+ * server's copies use 3 for both directions (irixemu reload, texstrip,
+ * decal, lightmap, xcopy [T]): one host object per submission, a second
+ * one flushes first (impact_dma_bo); the board hung and 100% of decal /
+ * lightmap pixels differed where a second load took selector 1.
+ * max_sel + 1: none left.
  */
 static unsigned
 impact_sel_first(const struct impact_cmdbuf *cb)
@@ -103,7 +107,8 @@ impact_sel_first(const struct impact_cmdbuf *cb)
 static unsigned
 impact_sel_next(const struct impact_cmdbuf *cb, unsigned sel)
 {
-   return sel == 3 ? 1 : cb->max_sel + 1;
+   (void) sel;
+   return cb->max_sel + 1;
 }
 
 bool

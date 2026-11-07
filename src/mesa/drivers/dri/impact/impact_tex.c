@@ -953,6 +953,8 @@ strip_texels(const struct impact_context *imp)
  * strip rows of 32 words and more: coalesced RGBA lines alternate between
  * them, other rows are halved [T: t-size-*, t-slot-*, t-host-*-128]
  */
+static unsigned tex_pitch(unsigned W, const struct impact_host_fmt *f);
+
 static void
 upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
              const struct impact_host_fmt *f, int sel, unsigned W,
@@ -1016,7 +1018,7 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
    if (dma_coalesce)
       impact_emit_dma_rows(imp, sel, 0, H * D, rowbytes);
    else
-      impact_emit_dma_write(imp, sel, W * f->cpp, x0 * f->cpp, H * D, rowbytes);
+      impact_emit_dma_write(imp, sel, tex_pitch(W, f), x0 * f->cpp, H * D, rowbytes);
    impact_reglist_b(&imp->cmd, r156, 1);
 }
 
@@ -1066,11 +1068,12 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    static const uint32_t save_rss[5] = { 0xffffffff, 0x01400000, 0, 0, 3 };
    unsigned x, tw;
 
-   impact_ge_fence(cb);
+   /* TexDisable, 0x1a0/0x18b/0x111, 0x5f04, then the fence (irixemu texstrip [T]) */
    impact_pp_stages_reset(cb);
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
+   impact_ge_fence(cb);
    impact_reg1(cb, 0x1a1, tex_r1a1(t) | (mip ? 0xe00 : 0), hq->tag_1a1);
    impact_reg1(cb, 0x1a2, r1a2, hq->tag_1a2);
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
@@ -1119,11 +1122,12 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
                         tex_env(t, impact_env_mode(&imp->glCtx)));
       return;
    }
-   impact_ge_fence(cb);
+   /* TexDisable, 0x1a0/0x18b/0x111, 0x5f04, then the fence (irixemu texstrip [T]) */
    impact_pp_stages_reset(cb);
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
+   impact_ge_fence(cb);
    impact_reg1(cb, 0x1a1, tex_r1a1(t), hq->tag_1a1);
    impact_reg1(cb, 0x1a2, w.r1a2, hq->tag_1a2);
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
@@ -1149,7 +1153,17 @@ upload_fmt(const struct impact_texobj *t, const struct gl_texture_image *img)
    return host_fmt(img->TexFormat);
 }
 
-/* One slice of an image as packed rows of the host layout f */
+/* Host rows padded to 4 bytes: libGLcore DMAs the application's rows at
+ * the default UNPACK_ALIGNMENT (irixemu texstrip: pitch 8 for the 2x2 and 4
+ * for the 1x1 RGB level, where packed rows put row 1 of 2x2 at byte 6 [T])
+ */
+static unsigned
+tex_pitch(unsigned W, const struct impact_host_fmt *f)
+{
+   return ALIGN(W * f->cpp, 4);
+}
+
+/* One slice of an image as rows of the host layout f at tex_pitch */
 static bool
 copy_slice(struct gl_context *ctx, struct gl_texture_image *img,
            unsigned slice, const struct impact_host_fmt *f, GLubyte *dst)
@@ -1164,7 +1178,7 @@ copy_slice(struct gl_context *ctx, struct gl_texture_image *img,
                                &map, &stride);
    if (!map)
       return false;
-   for (y = 0; y < H; y++, dst += W * f->cpp) {
+   for (y = 0; y < H; y++, dst += tex_pitch(W, f)) {
       const GLubyte *s = map + y * stride;
 
       if (src == f) {
@@ -1200,12 +1214,12 @@ upload_3d(struct impact_context *imp, struct impact_texobj *t,
 
    const struct impact_host_fmt *f = upload_fmt(t, img);
 
-   bo = impact_staging_get(imp, (uint64_t) W * H * D * f->cpp);
+   bo = impact_staging_get(imp, (uint64_t) tex_pitch(W, f) * H * D);
    if (!bo)
       return false;
    for (z = 0; z < D; z++) {
       if (!copy_slice(ctx, img, z, f,
-                      (GLubyte *) bo->map + (size_t) z * W * H * f->cpp)) {
+                      (GLubyte *) bo->map + (size_t) z * tex_pitch(W, f) * H)) {
          impact_staging_put(imp, bo);
          return false;
       }
@@ -1229,7 +1243,7 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
    struct impact_bo *bo;
    int sel;
 
-   bo = impact_staging_get(imp, (uint64_t) W * H * f->cpp);
+   bo = impact_staging_get(imp, (uint64_t) tex_pitch(W, f) * H);
    if (!bo)
       return false;
    if (!copy_slice(ctx, img, 0, f, bo->map)) {
