@@ -164,6 +164,8 @@ struct impact_context {
     * holds, valid while their atom's cache is */
    GLfloat mat_sent[3][16];
    GLfloat matl_sent[2][5][4];	/* front, back x AMBIENT .. SHININESS */
+   GLenum mat_mode;		/* the GE's matrix mode after the matrix atom */
+   uint32_t clear_sent[7];	/* clear colour, depth, stencil words (valid as CLEARVAL) */
    enum impact_tcl_mode tcl_mode;
    enum impact_replace tex_replace;
    bool tex_replace_white;	/* GE lighting off for REPLACE (whitereplace) */

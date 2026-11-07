@@ -283,8 +283,34 @@ emit_material(struct impact_context *imp)
        imp->tex_replace_white)
       return;
 
-   /* the faces' values the GE does not hold yet, one packet when equal [T: one
-    * FRONT AMBIENT_AND_DIFFUSE packet per glMaterial] */
+   /* AMBIENT and DIFFUSE equal on a face: one AMBIENT_AND_DIFFUSE packet [T: libGLcore's
+    * glMaterialfv(FRONT, AMBIENT_AND_DIFFUSE) packet] */
+   for (i = 0; i < 2; i++) {
+      const GLfloat *amb = m[MAT_ATTRIB_FRONT_AMBIENT + i], *dif = m[MAT_ATTRIB_FRONT_DIFFUSE + i];
+      const bool na = all || memcmp(imp->matl_sent[i][0], amb, 4 * sizeof(GLfloat));
+      const bool nd = all || memcmp(imp->matl_sent[i][1], dif, 4 * sizeof(GLfloat));
+      const GLfloat *oamb = m[MAT_ATTRIB_FRONT_AMBIENT + !i], *odif = m[MAT_ATTRIB_FRONT_DIFFUSE + !i];
+      uint32_t w[6] = { i ? GL_BACK : GL_FRONT, GL_AMBIENT_AND_DIFFUSE, 0, 0, 0, 0 };
+      unsigned k;
+
+      if ((!na && !nd) || memcmp(amb, dif, 4 * sizeof(GLfloat)))
+         continue;
+      /* both faces equal and both new: one FRONT_AND_BACK packet, the back face then done */
+      if (!i && !memcmp(amb, oamb, 4 * sizeof(GLfloat)) && !memcmp(oamb, odif, 4 * sizeof(GLfloat)) &&
+          (all || memcmp(imp->matl_sent[1][0], oamb, 4 * sizeof(GLfloat)) ||
+           memcmp(imp->matl_sent[1][1], odif, 4 * sizeof(GLfloat)))) {
+         w[0] = GL_FRONT_AND_BACK;
+         memcpy(imp->matl_sent[1][0], oamb, 4 * sizeof(GLfloat));
+         memcpy(imp->matl_sent[1][1], odif, 4 * sizeof(GLfloat));
+      }
+      for (k = 0; k < 4; k++)
+         w[2 + k] = impact_fui(amb[k]);
+      impact_opv(&imp->cmd, IMP_OP_MATERIAL, 6, w);
+      memcpy(imp->matl_sent[i][0], amb, 4 * sizeof(GLfloat));
+      memcpy(imp->matl_sent[i][1], dif, 4 * sizeof(GLfloat));
+   }
+
+   /* the faces' values the GE does not hold yet, one packet when equal */
    for (i = 0; i < ARRAY_SIZE(mats); i++) {
       const unsigned f = mats[i].attr, b = f + 1, sz = mats[i].n * sizeof(GLfloat);
       const bool nf = all || memcmp(imp->matl_sent[0][i], m[f], sz);
@@ -461,16 +487,6 @@ emit_point(struct impact_context *imp)
    impact_op1(&imp->cmd, IMP_OP_POINT_SMOOTH, ctx->Point.SmoothFlag);
 }
 
-static void
-load_matrix(struct impact_cmdbuf *cb, GLenum mode, const GLmatrix *m)
-{
-   impact_op1(cb, IMP_OP_MATRIX_MODE, mode);
-   if (m)
-      impact_opf(cb, IMP_OP_LOAD_MATRIX, 16, m->m);
-   else
-      impact_op0(cb, IMP_OP_LOAD_IDENTITY);
-}
-
 /* Matrix stack tops by LoadMatrix; Mesa keeps the stacks.  The software
  * path sends eye coordinates: identity modelview, texture matrix applied.
  */
@@ -482,6 +498,7 @@ emit_matrix(struct impact_context *imp)
    struct gl_context *ctx = &imp->glCtx;
    const bool hw = imp->tcl_mode == IMPACT_TCL_HW;
    const bool all = !imp->atom_cache[ffs(IMPACT_ST_MATRIX) - 1].ok;
+   GLenum cur = all ? GL_NONE : imp->mat_mode;
    const GLmatrix *m[3] = {
       ctx->ProjectionMatrixStack.Top,
       hw ? ctx->TextureMatrixStack[0].Top : NULL,
@@ -497,8 +514,16 @@ emit_matrix(struct impact_context *imp)
       if (!all && !memcmp(imp->mat_sent[i], v, sizeof(imp->mat_sent[i])))
          continue;
       memcpy(imp->mat_sent[i], v, sizeof(imp->mat_sent[i]));
-      load_matrix(&imp->cmd, mode[i], m[i]);
+      /* the mode only when the GE is in another one (libGLcore: per glMatrixMode) */
+      if (mode[i] != cur)
+         impact_op1(&imp->cmd, IMP_OP_MATRIX_MODE, mode[i]);
+      cur = mode[i];
+      if (m[i])
+         impact_opf(&imp->cmd, IMP_OP_LOAD_MATRIX, 16, m[i]->m);
+      else
+         impact_op0(&imp->cmd, IMP_OP_LOAD_IDENTITY);
    }
+   imp->mat_mode = cur;
 }
 
 /* DrawBuffer / ReadBuffer: 0xed08 {draw_sel / read_sel, enum} + 0x490c /

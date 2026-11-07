@@ -34,6 +34,8 @@
  * objects (textures in host memory) run through swsetup/swrast.
  */
 
+#include <strings.h>
+
 #include "main/glheader.h"
 #include "main/accum.h"
 #include "main/context.h"
@@ -1061,10 +1063,25 @@ impactClear(struct gl_context *ctx, GLbitfield mask)
       return;
 
    impact_validate_state(imp);
-   impact_opf(cb, IMP_OP_CLEAR_COLOR, 4, ctx->Color.ClearColor.f);
-   impact_op1(cb, IMP_OP_CLEAR_DEPTH,
-              (uint32_t)(CLAMP(ctx->Depth.Clear, 0.0, 1.0) * 0xffffff));
-   impact_op1(cb, IMP_OP_CLEAR_STENCIL, ctx->Stencil.Clear & 0xff);
+   /* the clear values when they change, as libGLcore per glClearColor/Depth/Stencil */
+   {
+      struct impact_atom_cache *c = &imp->atom_cache[ffs(IMPACT_ST_CLEARVAL) - 1];
+      uint32_t v[7];
+      unsigned k;
+
+      for (k = 0; k < 4; k++)
+         v[k] = impact_fui(ctx->Color.ClearColor.f[k]);
+      v[4] = (uint32_t)(CLAMP(ctx->Depth.Clear, 0.0, 1.0) * 0xffffff);
+      v[5] = ctx->Stencil.Clear & 0xff;
+      v[6] = 0;
+      if (!c->ok || memcmp(imp->clear_sent, v, sizeof(v))) {
+         impact_opv(cb, IMP_OP_CLEAR_COLOR, 4, v);
+         impact_op1(cb, IMP_OP_CLEAR_DEPTH, v[4]);
+         impact_op1(cb, IMP_OP_CLEAR_STENCIL, v[5]);
+         memcpy(imp->clear_sent, v, sizeof(v));
+         c->ok = true;
+      }
+   }
 
    if (mask & BUFFER_BITS_COLOR)
       impact_op0(cb, IMP_OP_CLEAR_COLOR_BUF);
