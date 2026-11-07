@@ -172,7 +172,7 @@ impact_cmd_submit(struct impact_cmdbuf *cb)
    unsigned i;
    int ret = 0;
 
-   if (cb->used) {
+   if (cb->used && !cb->no_submit) {
       memset(&req, 0, sizeof(req));
       req.cmds = (uintptr_t) cb->words;
       req.ndw = cb->used;

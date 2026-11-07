@@ -228,6 +228,10 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_TRAM_OWN	0x2000
 /* send every pixel-path block, no cache */
 #define IMPACT_DEBUG_NO_PP_CACHE	0x200
+/* build and (with cmd) print the submissions, send none: streams for vendor
+ * comparison without board access
+ */
+#define IMPACT_DEBUG_NO_SUBMIT	0x4000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 

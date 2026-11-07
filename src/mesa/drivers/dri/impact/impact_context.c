@@ -81,6 +81,8 @@ impact_flush_cmds(struct impact_context *imp)
       fprintf(stderr, "\n");
    }
 
+   if (IMPACT_DEBUG & IMPACT_DEBUG_NO_SUBMIT)
+      imp->cmd.no_submit = true;
    /* a rejected stream leaves the board state unknown */
    if (impact_cmd_submit(&imp->cmd))
       impact_pp_invalidate(&imp->cmd);

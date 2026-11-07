@@ -70,6 +70,7 @@ struct impact_cmdbuf {
    /* current colour and normal words the GE holds in this submission */
    uint32_t cur_color[4], cur_normal[3];
    bool cur_color_ok, cur_normal_ok;
+   bool no_submit;		/* IMPACT_DEBUG nosubmit */
 };
 
 bool impact_cmd_init(struct impact_cmdbuf *cb, int fd, unsigned max_sel,

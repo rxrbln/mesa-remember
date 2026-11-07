@@ -72,6 +72,7 @@ static const struct debug_control debug_control[] = {
    { "zoomany", IMPACT_DEBUG_ZOOM_ANY },
    { "sweval", IMPACT_DEBUG_SW_EVAL },
    { "tramown", IMPACT_DEBUG_TRAM_OWN },
+   { "nosubmit", IMPACT_DEBUG_NO_SUBMIT },
    { NULL,   0 }
 };
 
