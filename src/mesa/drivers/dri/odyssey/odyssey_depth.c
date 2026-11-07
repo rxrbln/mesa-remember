@@ -227,27 +227,33 @@ static void ody_ds_draw_state(struct ody_context *octx, struct ody_renderbuffer 
 	hs->buffer[2] = ody_buffer_mode(octx, orb);
 	hs->buffer[3] = orb->bo->board_base;
 	if (orb->kind == ODY_RB_STENCIL) {
-		ody_emit_pixel_state(octx, ODY_PIX_STENCIL_ENABLES, masks, ODY_PIX_DS,
-				     ODY_PIXFMT_WORDS, sc, 1u << 22);
+		/* the stencil draw zeroes the blend words (px-draw256-stencil, T) */
+		memset(hs->blend, 0, sizeof(hs->blend));
 		ody_cmd_space(octx, 2);
 		hs->stencil = ODY_PIX_STENCIL_FUNC;
 		ody_out(octx, ODY_R_STENCIL);
 		ody_out(octx, hs->stencil);
+		ody_emit_pixel_state(octx, ODY_PIX_STENCIL_ENABLES, masks, ODY_PIX_DS,
+				     ODY_PIXFMT_WORDS, sc, 1u << 22);
 	} else {
 		ody_emit_pixel_state(octx, enables, masks, ODY_PIX_DS, ODY_PIXFMT_WORDS, sc, 0);
 	}
-	ody_emit_pixel_end(octx, false);
 }
 
 static int ody_ds_draw_words(struct ody_context *octx, struct ody_renderbuffer *orb,
 			     struct ody_bo *words, uint32_t pitch, GLuint x, GLuint y, GLuint w,
 			     GLuint h)
 {
+	int ret;
+
 	ody_cmd_finish(octx);
-	return ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD,
-			orb->kind == ODY_RB_DEPTH ? ODYSSEY_FMT_DEPTH : ODYSSEY_FMT_STENCIL8,
-			orb->bo->handle, words, 0, pitch, x, orb->base.Base.Height - y - h, w, h,
-			ody_ds_flags(octx, orb), NULL);
+	ret = ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD,
+		       orb->kind == ODY_RB_DEPTH ? ODYSSEY_FMT_DEPTH : ODYSSEY_FMT_STENCIL8,
+		       orb->bo->handle, words, 0, pitch, x, orb->base.Base.Height - y - h, w, h,
+		       ody_ds_flags(octx, orb), NULL);
+	ody_emit_pixel_end(octx, false);
+	ody_cmd_flush(octx);
+	return ret;
 }
 
 /* CPU changes of the host copy to the board */

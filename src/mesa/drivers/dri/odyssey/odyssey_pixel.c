@@ -247,23 +247,27 @@ void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t m
 			  uint32_t buf_clear)
 {
 	struct ody_hw *s = ody_hw_oob(octx);
+	const bool words = pixfmt == ODY_PIXFMT_WORDS;
 	unsigned i;
 
 	ody_cmd_space(octx, ODY_PIX_STATE_DW);
 	ody_emit_sync(octx);
 	ody_cmd_space(octx, 2 + 3 + 6);
-	ody_out(octx, ODY_R_UNIT);
-	ody_out(octx, 0x00120000);
+	/* depth/stencil words: image mode 6, no unit select ahead (px-draw256-depth/stencil, T) */
+	if (!words) {
+		ody_out(octx, ODY_R_UNIT);
+		ody_out(octx, 0x00120000);
+	}
 	for (i = 0; i < 3; i++)
 		ody_out(octx, ODY_SEP);
 	ody_out(octx, ODY_R_PIXMODE);
-	ody_out(octx, 2);
+	ody_out(octx, words ? 6 : 2);
 	for (i = 0; i < 4; i++)
 		ody_out(octx, 0);
 	ody_emit_sync(octx);
 	s->enables = enables;
 	/* bit 10 only for colour data; depth/stencil words (0x4b0 0x13c10) keep it clear (gl-pix, T) */
-	s->enables2 = pixfmt == ODY_PIXFMT_WORDS ? 0x00002000 : 0x00002400;
+	s->enables2 = words ? 0x00002000 : 0x00002400;
 	ody_cmd_space(octx, 6);
 	ody_out(octx, ODY_R_PIXFMT);
 	ody_out(octx, pixfmt);
@@ -330,8 +334,9 @@ void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t m
 
 /*
  * End of a pixel path sequence: the drawing program and the pixel mode
- * back, in the user stream before the transfer it belongs to
- * (x-drawpixels-rgba-256: 0x290080d6 and 0x11453 precede MMxfr, T).
+ * back, in the user stream after the transfer it belongs to: MMxfr runs
+ * between 0x2900812f and 0x290080d6 (x-drawpixels-rgba-256, gl-pix, T);
+ * callers submit it at once so no batch ends inside the pixel program.
  */
 void ody_emit_pixel_end(struct ody_context *octx, bool unit)
 {
@@ -382,6 +387,7 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 {
 	struct gl_renderbuffer *rb;
 	uint32_t flags = ODYSSEY_XFER_FLAG_WAIT;
+	bool pixel_path = false;
 	int ox, oy;
 
 	if (orb && orb->kind != ODY_RB_COLOR) {
@@ -419,8 +425,8 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 		hs->buffer[3] = orb->bo->board_base;
 		ody_emit_pixel_state(octx, ody_pixel_enables(0x02002200), 0x00f00000, ODY_PIX_DRAW,
 				     ODY_PIXFMT_8, sc, 0);
-		ody_emit_pixel_end(octx, false);
 		flags = ody_xfer_flags(octx, orb);
+		pixel_path = true;
 	}
 	ody_window_origin(octx, orb, &ox, &oy);
 	ody_cmd_finish(octx);
@@ -430,6 +436,10 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 		/* e.g. no traced DrawPixels descriptor for the window's layout */
 		fprintf(stderr, "odyssey: software rendering not written back to the board\n");
 		octx->warned_upload = true;
+	}
+	if (pixel_path) {
+		ody_emit_pixel_end(octx, false);
+		ody_cmd_flush(octx);
 	}
 	orb->host_dirty = false;
 }
@@ -939,7 +949,6 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	ody_validate(ctx);
 	ody_emit_pixel_state(octx, ody_pixel_enables(octx->hw.enables), octx->hw.masks,
 			     ODY_PIX_DRAW, ody_pixfmt_of(fmt), NULL, 0);
-	ody_emit_pixel_end(octx, false);
 	ody_window_origin(octx, t, &ox, &oy);
 	ody_cmd_finish(octx);
 	/*
@@ -962,6 +971,8 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 			     flags | (b & ODY_BUF_FRONT ? ODYSSEY_XFER_FLAG_FRONT : 0) |
 			     (b & ODY_BUF_RIGHT ? ODYSSEY_XFER_FLAG_RIGHT : 0), NULL);
 	}
+	ody_emit_pixel_end(octx, false);
+	ody_cmd_flush(octx);
 	ody_target_drawn(octx);
 	/* descriptors the kernel has no trace for: the software path */
 	if (k == -EINVAL)
