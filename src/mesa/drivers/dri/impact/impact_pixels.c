@@ -154,6 +154,11 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
       impact_op0(cb, IMP_OP_RSS_RESTORE);
       impact_op0(cb, IMP_OP_READ_END);
    }
+   /* the read reprograms the GE pixel path: the next transfer sends its stages
+    * again (libGLcore sends them per transfer; a texture upload after a read
+    * with the stages left out hung the GE on the Octane MXI)
+    */
+   impact_pp_invalidate(cb);
    return true;
 }
 
