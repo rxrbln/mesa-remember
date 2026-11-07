@@ -534,7 +534,7 @@ impact_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
 
    impact_bind_drawables(imp);
    driUpdateFramebufferSize(&imp->glCtx, drawable);
-   imp->dirty |= IMPACT_ST_VIEWPORT | IMPACT_ST_SCISSOR | IMPACT_ST_BUFFERS;
+   impact_state_clobber(imp, IMPACT_ST_VIEWPORT | IMPACT_ST_SCISSOR | IMPACT_ST_BUFFERS);
 }
 
 void

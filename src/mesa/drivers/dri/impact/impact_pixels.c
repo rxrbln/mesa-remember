@@ -98,7 +98,7 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
 
    impact_validate_state(imp);
    emit_read_buffer(cb, hq, buffer);
-   imp->dirty |= IMPACT_ST_BUFFERS;
+   impact_state_clobber(imp, IMPACT_ST_BUFFERS);
 
    for (cx = 0; cx < w; cx += IMPACT_READ_CHUNK) {
       const int cw = MIN2(w - cx, IMPACT_READ_CHUNK);
@@ -570,7 +570,7 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
    emit_pix_chain(imp, d);
    impact_opv(cb, IMP_OP_TEXMODE_SAVE, 4, texoff);
    imp->tex_on = false;
-   imp->dirty |= IMPACT_ST_TEXTURE;
+   impact_state_clobber(imp, IMPACT_ST_TEXTURE);
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
    impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
 
@@ -752,8 +752,8 @@ impact_set_raster_window(struct impact_context *imp, float x, float y, float z)
    p[7] = impact_fui(y);
    p[8] = impact_fui(-z);
 
-   imp->dirty |= IMPACT_ST_MATRIX | IMPACT_ST_VIEWPORT | IMPACT_ST_LIGHT |
-                 IMPACT_ST_MATERIAL | IMPACT_ST_TRANSFORM;
+   impact_state_clobber(imp, IMPACT_ST_MATRIX | IMPACT_ST_VIEWPORT | IMPACT_ST_LIGHT |
+                        IMPACT_ST_MATERIAL | IMPACT_ST_TRANSFORM);
 }
 
 static GLenum
@@ -871,7 +871,7 @@ impactUnmapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
 
          impact_opv(&imp->cmd, IMP_OP_BUFFER_SEL, 2, sel);
          impact_opv(&imp->cmd, IMP_OP_DRAW_BUFFER, 3, dw);
-         imp->dirty |= IMPACT_ST_BUFFERS;
+         impact_state_clobber(imp, IMPACT_ST_BUFFERS);
       }
       impact_draw_pixels(imp, &d, irb->map_bo);
    }

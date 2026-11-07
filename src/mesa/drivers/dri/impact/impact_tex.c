@@ -1555,7 +1555,7 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
    t->base.dirty = false;
    /* the upload left texturing off in the GE */
    imp->tex_on = false;
-   imp->dirty |= IMPACT_ST_TEXTURE;
+   impact_state_clobber(imp, IMPACT_ST_TEXTURE);
    return true;
 }
 

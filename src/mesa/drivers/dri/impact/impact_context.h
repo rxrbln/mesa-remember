@@ -112,7 +112,9 @@ enum {
    IMPACT_ST_BUFFERS	= 1 << 15,
    IMPACT_ST_TEXTURE	= 1 << 16,
    IMPACT_ST_MATERIAL	= 1 << 17,
-   IMPACT_ST_ALL	= (1 << 18) - 1,
+   IMPACT_ST_SHADE	= 1 << 18,
+   IMPACT_ST_ALL	= (1 << 19) - 1,
+   IMPACT_ST_NUM	= 19,
 };
 
 /* Draws swrast takes over: GL state without a board path */
@@ -152,6 +154,16 @@ struct impact_context {
 
    GLbitfield new_gl_state;
    GLbitfield dirty;
+   /* the words each state atom sent last, while the GE still holds them */
+   struct impact_atom_cache {
+      uint32_t *words;
+      unsigned len, max;
+      bool ok;
+   } atom_cache[IMPACT_ST_NUM];
+   /* matrices (projection, texture, modelview) and material faces the GE
+    * holds, valid while their atom's cache is */
+   GLfloat mat_sent[3][16];
+   GLfloat matl_sent[2][5][4];	/* front, back x AMBIENT .. SHININESS */
    enum impact_tcl_mode tcl_mode;
    enum impact_replace tex_replace;
    bool tex_replace_white;	/* GE lighting off for REPLACE (whitereplace) */
@@ -243,6 +255,7 @@ GLboolean impactCreateContext(gl_api api, const struct gl_config *mesaVis,
 void impactDestroyContext(__DRIcontext *driContextPriv);
 void impact_flush_cmds(struct impact_context *imp);
 void impact_prim_close(struct impact_context *imp);
+void impact_state_clobber(struct impact_context *imp, GLbitfield atoms);
 void impact_finish(struct impact_context *imp);
 int impact_dma_bo(struct impact_context *imp, struct impact_bo *bo,
                   uint32_t flags);

@@ -340,6 +340,25 @@ trim_count(GLenum mode, GLuint n)
    }
 }
 
+/* Vertices of the smallest complete primitive */
+static GLuint
+min_count(GLenum mode)
+{
+   switch (mode) {
+   case GL_POINTS:
+      return 1;
+   case GL_LINES:
+   case GL_LINE_LOOP:
+   case GL_LINE_STRIP:
+      return 2;
+   case GL_QUADS:
+   case GL_QUAD_STRIP:
+      return 4;
+   default:
+      return 3;
+   }
+}
+
 /* Vertices vbo_copy_vertices copied from a split part of n vertices into
  * the next part: sent already when the primitive stays open (a triangle
  * strip part was cut to an even count, its odd vertex is new)
@@ -416,10 +435,13 @@ emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
          cont = !prim->begin && imp->prim_mode == (int) mode;
          if (!cont)
             impact_prim_close(imp);
-         /* display lists pad an open part to the minimum with its last index */
-         if (!prim->end && VB->Elts)
-            while (count > 1 && VB->Elts[start + count - 1] == VB->Elts[start + count - 2] &&
-                   count <= 4)
+         /*
+          * display lists pad a part below the minimum to it with its last
+          * index (vbo_save "Duplicate the last vertex for incomplete
+          * primitives"): taken off again, the part then trims to nothing
+          */
+         if (VB->Elts && count <= min_count(mode))
+            while (count > 1 && VB->Elts[start + count - 1] == VB->Elts[start + count - 2])
                count--;
          if (cont) {
             GLuint skip = MIN2(copied_count(mode, imp->prim_part), count);
@@ -550,7 +572,7 @@ update_replace(struct impact_context *imp)
    imp->tex_replace = m;
    if (nolight != imp->tex_replace_white) {
       imp->tex_replace_white = nolight;
-      imp->dirty |= IMPACT_ST_LIGHT | IMPACT_ST_MATERIAL;
+      impact_state_clobber(imp, IMPACT_ST_LIGHT | IMPACT_ST_MATERIAL);
    }
 }
 

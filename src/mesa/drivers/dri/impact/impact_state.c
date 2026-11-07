@@ -40,6 +40,8 @@
 #include "swrast_setup/swrast_setup.h"
 #include "tnl/tnl.h"
 
+#include <strings.h>
+
 #include "impact_context.h"
 
 static void
@@ -194,6 +196,13 @@ emit_fog(struct impact_context *imp)
 }
 
 /* Lights, light model, colour material, shade model (§4.4) */
+/* ShadeModel 0x4704 alone, as libGLcore: glxgears switches it inside each gear */
+static void
+emit_shade(struct impact_context *imp)
+{
+   impact_op1(&imp->cmd, IMP_OP_SHADE_MODEL, imp->glCtx.Light.ShadeModel);
+}
+
 static void
 emit_light(struct impact_context *imp)
 {
@@ -201,8 +210,6 @@ emit_light(struct impact_context *imp)
    struct impact_cmdbuf *cb = &imp->cmd;
    const bool hw = imp->tcl_mode == IMPACT_TCL_HW;
    unsigned i;
-
-   impact_op1(cb, IMP_OP_SHADE_MODEL, ctx->Light.ShadeModel);
 
    if (!hw || !ctx->Light.Enabled || imp->tex_replace_white) {
       impact_op0(cb, IMP_OP_LIGHTING_OFF);
@@ -269,29 +276,40 @@ emit_material(struct impact_context *imp)
    };
    struct gl_context *ctx = &imp->glCtx;
    GLfloat (*m)[4] = ctx->Light.Material.Attrib;
+   const bool all = !imp->atom_cache[ffs(IMPACT_ST_MATERIAL) - 1].ok;
    unsigned i;
 
    if (imp->tcl_mode != IMPACT_TCL_HW || !ctx->Light.Enabled ||
        imp->tex_replace_white)
       return;
 
+   /* the faces' values the GE does not hold yet, one packet when equal [T: one
+    * FRONT AMBIENT_AND_DIFFUSE packet per glMaterial] */
    for (i = 0; i < ARRAY_SIZE(mats); i++) {
-      const unsigned f = mats[i].attr, b = f + 1;
+      const unsigned f = mats[i].attr, b = f + 1, sz = mats[i].n * sizeof(GLfloat);
+      const bool nf = all || memcmp(imp->matl_sent[0][i], m[f], sz);
+      const bool nb = all || memcmp(imp->matl_sent[1][i], m[b], sz);
       uint32_t w[6] = { GL_FRONT_AND_BACK, mats[i].pname, 0, 0, 0, 0 };
       unsigned k;
 
+      memcpy(imp->matl_sent[0][i], m[f], sz);
+      memcpy(imp->matl_sent[1][i], m[b], sz);
+      if (!nf && !nb)
+         continue;
       for (k = 0; k < mats[i].n; k++)
          w[2 + k] = impact_fui(m[f][k]);
-      if (memcmp(m[f], m[b], mats[i].n * sizeof(GLfloat)) == 0) {
+      if (memcmp(m[f], m[b], sz) == 0) {
          impact_opv(&imp->cmd, IMP_OP_MATERIAL, 6, w);
          continue;
       }
       w[0] = GL_FRONT;
-      impact_opv(&imp->cmd, IMP_OP_MATERIAL, 6, w);
+      if (nf)
+         impact_opv(&imp->cmd, IMP_OP_MATERIAL, 6, w);
       w[0] = GL_BACK;
       for (k = 0; k < mats[i].n; k++)
          w[2 + k] = impact_fui(m[b][k]);
-      impact_opv(&imp->cmd, IMP_OP_MATERIAL, 6, w);
+      if (nb)
+         impact_opv(&imp->cmd, IMP_OP_MATERIAL, 6, w);
    }
 }
 
@@ -459,14 +477,28 @@ load_matrix(struct impact_cmdbuf *cb, GLenum mode, const GLmatrix *m)
 static void
 emit_matrix(struct impact_context *imp)
 {
+   static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+   static const GLenum mode[3] = { GL_PROJECTION, GL_TEXTURE, GL_MODELVIEW };
    struct gl_context *ctx = &imp->glCtx;
    const bool hw = imp->tcl_mode == IMPACT_TCL_HW;
+   const bool all = !imp->atom_cache[ffs(IMPACT_ST_MATRIX) - 1].ok;
+   const GLmatrix *m[3] = {
+      ctx->ProjectionMatrixStack.Top,
+      hw ? ctx->TextureMatrixStack[0].Top : NULL,
+      hw ? ctx->ModelviewMatrixStack.Top : NULL,
+   };
+   unsigned i;
 
-   load_matrix(&imp->cmd, GL_PROJECTION, ctx->ProjectionMatrixStack.Top);
-   load_matrix(&imp->cmd, GL_TEXTURE,
-               hw ? ctx->TextureMatrixStack[0].Top : NULL);
-   load_matrix(&imp->cmd, GL_MODELVIEW,
-               hw ? ctx->ModelviewMatrixStack.Top : NULL);
+   /* libGLcore sends the matrix the application changed [T]: unchanged
+    * ones stay, the light position's identity modelview resends all */
+   for (i = 0; i < 3; i++) {
+      const GLfloat *v = m[i] ? m[i]->m : identity;
+
+      if (!all && !memcmp(imp->mat_sent[i], v, sizeof(imp->mat_sent[i])))
+         continue;
+      memcpy(imp->mat_sent[i], v, sizeof(imp->mat_sent[i]));
+      load_matrix(&imp->cmd, mode[i], m[i]);
+   }
 }
 
 /* DrawBuffer / ReadBuffer: 0xed08 {draw_sel / read_sel, enum} + 0x490c /
@@ -542,6 +574,7 @@ static const struct {
    { IMPACT_ST_STIPPLE, emit_stipple },
    { IMPACT_ST_LINE, emit_line },
    { IMPACT_ST_POINT, emit_point },
+   { IMPACT_ST_SHADE, emit_shade },
    { IMPACT_ST_LIGHT, emit_light },
    { IMPACT_ST_MATERIAL, emit_material },
    { IMPACT_ST_TRANSFORM, emit_transform },
@@ -549,6 +582,61 @@ static const struct {
    { IMPACT_ST_TEXTURE, emit_texture },
    { IMPACT_ST_MATRIX, emit_matrix },
 };
+
+/* GE state changed by other words: these atoms go again even when unchanged */
+void
+impact_state_clobber(struct impact_context *imp, GLbitfield bits)
+{
+   unsigned i;
+
+   imp->dirty |= bits;
+   for (i = 0; i < IMPACT_ST_NUM; i++)
+      if (bits & (1u << i))
+         imp->atom_cache[i].ok = false;
+}
+
+/*
+ * libGLcore sends a state word when the application changes it [T]: an
+ * atom whose words equal the ones it sent last is taken out again (Mesa
+ * marks whole groups dirty, e.g. all lights for glShadeModel).  The texture
+ * and buffer atoms list objects and start uploads: always sent.  The atoms
+ * another one marks dirty by its words (the light position's identity
+ * modelview, ...) go again.
+ */
+static void
+emit_atom(struct impact_context *imp, unsigned i)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const GLbitfield atom = atoms[i].atom, before = imp->dirty;
+   const unsigned bit = ffs(atom) - 1, start = cb->used;
+   struct impact_atom_cache *c = &imp->atom_cache[bit];
+   unsigned n;
+
+   atoms[i].emit(imp);
+   if (atom & (IMPACT_ST_TEXTURE | IMPACT_ST_BUFFERS))
+      return;
+   n = cb->used - start;
+   if (c->ok && c->len == n && (!n || !memcmp(c->words, cb->words + start, 4 * n))) {
+      cb->used = start;
+      return;
+   }
+   if (n > c->max) {
+      uint32_t *w = realloc(c->words, 4 * n);
+
+      if (!w) {
+         c->ok = false;
+         impact_state_clobber(imp, imp->dirty & ~before);
+         return;
+      }
+      c->words = w;
+      c->max = n;
+   }
+   if (n)
+      memcpy(c->words, cb->words + start, 4 * n);
+   c->len = n;
+   c->ok = true;
+   impact_state_clobber(imp, imp->dirty & ~before);
+}
 
 void
 impact_validate_state(struct impact_context *imp)
@@ -562,7 +650,7 @@ impact_validate_state(struct impact_context *imp)
    for (i = 0; i < ARRAY_SIZE(atoms); i++) {
       if (imp->dirty & atoms[i].atom) {
          imp->dirty &= ~atoms[i].atom;
-         atoms[i].emit(imp);
+         emit_atom(imp, i);
       }
    }
 }
@@ -576,8 +664,8 @@ impact_set_tcl_mode(struct impact_context *imp, enum impact_tcl_mode mode)
       fprintf(stderr, "impact: %s T&L\n",
               mode == IMPACT_TCL_HW ? "GE" : "software");
    imp->tcl_mode = mode;
-   imp->dirty |= IMPACT_ST_MATRIX | IMPACT_ST_LIGHT | IMPACT_ST_MATERIAL |
-                 IMPACT_ST_TEXGEN | IMPACT_ST_TRANSFORM;
+   impact_state_clobber(imp, IMPACT_ST_MATRIX | IMPACT_ST_LIGHT | IMPACT_ST_MATERIAL |
+                        IMPACT_ST_TEXGEN | IMPACT_ST_TRANSFORM);
 }
 
 /* State the traced GE path covers; the rest is transformed and lit by tnl */
@@ -662,8 +750,8 @@ impact_emit_passthrough_fragment(struct impact_context *imp, unsigned plane)
    impact_op1(cb, IMP_OP_COLOR_MASK, plane == IMPACT_PLANE_RGBA ? 0xf : 0);
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    imp->tex_on = false;
-   imp->dirty |= IMPACT_ST_DEPTH | IMPACT_ST_STENCIL | IMPACT_ST_COLOR |
-                 IMPACT_ST_FOG | IMPACT_ST_SCISSOR | IMPACT_ST_TEXTURE;
+   impact_state_clobber(imp, IMPACT_ST_DEPTH | IMPACT_ST_STENCIL | IMPACT_ST_COLOR |
+                        IMPACT_ST_FOG | IMPACT_ST_SCISSOR | IMPACT_ST_TEXTURE);
 }
 
 static void
@@ -695,7 +783,7 @@ impact_invalidate_state(struct gl_context *ctx)
    if (s & _NEW_FOG)
       imp->dirty |= IMPACT_ST_FOG;
    if (s & (_NEW_LIGHT_CONSTANTS | _NEW_LIGHT_STATE))
-      imp->dirty |= IMPACT_ST_LIGHT | IMPACT_ST_MATERIAL;
+      imp->dirty |= IMPACT_ST_SHADE | IMPACT_ST_LIGHT | IMPACT_ST_MATERIAL;
    if (s & _NEW_CURRENT_ATTRIB)
       imp->dirty |= IMPACT_ST_MATERIAL;
    if (s & _NEW_TRANSFORM)

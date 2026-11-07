@@ -84,8 +84,10 @@ impact_flush_cmds(struct impact_context *imp)
    if (IMPACT_DEBUG & IMPACT_DEBUG_NO_SUBMIT)
       imp->cmd.no_submit = true;
    /* a rejected stream leaves the board state unknown */
-   if (impact_cmd_submit(&imp->cmd))
+   if (impact_cmd_submit(&imp->cmd)) {
       impact_pp_invalidate(&imp->cmd);
+      impact_state_clobber(imp, IMPACT_ST_ALL);
+   }
 }
 
 void
@@ -263,7 +265,7 @@ impact_emit_initial_state(struct impact_context *imp, unsigned width,
    p[screen->mc_viewport + 3] = height;
    p[screen->mc_scissor + 1] = width - 1;
    p[screen->mc_scissor + 3] = height - 1;
-   imp->dirty = IMPACT_ST_ALL;
+   impact_state_clobber(imp, IMPACT_ST_ALL);
    impact_pp_invalidate(&imp->cmd);
 }
 
@@ -385,7 +387,7 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
    impact_init_pipeline(ctx);
    impact_init_span_funcs(ctx);
 
-   imp->dirty = IMPACT_ST_ALL;
+   impact_state_clobber(imp, IMPACT_ST_ALL);
    imp->new_gl_state = ~0;
    imp->tcl_mode = IMPACT_TCL_HW;
 
@@ -415,6 +417,8 @@ fail_mesa:
    _mesa_free_context_data(ctx, true);
 fail_cmd:
    impact_cmd_fini(&imp->cmd);
+   for (unsigned a = 0; a < IMPACT_ST_NUM; a++)
+      free(imp->atom_cache[a].words);
 fail_hw:
    {
       struct drm_impact_ctx_destroy dreq = { .ctx = imp->hw_ctx };
@@ -458,6 +462,8 @@ impactDestroyContext(__DRIcontext *driContextPriv)
    impact_bo_unref(imp->bound_bo);
    impact_bo_unref(imp->bound_read_bo);
    impact_cmd_fini(&imp->cmd);
+   for (unsigned a = 0; a < IMPACT_ST_NUM; a++)
+      free(imp->atom_cache[a].words);
 
    memset(&dreq, 0, sizeof(dreq));
    dreq.ctx = imp->hw_ctx;
