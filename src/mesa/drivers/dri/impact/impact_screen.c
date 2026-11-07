@@ -326,6 +326,14 @@ impactInitScreen(__DRIscreen *sPriv)
    if (impact_getparam(sPriv->fd, IMPACT_PARAM_TEX_MEM, &v) == 0)
       screen->tex_mem = v;
    screen->tram_big = screen->tex_mem >= (2u << 20);
+   /* RSS 0x111 TRAM bits 6:5: 0 on 1 MiB, 2 on 2 MiB and more (3D §4.6.1
+    * rule 1 [S]); the traced word 0x40440 is of a 4 MiB board
+    */
+   for (unsigned i = 0; i + 1 < screen->mc_len; i++)
+      if (screen->mc_words[i] == 0x111 && screen->mc_words[i + 1] == 0x40440) {
+         screen->mc_words[i + 1] = (0x40440 & ~0x60u) | (screen->tram_big ? 0x40 : 0);
+         break;
+      }
    if (impact_getparam(sPriv->fd, IMPACT_PARAM_MAX_SELECTORS, &v) || !v)
       goto fail;
    screen->max_sel = MIN2(v, 3);

@@ -86,10 +86,26 @@ impact_cmd_grow(struct impact_cmdbuf *cb, unsigned n)
    return p;
 }
 
+/* Data selectors 1 and 3: IRIX keeps selector 2 for the kernel's texture
+ * backing and its user DMA wrappers refuse it (mgras_dma.o [S])
+ */
+static unsigned
+impact_sel_next(unsigned sel)
+{
+   return sel == 1 ? 3 : sel + 1;
+}
+
 bool
 impact_cmd_selectors_left(const struct impact_cmdbuf *cb, unsigned n)
 {
-   return cb->next_sel + n <= cb->max_sel + 1;
+   unsigned sel = cb->next_sel;
+
+   while (n--) {
+      if (sel > cb->max_sel)
+         return false;
+      sel = impact_sel_next(sel);
+   }
+   return true;
 }
 
 /* Lists an object; host objects get the next free data selector, board
@@ -130,8 +146,9 @@ impact_cmd_add_bo(struct impact_cmdbuf *cb, struct impact_bo *bo,
    memset(&cb->bos[cb->nr_bos], 0, sizeof(cb->bos[0]));
    cb->bos[cb->nr_bos].handle = bo->handle;
    cb->bos[cb->nr_bos].flags = flags;
-   cb->bos[cb->nr_bos].selector =
-      bo->flags == IMPACT_BO_HOST ? cb->next_sel++ : 0;
+   cb->bos[cb->nr_bos].selector = bo->flags == IMPACT_BO_HOST ? cb->next_sel : 0;
+   if (bo->flags == IMPACT_BO_HOST)
+      cb->next_sel = impact_sel_next(cb->next_sel);
    impact_bo_ref(bo);
    cb->bo_refs[cb->nr_bos] = bo;
    return cb->bos[cb->nr_bos++].selector;
