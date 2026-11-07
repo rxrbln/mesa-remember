@@ -60,7 +60,7 @@ void ody_window_origin(struct ody_context *octx, const struct ody_renderbuffer *
 uint32_t ody_buffer_mode(const struct ody_context *octx, const struct ody_renderbuffer *rb)
 {
 	if (!ody_rb_window(rb))
-		return ODY_BUF_PBUFFER;
+		return octx->screen->main_depth == 32 ? 0 : ODY_BUF_PBUFFER;
 	switch (octx->screen->main_depth) {
 	case 32:
 		return rb->double_buffered ? ODY_BUF_WINDOW32_DOUBLE : ODY_BUF_WINDOW32_SINGLE;
@@ -92,6 +92,8 @@ uint32_t ody_copy_src_fmt(const struct ody_context *octx, const struct ody_rende
 {
 	const uint32_t front = r->logical & ODY_BUF_FRONT ? ODY_COPY_FRONT : 0;
 
+	if (!ody_rb_window(r))
+		return ody_buffer_mode(octx, r) ? ODY_COPY_SRC_PBUFFER | front : 0;
 	switch (octx->screen->main_depth) {
 	case 8:
 		return (r->rgba4 ? ODY_COPY_SRC_FMT8_RGBA4 : ODY_COPY_SRC_FMT8) |
@@ -1329,7 +1331,7 @@ static void ody_delete_renderbuffer(struct gl_context *ctx, struct gl_renderbuff
 	_mesa_delete_renderbuffer(ctx, rb);
 }
 
-/* colour formats the pbuffer layout holds as RGBA8 (8 byte pixels, 3D 12e) */
+/* colour formats the pbuffer layout holds as RGBA8 (8 byte pixels, memory reference 2c.2) */
 static mesa_format ody_fbo_color_format(GLenum base)
 {
 	switch (base) {
@@ -1344,12 +1346,9 @@ static bool ody_rb_alloc_board(struct gl_context *ctx, struct ody_renderbuffer *
 {
 	struct ody_context *octx = ody_context(ctx);
 
-	/*
-	 * FBO colour in the pbuffer layout reads back black on the board (clear,
-	 * draw, ReadPixels and CopyTexSubImage of a 256x256 RGBA FBO, gl-rtt-probe):
-	 * swrast storage unless ODYSSEY_FBO_BOARD=1
-	 */
-	if (!width || !height || !octx->screen->ucode || !octx->fbo_board)
+	/* bound as IRIX binds a pbuffer (memory reference 2c.3); swrast storage unless ODYSSEY_FBO_BOARD=1 */
+	if (!width || !height || !octx->screen->ucode || !octx->fbo_board ||
+	    octx->screen->main_depth == 32)
 		return false;
 	/* board memory full after eviction: swrast storage (caller) */
 	orb->bo = ody_board_alloc(octx, ODYSSEY_GEM_TYPE_COLOR, width, height, ODY_RT_CPP, 0);
@@ -1417,6 +1416,10 @@ static void ody_rtt_readback(struct gl_context *ctx, struct ody_renderbuffer *or
 
 	if (!orb->board_dirty || !img)
 		return;
+	if (ody_tex_copy_from_rb(ctx, img, rb)) {
+		orb->board_dirty = false;
+		return;
+	}
 	if (!ody_rb_fetch_rows(octx, orb, 0, rb->Height)) {
 		orb->board_dirty = false;
 		return;

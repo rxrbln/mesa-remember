@@ -90,7 +90,14 @@
 #define ODY_BUF_WINDOW8_DOUBLE	0x200048d0	/* RGBA8 double, no depth */
 #define ODY_BUF_WINDOW8_DEPTH	0x20004950	/* RGBA8 single, depth 24 (+ stencil 8) */
 #define ODY_BUF_WINDOW8_RGBA4	0x200049d0	/* RGBA4 double, depth 24 (+ stencil 8) */
-#define ODY_BUF_PBUFFER		0x20404d50
+/*
+ * pbuffers (memory reference 2c.2, T): the single-buffered layout of the
+ * 16 and 8-byte layers, 8-byte pixels (RGBA8, depth 24 + stencil 8); no
+ * pbuffer is traced on the 32-byte layer.  0x2031 w4 and ReadPixels w4 of
+ * it as source (2c.4, T)
+ */
+#define ODY_BUF_PBUFFER		0x20004950
+#define ODY_COPY_SRC_PBUFFER	0x12223042
 #define ODY_BUF_PIXEL_PATH	0x20000000	/* cleared for pixel rectangles (T) */
 
 /* pixel paths (3D 12, 12b; memory reference 2a.2, T) */

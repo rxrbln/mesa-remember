@@ -339,6 +339,21 @@ void ody_tex_image_changed(struct gl_context *ctx, struct gl_texture_image *img)
 	ody_tex_dirty(ctx, img);
 }
 
+/*
+ * A rendered FBO colour buffer into its texture level on the board (the
+ * pbuffer CopyTexSubImage of memory reference 2c.4); false: the level is
+ * not on the board as it is, the caller reads the buffer back
+ */
+bool ody_tex_copy_from_rb(struct gl_context *ctx, struct gl_texture_image *img,
+			  struct gl_renderbuffer *rb)
+{
+	ody_prepare_render(ody_context(ctx));
+	if (!ody_copy_tex_board(ctx, img, 0, 0, 0, rb, 0, 0, rb->Width, rb->Height))
+		return false;
+	ody_tex_obj(img->TexObject)->stale |= 1u << img->Level;
+	return true;
+}
+
 static uint32_t ody_tex_word(uint32_t r, uint32_t g, uint32_t b, uint32_t a)
 {
 	return r << 24 | g << 16 | b << 8 | a;
@@ -1205,7 +1220,7 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 	int rox, roy, top;
 
 	/* a stale host image would be merged into a sub-rectangle: board only; not traced at 8 B */
-	if (!ody_rb_window(r) || octx->screen->main_depth == 8 || !ody_copy_src_fmt(octx, r) ||
+	if (!ody_rb_board_target(r) || octx->screen->main_depth == 8 || !ody_copy_src_fmt(octx, r) ||
 	    r->bo->pitch16 > 0xff ||
 	    ctx->_ImageTransferState || i < 0 ||
 	    (t->dirty & (1u << i)) || _mesa_get_format_base_format(rb->Format) != GL_RGBA ||
@@ -1219,7 +1234,7 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 
 	ody_rb_sync_board(octx, r);
 	/* the source eye by the select (I, coverage 9.7 item 11): the read buffer's */
-	ody_cmd_select(octx, octx->draw_handle, octx->read_handle, r->logical);
+	ody_cmd_select(octx, octx->draw_handle, r->bo->handle, r->logical);
 	ody_window_origin(octx, r, &rox, &roy);
 	cols = ody_tex_cols(lw);
 	addr = t->bo->board_base + t->off[i] +

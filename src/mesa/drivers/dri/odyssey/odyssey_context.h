@@ -460,6 +460,8 @@ void ody_tex_use_bos(struct ody_context *octx);
 struct ody_bo *ody_board_alloc(struct ody_context *octx, uint32_t type, uint32_t w, uint32_t h,
 			       uint32_t cpp, uint64_t size);
 void ody_tex_image_changed(struct gl_context *ctx, struct gl_texture_image *img);
+bool ody_tex_copy_from_rb(struct gl_context *ctx, struct gl_texture_image *img,
+			  struct gl_renderbuffer *rb);
 bool ody_rgba4_read(struct ody_context *octx, struct ody_renderbuffer *orb, unsigned y0,
 		    unsigned h, struct ody_bo *host, uint64_t host_offset);
 
