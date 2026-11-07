@@ -84,6 +84,8 @@ struct impact_vsrc {
    const GLfloat *mv;
    GLfloat nscale;	/* RESCALE_NORMAL factor applied before the GE */
    unsigned tex_size;	/* texcoord components the texture target uses */
+   /* last per-vertex normal and colour sent in this draw: only changes go */
+   const GLfloat *last_n, *last_c;
 };
 
 static void
@@ -244,14 +246,33 @@ emit_vmat(struct impact_cmdbuf *cb, struct impact_vsrc *s, GLuint i)
    }
 }
 
+/*
+ * libGLcore sends a normal or colour where the application calls glNormal /
+ * glColor [T], the GE keeps it for the next vertices; the per-vertex arrays
+ * of a Mesa vertex buffer repeat it per vertex: an unchanged value is not
+ * sent again (glxgears' culled back teeth quads carried 80 equal normals
+ * and hung the GE next to the outward strip)
+ */
+static inline bool
+attr_changed(const struct impact_attr *a, GLuint i, const GLfloat **last)
+{
+   const GLfloat *v = attr_at(a, i);
+
+   if (*last && !memcmp(*last, v, a->size * sizeof(GLfloat)))
+      return false;
+   *last = v;
+   return true;
+}
+
 static inline void
 emit_vertex(struct impact_cmdbuf *cb, struct impact_vsrc *s, GLuint i)
 {
    if (s->nmat)
       emit_vmat(cb, s, i);
-   if (s->use_color && (s->color.stride || s->use_spec))
+   if (s->use_color && (s->use_spec || (s->color.stride &&
+                                        attr_changed(&s->color, i, &s->last_c))))
       emit_color(cb, s, i);
-   if (s->use_normal && s->normal.stride)
+   if (s->use_normal && s->normal.stride && attr_changed(&s->normal, i, &s->last_n))
       emit_normal(cb, s, i);
    if (s->use_tex && s->tex.stride)
       emit_tex(cb, s, i);
