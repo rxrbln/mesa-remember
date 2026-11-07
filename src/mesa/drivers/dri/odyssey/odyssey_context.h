@@ -279,6 +279,7 @@ struct ody_context {
 	bool sc_mat_dirty;		/* clip path: the board's material is not the real one */
 	bool no_tcl;			/* driconf odyssey_no_tcl */
 	bool tex_downscale;		/* driconf odyssey_tex_downscale */
+	bool fbo_board;			/* ODYSSEY_FBO_BOARD: FBO colour on the board */
 	bool tex_reduce;		/* driconf odyssey_tex_reduce */
 	bool tex_tables;		/* the texture LUT/table words are on the board */
 	bool trace_marks;		/* ODYSSEY_TRACE_MARKS=1: stream markers for the kernel trace */

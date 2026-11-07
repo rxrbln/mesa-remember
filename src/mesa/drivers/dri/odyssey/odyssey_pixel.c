@@ -1344,7 +1344,12 @@ static bool ody_rb_alloc_board(struct gl_context *ctx, struct ody_renderbuffer *
 {
 	struct ody_context *octx = ody_context(ctx);
 
-	if (!width || !height || !octx->screen->ucode)
+	/*
+	 * FBO colour in the pbuffer layout reads back black on the board (clear,
+	 * draw, ReadPixels and CopyTexSubImage of a 256x256 RGBA FBO, gl-rtt-probe):
+	 * swrast storage unless ODYSSEY_FBO_BOARD=1
+	 */
+	if (!width || !height || !octx->screen->ucode || !octx->fbo_board)
 		return false;
 	/* board memory full after eviction: swrast storage (caller) */
 	orb->bo = ody_board_alloc(octx, ODYSSEY_GEM_TYPE_COLOR, width, height, ODY_RT_CPP, 0);
