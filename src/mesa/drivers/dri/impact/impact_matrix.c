@@ -70,6 +70,7 @@ static struct {
    void (GLAPIENTRYP Frustum)(GLdouble, GLdouble, GLdouble, GLdouble, GLdouble, GLdouble);
    void (GLAPIENTRYP Ortho)(GLdouble, GLdouble, GLdouble, GLdouble, GLdouble, GLdouble);
    void (GLAPIENTRYP ShadeModel)(GLenum);
+   void (GLAPIENTRYP Materialfv)(GLenum, GLenum, const GLfloat *);
 } orig;
 
 /* the matrix index of the current mode the GE follows: 0 projection, 2 modelview, -1 none */
@@ -336,6 +337,46 @@ impact_ShadeModel(GLenum mode)
    c->ok = true;
 }
 
+/*
+ * libGLcore sends Material 0x1118 {face, pname, 4 values} at every
+ * glMaterialfv outside Begin/End [T: one FRONT AMBIENT_AND_DIFFUSE packet per
+ * glxgears gear]: sent at the call after the pending vertices, the faces'
+ * values the material atom compares then hold it.  Display lists keep
+ * glMaterial as vertex data (vbo save): there the atom sends it at the draw.
+ */
+static void GLAPIENTRY
+impact_Materialfv(GLenum face, GLenum pname, const GLfloat *v)
+{
+   static const GLenum pnames[5] = { GL_AMBIENT, GL_DIFFUSE, GL_SPECULAR, GL_EMISSION, GL_SHININESS };
+   GET_CURRENT_CONTEXT(ctx);
+   struct impact_context *imp = IMPACT_CONTEXT(ctx);
+   uint32_t w[6] = { face, pname, 0, 0, 0, 0 };
+   unsigned n = pname == GL_SHININESS ? 1 : 4, k, f, p;
+
+   FLUSH_VERTICES(ctx, 0, 0);
+   orig.Materialfv(face, pname, v);
+   if (imp->tcl_mode != IMPACT_TCL_HW || !ctx->Light.Enabled || imp->tex_replace_white ||
+       !imp->atom_cache[ffs(IMPACT_ST_MATERIAL) - 1].ok ||
+       (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK))
+      return;
+   for (p = 0; p < 5; p++)
+      if (pname == pnames[p] || (pname == GL_AMBIENT_AND_DIFFUSE && p < 2))
+         break;
+   if (p == 5 || ctx->Light.ColorMaterialEnabled)
+      return;
+   impact_prim_close(imp);
+   for (k = 0; k < n; k++)
+      w[2 + k] = impact_fui(v[k]);
+   impact_opv(&imp->cmd, IMP_OP_MATERIAL, 6, w);
+   for (f = 0; f < 2; f++) {
+      if ((f == 0 && face == GL_BACK) || (f == 1 && face == GL_FRONT))
+         continue;
+      for (p = 0; p < 5; p++)
+         if (pname == pnames[p] || (pname == GL_AMBIENT_AND_DIFFUSE && p < 2))
+            memcpy(imp->matl_sent[f][p], v, n * sizeof(GLfloat));
+   }
+}
+
 void
 impact_init_matrix_dispatch(struct impact_context *imp)
 {
@@ -362,5 +403,6 @@ impact_init_matrix_dispatch(struct impact_context *imp)
    HOOK(Frustum);
    HOOK(Ortho);
    HOOK(ShadeModel);
+   HOOK(Materialfv);
 #undef HOOK
 }
