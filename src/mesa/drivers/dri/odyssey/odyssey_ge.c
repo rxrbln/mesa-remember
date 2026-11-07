@@ -251,7 +251,12 @@ static double ody_range_norm_eye(const struct ody_xform *xf, double wz)
 	return (float)((-(xf->C - t * xf->D) / den + xf->n) / (xf->n - xf->f));
 }
 
-/* fog curve words 0x1181a w2..w5 (3D 9a, odsy_fog.py) */
+/*
+ * fog curve words 0x1181a w2..w5 (3D 9a, odsy_fog.py): the board's fog
+ * parameter is linear in window depth over [n, f], so perspective scenes fog
+ * in earlier than with the eye distance; libGLcore's words are the same
+ * (gl-fog-test perspective frames, hardware limit)
+ */
 #define S38_MAX	(2047.0f / 256.0f)
 
 static uint32_t trunc12(float x)
