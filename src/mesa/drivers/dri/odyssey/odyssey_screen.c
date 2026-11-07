@@ -64,23 +64,39 @@ static int ody_getparam(int fd, uint32_t param, uint64_t *value)
 	return 0;
 }
 
-static void ody_dri2_flush(__DRIdrawable *drawable)
+/*
+ * The loader's context, the current one: drawable->driContextPriv is the
+ * last context bound to it, freed once that context was destroyed.
+ */
+static void ody_dri2_flush_with_flags(__DRIcontext *dri, __DRIdrawable *drawable,
+				      unsigned flags, enum __DRI2throttleReason reason)
 {
-	struct ody_context *octx;
+	struct ody_context *octx = dri ? dri->driverPrivate : NULL;
 
-	if (!drawable->driContextPriv || !(octx = drawable->driContextPriv->driverPrivate))
+	if (!octx)
 		return;
 	/* the swapped drawable need not be the current draw buffer */
-	ody_sync_framebuffer(octx, drawable->driverPrivate, true);
+	if (drawable && (flags & __DRI2_FLUSH_DRAWABLE))
+		ody_sync_framebuffer(octx, drawable->driverPrivate, true);
 	octx->ctx.Driver.Flush(&octx->ctx, 0);
-	/* the loader flushes the drawable right before SwapBuffers */
-	ody_mark(octx, "swap");
+	if (reason == __DRI2_THROTTLE_SWAPBUFFER)
+		ody_mark(octx, "swap");
+}
+
+static void ody_dri2_flush(__DRIdrawable *drawable)
+{
+	GET_CURRENT_CONTEXT(ctx);
+
+	if (ctx)
+		ody_dri2_flush_with_flags(ody_context(ctx)->dri, drawable, __DRI2_FLUSH_DRAWABLE,
+					  __DRI2_THROTTLE_FLUSHFRONT);
 }
 
 static const struct __DRI2flushExtensionRec ody_flush_extension = {
-	.base = { __DRI2_FLUSH, 3 },
+	.base = { __DRI2_FLUSH, 4 },
 	.flush = ody_dri2_flush,
 	.invalidate = dri2InvalidateDrawable,
+	.flush_with_flags = ody_dri2_flush_with_flags,
 };
 
 static int ody_query_renderer_integer(__DRIscreen *psp, int param, unsigned int *value)
