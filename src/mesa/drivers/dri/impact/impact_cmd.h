@@ -80,6 +80,16 @@ int impact_cmd_wait_seq(struct impact_cmdbuf *cb, uint64_t seq, bool nowait);
 void impact_pp_end(struct impact_cmdbuf *cb, unsigned slot, unsigned start);
 void impact_pp_invalidate(struct impact_cmdbuf *cb);
 
+/* libGLcore sends the stage blocks with every texture load, also three equal
+ * loads in a row (irixemu reload captures [T]); a reload without them after
+ * a draw hung the GE (teapot's glBitmap text): the chain stays cached
+ */
+static inline void
+impact_pp_stages_reset(struct impact_cmdbuf *cb)
+{
+   cb->pp[IMPACT_PP_STAGES].len = 0;
+}
+
 static inline uint32_t *
 impact_cmd_space(struct impact_cmdbuf *cb, unsigned n)
 {

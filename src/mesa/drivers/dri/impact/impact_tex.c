@@ -1039,6 +1039,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    unsigned x, tw;
 
    impact_ge_fence(cb);
+   impact_pp_stages_reset(cb);
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
@@ -1091,6 +1092,7 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
       return;
    }
    impact_ge_fence(cb);
+   impact_pp_stages_reset(cb);
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
