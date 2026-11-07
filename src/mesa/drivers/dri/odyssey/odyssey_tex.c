@@ -1625,7 +1625,13 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 	hw->tex13[1] = ody_s58(lod);
 	hw->tex13[2] = ody_s58(samp->Attrib.MinLod);
 	if (is3d) {
-		hw->tex13[3] = 0xf00;
+		/*
+		 * libGLcore sends 0xf00 (ts-3d-*, T), but the board then
+		 * minifies into the absent levels (black, gl-texfmt-probe sweep):
+		 * level 0 is the only one, max LOD 0 as a 2-D texture without
+		 * reduced levels
+		 */
+		hw->tex13[3] = 0;
 	} else if (mipmap) {
 		float maxlod = CLAMP(samp->Attrib.MaxLod, 0.0f, 15.0f);
 
