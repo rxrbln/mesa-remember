@@ -171,6 +171,7 @@ enum impact_op {
    IMP_OP_READ_BEGIN = 0x96,
    IMP_OP_READ_END = 0x97,
    IMP_OP_LIGHT_DISABLE = 0xa0,
+   IMP_OP_GE_FENCE = 0xa2,
    IMP_OP_NORMALIZE = 0xa3,
    IMP_OP_CLIP_PLANE = 0xa5,
    IMP_OP_CLIP_ENABLE = 0xa6,
@@ -282,6 +283,17 @@ impact_opf(struct impact_cmdbuf *cb, unsigned op, unsigned n,
            const float *v)
 {
    impact_opv(cb, op, n, (const uint32_t *) v);
+}
+
+/* libGLcore's GE fence at each glTexImage2D start, token 0xa20c {3, 0, 0}:
+ * the kernel clears flag bit 17 before it and waits for the GE after it [T]
+ */
+static inline void
+impact_ge_fence(struct impact_cmdbuf *cb)
+{
+   static const uint32_t v[3] = { 3, 0, 0 };
+
+   impact_opv(cb, IMP_OP_GE_FENCE, 3, v);
 }
 
 /* unit-addressed single word command (DMA units) */

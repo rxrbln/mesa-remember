@@ -1038,6 +1038,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    static const uint32_t save_rss[5] = { 0xffffffff, 0x01400000, 0, 0, 3 };
    unsigned x, tw;
 
+   impact_ge_fence(cb);
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
@@ -1089,6 +1090,7 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
                         env_bits(impact_env_mode(&imp->glCtx)));
       return;
    }
+   impact_ge_fence(cb);
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
