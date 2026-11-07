@@ -550,6 +550,44 @@ tex_coord_size(struct gl_context *ctx)
    return t && t->Target == GL_TEXTURE_3D ? 3 : 2;
 }
 
+/*
+ * Bring-up A/B against the vendor stream: IMPACT_REPLAY=<file of hex words>
+ * sends the file's GE words in place of every hardware T&L draw (e.g.
+ * libGLcore's words for the same primitives from an irixemu capture)
+ */
+static bool
+replay_words(struct impact_context *imp)
+{
+   static uint32_t *w;
+   static unsigned n, loaded;
+
+   if (!loaded) {
+      const char *path = getenv("IMPACT_REPLAY");
+      FILE *f = path ? fopen(path, "r") : NULL;
+      unsigned v, max = 0;
+
+      loaded = 1;
+      while (f && fscanf(f, "%x", &v) == 1) {
+         if (n == max) {
+            uint32_t *nw = realloc(w, (max = max ? 2 * max : 1024) * sizeof(*w));
+
+            if (!nw)
+               break;
+            w = nw;
+         }
+         w[n++] = v;
+      }
+      if (f)
+         fclose(f);
+      if (path)
+         fprintf(stderr, "impact: replaying %u words from %s per draw\n", n, path);
+   }
+   if (!n)
+      return false;
+   memcpy(impact_cmd_space(&imp->cmd, n), w, n * sizeof(*w));
+   return true;
+}
+
 static GLboolean
 impact_run_hwtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 {
@@ -592,6 +630,8 @@ impact_run_hwtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    if (ctx->Light.Enabled && !imp->tex_replace_white)
       setup_vmat(ctx, VB, &s);
 
+   if (replay_words(imp))
+      return GL_FALSE;
    emit_prims(imp, VB, &s);
    return GL_FALSE;
 }
