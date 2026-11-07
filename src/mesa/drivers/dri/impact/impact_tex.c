@@ -1206,8 +1206,12 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
 
    sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_READ);
    if (sel >= 0)
+      /* 0x1a2: the loaded level's log2 height, log2 width and index (t-mip-* [T]:
+       * 0x221 for level 1 of an 8x8 chain); the chain's last level made the GE
+       * expect a smaller level than the DMA delivered and hung it
+       */
       emit_level_upload(imp, t, f, sel, W, H, hwlevel,
-                        (ilog2(lasth) << 8) | (ilog2(lastw) << 4) | last, mip,
+                        (ilog2(H) << 8) | (ilog2(W) << 4) | hwlevel, mip,
                         env_bits(impact_env_mode(ctx)));
    impact_staging_put(imp, bo);
    return sel >= 0;

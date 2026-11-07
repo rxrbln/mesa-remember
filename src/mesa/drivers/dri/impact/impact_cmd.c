@@ -37,6 +37,8 @@
 
 #define IMPACT_CMD_INITIAL_WORDS 16384
 
+static unsigned impact_sel_first(const struct impact_cmdbuf *cb);
+
 bool
 impact_cmd_init(struct impact_cmdbuf *cb, int fd, unsigned max_sel,
                 unsigned num_ge)
@@ -45,7 +47,7 @@ impact_cmd_init(struct impact_cmdbuf *cb, int fd, unsigned max_sel,
    cb->fd = fd;
    cb->num_ge = num_ge;
    cb->max_sel = max_sel;
-   cb->next_sel = 1;
+   cb->next_sel = impact_sel_first(cb);
    cb->size = IMPACT_CMD_INITIAL_WORDS;
    cb->words = malloc(cb->size * sizeof(uint32_t));
    return cb->words != NULL;
@@ -89,10 +91,19 @@ impact_cmd_grow(struct impact_cmdbuf *cb, unsigned n)
 /* Data selectors 1 and 3: IRIX keeps selector 2 for the kernel's texture
  * backing and its user DMA wrappers refuse it (mgras_dma.o [S])
  */
+/* libGLcore loads through selector 3 (0xa7 [T]); 1 serves a second host
+ * object of a submission.  max_sel + 1: none left.
+ */
 static unsigned
-impact_sel_next(unsigned sel)
+impact_sel_first(const struct impact_cmdbuf *cb)
 {
-   return sel == 1 ? 3 : sel + 1;
+   return cb->max_sel >= 3 ? 3 : 1;
+}
+
+static unsigned
+impact_sel_next(const struct impact_cmdbuf *cb, unsigned sel)
+{
+   return sel == 3 ? 1 : cb->max_sel + 1;
 }
 
 bool
@@ -103,7 +114,7 @@ impact_cmd_selectors_left(const struct impact_cmdbuf *cb, unsigned n)
    while (n--) {
       if (sel > cb->max_sel)
          return false;
-      sel = impact_sel_next(sel);
+      sel = impact_sel_next(cb, sel);
    }
    return true;
 }
@@ -148,7 +159,7 @@ impact_cmd_add_bo(struct impact_cmdbuf *cb, struct impact_bo *bo,
    cb->bos[cb->nr_bos].flags = flags;
    cb->bos[cb->nr_bos].selector = bo->flags == IMPACT_BO_HOST ? cb->next_sel : 0;
    if (bo->flags == IMPACT_BO_HOST)
-      cb->next_sel = impact_sel_next(cb->next_sel);
+      cb->next_sel = impact_sel_next(cb, cb->next_sel);
    impact_bo_ref(bo);
    cb->bo_refs[cb->nr_bos] = bo;
    return cb->bos[cb->nr_bos++].selector;
@@ -187,7 +198,7 @@ impact_cmd_submit(struct impact_cmdbuf *cb)
    }
    cb->nr_bos = 0;
    cb->flags = 0;
-   cb->next_sel = 1;
+   cb->next_sel = impact_sel_first(cb);
    cb->used = 0;
    return ret;
 }
