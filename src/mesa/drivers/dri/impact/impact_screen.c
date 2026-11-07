@@ -73,6 +73,7 @@ static const struct debug_control debug_control[] = {
    { "sweval", IMPACT_DEBUG_SW_EVAL },
    { "tramown", IMPACT_DEBUG_TRAM_OWN },
    { "nosubmit", IMPACT_DEBUG_NO_SUBMIT },
+   { "matops", IMPACT_DEBUG_MAT_OPS },
    { NULL,   0 }
 };
 
