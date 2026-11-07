@@ -564,6 +564,24 @@ static void ody_tex_pio_state(struct ody_context *octx, int storage, uint32_t ad
 	ody_out(octx, 0x2900812f);
 }
 
+/* the end of x-teximage-*: sync, program section, sync, separators, image mode 0, sync (T) */
+static void ody_tex_pio_end(struct ody_context *octx)
+{
+	unsigned i;
+
+	ody_emit_sync(octx);
+	ody_cmd_space(octx, 1);
+	ody_out(octx, ODY_GE_CTL(ODY_GE_OP_SECTION, octx->hw.ge.entry[0]));
+	ody_emit_sync(octx);
+	ody_cmd_space(octx, 9);
+	for (i = 0; i < 3; i++)
+		ody_out(octx, ODY_SEP);
+	ody_out(octx, ODY_R_PIXMODE);
+	for (i = 0; i < 5; i++)
+		ody_out(octx, 0);
+	ody_emit_sync(octx);
+}
+
 /* data words of one rectangle row piece */
 static unsigned ody_tex_row_words(const struct ody_storage *st, unsigned sw)
 {
@@ -654,18 +672,7 @@ static void ody_tex_pio(struct ody_context *octx, int storage, uint32_t addr, un
 			ody_prim_end(octx);
 		}
 	}
-	/* the end of x-teximage-*: sync, program section, sync, separators, image mode 0, sync (T) */
-	ody_emit_sync(octx);
-	ody_cmd_space(octx, 1);
-	ody_out(octx, ODY_GE_CTL(ODY_GE_OP_SECTION, octx->hw.ge.entry[0]));
-	ody_emit_sync(octx);
-	ody_cmd_space(octx, 9);
-	for (i = 0; i < 3; i++)
-		ody_out(octx, ODY_SEP);
-	ody_out(octx, ODY_R_PIXMODE);
-	for (i = 0; i < 5; i++)
-		ody_out(octx, 0);
-	ody_emit_sync(octx);
+	ody_tex_pio_end(octx);
 }
 
 /* DMA upload of RGBA host texels into a level (1.4, 1.6; kernel descriptors) */
@@ -673,6 +680,7 @@ static bool ody_tex_dma(struct ody_context *octx, struct ody_tex_obj *t, int sto
 			uint32_t off, unsigned cols, const GLubyte *texels, unsigned w, unsigned h)
 {
 	struct ody_bo *stage;
+	bool ok;
 
 	if (!ody_storages[storage].dma)
 		return false;
@@ -682,16 +690,20 @@ static bool ody_tex_dma(struct ody_context *octx, struct ody_tex_obj *t, int sto
 		return false;
 	}
 	memcpy(stage->map, texels, (size_t)w * h * 4);
-	/* the board takes the level after the commands before it */
+	/*
+	 * the upload pixel state first: the column strip DMAs are pixel
+	 * rectangles into the 0x11017 destination (tx-fmt128-*, T); the board
+	 * takes the level after the commands before it
+	 */
+	ody_cmd_use_bo(octx, t->bo);
+	ody_tex_pio_state(octx, storage, t->bo->board_base + off, cols, w, h, NULL);
 	ody_cmd_finish(octx);
-	if (ody_xfer_tex(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, ODYSSEY_FMT_RGBA8888,
-			 t->bo->handle, stage, 0, w * 4, 0, 0, w, h, ODYSSEY_XFER_FLAG_WAIT,
-			 ody_storages[storage].dma, off, cols, NULL)) {
-		ody_bo_reference(&stage, NULL);
-		return false;
-	}
+	ok = !ody_xfer_tex(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, ODYSSEY_FMT_RGBA8888,
+			   t->bo->handle, stage, 0, w * 4, 0, 0, w, h, ODYSSEY_XFER_FLAG_WAIT,
+			   ody_storages[storage].dma, off, cols, NULL);
 	ody_bo_reference(&stage, NULL);
-	return true;
+	ody_tex_pio_end(octx);
+	return ok;
 }
 
 static void ody_tex_upload(struct ody_context *octx, struct ody_tex_obj *t, int storage,
