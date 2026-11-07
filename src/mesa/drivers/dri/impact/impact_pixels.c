@@ -105,12 +105,14 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
       /* (rows << 16) | pixels: p-read-size-16x8 0x00080010 [T] */
       const uint32_t size = ((uint32_t) h << 16) | cw;
       const uint32_t r153[1][3] = { { 0x153, size, hq->tag_153 } };
-      /* chunk bits: 10:8 host start offset mod 8, 15:14 unused bytes of
-       * the last word, 16 odd words per row [T: zr-*-64 41 + 23]
+      /* 10:8 host start mod 8, 16:14 (next row start mod 8 + row end pad
+       * to 8) mod 8: one 3-bit field (__glMgrDoReadPixels +0xe4..0xf4,
+       * the formula of mgrasReadPixels +0x458..0x4f8 [S])
        */
-      const unsigned bytes = cw * cpp[plane], words = DIV_ROUND_UP(bytes, 4);
-      const uint32_t dsc = desc[plane] | ((dst_offset + cx * cpp[plane]) % 8) << 8 |
-                           (4 * words - bytes) << 14 | (words & 1) << 16;
+      const unsigned bytes = cw * cpp[plane];
+      const unsigned start = dst_offset + cx * cpp[plane];
+      const uint32_t dsc = desc[plane] | (start % 8) << 8 |
+                           ((((start + dst_pitch) & 7) + ((8 - (start + bytes)) & 7)) & 7) << 14;
       const uint32_t r158[2][2] = { { 0x158, size }, { 0x159, dsc } };
       const uint32_t rect[2][3] = {
          { 0x46, ((uint32_t)(x + cx) << 16) | y, hq->tag_46 },
