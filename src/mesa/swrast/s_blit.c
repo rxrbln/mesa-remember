@@ -23,6 +23,7 @@
  */
 
 
+#include <math.h>
 #include "main/glheader.h"
 #include "main/condrender.h"
 #include "main/image.h"
@@ -37,69 +38,73 @@
 
 
 /**
- * Generate a row resampler function for GL_NEAREST mode.
+ * A destination row from a source row for GL_NEAREST: the source pixel of
+ * every destination pixel from \p map (indices into the source row).
  */
-#define RESAMPLE(NAME, PIXELTYPE, SIZE)			\
-static void						\
-NAME(GLint srcWidth, GLint dstWidth,			\
-     const GLvoid *srcBuffer, GLvoid *dstBuffer,	\
-     GLboolean flip)					\
-{							\
-   const PIXELTYPE *src = (const PIXELTYPE *) srcBuffer;\
-   PIXELTYPE *dst = (PIXELTYPE *) dstBuffer;		\
-   GLint dstCol;					\
-							\
-   if (flip) {						\
-      for (dstCol = 0; dstCol < dstWidth; dstCol++) {	\
-         GLint srcCol = (dstCol * srcWidth) / dstWidth;	\
-         assert(srcCol >= 0);				\
-         assert(srcCol < srcWidth);			\
-         srcCol = srcWidth - 1 - srcCol; /* flip */	\
-         if (SIZE == 1) {				\
-            dst[dstCol] = src[srcCol];			\
-         }						\
-         else if (SIZE == 2) {				\
-            dst[dstCol*2+0] = src[srcCol*2+0];		\
-            dst[dstCol*2+1] = src[srcCol*2+1];		\
-         }						\
-         else if (SIZE == 4) {				\
-            dst[dstCol*4+0] = src[srcCol*4+0];		\
-            dst[dstCol*4+1] = src[srcCol*4+1];		\
-            dst[dstCol*4+2] = src[srcCol*4+2];		\
-            dst[dstCol*4+3] = src[srcCol*4+3];		\
-         }						\
-      }							\
-   }							\
-   else {						\
-      for (dstCol = 0; dstCol < dstWidth; dstCol++) {	\
-         GLint srcCol = (dstCol * srcWidth) / dstWidth;	\
-         assert(srcCol >= 0);				\
-         assert(srcCol < srcWidth);			\
-         if (SIZE == 1) {				\
-            dst[dstCol] = src[srcCol];			\
-         }						\
-         else if (SIZE == 2) {				\
-            dst[dstCol*2+0] = src[srcCol*2+0];		\
-            dst[dstCol*2+1] = src[srcCol*2+1];		\
-         }						\
-         else if (SIZE == 4) {				\
-            dst[dstCol*4+0] = src[srcCol*4+0];		\
-            dst[dstCol*4+1] = src[srcCol*4+1];		\
-            dst[dstCol*4+2] = src[srcCol*4+2];		\
-            dst[dstCol*4+3] = src[srcCol*4+3];		\
-         }						\
-      }							\
-   }							\
+static void
+resample_row(GLint pixelSize, const GLint *map, GLint dstWidth,
+             const GLvoid *srcBuffer, GLvoid *dstBuffer)
+{
+   GLint dstCol;
+
+   switch (pixelSize) {
+   case 1: {
+      const GLubyte *src = srcBuffer;
+      GLubyte *dst = dstBuffer;
+      for (dstCol = 0; dstCol < dstWidth; dstCol++)
+         dst[dstCol] = src[map[dstCol]];
+      break;
+   }
+   case 2: {
+      const GLushort *src = srcBuffer;
+      GLushort *dst = dstBuffer;
+      for (dstCol = 0; dstCol < dstWidth; dstCol++)
+         dst[dstCol] = src[map[dstCol]];
+      break;
+   }
+   case 4: {
+      const GLuint *src = srcBuffer;
+      GLuint *dst = dstBuffer;
+      for (dstCol = 0; dstCol < dstWidth; dstCol++)
+         dst[dstCol] = src[map[dstCol]];
+      break;
+   }
+   default:
+      for (dstCol = 0; dstCol < dstWidth; dstCol++)
+         memcpy((GLubyte *) dstBuffer + dstCol * pixelSize,
+                (const GLubyte *) srcBuffer + map[dstCol] * pixelSize, pixelSize);
+      break;
+   }
 }
 
 /**
- * Resamplers for 1, 2, 4, 8 and 16-byte pixels.
+ * GL_NEAREST source pixels of the destination pixels dmin .. dmin + n - 1
+ * on one axis: the pixel centre mapped through the unclipped rectangles
+ * s0..s1 / d0..d1 in double precision, the source pixel holding it,
+ * clamped to 0 .. smax - 1.  \p map gets them relative to *lo, *lo and
+ * *hi the range they cover.  The clipped integer rectangles of
+ * _mesa_clip_blit lose the source footprint at extreme scales.
  */
-RESAMPLE(resample_row_1, GLubyte, 1)
-RESAMPLE(resample_row_2, GLushort, 1)
-RESAMPLE(resample_row_4, GLuint, 1)
-RESAMPLE(resample_row_8, GLuint, 2)
-RESAMPLE(resample_row_16, GLuint, 4)
+static void
+nearest_map(GLint s0, GLint s1, GLint d0, GLint d1, GLint dmin, GLint n,
+            GLint smax, GLint *map, GLint *lo, GLint *hi)
+{
+   const double scale = ((double) s1 - (double) s0) / ((double) d1 - (double) d0);
+   GLint i;
+
+   *lo = smax;
+   *hi = -1;
+   for (i = 0; i < n; i++) {
+      const double u = s0 + ((double) dmin + i + 0.5 - d0) * scale;
+      GLint t = u < 0.0 ? 0 : u >= smax ? smax - 1 : (GLint) floor(u);
+
+      map[i] = t;
+      *lo = MIN2(*lo, t);
+      *hi = MAX2(*hi, t);
+   }
+   for (i = 0; i < n; i++)
+      map[i] -= *lo;
+}
 
 
 /**
@@ -127,6 +132,7 @@ blit_nearest(struct gl_context *ctx,
              struct gl_framebuffer *drawFb,
              GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
              GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
+             const GLint *colMap, const GLint *rowMap,
              GLbitfield buffer)
 {
    struct gl_renderbuffer *readRb, *drawRb = NULL;
@@ -144,8 +150,6 @@ blit_nearest(struct gl_context *ctx,
    const GLint dstXpos = MIN2(dstX0, dstX1);
    const GLint dstYpos = MIN2(dstY0, dstY1);
 
-   const GLboolean invertX = (srcX1 < srcX0) ^ (dstX1 < dstX0);
-   const GLboolean invertY = (srcY1 < srcY0) ^ (dstY1 < dstY0);
    enum mode {
       DIRECT,
       UNPACK_RGBA_FLOAT,
@@ -155,16 +159,12 @@ blit_nearest(struct gl_context *ctx,
    } mode = DIRECT;
    GLubyte *srcMap, *dstMap;
    GLint srcRowStride, dstRowStride;
-   GLint dstRow;
+   GLint dstRow, k;
+   bool reverse;
 
    GLint pixelSize = 0;
    GLvoid *srcBuffer, *dstBuffer;
    GLint prevY = -1;
-
-   typedef void (*resample_func)(GLint srcWidth, GLint dstWidth,
-                                 const GLvoid *srcBuffer, GLvoid *dstBuffer,
-                                 GLboolean flip);
-   resample_func resampleRow;
 
    switch (buffer) {
    case GL_COLOR_BUFFER_BIT:
@@ -232,24 +232,8 @@ blit_nearest(struct gl_context *ctx,
          }
       }
 
-      /* choose row resampler */
-      switch (pixelSize) {
-      case 1:
-         resampleRow = resample_row_1;
-         break;
-      case 2:
-         resampleRow = resample_row_2;
-         break;
-      case 4:
-         resampleRow = resample_row_4;
-         break;
-      case 8:
-         resampleRow = resample_row_8;
-         break;
-      case 16:
-         resampleRow = resample_row_16;
-         break;
-      default:
+      if (pixelSize != 1 && pixelSize != 2 && pixelSize != 4 &&
+          pixelSize != 8 && pixelSize != 16) {
          _mesa_problem(ctx, "unexpected pixel size (%d) in blit_nearest",
                        pixelSize);
          goto fail;
@@ -274,23 +258,14 @@ blit_nearest(struct gl_context *ctx,
 
          srcMap = map + srcYpos * rowStride + srcXpos * formatSize;
          dstMap = map + dstYpos * rowStride + dstXpos * formatSize;
-
-         /* this handles overlapping copies */
-         if (srcY0 < dstY0) {
-            /* copy in reverse (top->down) order */
-            srcMap += rowStride * (readRb->Height - 1);
-            dstMap += rowStride * (readRb->Height - 1);
-            srcRowStride = -rowStride;
-            dstRowStride = -rowStride;
-         }
-         else {
-            /* copy in normal (bottom->up) order */
-            srcRowStride = rowStride;
-            dstRowStride = rowStride;
-         }
+         srcRowStride = rowStride;
+         dstRowStride = rowStride;
+         /* overlapping copies: destination rows above the source top down */
+         reverse = srcYpos < dstYpos;
       }
       else {
          /* different src/dst buffers */
+         reverse = false;
          ctx->Driver.MapRenderbuffer(ctx, readRb,
                                      srcXpos, srcYpos,
                                      srcWidth, srcHeight,
@@ -310,17 +285,12 @@ blit_nearest(struct gl_context *ctx,
          }
       }
 
-      for (dstRow = 0; dstRow < dstHeight; dstRow++) {
-         GLfloat srcRowF = (dstRow + 0.5F) / dstHeight * srcHeight - 0.5F;
-         GLint srcRow = lroundf(srcRowF);
+      for (k = 0; k < dstHeight; k++) {
+         const GLint srcRow = rowMap[dstRow = reverse ? dstHeight - 1 - k : k];
          GLubyte *dstRowStart = dstMap + dstRowStride * dstRow;
 
          assert(srcRow >= 0);
          assert(srcRow < srcHeight);
-
-         if (invertY) {
-            srcRow = srcHeight - 1 - srcRow;
-         }
 
          /* get pixel row from source and resample to match dest width */
          if (prevY != srcRow) {
@@ -348,7 +318,7 @@ blit_nearest(struct gl_context *ctx,
                break;
             }
 
-            resampleRow(srcWidth, dstWidth, srcBuffer, dstBuffer, invertX);
+            resample_row(pixelSize, colMap, dstWidth, srcBuffer, dstBuffer);
             prevY = srcRow;
          }
 
@@ -766,6 +736,9 @@ _swrast_BlitFramebuffer(struct gl_context *ctx,
       GL_DEPTH,
       GL_STENCIL,
    };
+   /* the unclipped rectangles: their scale samples the source (nearest_map) */
+   const GLint oSrcX0 = srcX0, oSrcY0 = srcY0, oSrcX1 = srcX1, oSrcY1 = srcY1;
+   const GLint oDstX0 = dstX0, oDstY0 = dstY0, oDstX1 = dstX1, oDstY1 = dstY1;
    GLint i;
 
    /* Page 679 of OpenGL 4.4 spec says:
@@ -786,7 +759,9 @@ _swrast_BlitFramebuffer(struct gl_context *ctx,
    /* First, try covering whatever buffers possible using the fast 1:1 copy
     * path.
     */
-   if (srcX1 - srcX0 == dstX1 - dstX0 &&
+   if ((int64_t) oSrcX1 - oSrcX0 == (int64_t) oDstX1 - oDstX0 &&
+       (int64_t) oSrcY1 - oSrcY0 == (int64_t) oDstY1 - oDstY0 &&
+       srcX1 - srcX0 == dstX1 - dstX0 &&
        srcY1 - srcY0 == dstY1 - dstY0 &&
        srcX0 < srcX1 &&
        srcY0 < srcY1 &&
@@ -810,12 +785,28 @@ _swrast_BlitFramebuffer(struct gl_context *ctx,
    }
 
    if (filter == GL_NEAREST) {
+      const GLint dx = MIN2(dstX0, dstX1), dy = MIN2(dstY0, dstY1);
+      const GLint w = ABS(dstX1 - dstX0), h = ABS(dstY1 - dstY0);
+      GLint *colMap = malloc(sizeof(GLint) * w), *rowMap = malloc(sizeof(GLint) * h);
+      GLint xlo, xhi, ylo, yhi;
+
+      if (!colMap || !rowMap) {
+         free(colMap);
+         free(rowMap);
+         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glBlitFrameBuffer");
+         return;
+      }
+      /* source pixels of the destination pixel centres, the source region they cover */
+      nearest_map(oSrcX0, oSrcX1, oDstX0, oDstX1, dx, w, readFb->Width, colMap, &xlo, &xhi);
+      nearest_map(oSrcY0, oSrcY1, oDstY0, oDstY1, dy, h, readFb->Height, rowMap, &ylo, &yhi);
       for (i = 0; i < 3; i++) {
           if (mask & buffers[i]) {
-             blit_nearest(ctx, readFb, drawFb, srcX0, srcY0, srcX1, srcY1,
-                          dstX0, dstY0, dstX1, dstY1, buffers[i]);
+             blit_nearest(ctx, readFb, drawFb, xlo, ylo, xhi + 1, yhi + 1,
+                          dx, dy, dx + w, dy + h, colMap, rowMap, buffers[i]);
           }
       }
+      free(colMap);
+      free(rowMap);
    }
    else {
       assert(filter == GL_LINEAR);
