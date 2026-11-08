@@ -257,7 +257,15 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 	    (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT))
 		e |= 1u << 23;
 	n->enables = e;
-	n->enables2 = n->textured ? 0x00002410 : 0x00002000;
+	/* texture target select, one-hot bits 5..3: 1D 0x08, 2D 0x10, 3D 0x20 (3D 0x10405, S + T) */
+	n->enables2 = 0x00002000;
+	if (n->textured) {
+		const struct gl_texture_object *t = ctx->Texture.Unit[0]._Current;
+		const GLenum target = t ? t->Target : GL_TEXTURE_2D;
+
+		n->enables2 |= 0x400 | (target == GL_TEXTURE_1D ? 0x08 :
+					target == GL_TEXTURE_3D ? 0x20 : 0x10);
+	}
 	/* user clip planes on the GE: bits 2..0 (1 plane 4, 2 planes 6, 3 planes 7; l-clip*, T) */
 	if (octx->hw_tcl && n->ge.gep)
 		n->enables2 |= (0x7u << (3 - n->ge.gep)) & 0x7;
