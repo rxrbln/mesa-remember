@@ -205,14 +205,38 @@ tex_placed(const struct impact_texobj *t)
    return t->cls->big && t->cls->kind <= IMPACT_TEX_LA;
 }
 
-/* 0x111 without env and enable: the select of a placed texture is its
- * channel (pair for LA); RGB/RGBA send 0, the vendor's fresh-context value
- * [rule 7 S, T; that the board ignores it for RGB/RGBA I]
+/* 0x111 without env and enable: class bits and the select S, the value
+ * libGLcore's texture manager last wrote (rules 7-9): S = channel (pair for
+ * LA) at the draw of a placed texture, kept at RGB/RGBA draws, flipped by a
+ * load into channel S (tex_load_sel); the pre-load 0x111 carries the S from
+ * before [S, T: subtex, texfmt, m-l8-mip; that the board ignores S for
+ * RGB/RGBA I].  ownsel: the texture's own channel, 0 for RGB/RGBA.
  */
 static uint32_t
-tex_r111(const struct impact_texobj *t)
+tex_r111(const struct impact_context *imp, const struct impact_texobj *t)
 {
-   return t->cls->r111 | (tex_placed(t) ? t->channel << 7 : 0);
+   if (IMPACT_DEBUG & IMPACT_DEBUG_OWN_SEL)
+      return t->cls->r111 | (tex_placed(t) ? t->channel << 7 : 0);
+   return t->cls->r111 | (imp->tex_sel & 3) << 7;
+}
+
+/* mgrTM_DrawSetup's tram_select of a placed texture (rule 7) */
+static void
+tex_draw_sel(struct impact_context *imp, const struct impact_texobj *t)
+{
+   if (tex_placed(t))
+      imp->tex_sel = t->channel;
+}
+
+/* mgrTM_SetLoadBuffer: a placed load into channel S sets S = channel ^ 1,
+ * after the load's 0x111, for TexImage levels and TexSubImage alike (rule 8;
+ * m-l8-mip levels 1/2, subtex tex2 / tex5 [T])
+ */
+static void
+tex_load_sel(struct impact_context *imp, const struct impact_texobj *t)
+{
+   if (tex_placed(t) && imp->tex_sel == t->channel)
+      imp->tex_sel = t->channel ^ 1;
 }
 
 /* 0x1a1 without the mipmap field: channel written by the load (rule 3) */
@@ -677,43 +701,83 @@ host_fmt(mesa_format f)
  * remainder in texels), colour matrix, clamp, compress to the stored
  * components (texels div/mod 8) [T: t-host-*, 1x16 .. 128x128]
  */
+static void pp_block(struct impact_cmdbuf *cb, bool cram, uint32_t addr,
+                     const uint32_t *a, const uint32_t *b, unsigned n,
+                     uint32_t zmask, bool idle);
+
+/* Expand-path stage words of one GE line of n texels */
+struct expand_words {
+   uint32_t i2f[6], expand[9], cmat[5], clamp[17], compress[6], cleanup[7];
+};
+
 static void
-emit_expand_path(struct impact_context *imp, const struct impact_host_fmt *f,
-                 unsigned n, bool idle)
+expand_words(const struct impact_hq *hq, const struct impact_host_fmt *f,
+             unsigned n, struct expand_words *s)
 {
-   struct impact_cmdbuf *cb = &imp->cmd;
-   const struct impact_hq *hq = imp->hq;
    const uint32_t pw = hq->pp_word;
    const unsigned comps = n * f->cpp, wpl = DIV_ROUND_UP(comps, 4);
    const unsigned rgba = 4 * n;
-   const uint32_t i2f[6] = {
-      4 * (wpl | 1), hq->i2f_host[f->host], pw, comps / 24, comps % 24,
-      0x3b808081
-   };
-   uint32_t expand[9] = { pw, 0, pw, rgba / 24, (rgba % 24) / 4 };
-   const uint32_t cmat[5] = { rgba / 8, rgba % 8, 0, pw, pw };
-   uint32_t clamp[17] = { pw, 0, pw, rgba / 24, rgba % 24 };
-   const uint32_t compress[6] = { 0x1a000, pw, pw, n / 8, n % 8, f->store };
-   const uint32_t cleanup[7] = {
-      (comps % 8) ? 0x42000000 : 0, 0x42010000, 4 * (wpl | 1), 1, 0x34000, 0, 1
-   };
-   const uint32_t s19b[1] = { hq->ent234 };
-   const unsigned start = cb->used;
    unsigned i;
 
-   memcpy(expand + 5, f->expand, 4 * f->nexpand);
-   expand[6] = hq->expand_host[f->host];
+   s->i2f[0] = 4 * (wpl | 1);
+   s->i2f[1] = hq->i2f_host[f->host];
+   s->i2f[2] = pw;
+   s->i2f[3] = comps / 24;
+   s->i2f[4] = comps % 24;
+   s->i2f[5] = 0x3b808081;
+   memset(s->expand, 0, sizeof(s->expand));
+   s->expand[0] = pw;
+   s->expand[2] = pw;
+   s->expand[3] = rgba / 24;
+   s->expand[4] = (rgba % 24) / 4;
+   memcpy(s->expand + 5, f->expand, 4 * f->nexpand);
+   s->expand[6] = hq->expand_host[f->host];
+   s->cmat[0] = rgba / 8;
+   s->cmat[1] = rgba % 8;
+   s->cmat[2] = 0;
+   s->cmat[3] = s->cmat[4] = pw;
+   s->clamp[0] = pw;
+   s->clamp[1] = 0;
+   s->clamp[2] = pw;
+   s->clamp[3] = rgba / 24;
+   s->clamp[4] = rgba % 24;
    for (i = 5; i < 17; i++)
-      clamp[i] = 0x437f0000;
+      s->clamp[i] = 0x437f0000;
+   s->compress[0] = 0x1a000;
+   s->compress[1] = s->compress[2] = pw;
+   s->compress[3] = n / 8;
+   s->compress[4] = n % 8;
+   s->compress[5] = f->store;
+   s->cleanup[0] = (comps % 8) ? 0x42000000 : 0;
+   s->cleanup[1] = 0x42010000;
+   s->cleanup[2] = 4 * (wpl | 1);
+   s->cleanup[3] = 1;
+   s->cleanup[4] = 0x34000;
+   s->cleanup[5] = 0;
+   s->cleanup[6] = 1;
+}
 
-   impact_gemem_pp(cb, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F, idle);
-   impact_gemem_pp(cb, true, hq->pp_expand, expand, 5 + f->nexpand,
-                   IMP_PPZ_I2F, idle);
-   impact_gemem_pp(cb, true, hq->pp_cmat, cmat, 5, IMP_PPZ_CMAT, idle);
-   impact_gemem_pp(cb, false, hq->pp_clamp, clamp, 17, IMP_PPZ_I2F, idle);
-   impact_gemem_pp(cb, true, hq->pp_compress, compress, 6, IMP_PPZ_COMPRESS,
-                   idle);
-   impact_gemem_pp(cb, true, hq->pp_cleanup, cleanup, 7, IMP_PPZ_CLEANUP, idle);
+/* Expand path of GE lines of n texels, nb on the second GE (0: as the first) */
+static void
+emit_expand_path(struct impact_context *imp, const struct impact_host_fmt *f,
+                 unsigned n, unsigned nb, bool idle)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_hq *hq = imp->hq;
+   const uint32_t s19b[1] = { hq->ent234 };
+   const unsigned start = cb->used;
+   struct expand_words a, b;
+
+   expand_words(hq, f, n, &a);
+   expand_words(hq, f, nb ? nb : n, &b);
+   pp_block(cb, false, hq->pp_i2f, a.i2f, b.i2f, 6, IMP_PPZ_I2F, idle);
+   pp_block(cb, true, hq->pp_expand, a.expand, b.expand, 5 + f->nexpand,
+            IMP_PPZ_I2F, idle);
+   pp_block(cb, true, hq->pp_cmat, a.cmat, b.cmat, 5, IMP_PPZ_CMAT, idle);
+   pp_block(cb, false, hq->pp_clamp, a.clamp, b.clamp, 17, IMP_PPZ_I2F, idle);
+   pp_block(cb, true, hq->pp_compress, a.compress, b.compress, 6,
+            IMP_PPZ_COMPRESS, idle);
+   pp_block(cb, true, hq->pp_cleanup, a.cleanup, b.cleanup, 7, IMP_PPZ_CLEANUP, idle);
    impact_gemem(cb, true, hq->pp_store, s19b, 1, NULL, 0);
    impact_gemem(cb, true, hq->pp_pack, f->pack, 8, NULL, 0);
    impact_pp_end(cb, IMPACT_PP_STAGES, start);
@@ -744,7 +808,10 @@ emit_tex_chain(struct impact_context *imp, const struct impact_tex_class *cls,
 {
    const struct impact_hq *hq = imp->hq;
 
-   if (imp->tex_chain_fmt != f || imp->tex_chain_cls != cls)
+   /* again for another class, and after a DrawPixels / CopyPixels / ReadPixels
+    * (subtex2 s2-after-* [T]; glBitmap does not)
+    */
+   if (imp->tex_chain_fmt != f || imp->tex_chain_cls != cls || !imp->tx_valid)
       imp->cmd.pp[IMPACT_PP_CHAIN].len = 0;
    imp->tex_chain_fmt = f;
    imp->tex_chain_cls = cls;
@@ -780,38 +847,82 @@ emit_tex_chain(struct impact_context *imp, const struct impact_tex_class *cls,
  * colour matrix {bytes / 8, bytes % 8}, clamp, cleanup with w0 32.0 for
  * lines that are no multiple of 8 bytes [T]
  */
+struct rgba_ub_words {
+   uint32_t i2f[6], cmat[5], clamp[17], cleanup[7];
+};
+
+static void
+rgba_ub_words(const struct impact_hq *hq, unsigned wpl, uint32_t cleanup_w6,
+              struct rgba_ub_words *s)
+{
+   const uint32_t pw = hq->pp_word;
+   const unsigned comps = 4 * wpl, bytes = 4 * wpl;
+   unsigned i;
+
+   s->i2f[0] = 4 * (wpl | 1);
+   s->i2f[1] = hq->i2f_host[IMPACT_HQ_HOST_RGBA];
+   s->i2f[2] = pw;
+   s->i2f[3] = comps / 24;
+   s->i2f[4] = comps % 24;
+   s->i2f[5] = 0x3b808081;
+   s->cmat[0] = bytes / 8;
+   s->cmat[1] = bytes % 8;
+   s->cmat[2] = 0;
+   s->cmat[3] = s->cmat[4] = pw;
+   s->clamp[0] = pw;
+   s->clamp[1] = 0x1a000;
+   s->clamp[2] = pw;
+   s->clamp[3] = comps / 24;
+   s->clamp[4] = comps % 24;
+   for (i = 5; i < 17; i++)
+      s->clamp[i] = 0x437f0000;	/* 255.0 */
+   s->cleanup[0] = (bytes % 8) ? 0x42000000 : 0;
+   s->cleanup[1] = 0x42010000;
+   s->cleanup[2] = 4 * (wpl | 1);
+   s->cleanup[3] = 1;
+   s->cleanup[4] = 0x34000;
+   s->cleanup[5] = 0;
+   s->cleanup[6] = cleanup_w6;
+}
+
+/* A stage block, the second GE's own list when its line differs */
+static void
+pp_block(struct impact_cmdbuf *cb, bool cram, uint32_t addr, const uint32_t *a,
+         const uint32_t *b, unsigned n, uint32_t zmask, bool idle)
+{
+   if (b && memcmp(a, b, 4 * n))
+      impact_gemem(cb, cram, addr, a, n, b, n);
+   else
+      impact_gemem_pp(cb, cram, addr, a, n, zmask, idle);
+}
+
+/* RGBA-ub path of GE lines of wpl words, wpl_b on the second GE (0: as the first) */
+static void
+rgba_ub_path(struct impact_context *imp, unsigned wpl, unsigned wpl_b,
+             uint32_t cleanup_w6, bool idle)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_hq *hq = imp->hq;
+   const uint32_t s19b[1] = { hq->ent234 };
+   const unsigned start = imp->cmd.used;
+   struct rgba_ub_words a, b;
+
+   rgba_ub_words(hq, wpl, cleanup_w6, &a);
+   rgba_ub_words(hq, wpl_b ? wpl_b : wpl, cleanup_w6, &b);
+   pp_block(cb, false, hq->pp_i2f, a.i2f, b.i2f, 6, IMP_PPZ_I2F, idle);
+   pp_block(cb, true, hq->pp_cmat, a.cmat, b.cmat, 5, IMP_PPZ_CMAT, idle);
+   pp_block(cb, false, hq->pp_clamp, a.clamp, b.clamp, 17, IMP_PPZ_I2F, idle);
+   pp_block(cb, true, hq->pp_cleanup, a.cleanup, b.cleanup, 7, IMP_PPZ_CLEANUP, idle);
+   impact_gemem(cb, true, hq->pp_store, s19b, 1, NULL, 0);
+   impact_gemem(cb, true, hq->pp_pack, pack_rgba, 8, NULL, 0);
+   impact_pp_end(&imp->cmd, IMPACT_PP_STAGES, start);
+}
+
 void
 impact_emit_rgba_ub_path(struct impact_context *imp, unsigned wpl,
                          uint32_t cleanup_w6, bool idle)
 {
-   struct impact_cmdbuf *cb = &imp->cmd;
-   const struct impact_hq *hq = imp->hq;
-   const uint32_t pw = hq->pp_word;
-   const uint32_t i2f_rgba = hq->i2f_host[IMPACT_HQ_HOST_RGBA];
-   const unsigned comps = 4 * wpl, bytes = 4 * wpl;
-   const uint32_t i2f[6] = {
-      4 * (wpl | 1), i2f_rgba, pw, comps / 24, comps % 24, 0x3b808081
-   };
-   const uint32_t cmat[5] = { bytes / 8, bytes % 8, 0, pw, pw };
-   uint32_t clamp[17] = { pw, 0x1a000, pw, comps / 24, comps % 24 };
-   const uint32_t cleanup[7] = {
-      (bytes % 8) ? 0x42000000 : 0, 0x42010000, 4 * (wpl | 1), 1, 0x34000, 0,
-      cleanup_w6
-   };
-   const uint32_t s19b[1] = { hq->ent234 };
-   const unsigned start = imp->cmd.used;
-   unsigned i;
-
-   for (i = 5; i < 17; i++)
-      clamp[i] = 0x437f0000;	/* 255.0 */
-
-   impact_gemem_pp(cb, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F, idle);
-   impact_gemem_pp(cb, true, hq->pp_cmat, cmat, 5, IMP_PPZ_CMAT, idle);
-   impact_gemem_pp(cb, false, hq->pp_clamp, clamp, 17, IMP_PPZ_I2F, idle);
-   impact_gemem_pp(cb, true, hq->pp_cleanup, cleanup, 7, IMP_PPZ_CLEANUP, idle);
-   impact_gemem(cb, true, hq->pp_store, s19b, 1, NULL, 0);
-   impact_gemem(cb, true, hq->pp_pack, pack_rgba, 8, NULL, 0);
-   impact_pp_end(&imp->cmd, IMPACT_PP_STAGES, start);
+   rgba_ub_path(imp, wpl, 0, cleanup_w6, idle);
 }
 
 /* RGBA host bytes to one 12/16-bit component: the RGBA-ub stages with
@@ -861,10 +972,9 @@ emit_deep_path(struct impact_context *imp, const struct impact_host_fmt *f,
  * through the RSS store (not PIO, not the Y-zoom store), 8 depth >= 2
  * [S, T values; w1 T: 2 GE]
  */
-void
-impact_emit_xfer(struct impact_context *imp, unsigned wpl, unsigned wpl_b,
-                 unsigned lines, unsigned depth, uint32_t entry,
-                 bool dma_store)
+static void
+xfer_words(uint32_t x[8], unsigned wpl, unsigned wpl_b, unsigned lines,
+           unsigned depth, uint32_t entry, bool dma_store)
 {
    uint32_t f = 0x08;	/* word 2 is 0 */
 
@@ -880,13 +990,26 @@ impact_emit_xfer(struct impact_context *imp, unsigned wpl, unsigned wpl_b,
       f |= 0x80;
    if (depth >= 2)
       f |= 0x100;
-   {
-      const uint32_t x[8] = {
-         wpl, wpl_b, 0, lines % 3, lines / 3, depth, entry, f
-      };
+   x[0] = wpl;
+   x[1] = wpl_b;
+   x[2] = 0;
+   x[3] = lines % 3;
+   x[4] = lines / 3;
+   x[5] = depth;
+   x[6] = entry;
+   x[7] = f;
+}
 
-      impact_opv(&imp->cmd, IMP_OP_PIXEL_XFER, 8, x);
-   }
+void
+impact_emit_xfer(struct impact_context *imp, unsigned wpl, unsigned wpl_b,
+                 unsigned lines, unsigned depth, uint32_t entry,
+                 bool dma_store)
+{
+   uint32_t x[8];
+
+   xfer_words(x, wpl, wpl_b, lines, depth, entry, dma_store);
+   impact_opv(&imp->cmd, IMP_OP_PIXEL_XFER, 8, x);
+   imp->tx_valid = false;
 }
 
 /* Host->board DMA of rows from a listed host object, then start [T] */
@@ -963,30 +1086,53 @@ strip_texels(const struct impact_context *imp)
 }
 
 /*
+ * Two GEs share a strip row of n texels from 32 words on (expand formats
+ * also above 64 texels): the first GE takes half the row's words rounded
+ * down to whole 8-byte texel groups (u words: 2, RGB 6), the second the
+ * rest; a strip that is the whole source row gives the second at most 64
+ * texels (irixemu subtex2 / subtex3 1 and 2 GE: RGBA 63 30+33, 62 30+32,
+ * 127 64+63 whole but 62+65 as the first strip of a wider row; RGB 59 24+35
+ * texels, L 123 64+59, L 87 40+47 [T]).  Texels of the first GE, 0: one GE.
+ */
+static unsigned
+ge_split(bool two_ge, unsigned n, unsigned cpp, bool contig)
+{
+   const unsigned words = DIV_ROUND_UP(n * cpp, 4);
+   const unsigned u = cpp == 3 ? 6 : 2, tu = 4 * u / cpp;
+   unsigned a;
+
+   if (!two_ge || (words < 32 && (cpp == 4 || n <= 64)))
+      return 0;
+   a = words / 2 / u * u * 4 / cpp;
+   if (contig && n - a > 64)
+      a = ALIGN(n - 64, tu);
+   return a;
+}
+
+/*
  * GE lines of an RGBA strip of tw texels by H rows (libGLcore TexImage and
- * TexSubImage loads, irixemu subtex 1 and 2 GE, t-size-*, t-host-* [T]):
- * a line pair (both GEs from 32 words a row, G = 2) or a line takes d
- * rows, d the largest divisor of H with d tw / G <= 64; rows merge only
- * when the strip is the whole source row; one texel wide images keep their
- * rows.  Cleanup word 6: d, else H for rows of exactly one line (tw = 64 G),
- * else 1.  False for odd rows over two GEs: libGLcore splits them unevenly
- * (63 as 30 + 33 also for two rows, 127 as 64 + 63: not derived).
+ * TexSubImage loads, irixemu subtex/subtex2/subtex3 1 and 2 GE, t-size-*,
+ * t-host-* [T]): each GE takes its part of a row (ge_split), a line d rows,
+ * d the largest divisor of H whose d rows stay within 64 words on either
+ * GE; rows merge only when the strip is the whole source row of 8-byte
+ * multiples (odd rows keep theirs); one texel wide images keep their rows.
+ * Cleanup word 6: d, else H for rows of exactly one line (tw = 64 G), else 1.
  */
 static bool
 rgba_lines(bool two_ge, unsigned tw, unsigned H, bool contig, unsigned *wpl,
            unsigned *wpl_b, unsigned *lines, unsigned *w6)
 {
-   const unsigned g = two_ge && tw >= 32 ? 2 : 1;
+   const unsigned a = ge_split(two_ge, tw, 4, contig);
+   const unsigned g = a ? 2 : 1;
+   const unsigned ra = a ? a : tw, rb = a ? tw - a : 0;
    unsigned d = 1, k;
 
-   if (contig && tw > 1)
-      for (k = 2; k <= H && k * tw <= 64 * g; k++)
+   if (contig && tw > 1 && !(tw & 1))
+      for (k = 2; k <= H && k * MAX2(ra, rb) <= 64; k++)
          if (!(H % k))
             d = k;
-   if (g == 2 && (tw & 1))
-      return false;
-   *wpl = d * tw / g;
-   *wpl_b = g == 2 ? *wpl : 0;
+   *wpl = d * ra;
+   *wpl_b = d * rb;
    *lines = H / d;
    *w6 = d > 1 ? d : (contig && tw == 64 * g ? H : 1);
    return true;
@@ -1007,38 +1153,68 @@ static void
 upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
              const struct impact_host_fmt *f, int sel, unsigned W,
              unsigned H, unsigned D, unsigned x0, unsigned tw, unsigned dx,
-             unsigned dy)
+             unsigned dy, unsigned spitch)
 {
    const unsigned rowbytes = tw * f->cpp;
    const unsigned row_words = DIV_ROUND_UP(rowbytes, 4);
    const bool dma_coalesce = tw == W && !(rowbytes % 8);
    const bool two_ge = imp->cmd.num_ge > 1;
-   const bool split = two_ge && row_words >= 32;
+   const bool rgba = f == &host_rgba || f == &host_deep_l;
+   /* texels of the first GE when two share the rows, 0 for one GE */
+   const unsigned ta = rgba ? ge_split(two_ge, tw, 4, tw == W) :
+                              ge_split(two_ge, tw, f->cpp, tw == W);
+   const bool split = ta != 0;
    unsigned wpl, wpl_b, lines, gebytes;
    uint32_t r159v;
    const uint32_t e34[5] = { dx + x0, dy, tw, H, (H << 16) | tw };
    static const uint32_t e43[6] = { 0, 0, 0, 0, 1, 0 };
    static const uint32_t r156[1][2] = { { 0x156, 0xffffffff } };
 
-   if (f == &host_rgba || f == &host_deep_l) {
-      unsigned w6;
+   uint32_t xw[8], pitch = spitch, crows = H * D, cbytes = rowbytes, dma[3];
+   unsigned w6 = 1;
 
+   if (rgba) {
       rgba_lines(two_ge, tw, H, tw == W, &wpl, &wpl_b, &lines, &w6);
-      if (f == &host_deep_l)
-         emit_deep_path(imp, f, wpl, w6, two_ge && !split);
-      else
-         impact_emit_rgba_ub_path(imp, wpl, w6, two_ge && !split);
-      gebytes = 4 * wpl;
-   } else {
-      wpl = split ? row_words / 2 : row_words;
-      wpl_b = split ? wpl : 0;
-      gebytes = split ? rowbytes / 2 : rowbytes;
+      gebytes = 4 * (wpl_b ? wpl_b : wpl);
+   } else if (split) {
+      /* 0x159 carries the second GE's line: the first's is whole words */
+      wpl = ta * f->cpp / 4;
+      wpl_b = DIV_ROUND_UP((tw - ta) * f->cpp, 4);
+      gebytes = (tw - ta) * f->cpp;
       lines = H;
-      emit_expand_path(imp, f, split ? tw / 2 : tw, two_ge && !split);
+   } else {
+      wpl = row_words;
+      wpl_b = 0;
+      gebytes = rowbytes;
+      lines = H;
    }
-   r159v = 0x00c00000 | cls->r159 | ((wpl & 1) << 16);
-   if (f != &host_rgba && f != &host_deep_l)
-      r159v |= (4 * wpl - gebytes) << 14;
+   if (dma_coalesce) {
+      impact_dma_coalesce(&crows, &cbytes);
+      pitch = cbytes;
+   }
+   dma[0] = pitch;
+   dma[1] = crows;
+   dma[2] = cbytes;
+   /*
+    * libGLcore keeps the stage blocks over TexSubImage loads: they go again
+    * when they differ from the last ones sent, or this strip's 0x8d20 words
+    * or DMA pitch, rows and bytes from the last texture strip's, or another
+    * pixel transfer ran between; loads of a whole level send them
+    * (irixemu subtex/subtex2/subtex3 1/2 GE, scenes, reload: 902 strips [T])
+    */
+   xfer_words(xw, wpl, wpl_b, lines, D, imp->hq->xfer_tex, true);
+   if (!imp->tx_valid || memcmp(imp->tx_dma, dma, sizeof(dma)) ||
+       memcmp(imp->tx_xfer, xw, sizeof(xw)))
+      impact_pp_stages_reset(&imp->cmd);
+   if (f == &host_deep_l)
+      emit_deep_path(imp, f, wpl, w6, two_ge && !split);
+   else if (rgba)
+      rgba_ub_path(imp, wpl, wpl_b, w6, two_ge && !split);
+   else
+      emit_expand_path(imp, f, split ? ta : tw, split ? tw - ta : 0, two_ge && !split);
+   r159v = 0x00c00000 | cls->r159 | (((wpl_b ? wpl_b : wpl) & 1) << 16);
+   if (!rgba)
+      r159v |= (4 * (wpl_b ? wpl_b : wpl) - gebytes) << 14;
    {
       const uint32_t r159[1][2] = { { 0x159, r159v } };
 
@@ -1047,11 +1223,14 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
    impact_gemem(&imp->cmd, false, imp->hq->pp_rect, e34, 5, NULL, 0);
    impact_gemem(&imp->cmd, false, imp->hq->pp_send, e43, 6, NULL, 0);
    /* 3D: one DMA of the volume, lines per slice, word 5 = depth [T] */
-   impact_emit_xfer(imp, wpl, wpl_b, lines, D, imp->hq->xfer_tex, true);
+   impact_opv(&imp->cmd, IMP_OP_PIXEL_XFER, 8, xw);
+   memcpy(imp->tx_xfer, xw, sizeof(xw));
+   memcpy(imp->tx_dma, dma, sizeof(dma));
+   imp->tx_valid = true;
    if (dma_coalesce)
       impact_emit_dma_rows(imp, sel, 0, H * D, rowbytes);
    else
-      impact_emit_dma_write(imp, sel, tex_pitch(W, f), x0 * f->cpp, H * D, rowbytes);
+      impact_emit_dma_write(imp, sel, spitch, x0 * f->cpp, H * D, rowbytes);
    impact_reglist_b(&imp->cmd, r156, 1);
 }
 
@@ -1091,7 +1270,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    const struct impact_hq *hq = imp->hq;
    const uint32_t pre[3][3] = {
       { 0x1a0, 0, hq->tag_1a0 }, { 0x18b, 0, hq->tag_18b },
-      { 0x111, tex_r111(t) | env, hq->tag_111 }
+      { 0x111, tex_r111(imp, t) | env, hq->tag_111 }
    };
    const uint32_t e3d[6] = {
       W, 0, hwlevel, t->level[hwlevel].slot, t->level[hwlevel].w4,
@@ -1105,6 +1284,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    impact_pp_stages_reset(cb);
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
+   tex_load_sel(imp, t);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
    impact_ge_fence(cb);
    impact_reg1(cb, 0x1a1, tex_r1a1(t) | (mip ? 0xe00 : 0), hq->tag_1a1);
@@ -1120,7 +1300,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
 
    tw = MIN2(W, strip_texels(imp));
    for (x = 0; x < W; x += tw)
-      upload_strip(imp, t->cls, f, sel, W, H, 1, x, tw, 0, 0);
+      upload_strip(imp, t->cls, f, sel, W, H, 1, x, tw, 0, 0, tex_pitch(W, f));
 
    impact_op0(cb, IMP_OP_TEXLOAD_END);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
@@ -1164,6 +1344,8 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    impact_pp_stages_reset(cb);
    impact_op0(cb, IMP_OP_TEX_DISABLE);
    impact_reglist(cb, pre, 3);
+   /* rule 10: 3D loads follow the 2D select rules [T: 3-*] */
+   tex_load_sel(imp, t);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
    impact_ge_fence(cb);
    impact_reg1(cb, 0x1a1, tex_r1a1(t), hq->tag_1a1);
@@ -1175,7 +1357,7 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    emit_tex_chain(imp, t->cls, f);
    impact_gemem(cb, false, hq->tex_load, e3d, 6, NULL, 0);
    impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
-   upload_strip(imp, t->cls, f, sel, W, H, D, 0, W, 0, 0);
+   upload_strip(imp, t->cls, f, sel, W, H, D, 0, W, 0, 0, tex_pitch(W, f));
    impact_op0(cb, IMP_OP_RSS_RESTORE);
 }
 
@@ -1210,7 +1392,7 @@ tex_pitch(unsigned W, const struct impact_host_fmt *f)
 static bool
 copy_rect(struct gl_context *ctx, struct gl_texture_image *img,
           unsigned slice, unsigned x0, unsigned y0, unsigned W, unsigned H,
-          const struct impact_host_fmt *f, GLubyte *dst)
+          const struct impact_host_fmt *f, unsigned pitch, GLubyte *dst)
 {
    const struct impact_host_fmt *src = host_fmt(img->TexFormat);
    GLubyte *map;
@@ -1221,7 +1403,7 @@ copy_rect(struct gl_context *ctx, struct gl_texture_image *img,
                                &map, &stride);
    if (!map)
       return false;
-   for (y = 0; y < H; y++, dst += tex_pitch(W, f)) {
+   for (y = 0; y < H; y++, dst += pitch) {
       const GLubyte *s = map + y * stride;
 
       if (src == f) {
@@ -1250,7 +1432,8 @@ static bool
 copy_slice(struct gl_context *ctx, struct gl_texture_image *img,
            unsigned slice, const struct impact_host_fmt *f, GLubyte *dst)
 {
-   return copy_rect(ctx, img, slice, 0, 0, img->Width, img->Height, f, dst);
+   return copy_rect(ctx, img, slice, 0, 0, img->Width, img->Height, f,
+                    tex_pitch(img->Width, f), dst);
 }
 
 static bool
@@ -1539,6 +1722,7 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
    }
    tex3d_words(t->cls, W, H, D, &w);
    imp->tex_on = true;
+   tex_draw_sel(imp, t);
    {
       const uint32_t setup[2][3] = {
          { 0x18a, w.r18a, hq->tag_18a },
@@ -1549,7 +1733,7 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
            hq->tag_180 },
       };
       const uint32_t r111[3] = {
-         0x111, tex_r111(t) | tex_env(t, impact_env_mode(ctx)) | 1,
+         0x111, tex_r111(imp, t) | tex_env(t, impact_env_mode(ctx)) | 1,
          hq->tag_111
       };
       const uint32_t r184[3][3] = {
@@ -1699,7 +1883,8 @@ impact_emit_texture_state(struct impact_context *imp)
    nlevels = tex_levels(tobj, samp, w, h);
 
    /* register 0x111: class word, env bits, bit 0 enabled [T] */
-   env = tex_r111(t) | tex_env(t, impact_env_mode(ctx));
+   tex_draw_sel(imp, t);
+   env = tex_r111(imp, t) | tex_env(t, impact_env_mode(ctx));
 
    if (u->EnvMode == GL_BLEND) {
       const uint32_t ec[2][3] = {
@@ -1840,10 +2025,10 @@ sub_strip(const struct impact_context *imp, unsigned x, unsigned left)
  * TexLoadEnd, RSSRestore putting 0x181 back; no TexDisable/0x111 bracket,
  * the draw state stays.  A rectangle libGLcore takes: (x + w) % 32 == 0 or
  * x + w == W, and w >= 32 or w == W (its check at 0x0d9793bc, else
- * INVALID_VALUE [T dis]).  Other rectangles, formats without a traced
- * sub-load (ALPHA, 12/16-bit L, expand rows split over two GEs) and 3D
- * reload the level, as on boards other than HQ4 (Indigo2: other libGLcore,
- * not traced).
+ * INVALID_VALUE [T dis]).  Rows over two GEs split as ge_split (subtex2,
+ * subtex3 [T]).  Other rectangles, formats without a traced sub-load
+ * (ALPHA, INTENSITY, 12/16-bit L) and 3D reload the level, as on boards
+ * other than HQ4 (Indigo2: other libGLcore, not traced).
  */
 static bool
 sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
@@ -1861,7 +2046,7 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
    static const uint32_t save_rss[5] = { 0xffffffff, 0x01400000, 0, 0, 3 };
    uint32_t r1a1, r1a2;
    struct impact_bo *bo;
-   unsigned o, tw, lead;
+   unsigned o, tw, lead, pitch;
    int sel;
 
    if ((IMPACT_DEBUG & IMPACT_DEBUG_NO_SUBLOAD) || imp->screen->chip != IMPACT_CHIP_HQ4 ||
@@ -1876,19 +2061,15 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
    if (t->cls->alpha || f != host_fmt(img->TexFormat) || f == &host_deep_l ||
        img->_BaseFormat == GL_ALPHA || img->_BaseFormat == GL_INTENSITY)
       return false;
-   for (o = 0; o < w; o += tw) {
-      unsigned a, b, c, d;
 
-      tw = sub_strip(imp, x + o, w - o);
-      if (f == &host_rgba ? !rgba_lines(cb->num_ge > 1, tw, h, tw == w, &a, &b, &c, &d) :
-          cb->num_ge > 1 && DIV_ROUND_UP(tw * f->cpp, 4) >= 32)
-         return false;
-   }
-
-   bo = impact_staging_get(imp, (uint64_t) tex_pitch(w, f) * h);
+   /* the DMA reads the client's rows as libGLcore: rows of the unpack
+    * alignment (subtex2/subtex3 alignment 1: L 61, RGB 177 [T]; others I)
+    */
+   pitch = ALIGN(w * f->cpp, MAX2(ctx->Unpack.Alignment, 1));
+   bo = impact_staging_get(imp, (uint64_t) pitch * h);
    if (!bo)
       return false;
-   if (!copy_rect(ctx, img, 0, x, y, w, h, f, bo->map)) {
+   if (!copy_rect(ctx, img, 0, x, y, w, h, f, pitch, bo->map)) {
       impact_staging_put(imp, bo);
       return false;
    }
@@ -1900,7 +2081,10 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
 
    r1a1 = tex_r1a1(t) | (t->mip ? 0xe00 : 0);
    r1a2 = (ilog2(H) << 8) | (ilog2(W) << 4) | l;
-   lead = x % strip_texels(imp) ? sub_strip(imp, x, w) : 0;
+   /* a leading strip off the 128-texel grid, also on one GE (subtex2 SIT
+    * 64+128: 64 S, 64 S [T])
+    */
+   lead = x % 128 ? sub_strip(imp, x, w) : 0;
    impact_prim_close(imp);
    impact_ge_fence(cb);
    if (!imp->ld_valid || imp->ld_r1a1 != r1a1 || imp->ld_r1a2 != r1a2) {
@@ -1910,7 +2094,8 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
       imp->ld_r1a2 = r1a2;
       imp->ld_valid = true;
    }
-   impact_pp_stages_reset(cb);
+   if ((IMPACT_DEBUG & IMPACT_DEBUG_SUB_STAGES) || (!x && !y && w == W && h == H))
+      impact_pp_stages_reset(cb);
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
    {
       const uint32_t e3d[6] = {
@@ -1930,11 +2115,12 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
       if (o && o == lead)
          impact_pp_stages_reset(cb);
       tw = sub_strip(imp, x + o, w - o);
-      upload_strip(imp, t->cls, f, sel, w, h, 1, o, tw, x, y);
+      upload_strip(imp, t->cls, f, sel, w, h, 1, o, tw, x, y, pitch);
    }
    impact_op0(cb, IMP_OP_TEXLOAD_END);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
    impact_reg1(cb, 0x181, imp->r181, hq->tag_181);
+   tex_load_sel(imp, t);
    impact_staging_put(imp, bo);
    return true;
 }
