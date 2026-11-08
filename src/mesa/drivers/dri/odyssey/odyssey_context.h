@@ -325,6 +325,7 @@ struct ody_context {
 	} sp_key;
 	bool sp_key_valid;
 	bool sp_dirty;			/* texture state or scissor calls since the last validation */
+	uint32_t px_scissor[2];		/* scissor of clears and pixel rectangles */
 	struct gl_texture_object *tex_bound;	/* texture of hw.texlevel */
 	unsigned tex_stamp;
 
@@ -433,6 +434,7 @@ void ody_validate(struct gl_context *ctx);
 void ody_serialize_restore(struct ody_context *octx);
 void ody_update_fallbacks(struct gl_context *ctx);
 uint32_t ody_scissor_word(int lo, int hi);
+void ody_px_scissor(struct ody_context *octx);
 
 /* odyssey_ge.c */
 void ody_xform_update(struct gl_context *ctx, struct ody_xform *xf);

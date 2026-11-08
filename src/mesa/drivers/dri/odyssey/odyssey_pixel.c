@@ -973,7 +973,7 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
 	ody_validate(ctx);
 	ody_emit_pixel_state(octx, ody_pixel_enables(octx->hw.enables), octx->hw.masks,
-			     ODY_PIX_DRAW, ody_pixfmt_of(fmt), NULL, 0);
+			     ODY_PIX_DRAW, ody_pixfmt_of(fmt), octx->px_scissor, 0);
 	ody_window_origin(octx, t, &ox, &oy);
 	ody_cmd_finish(octx);
 	/*
@@ -1173,9 +1173,10 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 /* bitmap rectangles: polygon stipple off */
 static void ody_bitmap_begin(struct ody_context *octx, uint32_t enables)
 {
-	ody_cmd_space(octx, 6 + ODY_BITMAP_RECT_DW + ODY_BITMAP_END_DW);
+	ody_cmd_space(octx, 6 + 3 + ODY_BITMAP_RECT_DW + ODY_BITMAP_END_DW);
 	/* the sync before 0x10404 after primitives (texture reference 4.1, T) */
 	ody_emit_sync(octx);
+	ody_px_scissor(octx);
 	ody_out(octx, ODY_R_ENABLES);
 	ody_out(octx, enables);
 }

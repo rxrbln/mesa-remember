@@ -498,6 +498,7 @@ static void ody_clear_pass(struct gl_context *ctx, uint32_t masks)
 	ody_window_origin(octx, octx->target, &ox, &oy);
 
 	ody_emit_sync(octx);
+	ody_px_scissor(octx);
 	ody_cmd_space(octx, 10);
 	s->depthfunc = 7;
 	s->stencil = (7u << 25) | (2u << 22) | (2u << 19) | (2u << 16) | (0xffu << 8) |

@@ -115,6 +115,31 @@ uint32_t ody_scissor_word(int lo, int hi)
 	return ((uint32_t)CLAMP(lo, 0, 0xfff) << 12) | (uint32_t)CLAMP(hi, 0, 0xfff);
 }
 
+/* an empty axis is min 1 / max 0 (libGLcore 0xd968a04) */
+static void ody_scissor_pair(uint32_t sc[2], int x0, int x1, int y0, int y1)
+{
+	if (x1 < x0 || y1 < y0)
+		x0 = y0 = 1, x1 = y1 = 0;
+	sc[0] = ody_scissor_word(x0, x1);
+	sc[1] = ody_scissor_word(y0, y1);
+}
+
+/* the scissor without the viewport for a clear or pixel rectangle after ody_validate */
+void ody_px_scissor(struct ody_context *octx)
+{
+	struct ody_hw *s = &octx->hw;
+
+	if (s->scissor[0] == octx->px_scissor[0] && s->scissor[1] == octx->px_scissor[1])
+		return;
+	s = ody_hw_oob(octx);
+	s->scissor[0] = octx->px_scissor[0];
+	s->scissor[1] = octx->px_scissor[1];
+	ody_cmd_space(octx, 3);
+	ody_out(octx, ODY_R_SCISSOR);
+	ody_out(octx, s->scissor[0]);
+	ody_out(octx, s->scissor[1]);
+}
+
 static uint32_t ody_blend_src(GLenum f)
 {
 	switch (f) {
@@ -313,17 +338,21 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 			   (ctx->Depth.Mask ? 1u << 24 : 0) | sm << 12;
 	}
 	if (fb) {
-		/* inclusive bounds, rows from the top */
-		const int x0 = fb->_Xmin, x1 = fb->_Xmax - 1;
-		const int y0 = (int)fb->Height - fb->_Ymax, y1 = (int)fb->Height - 1 - fb->_Ymin;
+		/*
+		 * inclusive bounds, rows from the top; primitives also clip to the
+		 * viewport, clears and pixel rectangles not (3D 9 0x1081d, T)
+		 */
+		const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
+		const int H = (int)fb->Height;
+		int x0 = fb->_Xmin, x1 = fb->_Xmax - 1;
+		int y0 = H - fb->_Ymax, y1 = H - 1 - fb->_Ymin;
 
-		if (x1 < x0 || y1 < y0) {
-			n->scissor[0] = ody_scissor_word(1, 0);
-			n->scissor[1] = ody_scissor_word(1, 0);
-		} else {
-			n->scissor[0] = ody_scissor_word(x0, x1);
-			n->scissor[1] = ody_scissor_word(y0, y1);
-		}
+		ody_scissor_pair(octx->px_scissor, x0, x1, y0, y1);
+		x0 = MAX2(x0, (int)vp->X);
+		x1 = MIN2(x1, (int)(vp->X + vp->Width) - 1);
+		y0 = MAX2(y0, H - (int)(vp->Y + vp->Height));
+		y1 = MIN2(y1, H - 1 - (int)vp->Y);
+		ody_scissor_pair(n->scissor, x0, x1, y0, y1);
 	}
 	n->polyofs = ody_polygon_offset_word(ctx, &octx->xf);
 	/*
