@@ -1446,7 +1446,7 @@ static void ody_run_pipeline(struct gl_context *ctx)
 	ody_update_fallbacks(ctx);
 	if (!(octx->fallback & ODY_FALLBACK_NO_BOARD)) {
 		ody_sync_framebuffer(octx, ctx->DrawBuffer, false);
-		ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
+		ody_cmd_select(octx, octx->draw_bo, octx->read_bo, octx->draw_buffers);
 		ody_validate(ctx);
 	}
 	octx->tri_flags = 0;

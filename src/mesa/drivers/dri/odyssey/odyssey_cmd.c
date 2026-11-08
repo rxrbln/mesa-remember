@@ -132,6 +132,8 @@ void ody_cmd_fini(struct ody_context *octx)
 		octx->batches = NULL;
 		octx->async = false;
 	}
+	ody_bo_reference(&octx->batch_draw_bo, NULL);
+	ody_bo_reference(&octx->batch_read_bo, NULL);
 	ody_cmd_drop_bos(octx);
 	free(octx->bo_refs);
 	octx->bo_refs = NULL;
@@ -185,16 +187,22 @@ static void ody_batch_begin(struct ody_context *octx)
  * emits the buffer select and bases for them before it (memory reference
  * 2a.1), so a change starts a new batch.
  */
-void ody_cmd_select(struct ody_context *octx, uint32_t draw, uint32_t read, uint32_t buffers)
+void ody_cmd_select(struct ody_context *octx, struct ody_bo *draw, struct ody_bo *read,
+		    uint32_t buffers)
 {
-	if (octx->cmd_count && (octx->batch_draw != draw || octx->batch_read != read ||
+	const uint32_t dh = draw ? draw->handle : 0, rh = read ? read->handle : 0;
+
+	if (octx->cmd_count && (octx->batch_draw != dh || octx->batch_read != rh ||
 				octx->batch_buffers != buffers)) {
 		ody_prim_end(octx);
 		ody_cmd_flush(octx);
 	}
-	octx->batch_draw = draw;
-	octx->batch_read = read;
+	octx->batch_draw = dh;
+	octx->batch_read = rh;
 	octx->batch_buffers = buffers;
+	/* a queued batch names them after a MakeCurrent released the buffers */
+	ody_bo_reference(&octx->batch_draw_bo, draw);
+	ody_bo_reference(&octx->batch_read_bo, read);
 }
 
 bool ody_cmd_fits(struct ody_context *octx, unsigned n)
@@ -335,6 +343,8 @@ void ody_cmd_flush(struct ody_context *octx)
 		return;
 	assert(!octx->in_prim);
 	sub.cmds = (uintptr_t)octx->cmd;
+	ody_cmd_use_bo(octx, octx->batch_draw_bo);
+	ody_cmd_use_bo(octx, octx->batch_read_bo);
 	sub.ndw = octx->cmd_count;
 	sub.restore = (uintptr_t)octx->rst;
 	sub.restore_ndw = octx->rst_count;
@@ -670,13 +680,13 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 				ody_rb_invalidate_host(o);
 				todo &= ~(1u << j);
 			}
-			ody_cmd_select(octx, octx->draw_handle, octx->read_handle, sel);
+			ody_cmd_select(octx, octx->draw_bo, octx->read_bo, sel);
 			ody_clear_pass(ctx, cmask | (first ? dsmask : 0));
 			first = false;
 		}
 		/* depth/stencil without colour */
 		if (first) {
-			ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
+			ody_cmd_select(octx, octx->draw_bo, octx->read_bo, octx->draw_buffers);
 			ody_clear_pass(ctx, dsmask);
 		}
 		if (hw & BUFFER_BIT_DEPTH)

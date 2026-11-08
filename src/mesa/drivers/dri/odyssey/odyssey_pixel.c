@@ -429,7 +429,7 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 					 ody_scissor_word(0, rb->Height - 1) };
 		struct ody_hw *hs = ody_hw_oob(octx);
 
-		ody_cmd_select(octx, orb->bo->handle, orb->bo->handle, orb->logical);
+		ody_cmd_select(octx, orb->bo, orb->bo, orb->logical);
 		ody_cmd_space(octx, ODY_PIX_STATE_DW);
 		hs->buffer[0] = orb->bo->board_base;
 		hs->buffer[1] = orb->bo->pitch16;
@@ -999,7 +999,7 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	}
 
 	ody_sync_framebuffer(octx, ctx->DrawBuffer, false);
-	ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
+	ody_cmd_select(octx, octx->draw_bo, octx->read_bo, octx->draw_buffers);
 	ody_validate(ctx);
 	ody_emit_pixel_state(octx, ody_pixel_enables(octx->hw.enables), octx->hw.masks,
 			     ODY_PIX_DRAW, ody_pixfmt_of(fmt), octx->px_scissor);
@@ -1209,7 +1209,7 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	sc[0] = ody_scissor_word(MAX2(dx, dfb->_Xmin + ox), dx + w - 1);
 	sc[1] = ody_scissor_word(dy, dy + h - 1);
 
-	ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
+	ody_cmd_select(octx, octx->draw_bo, octx->read_bo, octx->draw_buffers);
 	ody_validate(ctx);
 	enables = ody_pixel_enables(octx->hw.enables);
 	masks = octx->hw.masks;
@@ -1258,7 +1258,7 @@ bool ody_copy_sub_buffer(struct ody_context *octx, struct gl_framebuffer *fb, in
 	     (octx->screen->main_depth != 8 || f->zpixel ? ODY_COPY_PITCH_RGBA : 0);
 	sc[0] = ody_scissor_word(x, x + w - 1);
 	sc[1] = ody_scissor_word(y, y + h - 1);
-	ody_cmd_select(octx, f->bo->handle, f->bo->handle, f->logical);
+	ody_cmd_select(octx, f->bo, f->bo, f->logical);
 	hs = ody_hw_oob(octx);
 	hs->buffer[0] = f->bo->board_base;
 	hs->buffer[1] = f->bo->pitch16;
@@ -1387,7 +1387,7 @@ static void ody_bitmap(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsi
 	_mesa_unmap_pbo_source(ctx, unpack);
 
 	ody_sync_framebuffer(octx, ctx->DrawBuffer, false);
-	ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
+	ody_cmd_select(octx, octx->draw_bo, octx->read_bo, octx->draw_buffers);
 	ody_validate(ctx);
 	/* libGLcore drops polygon offset fill and two-sided lighting (4.1, T); no stipple */
 	enables = octx->hw.enables & ~((1u << 4) | (1u << 7) | (1u << 11));

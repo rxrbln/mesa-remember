@@ -222,7 +222,7 @@ static void ody_ds_draw_state(struct ody_context *octx, struct ody_renderbuffer 
 	const uint32_t *sc = rect_sc ? rect_sc : whole;
 	struct ody_hw *hs = ody_hw_oob(octx);
 
-	ody_cmd_select(octx, orb->bo->handle, orb->bo->handle,
+	ody_cmd_select(octx, orb->bo, orb->bo,
 		       ody_ds_flags(octx, orb) & ODYSSEY_XFER_FLAG_FRONT ? ODYSSEY_BUF_FRONT_LEFT
 									  : ODYSSEY_BUF_BACK_LEFT);
 	ody_cmd_space(octx, ODY_PIX_STATE_DW);

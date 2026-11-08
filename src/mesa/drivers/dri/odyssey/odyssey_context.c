@@ -131,9 +131,11 @@ void ody_update_target(struct ody_context *octx)
 	}
 	octx->state_dirty |= octx->draw_buffers != m;
 	octx->draw_handle = t ? t->bo->handle : 0;
+	octx->draw_bo = t ? t->bo : NULL;
 	octx->draw_buffers = m;
 	r = rfb && rfb->_ColorReadBuffer ? ody_renderbuffer(rfb->_ColorReadBuffer) : NULL;
 	octx->read_handle = ody_rb_board_target(r) ? r->bo->handle : octx->draw_handle;
+	octx->read_bo = ody_rb_board_target(r) ? r->bo : octx->draw_bo;
 	ody_update_fallbacks(ctx);
 }
 

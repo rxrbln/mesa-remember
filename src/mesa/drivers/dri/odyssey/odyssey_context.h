@@ -310,12 +310,14 @@ struct ody_context {
 
 	struct ody_renderbuffer *target;	/* colour buffer drawn into */
 	uint32_t draw_handle, read_handle;	/* SUBMIT draw/read window wanted */
+	struct ody_bo *draw_bo, *read_bo;	/* their objects */
 	uint32_t draw_buffers;			/* SUBMIT buffers wanted */
 	struct ody_bo *scratch;			/* SYSTEM staging of pixel transfers */
 	struct ody_bo *rgba4_stage;		/* BOARD RGBA8 level of RGBA4 window reads */
 	GLboolean (*soft_storage)(struct gl_context *ctx, struct gl_renderbuffer *rb,
 				  GLenum internalFormat, GLuint width, GLuint height);
 	uint32_t batch_draw, batch_read, batch_buffers;	/* of the open batch */
+	struct ody_bo *batch_draw_bo, *batch_read_bo;	/* referenced until submitted */
 	bool frontback_octbytes;		/* driconf: FRONT_AND_BACK in one pass */
 	bool setprogram_vendor;			/* driconf: SetProgram whenever libGLcore re-runs it */
 	/* GL state of libGLcore's dirty groups 0x4000, 0x0800, 0x1000 (GE reference 3a) */
@@ -406,7 +408,8 @@ void ody_cmd_drain(struct ody_context *octx);
 void ody_cmd_finish(struct ody_context *octx);
 void ody_cmd_finish_hold(struct ody_context *octx);
 void ody_cmd_use_bo(struct ody_context *octx, struct ody_bo *bo);
-void ody_cmd_select(struct ody_context *octx, uint32_t draw, uint32_t read, uint32_t buffers);
+void ody_cmd_select(struct ody_context *octx, struct ody_bo *draw, struct ody_bo *read,
+		    uint32_t buffers);
 void ody_emit_sync(struct ody_context *octx);
 void ody_emit_sync_long(struct ody_context *octx);
 void ody_emit_sync_after(struct ody_context *octx);

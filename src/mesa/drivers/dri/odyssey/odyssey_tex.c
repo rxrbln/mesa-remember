@@ -1235,7 +1235,7 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 
 	ody_rb_sync_board(octx, r);
 	/* the source eye by the select (I, coverage 9.7 item 11): the read buffer's */
-	ody_cmd_select(octx, octx->draw_handle, r->bo->handle, r->logical);
+	ody_cmd_select(octx, octx->draw_bo, r->bo, r->logical);
 	ody_window_origin(octx, r, &rox, &roy);
 	cols = ody_tex_cols(lw);
 	addr = t->bo->board_base + t->off[i] +
@@ -1365,7 +1365,7 @@ bool ody_rgba4_read(struct ody_context *octx, struct ody_renderbuffer *orb, unsi
 			const uint32_t sc[2] = { ody_scissor_word(0, pw - 1), ody_scissor_word(0, th - 1) };
 			unsigned tx;
 
-			ody_cmd_select(octx, octx->draw_handle, orb->bo->handle, orb->logical);
+			ody_cmd_select(octx, octx->draw_bo, orb->bo, orb->logical);
 			ody_cmd_use_bo(octx, octx->rgba4_stage);
 			/* the copies follow the drawing in the user stream, the DMA waits (T) */
 			ody_emit_read_drain(octx);

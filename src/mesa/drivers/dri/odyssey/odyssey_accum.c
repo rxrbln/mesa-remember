@@ -663,7 +663,7 @@ static bool ody_acc_setup(struct gl_context *ctx, struct ody_acc *a)
 
 	ody_sync_framebuffer(octx, fb, true);
 	ody_prim_end(octx);
-	ody_cmd_select(octx, front->bo->handle, front->bo->handle,
+	ody_cmd_select(octx, front->bo, front->bo,
 		       octx->draw_buffers ? octx->draw_buffers : ODYSSEY_BUF_BACK_LEFT);
 	ody_validate(ctx);
 	ody_cmd_use_bo(octx, front->accum_sa);
