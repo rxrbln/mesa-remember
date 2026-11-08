@@ -1027,16 +1027,111 @@ impact_EvalMesh2(GLenum mode, GLint i1, GLint i2, GLint j1, GLint j2)
    }
 }
 
+/*
+ * Clear values as libGLcore [T: irixemu clear set, octane-mxi-hw and
+ * octane-sit]: each glClearColor / glClearDepth / glClearStencil call sends
+ * its word, unchanged values too; colour clamped to [0, 1], depth
+ * trunc(d * 0xffffff), stencil & 0xff.  clear_sent[6] holds which of the
+ * three words the GE has since the last clobber of the CLEARVAL atom.
+ */
+#define CLEAR_SENT_COLOR	1
+#define CLEAR_SENT_DEPTH	2
+#define CLEAR_SENT_STENCIL	4
+
+static void (GLAPIENTRYP orig_ClearColor)(GLclampf, GLclampf, GLclampf, GLclampf);
+static void (GLAPIENTRYP orig_ClearDepth)(GLclampd);
+static void (GLAPIENTRYP orig_ClearStencil)(GLint);
+
+static unsigned
+clear_valid(struct impact_context *imp)
+{
+   return imp->atom_cache[ffs(IMPACT_ST_CLEARVAL) - 1].ok ? imp->clear_sent[6] : 0;
+}
+
+static void
+clear_words(struct gl_context *ctx, uint32_t v[6])
+{
+   unsigned k;
+
+   for (k = 0; k < 4; k++)
+      v[k] = impact_fui(CLAMP(ctx->Color.ClearColor.f[k], 0.0f, 1.0f));
+   v[4] = (uint32_t)(CLAMP(ctx->Depth.Clear, 0.0, 1.0) * 0xffffff);
+   v[5] = ctx->Stencil.Clear & 0xff;
+}
+
+static void
+clear_send(struct impact_context *imp, unsigned what)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   uint32_t v[6];
+
+   impact_prim_close(imp);
+   clear_words(&imp->glCtx, v);
+   if (what & CLEAR_SENT_COLOR) {
+      memcpy(imp->clear_sent, v, 4 * sizeof(v[0]));
+      impact_opv(cb, IMP_OP_CLEAR_COLOR, 4, v);
+   }
+   if (what & CLEAR_SENT_DEPTH) {
+      imp->clear_sent[4] = v[4];
+      impact_op1(cb, IMP_OP_CLEAR_DEPTH, v[4]);
+   }
+   if (what & CLEAR_SENT_STENCIL) {
+      imp->clear_sent[5] = v[5];
+      impact_op1(cb, IMP_OP_CLEAR_STENCIL, v[5]);
+   }
+   imp->clear_sent[6] = clear_valid(imp) | what;
+   imp->atom_cache[ffs(IMPACT_ST_CLEARVAL) - 1].ok = true;
+}
+
+static void GLAPIENTRY
+impact_ClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
+{
+   GET_CURRENT_CONTEXT(ctx);
+
+   FLUSH_VERTICES(ctx, 0, 0);
+   orig_ClearColor(r, g, b, a);
+   if (!_mesa_inside_begin_end(ctx))
+      clear_send(IMPACT_CONTEXT(ctx), CLEAR_SENT_COLOR);
+}
+
+static void GLAPIENTRY
+impact_ClearDepth(GLclampd d)
+{
+   GET_CURRENT_CONTEXT(ctx);
+
+   FLUSH_VERTICES(ctx, 0, 0);
+   orig_ClearDepth(d);
+   if (!_mesa_inside_begin_end(ctx))
+      clear_send(IMPACT_CONTEXT(ctx), CLEAR_SENT_DEPTH);
+}
+
+static void GLAPIENTRY
+impact_ClearStencil(GLint st)
+{
+   GET_CURRENT_CONTEXT(ctx);
+
+   FLUSH_VERTICES(ctx, 0, 0);
+   orig_ClearStencil(st);
+   if (!_mesa_inside_begin_end(ctx))
+      clear_send(IMPACT_CONTEXT(ctx), CLEAR_SENT_STENCIL);
+}
+
 void
 impact_init_eval(struct gl_context *ctx)
 {
    SET_EvalMesh1(ctx->Exec, impact_EvalMesh1);
    SET_EvalMesh2(ctx->Exec, impact_EvalMesh2);
+   orig_ClearColor = GET_ClearColor(ctx->Exec);
+   orig_ClearDepth = GET_ClearDepth(ctx->Exec);
+   orig_ClearStencil = GET_ClearStencil(ctx->Exec);
+   SET_ClearColor(ctx->Exec, impact_ClearColor);
+   SET_ClearDepth(ctx->Exec, impact_ClearDepth);
+   SET_ClearStencil(ctx->Exec, impact_ClearStencil);
 }
 
-/* Clear values 0xba10 / 0xbc04 trunc(d * 0xffffff) / 0xbe04, then the
- * buffers in the order colour, stencil, depth [T]; masks, scissor and the
- * draw buffer selection are GE state
+/* The buffers in the order colour, stencil, depth [T]; masks, scissor and the
+ * draw buffer selection are GE state, libGLcore leaves blend, tests, logic
+ * op, fog and stipple on (the GE's clear ignores them [T])
  */
 static void
 impactClear(struct gl_context *ctx, GLbitfield mask)
@@ -1063,24 +1158,27 @@ impactClear(struct gl_context *ctx, GLbitfield mask)
       return;
 
    impact_validate_state(imp);
-   /* the clear values when they change, as libGLcore per glClearColor/Depth/Stencil */
+   /*
+    * a value the GE lost with a clobber (context switch, new board objects)
+    * or Mesa changed without the dispatch (glPopAttrib) before its buffer [I]
+    */
    {
-      struct impact_atom_cache *c = &imp->atom_cache[ffs(IMPACT_ST_CLEARVAL) - 1];
-      uint32_t v[7];
-      unsigned k;
+      const bool st = (mask & BUFFER_BIT_STENCIL) && fb->Visual.stencilBits;
+      const bool dp = (mask & BUFFER_BIT_DEPTH) && fb->Visual.depthBits;
+      const unsigned ok = clear_valid(imp);
+      unsigned need = 0;
+      uint32_t v[6];
 
-      for (k = 0; k < 4; k++)
-         v[k] = impact_fui(ctx->Color.ClearColor.f[k]);
-      v[4] = (uint32_t)(CLAMP(ctx->Depth.Clear, 0.0, 1.0) * 0xffffff);
-      v[5] = ctx->Stencil.Clear & 0xff;
-      v[6] = 0;
-      if (!c->ok || memcmp(imp->clear_sent, v, sizeof(v))) {
-         impact_opv(cb, IMP_OP_CLEAR_COLOR, 4, v);
-         impact_op1(cb, IMP_OP_CLEAR_DEPTH, v[4]);
-         impact_op1(cb, IMP_OP_CLEAR_STENCIL, v[5]);
-         memcpy(imp->clear_sent, v, sizeof(v));
-         c->ok = true;
-      }
+      clear_words(ctx, v);
+      if ((mask & BUFFER_BITS_COLOR) &&
+          (!(ok & CLEAR_SENT_COLOR) || memcmp(v, imp->clear_sent, 4 * sizeof(v[0]))))
+         need |= CLEAR_SENT_COLOR;
+      if (dp && (!(ok & CLEAR_SENT_DEPTH) || v[4] != imp->clear_sent[4]))
+         need |= CLEAR_SENT_DEPTH;
+      if (st && (!(ok & CLEAR_SENT_STENCIL) || v[5] != imp->clear_sent[5]))
+         need |= CLEAR_SENT_STENCIL;
+      if (need)
+         clear_send(imp, need);
    }
 
    if (mask & BUFFER_BITS_COLOR)
