@@ -203,6 +203,30 @@ void ody_xform_blocks(const struct ody_xform *xf, const GLfloat *M, const GLfloa
 	}
 }
 
+/*
+ * Software transform with a perspective projection (D = 0): eye z = w / B,
+ * so the depth row reads the clip w and the vertex z carries the constant
+ * ODY_SW_Z (ody_out_vertex), the divisor its reciprocal row.  The quotient
+ * (A w - B z) of clip coordinates cancels near the far plane and lifted the
+ * depth of DepthRange(1, 1) over the cleared maximum (Quake 3 sky).
+ */
+bool ody_xform_blocks_sw(const struct ody_xform *xf, uint32_t comb[16], uint32_t v1df[4])
+{
+	static const GLfloat ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	const double K = (-((double)xf->zs * 16.0) / ((xf->f - xf->n) * 0.5)) * K_COMB;
+	const double L = (double)xf->zc * 16.0 + K * ((xf->f + xf->n) * 0.5);
+
+	ody_xform_blocks(xf, ident, ident, NULL, comb, v1df);
+	if (xf->D != 0.0 || xf->B == 0.0)
+		return false;
+	comb[8] = comb[9] = 0;
+	comb[10] = ody_fui((float)(L / ODY_SW_Z));
+	comb[11] = ody_fui((float)(K / xf->B));
+	v1df[0] = v1df[1] = v1df[3] = 0;
+	v1df[2] = ody_fui((float)(1.0 / ODY_SW_Z));
+	return true;
+}
+
 /* __glOdysseyWindowToEyeZ (S) */
 static double ody_window_to_eye_z(const struct ody_xform *xf, float wz)
 {
@@ -966,6 +990,13 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 	struct ody_ge core;
 
 	ody_ge_basic(textured, ge);
+	/*
+	 * the depth range's plane pair stopped the board (untextured with near
+	 * clipping, textured on the software clip path; projections other than
+	 * the two traced): the software transform until it is decoded
+	 */
+	if (depth)
+		return false;
 	/* light-model ambient: also sent when lighting goes off (ge reference 5.3) */
 	ody_ge_colour(ge->scene, ctx->Light.Model.Ambient);
 	if (textured && ctx->Texture._TexMatEnabled) {

@@ -411,9 +411,7 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 				     ody_fui(v * ody_uif(scale));
 		}
 	} else {
-		static const GLfloat ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
-
-		ody_xform_blocks(&octx->xf, ident, ident, NULL, n->comb, n->v1df);
+		octx->sw_unit_z = ody_xform_blocks_sw(&octx->xf, n->comb, n->v1df);
 		ody_identity_words(n->mv);
 		ody_identity_words(n->norm);
 		n->norm[15] = 0;

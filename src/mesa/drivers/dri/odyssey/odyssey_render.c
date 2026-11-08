@@ -111,7 +111,7 @@ static inline void ody_out_vertex(struct ody_context *octx, const GLfloat *pos,
 	w[0] = ODY_VERTEX4F;
 	w[1] = ody_fui(pos[0]);
 	w[2] = ody_fui(pos[1]);
-	w[3] = ody_fui(pos[2]);
+	w[3] = ody_fui(octx->sw_unit_z ? (float)ODY_SW_Z : pos[2]);
 	w[4] = ody_fui(pos[3]);
 	octx->cmd_count = w + 5 - octx->cmd;
 }

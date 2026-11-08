@@ -277,6 +277,7 @@ struct ody_context {
 	bool hw_valid;			/* hw describes the board's state */
 	struct ody_xform xf;
 	bool hw_tcl;			/* the state runs on the geometry engine */
+	bool sw_unit_z;			/* software path vertices carry ODY_SW_Z (ody_xform_blocks_sw) */
 	uint8_t overlay_loaded;		/* ODY_GE_OV_* on the board */
 	/* light slots and colours on the board: re-sent only when they change (ge reference 9) */
 	uint32_t ge_slot[ODY_GE_LIGHTS][16], ge_lcol[ODY_GE_LIGHTS][3][4];
@@ -453,6 +454,9 @@ void ody_px_scissor(struct ody_context *octx);
 
 /* odyssey_ge.c */
 void ody_xform_update(struct gl_context *ctx, struct ody_xform *xf);
+/* vertex z of the software path's perspective depth rows: a power of two inside any near plane */
+#define ODY_SW_Z	(1.0 / 1048576.0)
+bool ody_xform_blocks_sw(const struct ody_xform *xf, uint32_t comb[16], uint32_t v1df[4]);
 void ody_xform_blocks(const struct ody_xform *xf, const GLfloat *mvp, const GLfloat *mv,
 		      const GLfloat *P, uint32_t comb[16], uint32_t v1df[4]);
 void ody_fog_words(struct gl_context *ctx, const struct ody_xform *xf, uint32_t w[4]);
