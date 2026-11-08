@@ -728,6 +728,15 @@ static uint32_t ody_pixel_format(GLenum format, GLenum type, unsigned *bpp)
 		case GL_ABGR_EXT: return ODYSSEY_FMT_ABGR8888;
 		default: return 0;
 		}
+	case GL_UNSIGNED_INT_8_8_8_8_REV:
+		if (!UTIL_ARCH_BIG_ENDIAN)
+			return 0;
+		*bpp = 4;
+		switch (format) {
+		case GL_RGBA: return ODYSSEY_FMT_ABGR8888;
+		case GL_ABGR_EXT: return ODYSSEY_FMT_RGBA8888;
+		default: return 0;
+		}
 	case GL_UNSIGNED_SHORT_4_4_4_4:
 		*bpp = 2;
 		switch (format) {
@@ -807,8 +816,7 @@ static bool ody_pixel_rect_ok(struct gl_context *ctx)
 static struct ody_bo *ody_draw_pixels_stage(struct gl_context *ctx, GLsizei w, GLsizei h,
 					    GLenum format, GLenum type,
 					    const struct gl_pixelstore_attrib *unpack,
-					    const GLvoid *pixels, uint32_t *fmt, uint32_t *pitch,
-					    uint32_t *flags)
+					    const GLvoid *pixels, uint32_t *fmt, uint32_t *pitch)
 {
 	struct ody_context *octx = ody_context(ctx);
 	GLbitfield ops = ctx->_ImageTransferState | IMAGE_CLAMP_BIT;
@@ -819,7 +827,21 @@ static struct ody_bo *ody_draw_pixels_stage(struct gl_context *ctx, GLsizei w, G
 	float *rgba;
 	bool rgba8;
 
-	*fmt = ody_pixel_format(format, type, &bpp);
+	/*
+	 * UNPACK_SWAP_BYTES: 8_8_8_8 is the other byte order; the board swap
+	 * (host layout bit 10) is traced only for RGBA bytes, where GL swaps
+	 * nothing, so other multi-byte types are swapped by the host
+	 */
+	if (unpack->SwapBytes && _mesa_sizeof_packed_type(type) > 1) {
+		if (type == GL_UNSIGNED_INT_8_8_8_8 || type == GL_UNSIGNED_INT_8_8_8_8_REV)
+			*fmt = ody_pixel_format(format, type == GL_UNSIGNED_INT_8_8_8_8 ?
+						GL_UNSIGNED_INT_8_8_8_8_REV :
+						GL_UNSIGNED_INT_8_8_8_8, &bpp);
+		else
+			*fmt = 0;
+	} else {
+		*fmt = ody_pixel_format(format, type, &bpp);
+	}
 	/* 16-byte layer: only the RGBA8 draw descriptor is traced (gl-pix-targets) */
 	if (octx->screen->main_depth == 16 && *fmt != ODYSSEY_FMT_RGBA8888)
 		*fmt = 0;
@@ -833,9 +855,6 @@ static struct ody_bo *ody_draw_pixels_stage(struct gl_context *ctx, GLsizei w, G
 		memcpy(stage->map, _mesa_image_address2d(unpack, pixels, w, h, format, type, 0, 0),
 		       (size_t)stride * (h - 1) + w * bpp);
 		*pitch = stride;
-		/* the board swaps (host layout bit 10, 3.5) */
-		if (unpack->SwapBytes && _mesa_sizeof_packed_type(type) > 1)
-			*flags |= ODYSSEY_XFER_FLAG_SWAP_BYTES;
 		return stage;
 	}
 	if (format == GL_COLOR_INDEX) {
@@ -937,7 +956,7 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	if (!src)
 		return;
 	flags = ODYSSEY_XFER_FLAG_WAIT | ody_xfer_depth_flag(octx, t);
-	stage = ody_draw_pixels_stage(ctx, w, h, format, type, &clip, src, &fmt, &pitch, &flags);
+	stage = ody_draw_pixels_stage(ctx, w, h, format, type, &clip, src, &fmt, &pitch);
 	_mesa_unmap_pbo_source(ctx, &clip);
 	if (!stage) {
 		_swrast_DrawPixels(ctx, x0, y0, w0, h0, format, type, unpack, pixels);
