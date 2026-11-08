@@ -34,13 +34,15 @@
 
 /*
  * __glOdySpanEyeZ24ToWindowZ (S): bits 23..18 exponent (bias 31), 17..0
- * mantissa widened by its top 5 bits; eye z from the linear value, window z
- * through the projection, single precision (model bit-identical, 3.1).
+ * mantissa; eye z from the linear value, window z through the projection,
+ * single precision (3.1).  libGLcore widens the mantissa by its top 5 bits;
+ * here it is the exact inverse of the truncating WindowZToEyeZ24, so written
+ * and cleared depths read back unchanged.
  */
 float ody_eyez24_window_z(const struct ody_xform *xf, uint32_t w)
 {
 	const uint32_t e = (w >> 18) & 0x3f, m = w & 0x3ffff;
-	const double v = ody_uif((e + 0x60) << 23 | (((m << 5) | (m >> 13)) & 0x7fffff));
+	const double v = ody_uif((e + 0x60) << 23 | m << 5);
 	const double ze = v * (1.0 / (ODY_DEPTH_SCALE / (xf->n - xf->f))) - xf->n;
 	const double q = xf->B * ze + xf->D;
 	float z;
