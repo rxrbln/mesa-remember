@@ -130,6 +130,7 @@ intel_miptree_choose_tiling(struct intel_context *intel,
     */
    switch (requested) {
    case INTEL_MIPTREE_TILING_ANY:
+   case INTEL_MIPTREE_TILING_X:
       break;
    case INTEL_MIPTREE_TILING_Y:
       return I915_TILING_Y;
@@ -149,7 +150,14 @@ intel_miptree_choose_tiling(struct intel_context *intel,
       return I915_TILING_NONE;
    }
 
-   /* We don't have BLORP to handle Y-tiled blits, so use X-tiling. */
+   /* Y tiles (128 B x 32 rows) keep a 2D sampler walk in fewer tiles than X
+    * (512 B x 8): sampled textures take Y, blitted surfaces X.
+    */
+   if (requested == INTEL_MIPTREE_TILING_ANY && intel->gen >= 3 &&
+       mt->target != GL_TEXTURE_1D &&
+       !_mesa_is_format_compressed(format))
+      return I915_TILING_Y | I915_TILING_X;
+
    return I915_TILING_X;
 }
 
@@ -346,7 +354,7 @@ intel_miptree_create_for_renderbuffer(struct intel_context *intel,
 
    return intel_miptree_create(intel, GL_TEXTURE_2D, format, 0, 0,
                                width, height, depth, true,
-                               INTEL_MIPTREE_TILING_ANY);
+                               INTEL_MIPTREE_TILING_X);
 }
 
 void

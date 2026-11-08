@@ -190,6 +190,7 @@ struct intel_mipmap_tree
 
 enum intel_miptree_tiling_mode {
    INTEL_MIPTREE_TILING_ANY,
+   INTEL_MIPTREE_TILING_X,
    INTEL_MIPTREE_TILING_Y,
    INTEL_MIPTREE_TILING_NONE,
 };
