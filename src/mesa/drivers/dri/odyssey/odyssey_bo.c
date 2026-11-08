@@ -155,6 +155,31 @@ int ody_xfer(int fd, uint32_t direction, uint32_t format, uint32_t board_handle,
 			    x, y, width, height, flags, 0, 0, 0, fence);
 }
 
+/* GL draw through the fragment pipeline: strips in pixel rectangles at depth raster_z */
+int ody_xfer_fragment(int fd, uint32_t format, uint32_t board_handle, struct ody_bo *host,
+		      uint32_t host_pitch, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+		      uint32_t flags, uint32_t raster_z)
+{
+	struct drm_odyssey_xfer xf = {
+		.direction = ODYSSEY_XFER_TO_BOARD,
+		.format = format,
+		.board_handle = board_handle,
+		.host_handle = host->handle,
+		.host_pitch = host_pitch,
+		.x = x,
+		.y = y,
+		.width = width,
+		.height = height,
+		.flags = flags | ODYSSEY_XFER_FLAG_FRAGMENT,
+		.raster_z = raster_z,
+	};
+
+	if (drmIoctl(fd, DRM_IOCTL_ODYSSEY_XFER, &xf))
+		return -errno;
+	host->last_fence = xf.fence;
+	return 0;
+}
+
 /* texture DMA: storage tex_format of the level at level_offset (16-byte units) */
 int ody_xfer_tex(int fd, uint32_t direction, uint32_t format, uint32_t board_handle,
 		 struct ody_bo *host, uint64_t host_offset, uint32_t host_pitch, uint32_t x,

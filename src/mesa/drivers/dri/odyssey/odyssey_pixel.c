@@ -795,12 +795,7 @@ static uint32_t ody_pixfmt_of(uint32_t fmt)
 	}
 }
 
-/*
- * Fragment state the pixel rectangle path takes from the board's words.
- * Depth tested colour rectangles need the raster depth in the rectangle
- * (EyeZ24 float with the depth test on, open-span; T for depth draws, I for
- * colour): the transfer and copy rectangles carry z 0, so swrast.
- */
+/* fragment state the pixel rectangle path takes from the board's words */
 static bool ody_pixel_rect_ok(struct gl_context *ctx)
 {
 	struct ody_context *octx = ody_context(ctx);
@@ -809,8 +804,25 @@ static bool ody_pixel_rect_ok(struct gl_context *ctx)
 	return t && ody_rb_window(t) && !octx->fallback && ody_layer_pixel_words(octx->screen) &&
 	       ctx->Pixel.ZoomX == 1.0f && ctx->Pixel.ZoomY == 1.0f &&
 	       !ctx->Texture._EnabledCoordUnits && !ctx->Fog.Enabled &&
-	       !(ctx->Depth.Test && ctx->DrawBuffer->Visual.depthBits) &&
 	       ctx->Current.RasterPosValid;
+}
+
+/* z of pixel rectangles: the raster position's EyeZ24 with the depth test, else 0 (3D 12m, S + T) */
+static float ody_pixel_rect_z(struct gl_context *ctx)
+{
+	struct ody_context *octx = ody_context(ctx);
+
+	if (!(ody_pixel_enables(octx->hw.enables) & (1u << 16)))
+		return 0.0f;
+	return (float)((double)ody_window_to_norm_eye_z(&octx->xf, ctx->Current.RasterPos[2]) *
+		       ODY_DEPTH_SCALE);
+}
+
+/* libGLcore's direct DMA test: any fragment operation or a partial colour mask (3D 12m, S) */
+static bool ody_pixel_fragment_ops(const struct ody_context *octx)
+{
+	return (ody_pixel_enables(octx->hw.enables) & 0x0013c010) ||
+	       ((octx->hw.masks >> 20) & 0xf) != 0xf;
 }
 
 /*
@@ -937,6 +949,8 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	uint32_t fmt, pitch, flags;
 	unsigned e;
 	int ox, oy, k;
+	bool fragment;
+	float rz;
 
 	ody_mark(octx, "drawpixels %dx%d 0x%x 0x%x", w, h, format, type);
 	ody_prepare_render(octx);
@@ -974,6 +988,8 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	ody_validate(ctx);
 	ody_emit_pixel_state(octx, ody_pixel_enables(octx->hw.enables), octx->hw.masks,
 			     ODY_PIX_DRAW, ody_pixfmt_of(fmt), octx->px_scissor, 0);
+	fragment = ody_pixel_fragment_ops(octx);
+	rz = ody_pixel_rect_z(ctx);
 	ody_window_origin(octx, t, &ox, &oy);
 	ody_cmd_finish(octx);
 	/*
@@ -991,10 +1007,14 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 
 		if (!(octx->draw_buffers & b))
 			continue;
-		k = ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, fmt, t->bo->handle,
-			     stage, 0, pitch, x + ox, t->base.Base.Height - y - h + oy, w, h,
-			     flags | (b & ODY_BUF_FRONT ? ODYSSEY_XFER_FLAG_FRONT : 0) |
-			     (b & ODY_BUF_RIGHT ? ODYSSEY_XFER_FLAG_RIGHT : 0), NULL);
+		const uint32_t f = flags | (b & ODY_BUF_FRONT ? ODYSSEY_XFER_FLAG_FRONT : 0) |
+				   (b & ODY_BUF_RIGHT ? ODYSSEY_XFER_FLAG_RIGHT : 0);
+		const uint32_t ty = t->base.Base.Height - y - h + oy;
+
+		k = fragment ? ody_xfer_fragment(octx->screen->fd, fmt, t->bo->handle, stage, pitch,
+						 x + ox, ty, w, h, f, ody_fui(rz)) :
+			       ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, fmt, t->bo->handle,
+					stage, 0, pitch, x + ox, ty, w, h, f, NULL);
 	}
 	ody_emit_pixel_end(octx, false);
 	ody_cmd_flush(octx);
@@ -1040,6 +1060,7 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	int tile;
 	uint32_t sc[2], w7, w2, w4, spitch, dpitch, enables, masks;
 	bool rtl = false, btt = false;
+	float rz;
 	unsigned i;
 
 	ody_mark(octx, "copypixels %dx%d 0x%x", w, h, type);
@@ -1113,6 +1134,7 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	ody_validate(ctx);
 	enables = ody_pixel_enables(octx->hw.enables);
 	masks = octx->hw.masks;
+	rz = ody_pixel_rect_z(ctx);
 	ody_copy_state(octx, enables, masks, sc);
 	tile = ody_copy_tile(octx->screen);
 	sw = (w + tile - 1) / tile;
@@ -1144,10 +1166,10 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 				ody_outf(octx, 1.0f);
 			ody_outf(octx, (float)(dx + x0));
 			ody_outf(octx, (float)(dy + y0));
-			ody_outf(octx, 0.0f);
+			ody_outf(octx, rz);
 			ody_outf(octx, (float)(dx + x0 + tw));
 			ody_outf(octx, (float)(dy + y0 + th));
-			ody_outf(octx, 0.0f);
+			ody_outf(octx, rz);
 			ody_out(octx, ODY_VERTEX2I_RP);
 			ody_outf(octx, 0.0f);
 			ody_outf(octx, 0.0f);

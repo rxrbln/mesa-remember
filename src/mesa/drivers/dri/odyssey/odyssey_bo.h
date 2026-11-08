@@ -37,6 +37,9 @@ int ody_xfer(int fd, uint32_t direction, uint32_t format, uint32_t board_handle,
 	     struct ody_bo *host, uint64_t host_offset, uint32_t host_pitch,
 	     uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t flags,
 	     uint64_t *fence);
+int ody_xfer_fragment(int fd, uint32_t format, uint32_t board_handle, struct ody_bo *host,
+		      uint32_t host_pitch, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+		      uint32_t flags, uint32_t raster_z);
 int ody_xfer_tex(int fd, uint32_t direction, uint32_t format, uint32_t board_handle,
 		 struct ody_bo *host, uint64_t host_offset, uint32_t host_pitch, uint32_t x,
 		 uint32_t y, uint32_t width, uint32_t height, uint32_t flags, uint32_t tex_format,
