@@ -99,6 +99,21 @@ static const struct __DRI2flushExtensionRec ody_flush_extension = {
 	.flush_with_flags = ody_dri2_flush_with_flags,
 };
 
+/* only the current context's draw drawable: its batches name the WINDOW object */
+static unsigned char ody_copy_sub_buffer2(__DRIdrawable *drawable, int x, int y, int w, int h)
+{
+	GET_CURRENT_CONTEXT(ctx);
+
+	if (!ctx || ctx->WinSysDrawBuffer != drawable->driverPrivate)
+		return false;
+	return ody_copy_sub_buffer(ody_context(ctx), drawable->driverPrivate, x, y, w, h);
+}
+
+static const __DRIcopySubBufferExtension ody_copy_sub_buffer_extension = {
+	.base = { __DRI_COPY_SUB_BUFFER, 2 },
+	.copySubBuffer2 = ody_copy_sub_buffer2,
+};
+
 static int ody_query_renderer_integer(__DRIscreen *psp, int param, unsigned int *value)
 {
 	struct ody_screen *os = psp->driverPrivate;
@@ -148,6 +163,7 @@ static const __DRIextension *ody_screen_extensions[] = {
 	&dri2ConfigQueryExtension.base,
 	&ody_flush_extension.base,
 	&ody_renderer_query_extension.base,
+	&ody_copy_sub_buffer_extension.base,
 	&dri2NoErrorExtension.base,
 	NULL
 };

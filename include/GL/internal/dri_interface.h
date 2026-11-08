@@ -133,10 +133,18 @@ struct __DRIextensionRec {
  * Used by drivers that implement the GLX_MESA_copy_sub_buffer extension.
  */
 #define __DRI_COPY_SUB_BUFFER "DRI_CopySubBuffer"
-#define __DRI_COPY_SUB_BUFFER_VERSION 1
+#define __DRI_COPY_SUB_BUFFER_VERSION 2
 struct __DRIcopySubBufferExtensionRec {
     __DRIextension base;
     void (*copySubBuffer)(__DRIdrawable *drawable, int x, int y, int w, int h);
+
+    /**
+     * DRI2: back to front copy by the driver of the current context's
+     * drawable; false leaves it to the server's CopyRegion.
+     *
+     * \since 2
+     */
+    unsigned char (*copySubBuffer2)(__DRIdrawable *drawable, int x, int y, int w, int h);
 };
 
 /**

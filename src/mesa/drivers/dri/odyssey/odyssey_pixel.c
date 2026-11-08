@@ -1056,6 +1056,72 @@ static void ody_copy_state(struct ody_context *octx, uint32_t enables, uint32_t 
 }
 
 /*
+ * 0x2031 copies in tiles (ody_copy_tile) after the pixel path state with
+ * the scissor on the destination (3D 12b, x-copypixels-64, T); board
+ * positions from the top, overlapping copies (rtl / btt in w7) run right to
+ * left / bottom to top; rz the z of the rectangles.
+ */
+static void ody_copy_tiles(struct ody_context *octx, uint32_t enables, uint32_t masks,
+			   const uint32_t sc[2], int sx, int sy, int dx, int dy, int w, int h,
+			   uint32_t w2, uint32_t w4, uint32_t w7, bool rtl, bool btt, float rz)
+{
+	int tile, sw, tx, ty, tw, th;
+	unsigned i;
+
+	ody_copy_state(octx, enables, masks, sc);
+	tile = ody_copy_tile(octx->screen);
+	sw = (w + tile - 1) / tile;
+	for (ty = 0; ty < (h + tile - 1) / tile; ty++) {
+		const int row = btt ? (h - 1) / tile - ty : ty;
+
+		for (tx = 0; tx < sw; tx++) {
+			const int col = rtl ? sw - 1 - tx : tx;
+			const int x0 = col * tile, y0 = row * tile;
+
+			tw = MIN2(tile, w - x0);
+			th = MIN2(tile, h - y0);
+			/* a new batch starts with the pixel path state again */
+			if (!ody_cmd_fits(octx, ODY_COPY_TILE_DW + 16)) {
+				ody_emit_pixel_end(octx, true);
+				ody_cmd_flush(octx);
+				ody_copy_state(octx, enables, masks, sc);
+			}
+			ody_cmd_space(octx, ODY_COPY_TILE_DW);
+			ody_out(octx, ODY_R_UNIT);
+			ody_out(octx, 0x00120000);
+			ody_out(octx, ODY_R_PIXMODE);
+			ody_out(octx, 2);
+			for (i = 0; i < 4; i++)
+				ody_out(octx, 0);
+			ody_prim_begin(octx, ODY_PRIM_RECT);
+			ody_out(octx, ODY_PIXEL_RECT);
+			for (i = 0; i < 4; i++)
+				ody_outf(octx, 1.0f);
+			ody_outf(octx, (float)(dx + x0));
+			ody_outf(octx, (float)(dy + y0));
+			ody_outf(octx, rz);
+			ody_outf(octx, (float)(dx + x0 + tw));
+			ody_outf(octx, (float)(dy + y0 + th));
+			ody_outf(octx, rz);
+			ody_out(octx, ODY_VERTEX2I_RP);
+			ody_outf(octx, 0.0f);
+			ody_outf(octx, 0.0f);
+			ody_out(octx, ODY_COPY);
+			ody_out(octx, ODY_COPY_READ_BUF);
+			ody_out(octx, (uint32_t)(sy + y0) << 16 | (uint32_t)(sx + x0));
+			ody_out(octx, w2);
+			ody_out(octx, (uint32_t)th << 16 | (uint32_t)tw);
+			ody_out(octx, w4);
+			ody_out(octx, ODY_COPY_DRAW_BUF);
+			ody_out(octx, (uint32_t)(dy + y0) << 16 | (uint32_t)(dx + x0));
+			ody_out(octx, w7);
+			ody_prim_end(octx);
+		}
+	}
+	ody_emit_pixel_end(octx, true);
+}
+
+/*
  * CopyPixels of colour between windows: 0x2031 copies in tiles (ody_copy_tile) after
  * the pixel path state with the scissor on the destination (3D 12b,
  * x-copypixels-64, T); the logical front of source (w4) and destination
@@ -1068,12 +1134,10 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	struct ody_context *octx = ody_context(ctx);
 	struct gl_framebuffer *dfb = ctx->DrawBuffer, *rfb = ctx->ReadBuffer;
 	struct ody_renderbuffer *t, *r;
-	int sx, sy, dx, dy, ox, oy, rox, roy, sw, dh, rh, tx, ty, tw, th, k;
-	int tile;
+	int sx, sy, dx, dy, ox, oy, rox, roy, dh, rh, k;
 	uint32_t sc[2], w7, w2, w4, spitch, dpitch, enables, masks;
 	bool rtl = false, btt = false;
 	float rz;
-	unsigned i;
 
 	ody_mark(octx, "copypixels %dx%d 0x%x", w, h, type);
 	ody_prepare_render(octx);
@@ -1147,58 +1211,63 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	enables = ody_pixel_enables(octx->hw.enables);
 	masks = octx->hw.masks;
 	rz = ody_pixel_rect_z(ctx);
-	ody_copy_state(octx, enables, masks, sc);
-	tile = ody_copy_tile(octx->screen);
-	sw = (w + tile - 1) / tile;
-	for (ty = 0; ty < (h + tile - 1) / tile; ty++) {
-		const int row = btt ? (h - 1) / tile - ty : ty;
-
-		for (tx = 0; tx < sw; tx++) {
-			const int col = rtl ? sw - 1 - tx : tx;
-			const int x0 = col * tile, y0 = row * tile;
-
-			tw = MIN2(tile, w - x0);
-			th = MIN2(tile, h - y0);
-			/* a new batch starts with the pixel path state again */
-			if (!ody_cmd_fits(octx, ODY_COPY_TILE_DW + 16)) {
-				ody_emit_pixel_end(octx, true);
-				ody_cmd_flush(octx);
-				ody_copy_state(octx, enables, masks, sc);
-			}
-			ody_cmd_space(octx, ODY_COPY_TILE_DW);
-			ody_out(octx, ODY_R_UNIT);
-			ody_out(octx, 0x00120000);
-			ody_out(octx, ODY_R_PIXMODE);
-			ody_out(octx, 2);
-			for (i = 0; i < 4; i++)
-				ody_out(octx, 0);
-			ody_prim_begin(octx, ODY_PRIM_RECT);
-			ody_out(octx, ODY_PIXEL_RECT);
-			for (i = 0; i < 4; i++)
-				ody_outf(octx, 1.0f);
-			ody_outf(octx, (float)(dx + x0));
-			ody_outf(octx, (float)(dy + y0));
-			ody_outf(octx, rz);
-			ody_outf(octx, (float)(dx + x0 + tw));
-			ody_outf(octx, (float)(dy + y0 + th));
-			ody_outf(octx, rz);
-			ody_out(octx, ODY_VERTEX2I_RP);
-			ody_outf(octx, 0.0f);
-			ody_outf(octx, 0.0f);
-			ody_out(octx, ODY_COPY);
-			ody_out(octx, ODY_COPY_READ_BUF);
-			ody_out(octx, (uint32_t)(sy + y0) << 16 | (uint32_t)(sx + x0));
-			ody_out(octx, w2);
-			ody_out(octx, (uint32_t)th << 16 | (uint32_t)tw);
-			ody_out(octx, w4);
-			ody_out(octx, ODY_COPY_DRAW_BUF);
-			ody_out(octx, (uint32_t)(dy + y0) << 16 | (uint32_t)(dx + x0));
-			ody_out(octx, w7);
-			ody_prim_end(octx);
-		}
-	}
-	ody_emit_pixel_end(octx, true);
+	ody_copy_tiles(octx, enables, masks, sc, sx, sy, dx, dy, w, h, w2, w4, w7, rtl, btt, rz);
 	ody_target_drawn(octx);
+}
+
+/*
+ * glXCopySubBufferMESA of the current window: back left to front left of
+ * its WINDOW object by the CopyPixels tiles with the plain pixel state of
+ * the X image upload (no fragment operations).  false: not a WINDOW object
+ * pair, the X server copies.
+ */
+bool ody_copy_sub_buffer(struct ody_context *octx, struct gl_framebuffer *fb, int x, int y,
+			 int w, int h)
+{
+	struct gl_context *ctx = &octx->ctx;
+	struct ody_renderbuffer *f = ody_fb_ody_rb(fb, BUFFER_FRONT_LEFT);
+	struct ody_renderbuffer *b = ody_fb_ody_rb(fb, BUFFER_BACK_LEFT);
+	struct ody_hw *hs;
+	uint32_t sc[2], w2;
+	int ox, oy;
+
+	ody_mark(octx, "copysubbuffer %dx%d", w, h);
+	ody_prepare_render(octx);
+	if (!ody_rb_window(f) || !ody_rb_window(b) || f->bo != b->bo ||
+	    !ody_layer_pixel_words(octx->screen) || f->bo->pitch16 > 0xff ||
+	    !ody_copy_src_fmt(octx, b) || !ody_copy_dst_fmt(octx, f))
+		return false;
+	w = MIN2(x + w, (int)f->base.Base.Width) - MAX2(x, 0);
+	h = MIN2(y + h, (int)f->base.Base.Height) - MAX2(y, 0);
+	x = MAX2(x, 0);
+	y = MAX2(y, 0);
+	if (w <= 0 || h <= 0)
+		return true;
+	if (ctx->NewState)
+		_mesa_update_state(ctx);
+	ody_validate(ctx);
+	ody_rb_sync_board(octx, b);
+	ody_rb_sync_board(octx, f);
+	ody_window_origin(octx, f, &ox, &oy);
+	x += ox;
+	y = f->base.Base.Height - y - h + oy;
+	w2 = ODY_COPY_FRONT | f->bo->pitch16 << 16 | f->bo->pitch16 |
+	     (octx->screen->main_depth != 8 || f->zpixel ? ODY_COPY_PITCH_RGBA : 0);
+	sc[0] = ody_scissor_word(x, x + w - 1);
+	sc[1] = ody_scissor_word(y, y + h - 1);
+	ody_cmd_select(octx, f->bo->handle, f->bo->handle, f->logical);
+	hs = ody_hw_oob(octx);
+	hs->buffer[0] = f->bo->board_base;
+	hs->buffer[1] = f->bo->pitch16;
+	hs->buffer[2] = ody_buffer_mode(octx, f);
+	hs->buffer[3] = f->bo->board_base;
+	ody_copy_tiles(octx, ody_pixel_enables(0x02002200), 0x00f00000, sc, x, y, x, y, w, h, w2,
+		       ody_copy_src_fmt(octx, b), ody_copy_dst_fmt(octx, f), false, false, 0.0f);
+	f->board_dirty = true;
+	ody_rb_invalidate_host(f);
+	/* glXCopySubBuffer implies glFlush */
+	ody_cmd_flush(octx);
+	return true;
 }
 
 #define ODY_BITMAP_RECT_DW	(2 + 11 + 1 + 4)

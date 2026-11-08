@@ -540,6 +540,11 @@ __dri2CopySubBuffer(__GLXDRIdrawable *pdraw, int x, int y,
       flags |= __DRI2_FLUSH_CONTEXT;
    dri2Flush(psc, ctx, priv, flags, __DRI2_THROTTLE_COPYSUBBUFFER);
 
+   /* the driver copies within its own buffers, the server does not see it */
+   if (psc->copySubBuffer && psc->copySubBuffer->copySubBuffer2 &&
+       psc->copySubBuffer->copySubBuffer2(priv->driDrawable, x, y, width, height))
+      return;
+
    region = XFixesCreateRegion(psc->base.dpy, &xrect, 1);
    DRI2CopyRegion(psc->base.dpy, pdraw->xDrawable, region,
                   DRI2BufferFrontLeft, DRI2BufferBackLeft);
@@ -1090,6 +1095,10 @@ dri2BindExtensions(struct dri2_screen *psc, struct glx_display * priv,
 
       if (((strcmp(extensions[i]->name, __DRI2_THROTTLE) == 0)))
 	 psc->throttle = (__DRI2throttleExtension *) extensions[i];
+
+      if (strcmp(extensions[i]->name, __DRI_COPY_SUB_BUFFER) == 0 &&
+          extensions[i]->version >= 2)
+	 psc->copySubBuffer = (__DRIcopySubBufferExtension *) extensions[i];
 
       if (strcmp(extensions[i]->name, __DRI2_ROBUSTNESS) == 0)
          __glXEnableDirectExtension(&psc->base,

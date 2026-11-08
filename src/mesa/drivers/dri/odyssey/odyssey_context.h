@@ -494,6 +494,8 @@ void ody_span_render_finish(struct gl_context *ctx);
 void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *rb);
 void ody_rb_invalidate_host(struct ody_renderbuffer *rb);
 void ody_target_drawn(struct ody_context *octx);
+bool ody_copy_sub_buffer(struct ody_context *octx, struct gl_framebuffer *fb, int x, int y,
+			 int w, int h);
 void ody_sync_framebuffer(struct ody_context *octx, struct gl_framebuffer *fb, bool invalidate);
 void ody_rb_detach(struct ody_context *octx, struct ody_renderbuffer *orb);
 bool ody_rb_board_target(const struct ody_renderbuffer *orb);
