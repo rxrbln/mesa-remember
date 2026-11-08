@@ -353,6 +353,10 @@ void ody_cmd_flush(struct ody_context *octx)
 	sub.ctx = octx->hwctx;
 	sub.flags = (octx->first_submit ? ODYSSEY_SUBMIT_FLAG_RESTORE : 0) |
 		    (octx->hold_next ? ODYSSEY_SUBMIT_FLAG_HOLD : 0);
+	if (octx->hold_next) {
+		sub.close = (uintptr_t)octx->hold_close;
+		sub.close_ndw = octx->hold_close_ndw;
+	}
 	octx->hold_next = false;
 	sub.draw_window = octx->batch_draw;
 	sub.read_window = octx->batch_read;
@@ -426,9 +430,11 @@ void ody_cmd_finish(struct ody_context *octx)
  * batches until the closing flush after the XFER (SUBMIT_FLAG_HOLD; an X
  * fill inside the open pixel program hung the board)
  */
-void ody_cmd_finish_hold(struct ody_context *octx)
+void ody_cmd_finish_hold(struct ody_context *octx, enum ody_pixel_end end)
 {
 	octx->hold_next = octx->cmd_count && octx->screen->submit_flags & ODYSSEY_SUBMIT_FLAG_HOLD;
+	/* the kernel ends the transfer with them when the hold is broken */
+	octx->hold_close_ndw = ody_pixel_end_words(octx, end, false, octx->hold_close);
 	ody_cmd_finish(octx);
 }
 

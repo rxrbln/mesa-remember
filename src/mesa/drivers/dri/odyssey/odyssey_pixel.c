@@ -337,26 +337,59 @@ void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t m
  * between 0x2900812f and 0x290080d6 (x-drawpixels-rgba-256, gl-pix, T);
  * callers submit it at once so no batch ends inside the pixel program.
  */
+static unsigned ody_sync_words(uint32_t *w)
+{
+	w[0] = ODY_SYNC_A;
+	w[1] = ODY_SYNC_A_LONG;
+	w[2] = ODY_SEP;
+	w[3] = ODY_SEP;
+	return 4;
+}
+
+/*
+ * The words that end a pixel transfer, at most ODY_PIXEL_END_DW: the
+ * section of the current GE program again (0x290080d6 unlit, T), the
+ * separators and pixel mode 0, syncs.  PIO transfers sync once more after
+ * the section (SendPixelsAsUserPIO callers, T); texture uploads lead with a
+ * sync and sync after the section (x-teximage-*, T).
+ */
+unsigned ody_pixel_end_words(const struct ody_context *octx, enum ody_pixel_end kind, bool unit,
+			     uint32_t *w)
+{
+	unsigned n = 0, i;
+
+	if (unit) {
+		w[n++] = ODY_R_UNIT;
+		w[n++] = 0x00120000;
+	}
+	if (kind == ODY_END_TEX)
+		n += ody_sync_words(w + n);
+	w[n++] = ODY_GE_CTL(ODY_GE_OP_SECTION, octx->hw.ge.entry[0]);
+	if (kind != ODY_END_PIXEL)
+		n += ody_sync_words(w + n);
+	for (i = 0; i < 3; i++)
+		w[n++] = ODY_SEP;
+	w[n++] = ODY_R_PIXMODE;
+	for (i = 0; i < 5; i++)
+		w[n++] = 0;
+	n += ody_sync_words(w + n);
+	assert(n <= ODY_PIXEL_END_DW);
+	return n;
+}
+
+void ody_emit_pixel_end_kind(struct ody_context *octx, enum ody_pixel_end kind, bool unit)
+{
+	uint32_t w[ODY_PIXEL_END_DW];
+	unsigned n = ody_pixel_end_words(octx, kind, unit, w), i;
+
+	ody_cmd_space(octx, n);
+	for (i = 0; i < n; i++)
+		ody_out(octx, w[i]);
+}
+
 static void ody_emit_pixel_close(struct ody_context *octx, bool unit, bool pio)
 {
-	unsigned i;
-
-	ody_cmd_space(octx, 3 + 3 + 6 + 4);
-	if (unit) {
-		ody_out(octx, ODY_R_UNIT);
-		ody_out(octx, 0x00120000);
-	}
-	/* the section of the current GE program again (0x290080d6 unlit, T) */
-	ody_out(octx, ODY_GE_CTL(ODY_GE_OP_SECTION, octx->hw.ge.entry[0]));
-	/* the PIO transfers sync once more (SendPixelsAsUserPIO callers, T) */
-	if (pio)
-		ody_emit_sync(octx);
-	for (i = 0; i < 3; i++)
-		ody_out(octx, ODY_SEP);
-	ody_out(octx, ODY_R_PIXMODE);
-	for (i = 0; i < 5; i++)
-		ody_out(octx, 0);
-	ody_emit_sync(octx);
+	ody_emit_pixel_end_kind(octx, pio ? ODY_END_PIXEL_PIO : ODY_END_PIXEL, unit);
 }
 
 void ody_emit_pixel_end(struct ody_context *octx, bool unit)
@@ -442,7 +475,7 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 	}
 	ody_window_origin(octx, orb, &ox, &oy);
 	if (pixel_path)
-		ody_cmd_finish_hold(octx);
+		ody_cmd_finish_hold(octx, ODY_END_PIXEL);
 	else
 		ody_cmd_finish(octx);
 	if (ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, ODYSSEY_FMT_RGBA8888, orb->bo->handle,
@@ -1006,7 +1039,7 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	fragment = ody_pixel_fragment_ops(octx);
 	rz = ody_pixel_rect_z(ctx);
 	ody_window_origin(octx, t, &ox, &oy);
-	ody_cmd_finish_hold(octx);
+	ody_cmd_finish_hold(octx, ODY_END_PIXEL);
 	/*
 	 * the eye by the kernel's XFER_FLAG_RIGHT select; two-eye buffers are
 	 * one DMA with select 3 / c in libGLcore, here one per eye; a

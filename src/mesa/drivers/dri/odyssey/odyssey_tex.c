@@ -583,19 +583,7 @@ static void ody_tex_pio_state(struct ody_context *octx, int storage, uint32_t ad
 /* the end of x-teximage-*: sync, program section, sync, separators, image mode 0, sync (T) */
 static void ody_tex_pio_end(struct ody_context *octx)
 {
-	unsigned i;
-
-	ody_emit_sync(octx);
-	ody_cmd_space(octx, 1);
-	ody_out(octx, ODY_GE_CTL(ODY_GE_OP_SECTION, octx->hw.ge.entry[0]));
-	ody_emit_sync(octx);
-	ody_cmd_space(octx, 9);
-	for (i = 0; i < 3; i++)
-		ody_out(octx, ODY_SEP);
-	ody_out(octx, ODY_R_PIXMODE);
-	for (i = 0; i < 5; i++)
-		ody_out(octx, 0);
-	ody_emit_sync(octx);
+	ody_emit_pixel_end_kind(octx, ODY_END_TEX, false);
 }
 
 /* data words of one rectangle row piece */
@@ -713,7 +701,7 @@ static bool ody_tex_dma(struct ody_context *octx, struct ody_tex_obj *t, int sto
 	 */
 	ody_cmd_use_bo(octx, t->bo);
 	ody_tex_pio_state(octx, storage, t->bo->board_base + off, cols, w, h, NULL);
-	ody_cmd_finish_hold(octx);
+	ody_cmd_finish_hold(octx, ODY_END_TEX);
 	ok = !ody_xfer_tex(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, ODYSSEY_FMT_RGBA8888,
 			   t->bo->handle, stage, 0, w * 4, 0, 0, w, h, ODYSSEY_XFER_FLAG_WAIT,
 			   ody_storages[storage].dma, off, cols, NULL);

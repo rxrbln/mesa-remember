@@ -239,6 +239,10 @@ enum ody_stat {
 	ODY_ST_TEX, ODY_ST_NTEX, ODY_ST_TCL, ODY_ST_NTCL, ODY_ST_N
 };
 
+/* the end of a pixel transfer: DrawPixels / X image DMA, PIO pixels, texture upload */
+enum ody_pixel_end { ODY_END_PIXEL, ODY_END_PIXEL_PIO, ODY_END_TEX };
+#define ODY_PIXEL_END_DW	(2 + 4 + 1 + 4 + 3 + 6 + 4)
+
 struct ody_context {
 	struct gl_context ctx;		/* first: the Mesa context */
 	struct ody_screen *screen;
@@ -258,6 +262,8 @@ struct ody_context {
 	unsigned max_dw;
 	bool first_submit;
 	bool hold_next;			/* the next batch ends inside a pixel transfer */
+	uint32_t hold_close[ODY_PIXEL_END_DW];	/* its end words */
+	unsigned hold_close_ndw;
 	uint64_t last_fence;
 	/* asynchronous submission: batches queued to a submit thread (odyssey_cmd.c) */
 	bool async;
@@ -406,7 +412,10 @@ bool ody_cmd_fits(struct ody_context *octx, unsigned n);
 void ody_cmd_flush(struct ody_context *octx);
 void ody_cmd_drain(struct ody_context *octx);
 void ody_cmd_finish(struct ody_context *octx);
-void ody_cmd_finish_hold(struct ody_context *octx);
+void ody_cmd_finish_hold(struct ody_context *octx, enum ody_pixel_end end);
+unsigned ody_pixel_end_words(const struct ody_context *octx, enum ody_pixel_end kind, bool unit,
+			     uint32_t *w);
+void ody_emit_pixel_end_kind(struct ody_context *octx, enum ody_pixel_end kind, bool unit);
 void ody_cmd_use_bo(struct ody_context *octx, struct ody_bo *bo);
 void ody_cmd_select(struct ody_context *octx, struct ody_bo *draw, struct ody_bo *read,
 		    uint32_t buffers);
