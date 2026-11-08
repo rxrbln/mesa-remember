@@ -238,13 +238,12 @@ static void ody_out_words(struct ody_context *octx, const uint32_t *w, unsigned 
  * The pixel path state of the DMA DrawPixels and the CopyPixels traces
  * (gl-pixels x-drawpixels-rgba-256, x-copypixels-64, T): enables without
  * dither and the polygon/line/point bits that do not apply to pixel
- * rectangles, the drawable word with w2 bit 29 (and buf_clear) clear and
+ * rectangles, the drawable word with w2 bit 29 clear and
  * w3 0, identity pixel transfer words.  scissor NULL: the current one.
  * The state, the rectangles or transfer and the end stay in one batch.
  */
 void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t masks,
-			  uint32_t texsetup4, uint32_t pixfmt, const uint32_t *scissor,
-			  uint32_t buf_clear)
+			  uint32_t texsetup4, uint32_t pixfmt, const uint32_t *scissor)
 {
 	struct ody_hw *s = ody_hw_oob(octx);
 	const bool words = pixfmt == ODY_PIXFMT_WORDS;
@@ -276,7 +275,7 @@ void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t m
 	ody_out(octx, ODY_R_ENABLES2);
 	ody_out(octx, s->enables2);
 	ody_emit_sync_long(octx);
-	s->buffer[2] &= ~(ODY_BUF_PIXEL_PATH | buf_clear);
+	s->buffer[2] &= ~ODY_BUF_PIXEL_PATH;
 	s->buffer[3] = 0;
 	ody_cmd_space(octx, 6);
 	ody_out(octx, ODY_PRE_BUFFER);
@@ -338,23 +337,36 @@ void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t m
  * between 0x2900812f and 0x290080d6 (x-drawpixels-rgba-256, gl-pix, T);
  * callers submit it at once so no batch ends inside the pixel program.
  */
-void ody_emit_pixel_end(struct ody_context *octx, bool unit)
+static void ody_emit_pixel_close(struct ody_context *octx, bool unit, bool pio)
 {
 	unsigned i;
 
-	ody_cmd_space(octx, 3 + 3 + 6);
+	ody_cmd_space(octx, 3 + 3 + 6 + 4);
 	if (unit) {
 		ody_out(octx, ODY_R_UNIT);
 		ody_out(octx, 0x00120000);
 	}
 	/* the section of the current GE program again (0x290080d6 unlit, T) */
 	ody_out(octx, ODY_GE_CTL(ODY_GE_OP_SECTION, octx->hw.ge.entry[0]));
+	/* the PIO transfers sync once more (SendPixelsAsUserPIO callers, T) */
+	if (pio)
+		ody_emit_sync(octx);
 	for (i = 0; i < 3; i++)
 		ody_out(octx, ODY_SEP);
 	ody_out(octx, ODY_R_PIXMODE);
 	for (i = 0; i < 5; i++)
 		ody_out(octx, 0);
 	ody_emit_sync(octx);
+}
+
+void ody_emit_pixel_end(struct ody_context *octx, bool unit)
+{
+	ody_emit_pixel_close(octx, unit, false);
+}
+
+void ody_emit_pixel_end_pio(struct ody_context *octx)
+{
+	ody_emit_pixel_close(octx, false, true);
 }
 
 /*
@@ -424,7 +436,7 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 		hs->buffer[2] = ody_buffer_mode(octx, orb);
 		hs->buffer[3] = orb->bo->board_base;
 		ody_emit_pixel_state(octx, ody_pixel_enables(0x02002200), 0x00f00000, ODY_PIX_DRAW,
-				     ODY_PIXFMT_8, sc, 0);
+				     ODY_PIXFMT_8, sc);
 		flags = ody_xfer_flags(octx, orb);
 		pixel_path = true;
 	}
@@ -987,7 +999,7 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	ody_cmd_select(octx, octx->draw_handle, octx->read_handle, octx->draw_buffers);
 	ody_validate(ctx);
 	ody_emit_pixel_state(octx, ody_pixel_enables(octx->hw.enables), octx->hw.masks,
-			     ODY_PIX_DRAW, ody_pixfmt_of(fmt), octx->px_scissor, 0);
+			     ODY_PIX_DRAW, ody_pixfmt_of(fmt), octx->px_scissor);
 	fragment = ody_pixel_fragment_ops(octx);
 	rz = ody_pixel_rect_z(ctx);
 	ody_window_origin(octx, t, &ox, &oy);
@@ -1040,7 +1052,7 @@ static void ody_copy_state(struct ody_context *octx, uint32_t enables, uint32_t 
 		for (j = 0; j < 16; j++)
 			ody_out(octx, 0);
 	}
-	ody_emit_pixel_state(octx, enables, masks, ODY_PIX_COPY, ODY_PIXFMT_8, sc, 0);
+	ody_emit_pixel_state(octx, enables, masks, ODY_PIX_COPY, ODY_PIXFMT_8, sc);
 }
 
 /*

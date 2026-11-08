@@ -214,11 +214,12 @@ static bool ody_ds_changed(const struct ody_renderbuffer *orb, GLuint *bx, GLuin
  * stencil test enabled, ALWAYS / KEEP and w2 bit 22 clear.
  */
 static void ody_ds_draw_state(struct ody_context *octx, struct ody_renderbuffer *orb,
-			      uint32_t enables, uint32_t masks)
+			      uint32_t enables, uint32_t masks, const uint32_t *rect_sc)
 {
 	struct gl_renderbuffer *rb = &orb->base.Base;
-	const uint32_t sc[2] = { ody_scissor_word(0, rb->Width - 1),
-				 ody_scissor_word(0, rb->Height - 1) };
+	const uint32_t whole[2] = { ody_scissor_word(0, rb->Width - 1),
+				    ody_scissor_word(0, rb->Height - 1) };
+	const uint32_t *sc = rect_sc ? rect_sc : whole;
 	struct ody_hw *hs = ody_hw_oob(octx);
 
 	ody_cmd_select(octx, orb->bo->handle, orb->bo->handle,
@@ -230,16 +231,17 @@ static void ody_ds_draw_state(struct ody_context *octx, struct ody_renderbuffer 
 	hs->buffer[2] = ody_buffer_mode(octx, orb);
 	hs->buffer[3] = orb->bo->board_base;
 	if (orb->kind == ODY_RB_STENCIL) {
-		/* the stencil draw zeroes the blend words (px-draw256-stencil, T) */
+		/* the stencil draw zeroes the blend words (px-draw256-stencil, T); w2 keeps
+		 * the drawable's bit 22, cleared it pairs rows (gl-dspix-probe GRID) */
 		memset(hs->blend, 0, sizeof(hs->blend));
 		ody_cmd_space(octx, 2);
 		hs->stencil = ODY_PIX_STENCIL_FUNC;
 		ody_out(octx, ODY_R_STENCIL);
 		ody_out(octx, hs->stencil);
 		ody_emit_pixel_state(octx, ODY_PIX_STENCIL_ENABLES, masks, ODY_PIX_DS,
-				     ODY_PIXFMT_WORDS, sc, 1u << 22);
+				     ODY_PIXFMT_WORDS, sc);
 	} else {
-		ody_emit_pixel_state(octx, enables, masks, ODY_PIX_DS, ODY_PIXFMT_WORDS, sc, 0);
+		ody_emit_pixel_state(octx, enables, masks, ODY_PIX_DS, ODY_PIXFMT_WORDS, sc);
 	}
 }
 
@@ -313,7 +315,7 @@ void ody_ds_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 	}
 	ody_ds_draw_state(octx, orb,
 			  ody_pixel_enables(0x02002200) | (orb->kind == ODY_RB_DEPTH ? 1u << 16 : 0),
-			  orb->kind == ODY_RB_DEPTH ? 1u << 24 : 0xffu << 12);
+			  orb->kind == ODY_RB_DEPTH ? 1u << 24 : 0xffu << 12, NULL);
 	if (ody_ds_draw_words(octx, orb, words, bw * 4, bx, by, bw, bh) && !octx->warned_upload) {
 		fprintf(stderr, "odyssey: software depth/stencil not written back to the board\n");
 		octx->warned_upload = true;
@@ -440,9 +442,85 @@ static struct ody_renderbuffer *ody_fb_ds(const struct ody_context *octx,
 }
 
 /*
+ * Stencil words by PIO as libGLcore below 256 pixels (3D 12k, T): strips
+ * of up to 48 columns, each a pixel rectangle of colour 0, a row word
+ * without data and the rows from the bottom in 0x14010 packets of up to 16
+ * words; rows under 16 pixels each lead with a row word with the count in
+ * bits 23..20.  End and a sync per strip.  Traced shapes only: rows under
+ * 16 pixels or multiples of 16, at most 64x64.
+ */
+#define ODY_DS_PIO_STRIP 48
+
+static bool ody_ds_pio_shape(GLsizei w, GLsizei h)
+{
+	return w > 0 && h > 0 && w <= 64 && h <= 64 && (w < 16 || w % 16 == 0);
+}
+
+static unsigned ody_ds_pio_dw(GLsizei w, GLsizei h)
+{
+	unsigned dw = 16;
+	GLsizei sw;
+
+	for (; w > 0; w -= sw) {
+		sw = MIN2(w, ODY_DS_PIO_STRIP);
+		dw += 24 + h * (sw < 16 ? 4 + sw : sw / 16 * 17);
+	}
+	return dw;
+}
+
+static void ody_ds_draw_pio(struct ody_context *octx, struct ody_renderbuffer *orb,
+			    const uint32_t *words, GLint x, GLint y, GLsizei w, GLsizei h)
+{
+	const GLint top = (GLint)orb->base.Base.Height - y - h;
+	GLint c, r, i, k, sw;
+
+	ody_cmd_space(octx, ody_ds_pio_dw(w, h));
+	for (c = 0; c < w; c += sw) {
+		sw = MIN2(w - c, ODY_DS_PIO_STRIP);
+		ody_prim_begin(octx, ODY_PRIM_RECT);
+		ody_out(octx, ODY_PIXEL_RECT);
+		for (i = 0; i < 4; i++)
+			ody_out(octx, 0);
+		ody_outf(octx, (float)(x + c));
+		ody_outf(octx, (float)(top + h));
+		ody_outf(octx, 0.0f);
+		ody_outf(octx, (float)(x + c + sw));
+		ody_outf(octx, (float)top);
+		ody_outf(octx, 0.0f);
+		ody_out(octx, ODY_VERTEX2I_RP);
+		ody_outf(octx, 0.0f);
+		ody_outf(octx, 0.0f);
+		ody_out(octx, ODY_R_ROW);
+		ody_out(octx, 0x0f001080);
+		ody_out(octx, ODY_ROW_START);
+		for (r = 0; r < h; r++) {
+			const uint32_t *row = words + (size_t)r * w + c;
+
+			if (sw < 16) {
+				ody_out(octx, ODY_R_ROW);
+				ody_out(octx, 0x0f011080 | (uint32_t)sw << 20);
+				ody_out(octx, ODY_ROW_START);
+			}
+			for (i = 0; i < sw; i += 16) {
+				const GLint n = MIN2(16, sw - i);
+
+				ody_out(octx, 0x00014010 | (uint32_t)(n == 16 ? 15 : n) << 10);
+				for (k = 0; k < n; k++)
+					ody_out(octx, row[i + k]);
+			}
+		}
+		ody_prim_end(octx);
+		ody_emit_sync(octx);
+	}
+	ody_emit_pixel_end_pio(octx);
+	ody_cmd_flush(octx);
+}
+
+/*
  * The values of a w x h rectangle at x, y as EyeZ24 / index << 16 words
  * through the pixel path: depth through the depth test, stencil with only
- * its write mask.  false: the board refused the transfer.
+ * its write mask, scissored to the transfer rectangle (3D 12k, T).  false:
+ * the board refused the transfer.
  */
 static bool ody_ds_draw_values(struct ody_context *octx, struct ody_renderbuffer *orb,
 			       struct ody_bo *words, GLint x, GLint y, GLsizei w, GLsizei h)
@@ -458,7 +536,23 @@ static bool ody_ds_draw_values(struct ody_context *octx, struct ody_renderbuffer
 		enables = ody_pixel_enables(0x02002200);
 		masks = octx->hw.masks & (0xffu << 12);
 	}
-	ody_ds_draw_state(octx, orb, enables, masks);
+	if (orb->kind == ODY_RB_STENCIL) {
+		const GLint top = (GLint)orb->base.Base.Height - y - h;
+		const uint32_t sc[2] = { ody_scissor_word(x, x + w), ody_scissor_word(top, top + h) };
+
+		/* the state and the rows in one batch: none ends inside the pixel program */
+		if (ody_ds_pio_shape(w, h) &&
+		    !ody_cmd_fits(octx, ODY_PIX_STATE_DW + 8 + ody_ds_pio_dw(w, h)))
+			ody_cmd_flush(octx);
+		ody_ds_draw_state(octx, orb, enables, masks, sc);
+		if (ody_ds_pio_shape(w, h)) {
+			ody_ds_draw_pio(octx, orb, words->map, x, y, w, h);
+			ody_ds_invalidate(orb);
+			return true;
+		}
+	} else {
+		ody_ds_draw_state(octx, orb, enables, masks, NULL);
+	}
 	if (ody_ds_draw_words(octx, orb, words, w * 4, x, y, w, h))
 		return false;
 	ody_ds_invalidate(orb);

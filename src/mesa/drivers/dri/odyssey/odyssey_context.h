@@ -498,9 +498,9 @@ void ody_sync_framebuffer(struct ody_context *octx, struct gl_framebuffer *fb, b
 void ody_rb_detach(struct ody_context *octx, struct ody_renderbuffer *orb);
 bool ody_rb_board_target(const struct ody_renderbuffer *orb);
 void ody_emit_pixel_state(struct ody_context *octx, uint32_t enables, uint32_t masks,
-			  uint32_t texsetup4, uint32_t pixfmt, const uint32_t *scissor,
-			  uint32_t buf_clear);
+			  uint32_t texsetup4, uint32_t pixfmt, const uint32_t *scissor);
 void ody_emit_pixel_end(struct ody_context *octx, bool unit);
+void ody_emit_pixel_end_pio(struct ody_context *octx);
 void ody_emit_read_drain(struct ody_context *octx);
 uint32_t ody_pixel_enables(uint32_t e);
 #define ODY_PIX_DRAW	0x03644000	/* 0x11c16 w4 of DrawPixels (T) */
