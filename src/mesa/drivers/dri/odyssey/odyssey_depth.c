@@ -302,7 +302,17 @@ void ody_ds_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 	}
 	free(z);
 	ody_prim_end(octx);
-	ody_ds_draw_state(octx, orb, ody_pixel_enables(0x02002200),
+	/* the board writes depth only through the depth test: ALWAYS as the clear pass does (T) */
+	if (orb->kind == ODY_RB_DEPTH) {
+		struct ody_hw *hs = ody_hw_oob(octx);
+
+		ody_cmd_space(octx, 2);
+		hs->depthfunc = 7;
+		ody_out(octx, ODY_R_DEPTHFUNC);
+		ody_out(octx, hs->depthfunc);
+	}
+	ody_ds_draw_state(octx, orb,
+			  ody_pixel_enables(0x02002200) | (orb->kind == ODY_RB_DEPTH ? 1u << 16 : 0),
 			  orb->kind == ODY_RB_DEPTH ? 1u << 24 : 0xffu << 12);
 	if (ody_ds_draw_words(octx, orb, words, bw * 4, bx, by, bw, bh) && !octx->warned_upload) {
 		fprintf(stderr, "odyssey: software depth/stencil not written back to the board\n");
