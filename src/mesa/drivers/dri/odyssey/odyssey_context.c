@@ -509,6 +509,9 @@ void ody_destroy_context(__DRIcontext *dri)
 	if (!octx)
 		return;
 	ctx = &octx->ctx;
+	/* texture objects go through the current context's DeleteTexture */
+	if (cur != ctx)
+		_mesa_make_current(ctx, NULL, NULL);
 	if (octx->cmd)
 		ody_cmd_finish(octx);
 	if (octx->stats) {
@@ -531,8 +534,6 @@ void ody_destroy_context(__DRIcontext *dri)
 		drmIoctl(octx->screen->fd, DRM_IOCTL_ODYSSEY_CTX_DESTROY, &cd);
 	}
 	_mesa_meta_free(ctx);
-	if (cur == ctx)
-		_mesa_make_current(NULL, NULL, NULL);
 	/* _mesa_free_context_data flushes after swrast is gone */
 	ctx->Driver.Flush = NULL;
 	_swsetup_DestroyContext(ctx);
@@ -540,6 +541,8 @@ void ody_destroy_context(__DRIcontext *dri)
 	_vbo_DestroyContext(ctx);
 	_swrast_DestroyContext(ctx);
 	_mesa_free_context_data(ctx, true);
+	if (cur && cur != ctx)
+		_mesa_make_current(cur, cur->WinSysDrawBuffer, cur->WinSysReadBuffer);
 	ody_cmd_fini(octx);
 	free(octx->speclut);
 	driDestroyOptionCache(&octx->optionCache);
