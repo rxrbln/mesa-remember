@@ -419,11 +419,14 @@ static void ody_sw_clipped_polygon(struct gl_context *ctx, const GLuint *elts, G
 	ody_prim_end(octx);
 }
 
-/* unclipped primitives in one piece */
-static void ody_sw_render_verts(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
+/*
+ * unclipped primitives in one piece; the mode is the table slot's: tnl's
+ * clipped triangle runs pass flags 0 (clip_elt_triangles)
+ */
+static void ody_sw_render_verts(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags,
+				GLenum mode)
 {
 	struct ody_context *octx = ody_context(ctx);
-	const GLenum mode = flags & PRIM_MODE_MASK;
 
 	if (mode >= GL_TRIANGLES && octx->tri_flags) {
 		/* per polygon facing: through the generic tnl decomposition */
@@ -446,11 +449,11 @@ static void ody_sw_render_verts(struct gl_context *ctx, GLuint start, GLuint cou
 	ody_emit_prim(ctx, mode, NULL, start, count - start, ody_sw_vert);
 }
 
-static void ody_sw_render_elts(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags)
+static void ody_sw_render_elts(struct gl_context *ctx, GLuint start, GLuint count, GLuint flags,
+			       GLenum mode)
 {
 	struct ody_context *octx = ody_context(ctx);
 	const GLuint *elts = TNL_CONTEXT(ctx)->vb.Elts;
-	const GLenum mode = flags & PRIM_MODE_MASK;
 
 	if ((mode >= GL_TRIANGLES && octx->tri_flags) ||
 	    (mode == GL_LINE_LOOP && (flags & (PRIM_BEGIN | PRIM_END)) != (PRIM_BEGIN | PRIM_END))) {
@@ -460,8 +463,38 @@ static void ody_sw_render_elts(struct gl_context *ctx, GLuint start, GLuint coun
 	ody_emit_prim(ctx, mode, elts, start, count - start, ody_sw_vert);
 }
 
-static tnl_render_func ody_render_tab_verts[GL_POLYGON + 2];
-static tnl_render_func ody_render_tab_elts[GL_POLYGON + 2];
+#define ODY_SW_TAB(m)									\
+static void ody_sw_verts_##m(struct gl_context *ctx, GLuint s, GLuint c, GLuint f)	\
+{											\
+	ody_sw_render_verts(ctx, s, c, f, m);						\
+}											\
+static void ody_sw_elts_##m(struct gl_context *ctx, GLuint s, GLuint c, GLuint f)	\
+{											\
+	ody_sw_render_elts(ctx, s, c, f, m);						\
+}
+ODY_SW_TAB(GL_POINTS)
+ODY_SW_TAB(GL_LINES)
+ODY_SW_TAB(GL_LINE_LOOP)
+ODY_SW_TAB(GL_LINE_STRIP)
+ODY_SW_TAB(GL_TRIANGLES)
+ODY_SW_TAB(GL_TRIANGLE_STRIP)
+ODY_SW_TAB(GL_TRIANGLE_FAN)
+ODY_SW_TAB(GL_QUADS)
+ODY_SW_TAB(GL_QUAD_STRIP)
+ODY_SW_TAB(GL_POLYGON)
+
+static tnl_render_func ody_render_tab_verts[GL_POLYGON + 2] = {
+	ody_sw_verts_GL_POINTS, ody_sw_verts_GL_LINES, ody_sw_verts_GL_LINE_LOOP,
+	ody_sw_verts_GL_LINE_STRIP, ody_sw_verts_GL_TRIANGLES, ody_sw_verts_GL_TRIANGLE_STRIP,
+	ody_sw_verts_GL_TRIANGLE_FAN, ody_sw_verts_GL_QUADS, ody_sw_verts_GL_QUAD_STRIP,
+	ody_sw_verts_GL_POLYGON,
+};
+static tnl_render_func ody_render_tab_elts[GL_POLYGON + 2] = {
+	ody_sw_elts_GL_POINTS, ody_sw_elts_GL_LINES, ody_sw_elts_GL_LINE_LOOP,
+	ody_sw_elts_GL_LINE_STRIP, ody_sw_elts_GL_TRIANGLES, ody_sw_elts_GL_TRIANGLE_STRIP,
+	ody_sw_elts_GL_TRIANGLE_FAN, ody_sw_elts_GL_QUADS, ody_sw_elts_GL_QUAD_STRIP,
+	ody_sw_elts_GL_POLYGON,
+};
 
 static void ody_choose_vertex_format(struct gl_context *ctx)
 {
@@ -1476,12 +1509,7 @@ void ody_render_state_changed(struct gl_context *ctx)
 void ody_init_render(struct gl_context *ctx)
 {
 	TNLcontext *tnl = TNL_CONTEXT(ctx);
-	unsigned i;
 
-	for (i = 0; i <= GL_POLYGON; i++) {
-		ody_render_tab_verts[i] = ody_sw_render_verts;
-		ody_render_tab_elts[i] = ody_sw_render_elts;
-	}
 	ody_render_tab_verts[GL_POLYGON + 1] = _tnl_render_tab_verts[GL_POLYGON + 1];
 	ody_render_tab_elts[GL_POLYGON + 1] = _tnl_render_tab_elts[GL_POLYGON + 1];
 	_tnl_init_vertices(ctx, ctx->Const.MaxArrayLockSize + 12, V_SIZE * sizeof(GLfloat));
