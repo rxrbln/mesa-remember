@@ -442,18 +442,27 @@ static struct ody_renderbuffer *ody_fb_ds(const struct ody_context *octx,
 }
 
 /*
- * Stencil words by PIO as libGLcore below 256 pixels (3D 12k, T): strips
- * of up to 48 columns, each a pixel rectangle of colour 0, a row word
- * without data and the rows from the bottom in 0x14010 packets of up to 16
- * words; rows under 16 pixels each lead with a row word with the count in
- * bits 23..20.  End and a sync per strip.  Traced shapes only: rows under
- * 16 pixels or multiples of 16, at most 64x64.
+ * Stencil words by PIO as libGLcore below 256 pixels (3D 12k items 2, 8,
+ * T): strips of up to 48 columns from the left edge, each a pixel
+ * rectangle of colour 0 and one row word without data, then the rows from
+ * the bottom: the full 16-word 0x14010 packets and the remainder of r
+ * words behind a row word with the count in bits 23..20; r 15 (not
+ * encodable) as 8 words before and 7 after the full packets.  End and a
+ * sync per strip.  Traced widths up to 128, heights up to 64.
  */
 #define ODY_DS_PIO_STRIP 48
 
 static bool ody_ds_pio_shape(GLsizei w, GLsizei h)
 {
-	return w > 0 && h > 0 && w <= 64 && h <= 64 && (w < 16 || w % 16 == 0);
+	return w > 0 && h > 0 && w <= 128 && h <= 64;
+}
+
+/* words of one row of a strip */
+static unsigned ody_ds_pio_row_dw(GLsizei sw)
+{
+	const unsigned r = sw % 16;
+
+	return sw / 16 * 17 + (r == 15 ? 2 * 4 + 15 : r ? 4 + r : 0);
 }
 
 static unsigned ody_ds_pio_dw(GLsizei w, GLsizei h)
@@ -463,9 +472,24 @@ static unsigned ody_ds_pio_dw(GLsizei w, GLsizei h)
 
 	for (; w > 0; w -= sw) {
 		sw = MIN2(w, ODY_DS_PIO_STRIP);
-		dw += 24 + h * (sw < 16 ? 4 + sw : sw / 16 * 17);
+		dw += 24 + h * ody_ds_pio_row_dw(sw);
 	}
 	return dw;
+}
+
+/* n (1..14 or 16) words: a part row of n under 16 leads with its row word */
+static void ody_ds_pio_words(struct ody_context *octx, const uint32_t *w, GLint n)
+{
+	GLint k;
+
+	if (n < 16) {
+		ody_out(octx, ODY_R_ROW);
+		ody_out(octx, 0x0f011080 | (uint32_t)n << 20);
+		ody_out(octx, ODY_ROW_START);
+	}
+	ody_out(octx, 0x00014010 | (uint32_t)(n == 16 ? 15 : n) << 10);
+	for (k = 0; k < n; k++)
+		ody_out(octx, w[k]);
 }
 
 static void ody_ds_draw_pio(struct ody_context *octx, struct ody_renderbuffer *orb,
@@ -495,19 +519,17 @@ static void ody_ds_draw_pio(struct ody_context *octx, struct ody_renderbuffer *o
 		ody_out(octx, ODY_ROW_START);
 		for (r = 0; r < h; r++) {
 			const uint32_t *row = words + (size_t)r * w + c;
+			const GLint rem = sw % 16;
 
-			if (sw < 16) {
-				ody_out(octx, ODY_R_ROW);
-				ody_out(octx, 0x0f011080 | (uint32_t)sw << 20);
-				ody_out(octx, ODY_ROW_START);
+			i = 0;
+			if (rem == 15) {
+				ody_ds_pio_words(octx, row, 8);
+				i = 8;
 			}
-			for (i = 0; i < sw; i += 16) {
-				const GLint n = MIN2(16, sw - i);
-
-				ody_out(octx, 0x00014010 | (uint32_t)(n == 16 ? 15 : n) << 10);
-				for (k = 0; k < n; k++)
-					ody_out(octx, row[i + k]);
-			}
+			for (k = 0; k < sw / 16; k++, i += 16)
+				ody_ds_pio_words(octx, row + i, 16);
+			if (rem)
+				ody_ds_pio_words(octx, row + i, sw - i);
 		}
 		ody_prim_end(octx);
 		ody_emit_sync(octx);
