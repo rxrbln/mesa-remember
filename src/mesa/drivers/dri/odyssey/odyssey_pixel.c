@@ -1422,8 +1422,11 @@ static void ody_bitmap(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsi
 	ody_sync_framebuffer(octx, ctx->DrawBuffer, false);
 	ody_cmd_select(octx, octx->draw_bo, octx->read_bo, octx->draw_buffers);
 	ody_validate(ctx);
-	/* libGLcore drops polygon offset fill and two-sided lighting (4.1, T); no stipple */
-	enables = octx->hw.enables & ~((1u << 4) | (1u << 7) | (1u << 11));
+	/*
+	 * libGLcore drops polygon offset fill and two-sided lighting (4.1, T); no
+	 * stipple, no face culling and winding (glBitmap is not a polygon)
+	 */
+	enables = octx->hw.enables & ~((1u << 4) | (1u << 7) | (1u << 8) | (1u << 11) | (1u << 23));
 	z = (float)((double)ody_window_to_norm_eye_z(&octx->xf, ctx->Current.RasterPos[2]) *
 		    ODY_DEPTH_SCALE);
 	ody_window_origin(octx, t, &ox, &oy);
