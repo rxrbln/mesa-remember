@@ -268,6 +268,10 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_OWN_SEL	0x20000
 /* stage blocks at every TexSubImage load (before the vendor's cache rule) */
 #define IMPACT_DEBUG_SUB_STAGES	0x40000
+/* 12/16-bit formats stored 8-bit (before the vendor's deep uploads) */
+#define IMPACT_DEBUG_NO_DEEP	0x80000
+/* TRAM units of a level by the earlier rule (before deepshape) */
+#define IMPACT_DEBUG_OLD_UNITS	0x100000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 

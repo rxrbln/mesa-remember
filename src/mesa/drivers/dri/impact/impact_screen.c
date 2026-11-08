@@ -77,6 +77,8 @@ static const struct debug_control debug_control[] = {
    { "nosubload", IMPACT_DEBUG_NO_SUBLOAD },
    { "ownsel", IMPACT_DEBUG_OWN_SEL },
    { "substages", IMPACT_DEBUG_SUB_STAGES },
+   { "nodeep", IMPACT_DEBUG_NO_DEEP },
+   { "oldunits", IMPACT_DEBUG_OLD_UNITS },
    { NULL,   0 }
 };
 
