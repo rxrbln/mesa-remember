@@ -1499,7 +1499,7 @@ static bool ody_rb_alloc_board(struct gl_context *ctx, struct ody_renderbuffer *
 {
 	struct ody_context *octx = ody_context(ctx);
 
-	/* bound as IRIX binds a pbuffer (memory reference 2c.3); swrast storage unless ODYSSEY_FBO_BOARD=1 */
+	/* bound as IRIX binds a pbuffer (memory reference 2c.3); swrast storage with ODYSSEY_FBO_BOARD=0 */
 	if (!width || !height || !octx->screen->ucode || !octx->fbo_board ||
 	    octx->screen->main_depth == 32)
 		return false;
