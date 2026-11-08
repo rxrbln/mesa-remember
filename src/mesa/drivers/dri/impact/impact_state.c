@@ -650,6 +650,9 @@ emit_atom(struct impact_context *imp, unsigned i)
    const GLbitfield atom = atoms[i].atom, before = imp->dirty;
    const unsigned bit = ffs(atom) - 1, start = cb->used;
    struct impact_atom_cache *c = &imp->atom_cache[bit];
+   struct impact_atom_cache *mc = &imp->atom_cache[ffs(IMPACT_ST_MATRIX) - 1];
+   const GLenum mode = imp->mat_mode;
+   const bool mv_valid = imp->mat_valid[2], mc_ok = mc->ok;
    unsigned n;
 
    atoms[i].emit(imp);
@@ -657,7 +660,13 @@ emit_atom(struct impact_context *imp, unsigned i)
       return;
    n = cb->used - start;
    if (c->ok && c->len == n && (!n || !memcmp(c->words, cb->words + start, 4 * n))) {
+      /* words not sent: no identity modelview on the GE, no reload after
+       * (libGLcore: ShadeModel alone between glxgears' strips [T]) */
       cb->used = start;
+      imp->mat_mode = mode;
+      imp->mat_valid[2] = mv_valid;
+      mc->ok = mc_ok;
+      imp->dirty = before;
       return;
    }
    if (n > c->max) {
