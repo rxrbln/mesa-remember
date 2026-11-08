@@ -175,6 +175,10 @@ struct impact_context {
    enum impact_replace tex_replace;
    bool tex_replace_white;	/* GE lighting off for REPLACE (whitereplace) */
    bool tex_on;			/* texturing enabled in the GE */
+   uint32_t ld_r1a1, ld_r1a2;	/* 0x1a1 / 0x1a2 of the last texture load */
+   uint32_t r181;		/* 0x181 last written (a sub-load's RSSRestore puts it back) */
+   bool ld_valid, r181_valid;
+   const void *tex_chain_fmt, *tex_chain_cls;	/* host format, class of the last load's chain */
    GLbitfield fallback;		/* IMPACT_FALLBACK_* of the last draw */
    /* a GE primitive left open across a Mesa vertex buffer split (as
     * libGLcore streams one Begin/End), its mode or -1, the split part's
@@ -255,6 +259,8 @@ extern int IMPACT_DEBUG;
  * computed matrices only [I: the GE stack depth, opt-in until board-verified]
  */
 #define IMPACT_DEBUG_MAT_OPS	0x8000
+/* TexSubImage reloads the whole level instead of libGLcore's sub-load */
+#define IMPACT_DEBUG_NO_SUBLOAD	0x10000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 

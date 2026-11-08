@@ -193,6 +193,7 @@ struct impact_texobj {
    unsigned unit, npages;	/* units of the block taken */
    unsigned channel;		/* L 0..3, LA pair 0..1, else 0 */
    unsigned nlevels;
+   bool mip;			/* placed for a mipmap filter (0x1a1 0xe00) */
    uint64_t last_use;
    struct impact_tex_level level[MAX_TEXTURE_LEVELS];
 };
@@ -733,11 +734,20 @@ impact_emit_chain(struct impact_context *imp, const uint32_t *chain,
    impact_pp_end(&imp->cmd, IMPACT_PP_CHAIN, start);
 }
 
-/* chain of a texture upload [T: t-base-16, t-host-*] */
+/* chain of a texture upload [T: t-base-16, t-host-*]; libGLcore sends it
+ * again for another texture class or host format with the same words
+ * (texfmt: A after L; subtex: RGB after LA, TexImage and TexSubImage [T])
+ */
 static void
-emit_tex_chain(struct impact_context *imp, const struct impact_host_fmt *f)
+emit_tex_chain(struct impact_context *imp, const struct impact_tex_class *cls,
+               const struct impact_host_fmt *f)
 {
    const struct impact_hq *hq = imp->hq;
+
+   if (imp->tex_chain_fmt != f || imp->tex_chain_cls != cls)
+      imp->cmd.pp[IMPACT_PP_CHAIN].len = 0;
+   imp->tex_chain_fmt = f;
+   imp->tex_chain_cls = cls;
 
    if (f == &host_rgba) {
       const uint32_t c[8] = {
@@ -938,6 +948,13 @@ ilog2(unsigned v)
    return util_logbase2(MAX2(v, 1));
 }
 
+/* 0x181 of a level: log2 height, log2 width twice [T] */
+static uint32_t
+tex_dims(unsigned w, unsigned h)
+{
+   return (ilog2(h) << 12) | (ilog2(w) << 8) | (ilog2(h) << 4) | ilog2(w);
+}
+
 /* Texels per strip of a wide level: 64, 128 on two GEs [T: 128, 256] */
 static unsigned
 strip_texels(const struct impact_context *imp)
@@ -945,62 +962,79 @@ strip_texels(const struct impact_context *imp)
    return imp->cmd.num_ge > 1 ? 128 : 64;
 }
 
-/* One transfer of a level: strip x0..x0+tw-1, all rows.  RGBA: GE lines
- * of up to 64 words over the coalesced rows, except one texel wide images
- * (rows kept) [T]; expand path: one source row per GE line, unused bytes
- * of the last word in 0x159 bits 15:14 [T: t-host-*].  The DMA coalesces
- * whole-width rows of 8-byte multiples into one row [T].  Two GEs share
- * strip rows of 32 words and more: coalesced RGBA lines alternate between
- * them, other rows are halved [T: t-size-*, t-slot-*, t-host-*-128]
+/*
+ * GE lines of an RGBA strip of tw texels by H rows (libGLcore TexImage and
+ * TexSubImage loads, irixemu subtex 1 and 2 GE, t-size-*, t-host-* [T]):
+ * a line pair (both GEs from 32 words a row, G = 2) or a line takes d
+ * rows, d the largest divisor of H with d tw / G <= 64; rows merge only
+ * when the strip is the whole source row; one texel wide images keep their
+ * rows.  Cleanup word 6: d, else H for rows of exactly one line (tw = 64 G),
+ * else 1.  False for odd rows over two GEs: libGLcore splits them unevenly
+ * (63 as 30 + 33 also for two rows, 127 as 64 + 63: not derived).
+ */
+static bool
+rgba_lines(bool two_ge, unsigned tw, unsigned H, bool contig, unsigned *wpl,
+           unsigned *wpl_b, unsigned *lines, unsigned *w6)
+{
+   const unsigned g = two_ge && tw >= 32 ? 2 : 1;
+   unsigned d = 1, k;
+
+   if (contig && tw > 1)
+      for (k = 2; k <= H && k * tw <= 64 * g; k++)
+         if (!(H % k))
+            d = k;
+   if (g == 2 && (tw & 1))
+      return false;
+   *wpl = d * tw / g;
+   *wpl_b = g == 2 ? *wpl : 0;
+   *lines = H / d;
+   *w6 = d > 1 ? d : (contig && tw == 64 * g ? H : 1);
+   return true;
+}
+
+/* One transfer of a strip: source columns x0..x0+tw-1 of a W x H (x D)
+ * host image, to level texels (dx + x0, dy).  RGBA lines by rgba_lines;
+ * expand path: one source row per GE line, unused bytes of the last word in
+ * 0x159 bits 15:14 [T: t-host-*].  The pixel-path stages go with every
+ * strip, the stage cache drops repeats: libGLcore sends them again for a
+ * strip of another width (subtex 96+128 [T]).  The DMA coalesces whole-width
+ * rows of 8-byte multiples into one row [T].  Two GEs share strip rows of
+ * 32 words and more [T: t-size-*, t-slot-*, t-host-*-128, subtex]
  */
 static unsigned tex_pitch(unsigned W, const struct impact_host_fmt *f);
 
 static void
 upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
              const struct impact_host_fmt *f, int sel, unsigned W,
-             unsigned H, unsigned D, unsigned x0, unsigned tw)
+             unsigned H, unsigned D, unsigned x0, unsigned tw, unsigned dx,
+             unsigned dy)
 {
    const unsigned rowbytes = tw * f->cpp;
    const unsigned row_words = DIV_ROUND_UP(rowbytes, 4);
    const bool dma_coalesce = tw == W && !(rowbytes % 8);
-   const bool split = imp->cmd.num_ge > 1 && row_words >= 32;
-   unsigned wpl, lines, gebytes;
+   const bool two_ge = imp->cmd.num_ge > 1;
+   const bool split = two_ge && row_words >= 32;
+   unsigned wpl, wpl_b, lines, gebytes;
    uint32_t r159v;
-   const uint32_t e34[5] = { x0, 0, tw, H, (H << 16) | tw };
+   const uint32_t e34[5] = { dx + x0, dy, tw, H, (H << 16) | tw };
    static const uint32_t e43[6] = { 0, 0, 0, 0, 1, 0 };
    static const uint32_t r156[1][2] = { { 0x156, 0xffffffff } };
 
    if (f == &host_rgba || f == &host_deep_l) {
-      const bool coalesce = tw == W && W > 1;
-      unsigned rows;
+      unsigned w6;
 
-      wpl = W == 1 ? 1 : MIN2(coalesce ? W * H : tw, 64);
-      lines = coalesce ? (W * H) / wpl : H;
-      rows = wpl / MAX2(tw, 1);
-      if (split && coalesce && !(lines & 1)) {
-         lines /= 2;
-         rows *= 2;
-      } else if (split) {
-         /* halved rows of a coalesced level with an odd line count [I] */
-         wpl = tw / 2;
-         lines = H;
-         rows = 1;
-      }
-      /* cleanup word 6: image rows per transfer line [I: fits all traced] */
-      if (x0 == 0 && f == &host_deep_l)
-         emit_deep_path(imp, f, wpl, rows > 1 ? rows : (coalesce ? H : 1),
-                        imp->cmd.num_ge > 1 && !split);
-      else if (x0 == 0)
-         impact_emit_rgba_ub_path(imp, wpl, rows > 1 ? rows : (coalesce ? H : 1),
-                                  imp->cmd.num_ge > 1 && !split);
+      rgba_lines(two_ge, tw, H, tw == W, &wpl, &wpl_b, &lines, &w6);
+      if (f == &host_deep_l)
+         emit_deep_path(imp, f, wpl, w6, two_ge && !split);
+      else
+         impact_emit_rgba_ub_path(imp, wpl, w6, two_ge && !split);
       gebytes = 4 * wpl;
    } else {
       wpl = split ? row_words / 2 : row_words;
+      wpl_b = split ? wpl : 0;
       gebytes = split ? rowbytes / 2 : rowbytes;
       lines = H;
-      if (x0 == 0)
-         emit_expand_path(imp, f, split ? tw / 2 : tw,
-                          imp->cmd.num_ge > 1 && !split);
+      emit_expand_path(imp, f, split ? tw / 2 : tw, two_ge && !split);
    }
    r159v = 0x00c00000 | cls->r159 | ((wpl & 1) << 16);
    if (f != &host_rgba && f != &host_deep_l)
@@ -1013,8 +1047,7 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
    impact_gemem(&imp->cmd, false, imp->hq->pp_rect, e34, 5, NULL, 0);
    impact_gemem(&imp->cmd, false, imp->hq->pp_send, e43, 6, NULL, 0);
    /* 3D: one DMA of the volume, lines per slice, word 5 = depth [T] */
-   impact_emit_xfer(imp, wpl, split ? wpl : 0, lines, D, imp->hq->xfer_tex,
-                    true);
+   impact_emit_xfer(imp, wpl, wpl_b, lines, D, imp->hq->xfer_tex, true);
    if (dma_coalesce)
       impact_emit_dma_rows(imp, sel, 0, H * D, rowbytes);
    else
@@ -1076,19 +1109,24 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    impact_ge_fence(cb);
    impact_reg1(cb, 0x1a1, tex_r1a1(t) | (mip ? 0xe00 : 0), hq->tag_1a1);
    impact_reg1(cb, 0x1a2, r1a2, hq->tag_1a2);
+   imp->ld_r1a1 = tex_r1a1(t) | (mip ? 0xe00 : 0);
+   imp->ld_r1a2 = r1a2;
+   imp->ld_valid = true;
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
    impact_gemem(cb, false, hq->tex_load, e3d, 6, NULL, 0);
    impact_op0(cb, IMP_OP_TEXLOAD_BEGIN);
-   emit_tex_chain(imp, f);
+   emit_tex_chain(imp, t->cls, f);
    impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
 
    tw = MIN2(W, strip_texels(imp));
    for (x = 0; x < W; x += tw)
-      upload_strip(imp, t->cls, f, sel, W, H, 1, x, tw);
+      upload_strip(imp, t->cls, f, sel, W, H, 1, x, tw, 0, 0);
 
    impact_op0(cb, IMP_OP_TEXLOAD_END);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
    impact_reg1(cb, 0x181, 0, hq->tag_181);
+   imp->r181 = 0;
+   imp->r181_valid = true;
 }
 
 /* TexImage3DEXT of the vendor client: 2D setup with the 3D 0x1a2, chain
@@ -1130,11 +1168,14 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    impact_ge_fence(cb);
    impact_reg1(cb, 0x1a1, tex_r1a1(t), hq->tag_1a1);
    impact_reg1(cb, 0x1a2, w.r1a2, hq->tag_1a2);
+   imp->ld_r1a1 = tex_r1a1(t);
+   imp->ld_r1a2 = w.r1a2;
+   imp->ld_valid = true;
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
-   emit_tex_chain(imp, f);
+   emit_tex_chain(imp, t->cls, f);
    impact_gemem(cb, false, hq->tex_load, e3d, 6, NULL, 0);
    impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
-   upload_strip(imp, t->cls, f, sel, W, H, D, 0, W);
+   upload_strip(imp, t->cls, f, sel, W, H, D, 0, W, 0, 0);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
 }
 
@@ -1163,18 +1204,20 @@ tex_pitch(unsigned W, const struct impact_host_fmt *f)
    return ALIGN(W * f->cpp, 4);
 }
 
-/* One slice of an image as rows of the host layout f at tex_pitch */
+/* A W x H rectangle at x0, y0 of an image slice as rows of the host
+ * layout f at tex_pitch(W)
+ */
 static bool
-copy_slice(struct gl_context *ctx, struct gl_texture_image *img,
-           unsigned slice, const struct impact_host_fmt *f, GLubyte *dst)
+copy_rect(struct gl_context *ctx, struct gl_texture_image *img,
+          unsigned slice, unsigned x0, unsigned y0, unsigned W, unsigned H,
+          const struct impact_host_fmt *f, GLubyte *dst)
 {
-   const unsigned W = img->Width, H = img->Height;
    const struct impact_host_fmt *src = host_fmt(img->TexFormat);
    GLubyte *map;
    GLint stride;
    unsigned x, y;
 
-   ctx->Driver.MapTextureImage(ctx, img, slice, 0, 0, W, H, GL_MAP_READ_BIT,
+   ctx->Driver.MapTextureImage(ctx, img, slice, x0, y0, W, H, GL_MAP_READ_BIT,
                                &map, &stride);
    if (!map)
       return false;
@@ -1200,6 +1243,14 @@ copy_slice(struct gl_context *ctx, struct gl_texture_image *img,
    }
    ctx->Driver.UnmapTextureImage(ctx, img, slice);
    return true;
+}
+
+/* One slice of an image as rows of the host layout f at tex_pitch */
+static bool
+copy_slice(struct gl_context *ctx, struct gl_texture_image *img,
+           unsigned slice, const struct impact_host_fmt *f, GLubyte *dst)
+{
+   return copy_rect(ctx, img, slice, 0, 0, img->Width, img->Height, f, dst);
 }
 
 static bool
@@ -1522,6 +1573,8 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
       impact_reglist(cb, r184, 3);
       impact_opv(cb, IMP_OP_TEX_SLOT, 4, slot);
       impact_reglist(cb, dims, 3);
+      imp->r181 = w.r181;
+      imp->r181_valid = true;
    }
 }
 
@@ -1599,6 +1652,8 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
       }
    }
    t->base.dirty = false;
+   t->mip = tobj->Target != GL_TEXTURE_3D &&
+            is_mipmap_filter(samp->Attrib.MinFilter);
    /* the upload left texturing off in the GE */
    imp->tex_on = false;
    impact_state_clobber(imp, IMPACT_ST_TEXTURE);
@@ -1665,8 +1720,7 @@ impact_emit_texture_state(struct impact_context *imp)
          { 0x190, 0, hq->tag_190 }
       };
       const uint32_t dims[3][3] = {
-         { 0x181, (ilog2(h[0]) << 12) | (ilog2(w[0]) << 8) |
-                  (ilog2(h[0]) << 4) | ilog2(w[0]), hq->tag_181 },
+         { 0x181, tex_dims(w[0], h[0]), hq->tag_181 },
          { 0x183, MAX2(nlevels - 1, 1), hq->tag_183 },
          /* width at bit 13 [T: t-size-*, t-host-1x16 0x2010, t3 4x8 0x8008] */
          { 0x18c, (w[0] << 13) | h[0], hq->tag_18c },
@@ -1699,6 +1753,8 @@ impact_emit_texture_state(struct impact_context *imp)
          }
       }
       impact_reglist(cb, dims, 3);
+      imp->r181 = dims[0][1];
+      imp->r181_valid = true;
    }
 }
 
@@ -1764,6 +1820,125 @@ impactTexImage(struct gl_context *ctx, GLuint dims,
    mark_dirty(ctx, texImage->TexObject);
 }
 
+/*
+ * Strips of a sub-load from level texel x: up to strip_texels() each, the
+ * first one shorter by x % 16 (subtex on the Octane SI+T and MXI: 28+100
+ * -> 52+48, 60+196 -> 116+80, 8+88 -> 56+32 [T]; libGLcore of IP30 with a
+ * class-0 board model cuts at x % 32 instead)
+ */
+static unsigned
+sub_strip(const struct impact_context *imp, unsigned x, unsigned left)
+{
+   return MIN2(left, strip_texels(imp) - x % 16);
+}
+
+/*
+ * libGLcore's TexSubImage2D of a placed level (irixemu subtex, both GE
+ * counts [T]): the call loads at once: GE fence, 0x1a1 / 0x1a2 when they
+ * differ from the last load's, RSSSave, the level's 0xe3d words,
+ * TexLoadBegin, chain, 0x31e, the strips with the sub-rectangle in 0xe34,
+ * TexLoadEnd, RSSRestore putting 0x181 back; no TexDisable/0x111 bracket,
+ * the draw state stays.  A rectangle libGLcore takes: (x + w) % 32 == 0 or
+ * x + w == W, and w >= 32 or w == W (its check at 0x0d9793bc, else
+ * INVALID_VALUE [T dis]).  Other rectangles, formats without a traced
+ * sub-load (ALPHA, 12/16-bit L, expand rows split over two GEs) and 3D
+ * reload the level, as on boards other than HQ4 (Indigo2: other libGLcore,
+ * not traced).
+ */
+static bool
+sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
+         unsigned y, unsigned w, unsigned h)
+{
+   struct impact_context *imp = IMPACT_CONTEXT(ctx);
+   struct gl_texture_object *tobj = img->TexObject;
+   struct impact_texobj *t = (struct impact_texobj *) tobj;
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_hq *hq = imp->hq;
+   const unsigned W = img->Width, H = img->Height;
+   const unsigned l = img->Level - tobj->Attrib.BaseLevel;
+   const struct impact_host_fmt *f;
+   static const uint32_t e31e[1] = { 0x152 };
+   static const uint32_t save_rss[5] = { 0xffffffff, 0x01400000, 0, 0, 3 };
+   uint32_t r1a1, r1a2;
+   struct impact_bo *bo;
+   unsigned o, tw, lead;
+   int sel;
+
+   if ((IMPACT_DEBUG & IMPACT_DEBUG_NO_SUBLOAD) || imp->screen->chip != IMPACT_CHIP_HQ4 ||
+       tobj->Target != GL_TEXTURE_2D ||
+       !t->resident || t->base.dirty || img->Level < tobj->Attrib.BaseLevel ||
+       l >= t->nlevels || img->Border || !imp->r181_valid ||
+       !util_is_power_of_two_nonzero(W) || !util_is_power_of_two_nonzero(H))
+      return false;
+   if (((x + w) % 32 && x + w != W) || (w < 32 && w != W))
+      return false;
+   f = upload_fmt(t, img);
+   if (t->cls->alpha || f != host_fmt(img->TexFormat) || f == &host_deep_l ||
+       img->_BaseFormat == GL_ALPHA || img->_BaseFormat == GL_INTENSITY)
+      return false;
+   for (o = 0; o < w; o += tw) {
+      unsigned a, b, c, d;
+
+      tw = sub_strip(imp, x + o, w - o);
+      if (f == &host_rgba ? !rgba_lines(cb->num_ge > 1, tw, h, tw == w, &a, &b, &c, &d) :
+          cb->num_ge > 1 && DIV_ROUND_UP(tw * f->cpp, 4) >= 32)
+         return false;
+   }
+
+   bo = impact_staging_get(imp, (uint64_t) tex_pitch(w, f) * h);
+   if (!bo)
+      return false;
+   if (!copy_rect(ctx, img, 0, x, y, w, h, f, bo->map)) {
+      impact_staging_put(imp, bo);
+      return false;
+   }
+   sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_READ);
+   if (sel < 0) {
+      impact_staging_put(imp, bo);
+      return false;
+   }
+
+   r1a1 = tex_r1a1(t) | (t->mip ? 0xe00 : 0);
+   r1a2 = (ilog2(H) << 8) | (ilog2(W) << 4) | l;
+   lead = x % strip_texels(imp) ? sub_strip(imp, x, w) : 0;
+   impact_prim_close(imp);
+   impact_ge_fence(cb);
+   if (!imp->ld_valid || imp->ld_r1a1 != r1a1 || imp->ld_r1a2 != r1a2) {
+      impact_reg1(cb, 0x1a1, r1a1, hq->tag_1a1);
+      impact_reg1(cb, 0x1a2, r1a2, hq->tag_1a2);
+      imp->ld_r1a1 = r1a1;
+      imp->ld_r1a2 = r1a2;
+      imp->ld_valid = true;
+   }
+   impact_pp_stages_reset(cb);
+   impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
+   {
+      const uint32_t e3d[6] = {
+         W, 0, l, t->level[l].slot, t->level[l].w4, t->level[l].w5
+      };
+
+      impact_gemem(cb, false, hq->tex_load, e3d, 6, NULL, 0);
+   }
+   impact_op0(cb, IMP_OP_TEXLOAD_BEGIN);
+   emit_tex_chain(imp, t->cls, f);
+   impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
+   for (o = 0; o < w; o += tw) {
+      /* the full strips after a leading one off the strip grid start with
+       * the stages again, equal or not (subtex 1 GE 40+216: 56 S, 64 S, 64,
+       * 32 S; 96+160: 64 S, 64 S, 32 S [T])
+       */
+      if (o && o == lead)
+         impact_pp_stages_reset(cb);
+      tw = sub_strip(imp, x + o, w - o);
+      upload_strip(imp, t->cls, f, sel, w, h, 1, o, tw, x, y);
+   }
+   impact_op0(cb, IMP_OP_TEXLOAD_END);
+   impact_op0(cb, IMP_OP_RSS_RESTORE);
+   impact_reg1(cb, 0x181, imp->r181, hq->tag_181);
+   impact_staging_put(imp, bo);
+   return true;
+}
+
 static void
 impactTexSubImage(struct gl_context *ctx, GLuint dims,
                   struct gl_texture_image *texImage,
@@ -1774,7 +1949,10 @@ impactTexSubImage(struct gl_context *ctx, GLuint dims,
 {
    _mesa_store_texsubimage(ctx, dims, texImage, xoffset, yoffset, zoffset,
                            width, height, depth, format, type, pixels, packing);
-   mark_dirty(ctx, texImage->TexObject);
+   if (!width || !height || !depth)
+      return;
+   if (dims != 2 || !sub_load(ctx, texImage, xoffset, yoffset, width, height))
+      mark_dirty(ctx, texImage->TexObject);
 }
 
 static void

@@ -74,6 +74,7 @@ static const struct debug_control debug_control[] = {
    { "tramown", IMPACT_DEBUG_TRAM_OWN },
    { "nosubmit", IMPACT_DEBUG_NO_SUBMIT },
    { "matops", IMPACT_DEBUG_MAT_OPS },
+   { "nosubload", IMPACT_DEBUG_NO_SUBLOAD },
    { NULL,   0 }
 };
 
