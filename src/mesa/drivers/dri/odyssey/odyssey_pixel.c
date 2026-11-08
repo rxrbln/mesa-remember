@@ -1047,6 +1047,16 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	if (ctx->NewState)
 		_mesa_update_state(ctx);
 	ody_update_fallbacks(ctx);
+	/* depth and stencil of DEPTH_STENCIL one after the other, as swrast */
+	if (type != GL_COLOR) {
+		if (type != GL_STENCIL &&
+		    !ody_copy_pixels_ds(ctx, srcx, srcy, w, h, dstx, dsty, GL_DEPTH))
+			_swrast_CopyPixels(ctx, srcx, srcy, w, h, dstx, dsty, GL_DEPTH);
+		if (type != GL_DEPTH && !ody_copy_pixels_ds(ctx, srcx, srcy, w, h, dstx, dsty,
+							    GL_STENCIL))
+			_swrast_CopyPixels(ctx, srcx, srcy, w, h, dstx, dsty, GL_STENCIL);
+		return;
+	}
 	t = octx->target;
 	r = rfb && _mesa_is_winsys_fbo(rfb) && rfb->_ColorReadBuffer ?
 	    ody_renderbuffer(rfb->_ColorReadBuffer) : NULL;

@@ -532,6 +532,8 @@ float ody_eyez24_window_z(const struct ody_xform *xf, uint32_t w);
 bool ody_draw_pixels_ds(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h,
 			GLenum format, GLenum type, const struct gl_pixelstore_attrib *unpack,
 			const GLvoid *pixels);
+bool ody_copy_pixels_ds(struct gl_context *ctx, GLint srcx, GLint srcy, GLsizei w, GLsizei h,
+			GLint dstx, GLint dsty, GLenum type);
 struct gl_renderbuffer *ody_new_renderbuffer(struct gl_context *ctx, GLuint name);
 void ody_render_texture(struct gl_context *ctx, struct gl_framebuffer *fb,
 			struct gl_renderbuffer_attachment *att);

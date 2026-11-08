@@ -26,6 +26,7 @@
 #include "main/macros.h"
 #include "main/pack.h"
 #include "main/pbo.h"
+#include "main/pixeltransfer.h"
 #include "main/renderbuffer.h"
 #include "swrast/swrast.h"
 #include "drm-uapi/odyssey_drm.h"
@@ -418,6 +419,42 @@ struct ody_renderbuffer *ody_create_ds_renderbuffer(enum ody_rb_kind kind)
 	return orb;
 }
 
+/* the board depth or stencil buffer of a window framebuffer, NULL: none */
+static struct ody_renderbuffer *ody_fb_ds(const struct ody_context *octx,
+					  struct gl_framebuffer *fb, gl_buffer_index i)
+{
+	struct gl_renderbuffer *rb = fb ? fb->Attachment[i].Renderbuffer : NULL;
+
+	return rb && rb->ClassID == ODY_RB_CLASS && ody_rb_ds_board(octx, ody_renderbuffer(rb)) ?
+	       ody_renderbuffer(rb) : NULL;
+}
+
+/*
+ * The values of a w x h rectangle at x, y as EyeZ24 / index << 16 words
+ * through the pixel path: depth through the depth test, stencil with only
+ * its write mask.  false: the board refused the transfer.
+ */
+static bool ody_ds_draw_values(struct ody_context *octx, struct ody_renderbuffer *orb,
+			       struct ody_bo *words, GLint x, GLint y, GLsizei w, GLsizei h)
+{
+	uint32_t enables, masks;
+
+	ody_sync_framebuffer(octx, octx->ctx.DrawBuffer, false);
+	ody_validate(&octx->ctx);
+	if (orb->kind == ODY_RB_DEPTH) {
+		enables = ody_pixel_enables(octx->hw.enables);
+		masks = octx->hw.masks & (1u << 24);
+	} else {
+		enables = ody_pixel_enables(0x02002200);
+		masks = octx->hw.masks & (0xffu << 12);
+	}
+	ody_ds_draw_state(octx, orb, enables, masks);
+	if (ody_ds_draw_words(octx, orb, words, w * 4, x, y, w, h))
+		return false;
+	ody_ds_invalidate(orb);
+	return true;
+}
+
 /*
  * DrawPixels DEPTH_COMPONENT (with colour writes off: the colour of these
  * fragments is a board question) and STENCIL_INDEX into a window: unpacked
@@ -433,18 +470,13 @@ bool ody_draw_pixels_ds(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLs
 	struct gl_pixelstore_attrib clip = *unpack;
 	struct ody_renderbuffer *orb;
 	struct ody_bo *words;
-	uint32_t enables, masks;
 	GLint row, i;
 	bool ok = true;
 
 	if (format != GL_DEPTH_COMPONENT && format != GL_STENCIL_INDEX)
 		return false;
-	orb = fb->Attachment[format == GL_DEPTH_COMPONENT ? BUFFER_DEPTH : BUFFER_STENCIL].Renderbuffer ?
-	      ody_renderbuffer(fb->Attachment[format == GL_DEPTH_COMPONENT ? BUFFER_DEPTH
-									    : BUFFER_STENCIL].Renderbuffer) :
-	      NULL;
-	if (!orb || orb->base.Base.ClassID != ODY_RB_CLASS || !ody_rb_ds_board(octx, orb) ||
-	    octx->fallback || ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
+	orb = ody_fb_ds(octx, fb, format == GL_DEPTH_COMPONENT ? BUFFER_DEPTH : BUFFER_STENCIL);
+	if (!orb || octx->fallback || ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
 	    !ctx->Current.RasterPosValid ||
 	    (format == GL_DEPTH_COMPONENT && (ctx->Color.ColorMask || ctx->Texture._EnabledCoordUnits ||
 					      ctx->Fog.Enabled)))
@@ -483,26 +515,78 @@ bool ody_draw_pixels_ds(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLs
 		}
 	}
 	_mesa_unmap_pbo_source(ctx, &clip);
-	if (!ok) {
-		ody_bo_reference(&words, NULL);
-		return false;
-	}
-	ody_sync_framebuffer(octx, fb, false);
-	ody_validate(ctx);
-	if (format == GL_DEPTH_COMPONENT) {
-		/* fragments through the depth test, depth written */
-		enables = ody_pixel_enables(octx->hw.enables);
-		masks = octx->hw.masks & (1u << 24);
-	} else {
-		enables = ody_pixel_enables(0x02002200);
-		masks = octx->hw.masks & (0xffu << 12);
-	}
-	ody_ds_draw_state(octx, orb, enables, masks);
-	if (ody_ds_draw_words(octx, orb, words, w * 4, x, y, w, h)) {
-		ody_bo_reference(&words, NULL);
-		return false;
-	}
+	ok = ok && ody_ds_draw_values(octx, orb, words, x, y, w, h);
 	ody_bo_reference(&words, NULL);
-	ody_ds_invalidate(orb);
-	return true;
+	return ok;
+}
+
+/*
+ * CopyPixels DEPTH / STENCIL between windows: the source through the host
+ * copy (the vendor reads it with MMxfr), the values drawn as EyeZ24 / index
+ * words like DrawPixels (p-copy-depth, p-copy-stencil, T).  Depth with
+ * colour writes stays with swrast as for DrawPixels.  false: not handled.
+ */
+bool ody_copy_pixels_ds(struct gl_context *ctx, GLint srcx, GLint srcy, GLsizei w, GLsizei h,
+			GLint dstx, GLint dsty, GLenum type)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct gl_framebuffer *dfb = ctx->DrawBuffer;
+	const bool depth = type == GL_DEPTH;
+	const gl_buffer_index bi = depth ? BUFFER_DEPTH : BUFFER_STENCIL;
+	struct ody_renderbuffer *r = ody_fb_ds(octx, ctx->ReadBuffer, bi);
+	struct ody_renderbuffer *t = ody_fb_ds(octx, dfb, bi);
+	struct ody_bo *words;
+	GLubyte *map, *vals;
+	GLint stride, row, i, k;
+	bool ok;
+
+	if (!r || !t || octx->fallback || ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
+	    !ctx->Current.RasterPosValid ||
+	    (depth && (ctx->Color.ColorMask || ctx->Texture._EnabledCoordUnits || ctx->Fog.Enabled)))
+		return false;
+	/* the source inside the read buffer, the destination inside the draw bounds */
+	k = MAX2(MAX2(-srcx, dfb->_Xmin - dstx), 0);
+	srcx += k;
+	dstx += k;
+	w -= k;
+	k = MAX2(MAX2(-srcy, dfb->_Ymin - dsty), 0);
+	srcy += k;
+	dsty += k;
+	h -= k;
+	w = MIN2(MIN2(w, (GLint)r->base.Base.Width - srcx), dfb->_Xmax - dstx);
+	h = MIN2(MIN2(h, (GLint)r->base.Base.Height - srcy), dfb->_Ymax - dsty);
+	if (w <= 0 || h <= 0)
+		return true;
+	words = ody_bo_create_system(octx->screen->fd, (uint64_t)w * h * 4);
+	vals = malloc((size_t)w * sizeof(float));
+	ok = words && vals && ody_bo_map(words);
+	if (ok) {
+		ody_xform_update(ctx, &octx->xf);
+		ody_ds_map(ctx, r, srcx, srcy, w, h, GL_MAP_READ_BIT, &map, &stride);
+		ok = map != NULL;
+		for (row = 0; ok && row < h; row++) {
+			const GLubyte *src = map + (size_t)row * stride;
+			uint32_t *out = (uint32_t *)((GLubyte *)words->map + (size_t)row * w * 4);
+
+			if (depth) {
+				float *z = (float *)vals;
+
+				_mesa_unpack_float_z_row(r->base.Base.Format, w, src, z);
+				if (ctx->Pixel.DepthScale != 1.0f || ctx->Pixel.DepthBias != 0.0f)
+					_mesa_scale_and_bias_depth(ctx, w, z);
+				for (i = 0; i < w; i++)
+					out[i] = ody_eyez24_word(&octx->xf, z[i]);
+			} else {
+				_mesa_unpack_ubyte_stencil_row(r->base.Base.Format, w, src, vals);
+				_mesa_apply_stencil_transfer_ops(ctx, w, vals);
+				for (i = 0; i < w; i++)
+					out[i] = (uint32_t)vals[i] << 16;
+			}
+		}
+		ody_ds_unmap(ctx, r);
+	}
+	free(vals);
+	ok = ok && ody_ds_draw_values(octx, t, words, dstx, dsty, w, h);
+	ody_bo_reference(&words, NULL);
+	return ok;
 }
