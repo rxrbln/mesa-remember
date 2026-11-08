@@ -311,6 +311,17 @@ impact_ge_fence(struct impact_cmdbuf *cb)
    impact_opv(cb, IMP_OP_GE_FENCE, 3, v);
 }
 
+/* libGLcore's state query 0xa20c {selector, 1, 1} (__Mgr_ReturnMode): the
+ * kernel waits for the GE's answer as for the fence [T]
+ */
+static inline void
+impact_ge_query(struct impact_cmdbuf *cb, uint32_t sel)
+{
+   const uint32_t v[3] = { sel, 1, 1 };
+
+   impact_opv(cb, IMP_OP_GE_FENCE, 3, v);
+}
+
 /* unit-addressed single word command (DMA units) */
 static inline void
 impact_unit1(struct impact_cmdbuf *cb, uint32_t hdr, uint32_t a)

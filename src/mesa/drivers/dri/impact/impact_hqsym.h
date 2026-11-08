@@ -50,6 +50,8 @@
    X(read_sel, 28, 0)	/* 0xb8a / 0xc16 */ \
    /* ERAM 0xcd targets */ \
    X(pix_mode, 243, 0)	/* 0x292 / 0x31e __glMgrSendPixels, DoReadPixels */ \
+   X(q_enables_a, 86, 0)	/* 0x1fc / 0x288 0xa20c "enables A": glFinish, ReadPixels */ \
+   X(q_read_clip, 261, 0)	/* 0x293 / 0x31f 0xa20c ReadPixels clip box */ \
    X(pp_i2f, 184, 0)	/* 0xd05 / 0xd91 I2F */ \
    X(pp_i2f2, 185, 0)	/* 0xd0b / 0xd97 I2F after the LUT */ \
    X(pp_scale_bias, 109, 0)	/* 0xc68 / 0xcf4 */ \

@@ -94,12 +94,22 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
    static const uint32_t desc[3] = { 0x00c00080, 0x00c00023, 0x00c00010 };
    static const unsigned cpp[3] = { 4, 4, 1 };
    static const uint32_t e31e[1] = { 0x18d };
-   int cx, sel;
+   int cx, sel = 0;
 
    impact_validate_state(imp);
    emit_read_buffer(cb, hq, buffer);
    impact_state_clobber(imp, IMPACT_ST_BUFFERS);
 
+   /*
+    * __glMgrDoReadPixels [T: blend-rb, p-read-*]: the finish query 0xa20c
+    * {enables A, 1, 1} before the RSS save (the kernel waits for the GE's
+    * answer), the save and pixel mode once, per chunk the clip box and finish
+    * queries before its set-up, the restore after the last chunk
+    */
+   impact_op0(cb, IMP_OP_READ_BEGIN);
+   impact_ge_query(cb, hq->q_enables_a);
+   impact_opv(cb, IMP_OP_RSS_SAVE, 5, save[plane]);
+   impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
    for (cx = 0; cx < w; cx += IMPACT_READ_CHUNK) {
       const int cw = MIN2(w - cx, IMPACT_READ_CHUNK);
       /* (rows << 16) | pixels: p-read-size-16x8 0x00080010 [T] */
@@ -121,11 +131,10 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
 
       sel = impact_dma_bo(imp, dst, IMPACT_SUBMIT_BO_WRITE);
       if (sel < 0)
-         return false;
+         break;
 
-      impact_op0(cb, IMP_OP_READ_BEGIN);
-      impact_opv(cb, IMP_OP_RSS_SAVE, 5, save[plane]);
-      impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
+      impact_ge_query(cb, hq->q_read_clip);
+      impact_ge_query(cb, hq->q_enables_a);
       impact_reglist(cb, r153, 1);
       impact_reglist_b(cb, r158, 2);
       impact_reglist(cb, rect, 2);
@@ -151,9 +160,11 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
       impact_unit1(cb, IMP_RD_07, 0);
       impact_unit1(cb, IMP_HQ_0C, 0xe00);
       impact_op0(cb, IMP_OP_READ_DA);
-      impact_op0(cb, IMP_OP_RSS_RESTORE);
-      impact_op0(cb, IMP_OP_READ_END);
    }
+   impact_op0(cb, IMP_OP_RSS_RESTORE);
+   impact_op0(cb, IMP_OP_READ_END);
+   if (sel < 0)
+      return false;
    /* the read reprograms the GE pixel path: the next transfer sends its stages
     * again (libGLcore sends them per transfer; a texture upload after a read
     * with the stages left out hung the GE on the Octane MXI)
