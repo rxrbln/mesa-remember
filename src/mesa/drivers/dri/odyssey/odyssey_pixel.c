@@ -1396,7 +1396,7 @@ static void ody_bitmap(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsi
 	ody_window_origin(octx, t, &ox, &oy);
 	/* from here x and H in screen coordinates: the rectangle top is oy + H - row */
 	x += ox;
-	H = oy + (GLint)ctx->DrawBuffer->Height;
+	H = oy + ody_target_height(octx, ctx->DrawBuffer);
 	ody_bitmap_begin(octx, enables);
 	for (r = 0; r <= h; r++) {
 		const GLubyte *row = bits + (size_t)r * w;
@@ -1569,6 +1569,8 @@ static void ody_rtt_readback(struct gl_context *ctx, struct ody_renderbuffer *or
 
 	if (!orb->board_dirty || !img)
 		return;
+	/* the image map below must not read the level back again (ody_rtt_flush_image) */
+	orb->board_dirty = false;
 	if (ody_tex_copy_from_rb(ctx, img, rb)) {
 		orb->board_dirty = false;
 		return;
@@ -1626,6 +1628,34 @@ static void ody_rb_to_soft(struct gl_context *ctx, struct ody_renderbuffer *orb)
 	orb->soft = true;
 }
 
+/*
+ * A level read on the host (GetTexImage, sampling setup) while it is still
+ * the colour of a bound FBO: the board copy first.  Unbound FBOs read
+ * theirs back at FinishRenderTexture.
+ */
+void ody_rtt_flush_image(struct gl_context *ctx, struct gl_texture_image *img)
+{
+	struct gl_framebuffer *fbs[2] = { ctx->DrawBuffer, ctx->ReadBuffer };
+	unsigned f, i;
+
+	for (f = 0; f < 2; f++) {
+		if (!fbs[f] || !_mesa_is_user_fbo(fbs[f]) || (f && fbs[1] == fbs[0]))
+			continue;
+		for (i = 0; i < BUFFER_COUNT; i++) {
+			struct gl_renderbuffer *rb = fbs[f]->Attachment[i].Renderbuffer;
+			struct ody_renderbuffer *orb;
+
+			if (!rb || rb->ClassID != ODY_RB_CLASS)
+				continue;
+			orb = ody_renderbuffer(rb);
+			if (orb->rtt_image == img && orb->bo) {
+				ody_prim_end(ody_context(ctx));
+				ody_rtt_readback(ctx, orb);
+			}
+		}
+	}
+}
+
 /* glFramebufferTexture: RGB/RGBA 2D levels render into a pbuffer layout object */
 void ody_render_texture(struct gl_context *ctx, struct gl_framebuffer *fb,
 			struct gl_renderbuffer_attachment *att)
@@ -1644,7 +1674,10 @@ void ody_render_texture(struct gl_context *ctx, struct gl_framebuffer *fb,
 	if (img && fmt != MESA_FORMAT_NONE && img->TexFormat == ODY_FORMAT_RGBA &&
 	    att->Texture->Target == GL_TEXTURE_2D && !att->Zoffset && img->Border == 0 &&
 	    ody_rb_alloc_board(ctx, orb, img->Width, img->Height)) {
-		/* swrast's wrapper Delete from an earlier software attachment */
+		/* swrast's wrapper from an earlier software attachment: its Delete, and its
+		 * Buffer is the texture image's storage, not ours to free */
+		if (rb->Delete != ody_delete_renderbuffer)
+			orb->base.Buffer = NULL;
 		rb->Delete = ody_delete_renderbuffer;
 		/* the board copy is not the image: valid after a full clear (ody_clear) */
 		orb->board_valid = false;

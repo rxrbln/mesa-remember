@@ -468,6 +468,18 @@ void ody_tex_use_bos(struct ody_context *octx);
 struct ody_bo *ody_board_alloc(struct ody_context *octx, uint32_t type, uint32_t w, uint32_t h,
 			       uint32_t cpp, uint64_t size);
 void ody_tex_image_changed(struct gl_context *ctx, struct gl_texture_image *img);
+void ody_rtt_flush_image(struct gl_context *ctx, struct gl_texture_image *img);
+
+/*
+ * Rows of the board target from the top: an FBO colour object is its own
+ * height, the framebuffer only the smallest of its attachments
+ */
+static inline int ody_target_height(const struct ody_context *octx,
+				    const struct gl_framebuffer *fb)
+{
+	return octx->target && octx->target->fbo ? (int)octx->target->base.Base.Height :
+						    (int)fb->Height;
+}
 bool ody_tex_copy_from_rb(struct gl_context *ctx, struct gl_texture_image *img,
 			  struct gl_renderbuffer *rb);
 bool ody_rgba4_read(struct ody_context *octx, struct ody_renderbuffer *orb, unsigned y0,

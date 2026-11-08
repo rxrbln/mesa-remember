@@ -1154,6 +1154,7 @@ static void ody_tex_refresh(struct gl_context *ctx, struct gl_texture_image *img
 {
 	struct ody_tex_obj *t = ody_tex_obj(img->TexObject);
 
+	ody_rtt_flush_image(ctx, img);
 	if (img->Level >= 32 || !(t->stale & (1u << img->Level)))
 		return;
 	t->stale &= ~(1u << img->Level);

@@ -236,7 +236,7 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		n->buffer[2] = ody_buffer_mode(octx, rt);
 		n->buffer[3] = ody_rb_window(rt) ? rt->bo->board_base : 0;
 	}
-	n->height = fb ? fb->Height : 0;
+	n->height = fb ? ody_target_height(octx, fb) : 0;
 
 	/* enables */
 	if (ctx->Point.SmoothFlag)
@@ -343,7 +343,7 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		 * viewport, clears and pixel rectangles not (3D 9 0x1081d, T)
 		 */
 		const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
-		const int H = (int)fb->Height;
+		const int H = ody_target_height(octx, fb);
 		int x0 = fb->_Xmin, x1 = fb->_Xmax - 1;
 		int y0 = H - fb->_Ymax, y1 = H - 1 - fb->_Ymin;
 

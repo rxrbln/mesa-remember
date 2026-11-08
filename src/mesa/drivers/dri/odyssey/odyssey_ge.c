@@ -146,7 +146,8 @@ static void ody_update_nf(struct ody_xform *xf, const GLfloat *P)
 void ody_xform_update(struct gl_context *ctx, struct ody_xform *xf)
 {
 	const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
-	const float height = ctx->DrawBuffer ? (float)ctx->DrawBuffer->Height : 0.0f;
+	const float height = ctx->DrawBuffer ?
+			     (float)ody_target_height(ody_context(ctx), ctx->DrawBuffer) : 0.0f;
 	const float half = 0.5f;
 	const float dmax = half * (float)ODY_DEPTH_MAX;
 	const double dn = vp->Near, df = vp->Far;

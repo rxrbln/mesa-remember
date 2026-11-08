@@ -558,11 +558,12 @@ static void ody_clear_pass(struct gl_context *ctx, uint32_t masks)
 	ody_outf(octx, CLAMP(c[1], 0.0f, 1.0f));
 	ody_outf(octx, CLAMP(c[2], 0.0f, 1.0f));
 	ody_outf(octx, CLAMP(c[3], 0.0f, 1.0f));
+	/* the framebuffer's rows are the bottom ones of a taller FBO colour object */
 	ody_outf(octx, (float)ox);
-	ody_outf(octx, (float)oy);
+	ody_outf(octx, (float)(oy + ody_target_height(octx, fb) - (int)fb->Height));
 	ody_outf(octx, z);
 	ody_outf(octx, (float)(ox + (int)fb->Width));
-	ody_outf(octx, (float)(oy + (int)fb->Height));
+	ody_outf(octx, (float)(oy + ody_target_height(octx, fb)));
 	ody_outf(octx, z);
 	ody_prim_end(octx);
 	ody_emit_sync(octx);
