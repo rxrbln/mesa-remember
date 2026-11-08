@@ -441,7 +441,10 @@ void ody_rb_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 		pixel_path = true;
 	}
 	ody_window_origin(octx, orb, &ox, &oy);
-	ody_cmd_finish(octx);
+	if (pixel_path)
+		ody_cmd_finish_hold(octx);
+	else
+		ody_cmd_finish(octx);
 	if (ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, ODYSSEY_FMT_RGBA8888, orb->bo->handle,
 		     orb->stage, 0, ody_rb_host_pitch(orb), ox, oy, rb->Width, rb->Height, flags,
 		     NULL) && !octx->warned_upload) {
@@ -1003,7 +1006,7 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	fragment = ody_pixel_fragment_ops(octx);
 	rz = ody_pixel_rect_z(ctx);
 	ody_window_origin(octx, t, &ox, &oy);
-	ody_cmd_finish(octx);
+	ody_cmd_finish_hold(octx);
 	/*
 	 * the eye by the kernel's XFER_FLAG_RIGHT select; two-eye buffers are
 	 * one DMA with select 3 / c in libGLcore, here one per eye; a

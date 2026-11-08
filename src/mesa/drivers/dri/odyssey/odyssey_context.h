@@ -45,6 +45,7 @@ struct ody_screen {
 	int fd;
 	uint64_t board, board_mem, tex_mem, max_submit_dw;
 	uint64_t fc_cpu;		/* ODYSSEY_PARAM_FC_CPU, ~0: none */
+	uint64_t submit_flags;		/* ODYSSEY_PARAM_SUBMIT_FLAGS */
 	uint32_t main_depth;		/* DRM_ODYSSEY_SCREEN depth: 32, 16, 8, 0 unknown */
 	/* ConfigFb extras: E3, E4 hold 24-bit accumulation (texture reference 5) */
 	uint32_t extra_code, extra_base[ODYSSEY_SCREEN_EXTRAS], extra_pitch16[ODYSSEY_SCREEN_EXTRAS];
@@ -256,6 +257,7 @@ struct ody_context {
 	unsigned bo_refs_size;
 	unsigned max_dw;
 	bool first_submit;
+	bool hold_next;			/* the next batch ends inside a pixel transfer */
 	uint64_t last_fence;
 	/* asynchronous submission: batches queued to a submit thread (odyssey_cmd.c) */
 	bool async;
@@ -402,6 +404,7 @@ bool ody_cmd_fits(struct ody_context *octx, unsigned n);
 void ody_cmd_flush(struct ody_context *octx);
 void ody_cmd_drain(struct ody_context *octx);
 void ody_cmd_finish(struct ody_context *octx);
+void ody_cmd_finish_hold(struct ody_context *octx);
 void ody_cmd_use_bo(struct ody_context *octx, struct ody_bo *bo);
 void ody_cmd_select(struct ody_context *octx, uint32_t draw, uint32_t read, uint32_t buffers);
 void ody_emit_sync(struct ody_context *octx);

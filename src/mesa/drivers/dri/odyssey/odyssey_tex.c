@@ -713,12 +713,13 @@ static bool ody_tex_dma(struct ody_context *octx, struct ody_tex_obj *t, int sto
 	 */
 	ody_cmd_use_bo(octx, t->bo);
 	ody_tex_pio_state(octx, storage, t->bo->board_base + off, cols, w, h, NULL);
-	ody_cmd_finish(octx);
+	ody_cmd_finish_hold(octx);
 	ok = !ody_xfer_tex(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, ODYSSEY_FMT_RGBA8888,
 			   t->bo->handle, stage, 0, w * 4, 0, 0, w, h, ODYSSEY_XFER_FLAG_WAIT,
 			   ody_storages[storage].dma, off, cols, NULL);
 	ody_bo_reference(&stage, NULL);
 	ody_tex_pio_end(octx);
+	ody_cmd_flush(octx);
 	return ok;
 }
 

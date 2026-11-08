@@ -251,7 +251,7 @@ static int ody_ds_draw_words(struct ody_context *octx, struct ody_renderbuffer *
 {
 	int ret;
 
-	ody_cmd_finish(octx);
+	ody_cmd_finish_hold(octx);
 	ret = ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD,
 		       orb->kind == ODY_RB_DEPTH ? ODYSSEY_FMT_DEPTH : ODYSSEY_FMT_STENCIL8,
 		       orb->bo->handle, words, 0, pitch, x, orb->base.Base.Height - y - h, w, h,

@@ -341,7 +341,9 @@ void ody_cmd_flush(struct ody_context *octx)
 	sub.bos = (uintptr_t)octx->bos;
 	sub.nbos = octx->nbos;
 	sub.ctx = octx->hwctx;
-	sub.flags = octx->first_submit ? ODYSSEY_SUBMIT_FLAG_RESTORE : 0;
+	sub.flags = (octx->first_submit ? ODYSSEY_SUBMIT_FLAG_RESTORE : 0) |
+		    (octx->hold_next ? ODYSSEY_SUBMIT_FLAG_HOLD : 0);
+	octx->hold_next = false;
 	sub.draw_window = octx->batch_draw;
 	sub.read_window = octx->batch_read;
 	sub.buffers = octx->batch_buffers;
@@ -407,6 +409,17 @@ void ody_cmd_finish(struct ody_context *octx)
 	ody_cmd_flush(octx);
 	ody_cmd_drain(octx);
 	ody_fence_wait(octx->screen->fd, octx->last_fence);
+}
+
+/*
+ * The batch with the pixel program state of a transfer: no other client's
+ * batches until the closing flush after the XFER (SUBMIT_FLAG_HOLD; an X
+ * fill inside the open pixel program hung the board)
+ */
+void ody_cmd_finish_hold(struct ody_context *octx)
+{
+	octx->hold_next = octx->cmd_count && octx->screen->submit_flags & ODYSSEY_SUBMIT_FLAG_HOLD;
+	ody_cmd_finish(octx);
 }
 
 /* "0x10443 0xfa, 0x10046 x2" before state groups (T) */
