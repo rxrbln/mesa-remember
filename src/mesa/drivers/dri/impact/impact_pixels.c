@@ -55,8 +55,18 @@
 
 #include "impact_context.h"
 
-/* readback chunks: single-chunk reads go up to 32 pixels [T] */
-#define IMPACT_READ_CHUNK 32
+/*
+ * Readback column chunks as libGLcore's: 64 -> 41 + 23, 100 -> 89 + 11,
+ * 128 -> 113 + 15, 256 -> 233 + 23, 640 -> 617 + 23 [T]; up to 32 one chunk
+ * [T], 33..41 one chunk as the board-proven X readback [I]
+ */
+static int
+impact_read_split(int w)
+{
+   const int first = 24 * ((w + 7) / 24) - 7;
+
+   return w < 42 || first >= w ? w : first;
+}
 
 static void
 emit_read_buffer(struct impact_cmdbuf *cb, const struct impact_hq *hq,
@@ -94,7 +104,7 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
    static const uint32_t desc[3] = { 0x00c00080, 0x00c00023, 0x00c00010 };
    static const unsigned cpp[3] = { 4, 4, 1 };
    static const uint32_t e31e[1] = { 0x18d };
-   int cx, sel = 0;
+   int cx, cw, sel;
 
    impact_validate_state(imp);
    emit_read_buffer(cb, hq, buffer);
@@ -106,12 +116,16 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
     * answer), the save and pixel mode once, per chunk the clip box and finish
     * queries before its set-up, the restore after the last chunk
     */
+   /* listed first: a full selector set flushes here, not inside the read */
+   sel = impact_dma_bo(imp, dst, IMPACT_SUBMIT_BO_WRITE);
+   if (sel < 0)
+      return false;
    impact_op0(cb, IMP_OP_READ_BEGIN);
    impact_ge_query(cb, hq->q_enables_a);
    impact_opv(cb, IMP_OP_RSS_SAVE, 5, save[plane]);
    impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
-   for (cx = 0; cx < w; cx += IMPACT_READ_CHUNK) {
-      const int cw = MIN2(w - cx, IMPACT_READ_CHUNK);
+   for (cx = 0; cx < w; cx += cw) {
+      cw = cx ? w - cx : impact_read_split(w);
       /* (rows << 16) | pixels: p-read-size-16x8 0x00080010 [T] */
       const uint32_t size = ((uint32_t) h << 16) | cw;
       const uint32_t r153[1][3] = { { 0x153, size, hq->tag_153 } };
@@ -128,10 +142,6 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
          { 0x46, ((uint32_t)(x + cx) << 16) | y, hq->tag_46 },
          { 0x47, ((uint32_t)(x + cx + cw - 1) << 16) | (y + h - 1), hq->tag_47 },
       };
-
-      sel = impact_dma_bo(imp, dst, IMPACT_SUBMIT_BO_WRITE);
-      if (sel < 0)
-         break;
 
       impact_ge_query(cb, hq->q_read_clip);
       impact_ge_query(cb, hq->q_enables_a);
@@ -163,8 +173,6 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
    }
    impact_op0(cb, IMP_OP_RSS_RESTORE);
    impact_op0(cb, IMP_OP_READ_END);
-   if (sel < 0)
-      return false;
    /* the read reprograms the GE pixel path: the next transfer sends its stages
     * again (libGLcore sends them per transfer; a texture upload after a read
     * with the stages left out hung the GE on the Octane MXI)
