@@ -795,7 +795,12 @@ static uint32_t ody_pixfmt_of(uint32_t fmt)
 	}
 }
 
-/* fragment state the pixel rectangle path takes from the board's words */
+/*
+ * Fragment state the pixel rectangle path takes from the board's words.
+ * Depth tested colour rectangles need the raster depth in the rectangle
+ * (EyeZ24 float with the depth test on, open-span; T for depth draws, I for
+ * colour): the transfer and copy rectangles carry z 0, so swrast.
+ */
 static bool ody_pixel_rect_ok(struct gl_context *ctx)
 {
 	struct ody_context *octx = ody_context(ctx);
@@ -804,6 +809,7 @@ static bool ody_pixel_rect_ok(struct gl_context *ctx)
 	return t && ody_rb_window(t) && !octx->fallback && ody_layer_pixel_words(octx->screen) &&
 	       ctx->Pixel.ZoomX == 1.0f && ctx->Pixel.ZoomY == 1.0f &&
 	       !ctx->Texture._EnabledCoordUnits && !ctx->Fog.Enabled &&
+	       !(ctx->Depth.Test && ctx->DrawBuffer->Visual.depthBits) &&
 	       ctx->Current.RasterPosValid;
 }
 
