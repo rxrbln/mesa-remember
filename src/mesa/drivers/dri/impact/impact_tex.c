@@ -40,6 +40,7 @@
 #include <errno.h>
 #include <xf86drm.h>
 
+#include "main/enums.h"
 #include "main/glformats.h"
 #include "main/macros.h"
 #include "util/u_memory.h"
@@ -1843,8 +1844,16 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
                          imp->screen->tram_big ||
                          (nlevels == 1 && !level_w5(&tex_classes[0][IMPACT_TEX_L][1], w[0], h[0])));
       tram_release(imp->screen, t);
-      if (!assign_slots(imp->screen, t, w, h, nlevels))
+      if (!assign_slots(imp->screen, t, w, h, nlevels)) {
+         static unsigned reported;
+
+         /* which texture does not fit: the first few per process */
+         if (reported++ < 8)
+            fprintf(stderr, "impact: texture %ux%u, %u levels, %s (base %s) kind %u size %u: no texture memory\n",
+                    w[0], h[0], nlevels, _mesa_enum_to_string(img0->InternalFormat),
+                    _mesa_enum_to_string(img0->_BaseFormat), t->cls->kind, t->cls->size);
          return false;
+      }
       for (l = 0; l < nlevels; l++) {
          if (!upload_level(imp, t, tobj->Image[0][base + l], l, nlevels - 1,
                            w[nlevels - 1], h[nlevels - 1], mip)) {
