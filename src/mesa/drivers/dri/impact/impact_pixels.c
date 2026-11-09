@@ -253,19 +253,61 @@ pix_dma(const struct impact_pix_draw *d)
           fabsf(d->zx) != 1.0f;
 }
 
-static void
-emit_block(struct impact_cmdbuf *cb, bool cram, uint32_t addr,
-           const uint32_t *w, unsigned n, uint32_t zmask, bool idle)
+/* A stage block (or LUT table) recorded per GE for an uneven two-GE line */
+struct pp_rec {
+   bool lut, cram;
+   uint32_t addr, zmask, off;
+   unsigned n;
+   const uint32_t *e;
+   uint32_t w[32];
+};
+
+/* Where stage blocks go: the stream (both GEs alike, the second zeroed when
+ * idle), or a record list for a GE of its own; a line program has at most
+ * 20 blocks (RGBA with LUT, X and Y zoom)
+ */
+#define PP_MAX_REC 24
+
+struct pp_sink {
+   struct impact_cmdbuf *cb;
+   bool idle, record;
+   unsigned nrec;
+   struct pp_rec rec[PP_MAX_REC];
+};
+
+static struct pp_rec *
+pp_rec_add(struct pp_sink *s)
 {
-   impact_gemem_pp(cb, cram, addr, w, n, zmask, idle);
+   assert(s->nrec < PP_MAX_REC);
+   memset(&s->rec[s->nrec], 0, sizeof(s->rec[0]));
+   return &s->rec[s->nrec++];
+}
+
+static void
+emit_block(struct pp_sink *s, bool cram, uint32_t addr,
+           const uint32_t *w, unsigned n, uint32_t zmask)
+{
+   struct pp_rec *r;
+
+   if (!s->record) {
+      impact_gemem_pp(s->cb, cram, addr, w, n, zmask, s->idle);
+      return;
+   }
+   assert(n <= ARRAY_SIZE(r->w));
+   r = pp_rec_add(s);
+   r->cram = cram;
+   r->addr = addr;
+   r->zmask = zmask;
+   r->n = n;
+   memcpy(r->w, w, 4 * n);
 }
 
 /* LUT load 0x8904 {n / 4} + raw {n % 4, 4n, ERAM base, 0, table offset,
  * n, entries} [T: pm-*]
  */
 static void
-emit_lut_table(struct impact_cmdbuf *cb, uint32_t base, uint32_t off,
-               unsigned n, const uint32_t *e)
+emit_lut_raw(struct impact_cmdbuf *cb, uint32_t base, uint32_t off,
+             unsigned n, const uint32_t *e)
 {
    uint32_t *p;
 
@@ -280,20 +322,37 @@ emit_lut_table(struct impact_cmdbuf *cb, uint32_t base, uint32_t off,
    memcpy(p + 6, e, 4 * n);
 }
 
+static void
+emit_lut_table(struct pp_sink *s, uint32_t base, uint32_t off,
+               unsigned n, const uint32_t *e)
+{
+   struct pp_rec *r;
+
+   if (!s->record) {
+      emit_lut_raw(s->cb, base, off, n, e);
+      return;
+   }
+   r = pp_rec_add(s);
+   r->lut = true;
+   r->addr = base;
+   r->off = off;
+   r->n = n;
+   r->e = e;
+}
+
 /* The stage parameters of one GE line format: wpl words, rows_per source
  * rows per line (negative for flipped Y), lbytes host bytes per line; LUT
  * tables and table words only with the first column chunk [T:
  * px-map-rgba-all-draw128]
  */
 static void
-emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
-                const struct impact_pix_draw *d, unsigned wpl, int rows_per,
-                unsigned lbytes, bool idle, bool tables)
+emit_pix_stages_ge(struct pp_sink *s, const struct impact_hq *hq,
+                   const struct impact_pix_draw *d, unsigned wpl, unsigned comps,
+                   int rows_per, unsigned lbytes, bool tables)
 {
-   const struct impact_pix_type *t = &pix_types[d->type];
    const uint32_t pw = hq->pp_word;
    const uint32_t i2f_rgba = hq->i2f_host[IMPACT_HQ_HOST_RGBA];
-   const unsigned c = wpl * t->cpw, c24 = c / 24, m24 = c % 24;
+   const unsigned c = comps, c24 = c / 24, m24 = c % 24;
    const uint32_t w0 = 4 * (wpl | 1);
    const bool yz = zoom_y(d), xf = zoom_x_frac(d) && fabsf(d->zx) > 1.0f;
    const uint32_t cleanup[7] = {
@@ -310,11 +369,11 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
       const uint32_t i2f[6] = { w0, i2f_rgba, pw, c24, m24, F_1_255 };
       const uint32_t cmat[5] = { (4 * wpl) / 8, (4 * wpl) % 8, 0, pw, pw };
 
-      emit_block(cb, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F, idle);
+      emit_block(s, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F);
       if (d->scale_bias) {
          v[0] = pw; v[1] = 0; v[2] = pw; v[3] = c24; v[4] = m24;
          memcpy(v + 5, d->sb, 24 * 4);
-         emit_block(cb, false, hq->pp_scale_bias, v, 29, IMP_PPZ_SB, idle);
+         emit_block(s, false, hq->pp_scale_bias, v, 29, IMP_PPZ_SB);
       }
       if (d->lut) {
          const uint32_t lut[14] = {
@@ -326,34 +385,34 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
          v[0] = pw; v[1] = 0; v[2] = pw; v[3] = c24; v[4] = m24;
          for (i = 0; i < 12; i++)
             memcpy(&v[5 + i], &d->lut_scale[i % 4], 4);
-         emit_block(cb, false, hq->pp_map_clamp, v, 17, IMP_PPZ_I2F, idle);
+         emit_block(s, false, hq->pp_map_clamp, v, 17, IMP_PPZ_I2F);
          if (tables) {
-            emit_lut_table(cb, d->lut_base, 0, d->lut_n[0], d->lut_tab[0]);
-            emit_lut_table(cb, d->lut_base, 0x100, d->lut_n[1], d->lut_tab[1]);
+            emit_lut_table(s, d->lut_base, 0, d->lut_n[0], d->lut_tab[0]);
+            emit_lut_table(s, d->lut_base, 0x100, d->lut_n[1], d->lut_tab[1]);
          }
-         emit_block(cb, false, hq->pp_lut, lut, tables ? 14 : 5, IMP_PPZ_I2F,
-                    idle);
-         emit_block(cb, false, hq->pp_i2f2, i2f16, 6, IMP_PPZ_I2F, idle);
+         emit_block(s, false, hq->pp_lut, lut, tables ? 14 : 5, IMP_PPZ_I2F);
+         emit_block(s, false, hq->pp_i2f2, i2f16, 6, IMP_PPZ_I2F);
       }
-      emit_block(cb, true, hq->pp_cmat, cmat, 5, IMP_PPZ_CMAT, idle);
+      emit_block(s, true, hq->pp_cmat, cmat, 5, IMP_PPZ_CMAT);
       v[0] = pw; v[1] = (yz || xf) ? 0 : 0x1a000; v[2] = pw;
       v[3] = c24; v[4] = m24;
       for (i = 5; i < 17; i++)
          v[i] = F_255;
-      emit_block(cb, false, hq->pp_clamp, v, 17, IMP_PPZ_I2F, idle);
+      emit_block(s, false, hq->pp_clamp, v, 17, IMP_PPZ_I2F);
       pack = pack_rgba8;
       break;
    }
    case IMPACT_PIX_DEPTH_UI: {
-      const uint32_t sa[7] = { w0, i2f_rgba, pw, 0x10, 0, 0xffffffff, 0 };
+      /* line components / 8, % 8 [T: 128 -> 0x10/0, 60 -> 7/4, 63 -> 7/7] */
+      const uint32_t sa[7] = { w0, i2f_rgba, pw, c / 8, c % 8, 0xffffffff, 0 };
       const uint32_t i2f[6] = { pw, 0, pw, c24, m24, 0x30000001 };
 
-      emit_block(cb, true, hq->pp_shift_add, sa, 7, IMP_PPZ_I2F, idle);
-      emit_block(cb, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F, idle);
+      emit_block(s, true, hq->pp_shift_add, sa, 7, IMP_PPZ_I2F);
+      emit_block(s, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F);
       if (d->scale_bias) {
          v[0] = pw; v[1] = 0; v[2] = pw; v[3] = c24; v[4] = m24;
          memcpy(v + 5, d->sb, 24 * 4);
-         emit_block(cb, false, hq->pp_scale_bias, v, 29, IMP_PPZ_SB, idle);
+         emit_block(s, false, hq->pp_scale_bias, v, 29, IMP_PPZ_SB);
       }
    }
       /* fallthrough */
@@ -362,7 +421,7 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
       v[1] = 0x1a000; v[2] = pw; v[3] = c24; v[4] = m24;
       for (i = 5; i < 17; i++)
          v[i] = 0x4f7fffff;	/* 4294967040.0 */
-      emit_block(cb, false, hq->pp_map_clamp, v, 17, IMP_PPZ_I2F, idle);
+      emit_block(s, false, hq->pp_map_clamp, v, 17, IMP_PPZ_I2F);
       pack = pack_z32;
       break;
    case IMPACT_PIX_DEPTH_US:
@@ -372,11 +431,11 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
          w0, i2f_rgba, pw, c24, m24, us ? F_1_65535 : F_1_255
       };
 
-      emit_block(cb, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F, idle);
+      emit_block(s, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F);
       v[0] = pw; v[1] = 0x1a000; v[2] = pw; v[3] = c24; v[4] = m24;
       for (i = 5; i < 17; i++)
          v[i] = us ? 0x477fff00 : F_255;	/* 65535.0 / 255.0 */
-      emit_block(cb, false, hq->pp_map_clamp, v, 17, IMP_PPZ_I2F, idle);
+      emit_block(s, false, hq->pp_map_clamp, v, 17, IMP_PPZ_I2F);
       pack = us ? pack_z16 : pack_rgba8;
       break;
    }
@@ -384,8 +443,8 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
       const uint32_t i2f[6] = { w0, i2f_rgba, pw, c24, m24, F_ONE };
       const uint32_t mask[6] = { pw, 0x1a000, pw, c24, m24, 0x1ff };
 
-      emit_block(cb, true, hq->pp_ci_head, i2f, 6, IMP_PPZ_I2F, idle);
-      emit_block(cb, true, hq->pp_ci_tail, mask, 6, IMP_PPZ_I2F, idle);
+      emit_block(s, true, hq->pp_ci_head, i2f, 6, IMP_PPZ_I2F);
+      emit_block(s, true, hq->pp_ci_tail, mask, 6, IMP_PPZ_I2F);
       pack = pack_s8;
       break;
    }
@@ -394,7 +453,7 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
          w0, 0x1a000, 0, wpl / 24, wpl % 24, 0xffffffff
       };
 
-      emit_block(cb, true, hq->pp_ci_tail, mask, 6, IMP_PPZ_I2F, idle);
+      emit_block(s, true, hq->pp_ci_tail, mask, 6, IMP_PPZ_I2F);
       pack = pack_s8;
       break;
    }
@@ -409,16 +468,16 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
       for (i = 1; i < 6; i++)
          v[7 + 2 * i] = v[8 + 2 * i] = 0x10 * i;
       if (!yz)
-         emit_block(cb, false, hq->pp_xzoom, v, 19, IMP_PPZ_XZOOM, idle);
+         emit_block(s, false, hq->pp_xzoom, v, 19, IMP_PPZ_XZOOM);
    }
-   emit_block(cb, true, hq->pp_cleanup, cleanup, 7, IMP_PPZ_CLEANUP, idle);
-   emit_block(cb, true, hq->pp_store, store, 1, 0, idle);
+   emit_block(s, true, hq->pp_cleanup, cleanup, 7, IMP_PPZ_CLEANUP);
+   emit_block(s, true, hq->pp_store, store, 1, 0);
    if (yz) {
       const float rz = 1.0f / fabsf(d->zy);
       const uint32_t z18e[5] = { pw, c / 16, c % 16, 0, impact_fui(rz) };
 
-      emit_block(cb, true, hq->pp_yzoom, z18e, 5, IMP_PPZ_YZOOM, idle);
-      emit_block(cb, true, hq->pp_store, ystore, 1, 0, idle);
+      emit_block(s, true, hq->pp_yzoom, z18e, 5, IMP_PPZ_YZOOM);
+      emit_block(s, true, hq->pp_store, ystore, 1, 0);
       if (xf) {
          static const uint32_t e1c0[1] = { 0x1a000 };
 
@@ -427,14 +486,48 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
          /* the second cleanup has word 0 cleared [T: pz-1.5-17, -128] */
          memcpy(cleanup2, cleanup, sizeof(cleanup2));
          cleanup2[0] = 0;
-         emit_block(cb, false, hq->pp_xzoom, v, 19, IMP_PPZ_XZOOM, idle);
-         emit_block(cb, true, hq->pp_cleanup, cleanup2, 7, IMP_PPZ_CLEANUP, idle);
-         emit_block(cb, true, hq->pp_store, store, 1, 0, idle);
-         emit_block(cb, false, hq->pp_xzoom, e1c0, 1, IMP_PPZ_XZOOM, idle);
-         emit_block(cb, true, hq->pp_store, ystore, 1, 0, idle);
+         emit_block(s, false, hq->pp_xzoom, v, 19, IMP_PPZ_XZOOM);
+         emit_block(s, true, hq->pp_cleanup, cleanup2, 7, IMP_PPZ_CLEANUP);
+         emit_block(s, true, hq->pp_store, store, 1, 0);
+         emit_block(s, false, hq->pp_xzoom, e1c0, 1, IMP_PPZ_XZOOM);
+         emit_block(s, true, hq->pp_store, ystore, 1, 0);
       }
    }
-   emit_block(cb, true, hq->pp_pack, pack, 8, 0, idle);
+   emit_block(s, true, hq->pp_pack, pack, 8, 0);
+}
+
+/* The stage blocks of a line: one set for both GEs, or with an uneven
+ * two-GE split each GE's own (wpl_b words, lbytes_b bytes) in the second-GE
+ * lists [T: depth 123 -> {0xf4, 7, 4} / {0xfc, 7, 7}, m24 0xc / 0xf,
+ * cleanup 0 / 0x42000000]
+ */
+static void
+emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
+                const struct impact_pix_draw *d, unsigned wpl, unsigned wpl_b,
+                int rows_per, unsigned lbytes, unsigned lbytes_b, bool idle,
+                bool tables)
+{
+   const struct impact_pix_type *t = &pix_types[d->type];
+   struct pp_sink a = { .cb = cb, .idle = idle }, b = { .cb = cb, .record = true };
+   unsigned i;
+
+   if (!wpl_b || (wpl_b == wpl && lbytes_b == lbytes)) {
+      emit_pix_stages_ge(&a, hq, d, wpl, wpl * t->cpw, rows_per, lbytes, tables);
+      return;
+   }
+   /* GE 1's line ends inside its last word: its pixels, not words x cpw [T: us 123 -> 63] */
+   a.record = true;
+   emit_pix_stages_ge(&a, hq, d, wpl, wpl * t->cpw, rows_per, lbytes, tables);
+   emit_pix_stages_ge(&b, hq, d, wpl_b, lbytes_b / t->cpp, rows_per, lbytes_b, tables);
+   assert(a.nrec == b.nrec);
+   for (i = 0; i < a.nrec; i++) {
+      const struct pp_rec *ra = &a.rec[i], *rb = &b.rec[i];
+
+      if (ra->lut)
+         emit_lut_raw(cb, ra->addr, ra->off, ra->n, ra->e);
+      else
+         impact_gemem(cb, ra->cram, ra->addr, ra->w, ra->n, rb->w, rb->n);
+   }
 }
 
 /* The pixel-path program of a draw [T: chains of pz-*, pt-*, pm-*, zd-*] */
@@ -654,8 +747,11 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
       if (!fast) {
          const unsigned start = cb->used;
 
-         emit_pix_stages(cb, hq, d, wpl, d->zy < 0 ? -(int) rows_per : (int) rows_per,
-                         wpl != gewords ? 4 * wpl : gebytes, ge2 && !split,
+         /* an uneven split: GE 1's line of wpl_b words, rowbytes - gebytes bytes */
+         emit_pix_stages(cb, hq, d, wpl, odd_split ? wpl_b : 0,
+                         d->zy < 0 ? -(int) rows_per : (int) rows_per,
+                         wpl != gewords ? 4 * wpl : gebytes,
+                         odd_split ? rowbytes - gebytes : 0, ge2 && !split,
                          cx == 0);
          impact_pp_end(cb, IMPACT_PP_STAGES, start);
       }
@@ -836,7 +932,10 @@ impactMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
    struct impact_context *imp = IMPACT_CONTEXT(ctx);
    struct impact_renderbuffer *irb = impact_renderbuffer(rb);
    const unsigned cpp = _mesa_get_format_bytes(rb->Format);
-   const GLint stride = ALIGN(w * cpp, 8);
+   /* rows packed as libGLcore's DrawPixels / ReadPixels of an unpadded image:
+    * DMA pitch = row bytes [T: depth 123 0x1ec, stencil 123 0x7b]
+    */
+   const GLint stride = w * cpp;
 
    if (!irb) {
       _swrast_map_soft_renderbuffer(ctx, rb, x, y, w, h, mode,
