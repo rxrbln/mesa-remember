@@ -594,14 +594,21 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
    impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
 
    for (cx = 0; cx < d->w; cx += cw) {
-      bool split = false;
-      unsigned rowbytes, row_words, total, wpl, gewords, gebytes, lines, rows_per;
+      bool split = false, odd_split = false;
+      unsigned rowbytes, row_words, total, wpl, wpl_b, gewords, gebytes, lines, rows_per;
       unsigned x0, x1;
       bool whole;
       uint32_t r159v;
 
       cw = MIN2(d->w - cx, chunk);
-      if (ge2 && !fast) {
+      if (ge2 && !fast && t->cpp >= 2) {
+         /* 2- and 4-byte pixels: the whole row in one transfer from 32 words
+          * on, the first GE half the row's words rounded down to even, the
+          * second the rest [T: depth ui 61/62/63/120/122/123/126 -> 30/31,
+          * 30/32, 30/33, 60/60, 60/62, 60/63, 62/64; depth us 123 -> 30/32]
+          */
+         split = DIV_ROUND_UP(cw * t->cpp, 4) >= 32;
+      } else if (ge2 && !fast) {
          /* two GEs take half a chunk row each from 32 words on, in whole
           * words [T: even halves]; the rest of an odd chunk goes alone
           */
@@ -619,10 +626,17 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
       wpl = MIN2(total, t->cap);
       x0 = zext(cx, d->zx);
       x1 = zext(cx + cw, d->zx);
-      gewords = split ? row_words / 2 : row_words;
-      gebytes = split ? rowbytes / 2 : rowbytes;
+      if (split && t->cpp >= 2) {
+         gewords = (row_words / 2) & ~1u;
+         odd_split = 2 * gewords != row_words || 4 * row_words != rowbytes;
+      } else {
+         gewords = split ? row_words / 2 : row_words;
+      }
+      gebytes = split && t->cpp >= 2 ? 4 * gewords : split ? rowbytes / 2 : rowbytes;
+      wpl_b = split ? row_words - gewords : 0;
 
-      if (!yz && whole && !(wpl % row_words) && !(total % wpl) &&
+      /* lines of whole rows only while both GEs take equal halves */
+      if (!yz && whole && !odd_split && !(wpl % row_words) && !(total % wpl) &&
           (!split || !((total / wpl) & 1))) {
          rows_per = wpl / row_words;
          lines = total / wpl;
@@ -630,6 +644,7 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
             lines /= 2;
             rows_per *= 2;
          }
+         wpl_b = split ? wpl : 0;
       } else {
          wpl = gewords;
          rows_per = 1;
@@ -653,8 +668,12 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
 
          impact_reglist(cb, r155, 2);
       }
-      r159v = 0x00c00000 | t->desc | ((wpl & 1) << 16) |
-              ((4 * gewords - gebytes) << 14);
+      /* an odd word count per line (bit 16), the end pad bytes (15:14); a
+       * row split by the vendor rule: the row's [T: c10023, c08021]
+       */
+      r159v = 0x00c00000 | t->desc |
+              (odd_split ? ((row_words & 1) << 16) | ((4 * row_words - rowbytes) << 14) :
+                           ((wpl & 1) << 16) | ((4 * gewords - gebytes) << 14));
       if (fabsf(d->zx) != 1.0f)
          r159v |= zoom_x_frac(d) ? 1u << 20 : 1u << 19;
       {
@@ -679,14 +698,17 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
          /* __glMgrFastSendPixels: 0x000c0004 0x600 | t, 0x9d10 {0, a, b,
           * xfer_draw} with a/b = bytes / 2048, bytes % 2048 / 4 [T values, I]
           */
-         const uint32_t bytes = rowbytes * d->h;
+         /* the HQ pads each DMA row to a doubleword: the GE counts padded
+          * rows [T: stencil 123x123 {7, 0x160} = 123 * 128]
+          */
+         const uint32_t bytes = ALIGN(rowbytes, 8) * d->h;
          const uint32_t fsp[4] = {
             0, bytes / 2048, (bytes % 2048) / 4, hq->xfer_draw
          };
 
          impact_unit1(cb, IMP_HQ_0C, 0x600 | t->fast);
          impact_opv(cb, 0x9d, 4, fsp);
-         if (d->pitch == rowbytes)
+         if (d->pitch == rowbytes && !(rowbytes % 8))
             impact_emit_dma_rows(imp, sel, 0, d->h, rowbytes);
          else
             impact_emit_dma_write(imp, sel, d->pitch, 0, d->h, rowbytes);
@@ -704,8 +726,7 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
 
          impact_gemem(cb, false, hq->pp_send, e43, 6, NULL, 0);
       }
-      impact_emit_xfer(imp, wpl, split ? wpl : 0, lines, 1, hq->xfer_draw,
-                       dma && !yz);
+      impact_emit_xfer(imp, wpl, wpl_b, lines, 1, hq->xfer_draw, dma && !yz);
       if (dma) {
          if (whole)
             impact_emit_dma_rows(imp, sel, 0, d->h, rowbytes);
