@@ -98,14 +98,17 @@ emit_viewport(struct impact_context *imp)
    impact_opf(&imp->cmd, IMP_OP_DEPTH_RANGE, 2, dr);
 }
 
-/* Scissor 0x3910 x, w-1, y, h-1 and enable 0x6e04 [T] */
+/* Scissor 0x3910 x, w-1, y, h-1 and enable 0x6e04 [T]; an empty box as
+ * w-1 / h-1 = 0xffffffff: the GE clips CopyPixels by it [T: pgscissor
+ * sc-copy-empty]
+ */
 static void
 emit_scissor(struct impact_context *imp)
 {
    struct gl_context *ctx = &imp->glCtx;
    const struct gl_scissor_rect *s = &ctx->Scissor.ScissorArray[0];
    const uint32_t box[4] = {
-      s->X, MAX2(s->Width, 1) - 1, s->Y, MAX2(s->Height, 1) - 1
+      s->X, (uint32_t) s->Width - 1, s->Y, (uint32_t) s->Height - 1
    };
 
    impact_opv(&imp->cmd, IMP_OP_SCISSOR, 4, box);
