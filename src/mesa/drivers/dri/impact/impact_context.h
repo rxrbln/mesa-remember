@@ -189,6 +189,8 @@ struct impact_context {
     */
    int prim_mode;
    GLuint prim_part, prim_total, prim_begin_pos;
+   /* stipple distance of an AA stippled line strip across vertex buffer parts */
+   GLfloat line_stip_dist;
 
    /* ERAM block of the pixel-map LUT (ERAM_ALLOC index) and its tables */
    bool lut_valid;
@@ -272,6 +274,8 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_NO_DEEP	0x80000
 /* TRAM units of a level by the earlier rule (before deepshape) */
 #define IMPACT_DEBUG_OLD_UNITS	0x100000
+/* AA stippled lines by the GE's stipple (libGLcore) instead of AA segments */
+#define IMPACT_DEBUG_HW_AA_STIPPLE	0x200000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 

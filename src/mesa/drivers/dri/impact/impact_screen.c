@@ -79,6 +79,7 @@ static const struct debug_control debug_control[] = {
    { "substages", IMPACT_DEBUG_SUB_STAGES },
    { "nodeep", IMPACT_DEBUG_NO_DEEP },
    { "oldunits", IMPACT_DEBUG_OLD_UNITS },
+   { "hwaastipple", IMPACT_DEBUG_HW_AA_STIPPLE },
    { NULL,   0 }
 };
 
