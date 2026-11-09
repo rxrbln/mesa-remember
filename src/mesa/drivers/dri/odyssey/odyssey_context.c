@@ -514,6 +514,8 @@ void ody_destroy_context(__DRIcontext *dri)
 	/* texture objects go through the current context's DeleteTexture */
 	if (cur != ctx)
 		_mesa_make_current(ctx, NULL, NULL);
+	/* vertices still in vbo now: the unbind in _mesa_free_context_data flushed them after _vbo_DestroyContext */
+	FLUSH_VERTICES(ctx, 0, 0);
 	if (octx->cmd)
 		ody_cmd_finish(octx);
 	if (octx->stats) {
