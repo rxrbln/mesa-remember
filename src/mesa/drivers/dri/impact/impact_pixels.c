@@ -81,6 +81,15 @@ emit_read_buffer(struct impact_cmdbuf *cb, const struct impact_hq *hq,
    impact_opv(cb, IMP_OP_READ_BUFFER, 3, rw);
 }
 
+/* The bank the ReadBuffer state selects (impact_state.c emit_buffers) */
+static GLenum
+state_read_buffer(const struct gl_context *ctx)
+{
+   const GLenum r = ctx->ReadBuffer ? ctx->ReadBuffer->ColorReadBuffer : GL_NONE;
+
+   return r == GL_BACK || r == GL_BACK_LEFT ? GL_BACK : GL_FRONT;
+}
+
 /* Board->host DMA of a window rectangle (GL window coordinates, rows from
  * the bottom) into dst; each chunk is the traced single-chunk ReadPixels
  * (readpixels-rgba-16, p-read-pack-row-32, p-read-depth/stencil-ub).
@@ -107,8 +116,14 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
    int cx, cw, sel;
 
    impact_validate_state(imp);
-   emit_read_buffer(cb, hq, buffer);
-   impact_state_clobber(imp, IMPACT_ST_BUFFERS);
+   /* libGLcore reads through the ReadBuffer state; a select of its own only
+    * for another bank (mapped draw buffers, depth/stencil of the drawing bank)
+    * [T: pgscissor, dsclear]
+    */
+   if (buffer != state_read_buffer(&imp->glCtx)) {
+      emit_read_buffer(cb, hq, buffer);
+      impact_state_clobber(imp, IMPACT_ST_BUFFERS);
+   }
 
    /*
     * __glMgrDoReadPixels [T: blend-rb, p-read-*]: the finish query 0xa20c
@@ -181,6 +196,15 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
    return true;
 }
 
+/* Components per GE line of two-GE depth/stencil transfers: 4-byte 190,
+ * 2-byte 276 [T: pgdepthw ui/f, us]
+ */
+static unsigned
+zs2_cap(unsigned cpp)
+{
+   return cpp == 2 ? 276 : 190;
+}
+
 /* Per host type: bytes per pixel, GE line limit in words (256 components,
  * at most 128 words; stencil 128 [I: fits all zd-* and pz-* cases]),
  * components per word, descriptor bits 7:0, pp_send word 4, stencil
@@ -243,13 +267,17 @@ zext(unsigned n, float z)
    return (unsigned) ceilf(n * fabsf(z));
 }
 
-/* PIO up to 4 KiB of host bytes, DMA above; zoom_x != +-1 and CopyPixels
- * always DMA, the stencil fast path DMA [T: zd-*, pz-*, rule I]
+/* PIO up to 4 KiB of host bytes, depth us/ui/f below 8 KiB, DMA above;
+ * zoom_x != +-1 and CopyPixels always DMA, the stencil fast path DMA [T:
+ * zd-*, pz-*, rule I; depth 6400 bytes PIO, 8192 DMA: pgdepthw]
  */
 static bool
 pix_dma(const struct impact_pix_draw *d)
 {
-   return d->dma || (uint64_t) d->pitch * d->h > 4096 ||
+   const bool depth = d->type >= IMPACT_PIX_DEPTH_US && d->type <= IMPACT_PIX_DEPTH_F;
+   const uint64_t pio = depth ? 8191 : 4096;
+
+   return d->dma || (uint64_t) d->pitch * d->h > pio ||
           fabsf(d->zx) != 1.0f;
 }
 
@@ -667,8 +695,14 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
       impact_fui(1.0f / fabsf(d->zy))
    };
    const bool ge2 = cb->num_ge > 1;
-   /* two GEs: one pixel less per GE [T: 128, 256, 640x1] */
+   /* two GEs: one pixel less per GE [T: 128, 256, 640x1], RGBA ub 136 [T:
+    * 160 -> 136 + 24]; 2- and 4-byte depth/stencil pixels in columns of
+    * twice the GE line [T: depth ui/f 400 -> 380 + 20, 640 -> 380 + 260,
+    * us 760 -> 552 + 208, 1000 -> 552 + 448]
+    */
+   const bool zs2 = ge2 && t->cpp >= 2 && d->type != IMPACT_PIX_RGBA_UB;
    const unsigned chunk = fast ? d->w :
+                          zs2 ? 2 * zs2_cap(t->cpp) :
                           ge2 ? 2 * (hq->draw_chunk - 1) : hq->draw_chunk;
    unsigned cx, cw;
    int sel = -1;
@@ -689,6 +723,7 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
    for (cx = 0; cx < d->w; cx += cw) {
       bool split = false, odd_split = false;
       unsigned rowbytes, row_words, total, wpl, wpl_b, gewords, gebytes, lines, rows_per;
+      unsigned lbytes, lbytes_b;
       unsigned x0, x1;
       bool whole;
       uint32_t r159v;
@@ -728,9 +763,32 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
       gebytes = split && t->cpp >= 2 ? 4 * gewords : split ? rowbytes / 2 : rowbytes;
       wpl_b = split ? row_words - gewords : 0;
 
-      /* lines of whole rows only while both GEs take equal halves */
-      if (!yz && whole && !odd_split && !(wpl % row_words) && !(total % wpl) &&
-          (!split || !((total / wpl) & 1))) {
+      lbytes = gebytes;
+      lbytes_b = odd_split ? rowbytes - gebytes : 0;
+      if (split && zs2) {
+         /* lines of k contiguous rows, k the largest divisor of the height
+          * whose GE 1 share fits the GE line, GE 0 k times its row share [T:
+          * depth ui 62x40 -> 150/160 x8, 120/122/126x40 -> 120/120, 120/124,
+          * 124/128 x20, 136x8 -> 136/136 x4, 200x8 -> 100/100 x8; us 136x8
+          * -> 136/136 x2, 160x8 -> 80/80 x4]
+          */
+         const unsigned share_b = (row_words - gewords) * t->cpw;
+         unsigned k = 1;
+
+         if (!yz && whole)
+            for (k = MIN2(zs2_cap(t->cpp) / MAX2(share_b, 1), d->h);
+                 k > 1 && d->h % k; k--)
+               ;
+         k = MAX2(k, 1);
+         wpl = k * gewords;
+         wpl_b = k * row_words - wpl;
+         rows_per = k;
+         lines = d->h / k;
+         lbytes = 4 * wpl;
+         lbytes_b = k * rowbytes - 4 * wpl;
+      } else if (!yz && whole && !odd_split && !(wpl % row_words) && !(total % wpl) &&
+                 (!split || !((total / wpl) & 1))) {
+         /* lines of whole rows only while both GEs take equal halves */
          rows_per = wpl / row_words;
          lines = total / wpl;
          if (split) {
@@ -738,6 +796,7 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
             rows_per *= 2;
          }
          wpl_b = split ? wpl : 0;
+         lbytes = 4 * wpl;
       } else {
          wpl = gewords;
          rows_per = 1;
@@ -750,9 +809,7 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
          /* an uneven split: GE 1's line of wpl_b words, rowbytes - gebytes bytes */
          emit_pix_stages(cb, hq, d, wpl, odd_split ? wpl_b : 0,
                          d->zy < 0 ? -(int) rows_per : (int) rows_per,
-                         wpl != gewords ? 4 * wpl : gebytes,
-                         odd_split ? rowbytes - gebytes : 0, ge2 && !split,
-                         cx == 0);
+                         lbytes, lbytes_b, ge2 && !split, cx == 0);
          impact_pp_end(cb, IMPACT_PP_STAGES, start);
       }
       impact_gemem(cb, true, hq->pp_host_zoom, r191, 2, NULL, 0);
@@ -1291,6 +1348,24 @@ pix_transfer(struct impact_context *imp, struct impact_pix_draw *d)
    }
 }
 
+/* Fragments the board pixel path cannot produce: libGLcore draws pixel
+ * rectangles with texturing off (__glMgrSaveTexmode(1, 0, 0, 0) in
+ * __glMgrim_DrawPixels and __glMgrSlowCopyPixels [S, T: pgdrawtex]) and
+ * depth pixels into the depth buffer only (0xd214 clears the PP1 colour
+ * buffer field [T: pgdrawz, I]); GL gives them the raster texture
+ * coordinates and the raster colour: swrast takes those
+ */
+static bool
+pix_needs_swrast(struct gl_context *ctx, bool depth, bool stencil)
+{
+   if (stencil)
+      return false;
+   if (ctx->Texture._EnabledCoordUnits)
+      return true;
+   return depth && ctx->DrawBuffer->ColorDrawBuffer[0] != GL_NONE &&
+          GET_COLORMASK(ctx->Color.ColorMask, 0);
+}
+
 /* DrawPixels of RGBA ub (zoom, scale/bias, maps), depth and stencil on the
  * board (§5.10 items 7, 8); everything else through meta (and swrast,
  * which writes depth/stencil through the mapped buffers)
@@ -1313,6 +1388,14 @@ impactDrawPixels(struct gl_context *ctx, GLint x, GLint y,
       _mesa_update_state(ctx);
 
    memset(&d, 0, sizeof(d));
+   if (_mesa_is_winsys_fbo(ctx->DrawBuffer) &&
+       pix_needs_swrast(ctx, format == GL_DEPTH_COMPONENT ||
+                             format == GL_DEPTH_STENCIL,
+                        format == GL_STENCIL_INDEX)) {
+      _swrast_DrawPixels(ctx, x, y, width, height, format, type, unpack,
+                         pixels);
+      return;
+   }
    if ((IMPACT_DEBUG & IMPACT_DEBUG_META_PIXELS) ||
        !pix_type(format, type, &d.type) || unpack->BufferObj ||
        !simple_pixelstore(unpack) || ctx->Fog.Enabled ||
@@ -1366,6 +1449,13 @@ impactCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
       _mesa_update_state(ctx);
 
    memset(&d, 0, sizeof(d));
+   /* depth and stencil together: swrast's copy of both planes */
+   if (_mesa_is_winsys_fbo(ctx->DrawBuffer) &&
+       (type == GL_DEPTH_STENCIL ||
+        pix_needs_swrast(ctx, type == GL_DEPTH, type == GL_STENCIL))) {
+      _swrast_CopyPixels(ctx, srcx, srcy, width, height, dstx, dsty, type);
+      return;
+   }
    switch (type) {
    case GL_COLOR:
       rb = ctx->ReadBuffer->_ColorReadBuffer;
