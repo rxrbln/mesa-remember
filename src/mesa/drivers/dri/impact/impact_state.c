@@ -539,8 +539,9 @@ emit_matrix(struct impact_context *imp)
    imp->mat_mode = cur;
 }
 
-/* DrawBuffer / ReadBuffer: 0xed08 {draw_sel / read_sel, enum} + 0x490c /
- * 0x440c [T]
+/* DrawBuffer / ReadBuffer: 0xed08 {draw_sel / read_sel, the application's
+ * enum} + 0x490c by the buffers it names (LEFT as FRONT_AND_BACK, *_LEFT as
+ * FRONT / BACK) / 0x440c {.., FRONT or BACK} [T: piglit drawbuffer-modes]
  */
 static void
 emit_buffers(struct impact_context *imp)
@@ -549,26 +550,21 @@ emit_buffers(struct impact_context *imp)
    struct impact_cmdbuf *cb = &imp->cmd;
    struct gl_framebuffer *dfb = ctx->DrawBuffer, *rfb = ctx->ReadBuffer;
    GLenum draw = dfb ? dfb->ColorDrawBuffer[0] : GL_NONE;
-   GLenum read = rfb ? rfb->ColorReadBuffer : GL_NONE;
+   const GLenum read_enum = rfb ? rfb->ColorReadBuffer : GL_NONE;
+   const GLenum read = read_enum == GL_BACK_LEFT || read_enum == GL_BACK ? GL_BACK : GL_FRONT;
    uint32_t sel[2], dw[3], rw[3];
-
-   if (draw == GL_FRONT_LEFT)
-      draw = GL_FRONT;
-   else if (draw == GL_BACK_LEFT)
-      draw = GL_BACK;
-   if (read == GL_BACK_LEFT || read == GL_BACK)
-      read = GL_BACK;
-   else
-      read = GL_FRONT;
 
    switch (draw) {
    case GL_FRONT:
+   case GL_FRONT_LEFT:
       dw[0] = 1; dw[1] = 4; dw[2] = 0;
       break;
    case GL_BACK:
+   case GL_BACK_LEFT:
       dw[0] = 4; dw[1] = 1; dw[2] = 0;
       break;
    case GL_FRONT_AND_BACK:
+   case GL_LEFT:
       dw[0] = 5; dw[1] = 5; dw[2] = 1;
       break;
    default:
@@ -585,7 +581,7 @@ emit_buffers(struct impact_context *imp)
    rw[1] = read == GL_FRONT ? 2 : 0;
    rw[2] = read;
    sel[0] = imp->hq->read_sel;
-   sel[1] = read;
+   sel[1] = read_enum == GL_NONE ? read : read_enum;
    impact_opv(cb, IMP_OP_BUFFER_SEL, 2, sel);
    impact_opv(cb, IMP_OP_READ_BUFFER, 3, rw);
 }
