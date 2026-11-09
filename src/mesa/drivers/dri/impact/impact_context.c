@@ -342,8 +342,11 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
 
    _mesa_meta_init(ctx);
 
-   /* One texture unit; level 0 fits the texture memory [I: limit] */
-   levels = 11;
+   /* One texture unit; 512 with texture memory, 1024 without, as libGLcore
+    * [T: irixemu GL_MAX_TEXTURE_SIZE octane-mxi/-sit, 1ge-1rss-t1,
+    * 1ge-2rss-t2 512, octane-si/-ssi 1024]; level 0 fits the memory [I]
+    */
+   levels = screen->tex_mem ? 10 : 11;
    while (levels > 7 && screen->tex_mem &&
           (4ull << (2 * (levels - 1))) > screen->tex_mem)
       levels--;
