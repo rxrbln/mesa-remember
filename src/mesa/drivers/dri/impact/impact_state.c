@@ -833,7 +833,9 @@ impact_invalidate_state(struct gl_context *ctx)
       imp->dirty |= IMPACT_ST_FOG;
    if (s & (_NEW_LIGHT_CONSTANTS | _NEW_LIGHT_STATE))
       imp->dirty |= IMPACT_ST_SHADE | IMPACT_ST_LIGHT | IMPACT_ST_MATERIAL;
-   if (s & _NEW_CURRENT_ATTRIB)
+   /* glMaterial outside Begin/End reaches Light.Material at vbo's copy to
+    * current (glBegin, flush): only _NEW_MATERIAL tells */
+   if (s & (_NEW_CURRENT_ATTRIB | _NEW_MATERIAL))
       imp->dirty |= IMPACT_ST_MATERIAL;
    if (s & _NEW_TRANSFORM)
       imp->dirty |= IMPACT_ST_TRANSFORM;
