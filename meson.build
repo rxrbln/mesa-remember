@@ -535,9 +535,17 @@ if with_egl and not _platforms.contains(egl_native_platform)
   error('-Degl-native-platform does not specify an enabled platform')
 endif
 
+# MIPS before release 2 has no UserLocal register: each rdhwr $29 (the ELF TLS
+# thread pointer) traps to the kernel's emulation, once per GL call.  Without
+# USE_ELF_TLS a single-threaded client takes the context from a global.
+mips_isa_rev = cc.get_define('__mips_isa_rev')
+mips_pre_r2 = (['mips', 'mips64'].contains(host_machine.cpu_family()) and
+               (mips_isa_rev == '' or mips_isa_rev.to_int() < 2))
+
 # Android uses emutls for versions <= P/28. For USE_ELF_TLS we need ELF TLS.
 use_elf_tls = false
 if (not ['freebsd', 'openbsd', 'haiku'].contains(host_machine.system()) and
+    not mips_pre_r2 and
     (not with_platform_android or get_option('platform-sdk-version') >= 29) and
     (not with_platform_windows or not with_shared_glapi))
   pre_args += '-DUSE_ELF_TLS'
