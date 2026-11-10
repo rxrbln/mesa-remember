@@ -167,7 +167,9 @@ static inline struct ody_renderbuffer *ody_renderbuffer(struct gl_renderbuffer *
 #define ODY_GE_STUB_759		5
 #define ODY_GE_STUB_682		6
 #define ODY_GE_STUB_6B7		7
-#define ODY_GE_STUB_LAST	ODY_GE_STUB_6B7
+#define ODY_GE_STUB_605		8
+#define ODY_GE_STUB_755		9
+#define ODY_GE_STUB_LAST	ODY_GE_STUB_755
 
 /* material attribute state, written when it changes (ge reference 5.4, 7) */
 struct ody_mat {

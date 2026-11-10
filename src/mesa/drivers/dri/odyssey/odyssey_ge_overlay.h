@@ -1642,8 +1642,11 @@ static const uint16_t ody_ge_overlay_sepspec_clip[ODY_GE_OVERLAY_LEN][6] = {
  * Stub records (ge reference 6, T): 0x462 every SetProgram; 0x0fa for unlit
  * texgen/clip planes, 0x5d4 for the fast directional lit list, 0x6ff for
  * the positional one, 0x682 / 0x6b7 for the two-sided 1 / 2 directional
- * lists with texgen/clip planes, each restored with its own record (the
- * boot image holds record t at target t; patch = own + 5).
+ * lists with texgen/clip planes, 0x605 / 0x755 for the NORMALIZE directional
+ * / positional NORMALIZE or local viewer cores with texgen, each restored
+ * with its own record (the boot image holds record t at target t; patch =
+ * own + 5; 0x755 lies in the overlay area, its own record is the resident
+ * overlay's).
  */
 static const uint16_t ody_ge_stub_rec[][6] = {
 	{ 0x0000, 0x0000, 0x0000, 0x0000, 0x0008, 0x0002 },	/* 1122: 0x462 (its own record) */
@@ -1662,6 +1665,10 @@ static const uint16_t ody_ge_stub_rec[][6] = {
 	{ 0x0b58, 0xc000, 0x0000, 0x7000, 0x1928, 0xb56b },	/* 1666: 0x682 own */
 	{ 0x0c60, 0xc000, 0x0000, 0x7300, 0x1928, 0x0001 },	/* 1724: 0x6b7 patched (two-side-lights2-clip1) */
 	{ 0x0c60, 0xc000, 0x0000, 0x7300, 0x1928, 0x0003 },	/* 1719: 0x6b7 own */
+	{ 0x018c, 0x0000, 0x0000, 0xd100, 0x1d58, 0x4201 },	/* 1546: 0x605 patched (texgen-sphere-lit-nrm, -nrm2) */
+	{ 0x018c, 0x0000, 0x0000, 0xd100, 0x1d58, 0x4203 },	/* 1541: 0x605 own */
+	{ 0x0210, 0x14d0, 0x0000, 0x9000, 0x0008, 0x0001 },	/* 0x755 patched (texgen-sphere-lit-pos-nrm, -pos-lv, -pos-nrm-lv) */
+	{ 0x0844, 0x0000, 0x0000, 0x9100, 0x1f08, 0x0000 },	/* 1877: 0x755 boot image (1-positional overlay) */
 };
 
 #endif

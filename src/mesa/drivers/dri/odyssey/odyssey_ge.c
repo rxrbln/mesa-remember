@@ -818,7 +818,7 @@ static bool ody_ge_light_program(struct gl_context *ctx, bool textured, struct o
  * 636 651 66b (@64b), 1 default positional 6e3 705 726 + overlay 1848
  * (@6ff), 2 default positional 738 75f 785 + overlay 2266 (@759).
  */
-static bool ody_ge_lit_core(struct gl_context *ctx, bool texgen, struct ody_ge *core,
+static bool ody_ge_lit_core(struct gl_context *ctx, bool tg, struct ody_ge *core,
 			    uint8_t *stub)
 {
 	static const uint16_t l437[] = { 0x437, 0x203, 0x467, 0x462 };
@@ -826,13 +826,31 @@ static bool ody_ge_lit_core(struct gl_context *ctx, bool texgen, struct ody_ge *
 	static const uint16_t l2pos[] = { 0x437, 0x203, 0x462 };
 	const struct gl_lightmodel *lm = &ctx->Light.Model;
 	struct ody_lights L;
+	bool nrm;
 
 	ody_ge_light_setup(ctx, &L);
-	/* no light: the 1-2 directional core, also with NORMALIZE (lights0-*clip*, -texgen-*) */
-	if (lm->LocalViewer || lm->TwoSide || (ctx->Transform.Normalize && L.n) ||
-	    lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR)
-		return ody_refuse(__LINE__);
 	if (L.dirspot)
+		return ody_refuse(__LINE__);
+	nrm = ctx->Transform.Normalize && L.n;
+	/*
+	 * texgen without planes (texgen-sphere-lit-nrm, -nrm2, -pos-nrm, -pos-lv,
+	 * -pos-nrm-lv, T): NORMALIZE 1-2 directional 5f4 60b 621 (@605); one
+	 * positional light with NORMALIZE / local viewer 738 75b 77d (@755)
+	 */
+	if (tg && !lm->TwoSide && lm->ColorControl != GL_SEPARATE_SPECULAR_COLOR) {
+		if (nrm && !lm->LocalViewer && L.ndir == L.n && L.n <= 2) {
+			*stub = ODY_GE_STUB_605;
+			return ody_ge_set(core, l437, 4, 0x5f4, 0x60b, 0x621, 0);
+		}
+		if ((nrm || lm->LocalViewer) && L.npos == L.n && L.n == 1) {
+			*stub = ODY_GE_STUB_755;
+			return ody_ge_set(core, l4ac, 4, 0x738, 0x75b, 0x77d,
+					  !lm->LocalViewer ? ODY_GE_OV_POS1_NRM :
+					  nrm ? ODY_GE_OV_POS1_NRM_LV : ODY_GE_OV_POS1_LV);
+		}
+	}
+	/* no light: the 1-2 directional core, also with NORMALIZE (lights0-*clip*, -texgen-*) */
+	if (lm->LocalViewer || lm->TwoSide || nrm || lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR)
 		return ody_refuse(__LINE__);
 	if (L.ndir == L.n && L.n <= 4) {
 		*stub = L.n <= 2 ? ODY_GE_STUB_5D4 : ODY_GE_STUB_64B;
@@ -1004,6 +1022,7 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 	 * the board and is not sent
 	 */
 	unsigned i, nextra = 0, nplanes = util_bitcount(clip);
+	bool tgnrm = false, nostub = false;
 	struct ody_ge core;
 
 	ody_ge_basic(textured, ge);
@@ -1090,19 +1109,23 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 		/* no light: as one directional light (lights0-two-clip1) */
 		dir1 = L.n <= 1 && L.ndir == L.n && !lm->LocalViewer && !ctx->Transform.Normalize;
 		dir2 = L.n == 2 && L.ndir == 2 && !lm->LocalViewer && !ctx->Transform.Normalize;
+		tgnrm = ctx->Transform.Normalize && L.n;
 
-		if (!ody_ge_lit_core(ctx, texgen, &core, &ge->patch)) {
-			if (texgen)
-				return ody_refuse(__LINE__);
+		if (!ody_ge_lit_core(ctx, texgen && !nplanes, &core, &ge->patch)) {
+			/* the reason ody_ge_lit_core recorded */
+			if (texgen && nplanes)
+				return false;
 			ge->patch = 0;
 			/*
-			 * two-sided + clip (GE reference 4, 6, T): 1 directional
-			 * 675 69a / 675 688 69a with @682, also textured and on the
-			 * software clip path (two-side-clip1/3/4, tex-two-side-clip1,
-			 * clipl-two-side); 2 directional untextured one pass 6a3 6d8 /
+			 * two-sided + clip or texgen (GE reference 4, 6, T): 1
+			 * directional 675 69a / 675 688 69a with @682, also textured
+			 * and on the software clip path (two-side-clip1/3/4,
+			 * tex-two-side-clip1, clipl-two-side, texgen-sphere-lit-two);
+			 * 2 directional untextured one pass 6a3 6d8 /
 			 * 6a3 6bd 6d8 with @6b7 (two-side-lights2-clip1)
 			 */
-			if (lm->TwoSide && dir1) {
+			if (lm->TwoSide && dir1 &&
+			    !(texgen && lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR)) {
 				static const uint16_t l2s[] = { 0x43c, 0x203, 0x467, 0x48e, 0x462 };
 
 				ody_ge_set(&core, l2s, 5, 0x675, 0x688, 0x69a, 0);
@@ -1112,6 +1135,17 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 
 				ody_ge_set(&core, l2s, 5, 0x6a3, 0x6bd, 0x6d8, 0);
 				ge->patch = ODY_GE_STUB_6B7;
+			} else if (texgen) {
+				/*
+				 * one directional light with local viewer or separate
+				 * specular (texgen-sphere-lit-lv, -sep, T): the list
+				 * without stub, the texgen programs between E and V
+				 */
+				if (L.n != 1 || L.ndir != 1 || lm->TwoSide || ctx->Transform.Normalize ||
+				    lm->LocalViewer == (lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR) ||
+				    !ody_ge_light_program(ctx, textured, &core) || core.entry[1] != 0x462)
+					return ody_refuse(__LINE__);
+				nostub = true;
 			} else if (ge->sclip) {
 				return !lm->TwoSide && dir1 && ody_ge_sclip_sepspec(ctx, ge);
 			} else if (ody_ge_light_program(ctx, textured, &core) &&
@@ -1144,8 +1178,15 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 		t.nprog = 0;
 		if (!ody_ge_texgen(ctx, &t))
 			return ody_refuse(__LINE__);
-		memcpy(extra, t.prog, t.nprog * sizeof(extra[0]));
-		nextra = t.nprog;
+		/* NORMALIZE: S/T sphere 7f 9f 6c 77 (texgen-sphere-lit-nrm*, T) */
+		if (tgnrm) {
+			if (t.nprog != 3 || t.prog[0] != 0x91)
+				return ody_refuse(__LINE__);
+			extra[nextra++] = 0x7f;
+			t.prog[0] = 0x9f;
+		}
+		memcpy(extra + nextra, t.prog, t.nprog * sizeof(extra[0]));
+		nextra += t.nprog;
 		ge->texgen_mask = t.texgen_mask;
 		memcpy(ge->texgen, t.texgen, sizeof(ge->texgen));
 	}
@@ -1154,10 +1195,20 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 		extra[nextra++] = texgen ? 0x28 : textured ? 0x1a : 0xc;
 	}
 	ge->nprog = 0;
-	ge->prog[ge->nprog++] = core.entry[0];
-	ge->prog[ge->nprog++] = core.entry[2];
-	ody_ge_list(ge, extra, nextra);
-	ody_ge_list(ge, core.prog, core.nprog);
+	if (nostub) {
+		unsigned v = 0;
+
+		while (core.prog[v + 1] != 0x203)
+			v++;
+		ody_ge_list(ge, core.prog, v);
+		ody_ge_list(ge, extra, nextra);
+		ody_ge_list(ge, core.prog + v, core.nprog - v);
+	} else {
+		ge->prog[ge->nprog++] = core.entry[0];
+		ge->prog[ge->nprog++] = core.entry[2];
+		ody_ge_list(ge, extra, nextra);
+		ody_ge_list(ge, core.prog, core.nprog);
+	}
 	ody_ge_entries(ge, core.entry[0], core.entry[1], core.entry[2]);
 	ge->overlay = core.overlay;
 	ody_ge_finish(ge, true);

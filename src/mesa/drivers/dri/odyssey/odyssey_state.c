@@ -626,22 +626,23 @@ static void ody_ge_put_record(ody_put_fn put, struct ody_context *octx, unsigned
 	put(octx, w, 7);
 }
 
+static const uint16_t (*const ody_ge_overlays[])[6] = {
+	[ODY_GE_OV_POS1] = ody_ge_overlay_pos1,
+	[ODY_GE_OV_POS1_NRM] = ody_ge_overlay_pos1_nrm,
+	[ODY_GE_OV_POS2] = ody_ge_overlay_pos2,
+	[ODY_GE_OV_SEPSPEC_TEX] = ody_ge_overlay_sepspec_tex,
+	[ODY_GE_OV_POS2_NRM] = ody_ge_overlay_pos2_nrm,
+	[ODY_GE_OV_POS1_LV] = ody_ge_overlay_pos1_lv,
+	[ODY_GE_OV_POS1_NRM_LV] = ody_ge_overlay_pos1_nrm_lv,
+	[ODY_GE_OV_SEPSPEC_CLIP] = ody_ge_overlay_sepspec_clip,
+};
+
 static void ody_ge_put_overlay(ody_put_fn put, struct ody_context *octx, unsigned id)
 {
-	static const uint16_t (*const tab[])[6] = {
-		[ODY_GE_OV_POS1] = ody_ge_overlay_pos1,
-		[ODY_GE_OV_POS1_NRM] = ody_ge_overlay_pos1_nrm,
-		[ODY_GE_OV_POS2] = ody_ge_overlay_pos2,
-		[ODY_GE_OV_SEPSPEC_TEX] = ody_ge_overlay_sepspec_tex,
-		[ODY_GE_OV_POS2_NRM] = ody_ge_overlay_pos2_nrm,
-		[ODY_GE_OV_POS1_LV] = ody_ge_overlay_pos1_lv,
-		[ODY_GE_OV_POS1_NRM_LV] = ody_ge_overlay_pos1_nrm_lv,
-		[ODY_GE_OV_SEPSPEC_CLIP] = ody_ge_overlay_sepspec_clip,
-	};
 	unsigned r;
 
 	for (r = 0; r < ODY_GE_OVERLAY_LEN; r++)
-		ody_ge_put_record(put, octx, ODY_GE_OVERLAY_BASE + r, tab[id][r]);
+		ody_ge_put_record(put, octx, ODY_GE_OVERLAY_BASE + r, ody_ge_overlays[id][r]);
 }
 
 /* stub id -> target, patched record, own record (indices into ody_ge_stub_rec) */
@@ -654,19 +655,24 @@ static const struct { uint16_t target; uint8_t patch, own; } ody_ge_stubs[] = {
 	[ODY_GE_STUB_759] = { 0x759, 11, 9 },
 	[ODY_GE_STUB_682] = { 0x682, 12, 13 },
 	[ODY_GE_STUB_6B7] = { 0x6b7, 14, 15 },
+	[ODY_GE_STUB_605] = { 0x605, 16, 17 },
+	[ODY_GE_STUB_755] = { 0x755, 18, 19 },
 };
 
 /*
- * Own record of a stub target: 0x759 lies in the overlay area, its own
- * record is the resident overlay's (2299 in the 2-positional overlay).
+ * Own record of a stub target: 0x759 and 0x755 lie in the overlay area,
+ * their own record is the resident overlay's (2299 in the 2-positional one).
  * libGLcore restores record 1881 there also with that overlay resident;
  * not copied (GE reference 6, I).
  */
-static unsigned ody_ge_stub_own(const struct ody_context *octx, unsigned id)
+static const uint16_t *ody_ge_stub_own(const struct ody_context *octx, unsigned id)
 {
 	if (id == ODY_GE_STUB_759 && octx->overlay_loaded == ODY_GE_OV_POS2)
-		return 10;
-	return ody_ge_stubs[id].own;
+		return ody_ge_stub_rec[10];
+	/* 0x755: the resident overlay's record, the boot image holds the 1-positional one */
+	if (id == ODY_GE_STUB_755 && octx->overlay_loaded)
+		return ody_ge_overlays[octx->overlay_loaded][0x755 - ODY_GE_OVERLAY_BASE];
+	return ody_ge_stub_rec[ody_ge_stubs[id].own];
 }
 
 /*
@@ -689,7 +695,7 @@ static void ody_ge_put_trailer(ody_put_fn put, struct ody_context *octx, const s
 					  ody_ge_stub_rec[ody_ge_stubs[i].own]);
 	} else {
 		ody_ge_put_record(put, octx, ody_ge_stubs[prev].target,
-				  ody_ge_stub_rec[ody_ge_stub_own(octx, prev)]);
+				  ody_ge_stub_own(octx, prev));
 	}
 	if (overlay)
 		ody_ge_put_overlay(put, octx, ge->overlay);
