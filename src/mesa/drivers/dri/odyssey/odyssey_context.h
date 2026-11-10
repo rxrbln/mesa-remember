@@ -294,8 +294,9 @@ struct ody_context {
 	bool no_direct;			/* ODYSSEY_DIRECT=0: every draw through tnl */
 	GLuint *direct_elts;		/* indices of a direct indexed draw */
 	GLuint direct_elts_size;
-	GLfloat *direct_col;		/* unsigned byte colours of a direct draw as floats */
-	GLuint direct_col_size;
+	const GLubyte *tcl_col_ub;	/* unsigned byte colours of a direct draw, else NULL */
+	unsigned tcl_col_ub_stride, tcl_col_ub_size;
+	uint32_t vtx_col_ub;		/* the last of them sent (with vtx_cur bit 0) */
 	bool no_frame_end;		/* ODYSSEY_FRAME_END=0: swaps drain the batches first */
 	bool frame_end_next;		/* the next batch carries SUBMIT_FLAG_FRAME_END */
 	const struct ody_bo *fe_bo;	/* window of the last frame end (no reference) */

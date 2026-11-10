@@ -657,14 +657,27 @@ static void ody_tcl_vert(struct gl_context *ctx, GLuint e)
 	struct ody_context *octx = ody_context(ctx);
 	const GLvector4f *vpos = octx->tcl_pos, *vcol = octx->tcl_col, *vtex = octx->tcl_tex;
 	const GLfloat *p = ody_vec(vpos, e), *c = ody_vec(vcol, e);
-	GLfloat pos[4] = { p[0], p[1], 0.0f, 1.0f }, col[4] = { c[0], c[1], c[2], 1.0f };
+	GLfloat pos[4] = { p[0], p[1], 0.0f, 1.0f }, col[4];
+
+	if (octx->tcl_col_ub) {
+		const GLubyte *b = octx->tcl_col_ub + e * octx->tcl_col_ub_stride;
+		unsigned k;
+
+		for (k = 0; k < 4; k++)
+			col[k] = k < octx->tcl_col_ub_size ? UBYTE_TO_FLOAT(b[k]) : 1.0f;
+	} else {
+		col[0] = c[0];
+		col[1] = c[1];
+		col[2] = c[2];
+		col[3] = 1.0f;
+	}
 	GLfloat tex[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 
 	if (vpos->size > 2)
 		pos[2] = p[2];
 	if (vpos->size > 3)
 		pos[3] = p[3];
-	if (vcol->size > 3)
+	if (!octx->tcl_col_ub && vcol->size > 3)
 		col[3] = c[3];
 	if (vtex) {
 		const GLfloat *t = ody_vec(vtex, e);
@@ -709,6 +722,9 @@ static void ody_tcl_verts(struct ody_context *octx, const GLuint *elts, GLuint f
 	uint32_t c0 = octx->vtx_col[0], c1 = octx->vtx_col[1], c2 = octx->vtx_col[2];
 	uint32_t c3 = octx->vtx_col[3];
 	uint32_t n0 = octx->vtx_nrm[0], n1 = octx->vtx_nrm[1], n2 = octx->vtx_nrm[2];
+	const GLubyte *cub = octx->tcl_col_ub;
+	const unsigned cub_stride = octx->tcl_col_ub_stride, cub_size = octx->tcl_col_ub_size;
+	uint32_t cub_last = octx->vtx_col_ub;
 	uint32_t *w;
 	GLuint k;
 
@@ -717,7 +733,23 @@ static void ody_tcl_verts(struct ody_context *octx, const GLuint *elts, GLuint f
 	for (k = from; k < from + n; k++) {
 		const GLuint e = elts ? elts[k] : k;
 
-		if (col_var || !(cur & 1)) {
+		if (cub) {
+			/* unsigned byte colours as Color4ub, zero-extended bytes (3D 11, T) */
+			const GLubyte *c = cub + e * cub_stride;
+			const uint32_t a = cub_size > 3 ? c[3] : 0xff;
+			const uint32_t packed = c[0] | c[1] << 8 | c[2] << 16 | a << 24;
+
+			if (!(cur & 1) || packed != cub_last) {
+				w[0] = ODY_COLOR4UB;
+				w[1] = c[0];
+				w[2] = c[1];
+				w[3] = c[2];
+				w[4] = a;
+				w += 5;
+				cub_last = packed;
+				cur |= 1;
+			}
+		} else if (col_var || !(cur & 1)) {
 			const uint32_t *c = ody_vecu(vc, e);
 			const uint32_t r = ody_clamp01_bits(c[0]), g = ody_clamp01_bits(c[1]);
 			const uint32_t bl = ody_clamp01_bits(c[2]);
@@ -798,6 +830,7 @@ static void ody_tcl_verts(struct ody_context *octx, const GLuint *elts, GLuint f
 	}
 	octx->cmd_count = w - octx->cmd;
 	octx->vtx_cur = cur;
+	octx->vtx_col_ub = cub_last;
 	octx->vtx_col[0] = c0;
 	octx->vtx_col[1] = c1;
 	octx->vtx_col[2] = c2;
@@ -1526,34 +1559,17 @@ static bool ody_direct_attr(struct gl_context *ctx, gl_vert_attrib attr, GLuint 
 	} else {
 		ptr = attrib->Ptr;
 	}
-	/* unsigned byte colours as floats, as tnl's import */
+	/* unsigned byte colours go as Color4ub (ody_tcl_verts); v a placeholder */
 	if (attrib->Format.Type == GL_UNSIGNED_BYTE) {
-		const unsigned sz = attrib->Format.Size;
-		GLfloat *f;
-		GLuint i, k;
+		static const GLfloat zero[4];
 
-		if (count * 4 > octx->direct_col_size) {
-			f = realloc(octx->direct_col, count * 4 * sizeof(*f));
-			if (!f)
-				return false;
-			octx->direct_col = f;
-			octx->direct_col_size = count * 4;
-		}
-		f = octx->direct_col;
-		for (i = 0; i < count; i++, ptr += binding->Stride, f += 4) {
-			for (k = 0; k < sz; k++)
-				f[k] = UBYTE_TO_FLOAT(ptr[k]);
-			if (sz == 3)
-				f[3] = 1.0f;
-			if (!binding->Stride) {
-				count = 1;
-				break;
-			}
-		}
-		v->data = (GLfloat (*)[4])octx->direct_col;
-		v->start = octx->direct_col;
+		octx->tcl_col_ub = ptr;
+		octx->tcl_col_ub_stride = binding->Stride;
+		octx->tcl_col_ub_size = attrib->Format.Size;
+		v->data = (GLfloat (*)[4])zero;
+		v->start = (GLfloat *)zero;
 		v->count = count;
-		v->stride = binding->Stride ? 4 * sizeof(GLfloat) : 0;
+		v->stride = 1;
 		v->size = 4;
 		v->flags = 0xf | VEC_NOT_WRITEABLE;
 		v->storage = NULL;
@@ -1695,6 +1711,7 @@ bool ody_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prims, uns
 		ody_tcl_prims(ctx, prims, nr_prims, ib ? octx->direct_elts : NULL);
 		octx->tcl_pos = octx->tcl_col = octx->tcl_tex = octx->tcl_nrm = NULL;
 	}
+	octx->tcl_col_ub = NULL;
 	for (i = 0; i < nmapped; i++)
 		ctx->Driver.UnmapBuffer(ctx, mapped[i], MAP_INTERNAL);
 	return ok;

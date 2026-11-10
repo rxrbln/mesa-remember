@@ -29,6 +29,7 @@
 #define ODY_COLOR4F		0xc580d015
 #define ODY_TEXCOORD2F		0xc380c821
 #define ODY_TEXCOORD4F		0xc380d025
+#define ODY_COLOR4UB		0xc580d00f	/* + four zero-extended bytes (3D 11, T) */
 #define ODY_CLEAR_RECT		0x8f80a944	/* + R G B A x0 y0 z x1 y1 z */
 #define ODY_PIXEL_RECT		0xcf80a92f	/* + R G B A x0 y0 z x1 y1 z */
 #define ODY_FAST_CLEAR_RECT	0x8f80a92f	/* in Begin 0x0a, + R G B A x0 y0 z x1 y1 z */

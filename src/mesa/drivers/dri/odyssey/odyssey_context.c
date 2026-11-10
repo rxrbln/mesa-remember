@@ -586,7 +586,6 @@ void ody_destroy_context(__DRIcontext *dri)
 	}
 	ody_bo_reference(&octx->scratch, NULL);
 	free(octx->direct_elts);
-	free(octx->direct_col);
 	ody_bo_reference(&octx->rgba4_stage, NULL);
 	_mesa_reference_texobj(&octx->tex_bound, NULL);
 	if (octx->hwctx) {
