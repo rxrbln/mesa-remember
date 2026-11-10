@@ -176,7 +176,9 @@ void ody_xform_blocks(const struct ody_xform *xf, const GLfloat *M, const GLfloa
 	const double A = xf->A, B = xf->B, C = xf->C, D = xf->D;
 	const bool exact_zw = P && (float)A == P[10] && (float)B == P[11];
 	const double K = (-((double)xf->zs * 16.0) / ((xf->f - xf->n) * 0.5)) * K_COMB;
-	const double L = (double)xf->zc * 16.0 + K * ((xf->f + xf->n) * 0.5);
+	/* DepthRange(n, n): the flat depth a hair below, as ody_xform_blocks_sw */
+	const double L = ((double)xf->zc * 16.0 + K * ((xf->f + xf->n) * 0.5)) *
+			 (xf->zs == 0.0f ? 1.0 - 1.0 / 1048576.0 : 1.0);
 	unsigned k;
 
 	for (k = 0; k < 4; k++) {
@@ -233,6 +235,15 @@ bool ody_xform_blocks_sw(const struct ody_xform *xf, uint32_t comb[16], uint32_t
 	v1df[0] = v1df[1] = v1df[3] = 0;
 	v1df[2] = ody_fui((float)(1.0 / ODY_SW_Z));
 	return true;
+}
+
+/* the source line of the last check that refused the GE (ODYSSEY_STATS) */
+int ody_ge_why;
+
+static bool ody_refuse(int line)
+{
+	ody_ge_why = line;
+	return false;
 }
 
 /* __glOdysseyWindowToEyeZ (S) */
@@ -738,14 +749,14 @@ static bool ody_ge_light_program(struct gl_context *ctx, bool textured, struct o
 	ody_ge_light_setup(ctx, &L);
 	/* libGLcore drops the spot of directional lights; GL applies it (software transform) */
 	if (L.dirspot)
-		return false;
+		return ody_refuse(__LINE__);
 
 	if (sep) {
 		const GLfloat *sp = ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_SPECULAR];
 
 		/* textured: always 300 39c 441, spots not in the list, 2de kept (GE reference 4) */
 		if (lv || two || nrm || !*n || !(sp[0] || sp[1] || sp[2]))
-			return false;
+			return ody_refuse(__LINE__);
 		if (*n == 1 && L.ndir == 1)
 			return ody_ge_set(ge, lsep, 5, 0x738, 0x462, 0x462, ODY_GE_OV_SEPSPEC_TEX);
 		return ody_ge_general(ge, L.k, L.att, *n, false, false, false, true);
@@ -784,7 +795,7 @@ static bool ody_ge_light_program(struct gl_context *ctx, bool textured, struct o
 				 ody_ge_set(ge, l2pos, 3, 0x738, 0x75f, 0x785, ODY_GE_OV_POS2);
 	}
 	if (!*n)
-		return false;
+		return ody_refuse(__LINE__);
 	return ody_ge_general(ge, L.k, L.att, *n, lv, two, nrm, false);
 }
 
@@ -805,10 +816,10 @@ static bool ody_ge_lit_core(struct gl_context *ctx, bool texgen, struct ody_ge *
 
 	if (lm->LocalViewer || lm->TwoSide || ctx->Transform.Normalize ||
 	    lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR)
-		return false;
+		return ody_refuse(__LINE__);
 	ody_ge_light_setup(ctx, &L);
 	if (L.dirspot)
-		return false;
+		return ody_refuse(__LINE__);
 	if (L.n && L.ndir == L.n && L.n <= 4) {
 		*stub = L.n <= 2 ? ODY_GE_STUB_5D4 : ODY_GE_STUB_64B;
 		return L.n <= 2 ? ody_ge_set(core, l437, 4, 0x5c9, 0x5da, 0x5ea, 0) :
@@ -822,7 +833,7 @@ static bool ody_ge_lit_core(struct gl_context *ctx, bool texgen, struct ody_ge *
 		*stub = ODY_GE_STUB_759;
 		return ody_ge_set(core, l2pos, 3, 0x738, 0x75f, 0x785, ODY_GE_OV_POS2);
 	}
-	return false;
+	return ody_refuse(__LINE__);
 }
 
 /*
@@ -868,15 +879,15 @@ static bool ody_ge_texgen(struct gl_context *ctx, struct ody_ge *ge)
 		else if (g[c]->Mode == GL_EYE_LINEAR || g[c]->Mode == GL_OBJECT_LINEAR)
 			lin = true;
 		else
-			return false;
+			return ody_refuse(__LINE__);
 	}
 	/* untraced: S+T sphere with R/Q, T sphere with linear S */
 	if ((en & (S_BIT | T_BIT)) == (S_BIT | T_BIT) && g[0]->Mode == GL_SPHERE_MAP &&
 	    g[1]->Mode == GL_SPHERE_MAP && (en & (R_BIT | Q_BIT)))
-		return false;
+		return ody_refuse(__LINE__);
 	if ((en & (S_BIT | T_BIT)) == (S_BIT | T_BIT) && g[1]->Mode == GL_SPHERE_MAP &&
 	    g[0]->Mode != GL_SPHERE_MAP)
-		return false;
+		return ody_refuse(__LINE__);
 	/*
 	 * GE reference 4 (T for all traced subsets): 91 if a sphere map, 33 if
 	 * a linear coordinate, then per coordinate S 4d/52, T 57/5c, R 61, Q 66,
@@ -906,26 +917,6 @@ static bool ody_ge_texgen(struct gl_context *ctx, struct ody_ge *ge)
 	ge->prog[ge->nprog++] = pair && lin ? 0x6b : 0x6c;
 	ge->prog[ge->nprog++] = 0x77;
 	return true;
-}
-
-/*
- * Near/far planes of a depth range other than [0, 1], after the user
- * planes (depthrange-clip1, T): (0, 0, s, s f) and (0, 0, -s, -s n) with
- * n, f the eye distances of the projection and s the sign of f - n.  The
- * identity projection gives the traced (0, 0, -1, 1) / (0, 0, 1, 1)
- * (depthrange, -clip1, -lit, xform-viewport); depthrange-frustum
- * (Frustum 1..100) traces (0, 0, 1, 100) / (0, 0, -1, -1), which constant
- * clip-space planes would not give.
- */
-static void ody_ge_depth_planes(struct gl_context *ctx, struct ody_ge *ge)
-{
-	const struct ody_xform *xf = &ody_context(ctx)->xf;
-	const float sg = xf->f - xf->n < 0.0 ? -1.0f : 1.0f;
-	const float a[4] = { 0.0f, 0.0f, sg, sg * (float)xf->f };
-	const float b[4] = { 0.0f, 0.0f, -sg, -sg * (float)xf->n };
-
-	ody_ge_colour(ge->clip[ge->nclip++], a);
-	ody_ge_colour(ge->clip[ge->nclip++], b);
 }
 
 /* s_m s_l of every enabled light is zero for the face */
@@ -962,7 +953,7 @@ static bool ody_ge_sclip_sepspec(struct gl_context *ctx, struct ody_ge *ge)
 
 	if (ctx->Light.Model.ColorControl != GL_SEPARATE_SPECULAR_COLOR || ody_spec_zero(ctx, 0) ||
 	    !(sp[0] || sp[1] || sp[2]))
-		return false;
+		return ody_refuse(__LINE__);
 	ody_ge_set(ge, p1, ARRAY_SIZE(p1), 0x738, 0x462, 0x462, ODY_GE_OV_SEPSPEC_CLIP);
 	l = ge->nprog;
 	ody_ge_set(&second, p2, ARRAY_SIZE(p2), 0x290, 0x462, 0x462, 0);
@@ -989,22 +980,19 @@ static bool ody_ge_sclip_sepspec(struct gl_context *ctx, struct ody_ge *ge)
 bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 {
 	const GLbitfield clip = ctx->Transform.ClipPlanesEnabled;
-	const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
-	const bool depth = vp->Near != 0.0 || vp->Far != 1.0;
 	const bool texgen = textured && ctx->Texture.FixedFuncUnit[0].TexGenEnabled;
 	const bool lit = ctx->Light.Enabled;
 	uint16_t extra[ODY_GE_MAX_PROG];
-	unsigned i, nextra = 0, nplanes = util_bitcount(clip) + (depth ? 2 : 0);
+	/*
+	 * A depth range other than [0, 1] is carried by the transform rows (K
+	 * and L of ody_xform_blocks), as libGLcore does for DepthRange(1, 1)
+	 * (q3sky capture); its near/far plane pair (GE reference 5.7) stopped
+	 * the board and is not sent
+	 */
+	unsigned i, nextra = 0, nplanes = util_bitcount(clip);
 	struct ody_ge core;
 
 	ody_ge_basic(textured, ge);
-	/*
-	 * the depth range's plane pair stopped the board (untextured with near
-	 * clipping, textured on the software clip path; projections other than
-	 * the two traced): the software transform until it is decoded
-	 */
-	if (depth)
-		return false;
 	/* light-model ambient: also sent when lighting goes off (ge reference 5.3) */
 	ody_ge_colour(ge->scene, ctx->Light.Model.Ambient);
 	if (textured && ctx->Texture._TexMatEnabled) {
@@ -1022,8 +1010,8 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 	 */
 	ge->gep = MIN2(nplanes, textured ? 1u : 3u);
 	if (nplanes > ge->gep) {
-		if (nplanes > 6 || depth || ody_context(ctx)->vtx_lines)
-			return false;
+		if (nplanes > 6 || ody_context(ctx)->vtx_lines)
+			return ody_refuse(__LINE__);
 		/*
 		 * lit (GE reference 8): generated vertices carry the host-lit
 		 * colour as emission (traced textured; untextured, clip4-lit and
@@ -1040,16 +1028,16 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 			if (ctx->Transform.Normalize || ctx->Transform.RescaleNormals ||
 			    ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_DIFFUSE][3] != 1.0f ||
 			    (two && ctx->Light.Material.Attrib[MAT_ATTRIB_BACK_DIFFUSE][3] != 1.0f))
-				return false;
+				return ody_refuse(__LINE__);
 			if ((two || cm) && (!ody_spec_zero(ctx, 0) || (two && !ody_spec_zero(ctx, 1))))
-				return false;
+				return ody_refuse(__LINE__);
 			if (lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR && (two || cm || !textured))
-				return false;
+				return ody_refuse(__LINE__);
 			/* clipl-colormat-ad / -d: FRONT AMBIENT_AND_DIFFUSE or DIFFUSE */
 			if (cm && (two || ody_context(ctx)->vtx_alpha ||
 				   (cmb != (MAT_BIT_FRONT_AMBIENT | MAT_BIT_FRONT_DIFFUSE) &&
 				    cmb != MAT_BIT_FRONT_DIFFUSE)))
-				return false;
+				return ody_refuse(__LINE__);
 		}
 		ge->sclip = true;
 		ody_ge_colour(ge->sclip_colour, ctx->Current.Attrib[VERT_ATTRIB_COLOR0]);
@@ -1062,8 +1050,6 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 		/* enabled planes packed into consecutive slots, eye space (ValidateClipPlanes, S) */
 		while (m)
 			ody_ge_colour(ge->clip[ge->nclip++], ctx->Transform.EyeUserPlane[u_bit_scan(&m)]);
-		if (depth)
-			ody_ge_depth_planes(ctx, ge);
 	}
 	/* texgen without texture: the planes, no pre-program and no stub (GE reference 4a) */
 	if (!textured && ctx->Texture.FixedFuncUnit[0].TexGenEnabled) {
@@ -1092,7 +1078,7 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 
 		if (!ody_ge_lit_core(ctx, texgen, &core, &ge->patch)) {
 			if (texgen)
-				return false;
+				return ody_refuse(__LINE__);
 			ge->patch = 0;
 			/*
 			 * two-sided + clip (GE reference 4, 6, T): 1 directional
@@ -1130,19 +1116,19 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 				ody_ge_finish(ge, true);
 				return true;
 			} else {
-				return false;
+				return ody_refuse(__LINE__);
 			}
 		}
 		/* texgen with planes traced lit with one light only (GE reference 4a) */
 		if (texgen && nplanes && util_bitcount(l) != 1)
-			return false;
+			return ody_refuse(__LINE__);
 	}
 	if (texgen) {
 		struct ody_ge t = *ge;
 
 		t.nprog = 0;
 		if (!ody_ge_texgen(ctx, &t))
-			return false;
+			return ody_refuse(__LINE__);
 		memcpy(extra, t.prog, t.nprog * sizeof(extra[0]));
 		nextra = t.nprog;
 		ge->texgen_mask = t.texgen_mask;
@@ -1203,6 +1189,6 @@ bool ody_tcl_capable(struct gl_context *ctx)
 	if (ctx->RenderMode != GL_RENDER || ctx->VertexProgram.Enabled ||
 	    ctx->Fog.FogCoordinateSource != GL_FRAGMENT_DEPTH_EXT ||
 	    ctx->Point._Attenuated || ody_context(ctx)->vtx_materials)
-		return false;
+		return ody_refuse(__LINE__);
 	return true;
 }
