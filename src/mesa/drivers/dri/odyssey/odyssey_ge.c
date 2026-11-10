@@ -216,11 +216,19 @@ bool ody_xform_blocks_sw(const struct ody_xform *xf, uint32_t comb[16], uint32_t
 	const double K = (-((double)xf->zs * 16.0) / ((xf->f - xf->n) * 0.5)) * K_COMB;
 	const double L = (double)xf->zc * 16.0 + K * ((xf->f + xf->n) * 0.5);
 
+	/*
+	 * DepthRange(n, n): a flat depth compared with a clear of the same
+	 * value; the board's perspective interpolation lifted it at some pixels
+	 * of Quake 3's sky polygons (GL_LEQUAL failed, the old frame showed),
+	 * so it stays 2^-20 below (about 16 of the 24 stored bits' units)
+	 */
+	const double flat = xf->zs == 0.0f ? 1.0 - 1.0 / 1048576.0 : 1.0;
+
 	ody_xform_blocks(xf, ident, ident, NULL, comb, v1df);
 	if (xf->D != 0.0 || xf->B == 0.0)
 		return false;
 	comb[8] = comb[9] = 0;
-	comb[10] = ody_fui((float)(L / ODY_SW_Z));
+	comb[10] = ody_fui((float)(L * flat / ODY_SW_Z));
 	comb[11] = ody_fui((float)(K / xf->B));
 	v1df[0] = v1df[1] = v1df[3] = 0;
 	v1df[2] = ody_fui((float)(1.0 / ODY_SW_Z));
