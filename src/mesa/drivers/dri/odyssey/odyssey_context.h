@@ -294,6 +294,7 @@ struct ody_context {
 	unsigned nstats, stats_cap;
 	uint64_t stats_ge, stats_swrast, stats_swaps;
 	bool stats_on;
+	unsigned stats_every;		/* ODYSSEY_STATS=N > 1: print every N swaps, else 256 */
 	bool no_direct;			/* ODYSSEY_DIRECT=0: every draw through tnl */
 	GLuint *direct_elts;		/* indices of a direct indexed draw */
 	GLuint direct_elts_size;

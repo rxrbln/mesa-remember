@@ -1898,6 +1898,21 @@ void ody_stats_print(struct ody_context *octx, bool final)
 	for (i = 0; i < octx->nstats; i++)
 		fprintf(stderr, "odyssey stats: software transform %llu (odyssey_ge.c:%d)\n",
 			(unsigned long long)octx->ge_stats[i].draws, octx->ge_stats[i].line);
+	if (octx->stats) {
+		const uint64_t *st = octx->st;
+
+		fprintf(stderr, "odyssey stats: %llu words in %llu submits; validate %llu words / %llu "
+			"(ge %llu, raster %llu, texture %llu in %llu), %llu texture-only; GE vertices %llu words in %llu draws\n",
+			(unsigned long long)st[ODY_ST_WORDS], (unsigned long long)st[ODY_ST_SUBMITS],
+			(unsigned long long)st[ODY_ST_VALIDATE], (unsigned long long)st[ODY_ST_NVALIDATE],
+			(unsigned long long)st[ODY_ST_GE], (unsigned long long)st[ODY_ST_RASTER],
+			(unsigned long long)st[ODY_ST_TEX], (unsigned long long)st[ODY_ST_NTEX],
+			(unsigned long long)st[ODY_ST_NTEXONLY],
+			(unsigned long long)st[ODY_ST_TCL], (unsigned long long)st[ODY_ST_NTCL]);
+		fprintf(stderr, "odyssey stats: %llu ms in %llu batch slot waits, %llu ms in %llu drains\n",
+			(unsigned long long)st[ODY_ST_QWAIT_NS] / 1000000, (unsigned long long)st[ODY_ST_NQWAIT],
+			(unsigned long long)st[ODY_ST_DRAIN_NS] / 1000000, (unsigned long long)st[ODY_ST_NDRAIN]);
+	}
 	if (!final)
 		return;
 	free(octx->ge_stats);

@@ -457,8 +457,9 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	/* 512 below 128 MiB, 2048 at 128 MiB (variants reference 3.2, S + T) */
 	ctx->Const.MaxTextureSize = octx->screen->board_mem < (128ull << 20) ? 512 : 2048;
 	ctx->Const.StripTextureBorder = GL_TRUE;
+	/* one drawn colour buffer; any of the attachments through glDrawBuffer */
 	ctx->Const.MaxDrawBuffers = 1;
-	ctx->Const.MaxColorAttachments = 1;
+	ctx->Const.MaxColorAttachments = MAX_COLOR_ATTACHMENTS;
 	/* 12 bit fields of the scissor word (3D 9) */
 	ctx->Const.MaxViewportWidth = 4096;
 	ctx->Const.MaxViewportHeight = 4096;
@@ -517,6 +518,8 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	}
 	octx->no_tcl = driQueryOptionb(&octx->optionCache, "odyssey_no_tcl");
 	octx->stats_on = getenv("ODYSSEY_STATS") && atoi(getenv("ODYSSEY_STATS"));
+	octx->stats_every = octx->stats_on && atoi(getenv("ODYSSEY_STATS")) > 1 ?
+			     atoi(getenv("ODYSSEY_STATS")) : 256;
 	octx->tex_downscale = driQueryOptionb(&octx->optionCache, "odyssey_tex_downscale");
 	octx->tex_reduce = driQueryOptionb(&octx->optionCache, "odyssey_tex_reduce");
 	octx->trace_marks = env_var_as_boolean("ODYSSEY_TRACE_MARKS", false);
@@ -561,7 +564,6 @@ void ody_destroy_context(__DRIcontext *dri)
 
 	if (!octx)
 		return;
-	ody_stats_print(octx, true);
 	ctx = &octx->ctx;
 	/* texture objects go through the current context's DeleteTexture */
 	if (cur != ctx)
@@ -570,21 +572,7 @@ void ody_destroy_context(__DRIcontext *dri)
 	FLUSH_VERTICES(ctx, 0, 0);
 	if (octx->cmd)
 		ody_cmd_finish(octx);
-	if (octx->stats) {
-		const uint64_t *st = octx->st;
-
-		fprintf(stderr, "odyssey stats: %llu words in %llu submits; validate %llu words / %llu "
-			"(ge %llu, raster %llu, texture %llu in %llu), %llu texture-only; GE vertices %llu words in %llu draws\n",
-			(unsigned long long)st[ODY_ST_WORDS], (unsigned long long)st[ODY_ST_SUBMITS],
-			(unsigned long long)st[ODY_ST_VALIDATE], (unsigned long long)st[ODY_ST_NVALIDATE],
-			(unsigned long long)st[ODY_ST_GE], (unsigned long long)st[ODY_ST_RASTER],
-			(unsigned long long)st[ODY_ST_TEX], (unsigned long long)st[ODY_ST_NTEX],
-			(unsigned long long)st[ODY_ST_NTEXONLY],
-			(unsigned long long)st[ODY_ST_TCL], (unsigned long long)st[ODY_ST_NTCL]);
-		fprintf(stderr, "odyssey stats: %llu ms in %llu batch slot waits, %llu ms in %llu drains\n",
-			(unsigned long long)st[ODY_ST_QWAIT_NS] / 1000000, (unsigned long long)st[ODY_ST_NQWAIT],
-			(unsigned long long)st[ODY_ST_DRAIN_NS] / 1000000, (unsigned long long)st[ODY_ST_NDRAIN]);
-	}
+	ody_stats_print(octx, true);
 	ody_bo_reference(&octx->scratch, NULL);
 	free(octx->direct_elts);
 	ody_bo_reference(&octx->rgba4_stage, NULL);

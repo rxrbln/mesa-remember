@@ -84,7 +84,7 @@ static void ody_dri2_flush_with_flags(__DRIcontext *dri, __DRIdrawable *drawable
 	if (reason == __DRI2_THROTTLE_SWAPBUFFER) {
 		ody_mark(octx, "swap");
 		/* SIGINT ends demos without a context destroy */
-		if (octx->stats_on && !(++octx->stats_swaps & 255))
+		if (octx->stats_on && !(++octx->stats_swaps % octx->stats_every))
 			ody_stats_print(octx, false);
 	}
 }
