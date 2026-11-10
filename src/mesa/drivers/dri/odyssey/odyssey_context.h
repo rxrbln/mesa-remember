@@ -268,6 +268,8 @@ struct ody_context {
 	bool hold_next;			/* the next batch ends inside a pixel transfer */
 	uint32_t hold_close[ODY_PIXEL_END_DW];	/* its end words */
 	unsigned hold_close_ndw;
+	struct ody_bo *xfer_next;	/* stage of the transfer after the next batch */
+	struct drm_odyssey_xfer xfer_args;
 	uint64_t last_fence;
 	/* asynchronous submission: batches queued to a submit thread (odyssey_cmd.c) */
 	bool async;
@@ -443,6 +445,8 @@ void ody_cmd_flush(struct ody_context *octx);
 void ody_cmd_drain(struct ody_context *octx);
 void ody_cmd_finish(struct ody_context *octx);
 void ody_cmd_finish_hold(struct ody_context *octx, enum ody_pixel_end end);
+void ody_cmd_flush_xfer(struct ody_context *octx, enum ody_pixel_end end,
+			const struct drm_odyssey_xfer *xf, struct ody_bo *stage);
 unsigned ody_pixel_end_words(const struct ody_context *octx, enum ody_pixel_end kind, bool unit,
 			     uint32_t *w);
 void ody_emit_pixel_end_kind(struct ody_context *octx, enum ody_pixel_end kind, bool unit);

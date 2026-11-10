@@ -47,6 +47,10 @@ struct ody_batch {
 	unsigned cmd_size, rst_size, bos_size, nbos;
 	struct ody_bo **bo_refs;
 	unsigned bo_refs_size;
+	/* a transfer after the batch (ody_cmd_flush_xfer): the stage until it retires */
+	struct drm_odyssey_xfer xfer;
+	struct ody_bo *xfer_stage;
+	int xfer_err;
 };
 /* words a primitive may run past the batch limit (one vertex and End) */
 #define ODY_CMD_PRIM_SLACK	64
@@ -263,6 +267,10 @@ static void ody_batch_exec(void *job, void *gdata, int thread_index)
 		pinned = true;
 	}
 	b->err = drmIoctl(b->fd, DRM_IOCTL_ODYSSEY_SUBMIT, &b->sub) ? errno : 0;
+	/* the board holds the batch's pixel state for the transfer; WAIT: the next batch after it */
+	if (b->xfer_stage)
+		b->xfer_err = b->err ? b->err :
+			      drmIoctl(b->fd, DRM_IOCTL_ODYSSEY_XFER, &b->xfer) ? errno : 0;
 }
 
 static void ody_submit_result(struct ody_context *octx, int err, unsigned ndw, uint64_t fence)
@@ -293,6 +301,13 @@ static void ody_batch_retire(struct ody_context *octx, struct ody_batch *b)
 	}
 	util_queue_fence_wait(&b->fence);
 	ody_submit_result(octx, b->err, b->sub.ndw, b->sub.fence);
+	if (b->xfer_stage) {
+		if (b->xfer_err)
+			fprintf(stderr, "odyssey: queued transfer of %ux%u failed: %s\n", b->xfer.width,
+				b->xfer.height, strerror(b->xfer_err));
+		b->xfer_stage->last_fence = b->xfer.fence;
+		ody_bo_reference(&b->xfer_stage, NULL);
+	}
 	for (i = 0; i < b->nbos; i++)
 		ody_bo_reference(&b->bo_refs[i], NULL);
 	b->nbos = 0;
@@ -354,6 +369,12 @@ static void ody_cmd_queue(struct ody_context *octx, const struct drm_odyssey_sub
 	b->err = 0;
 	b->queued = true;
 	b->serial = ++octx->batch_serial;
+	if (octx->xfer_next) {
+		b->xfer = octx->xfer_args;
+		b->xfer_err = 0;
+		b->xfer_stage = octx->xfer_next;
+		octx->xfer_next = NULL;
+	}
 	if (sub->flags & ODYSSEY_SUBMIT_FLAG_FRAME_END)
 		octx->fe_serial = b->serial;
 	util_queue_add_job(&octx->submit_q, b, &b->fence, ody_batch_exec, NULL, 0);
@@ -416,6 +437,13 @@ void ody_cmd_flush(struct ody_context *octx)
 		octx->first_submit = false;
 		ody_submit_result(octx, err, octx->cmd_count, sub.fence);
 		ody_cmd_drop_bos(octx);
+		if (octx->xfer_next) {
+			if (err || drmIoctl(octx->screen->fd, DRM_IOCTL_ODYSSEY_XFER, &octx->xfer_args))
+				fprintf(stderr, "odyssey: transfer of %ux%u failed\n", octx->xfer_args.width,
+					octx->xfer_args.height);
+			octx->xfer_next->last_fence = octx->xfer_args.fence;
+			ody_bo_reference(&octx->xfer_next, NULL);
+		}
 	}
 	octx->cmd_count = 0;
 	octx->vtx_cur = 0;
@@ -470,6 +498,34 @@ void ody_cmd_finish_hold(struct ody_context *octx, enum ody_pixel_end end)
 	/* the kernel ends the transfer with them when the hold is broken */
 	octx->hold_close_ndw = ody_pixel_end_words(octx, end, false, octx->hold_close);
 	ody_cmd_finish(octx);
+}
+
+/*
+ * The batch with the pixel program state of a transfer to the board, the
+ * transfer (with ODYSSEY_XFER_FLAG_WAIT) queued after it: the submit thread
+ * runs both in order, the GL thread does not wait.  The kernel's XFER waits
+ * for the batches that use the board object; the stage is kept until the
+ * batch retires.  The GL thread's next words close the transfer.
+ */
+void ody_cmd_flush_xfer(struct ody_context *octx, enum ody_pixel_end end,
+			const struct drm_odyssey_xfer *xf, struct ody_bo *stage)
+{
+	ody_prim_end(octx);
+	octx->hold_next = octx->cmd_count && octx->screen->submit_flags & ODYSSEY_SUBMIT_FLAG_HOLD;
+	octx->hold_close_ndw = ody_pixel_end_words(octx, end, false, octx->hold_close);
+	octx->xfer_args = *xf;
+	octx->xfer_args.flags |= ODYSSEY_XFER_FLAG_WAIT;
+	ody_bo_reference(&octx->xfer_next, stage);
+	if (!octx->cmd_count) {
+		/* nothing to hold: the transfer after the queued batches */
+		ody_cmd_drain(octx);
+		if (drmIoctl(octx->screen->fd, DRM_IOCTL_ODYSSEY_XFER, &octx->xfer_args))
+			fprintf(stderr, "odyssey: transfer of %ux%u failed\n", xf->width, xf->height);
+		stage->last_fence = octx->xfer_args.fence;
+		ody_bo_reference(&octx->xfer_next, NULL);
+		return;
+	}
+	ody_cmd_flush(octx);
 }
 
 /* "0x10443 0xfa, 0x10046 x2" before state groups (T) */

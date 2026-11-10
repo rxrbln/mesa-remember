@@ -523,7 +523,7 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	octx->tex_downscale = driQueryOptionb(&octx->optionCache, "odyssey_tex_downscale");
 	octx->tex_reduce = driQueryOptionb(&octx->optionCache, "odyssey_tex_reduce");
 	octx->trace_marks = env_var_as_boolean("ODYSSEY_TRACE_MARKS", false);
-	octx->stats = env_var_as_boolean("ODYSSEY_STATS", false);
+	octx->stats = octx->stats_on;
 	octx->dump = env_var_as_boolean("ODYSSEY_DUMP", false);
 	octx->fbo_board = env_var_as_boolean("ODYSSEY_FBO_BOARD", true);
 	octx->no_direct = !env_var_as_boolean("ODYSSEY_DIRECT", true);

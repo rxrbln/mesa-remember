@@ -43,7 +43,7 @@
 #define ODY_TEX_MAX_LEVELS	16	/* log2(32768) + 1 */
 #define ODY_TEX_REDUCE_ENTRY	60	/* level table entry of the reduction source (1.2) */
 #define ODY_TEX_REDUCE_CUTOFF	5	/* GL_ODY_AUTO_MIPMAP_LEVELS_CUTOFF default: 32 */
-#define ODY_TEX_DMA_TEXELS	65536	/* vendor switch from PIO to DMA (1.4) */
+#define ODY_TEX_DMA_TEXELS	65536	/* PIO below (the vendor DMAs from 16384): a DMA idles the board, queued behind the stream */
 /* PIO strip width (1.4): 48 texels on Buzz A, 112 on Buzz B (variants reference 4, T) */
 #define ODY_TEX_STRIP(os)	(ody_buzz_b(os) ? 112u : 48u)
 #define ODY_TEX_PIECE_DW	16384	/* PIO words of one rectangle */
@@ -706,10 +706,29 @@ static bool ody_tex_dma(struct ody_context *octx, struct ody_tex_obj *t, int sto
 	 */
 	ody_cmd_use_bo(octx, t->bo);
 	ody_tex_pio_state(octx, storage, t->bo->board_base + off, cols, w, h, NULL);
-	ody_cmd_finish_hold(octx, ODY_END_TEX);
-	ok = !ody_xfer_tex(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, ODYSSEY_FMT_RGBA8888,
-			   t->bo->handle, stage, 0, w * 4, 0, 0, w, h, ODYSSEY_XFER_FLAG_WAIT,
-			   ody_storages[storage].dma, off, cols, NULL);
+	if (octx->async) {
+		/* queued after the state batch: the GL thread goes on (submit thread order) */
+		const struct drm_odyssey_xfer xf = {
+			.direction = ODYSSEY_XFER_TO_BOARD,
+			.format = ODYSSEY_FMT_RGBA8888,
+			.board_handle = t->bo->handle,
+			.host_handle = stage->handle,
+			.host_pitch = w * 4,
+			.width = w,
+			.height = h,
+			.tex_format = ody_storages[storage].dma,
+			.level_offset = off,
+			.level_pitch16 = cols,
+		};
+
+		ody_cmd_flush_xfer(octx, ODY_END_TEX, &xf, stage);
+		ok = true;
+	} else {
+		ody_cmd_finish_hold(octx, ODY_END_TEX);
+		ok = !ody_xfer_tex(octx->screen->fd, ODYSSEY_XFER_TO_BOARD, ODYSSEY_FMT_RGBA8888,
+				   t->bo->handle, stage, 0, w * 4, 0, 0, w, h, ODYSSEY_XFER_FLAG_WAIT,
+				   ody_storages[storage].dma, off, cols, NULL);
+	}
 	ody_bo_reference(&stage, NULL);
 	ody_tex_pio_end(octx);
 	ody_cmd_flush(octx);
