@@ -489,6 +489,12 @@ dri_convert_glx_attribs(unsigned num_attribs, const uint32_t *attribs,
       }
    }
 
+   /* Unknown flag value (before NO_ERROR, which shares bit 3 of the DRI flags) */
+   if (dca->flags & ~(__DRI_CTX_FLAG_DEBUG |
+                      __DRI_CTX_FLAG_FORWARD_COMPATIBLE |
+                      __DRI_CTX_FLAG_ROBUST_BUFFER_ACCESS))
+      return BadValue;
+
    if (no_error) {
       dca->flags |= __DRI_CTX_FLAG_NO_ERROR;
    }
@@ -522,13 +528,6 @@ dri_convert_glx_attribs(unsigned num_attribs, const uint32_t *attribs,
    default:
       return GLXBadProfileARB;
    }
-
-   /* Unknown flag value */
-   if (dca->flags & ~(__DRI_CTX_FLAG_DEBUG |
-                      __DRI_CTX_FLAG_FORWARD_COMPATIBLE |
-                      __DRI_CTX_FLAG_ROBUST_BUFFER_ACCESS |
-                      __DRI_CTX_FLAG_NO_ERROR))
-      return BadValue;
 
    /* There are no forward-compatible contexts before OpenGL 3.0.  The
     * GLX_ARB_create_context spec says:

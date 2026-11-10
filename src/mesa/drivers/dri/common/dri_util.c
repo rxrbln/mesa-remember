@@ -301,7 +301,7 @@ validate_context_version(__DRIscreen *screen,
    }
 
    if (max_version == 0) {
-      *dri_ctx_error = __DRI_CTX_ERROR_BAD_API;
+      *dri_ctx_error = __DRI_CTX_ERROR_BAD_VERSION;
       return false;
    } else if (req_version > max_version) {
       *dri_ctx_error = __DRI_CTX_ERROR_BAD_VERSION;
@@ -339,7 +339,11 @@ driCreateContextAttribs(__DRIscreen *screen, int api,
 
     assert((num_attribs == 0) || (attribs != NULL));
 
-    if (!(screen->api_mask & (1 << api))) {
+    /* desktop GL the driver lacks is a missing version (GLX: GLXBadFBConfig,
+     * validate_context_version, upstream dd67c079a01); ES a missing API
+     */
+    if (api != __DRI_API_OPENGL && api != __DRI_API_OPENGL_CORE &&
+        !(screen->api_mask & (1 << api))) {
 	*error = __DRI_CTX_ERROR_BAD_API;
 	return NULL;
     }
