@@ -31,6 +31,8 @@
 #define ODY_TEXCOORD4F		0xc380d025
 #define ODY_CLEAR_RECT		0x8f80a944	/* + R G B A x0 y0 z x1 y1 z */
 #define ODY_PIXEL_RECT		0xcf80a92f	/* + R G B A x0 y0 z x1 y1 z */
+#define ODY_FAST_CLEAR_RECT	0x8f80a92f	/* in Begin 0x0a, + R G B A x0 y0 z x1 y1 z */
+#define ODY_FAST_CLEAR_STRIP	48		/* Buzz A (3D 9, ClearBuffer, T) */
 #define ODY_PRIM_RECT		0x0a		/* Begin mode of pixel rectangles */
 #define ODY_TEX_RECT		0x8f80b968	/* + RGBA x0 y0 z0 x1 y1 z1 s0 t0 s1 t1 (texture 1.3) */
 

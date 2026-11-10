@@ -509,8 +509,38 @@ static struct ody_renderbuffer *ody_fb_ds(struct gl_framebuffer *fb, gl_buffer_i
 	return rb && rb->ClassID == ODY_RB_CLASS ? ody_renderbuffer(rb) : NULL;
 }
 
+/*
+ * libGLcore's fast clear (3D 9 "Clear", kernel ClearBuffer, gl-scene
+ * clear-all, T): with the clear pass state, per 48-pixel vertical strip
+ * Begin 0x0a, 0x8f80a92f {RGBA, x0 y0 z, x1 y1 z}, End and the long flush
+ */
+static void ody_fast_clear_rects(struct ody_context *octx, const GLfloat *c, float z, int x0,
+				 int y0, int x1, int y1)
+{
+	int x;
+
+	for (x = x0; x < x1; x += ODY_FAST_CLEAR_STRIP) {
+		ody_cmd_space(octx, 3 + 11 + 15);
+		ody_out(octx, ODY_BEGIN);
+		ody_out(octx, 0x0a);
+		ody_out(octx, ODY_FAST_CLEAR_RECT);
+		ody_outf(octx, CLAMP(c[0], 0.0f, 1.0f));
+		ody_outf(octx, CLAMP(c[1], 0.0f, 1.0f));
+		ody_outf(octx, CLAMP(c[2], 0.0f, 1.0f));
+		ody_outf(octx, CLAMP(c[3], 0.0f, 1.0f));
+		ody_outf(octx, (float)x);
+		ody_outf(octx, (float)y0);
+		ody_outf(octx, z);
+		ody_outf(octx, (float)MIN2(x + ODY_FAST_CLEAR_STRIP, x1));
+		ody_outf(octx, (float)y1);
+		ody_outf(octx, z);
+		ody_out(octx, ODY_END);
+		ody_emit_sync_long(octx);
+	}
+}
+
 /* the clear rectangle of one pass into the selected buffers */
-static void ody_clear_pass(struct gl_context *ctx, uint32_t masks)
+static void ody_clear_pass(struct gl_context *ctx, uint32_t masks, bool fast)
 {
 	struct ody_context *octx = ody_context(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
@@ -558,6 +588,44 @@ static void ody_clear_pass(struct gl_context *ctx, uint32_t masks)
 	s->masks = masks;
 	ody_out(octx, ODY_R_MASKS);
 	ody_out(octx, s->masks);
+	if (fast) {
+		const int y1 = oy + ody_target_height(octx, fb);
+
+		/*
+		 * as libGLcore before ClearBuffer (gl-scene clear-all, T): the
+		 * drawable with the kernel bracket bit 23, the masks, the
+		 * application's depth and stencil words back, then the strips
+		 */
+		ody_emit_sync_long(octx);
+		ody_cmd_space(octx, 6 + 10 + 8);
+		ody_out(octx, ODY_PRE_BUFFER);
+		ody_out(octx, ODY_R_BUFFER);
+		ody_out(octx, s->buffer[0]);
+		ody_out(octx, s->buffer[1]);
+		ody_out(octx, s->buffer[2] | 0x00800000);
+		ody_out(octx, s->buffer[3]);
+		ody_emit_sync_after(octx);
+		s->depthfunc = octx->hw.depthfunc;
+		s->stencil = octx->hw.stencil;
+		ody_out(octx, ODY_R_MASKS);
+		ody_out(octx, s->masks);
+		ody_out(octx, ODY_R_POLYMODE);
+		ody_out(octx, s->polymode);
+		ody_out(octx, ODY_R_DEPTHFUNC);
+		ody_out(octx, s->depthfunc);
+		ody_out(octx, ODY_R_STENCIL);
+		ody_out(octx, s->stencil);
+		ody_fast_clear_rects(octx, c, z, ox, y1 - (int)fb->Height, ox + (int)fb->Width, y1);
+		ody_cmd_space(octx, 6);
+		ody_out(octx, ODY_PRE_BUFFER);
+		ody_out(octx, ODY_R_BUFFER);
+		ody_out(octx, s->buffer[0]);
+		ody_out(octx, s->buffer[1]);
+		ody_out(octx, s->buffer[2]);
+		ody_out(octx, s->buffer[3]);
+		ody_emit_sync_after(octx);
+		return;
+	}
 	ody_prim_begin(octx, GL_QUADS);
 	ody_out(octx, ODY_CLEAR_RECT);
 	ody_outf(octx, CLAMP(c[0], 0.0f, 1.0f));
@@ -658,6 +726,20 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 	if (hw) {
 		GLbitfield todo = hw & BUFFER_BITS_COLOR;
 		bool first = true;
+		/*
+		 * libGLcore's fast clear gate (0xd967584..6bc, S): colour with
+		 * every write bit, the depth and stencil the window has with full
+		 * masks (stencil all or none), area >= threshold (10000 on A)
+		 */
+		const int area = (fb->_Xmax - fb->_Xmin) * (fb->_Ymax - fb->_Ymin);
+		const unsigned sm = ctx->Stencil.WriteMask[0] & 0xff;
+		bool fast = ody_rb_window(t) && !ody_buzz_b(octx->screen) && cmask == 0x00f00000 &&
+			    (hw & BUFFER_BITS_COLOR) && area >= 10000 &&
+			    (!fb->Visual.depthBits || ((hw & BUFFER_BIT_DEPTH) && ctx->Depth.Mask)) &&
+			    (!fb->Visual.stencilBits || ((hw & BUFFER_BIT_STENCIL) && (sm == 0xff || !sm)));
+
+		if (fast && octx->screen->fast_clear_off)
+			fast = false;
 
 		ody_sync_framebuffer(octx, fb, false);
 		for (i = 0; i < BUFFER_COUNT; i++) {
@@ -688,13 +770,13 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 				todo &= ~(1u << j);
 			}
 			ody_cmd_select(octx, octx->draw_bo, octx->read_bo, sel);
-			ody_clear_pass(ctx, cmask | (first ? dsmask : 0));
+			ody_clear_pass(ctx, cmask | (first ? dsmask : 0), fast && first);
 			first = false;
 		}
 		/* depth/stencil without colour */
 		if (first) {
 			ody_cmd_select(octx, octx->draw_bo, octx->read_bo, octx->draw_buffers);
-			ody_clear_pass(ctx, dsmask);
+			ody_clear_pass(ctx, dsmask, false);
 		}
 		if (hw & BUFFER_BIT_DEPTH)
 			ody_rb_invalidate_host(ody_fb_ds(fb, BUFFER_DEPTH));

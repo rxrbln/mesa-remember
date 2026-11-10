@@ -52,6 +52,7 @@ struct ody_screen {
 	bool ucode;
 	bool stereo;			/* DRM_ODYSSEY_SCREEN: stereo video format at screen creation */
 	uint32_t buzz;			/* ODYSSEY_PARAM_BUZZ: major << 8 | minor */
+	bool fast_clear_off;		/* not ODYSSEY_FAST_CLEAR=1 (GL_ODY_FAST_CLEAR) */
 	char renderer[64];		/* GL_RENDERER */
 	/* board memory: bytes of our BOARD objects against tex_mem, textures in LRU order */
 	uint64_t board_used;
@@ -278,6 +279,11 @@ struct ody_context {
 	struct ody_xform xf;
 	bool hw_tcl;			/* the state runs on the geometry engine */
 	bool sw_unit_z;			/* software path vertices carry ODY_SW_Z (ody_xform_blocks_sw) */
+	int sw_why;			/* ody_ge_why of the software transform state */
+	struct ody_stat_line { int line; uint64_t draws; } *ge_stats;	/* ODYSSEY_STATS */
+	unsigned nstats, stats_cap;
+	uint64_t stats_ge, stats_swrast, stats_swaps;
+	bool stats_on;
 	uint8_t overlay_loaded;		/* ODY_GE_OV_* on the board */
 	/* light slots and colours on the board: re-sent only when they change (ge reference 9) */
 	uint32_t ge_slot[ODY_GE_LIGHTS][16], ge_lcol[ODY_GE_LIGHTS][3][4];
@@ -461,6 +467,9 @@ void ody_xform_blocks(const struct ody_xform *xf, const GLfloat *mvp, const GLfl
 		      const GLfloat *P, uint32_t comb[16], uint32_t v1df[4]);
 void ody_fog_words(struct gl_context *ctx, const struct ody_xform *xf, uint32_t w[4]);
 float ody_window_to_norm_eye_z(const struct ody_xform *xf, float wz);
+extern int ody_ge_why;
+void ody_stats_draw(struct ody_context *octx);
+void ody_stats_print(struct ody_context *octx, bool final);
 uint32_t ody_polygon_offset_word(struct gl_context *ctx, const struct ody_xform *xf);
 bool ody_tcl_capable(struct gl_context *ctx);
 bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge);

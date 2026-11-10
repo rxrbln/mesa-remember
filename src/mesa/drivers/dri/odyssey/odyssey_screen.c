@@ -79,8 +79,12 @@ static void ody_dri2_flush_with_flags(__DRIcontext *dri, __DRIdrawable *drawable
 	if (drawable && (flags & __DRI2_FLUSH_DRAWABLE))
 		ody_sync_framebuffer(octx, drawable->driverPrivate, true);
 	octx->ctx.Driver.Flush(&octx->ctx, 0);
-	if (reason == __DRI2_THROTTLE_SWAPBUFFER)
+	if (reason == __DRI2_THROTTLE_SWAPBUFFER) {
 		ody_mark(octx, "swap");
+		/* SIGINT ends demos without a context destroy */
+		if (octx->stats_on && !(++octx->stats_swaps & 255))
+			ody_stats_print(octx, false);
+	}
 }
 
 static void ody_dri2_flush(__DRIdrawable *drawable)
@@ -320,6 +324,8 @@ static const __DRIconfig **ody_init_screen(__DRIscreen *driScreen)
 		uint64_t buzz = 0;
 
 		os->buzz = ody_getparam(os->fd, ODYSSEY_PARAM_BUZZ, &buzz) ? 0x001 : (uint32_t)buzz;
+		/* opt-in until the kernel keeps the strips inside a DID compare clip */
+		os->fast_clear_off = !getenv("ODYSSEY_FAST_CLEAR") || !atoi(getenv("ODYSSEY_FAST_CLEAR"));
 	}
 	if (!ody_getparam(os->fd, ODYSSEY_PARAM_UCODE, &ucode))
 		os->ucode = ucode == 1;
