@@ -83,6 +83,7 @@ static const struct debug_control debug_control[] = {
    { "tnldraw", IMPACT_DEBUG_TNL_DRAW },
    { "metabitmap", IMPACT_DEBUG_META_BITMAP },
    { "substaging", IMPACT_DEBUG_SUB_STAGING },
+   { "imaging", IMPACT_DEBUG_IMAGING },
    { NULL,   0 }
 };
 
@@ -145,6 +146,7 @@ impact_init_symbols(struct impact_screen *screen, int fd)
       }
       sym[n] = v;
    }
+   memcpy(screen->ge_sym, sym, sizeof(sym));
    if (!impact_hq_resolve(&screen->hq, sym, set)) {
       fprintf(stderr, "impact: symbol table of microcode set %u incomplete\n",
               set);

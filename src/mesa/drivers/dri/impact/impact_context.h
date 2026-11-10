@@ -34,6 +34,7 @@
 #include "impact_bo.h"
 #include "impact_cmd.h"
 #include "impact_hqsym.h"
+#include "impact_imaging.h"
 
 /* Textures of this process holding TEX_ALLOC ranges, for LRU eviction */
 /* TEX_ALLOC blocks of this process (impact_tex.c), LRU eviction per block */
@@ -55,6 +56,7 @@ struct impact_screen {
    unsigned max_sel;
    bool ge_ucode;
    struct impact_hq hq;		/* symbols of the loaded microcode */
+   uint32_t ge_sym[IMPACT_GE_SYMBOLS];	/* the whole .u symbol table */
    uint32_t *mc_words;		/* MakeCurrent stream with them */
    unsigned mc_len, mc_viewport, mc_scissor;
    struct impact_tram tram;
@@ -224,6 +226,8 @@ struct impact_context {
    uint32_t stream_head;
 
    GLboolean front_buffer_dirty;
+
+   struct impact_imaging *img;	/* IMPACT_DEBUG imaging, else NULL */
 };
 
 static inline struct impact_context *
@@ -303,6 +307,8 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_META_BITMAP	0x800000
 /* texture loads copy into staging objects (no image rows for sub-loads, no upload stream) */
 #define IMPACT_DEBUG_SUB_STAGING	0x1000000
+/* imaging subset (impact_imaging.c), opt-in until board-verified */
+#define IMPACT_DEBUG_IMAGING	0x2000000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 
@@ -404,6 +410,7 @@ struct impact_pix_draw {
    unsigned lut_n[2];		/* entries of table 0 (R|G) and 1 (B|A) */
    const uint32_t *lut_tab[2];
    GLfloat lut_scale[4];	/* map size - 1 per channel */
+   const struct impact_img_draw *img;	/* imaging stages, NULL none */
 };
 void impactInitPixelFuncs(struct dd_function_table *functions);
 void impact_init_span_funcs(struct gl_context *ctx);

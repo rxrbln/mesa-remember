@@ -106,6 +106,8 @@ impactGetString(struct gl_context *ctx, GLenum name)
       return (const GLubyte *) "SGI";
    case GL_RENDERER:
       return (const GLubyte *) IMPACT_CONTEXT(ctx)->screen->renderer;
+   case GL_EXTENSIONS:
+      return (const GLubyte *) impact_imaging_extensions(IMPACT_CONTEXT(ctx));
    default:
       return NULL;
    }
@@ -452,6 +454,7 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
    _mesa_initialize_dispatch_tables(ctx);
    _mesa_initialize_vbo_vtxfmt(ctx);
    impact_init_matrix_dispatch(imp);
+   impact_imaging_init(imp);
    impact_init_eval(ctx);
 
    *error = __DRI_CTX_ERROR_SUCCESS;
@@ -506,6 +509,7 @@ impactDestroyContext(__DRIcontext *driContextPriv)
    _mesa_free_context_data(ctx, true);
 
    impact_finish(imp);
+   impact_imaging_destroy(imp);
    for (i = 0; i < imp->nr_staging; i++)
       impact_bo_unref(imp->staging[i]);
    impact_bo_unref(imp->stream_bo);

@@ -382,6 +382,38 @@ emit_lut_table(struct pp_sink *s, uint32_t base, uint32_t off,
    r->e = e;
 }
 
+/* A colour-table group: index clamp (n - 1), the tables in pieces of 256
+ * (R|G from 0, B|A from off_ba), LUT state (5 words without a load), I2F
+ * 1/65535 [T: imgscene ct-*, §5.12.1]
+ */
+static void
+emit_img_lut(struct pp_sink *s, const struct impact_hq *hq,
+             const struct impact_img_lut *l, unsigned c24, unsigned m24,
+             bool tables)
+{
+   const uint32_t pw = hq->pp_word, f = impact_fui((float) (l->n - 1));
+   const bool load = tables && l->rg;
+   const uint32_t lut[14] = {
+      pw, 0, pw, c24, m24, l->ctl, l->var, 0, l->off_ba, 0, l->off_ba, 0,
+      l->off_ba, 0x4b000000
+   };
+   const uint32_t i2f[6] = { pw, 0, pw, c24, m24, F_1_65535 };
+   uint32_t v[17];
+   unsigned i;
+
+   v[0] = pw; v[1] = 0; v[2] = pw; v[3] = c24; v[4] = m24;
+   for (i = 5; i < 17; i++)
+      v[i] = f;
+   emit_block(s, false, l->clamp, v, 17, IMP_PPZ_I2F);
+   for (i = 0; load && 256 * i < l->n; i++)
+      emit_lut_table(s, l->var, 0x100 * i, MIN2(256, l->n - 256 * i), l->rg + 256 * i);
+   for (i = 0; load && 256 * i < l->n; i++)
+      emit_lut_table(s, l->var, l->off_ba + 0x100 * i, MIN2(256, l->n - 256 * i),
+                     l->ba + 256 * i);
+   emit_block(s, false, l->lut, lut, load ? 14 : 5, IMP_PPZ_I2F);
+   emit_block(s, false, l->i2f, i2f, 6, IMP_PPZ_I2F);
+}
+
 /* The stage parameters of one GE line format: wpl words, rows_per source
  * rows per line (negative for flipped Y), lbytes host bytes per line; LUT
  * tables and table words only with the first column chunk [T:
@@ -435,7 +467,16 @@ emit_pix_stages_ge(struct pp_sink *s, const struct impact_hq *hq,
          emit_block(s, false, hq->pp_lut, lut, tables ? 14 : 5, IMP_PPZ_I2F);
          emit_block(s, false, hq->pp_i2f2, i2f16, 6, IMP_PPZ_I2F);
       }
+      for (i = 0; d->img && i < d->img->npre; i++)
+         emit_img_lut(s, hq, &d->img->lut[i], c24, m24, tables);
       emit_block(s, true, hq->pp_cmat, cmat, 5, IMP_PPZ_CMAT);
+      if (d->img && d->img->cm_sb) {
+         v[0] = pw; v[1] = 0; v[2] = pw; v[3] = c24; v[4] = m24;
+         memcpy(v + 5, d->img->cm_sbv, 24 * 4);
+         emit_block(s, false, d->img->cm_sb_addr, v, 29, IMP_PPZ_SB);
+      }
+      for (i = d->img ? d->img->npre : 0; d->img && i < d->img->nlut; i++)
+         emit_img_lut(s, hq, &d->img->lut[i], c24, m24, tables);
       v[0] = pw; v[1] = (yz || xf) ? 0 : 0x1a000; v[2] = pw;
       v[3] = c24; v[4] = m24;
       for (i = 5; i < 17; i++)
@@ -574,6 +615,50 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
    }
 }
 
+/*
+ * The chain of an RGBA ub transfer with imaging stages, no zoom: pairs
+ * (entry of the next stage, parameter of this one), the source first, the
+ * store entry last [T: every imgscene chain, §5.12.2]
+ */
+static void
+emit_img_chain(struct impact_context *imp, const struct impact_pix_draw *d)
+{
+   const struct impact_hq *hq = imp->hq;
+   const struct impact_img_draw *g = d->img;
+   uint32_t st[2 * 24], c[2 * 24];
+   unsigned n = 0, i;
+
+#define ST(e, p) do { st[2 * n] = (e); st[2 * n + 1] = (p); n++; } while (0)
+#define ST_LUT(l) do { ST(hq->ent222, (l)->clamp); ST(hq->ent219, (l)->lut); \
+                       ST(hq->ent229, (l)->i2f); } while (0)
+   ST(0, 0);
+   ST(hq->ent229, hq->pp_i2f);
+   if (d->scale_bias)
+      ST(hq->ent232, hq->pp_scale_bias);
+   if (d->lut) {
+      ST(hq->ent222, hq->pp_map_clamp);
+      ST(hq->ent219, hq->pp_lut);
+      ST(hq->ent229, hq->pp_i2f2);
+   }
+   for (i = 0; i < g->npre; i++)
+      ST_LUT(&g->lut[i]);
+   ST(hq->ent223, hq->pp_cmat);
+   if (g->cm_sb)
+      ST(hq->ent232, g->cm_sb_addr);
+   for (; i < g->nlut; i++)
+      ST_LUT(&g->lut[i]);
+   ST(hq->ent222, hq->pp_clamp);
+#undef ST_LUT
+#undef ST
+   for (i = 0; i + 1 < n; i++) {
+      c[2 * i] = st[2 * (i + 1)];
+      c[2 * i + 1] = st[2 * i + 1];
+   }
+   c[2 * i] = hq->ent234;
+   c[2 * i + 1] = st[2 * i + 1];
+   impact_emit_chain(imp, c, 2 * n);
+}
+
 /* The pixel-path program of a draw [T: chains of pz-*, pt-*, pm-*, zd-*] */
 static void
 emit_pix_chain(struct impact_context *imp, const struct impact_pix_draw *d)
@@ -583,7 +668,9 @@ emit_pix_chain(struct impact_context *imp, const struct impact_pix_draw *d)
 
    switch (d->type) {
    case IMPACT_PIX_RGBA_UB:
-      if (d->scale_bias) {
+      if (d->img) {
+         emit_img_chain(imp, d);
+      } else if (d->scale_bias) {
          const uint32_t c[10] = {
             hq->ent229, 0, hq->ent232, hq->pp_i2f, hq->ent223,
             hq->pp_scale_bias, hq->ent222, hq->pp_cmat, hq->ent234, hq->pp_clamp
@@ -1164,6 +1251,12 @@ impactReadPixels(struct gl_context *ctx, GLint x, GLint y,
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
+   if (impact_imaging_active(imp) && _mesa_is_color_format(format) &&
+       format != GL_COLOR_INDEX) {
+      impact_imaging_read_pixels(imp, x, y, width, height, format, type, pack,
+                                 pixels);
+      return;
+   }
    if (format != GL_RGBA || type != GL_UNSIGNED_BYTE ||
        ctx->_ImageTransferState || pack->BufferObj ||
        !simple_pixelstore(pack) || !winsys_color_rb(rb)) {
@@ -1409,7 +1502,11 @@ impactDrawPixels(struct gl_context *ctx, GLint x, GLint y,
    struct impact_context *imp = IMPACT_CONTEXT(ctx);
    struct gl_pixelstore_attrib clip = *unpack;
    struct impact_pix_draw d;
+   struct impact_img_draw ig;
    struct impact_bo *bo;
+   const GLint x0 = x, y0 = y;
+   const GLsizei w0 = width, h0 = height;
+   bool img_board = false;
    unsigned cpp;
    GLint row;
 
@@ -1418,7 +1515,25 @@ impactDrawPixels(struct gl_context *ctx, GLint x, GLint y,
       _mesa_update_state(ctx);
 
    memset(&d, 0, sizeof(d));
-   if (_mesa_is_winsys_fbo(ctx->DrawBuffer) &&
+   /* imaging: RGBA ub without zoom on the board's stages, the rest on the
+    * host and the result drawn (§5.12)
+    */
+   if (impact_imaging_active(imp) && _mesa_is_color_format(format)) {
+      d.type = IMPACT_PIX_RGBA_UB;
+      if (format != GL_RGBA || type != GL_UNSIGNED_BYTE || unpack->BufferObj ||
+          !simple_pixelstore(unpack) || ctx->Fog.Enabled ||
+          (IMPACT_DEBUG & IMPACT_DEBUG_META_PIXELS) ||
+          !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
+          pix_needs_swrast(ctx, false, false) ||
+          ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
+          !impact_imaging_board_possible(imp) || !pix_transfer(imp, &d)) {
+         impact_imaging_draw_pixels(imp, x, y, width, height, format, type,
+                                    unpack, pixels);
+         return;
+      }
+      img_board = true;
+   }
+   if (!img_board && _mesa_is_winsys_fbo(ctx->DrawBuffer) &&
        pix_needs_swrast(ctx, format == GL_DEPTH_COMPONENT ||
                              format == GL_DEPTH_STENCIL,
                         format == GL_STENCIL_INDEX)) {
@@ -1426,10 +1541,11 @@ impactDrawPixels(struct gl_context *ctx, GLint x, GLint y,
                          pixels);
       return;
    }
-   if ((IMPACT_DEBUG & IMPACT_DEBUG_META_PIXELS) ||
-       !pix_type(format, type, &d.type) || unpack->BufferObj ||
-       !simple_pixelstore(unpack) || ctx->Fog.Enabled ||
-       !_mesa_is_winsys_fbo(ctx->DrawBuffer) || !pix_transfer(imp, &d)) {
+   if (!img_board &&
+       ((IMPACT_DEBUG & IMPACT_DEBUG_META_PIXELS) ||
+        !pix_type(format, type, &d.type) || unpack->BufferObj ||
+        !simple_pixelstore(unpack) || ctx->Fog.Enabled ||
+        !_mesa_is_winsys_fbo(ctx->DrawBuffer) || !pix_transfer(imp, &d))) {
       _mesa_meta_DrawPixels(ctx, x, y, width, height, format, type, unpack,
                             pixels);
       return;
@@ -1452,10 +1568,21 @@ impactDrawPixels(struct gl_context *ctx, GLint x, GLint y,
    d.w = width;
    d.h = height;
    d.pitch = width * cpp;
+   if (img_board) {
+      if (!impact_imaging_board(imp, &ig)) {
+         impact_staging_put(imp, bo);
+         impact_imaging_draw_pixels(imp, x0, y0, w0, h0, format, type, unpack,
+                                    pixels);
+         return;
+      }
+      d.img = &ig;
+   }
    impact_set_raster_window(imp, x, y, ctx->Current.RasterPos[2]);
    impact_validate_state(imp);
    impact_draw_pixels(imp, &d, bo);
    impact_staging_put(imp, bo);
+   if (img_board)
+      impact_imaging_board_done(imp);
 }
 
 /* CopyPixels: readback by DMA into host memory, then a DMA draw of the
@@ -1470,7 +1597,9 @@ impactCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
    struct impact_context *imp = IMPACT_CONTEXT(ctx);
    struct gl_renderbuffer *rb;
    struct impact_pix_draw d;
+   struct impact_img_draw ig;
    struct impact_bo *bo;
+   const bool imaging = type == GL_COLOR && impact_imaging_active(imp);
    unsigned plane;
    GLenum buffer;
 
@@ -1479,6 +1608,12 @@ impactCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
       _mesa_update_state(ctx);
 
    memset(&d, 0, sizeof(d));
+   if (imaging && (pix_needs_swrast(ctx, false, false) ||
+                   ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
+                   !impact_imaging_board_possible(imp))) {
+      impact_imaging_copy_pixels(imp, srcx, srcy, width, height, dstx, dsty);
+      return;
+   }
    /* depth and stencil together: swrast's copy of both planes */
    if (_mesa_is_winsys_fbo(ctx->DrawBuffer) &&
        (type == GL_DEPTH_STENCIL ||
@@ -1511,7 +1646,10 @@ impactCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
        (d.zx == 1.0f && d.zy == 1.0f &&
         !_mesa_clip_copytexsubimage(ctx, &dstx, &dsty, &srcx, &srcy,
                                     &width, &height))) {
-      _mesa_meta_CopyPixels(ctx, srcx, srcy, width, height, dstx, dsty, type);
+      if (imaging)
+         impact_imaging_copy_pixels(imp, srcx, srcy, width, height, dstx, dsty);
+      else
+         _mesa_meta_CopyPixels(ctx, srcx, srcy, width, height, dstx, dsty, type);
       return;
    }
    if (width <= 0 || height <= 0)
@@ -1528,10 +1666,20 @@ impactCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
                                          read_buffer_of(ctx, rb);
    impact_read_rect(imp, bo, 0, d.pitch, buffer, plane, srcx, srcy, width,
                     height);
+   if (imaging) {
+      if (!impact_imaging_board(imp, &ig)) {
+         impact_staging_put(imp, bo);
+         impact_imaging_copy_pixels(imp, srcx, srcy, width, height, dstx, dsty);
+         return;
+      }
+      d.img = &ig;
+   }
    impact_set_raster_window(imp, dstx, dsty, ctx->Current.RasterPos[2]);
    impact_validate_state(imp);
    impact_draw_pixels(imp, &d, bo);
    impact_staging_put(imp, bo);
+   if (imaging)
+      impact_imaging_board_done(imp);
 }
 
 /* swrast's blit over the mapped buffers; core's glBlitFramebuffer leaves
