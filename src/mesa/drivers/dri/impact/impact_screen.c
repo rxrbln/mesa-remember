@@ -80,6 +80,7 @@ static const struct debug_control debug_control[] = {
    { "nodeep", IMPACT_DEBUG_NO_DEEP },
    { "oldunits", IMPACT_DEBUG_OLD_UNITS },
    { "hwaastipple", IMPACT_DEBUG_HW_AA_STIPPLE },
+   { "tnldraw", IMPACT_DEBUG_TNL_DRAW },
    { NULL,   0 }
 };
 

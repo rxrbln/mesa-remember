@@ -46,6 +46,9 @@
 #include "main/viewport.h"
 #include "main/dispatch.h"
 #include "main/draw.h"
+#include "main/arrayobj.h"
+#include "main/condrender.h"
+#include "vbo/vbo.h"
 #include "math/m_matrix.h"
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
@@ -1190,6 +1193,123 @@ impact_run_hwtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
       return GL_FALSE;
    emit_draw(imp, VB, &s);
    return GL_FALSE;
+}
+
+/* a draw array (or vbo's current value) as GE source; false: not GLfloat */
+static bool
+direct_attr(struct gl_context *ctx, gl_vert_attrib attr, struct impact_attr *a,
+            struct gl_buffer_object **bo, unsigned *nbo)
+{
+   const struct gl_vertex_array_object *vao = ctx->Array._DrawVAO;
+   const struct gl_array_attributes *at;
+   const struct gl_vertex_buffer_binding *b;
+   const GLubyte *ptr;
+
+   if (ctx->Array._DrawVAOEnabledAttribs & VERT_BIT(attr)) {
+      at = _mesa_draw_array_attrib(vao, attr);
+      b = &vao->BufferBinding[at->BufferBindingIndex];
+   } else {
+      at = _vbo_current_attrib(ctx, attr);
+      b = _vbo_current_binding(ctx);
+   }
+   if (at->Format.Type != GL_FLOAT || at->Format.Doubles || at->Format.Integer)
+      return false;
+   if (b->BufferObj) {
+      /* mapped as tnl's bind_inputs does, unmapped after the draw */
+      if (!b->BufferObj->Mappings[MAP_INTERNAL].Pointer) {
+         ctx->Driver.MapBufferRange(ctx, 0, b->BufferObj->Size, GL_MAP_READ_BIT,
+                                    b->BufferObj, MAP_INTERNAL);
+         bo[(*nbo)++] = b->BufferObj;
+      }
+      ptr = (const GLubyte *) b->BufferObj->Mappings[MAP_INTERNAL].Pointer +
+            b->Offset + at->RelativeOffset;
+   } else {
+      ptr = at->Ptr;
+   }
+   a->data = (const GLfloat *) ptr;
+   a->stride = b->Stride;
+   a->size = at->Format.Size;
+   return true;
+}
+
+/*
+ * Non-indexed draws of the GE T&L path straight from the draw's arrays, as
+ * impact_run_hwtcl takes them from tnl's vertex buffer: tnl's per-draw import
+ * of every attribute (bind_inputs, 5 % of Q2) left out.  Lighting, texgen,
+ * polygon modes, indexed and instanced draws go through tnl.
+ */
+static bool
+impact_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prim,
+                   unsigned nr_prims, const struct _mesa_index_buffer *ib,
+                   unsigned num_instances, unsigned base_instance)
+{
+   struct impact_context *imp = IMPACT_CONTEXT(ctx);
+   struct gl_buffer_object *bo[3];
+   struct vertex_buffer vb;
+   struct impact_vsrc s;
+   unsigned nbo = 0, i, end = 0;
+   bool lines = false;
+
+   if ((IMPACT_DEBUG & IMPACT_DEBUG_TNL_DRAW) || ib || num_instances != 1 || base_instance ||
+       ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
+       ctx->VertexProgram._VPMode != VP_MODE_FF || ctx->Light.Enabled ||
+       ctx->Texture.FixedFuncUnit[0].TexGenEnabled ||
+       ctx->Polygon.FrontMode != GL_FILL || ctx->Polygon.BackMode != GL_FILL)
+      return false;
+   for (i = 0; i < nr_prims; i++) {
+      if (prim[i].basevertex)
+         return false;
+      lines |= prim[i].count && is_line_mode(prim[i].mode);
+      end = MAX2(end, prim[i].start + prim[i].count);
+   }
+   if (!_mesa_check_conditional_render(ctx))
+      return true;
+
+   impact_prepare_render(imp);
+   if (impact_check_fallback(imp) || !impact_hw_tcl_possible(ctx) ||
+       (lines && aa_line_mode(ctx) != AA_NONE))
+      return false;
+
+   memset(&s, 0, sizeof(s));
+   if (!direct_attr(ctx, VERT_ATTRIB_POS, &s.pos, bo, &nbo) ||
+       !direct_attr(ctx, VERT_ATTRIB_COLOR0, &s.color, bo, &nbo) ||
+       !direct_attr(ctx, VERT_ATTRIB_TEX0, &s.tex, bo, &nbo)) {
+      for (i = 0; i < nbo; i++)
+         ctx->Driver.UnmapBuffer(ctx, bo[i], MAP_INTERNAL);
+      return false;
+   }
+
+   if (end && !scissor_empty(ctx)) {
+      impact_set_tcl_mode(imp, IMPACT_TCL_HW);
+      update_replace(imp);
+      impact_validate_state(imp);
+
+      s.use_color = true;
+      s.replace = imp->tex_replace;
+      s.use_tex = impact_texture_enabled(ctx);
+      s.nscale = 1.0f;
+      s.tex_size = tex_coord_size(ctx);
+      vb.Primitive = (struct _mesa_prim *) prim;
+      vb.PrimitiveCount = nr_prims;
+      vb.Elts = NULL;
+      vb.Count = end;
+      if (!replay_words(imp))
+         emit_draw(imp, &vb, &s);
+   }
+   for (i = 0; i < nbo; i++)
+      ctx->Driver.UnmapBuffer(ctx, bo[i], MAP_INTERNAL);
+   return true;
+}
+
+void
+impact_draw(struct gl_context *ctx, const struct _mesa_prim *prim, unsigned nr_prims,
+            const struct _mesa_index_buffer *ib, bool index_bounds_valid,
+            bool primitive_restart, unsigned restart_index, unsigned min_index,
+            unsigned max_index, unsigned num_instances, unsigned base_instance)
+{
+   if (!impact_draw_direct(ctx, prim, nr_prims, ib, num_instances, base_instance))
+      _tnl_draw(ctx, prim, nr_prims, ib, index_bounds_valid, primitive_restart,
+                restart_index, min_index, max_index, num_instances, base_instance);
 }
 
 static GLboolean

@@ -329,6 +329,7 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
 
    _mesa_init_driver_functions(&functions);
    _tnl_init_driver_draw_function(&functions);
+   functions.Draw = impact_draw;
    functions.GetString = impactGetString;
    functions.Flush = impactFlush;
    functions.Finish = impactFinish;

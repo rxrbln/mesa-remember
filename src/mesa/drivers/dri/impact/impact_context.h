@@ -281,6 +281,8 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_OLD_UNITS	0x100000
 /* AA stippled lines by the GE's stipple (libGLcore) instead of AA segments */
 #define IMPACT_DEBUG_HW_AA_STIPPLE	0x200000
+/* every draw through tnl (no impact_draw_direct) */
+#define IMPACT_DEBUG_TNL_DRAW	0x400000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 
@@ -325,6 +327,10 @@ void impact_emit_passthrough_fragment(struct impact_context *imp,
 
 /* impact_render.c */
 void impact_init_pipeline(struct gl_context *ctx);
+void impact_draw(struct gl_context *ctx, const struct _mesa_prim *prim, unsigned nr_prims,
+                 const struct _mesa_index_buffer *ib, bool index_bounds_valid,
+                 bool primitive_restart, unsigned restart_index, unsigned min_index,
+                 unsigned max_index, unsigned num_instances, unsigned base_instance);
 void impactInitRenderFuncs(struct dd_function_table *functions);
 void impact_init_eval(struct gl_context *ctx);
 
