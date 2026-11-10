@@ -39,6 +39,8 @@
 /* raster and fragment state (3D 9, T) */
 #define ODY_R_ENABLES		0x00010404
 #define ODY_R_ENABLES2		0x00010405
+#define ODY_R_FRAG07		0x00010407	/* 0 before the colour sum block */
+#define ODY_R_COLSUM		0x00011a50	/* 6 words, ValidateFragment's colour sum (T) */
 #define ODY_R_STENCIL		0x0001041f
 #define ODY_R_ALPHA		0x0001041e
 #define ODY_R_DEPTHFUNC		0x00010420

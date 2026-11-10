@@ -823,13 +823,14 @@ static bool ody_ge_lit_core(struct gl_context *ctx, bool texgen, struct ody_ge *
 	const struct gl_lightmodel *lm = &ctx->Light.Model;
 	struct ody_lights L;
 
-	if (lm->LocalViewer || lm->TwoSide || ctx->Transform.Normalize ||
+	ody_ge_light_setup(ctx, &L);
+	/* no light: the 1-2 directional core, also with NORMALIZE (lights0-*clip*, -texgen-*) */
+	if (lm->LocalViewer || lm->TwoSide || (ctx->Transform.Normalize && L.n) ||
 	    lm->ColorControl == GL_SEPARATE_SPECULAR_COLOR)
 		return ody_refuse(__LINE__);
-	ody_ge_light_setup(ctx, &L);
 	if (L.dirspot)
 		return ody_refuse(__LINE__);
-	if (L.n && L.ndir == L.n && L.n <= 4) {
+	if (L.ndir == L.n && L.n <= 4) {
 		*stub = L.n <= 2 ? ODY_GE_STUB_5D4 : ODY_GE_STUB_64B;
 		return L.n <= 2 ? ody_ge_set(core, l437, 4, 0x5c9, 0x5da, 0x5ea, 0) :
 				  ody_ge_set(core, l437, 4, 0x636, 0x651, 0x66b, 0);
@@ -1082,7 +1083,8 @@ bool ody_ge_compute(struct gl_context *ctx, bool textured, struct ody_ge *ge)
 		bool dir1, dir2;
 
 		ody_ge_light_setup(ctx, &L);
-		dir1 = L.n == 1 && L.ndir == 1 && !lm->LocalViewer && !ctx->Transform.Normalize;
+		/* no light: as one directional light (lights0-two-clip1) */
+		dir1 = L.n <= 1 && L.ndir == L.n && !lm->LocalViewer && !ctx->Transform.Normalize;
 		dir2 = L.n == 2 && L.ndir == 2 && !lm->LocalViewer && !ctx->Transform.Normalize;
 
 		if (!ody_ge_lit_core(ctx, texgen, &core, &ge->patch)) {

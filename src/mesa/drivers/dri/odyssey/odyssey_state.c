@@ -218,6 +218,13 @@ static unsigned ody_polymode_code(GLenum mode)
 	return mode == GL_POINT ? 0 : mode == GL_LINE ? 1 : 2;
 }
 
+/* lit separate specular with texturing and a light (no light: as single colour, lights0-sep, T) */
+static bool ody_sep_tex(struct gl_context *ctx, const struct ody_hw *n)
+{
+	return n->textured && ctx->Light.Enabled && ctx->Light._EnabledLights &&
+	       ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR;
+}
+
 static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 {
 	struct ody_context *octx = ody_context(ctx);
@@ -291,6 +298,9 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		n->enables2 |= 0x400 | (target == GL_TEXTURE_1D ? 0x08 :
 					target == GL_TEXTURE_3D ? 0x20 : 0x10);
 	}
+	/* separate specular + texture: bit 19 and bits 14..13 = 2 (separate-specular-tex, clipl-sepspec, T) */
+	if (octx->hw_tcl && ody_sep_tex(ctx, n))
+		n->enables2 = (n->enables2 & ~0x2000u) | 0x4000 | 0x80000;
 	/* user clip planes on the GE: bits 2..0 (1 plane 4, 2 planes 6, 3 planes 7; l-clip*, T) */
 	if (octx->hw_tcl && n->ge.gep)
 		n->enables2 |= (0x7u << (3 - n->ge.gep)) & 0x7;
@@ -971,6 +981,13 @@ void ody_validate(struct gl_context *ctx)
 	octx->sw_why = octx->no_tcl ? -1 : ody_ge_why;
 	if (!octx->hw_tcl)
 		ody_ge_basic(n->textured, &n->ge);
+	/*
+	 * the colour sum after texturing takes the GE's specular output: lit
+	 * separate specular on the GE only; unlit secondary colours none
+	 */
+	ody_fallback(octx, ODY_FALLBACK_SPECULAR,
+		     (ody_sep_tex(ctx, n) && !octx->hw_tcl) ||
+		     (!ctx->Light.Enabled && ctx->Fog.ColorSumEnabled));
 	ody_ge_materials(ctx, &n->mat);
 	/* the kernel puts the window clip back before the next batch (2b.1) */
 	if (octx->clip_clobbered) {
@@ -1032,6 +1049,18 @@ void ody_validate(struct gl_context *ctx)
 			ody_cmd_space(octx, 2);
 			ody_out(octx, ODY_R_ENABLES);
 			ody_out(octx, n->enables);
+		}
+		/* entering the colour sum (bit 19): __glOdysseyValidateFragment's block (separate-specular-tex, T) */
+		if ((n->enables2 & 0x80000) && (force || !(o->enables2 & 0x80000))) {
+			static const uint32_t colsum[6] = { 0, 0x800, 0, 0x800, 0xffffff, 0xfffa00 };
+			unsigned i;
+
+			ody_cmd_space(octx, 9);
+			ody_out(octx, ODY_R_FRAG07);
+			ody_out(octx, 0);
+			ody_out(octx, ODY_R_COLSUM);
+			for (i = 0; i < 6; i++)
+				ody_out(octx, colsum[i]);
 		}
 		if (CHANGED(enables2)) {
 			ody_cmd_space(octx, 2);
@@ -1270,12 +1299,6 @@ void ody_update_fallbacks(struct gl_context *ctx)
 		     octx->target && octx->target->fbo && ctx->DrawBuffer &&
 		     ((ctx->Depth.Test && ctx->DrawBuffer->Visual.depthBits) ||
 		      _mesa_stencil_is_enabled(ctx)));
-	/* the colour sum after texturing has no hardware stage, unlit secondary colours none */
-	ody_fallback(octx, ODY_FALLBACK_SPECULAR,
-		     (ctx->Light.Enabled &&
-		      ctx->Light.Model.ColorControl == GL_SEPARATE_SPECULAR_COLOR &&
-		      ctx->Texture._EnabledCoordUnits) ||
-		     (!ctx->Light.Enabled && ctx->Fog.ColorSumEnabled));
 	/* the fog curve is of eye distance (3D 9a): no fog coordinate source */
 	ody_fallback(octx, ODY_FALLBACK_FOG,
 		     ctx->Fog.Enabled && ctx->Fog.FogCoordinateSource == GL_FOG_COORDINATE_EXT);
