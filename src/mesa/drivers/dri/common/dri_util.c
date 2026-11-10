@@ -262,6 +262,26 @@ validate_context_version(__DRIscreen *screen,
    unsigned req_version = 10 * major_version + minor_version;
    unsigned max_version = 0;
 
+   /* a combination that names no defined version (GLX: BadMatch), from
+    * upstream dd67c079a01; a defined one the driver lacks is BAD_VERSION
+    */
+   if (major_version == 0 || major_version > 4 ||
+       (mesa_api == API_OPENGL_COMPAT &&
+        ((major_version == 4 && minor_version > 6) ||
+         (major_version == 3 && minor_version > 3) ||
+         (major_version == 2 && minor_version > 1) ||
+         (major_version == 1 && minor_version > 5))) ||
+       (mesa_api == API_OPENGLES && (major_version > 1 || minor_version > 1)) ||
+       (mesa_api == API_OPENGLES2 &&
+        (major_version > 3 || (major_version == 3 && minor_version > 2) ||
+         (major_version == 2 && minor_version > 0) || major_version < 2)) ||
+       (mesa_api == API_OPENGL_CORE &&
+        ((major_version == 4 && minor_version > 6) ||
+         (major_version == 3 && minor_version > 3) || major_version < 3))) {
+      *dri_ctx_error = __DRI_CTX_ERROR_BAD_API;
+      return false;
+   }
+
    switch (mesa_api) {
    case API_OPENGL_COMPAT:
       max_version = screen->max_gl_compat_version;

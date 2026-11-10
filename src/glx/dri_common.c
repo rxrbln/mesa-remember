@@ -434,13 +434,6 @@ dri_convert_glx_attribs(unsigned num_attribs, const uint32_t *attribs,
    dca->flags = 0;
    dca->api = __DRI_API_OPENGL;
 
-   if (num_attribs == 0)
-      return __DRI_CTX_ERROR_SUCCESS;
-
-   /* This is actually an internal error, but what the heck. */
-   if (attribs == NULL)
-      return __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE;
-
    for (i = 0; i < num_attribs; i++) {
       switch (attribs[i * 2]) {
       case GLX_CONTEXT_MAJOR_VERSION_ARB:
@@ -470,7 +463,7 @@ dri_convert_glx_attribs(unsigned num_attribs, const uint32_t *attribs,
             dca->reset = __DRI_CTX_RESET_LOSE_CONTEXT;
             break;
          default:
-            return __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE;
+            return BadValue;
          }
          break;
       case GLX_CONTEXT_RELEASE_BEHAVIOR_ARB:
@@ -482,7 +475,7 @@ dri_convert_glx_attribs(unsigned num_attribs, const uint32_t *attribs,
             dca->release = __DRI_CTX_RELEASE_BEHAVIOR_FLUSH;
             break;
          default:
-            return __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE;
+            return BadValue;
          }
          break;
       case GLX_SCREEN:
@@ -492,7 +485,7 @@ dri_convert_glx_attribs(unsigned num_attribs, const uint32_t *attribs,
       default:
 	 /* If an unknown attribute is received, fail.
 	  */
-	 return __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE;
+	 return BadValue;
       }
    }
 
@@ -516,18 +509,18 @@ dri_convert_glx_attribs(unsigned num_attribs, const uint32_t *attribs,
       dca->api = __DRI_API_OPENGL;
       break;
    case GLX_CONTEXT_ES_PROFILE_BIT_EXT:
-      if (dca->major_ver >= 3)
+      if (dca->major_ver == 3 && dca->minor_ver <= 2)
          dca->api = __DRI_API_GLES3;
       else if (dca->major_ver == 2 && dca->minor_ver == 0)
          dca->api = __DRI_API_GLES2;
       else if (dca->major_ver == 1 && dca->minor_ver < 2)
          dca->api = __DRI_API_GLES;
       else {
-         return __DRI_CTX_ERROR_BAD_API;
+         return GLXBadProfileARB;
       }
       break;
    default:
-      return __DRI_CTX_ERROR_BAD_API;
+      return GLXBadProfileARB;
    }
 
    /* Unknown flag value */
@@ -535,7 +528,7 @@ dri_convert_glx_attribs(unsigned num_attribs, const uint32_t *attribs,
                       __DRI_CTX_FLAG_FORWARD_COMPATIBLE |
                       __DRI_CTX_FLAG_ROBUST_BUFFER_ACCESS |
                       __DRI_CTX_FLAG_NO_ERROR))
-      return __DRI_CTX_ERROR_UNKNOWN_FLAG;
+      return BadValue;
 
    /* There are no forward-compatible contexts before OpenGL 3.0.  The
     * GLX_ARB_create_context spec says:
@@ -544,10 +537,16 @@ dri_convert_glx_attribs(unsigned num_attribs, const uint32_t *attribs,
     *     3.0 and later."
     */
    if (dca->major_ver < 3 && (dca->flags & __DRI_CTX_FLAG_FORWARD_COMPATIBLE) != 0)
-      return __DRI_CTX_ERROR_BAD_FLAG;
+      return BadMatch;
 
+   /* It also says:
+    *
+    *    "OpenGL contexts supporting version 3.0 or later of the API do not
+    *    support color index rendering, even if a color index <config> is
+    *    available."
+    */
    if (dca->major_ver >= 3 && dca->render_type == GLX_COLOR_INDEX_TYPE)
-      return __DRI_CTX_ERROR_BAD_FLAG;
+      return BadMatch;
 
    return __DRI_CTX_ERROR_SUCCESS;
 }
@@ -563,7 +562,7 @@ dri2_check_no_error(uint32_t flags, struct glx_context *share_context,
     *    Requires OpenGL ES 2.0 or OpenGL 2.0.
     */
    if (noError && major < 2) {
-      *error = __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE;
+      *error = BadMatch;
       return false;
    }
 
@@ -574,7 +573,7 @@ dri2_check_no_error(uint32_t flags, struct glx_context *share_context,
     *    GLX_CONTEXT_OPENGL_NO_ERROR_ARB for the context being created.
     */
    if (share_context && !!share_context->noError != !!noError) {
-      *error = __DRI_CTX_ERROR_BAD_FLAG;
+      *error = BadMatch;
       return false;
    }
 
@@ -586,11 +585,44 @@ dri2_check_no_error(uint32_t flags, struct glx_context *share_context,
     */
    if (noError && ((flags & __DRI_CTX_FLAG_DEBUG) ||
                    (flags & __DRI_CTX_FLAG_ROBUST_BUFFER_ACCESS))) {
-      *error = __DRI_CTX_ERROR_BAD_FLAG;
+      *error = BadMatch;
       return false;
    }
 
    return true;
+}
+
+unsigned
+dri_context_error_to_glx_error(unsigned error)
+{
+   if (error == __DRI_CTX_ERROR_SUCCESS)
+      return Success;
+   if (error == __DRI_CTX_ERROR_NO_MEMORY)
+      return BadAlloc;
+   else if (error == __DRI_CTX_ERROR_BAD_API)
+      return BadMatch;
+   else if (error == __DRI_CTX_ERROR_BAD_VERSION)
+      return GLXBadFBConfig;
+   else if (error == __DRI_CTX_ERROR_BAD_FLAG)
+      return BadMatch;
+   else if (error == __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE)
+      return BadValue;
+   else if (error == __DRI_CTX_ERROR_UNKNOWN_FLAG)
+      return BadValue;
+   else
+      unreachable("Impossible DRI context error");
+}
+
+/* GLX_ARB_create_context_profile: an ES profile the driver lacks is an
+ * unsupported profile (GLXBadProfileARB), not a BadMatch
+ */
+unsigned
+dri_context_error_to_glx_error_api(unsigned error, unsigned api)
+{
+   if (error == __DRI_CTX_ERROR_BAD_API &&
+       (api == __DRI_API_GLES || api == __DRI_API_GLES2 || api == __DRI_API_GLES3))
+      return GLXBadProfileARB;
+   return dri_context_error_to_glx_error(error);
 }
 
 struct glx_context *

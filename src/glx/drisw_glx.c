@@ -528,7 +528,8 @@ drisw_create_context_attribs(struct glx_screen *base,
 
    /* Check the renderType value */
    if (!validate_renderType_against_config(config_base, dca.render_type)) {
-       return NULL;
+      *error = BadValue;
+      return NULL;
    }
 
    if (shareList) {
@@ -581,6 +582,7 @@ drisw_create_context_attribs(struct glx_screen *base,
 					    ctx_attribs,
 					    error,
 					    pcp);
+   *error = dri_context_error_to_glx_error_api(*error, dca.api);
    if (pcp->driContext == NULL) {
       free(pcp);
       return NULL;
