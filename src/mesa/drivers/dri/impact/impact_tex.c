@@ -1281,7 +1281,7 @@ static void
 emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
                   const struct impact_host_fmt *f, int sel, unsigned W,
                   unsigned H, unsigned hwlevel, uint32_t r1a2, bool mip,
-                  uint32_t env, unsigned pitch)
+                  uint32_t env, unsigned pitch, unsigned soff)
 {
    struct impact_cmdbuf *cb = &imp->cmd;
    const struct impact_hq *hq = imp->hq;
@@ -1317,7 +1317,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
 
    tw = MIN2(W, strip_texels(imp));
    for (x = 0; x < W; x += tw)
-      upload_strip(imp, t->cls, f, sel, W, H, 1, x, tw, 0, 0, pitch, 0);
+      upload_strip(imp, t->cls, f, sel, W, H, 1, x, tw, 0, 0, pitch, soff);
 
    impact_op0(cb, IMP_OP_TEXLOAD_END);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
@@ -1354,7 +1354,7 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    tex3d_words(t->cls, W, H, D, &w);
    if (D == 1) {
       emit_level_upload(imp, t, f, sel, W, H, 0, w.r1a2, false,
-                        tex_env(t, impact_env_mode(&imp->glCtx)), tex_pitch(W, f));
+                        tex_env(t, impact_env_mode(&imp->glCtx)), tex_pitch(W, f), 0);
       return;
    }
    /* TexDisable, 0x1a0/0x18b/0x111, 0x5f04, then the fence (irixemu texstrip [T]) */
@@ -1594,6 +1594,8 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
    const unsigned pitch = ALIGN(W * f->cpp, t->unpack_align[img->Level] ?
                                             t->unpack_align[img->Level] : 4);
    struct impact_bo *bo, *own = impact_teximage(img)->bo;
+   unsigned soff = 0;
+   bool stream = false;
    int sel;
 
    /* the image's own rows when they are the DMA's */
@@ -1603,11 +1605,16 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
          img->TexFormat != MESA_FORMAT_A_UNORM8)) {
       bo = own;
    } else {
-      bo = impact_staging_get(imp, (uint64_t) pitch * H);
+      bo = (IMPACT_DEBUG & IMPACT_DEBUG_SUB_STAGING) ? NULL :
+           impact_stream_get(imp, (uint64_t) pitch * H, &soff);
+      stream = bo != NULL;
+      if (!bo)
+         bo = impact_staging_get(imp, (uint64_t) pitch * H);
       if (!bo)
          return false;
-      if (!copy_slice(ctx, img, 0, f, pitch, bo->map)) {
-         impact_staging_put(imp, bo);
+      if (!copy_slice(ctx, img, 0, f, pitch, (GLubyte *) bo->map + soff)) {
+         if (!stream)
+            impact_staging_put(imp, bo);
          return false;
       }
    }
@@ -1620,8 +1627,8 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
        */
       emit_level_upload(imp, t, f, sel, W, H, hwlevel,
                         (ilog2(H) << 8) | (ilog2(W) << 4) | hwlevel, mip,
-                        tex_env(t, impact_env_mode(ctx)), pitch);
-   if (bo != own)
+                        tex_env(t, impact_env_mode(ctx)), pitch, soff);
+   if (bo != own && !stream)
       impact_staging_put(imp, bo);
    return sel >= 0;
 }
@@ -2269,6 +2276,7 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
    uint32_t r1a1, r1a2;
    struct impact_bo *bo, *own;
    unsigned o, tw, lead, pitch, soff = 0;
+   bool stream = false;
    int sel;
 
    if ((IMPACT_DEBUG & IMPACT_DEBUG_NO_SUBLOAD) || imp->screen->chip != IMPACT_CHIP_HQ4 ||
@@ -2297,17 +2305,22 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
        * alignment (subtex2/subtex3 alignment 1: L 61, RGB 177 [T]; others I)
        */
       pitch = ALIGN(w * f->cpp, MAX2(ctx->Unpack.Alignment, 1));
-      bo = impact_staging_get(imp, (uint64_t) pitch * h);
+      bo = (IMPACT_DEBUG & IMPACT_DEBUG_SUB_STAGING) ? NULL :
+           impact_stream_get(imp, (uint64_t) pitch * h, &soff);
+      stream = bo != NULL;
+      if (!bo)
+         bo = impact_staging_get(imp, (uint64_t) pitch * h);
       if (!bo)
          return false;
-      if (!copy_rect(ctx, img, 0, x, y, w, h, f, pitch, bo->map)) {
-         impact_staging_put(imp, bo);
+      if (!copy_rect(ctx, img, 0, x, y, w, h, f, pitch, (GLubyte *) bo->map + soff)) {
+         if (!stream)
+            impact_staging_put(imp, bo);
          return false;
       }
    }
    sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_READ);
    if (sel < 0) {
-      if (bo != own)
+      if (bo != own && !stream)
          impact_staging_put(imp, bo);
       return false;
    }
@@ -2354,7 +2367,7 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
    impact_op0(cb, IMP_OP_RSS_RESTORE);
    impact_reg1(cb, 0x181, imp->r181, hq->tag_181);
    tex_load_sel(imp, t);
-   if (bo != own)
+   if (bo != own && !stream)
       impact_staging_put(imp, bo);
    return true;
 }

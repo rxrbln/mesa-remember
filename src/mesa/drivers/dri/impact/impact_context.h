@@ -220,6 +220,8 @@ struct impact_context {
    /* staging host objects for DMA */
    struct impact_bo **staging;
    unsigned nr_staging, max_staging;
+   struct impact_bo *stream_bo;	/* small uploads: ranges of one object, one DMA table */
+   uint32_t stream_head;
 
    GLboolean front_buffer_dirty;
 };
@@ -299,7 +301,7 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_TNL_DRAW	0x400000
 /* glBitmap by meta instead of the GE's bitmap command */
 #define IMPACT_DEBUG_META_BITMAP	0x800000
-/* TexSubImage loads copy into a staging object instead of DMAing the image's rows */
+/* texture loads copy into staging objects (no image rows for sub-loads, no upload stream) */
 #define IMPACT_DEBUG_SUB_STAGING	0x1000000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
@@ -320,6 +322,7 @@ int impact_dma_bo(struct impact_context *imp, struct impact_bo *bo,
 struct impact_bo *impact_staging_get(struct impact_context *imp,
                                      uint64_t size);
 void impact_staging_put(struct impact_context *imp, struct impact_bo *bo);
+struct impact_bo *impact_stream_get(struct impact_context *imp, uint64_t size, uint32_t *off);
 void impact_bind_drawables(struct impact_context *imp);
 void impact_emit_initial_state(struct impact_context *imp,
                                unsigned width, unsigned height);

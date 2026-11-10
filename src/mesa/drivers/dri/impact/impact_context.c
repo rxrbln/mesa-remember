@@ -204,6 +204,42 @@ impact_staging_put(struct impact_context *imp, struct impact_bo *bo)
    imp->staging[imp->nr_staging++] = bo;
 }
 
+#define IMPACT_STREAM_SIZE	(1024 * 1024)
+
+/*
+ * A range for a small upload in one host object used in turn, so its DMA
+ * table stays installed (a new object per upload: a table install behind a
+ * GE fence); at the end the object is reused once the board read it.
+ * NULL: too large, the caller takes a staging object.
+ */
+struct impact_bo *
+impact_stream_get(struct impact_context *imp, uint64_t size, uint32_t *off)
+{
+   size = ALIGN(size, 64);
+   if (size > IMPACT_STREAM_SIZE / 4)
+      return NULL;
+   if (!imp->stream_bo) {
+      imp->stream_bo = impact_bo_create_host(&imp->screen->bom, IMPACT_STREAM_SIZE);
+      if (imp->stream_bo && !impact_bo_map(imp->stream_bo)) {
+         impact_bo_unref(imp->stream_bo);
+         imp->stream_bo = NULL;
+      }
+      if (!imp->stream_bo)
+         return NULL;
+      imp->stream_head = 0;
+   }
+   if (imp->stream_head + size > IMPACT_STREAM_SIZE) {
+      if (impact_staging_busy(imp, imp->stream_bo)) {
+         impact_flush_cmds(imp);
+         impact_cmd_wait_seq(&imp->cmd, imp->stream_bo->last_seq, false);
+      }
+      imp->stream_head = 0;
+   }
+   *off = imp->stream_head;
+   imp->stream_head += size;
+   return imp->stream_bo;
+}
+
 static struct impact_bo *
 drawable_bo(__DRIdrawable *d)
 {
@@ -472,6 +508,7 @@ impactDestroyContext(__DRIcontext *driContextPriv)
    impact_finish(imp);
    for (i = 0; i < imp->nr_staging; i++)
       impact_bo_unref(imp->staging[i]);
+   impact_bo_unref(imp->stream_bo);
    free(imp->staging);
    free(imp->lut_words);
    free(imp->elts);
