@@ -196,6 +196,7 @@ struct impact_texobj {
    unsigned unit, npages;	/* units of the block taken */
    unsigned channel;		/* L 0..3, LA pair 0..1, else 0 */
    unsigned nlevels;
+   unsigned base_level;		/* BASE_LEVEL of the placed chain */
    bool mip;			/* placed for a mipmap filter (0x1a1 0xe00) */
    uint64_t last_use;
    struct impact_tex_level level[MAX_TEXTURE_LEVELS];
@@ -1940,7 +1941,8 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
       const bool mip = is_mipmap_filter(samp->Attrib.MinFilter);
 
       nlevels = tex_levels(tobj, samp, w, h);
-      if (!t->base.dirty && t->resident && t->nlevels == nlevels)
+      if (!t->base.dirty && t->resident && t->nlevels == nlevels &&
+          t->base_level == base)
          return true;
       /* 12/16-bit storage for 2D levels and chains with C = 2 (deeptex,
        * deepshape [T]); with C = 0 one small L level (libGLcore takes every
@@ -1969,12 +1971,37 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
       }
    }
    t->base.dirty = false;
+   t->base_level = base;
    t->mip = tobj->Target != GL_TEXTURE_3D &&
             is_mipmap_filter(samp->Attrib.MinFilter);
    /* the upload left texturing off in the GE */
    imp->tex_on = false;
    impact_state_clobber(imp, IMPACT_ST_TEXTURE);
    return true;
+}
+
+/*
+ * Sampled levels of a mipmapped draw as libGLcore (irixemu lodsweep,
+ * lodsweep2 [T]), levels absolute: MIN_LOD / MAX_LOD relative to the base
+ * level, the first level floor(base + MIN_LOD) and the last base +
+ * ceil(MAX_LOD), both within the chain; a MAX_LOD below the clamped MIN_LOD
+ * keeps the whole chain.  0x183 = trunc(minimum LOD * 64) << 16 | last
+ * (at least 1); no MAX_LOD fraction: rounded up to a level.
+ */
+static uint32_t
+tex_lod_range(const struct gl_sampler_object *samp, unsigned base,
+              unsigned nlevels, unsigned *first, unsigned *last)
+{
+   const float top = nlevels - 1;
+   const float lo = CLAMP(samp->Attrib.MinLod, 0.0f, top);
+   const float hi = samp->Attrib.MaxLod;
+
+   *first = base + (unsigned) lo;
+   if (hi < lo || hi >= top)
+      *last = base + nlevels - 1;
+   else
+      *last = base + (unsigned) ceilf(hi);
+   return (uint32_t) ((base + lo) * 64.0f) << 16 | MAX2(*last, 1);
 }
 
 void
@@ -1988,8 +2015,9 @@ impact_emit_texture_state(struct impact_context *imp)
    struct impact_texobj *t;
    const struct gl_sampler_object *samp;
    unsigned w[MAX_TEXTURE_LEVELS], h[MAX_TEXTURE_LEVELS];
-   unsigned nlevels, l;
-   uint32_t env;
+   unsigned nlevels, l, first, last, base;
+   uint32_t env, r180, r183, dw, dh;
+   bool mip;
 
    if (!impact_texture_enabled(ctx)) {
       /* __glMgrSaveTexmode / mgrTM_DrawSetup with texturing off [T] */
@@ -2014,6 +2042,31 @@ impact_emit_texture_state(struct impact_context *imp)
       return;
    }
    nlevels = tex_levels(tobj, samp, w, h);
+   base = tobj->Attrib.BaseLevel;
+   mip = is_mipmap_filter(samp->Attrib.MinFilter);
+   r180 = t->cls->r180 | impact_tex_filter_word(samp->Attrib.MinFilter,
+                                                 samp->Attrib.MagFilter,
+                                                 samp->Attrib.WrapS,
+                                                 samp->Attrib.WrapT);
+   if (mip) {
+      /* the hardware's level k: 0x181 / 0x18c sizes >> k, so the sizes are
+       * the first level's << first (ls2-big-* [T]); last level 0 drops the
+       * mipmap bits 5 and 19 (lsw-maxlod-0, lsw-maxlevel-0 [T])
+       */
+      r183 = tex_lod_range(samp, base, nlevels, &first, &last);
+      dw = w[first - base] << first;
+      dh = h[first - base] << first;
+      if (!last)
+         r180 &= ~(0x20 | 0x80000);
+   } else {
+      /* the base level as level 0 (libGLcore: level 0 whatever the base
+       * level, ls2-lin-base2 [T]; GL samples the base level)
+       */
+      first = last = base = 0;
+      r183 = 1;
+      dw = w[0];
+      dh = h[0];
+   }
 
    /* register 0x111: class word, env bits, bit 0 enabled [T] */
    tex_draw_sel(imp, t);
@@ -2032,16 +2085,17 @@ impact_emit_texture_state(struct impact_context *imp)
    imp->tex_on = true;
    {
       const uint32_t r111[3] = { 0x111, env | 1, hq->tag_111 };
+      /* 0x190: the first level of the slot lists [T: lsw-minlod-*] */
       const uint32_t r184[3][3] = {
          { 0x184, border_word(samp, 0), hq->tag_184 },
          { 0x185, border_word(samp, 2), hq->tag_185 },
-         { 0x190, 0, hq->tag_190 }
+         { 0x190, first, hq->tag_190 }
       };
       const uint32_t dims[3][3] = {
-         { 0x181, tex_dims(w[0], h[0]), hq->tag_181 },
-         { 0x183, MAX2(nlevels - 1, 1), hq->tag_183 },
+         { 0x181, tex_dims(dw, dh), hq->tag_181 },
+         { 0x183, r183, hq->tag_183 },
          /* width at bit 13 [T: t-size-*, t-host-1x16 0x2010, t3 4x8 0x8008] */
-         { 0x18c, (w[0] << 13) | h[0], hq->tag_18c },
+         { 0x18c, (dw << 13) | dh, hq->tag_18c },
       };
 
       /* rule 12: 12/16-bit RGB/RGBA with C = 2, 0x1a1 = 0 after the load's
@@ -2052,27 +2106,24 @@ impact_emit_texture_state(struct impact_context *imp)
          impact_reg1(cb, 0x1a1, 0, hq->tag_1a1);
          imp->ld_r1a1 = 0;
       }
-      impact_reg1(cb, 0x180, t->cls->r180 |
-                  impact_tex_filter_word(samp->Attrib.MinFilter,
-                                         samp->Attrib.MagFilter,
-                                         samp->Attrib.WrapS,
-                                         samp->Attrib.WrapT), hq->tag_180);
+      impact_reg1(cb, 0x180, r180, hq->tag_180);
       impact_op0(cb, IMP_OP_TEX_ENABLE);
       impact_reglist(cb, &r111, 1);
       impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
       impact_reglist(cb, r184, 3);
-      for (l = 0; l < nlevels; l++) {
+      for (l = first; l <= last; l++) {
          const uint32_t s[4] = {
-            hq->slot_sel, hq->slot_level, 0x191, t->level[l].slot
+            hq->slot_sel, hq->slot_level, 0x191, t->level[l - base].slot
          };
 
          impact_opv(cb, IMP_OP_TEX_SLOT, 4, s);
       }
-      if (nlevels > 1) {
-         impact_reg1(cb, 0x190, 0, hq->tag_190);
-         for (l = 0; l < nlevels; l++) {
+      /* with every mipmap filter, also of one level (lsw-maxlod-0 [T]) */
+      if (mip) {
+         impact_reg1(cb, 0x190, first, hq->tag_190);
+         for (l = first; l <= last; l++) {
             const uint32_t s[4] = {
-               hq->slot_sel, hq->slot_mip, 0x193, t->level[l].w4
+               hq->slot_sel, hq->slot_mip, 0x193, t->level[l - base].w4
             };
 
             impact_opv(cb, IMP_OP_TEX_SLOT, 4, s);
