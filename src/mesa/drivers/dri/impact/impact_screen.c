@@ -445,9 +445,12 @@ impactCreateBuffer(__DRIscreen *driScrnPriv, __DRIdrawable *driDrawPriv,
                               &ifb->color_rb[1]->base.Base);
    }
 
-   /* Depth and stencil planes of the window pixels, read by DMA [I] */
+   /* Depth and stencil planes of the window pixels, read by DMA [I]; the
+    * 32-bit depth words carry the 24-bit Z in bits 31:8 (writes clamp to
+    * 0xffffff00 [T]), as the 24-bit visual swrast scales its fragments to
+    */
    if (mesaVis->depthBits) {
-      irb = impact_create_renderbuffer(MESA_FORMAT_Z_UNORM32, GL_NONE,
+      irb = impact_create_renderbuffer(MESA_FORMAT_X8_UINT_Z24_UNORM, GL_NONE,
                                        driDrawPriv);
       _mesa_attach_and_own_rb(&ifb->base, BUFFER_DEPTH, &irb->base.Base);
    }
