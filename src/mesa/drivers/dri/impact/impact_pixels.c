@@ -477,6 +477,21 @@ emit_pix_stages_ge(struct pp_sink *s, const struct impact_hq *hq,
       }
       for (i = d->img ? d->img->npre : 0; d->img && i < d->img->nlut; i++)
          emit_img_lut(s, hq, &d->img->lut[i], c24, m24, tables);
+      /* histogram {var, 4, 0x100, w - 1 x2, pw, 0x100, 4}, minmax {pw, line
+       * pixels / 3, 4 (pixels mod 3), 4, 0, 0, 1.0}; idle GE: words 5, 6 /
+       * 0..2 cleared [T: hist-*, mm-*, mm-dp-*; mod 3 = 2 I]
+       */
+      if (d->img && d->img->hist) {
+         const uint32_t f = impact_fui(d->img->hist_scale);
+         const uint32_t h[8] = { d->img->hist_var, 4, 0x100, f, f, pw, 0x100, 4 };
+
+         emit_block(s, true, d->img->hist_addr, h, 8, 0x60);
+      }
+      if (d->img && d->img->mm) {
+         const uint32_t m[7] = { pw, c / 4 / 3, 4 * ((c / 4) % 3), 4, 0, 0, F_ONE };
+
+         emit_block(s, true, d->img->mm_addr, m, 7, 0x7);
+      }
       v[0] = pw; v[1] = (yz || xf) ? 0 : 0x1a000; v[2] = pw;
       v[3] = c24; v[4] = m24;
       for (i = 5; i < 17; i++)
@@ -647,6 +662,10 @@ emit_img_chain(struct impact_context *imp, const struct impact_pix_draw *d)
       ST(hq->ent232, g->cm_sb_addr);
    for (; i < g->nlut; i++)
       ST_LUT(&g->lut[i]);
+   if (g->hist)
+      ST(g->hist_entry, g->hist_addr);
+   if (g->mm)
+      ST(g->mm_entry, g->mm_addr);
    ST(hq->ent222, hq->pp_clamp);
 #undef ST_LUT
 #undef ST
@@ -656,7 +675,38 @@ emit_img_chain(struct impact_context *imp, const struct impact_pix_draw *d)
    }
    c[2 * i] = hq->ent234;
    c[2 * i + 1] = st[2 * i + 1];
-   impact_emit_chain(imp, c, 2 * n);
+   if (n <= 13) {
+      impact_emit_chain(imp, c, 2 * n);
+      return;
+   }
+   /*
+    * 14+ pairs: the CRAM packet's byte count runs into the op byte, header
+    * 0x8000 + bytes, the words inline (no raw block) [T: imgscene
+    * combo-noconv 0x8110]
+    */
+   {
+      static const uint32_t zero1[1] = { 0 };
+      struct impact_cmdbuf *cb = &imp->cmd;
+      const unsigned na = 2 * n, nb = cb->num_ge > 1 ? na : 0;
+      const unsigned bytes = 4 * (na + nb) + 0x20, start = cb->used;
+      uint32_t *p = impact_cmd_space(cb, 1 + bytes / 4);
+
+      assert(bytes < 0x200);
+      p[0] = 0x8000 | bytes;
+      p[1] = na / 5;
+      p[2] = na % 5;
+      p[3] = 4 * na;
+      p[4] = hq->pp_chain;
+      p[5] = 0;
+      p[6] = (nb == 0) << 1;
+      p[7] = na;
+      memcpy(p + 8, c, 4 * na);
+      p[8 + na] = nb;
+      if (nb)
+         memcpy(p + 9 + na, c, 4 * nb);
+      impact_gemem(cb, true, hq->pp_chain_end, zero1, 1, NULL, 0);
+      impact_pp_end(cb, IMPACT_PP_CHAIN, start);
+   }
 }
 
 /* The pixel-path program of a draw [T: chains of pz-*, pt-*, pm-*, zd-*] */
@@ -985,8 +1035,20 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
          continue;
       }
       {
-         const uint32_t e43[6] = { 0, 0, 0, 0, t->e43, 0 };
+         uint32_t e43[6] = { 0, 0, 0, 0, t->e43, 0 };
 
+         /* with histogram / minmax: {~0, line memory at 6 t, 0, 12 t} of
+          * the tile geometry, t = (0x7ce - split) / 3 [T HQ4 0x43b2, 0x4064,
+          * 0x4700: hist-32, mm; I other sets]
+          */
+         if (d->img && (d->img->hist || d->img->mm)) {
+            const uint32_t tg = (0x7ce - hq->pp_split) / 3;
+
+            e43[0] = 0xffffffff;
+            e43[1] = (0x80c8 + 6 * tg) >> 1;
+            e43[2] = 0x80c8 >> 1;
+            e43[3] = (0x80c8 + 12 * tg) >> 1;
+         }
          impact_gemem(cb, false, hq->pp_send, e43, 6, NULL, 0);
       }
       impact_emit_xfer(imp, wpl, wpl_b, lines, 1, hq->xfer_draw, dma && !yz);

@@ -66,6 +66,8 @@ enum { CV_1D, CV_2D, CV_SEP, CV_NUM };
  * vendor writes as 0x8110 + inline words (§5.12.6), not done here
  */
 #define MAX_CHAIN_PAIRS	13
+/* 0x81 form up to 0x1ff bytes: 4 (4 pairs) + 0x20 */
+#define MAX_CHAIN_PAIRS_LONG	24
 
 struct img_table {
    GLenum ifmt, base;		/* 0: no table */
@@ -120,10 +122,18 @@ struct impact_imaging {
    bool cm_loaded;		/* GE colour matrix loaded for a board draw */
    unsigned pending;		/* tables of the board draw in preparation */
    uint32_t sym_clamp[CT_NUM], sym_lut[CT_NUM], sym_i2f[CT_NUM], sym_cm_sb;
+   /* IMPACT_DEBUG imagingboard: histogram memory (ERAM) and minmax memory
+    * (CRAM) on the board, holding counts / values since their last reset
+    */
+   bool hist_eram, hist_used, mm_used;
+   uint32_t hist_index;
+   uint32_t sym_hist, sym_mm, sym_mm_mem, ent_hist, ent_mm;
    char *ext;
 };
 
 static const GLbitfield ct_en[CT_NUM] = { EN_CT, EN_PCCT, EN_PCMCT };
+static bool board_hm(struct impact_context *imp);
+static uint32_t hist_var(struct impact_context *imp);
 static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 static const GLfloat one4[4] = { 1, 1, 1, 1 }, zero4[4] = { 0, 0, 0, 0 };
 
@@ -837,8 +847,23 @@ impact_imaging_board_possible(struct impact_context *imp)
    struct impact_imaging *img = imp->img;
    unsigned i, pairs = 4;
 
-   if (!img->board || (img->enables & (EN_C2D | EN_SEP | EN_HIST | EN_MINMAX)))
+   const bool hm = board_hm(imp);
+
+   if (!img->board || (img->enables & (EN_C2D | EN_SEP)))
       return false;
+   /* histogram / minmax: opt-in, no sinks (their draw words differ [T]),
+    * the board's 256 counters
+    */
+   if (img->enables & EN_HIST) {
+      if (!hm || img->hist.sink || !img->hist_eram || img->hist.width > 256)
+         return false;
+      pairs++;
+   }
+   if ((img->enables & EN_MINMAX) && img->mm.ifmt) {
+      if (!hm || img->mm.sink)
+         return false;
+      pairs++;
+   }
    for (i = 0; i < CT_NUM; i++)
       if ((img->enables & ct_en[i]) && img->ct[i].base)
          pairs += 3;
@@ -848,7 +873,8 @@ impact_imaging_board_possible(struct impact_context *imp)
       pairs++;
    if (ctx->_ImageTransferState & IMAGE_MAP_COLOR_BIT)
       pairs += 3;
-   return pairs <= MAX_CHAIN_PAIRS;
+   /* 14+ pairs in the 0x8000 + bytes CRAM form (kernel op 0x81 rule) */
+   return pairs <= (hm ? MAX_CHAIN_PAIRS_LONG : MAX_CHAIN_PAIRS);
 }
 
 bool
@@ -886,6 +912,20 @@ impact_imaging_board(struct impact_context *imp, struct impact_img_draw *s)
    }
    if (!(img->enables & EN_PCMCT) || !img->ct[CT_POSTCM].base)
       s->npre = s->nlut;
+   if (img->enables & EN_HIST) {
+      s->hist = true;
+      s->hist_addr = img->sym_hist;
+      s->hist_entry = img->ent_hist;
+      s->hist_var = hist_var(imp);
+      s->hist_scale = (GLfloat) (img->hist.width - 1);
+      img->hist_used = true;
+   }
+   if ((img->enables & EN_MINMAX) && img->mm.ifmt) {
+      s->mm = true;
+      s->mm_addr = img->sym_mm;
+      s->mm_entry = img->ent_mm;
+      img->mm_used = true;
+   }
    /* a table load comes with the chain again [T: ct-rgba-*, ct-reload-same];
     * its stage words are never left out (the block may have moved)
     */
@@ -926,6 +966,155 @@ impact_imaging_board_done(struct impact_context *imp)
       emit_color_matrix(imp, identity);
       img->cm_loaded = false;
    }
+}
+
+/* ------------------------------------------------------------------ */
+/* board histogram / minmax (§5.12.5), IMPACT_DEBUG imagingboard */
+
+static bool
+board_hm(struct impact_context *imp)
+{
+   return (IMPACT_DEBUG & IMPACT_DEBUG_IMAGING_BOARD) && imp->img->board &&
+          imp->img->sym_hist != IMPACT_HQSYM_UNUSED && imp->img->sym_mm != IMPACT_HQSYM_UNUSED &&
+          imp->img->sym_mm_mem != IMPACT_HQSYM_UNUSED;
+}
+
+static uint32_t
+hist_var(struct impact_context *imp)
+{
+   return imp->screen->ge_sym[IMPACT_SYM_EMH] + imp->img->hist_index;
+}
+
+/* __glMgrResetHistogramMemory: 0x830c {0x100, 0, var} [T] */
+static void
+hist_reset_board(struct impact_context *imp)
+{
+   const uint32_t w[3] = { 0x100, 0, hist_var(imp) };
+
+   impact_prim_close(imp);
+   impact_opv(&imp->cmd, 0x83, 3, w);
+   imp->img->hist_used = false;
+}
+
+/* __glMgrResetMinMaxMemory: CRAM 0x1ac {1.0 x 4, 0 x 4} [T] */
+static void
+mm_reset_board(struct impact_context *imp)
+{
+   static const uint32_t w[8] = {
+      0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, 0, 0, 0, 0
+   };
+
+   impact_prim_close(imp);
+   impact_gemem(&imp->cmd, true, imp->img->sym_mm_mem, w, 8, NULL, 0);
+   imp->img->mm_used = false;
+}
+
+/* the histogram's ERAM block (0x400 words), requested again per glHistogram [T] */
+static bool
+hist_eram(struct impact_context *imp)
+{
+   struct impact_imaging *img = imp->img;
+   const int fd = imp->screen->sPriv->fd;
+   struct drm_impact_eram_alloc req;
+
+   if (img->hist_eram) {
+      struct drm_impact_eram_free fr = { .ctx = imp->hw_ctx, .index = img->hist_index };
+
+      impact_flush_cmds(imp);
+      drmIoctl(fd, DRM_IOCTL_IMPACT_ERAM_FREE, &fr);
+      img->hist_eram = false;
+   }
+   memset(&req, 0, sizeof(req));
+   req.ctx = imp->hw_ctx;
+   req.size = 0x400;
+   if (drmIoctl(fd, DRM_IOCTL_IMPACT_ERAM_ALLOC, &req))
+      return false;
+   img->hist_index = req.index;
+   img->hist_eram = true;
+   return true;
+}
+
+/*
+ * __glMgr_ReadEramDMAHQSetup per GE: finish query, 0x000c0004 0x200, the
+ * DMA of bytes into GE g's slot of the staging object, the read selector,
+ * the GE command (0x8a0c ERAM / 0xf308 CRAM), 0x00000100, 0x000e0100,
+ * 0x000c0004 0xe00 [T: hist-32, mm]; the slots in dst (num_ge x bytes)
+ */
+static bool
+ge_readback(struct impact_context *imp, unsigned op, const uint32_t *pl,
+            unsigned npl, uint32_t bytes, void *dst)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const unsigned n = cb->num_ge;
+   struct impact_bo *bo = impact_staging_get(imp, (uint64_t) n * bytes);
+   unsigned g;
+   int sel;
+
+   if (!bo)
+      return false;
+   impact_prim_close(imp);
+   sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_WRITE);
+   if (sel < 0) {
+      impact_staging_put(imp, bo);
+      return false;
+   }
+   for (g = 0; g < n; g++) {
+      impact_ge_query(cb, imp->hq->q_enables_a);
+      impact_unit1(cb, IMP_HQ_0C, 0x200);
+      impact_dma_setup(cb, bytes, g * bytes, 1, bytes);
+      impact_unit1(cb, IMP_DMA_CTRL, IMP_DMA_CTRL_READ(sel));
+      impact_opv(cb, op, npl, pl);
+      impact_out(cb, 0x00000100);
+      impact_out(cb, IMP_DMA_READY);
+      impact_unit1(cb, IMP_HQ_0C, 0xe00);
+   }
+   impact_finish(imp);
+   memcpy(dst, bo->map, (size_t) n * bytes);
+   impact_staging_put(imp, bo);
+   return true;
+}
+
+/* board counts: per GE four planes of 256 32-bit counters, R G B A [S:
+ * __glMgr_PackHistogram planar input, stage words 0x100 / 4; I: the GE's
+ * memory in that order], the GEs' counts added
+ */
+static void
+hist_from_board(struct impact_context *imp, GLuint *count)
+{
+   struct impact_imaging *img = imp->img;
+   const unsigned n = imp->cmd.num_ge;
+   const uint32_t pl[3] = { hist_var(imp), 0, 0x400 };
+   uint32_t *w = malloc((size_t) n * 0x1000);
+   unsigned g, i, c;
+
+   if (!w)
+      return;
+   if (ge_readback(imp, 0x8a, pl, 3, 0x1000, w))
+      for (g = 0; g < n; g++)
+         for (i = 0; i < (unsigned) img->hist.width; i++)
+            for (c = 0; c < 4; c++)
+               count[4 * i + c] += w[g * 0x400 + c * 0x100 + i];
+   free(w);
+}
+
+/* board min / max: CRAM 0x1ac {min RGBA, max RGBA} per GE [T reset layout] */
+static void
+mm_from_board(struct impact_context *imp, GLfloat *v)
+{
+   const unsigned n = imp->cmd.num_ge;
+   const uint32_t pl[2] = { imp->img->sym_mm_mem, 8 };
+   GLfloat *f = malloc((size_t) n * 0x20);
+   unsigned g, c;
+
+   if (!f)
+      return;
+   if (ge_readback(imp, 0xf3, pl, 2, 0x20, f))
+      for (g = 0; g < n; g++)
+         for (c = 0; c < 4; c++) {
+            v[c] = MIN2(v[c], f[8 * g + c]);
+            v[4 + c] = MAX2(v[4 + c], f[8 * g + 4 + c]);
+         }
+   free(f);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1740,6 +1929,8 @@ img_Histogram(GLenum target, GLsizei width, GLenum ifmt, GLboolean sink)
    img->hist.width = width;
    img->hist.ifmt = color_base(ctx, ifmt, false);
    img->hist.sink = sink;
+   if (board_hm(IMPACT_CONTEXT(ctx)) && width <= 256 && hist_eram(IMPACT_CONTEXT(ctx)))
+      hist_reset_board(IMPACT_CONTEXT(ctx));
 }
 
 static void GLAPIENTRY
@@ -1755,6 +1946,8 @@ img_ResetHistogram(GLenum target)
    }
    if (img->hist.count)
       memset(img->hist.count, 0, 4 * img->hist.width * sizeof(GLuint));
+   if (img->hist_eram)
+      hist_reset_board(IMPACT_CONTEXT(ctx));
 }
 
 /* the counts as unnormalized components of type (clamped to its range) */
@@ -1821,12 +2014,26 @@ get_histogram(GLenum target, GLboolean reset, GLenum format, GLenum type,
                                      format, type, bufsize, values, "glGetHistogram");
    if (!dst)
       return;
-   pack_counts(ctx, img->hist.count, img->hist.width, img->hist.ifmt, format,
-               type, _mesa_image_address1d(&ctx->Pack, dst, img->hist.width,
+   {
+      /* host counts (host-path transfers) and the board's */
+      GLuint *c = malloc(4 * img->hist.width * sizeof(GLuint));
+
+      if (c) {
+         memcpy(c, img->hist.count, 4 * img->hist.width * sizeof(GLuint));
+         if (img->hist_eram && img->hist_used)
+            hist_from_board(IMPACT_CONTEXT(ctx), c);
+         pack_counts(ctx, c, img->hist.width, img->hist.ifmt, format, type,
+                     _mesa_image_address1d(&ctx->Pack, dst, img->hist.width,
                                            format, type, 0));
+         free(c);
+      }
+   }
    _mesa_unmap_pbo_dest(ctx, &ctx->Pack);
-   if (reset)
+   if (reset) {
       memset(img->hist.count, 0, 4 * img->hist.width * sizeof(GLuint));
+      if (img->hist_eram)
+         hist_reset_board(IMPACT_CONTEXT(ctx));
+   }
 }
 
 static void GLAPIENTRY
@@ -1926,6 +2133,8 @@ img_Minmax(GLenum target, GLenum ifmt, GLboolean sink)
    img->mm.ifmt = ifmt;
    img->mm.sink = sink;
    mm_reset(img);
+   if (board_hm(IMPACT_CONTEXT(ctx)))
+      mm_reset_board(IMPACT_CONTEXT(ctx));
 }
 
 static void GLAPIENTRY
@@ -1939,6 +2148,8 @@ img_ResetMinmax(GLenum target)
       return;
    }
    mm_reset(IMG(ctx));
+   if (board_hm(IMPACT_CONTEXT(ctx)))
+      mm_reset_board(IMPACT_CONTEXT(ctx));
 }
 
 static void
@@ -1962,12 +2173,17 @@ get_minmax(GLenum target, GLboolean reset, GLenum format, GLenum type,
       v[c] = img->mm.min[c];
       v[4 + c] = img->mm.max[c];
    }
+   if (img->mm_used)
+      mm_from_board(IMPACT_CONTEXT(ctx), v);
    reduce_rgba(color_base(ctx, img->mm.ifmt ? img->mm.ifmt : GL_RGBA, false), v);
    reduce_rgba(color_base(ctx, img->mm.ifmt ? img->mm.ifmt : GL_RGBA, false), v + 4);
    pack_rgba(ctx, 1, 2, 1, v, format, type, &ctx->Pack, bufsize, values,
              "glGetMinmax");
-   if (reset)
+   if (reset) {
       mm_reset(img);
+      if (img->mm_used)
+         mm_reset_board(IMPACT_CONTEXT(ctx));
+   }
 }
 
 static void GLAPIENTRY
@@ -2880,6 +3096,12 @@ impact_imaging_init(struct impact_context *imp)
    memcpy(img->pcm_scale, one4, sizeof(one4));
    memcpy(img->cm[0], identity, sizeof(identity));
    img->sym_cm_sb = sym[111];
+   /* CRAM 0x19d / 0x1a5 / 0x1ac, entries 0x12eb / 0x1375 [T HQ4] */
+   img->sym_hist = sym[116];
+   img->sym_mm = sym[117];
+   img->sym_mm_mem = sym[118];
+   img->ent_hist = sym[228];
+   img->ent_mm = sym[231];
    img->mm.ifmt = GL_RGBA;
    mm_reset(img);
    img->board = imp->screen->ge_ucode && sym_ok(sym, IMPACT_SYM_EMH) && sym_ok(sym, 111);

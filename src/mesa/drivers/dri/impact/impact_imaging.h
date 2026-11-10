@@ -17,6 +17,11 @@ struct gl_context;
 struct gl_pixelstore_attrib;
 struct impact_context;
 
+/* IMPACT_DEBUG: histogram / minmax and chains of 14+ stages on the board
+ * (opt-in until board-verified)
+ */
+#define IMPACT_DEBUG_IMAGING_BOARD	0x10000000
+
 /* .u symbol indices of the imaging stages [T values HQ4 / hq3.u] */
 #define IMPACT_SYM_EMH		256	/* 0xc99 / 0xc0d ERAM resource variables */
 
@@ -39,6 +44,10 @@ struct impact_img_draw {
    bool cm_sb;			/* post colour matrix scale/bias ERAM block */
    uint32_t cm_sb_addr;
    GLfloat cm_sbv[24];		/* (bias, scale) x 12 */
+   /* histogram (CRAM 0x19d) and minmax (CRAM 0x1a5) stages, entries 0x12eb / 0x1375 */
+   bool hist, mm;
+   uint32_t hist_addr, hist_entry, hist_var, mm_addr, mm_entry;
+   GLfloat hist_scale;		/* width - 1 */
 };
 
 void impact_imaging_init(struct impact_context *imp);
