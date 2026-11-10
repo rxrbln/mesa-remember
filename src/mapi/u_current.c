@@ -115,6 +115,8 @@ void *u_current_context;
 tss_t u_current_table_tsd;
 static tss_t u_current_context_tsd;
 static int ThreadSafe;
+/* the first thread's table when a second one appeared: its TSD was not kept before */
+static struct _glapi_table *known_table;
 
 #endif /* defined(USE_ELF_TLS) */
 /*@}*/
@@ -166,6 +168,7 @@ u_current_init(void)
       firstCall = 0;
    }
    else if (!util_thread_id_equal(knownID, util_get_thread_id())) {
+      known_table = u_current_table;
       ThreadSafe = 1;
       u_current_set_table(NULL);
       u_current_set_context(NULL);
@@ -251,7 +254,9 @@ u_current_set_table(const struct _glapi_table *tbl)
 #if defined(USE_ELF_TLS)
    u_current_table = (struct _glapi_table *) tbl;
 #else
-   tss_set(u_current_table_tsd, (void *) tbl);
+   /* single-threaded the global is the table: no TSD store per glBegin/glEnd */
+   if (ThreadSafe)
+      tss_set(u_current_table_tsd, (void *) tbl);
    u_current_table = (ThreadSafe) ? NULL : (void *) tbl;
 #endif
 }
@@ -265,9 +270,13 @@ u_current_get_table_internal(void)
 #if defined(USE_ELF_TLS)
    return u_current_table;
 #else
-   if (ThreadSafe)
-      return (struct _glapi_table *) tss_get(u_current_table_tsd);
-   else if (!util_thread_id_equal(knownID, util_get_thread_id()))
+   if (ThreadSafe) {
+      struct _glapi_table *t = tss_get(u_current_table_tsd);
+
+      if (!t && known_table && util_thread_id_equal(knownID, util_get_thread_id()))
+         return known_table;
+      return t;
+   } else if (!util_thread_id_equal(knownID, util_get_thread_id()))
       return (struct _glapi_table *) table_noop_array;
    else
       return (struct _glapi_table *) u_current_table;
