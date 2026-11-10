@@ -34,6 +34,8 @@
 #include "drm-uapi/odyssey_drm.h"
 
 #include "odyssey_context.h"
+#include "dri_imaging.h"
+#include "main/glformats.h"
 
 static void ody_flush(struct gl_context *ctx, unsigned gallium_flush_flags)
 {
@@ -359,6 +361,12 @@ static void ody_read_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	ody_mark(ody_context(ctx), "readpixels %dx%d 0x%x 0x%x", w, h, format, type);
 	/* the buffers after a resize or swap */
 	ody_prepare_render(ody_context(ctx));
+	if (ody_context(ctx)->imaging && _mesa_is_color_format(format) && format != GL_COLOR_INDEX &&
+	    dri_imaging_active(ctx)) {
+		/* libGLcore reads back and applies imaging on the host */
+		dri_imaging_read_pixels(ctx, x, y, w, h, format, type, pack, pixels);
+		return;
+	}
 	_mesa_readpixels(ctx, x, y, w, h, format, type, pack, pixels);
 }
 
@@ -374,6 +382,8 @@ static const GLubyte *ody_get_string(struct gl_context *ctx, GLenum name)
 	switch (name) {
 	case GL_VENDOR:
 		return (const GLubyte *)"SGI";
+	case GL_EXTENSIONS:
+		return ody_context(ctx)->imaging ? (const GLubyte *)dri_imaging_extensions(ctx) : NULL;
 	case GL_RENDERER:
 		if (!os->renderer[0])
 			snprintf(os->renderer, sizeof(os->renderer), "Mesa DRI SGI VPro %s (Buzz %c%u, %u MiB)",
@@ -553,6 +563,9 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	}
 	_mesa_initialize_dispatch_tables(ctx);
 	_mesa_initialize_vbo_vtxfmt(ctx);
+	/* the imaging subset of libGLcore's extension list (ODYSSEY_IMAGING=0: off) */
+	if (env_var_as_boolean("ODYSSEY_IMAGING", true))
+		octx->imaging = dri_imaging_init(ctx);
 	*error = __DRI_CTX_ERROR_SUCCESS;
 	return GL_TRUE;
 }
@@ -586,6 +599,8 @@ void ody_destroy_context(__DRIcontext *dri)
 	_mesa_meta_free(ctx);
 	/* _mesa_free_context_data flushes after swrast is gone */
 	ctx->Driver.Flush = NULL;
+	if (octx->imaging)
+		dri_imaging_destroy(ctx);
 	_swsetup_DestroyContext(ctx);
 	_tnl_DestroyContext(ctx);
 	_vbo_DestroyContext(ctx);

@@ -22,7 +22,7 @@ inc_dri_common = include_directories('.')
 
 libdricommon = static_library(
   'dricommon',
-  files('utils.c', 'utils.h', 'dri_util.c', 'dri_util.h'),
+  files('utils.c', 'utils.h', 'dri_util.c', 'dri_util.h', 'dri_imaging.c', 'dri_imaging.h'),
   include_directories : [inc_include, inc_src, inc_mapi, inc_mesa, inc_gallium, inc_gallium_aux, inc_util],
   gnu_symbol_visibility : 'hidden',
   dependencies : [dep_libdrm, idep_mesautil],

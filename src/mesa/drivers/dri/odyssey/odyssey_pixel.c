@@ -40,6 +40,7 @@
 #include "drm-uapi/odyssey_drm.h"
 
 #include "odyssey_context.h"
+#include "dri_imaging.h"
 
 /*
  * Where a window's origin would enter the board coordinates of the command
@@ -998,6 +999,13 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 	unsigned e;
 	int ox, oy, k;
 	bool fragment;
+
+	/* imaging: the host pipeline, the result drawn through this path again */
+	if (octx->imaging && _mesa_is_color_format(format) && dri_imaging_active(ctx)) {
+		ody_mark(octx, "drawpixels %dx%d imaging", w, h);
+		dri_imaging_draw_pixels(ctx, x, y, w, h, format, type, unpack, pixels);
+		return;
+	}
 	float rz;
 
 	ody_mark(octx, "drawpixels %dx%d 0x%x 0x%x", w, h, format, type);
@@ -1176,6 +1184,10 @@ static void ody_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	float rz;
 
 	ody_mark(octx, "copypixels %dx%d 0x%x", w, h, type);
+	if (type == GL_COLOR && octx->imaging && dri_imaging_active(ctx)) {
+		dri_imaging_copy_pixels(ctx, srcx, srcy, w, h, dstx, dsty);
+		return;
+	}
 	ody_prepare_render(octx);
 	if (ctx->NewState)
 		_mesa_update_state(ctx);
