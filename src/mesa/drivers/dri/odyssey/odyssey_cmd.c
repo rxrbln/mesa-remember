@@ -31,7 +31,7 @@
 #define ODY_CMD_DEFAULT_MAX	65536
 /* asynchronous batches: small enough that building and writing overlap */
 #define ODY_CMD_ASYNC_MAX	16384
-#define ODY_CMD_BATCHES		3
+#define ODY_CMD_BATCHES		8
 
 /* a queued batch: the arrays it was built in and the submit arguments */
 struct ody_batch {
