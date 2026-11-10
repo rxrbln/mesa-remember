@@ -359,9 +359,13 @@ replay_elts(struct copy_context *copy)
 
       case GL_TRIANGLE_FAN:
       case GL_POLYGON:
+         /* Each part repeats the first vertex and the last one of the part
+          * before: j is past that vertex already (a decrement here drew the
+          * part's last triangle twice, piglit triangle-rasterization-overdraw).
+          */
          j = 2;
          while (j != prim->count) {
-            begin(copy, prim->mode, prim->begin && j == 0);
+            begin(copy, prim->mode, prim->begin && j == 2);
 
             split = elt(copy, start+0);
             assert(!split);
@@ -373,12 +377,6 @@ replay_elts(struct copy_context *copy)
                split = elt(copy, start+j);
 
             end(copy, prim->end && j == prim->count);
-
-            if (j != prim->count) {
-               /* Wrapped the primitive, need to repeat some vertices:
-                */
-               j -= 1;
-            }
          }
          break;
 
