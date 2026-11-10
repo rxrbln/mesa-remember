@@ -237,7 +237,7 @@ struct ody_hw {
 /* ODYSSEY_STATS counters: words (and calls) per kind */
 enum ody_stat {
 	ODY_ST_WORDS, ODY_ST_SUBMITS, ODY_ST_VALIDATE, ODY_ST_NVALIDATE, ODY_ST_GE, ODY_ST_RASTER,
-	ODY_ST_TEX, ODY_ST_NTEX, ODY_ST_TCL, ODY_ST_NTCL, ODY_ST_N
+	ODY_ST_TEX, ODY_ST_NTEX, ODY_ST_TCL, ODY_ST_NTCL, ODY_ST_NTEXONLY, ODY_ST_N
 };
 
 /* the end of a pixel transfer: DrawPixels / X image DMA, PIO pixels, texture upload */
@@ -273,6 +273,12 @@ struct ody_context {
 	unsigned next_batch;
 
 	struct ody_hw hw;		/* words last sent to the board */
+	struct ody_hw hw_tex;		/* texture words of a texture-only validation */
+	bool full_dirty;		/* state other than texture bindings changed */
+	struct {
+		GLbitfield units, texgen, genflags, texmat;
+		GLenum target;
+	} tex_snap;			/* texture inputs of the last full validation */
 	/* GL state or the shadow changed since the last full validation */
 	bool state_dirty;
 	bool hw_valid;			/* hw describes the board's state */
@@ -368,7 +374,7 @@ static inline struct ody_context *ody_context(struct gl_context *ctx)
 /* the shadow written outside ody_validate: the next draw validates in full */
 static inline struct ody_hw *ody_hw_oob(struct ody_context *octx)
 {
-	octx->state_dirty = true;
+	octx->state_dirty = octx->full_dirty = true;
 	return &octx->hw;
 }
 

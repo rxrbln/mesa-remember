@@ -1650,6 +1650,8 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 	 * format, absent ones up to log2 of the size with the format only,
 	 * the rest 0 (a fresh group page)
 	 */
+	const uint32_t lmax = ody_log2(maxw);
+
 	for (i = 0; i < ODY_TEXLEVELS; i++) {
 		memset(hw->texlevel[i], 0, sizeof(hw->texlevel[i]));
 		if (i < nlevels && !(is3d && i)) {
@@ -1659,7 +1661,7 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 			/* 3-D: log2 of the tiles of one slice, the slice pitch (ts-3d-*, T) */
 			if (is3d)
 				hw->texlevel[i][2] = ody_log2(ody_tex_cols(w) * ((h + 15) / 16));
-		} else if (i <= ody_log2(maxw)) {
+		} else if (i <= lmax) {
 			hw->texlevel[i][1] = ody_storages[st].level_fmt << 16;
 		}
 	}

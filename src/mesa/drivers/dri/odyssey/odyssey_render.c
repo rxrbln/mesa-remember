@@ -1544,7 +1544,7 @@ bool ody_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prims, uns
 	octx->vtx_lines = lines;
 	octx->vtx_alpha = false;
 	if (old_mat || old_lines != lines || old_alpha)
-		octx->state_dirty = true;
+		octx->state_dirty = octx->full_dirty = true;
 	ody_render_validate(ctx);
 	if (octx->fallback || !octx->hw_tcl || octx->hw.ge.sclip)
 		return false;
@@ -1609,7 +1609,7 @@ static void ody_run_pipeline(struct gl_context *ctx)
 	/* inputs of the GE program choice: a change validates again */
 	if (old_mat != octx->vtx_materials || old_lines != octx->vtx_lines ||
 	    old_alpha != octx->vtx_alpha)
-		octx->state_dirty = true;
+		octx->state_dirty = octx->full_dirty = true;
 
 	ody_render_validate(ctx);
 	octx->tri_flags = 0;

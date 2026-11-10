@@ -127,9 +127,10 @@ void ody_update_target(struct ody_context *octx)
 	if (t != octx->target) {
 		ody_prim_end(octx);
 		octx->target = t;
-		octx->state_dirty = true;
+		octx->state_dirty = octx->full_dirty = true;
 	}
-	octx->state_dirty |= octx->draw_buffers != m;
+	if (octx->draw_buffers != m)
+		octx->state_dirty = octx->full_dirty = true;
 	octx->draw_handle = t ? t->bo->handle : 0;
 	octx->draw_bo = t ? t->bo : NULL;
 	octx->draw_buffers = m;
@@ -527,11 +528,12 @@ void ody_destroy_context(__DRIcontext *dri)
 		const uint64_t *st = octx->st;
 
 		fprintf(stderr, "odyssey stats: %llu words in %llu submits; validate %llu words / %llu "
-			"(ge %llu, raster %llu, texture %llu in %llu); GE vertices %llu words in %llu draws\n",
+			"(ge %llu, raster %llu, texture %llu in %llu), %llu texture-only; GE vertices %llu words in %llu draws\n",
 			(unsigned long long)st[ODY_ST_WORDS], (unsigned long long)st[ODY_ST_SUBMITS],
 			(unsigned long long)st[ODY_ST_VALIDATE], (unsigned long long)st[ODY_ST_NVALIDATE],
 			(unsigned long long)st[ODY_ST_GE], (unsigned long long)st[ODY_ST_RASTER],
 			(unsigned long long)st[ODY_ST_TEX], (unsigned long long)st[ODY_ST_NTEX],
+			(unsigned long long)st[ODY_ST_NTEXONLY],
 			(unsigned long long)st[ODY_ST_TCL], (unsigned long long)st[ODY_ST_NTCL]);
 	}
 	ody_bo_reference(&octx->scratch, NULL);
