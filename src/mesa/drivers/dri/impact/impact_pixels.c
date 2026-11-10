@@ -1405,7 +1405,10 @@ lut_prepare(struct impact_context *imp, struct impact_pix_draw *d)
          if (drmIoctl(fd, DRM_IOCTL_IMPACT_ERAM_ALLOC, &req))
             return false;
          imp->lut_index = req.index;
-         imp->lut_addr = req.addr;
+         /* the GE reads the block address from the resource variable
+          * emh + index the kernel wrote [T: pm-*, px-map-* 0xc99 + i]
+          */
+         imp->lut_addr = imp->screen->ge_sym[IMPACT_SYM_EMH] + req.index;
          imp->lut_valid = true;
       }
    }
