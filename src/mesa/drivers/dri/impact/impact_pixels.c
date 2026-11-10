@@ -1620,8 +1620,8 @@ emit_bitmap(struct impact_context *imp, int x, int y, unsigned w, unsigned h,
 }
 
 /*
- * glBitmap by libGLcore's packed command (3D command reference §4.10,
- * IMPACT_DEBUG=gebitmap), clipped to the window and scissor box, repacked
+ * glBitmap by libGLcore's packed command (3D command reference §4.10;
+ * IMPACT_DEBUG=metabitmap: meta), clipped to the window and scissor box, repacked
  * from any unpack state.  The GE raster position is set once per raster
  * colour and z at window (x + 0.25, y + 0.25); integer origins place each
  * bitmap against it.
@@ -1638,7 +1638,7 @@ impactBitmap(struct gl_context *ctx, GLint px, GLint py, GLsizei width,
    int x0, y0, stride;
    unsigned w, h, band, r;
 
-   if (!(IMPACT_DEBUG & IMPACT_DEBUG_GE_BITMAP)) {
+   if (IMPACT_DEBUG & IMPACT_DEBUG_META_BITMAP) {
       _mesa_meta_Bitmap(ctx, px, py, width, height, unpack, bitmap);
       return;
    }

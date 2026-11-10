@@ -81,7 +81,7 @@ static const struct debug_control debug_control[] = {
    { "oldunits", IMPACT_DEBUG_OLD_UNITS },
    { "hwaastipple", IMPACT_DEBUG_HW_AA_STIPPLE },
    { "tnldraw", IMPACT_DEBUG_TNL_DRAW },
-   { "gebitmap", IMPACT_DEBUG_GE_BITMAP },
+   { "metabitmap", IMPACT_DEBUG_META_BITMAP },
    { NULL,   0 }
 };
 

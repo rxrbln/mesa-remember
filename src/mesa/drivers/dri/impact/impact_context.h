@@ -297,10 +297,8 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_HW_AA_STIPPLE	0x200000
 /* every draw through tnl (no impact_draw_direct) */
 #define IMPACT_DEBUG_TNL_DRAW	0x400000
-/* glBitmap by the GE's bitmap command instead of meta [I: placement
- * against the anchor, opt-in until board-verified]
- */
-#define IMPACT_DEBUG_GE_BITMAP	0x800000
+/* glBitmap by meta instead of the GE's bitmap command */
+#define IMPACT_DEBUG_META_BITMAP	0x800000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 
