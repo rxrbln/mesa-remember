@@ -69,6 +69,7 @@ tram_unit(const struct impact_screen *screen)
 
 struct impact_tex_level {
    uint32_t slot, w4, w5;
+   unsigned w, h;		/* placed size */
 };
 
 /* Texel class (3D reference §4.6, §4.6.1): kind (0x111 bits 4:3, 0x1a1 bits
@@ -574,8 +575,11 @@ layout_slots(struct impact_texobj *t, const unsigned *w, const unsigned *h,
    unsigned l, cur = start;
    bool small = false;
 
-   for (l = 0; l < nlevels; l++)
+   for (l = 0; l < nlevels; l++) {
       t->level[l].w5 = level_w5(t->cls, w[l], h[l]);
+      t->level[l].w = w[l];
+      t->level[l].h = h[l];
+   }
    if (nlevels == 1) {
       t->level[0].slot = start;
       t->level[0].w4 = start - 1;	/* 0xffffffff at unit 0 [T] */
@@ -1910,6 +1914,22 @@ tex_levels(const struct gl_texture_object *tobj,
  * goes to swrast instead of going out untextured
  */
 static bool
+same_placement(const struct impact_texobj *t, const struct impact_tex_class *cls,
+               const unsigned *w, const unsigned *h, unsigned nlevels,
+               unsigned base, bool mip)
+{
+   unsigned l;
+
+   if (!t->resident || t->cls != cls || t->nlevels != nlevels ||
+       t->base_level != base || t->mip != mip)
+      return false;
+   for (l = 0; l < nlevels; l++)
+      if (t->level[l].w != w[l] || t->level[l].h != h[l])
+         return false;
+   return true;
+}
+
+static bool
 tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
 {
    struct gl_context *ctx = &imp->glCtx;
@@ -1939,6 +1959,7 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
       }
    } else {
       const bool mip = is_mipmap_filter(samp->Attrib.MinFilter);
+      const struct impact_tex_class *cls;
 
       nlevels = tex_levels(tobj, samp, w, h);
       if (!t->base.dirty && t->resident && t->nlevels == nlevels &&
@@ -1948,11 +1969,17 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
        * deepshape [T]); with C = 0 one small L level (libGLcore takes every
        * L level there too, deeptex 1ge: not compared in the harness yet)
        */
-      t->cls = tex_class(imp->screen, img0->_BaseFormat, img0->InternalFormat,
-                         imp->screen->tram_big ||
-                         (nlevels == 1 && !level_w5(&tex_classes[0][IMPACT_TEX_L][1], w[0], h[0])));
-      tram_release(imp->screen, t);
-      if (!assign_slots(imp->screen, t, w, h, nlevels)) {
+      cls = tex_class(imp->screen, img0->_BaseFormat, img0->InternalFormat,
+                      imp->screen->tram_big ||
+                      (nlevels == 1 && !level_w5(&tex_classes[0][IMPACT_TEX_L][1], w[0], h[0])));
+      /* a re-specified texture of the same class and sizes loads into its
+       * placement (libGLcore: texfmt, reload, subtex init [T])
+       */
+      if (!same_placement(t, cls, w, h, nlevels, base, mip)) {
+         t->cls = cls;
+         tram_release(imp->screen, t);
+      }
+      if (!t->resident && !assign_slots(imp->screen, t, w, h, nlevels)) {
          static unsigned reported;
 
          /* which texture does not fit: the first few per process */
