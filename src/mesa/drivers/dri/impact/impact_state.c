@@ -128,7 +128,7 @@ emit_depth(struct impact_context *imp)
 
 /* StencilOp codes KEEP 0, REPLACE 2, INCR 3 [T]; ZERO 1, DECR 4, INVERT 5
  * [S]; the GL 1.4 wrapping ops (EXT_stencil_wrap, always on in Mesa) have no
- * code and saturate instead [I]
+ * code (libGLcore: GL_INVALID_ENUM [T]) and go to swrast
  */
 static uint32_t
 stencil_op(GLenum op)
@@ -771,8 +771,10 @@ impact_hw_tcl_possible(struct gl_context *ctx)
    const struct gl_texgen *gen[4] = { &u->GenS, &u->GenT, &u->GenR, &u->GenQ };
    unsigned i;
 
-   /* no GE token for the colour sum (GL 1.2) */
-   if (_mesa_need_secondary_color(ctx))
+   /* no GE token for the colour sum (libGLcore: COLOR_CONTROL is GL_INVALID_ENUM [T]);
+    * untextured the GE's specular in the colour is the same sum */
+   if (_mesa_need_secondary_color(ctx) &&
+       (impact_texture_enabled(ctx) || ctx->Fog.ColorSumEnabled || !ctx->Light.Enabled))
       return false;
    if (ctx->Transform.RescaleNormals &&
        (IMPACT_DEBUG & IMPACT_DEBUG_SW_RESCALE))
@@ -805,7 +807,29 @@ impact_hw_tcl_possible(struct gl_context *ctx)
 
 static const char *const fallback_names[] = {
    "texture env", "MIRRORED_REPEAT", "fog coordinate", "3D texture outside the board rules", "texture not in texture memory",
+   "SRC_COLOR / DST_COLOR blend factors", "wrapping stencil ops", "two-sided software lighting",
 };
+
+static bool
+blend_square(GLenum src, GLenum dst)
+{
+   return src == GL_SRC_COLOR || src == GL_ONE_MINUS_SRC_COLOR ||
+          dst == GL_DST_COLOR || dst == GL_ONE_MINUS_DST_COLOR;
+}
+
+static bool
+stencil_wrap(const struct gl_context *ctx, unsigned face)
+{
+   const GLenum op[3] = {
+      ctx->Stencil.FailFunc[face], ctx->Stencil.ZFailFunc[face], ctx->Stencil.ZPassFunc[face]
+   };
+   unsigned i;
+
+   for (i = 0; i < 3; i++)
+      if (op[i] == GL_INCR_WRAP || op[i] == GL_DECR_WRAP)
+         return true;
+   return false;
+}
 
 /* GL state without a board path: swrast draws into the DMA-mapped window
  * buffers (colour written back, depth/stencil writes lost [I])
@@ -819,6 +843,19 @@ impact_check_fallback(struct impact_context *imp)
 
    if (ctx->Fog.Enabled && ctx->Fog.FogCoordinateSource == GL_FOG_COORDINATE)
       fb |= IMPACT_FALLBACK_FOGCOORD;
+   /* NV_blend_square / EXT_stencil_wrap (always on in Mesa): libGLcore answers
+    * GL_INVALID_ENUM, the board drew the factors black and saturated [T] */
+   if (ctx->Color.BlendEnabled & 1 &&
+       (blend_square(ctx->Color.Blend[0].SrcRGB, ctx->Color.Blend[0].DstRGB) ||
+        blend_square(ctx->Color.Blend[0].SrcA, ctx->Color.Blend[0].DstA)))
+      fb |= IMPACT_FALLBACK_BLEND_SQUARE;
+   if (ctx->Stencil.Enabled && ctx->DrawBuffer && ctx->DrawBuffer->Visual.stencilBits &&
+       (stencil_wrap(ctx, 0) || (ctx->Stencil.TestTwoSide && stencil_wrap(ctx, ctx->Stencil._BackFace))))
+      fb |= IMPACT_FALLBACK_STENCIL_WRAP;
+   /* the software T&L path sends one colour per vertex: tnl's back colours
+    * need swsetup's facing */
+   if (ctx->Light.Enabled && ctx->Light.Model.TwoSide && !impact_hw_tcl_possible(ctx))
+      fb |= IMPACT_FALLBACK_TWOSIDE_SW;
 
    if (fb != imp->fallback && (IMPACT_DEBUG & IMPACT_DEBUG_FALLBACK))
       for (i = 0; i < ARRAY_SIZE(fallback_names); i++)

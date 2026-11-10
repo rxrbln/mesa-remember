@@ -124,6 +124,9 @@ enum {
    IMPACT_FALLBACK_FOGCOORD	= 1 << 2,	/* FOG_COORD_SRC = FOG_COORD */
    IMPACT_FALLBACK_TEX3D	= 1 << 3,	/* 3D mipmaps, CLAMP_TO_EDGE on R, ... */
    IMPACT_FALLBACK_NOTRAM	= 1 << 4,	/* texture not resident, no TRAM */
+   IMPACT_FALLBACK_BLEND_SQUARE = 1 << 5,	/* SRC_COLOR source, DST_COLOR destination factor */
+   IMPACT_FALLBACK_STENCIL_WRAP = 1 << 6,	/* INCR_WRAP, DECR_WRAP */
+   IMPACT_FALLBACK_TWOSIDE_SW = 1 << 7,	/* two-sided lighting on the software T&L path */
 };
 
 /* Fragment colour sent for TexEnv REPLACE (MODULATE word) */
