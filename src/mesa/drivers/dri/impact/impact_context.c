@@ -496,6 +496,7 @@ impactDestroyContext(__DRIcontext *driContextPriv)
    ctx = &imp->glCtx;
 
    impact_finish(imp);
+   impact_dl_fini(imp);
    _mesa_meta_free(ctx);
    if (cur == ctx)
       _mesa_make_current(NULL, NULL, NULL);

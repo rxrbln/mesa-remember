@@ -50,6 +50,8 @@
 #include "main/bufferobj.h"
 #include "main/condrender.h"
 #include "vbo/vbo.h"
+#include "util/hash_table.h"
+#include <xf86drm.h>
 #include "math/m_matrix.h"
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
@@ -72,6 +74,7 @@ struct impact_attr {
    unsigned stride;	/* bytes, 0: constant */
    unsigned size;
    bool ub, bgra;	/* direct draws: normalized GLubyte colours (RGBA / BGRA order) */
+   const struct gl_buffer_object *bo;	/* direct draws: its buffer object, NULL: memory */
 };
 
 /* Material attribute changing per vertex: 0x1118 before the vertex */
@@ -96,6 +99,7 @@ struct impact_vsrc {
    unsigned tex_size;	/* texcoord components the texture target uses */
    /* last per-vertex normal and colour sent in this draw: only changes go */
    const GLfloat *last_n, *last_c;
+   bool no_consts;	/* constant attributes sent by the caller (command lists) */
 };
 
 static void
@@ -888,6 +892,18 @@ emit_aa_prim(struct impact_context *imp, struct vertex_buffer *VB,
       emit_color(cb, s, 0);
 }
 
+/* constant attributes go once as current values [T, feedback restore] */
+static void
+emit_consts(struct impact_cmdbuf *cb, struct impact_vsrc *s)
+{
+   if (s->use_color && !s->color.stride && !s->use_spec)
+      emit_color(cb, s, 0);
+   if (s->use_normal && !s->normal.stride)
+      emit_normal(cb, s, 0);
+   if (s->use_tex && !s->tex.stride)
+      emit_tex(cb, s, 0);
+}
+
 static void
 emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
            struct impact_vsrc *s)
@@ -895,13 +911,8 @@ emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
    struct impact_cmdbuf *cb = &imp->cmd;
    GLuint i, j;
 
-   /* constant attributes go once as current values [T, feedback restore] */
-   if (s->use_color && !s->color.stride && !s->use_spec)
-      emit_color(cb, s, 0);
-   if (s->use_normal && !s->normal.stride)
-      emit_normal(cb, s, 0);
-   if (s->use_tex && !s->tex.stride)
-      emit_tex(cb, s, 0);
+   if (!s->no_consts)
+      emit_consts(cb, s);
 
    for (i = 0; i < VB->PrimitiveCount; i++) {
       const struct _mesa_prim *prim = &VB->Primitive[i];
@@ -962,7 +973,7 @@ emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
          } else {
             imp->prim_mode = mode;
          }
-         if (imp->prim_mode < 0 && cb->used > IMPACT_FLUSH_WORDS)
+         if (imp->prim_mode < 0 && cb->used > IMPACT_FLUSH_WORDS && !imp->dl_capture)
             impact_flush_cmds(imp);
          continue;
       }
@@ -988,7 +999,7 @@ emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
          emit_vertex(cb, s, vidx(VB, prim->start));
       impact_op0(cb, prim_end[mode]);
 
-      if (cb->used > IMPACT_FLUSH_WORDS)
+      if (cb->used > IMPACT_FLUSH_WORDS && !imp->dl_capture)
          impact_flush_cmds(imp);
    }
 }
@@ -1260,6 +1271,7 @@ direct_attr(struct gl_context *ctx, gl_vert_attrib attr, struct impact_attr *a,
    a->size = at->Format.Size;
    a->ub = ub;
    a->bgra = ub && at->Format.Format == GL_BGRA;
+   a->bo = b->BufferObj;
    return true;
 }
 
@@ -1309,6 +1321,193 @@ direct_elts(struct impact_context *imp, const struct _mesa_prim *prim, unsigned 
                          ptr[j]) + bv;
    }
    return imp->elts;
+}
+
+/*
+ * Display-list draws as kernel command lists (LIST_CREATE): the words of a
+ * draw of closed primitives from one buffer object, kept by the kernel and
+ * run by one exec packet 0x00080c08 {handle, 0}, as libGLcore's CallList DMA
+ * (3D reference §5.11).  Keyed by the buffer objects (held: never reused
+ * while cached), the primitives and the state the words depend on.
+ */
+#define IMPACT_DL_MAX_PRIMS	64
+#define IMPACT_DL_MAX		256
+
+struct impact_dl {
+   struct gl_buffer_object *vbo, *ibo;
+   const void *ib_ptr;
+   unsigned nr_prims, ib_shift, flags;
+   GLfloat nscale;
+   uint32_t handle;		/* 0: the kernel took no list */
+   struct _mesa_prim prims[];
+};
+
+static uint32_t
+dl_hash(const void *key)
+{
+   const struct impact_dl *d = key;
+   uint32_t h = _mesa_hash_data(&d->vbo, sizeof(d->vbo));
+   unsigned i;
+
+   h = _mesa_hash_data_with_seed(&d->ibo, sizeof(d->ibo), h);
+   h = _mesa_hash_data_with_seed(&d->ib_ptr, sizeof(d->ib_ptr), h);
+   h = _mesa_hash_data_with_seed(&d->flags, sizeof(d->flags), h);
+   for (i = 0; i < d->nr_prims; i++) {
+      h = _mesa_hash_data_with_seed(&d->prims[i].start, sizeof(GLuint), h);
+      h = _mesa_hash_data_with_seed(&d->prims[i].count, sizeof(GLuint), h);
+   }
+   return h;
+}
+
+static bool
+dl_equal(const void *a, const void *b)
+{
+   const struct impact_dl *x = a, *y = b;
+   unsigned i;
+
+   if (x->vbo != y->vbo || x->ibo != y->ibo || x->ib_ptr != y->ib_ptr ||
+       x->nr_prims != y->nr_prims || x->ib_shift != y->ib_shift ||
+       x->flags != y->flags || x->nscale != y->nscale)
+      return false;
+   for (i = 0; i < x->nr_prims; i++)
+      if (x->prims[i].mode != y->prims[i].mode || x->prims[i].start != y->prims[i].start ||
+          x->prims[i].count != y->prims[i].count ||
+          x->prims[i].basevertex != y->prims[i].basevertex)
+         return false;
+   return true;
+}
+
+static void
+dl_free_entry(struct hash_entry *he)
+{
+   struct impact_dl *d = (struct impact_dl *) he->key;
+   struct impact_context *imp = he->data;
+   struct drm_impact_list_destroy req = { .handle = d->handle };
+
+   if (d->handle)
+      drmIoctl(imp->cmd.fd, DRM_IOCTL_IMPACT_LIST_DESTROY, &req);
+   _mesa_reference_buffer_object(&imp->glCtx, &d->vbo, NULL);
+   _mesa_reference_buffer_object(&imp->glCtx, &d->ibo, NULL);
+   free(d);
+}
+
+void
+impact_dl_flush(struct impact_context *imp)
+{
+   if (!imp->dl_cache)
+      return;
+   _mesa_hash_table_clear(imp->dl_cache, dl_free_entry);
+}
+
+void
+impact_dl_fini(struct impact_context *imp)
+{
+   if (!imp->dl_cache)
+      return;
+   _mesa_hash_table_destroy(imp->dl_cache, dl_free_entry);
+   imp->dl_cache = NULL;
+}
+
+static uint32_t
+dl_flags(const struct impact_vsrc *s)
+{
+   return s->use_color | s->use_normal << 1 | s->use_tex << 2 | s->replace << 3 |
+          s->tex_size << 6 | s->color.ub << 9 | s->color.bgra << 10 |
+          !s->color.stride << 11 | !s->normal.stride << 12 | !s->tex.stride << 13 |
+          s->pos.size << 14 | s->color.size << 17 | s->tex.size << 20 | s->normal.size << 23;
+}
+
+/* the attribute from the draw's buffer object or constant */
+static bool
+dl_attr_ok(const struct impact_attr *a, bool used, const struct gl_buffer_object *vbo)
+{
+   return !used || !a->stride || a->bo == vbo;
+}
+
+static bool
+dl_draw(struct impact_context *imp, const struct _mesa_prim *prim, unsigned nr_prims,
+        const struct _mesa_index_buffer *ib, struct vertex_buffer *vb, struct impact_vsrc *s)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   struct impact_cmdbuf *cb = &imp->cmd;
+   struct gl_buffer_object *vbo = (struct gl_buffer_object *) s->pos.bo;
+   union {
+      struct impact_dl d;
+      char space[sizeof(struct impact_dl) + IMPACT_DL_MAX_PRIMS * sizeof(struct _mesa_prim)];
+   } k;
+   struct drm_impact_list_create req;
+   struct hash_entry *he;
+   struct impact_dl *d;
+   unsigned i, start;
+   uint32_t *p;
+
+   if (!imp->screen->cmd_lists || (IMPACT_DEBUG & IMPACT_DEBUG_NO_LISTS) ||
+       !ctx->ListState.CallDepth || !vbo || nr_prims > IMPACT_DL_MAX_PRIMS ||
+       (ib && !ib->obj) || impact_offset_face_split(ctx) ||
+       !dl_attr_ok(&s->color, s->use_color, vbo) || !dl_attr_ok(&s->normal, s->use_normal, vbo) ||
+       !dl_attr_ok(&s->tex, s->use_tex, vbo))
+      return false;
+   for (i = 0; i < nr_prims; i++)
+      if (!prim[i].begin || !prim[i].end)
+         return false;
+
+   memset(&k.d, 0, sizeof(k.d));
+   k.d.vbo = vbo;
+   k.d.ibo = ib ? ib->obj : NULL;
+   k.d.ib_ptr = ib ? ib->ptr : NULL;
+   k.d.ib_shift = ib ? ib->index_size_shift : 0;
+   k.d.nr_prims = nr_prims;
+   k.d.flags = dl_flags(s);
+   k.d.nscale = s->nscale;
+   memcpy(k.d.prims, prim, nr_prims * sizeof(*prim));
+
+   if (!imp->dl_cache) {
+      imp->dl_cache = _mesa_hash_table_create(NULL, dl_hash, dl_equal);
+      if (!imp->dl_cache)
+         return false;
+   }
+   he = _mesa_hash_table_search(imp->dl_cache, &k.d);
+   impact_prim_close(imp);
+   emit_consts(cb, s);
+   cb->cur_color_ok = cb->cur_normal_ok = false;
+   if (he) {
+      d = (struct impact_dl *) he->key;
+      if (!d->handle) {
+         s->no_consts = true;
+         emit_prims(imp, vb, s);
+         return true;
+      }
+      p = impact_cmd_space(cb, 3);
+      p[0] = IMP_HQ_DL_EXEC;
+      p[1] = d->handle;
+      p[2] = 0;
+      imp->prim_mode = -1;
+      return true;
+   }
+
+   /* first run: the words go out as usual and become the list */
+   start = cb->used;
+   imp->dl_capture = true;
+   s->no_consts = true;
+   emit_prims(imp, vb, s);
+   imp->dl_capture = false;
+   cb->cur_color_ok = cb->cur_normal_ok = false;
+
+   if (_mesa_hash_table_num_entries(imp->dl_cache) >= IMPACT_DL_MAX)
+      impact_dl_flush(imp);
+   d = malloc(sizeof(*d) + nr_prims * sizeof(*prim));
+   if (!d)
+      return true;
+   memcpy(d, &k.d, sizeof(*d) + nr_prims * sizeof(*prim));
+   d->vbo = d->ibo = NULL;
+   _mesa_reference_buffer_object(ctx, &d->vbo, k.d.vbo);
+   _mesa_reference_buffer_object(ctx, &d->ibo, k.d.ibo);
+   memset(&req, 0, sizeof(req));
+   req.words = (uintptr_t) (cb->words + start);
+   req.ndw = cb->used - start;
+   d->handle = req.ndw && !drmIoctl(cb->fd, DRM_IOCTL_IMPACT_LIST_CREATE, &req) ? req.handle : 0;
+   _mesa_hash_table_insert(imp->dl_cache, d, imp);
+   return true;
 }
 
 /*
@@ -1377,7 +1576,7 @@ impact_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prim,
       vb.Primitive = (struct _mesa_prim *) prim;
       vb.PrimitiveCount = nr_prims;
       vb.Count = end;
-      if (!replay_words(imp))
+      if (!replay_words(imp) && !dl_draw(imp, prim, nr_prims, ib, &vb, &s))
          emit_draw(imp, &vb, &s);
    }
    for (i = 0; i < nbo; i++)

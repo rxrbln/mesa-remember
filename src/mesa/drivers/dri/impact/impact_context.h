@@ -55,6 +55,7 @@ struct impact_screen {
    bool tram_big;		/* 2 MiB TRAM per RSS and more */
    unsigned max_sel;
    bool ge_ucode;
+   bool cmd_lists;		/* LIST_CREATE (IMPACT_PARAM_CMD_LISTS) */
    struct impact_hq hq;		/* symbols of the loaded microcode */
    uint32_t ge_sym[IMPACT_GE_SYMBOLS];	/* the whole .u symbol table */
    uint32_t *mc_words;		/* MakeCurrent stream with them */
@@ -188,6 +189,8 @@ struct impact_context {
    bool ld_valid, r181_valid;
    const void *tex_chain_fmt, *tex_chain_cls;	/* host format, class of the last load's chain */
    GLbitfield fallback;		/* IMPACT_FALLBACK_* of the last draw */
+   struct hash_table *dl_cache;	/* display-list draws as kernel command lists */
+   bool dl_capture;		/* a draw's words become a command list: no flush */
    GLuint *elts;			/* direct draws: 8/16-bit or rebased indices as 32-bit */
    unsigned elts_size;
    unsigned face_pass;		/* IMPACT_FACES_* pass of a polygon offset split, 0 none */
@@ -309,6 +312,8 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_SUB_STAGING	0x1000000
 /* no imaging subset (impact_imaging.c) */
 #define IMPACT_DEBUG_NO_IMAGING	0x2000000
+/* no kernel command lists for display-list draws */
+#define IMPACT_DEBUG_NO_LISTS	0x8000000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 
@@ -354,6 +359,8 @@ void impact_emit_passthrough_fragment(struct impact_context *imp,
 
 /* impact_render.c */
 void impact_init_pipeline(struct gl_context *ctx);
+void impact_dl_flush(struct impact_context *imp);
+void impact_dl_fini(struct impact_context *imp);
 void impact_draw(struct gl_context *ctx, const struct _mesa_prim *prim, unsigned nr_prims,
                  const struct _mesa_index_buffer *ib, bool index_bounds_valid,
                  bool primitive_restart, unsigned restart_index, unsigned min_index,

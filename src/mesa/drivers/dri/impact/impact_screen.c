@@ -84,6 +84,7 @@ static const struct debug_control debug_control[] = {
    { "metabitmap", IMPACT_DEBUG_META_BITMAP },
    { "substaging", IMPACT_DEBUG_SUB_STAGING },
    { "noimaging", IMPACT_DEBUG_NO_IMAGING },
+   { "nolists", IMPACT_DEBUG_NO_LISTS },
    { NULL,   0 }
 };
 
@@ -343,6 +344,7 @@ impactInitScreen(__DRIscreen *sPriv)
       screen->fb_banks = v;
    if (impact_getparam(sPriv->fd, IMPACT_PARAM_TEX_MEM, &v) == 0)
       screen->tex_mem = v;
+   screen->cmd_lists = impact_getparam(sPriv->fd, IMPACT_PARAM_CMD_LISTS, &v) == 0 && v;
    screen->tram_big = screen->tex_mem >= (2u << 20);
    /* RSS 0x111 TRAM bits 6:5: 0 on 1 MiB, 2 on 2 MiB and more (3D §4.6.1
     * rule 1 [S]); the traced word 0x40440 is of a 4 MiB board
