@@ -301,6 +301,8 @@ static void ody_draw(struct gl_context *ctx, const struct _mesa_prim *prims, uns
 			count += prims[i].count;
 		ody_mark_emit(octx, "draw %u %u", prims[0].mode, count);
 	}
+	if (ody_draw_direct(ctx, prims, nr_prims, ib, num_instances))
+		return;
 	_tnl_draw(ctx, prims, nr_prims, ib, index_bounds_valid, primitive_restart, restart_index,
 		  min_index, max_index, num_instances, base_instance);
 }
@@ -476,6 +478,7 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	octx->stats = env_var_as_boolean("ODYSSEY_STATS", false);
 	octx->dump = env_var_as_boolean("ODYSSEY_DUMP", false);
 	octx->fbo_board = env_var_as_boolean("ODYSSEY_FBO_BOARD", true);
+	octx->no_direct = !env_var_as_boolean("ODYSSEY_DIRECT", true);
 	octx->frontback_octbytes = driQueryOptionb(&octx->optionCache,
 						   "odyssey_frontback_octbytes");
 	octx->setprogram_vendor = driQueryOptionb(&octx->optionCache,

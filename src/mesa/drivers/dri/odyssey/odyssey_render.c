@@ -19,6 +19,9 @@
 #include "main/context.h"
 #include "main/macros.h"
 #include "main/state.h"
+#include "main/arrayobj.h"
+#include "main/condrender.h"
+#include "vbo/vbo.h"
 #include "math/m_xform.h"
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
@@ -1361,11 +1364,51 @@ static void ody_sclip_run(struct gl_context *ctx)
 	}
 }
 
+/* the primitives on the GE path from octx->tcl_* (VB indices through elts) */
+static void ody_tcl_prims(struct gl_context *ctx, const struct _mesa_prim *prims, GLuint nr,
+			  const GLuint *elts)
+{
+	struct ody_context *octx = ody_context(ctx);
+	GLuint i;
+
+	ody_target_drawn(octx);
+	const uint64_t st0 = ody_st_pos(octx);
+
+	for (i = 0; i < nr; i++) {
+		const struct _mesa_prim *prim = &prims[i];
+		const GLenum mode = prim->mode;
+		GLuint start = prim->start, count = prim->count;
+
+		if (!count)
+			continue;
+		if (mode >= GL_TRIANGLES && (octx->tri_flags & ODY_TRI_CULL_ALL))
+			continue;
+		if (mode == GL_LINE_LOOP && !(prim->begin && prim->end)) {
+			if (!prim->begin) {
+				start++;
+				count--;
+			}
+			ody_emit_prim(ctx, GL_LINE_STRIP, elts, start, count, ody_tcl_vert);
+			if (prim->end && count) {
+				ody_cmd_space(octx, 3 + 2 * 19);
+				ody_prim_begin(octx, GL_LINES);
+				ody_tcl_vert(ctx, elts ? elts[start + count - 1] : start + count - 1);
+				ody_tcl_vert(ctx, elts ? elts[prim->start] : prim->start);
+				ody_prim_end(octx);
+			}
+			continue;
+		}
+		ody_emit_prim(ctx, mode, elts, start, count, ody_tcl_vert);
+	}
+	ody_prim_end(octx);
+	octx->st[ODY_ST_TCL] += ody_st_pos(octx) - st0;
+	octx->st[ODY_ST_NTCL]++;
+}
+
 static GLboolean ody_tcl_run(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 {
 	struct ody_context *octx = ody_context(ctx);
 	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
-	GLuint i;
 
 	(void)stage;
 	if (octx->stats_on)
@@ -1384,40 +1427,7 @@ static GLboolean ody_tcl_run(struct gl_context *ctx, struct tnl_pipeline_stage *
 		ody_sclip_run(ctx);
 		return GL_FALSE;
 	}
-	ody_target_drawn(octx);
-	const uint64_t st0 = ody_st_pos(octx);
-
-	for (i = 0; i < VB->PrimitiveCount; i++) {
-		const struct _mesa_prim *prim = &VB->Primitive[i];
-		const GLenum mode = prim->mode;
-		GLuint start = prim->start, count = prim->count;
-
-		if (!count)
-			continue;
-		if (mode >= GL_TRIANGLES && (octx->tri_flags & ODY_TRI_CULL_ALL))
-			continue;
-		if (mode == GL_LINE_LOOP && !(prim->begin && prim->end)) {
-			if (!prim->begin) {
-				start++;
-				count--;
-			}
-			ody_emit_prim(ctx, GL_LINE_STRIP, VB->Elts, start, count, ody_tcl_vert);
-			if (prim->end && count) {
-				const GLuint *el = VB->Elts;
-
-				ody_cmd_space(octx, 3 + 2 * 19);
-				ody_prim_begin(octx, GL_LINES);
-				ody_tcl_vert(ctx, el ? el[start + count - 1] : start + count - 1);
-				ody_tcl_vert(ctx, el ? el[prim->start] : prim->start);
-				ody_prim_end(octx);
-			}
-			continue;
-		}
-		ody_emit_prim(ctx, mode, VB->Elts, start, count, ody_tcl_vert);
-	}
-	ody_prim_end(octx);
-	octx->st[ODY_ST_TCL] += ody_st_pos(octx) - st0;
-	octx->st[ODY_ST_NTCL]++;
+	ody_tcl_prims(ctx, VB->Primitive, VB->PrimitiveCount, VB->Elts);
 	return GL_FALSE;
 }
 
@@ -1442,6 +1452,132 @@ const struct tnl_pipeline_stage *ody_pipeline[] = {
 };
 
 /* ---- setup ---- */
+
+/* buffers, fallbacks and the board state of the next draw */
+static void ody_render_validate(struct gl_context *ctx)
+{
+	struct ody_context *octx = ody_context(ctx);
+
+	ody_prepare_render(octx);
+	if (ctx->NewState)
+		_mesa_update_state_locked(ctx);
+	ody_update_fallbacks(ctx);
+	if (!(octx->fallback & ODY_FALLBACK_NO_BOARD)) {
+		ody_sync_framebuffer(octx, ctx->DrawBuffer, false);
+		ody_cmd_select(octx, octx->draw_bo, octx->read_bo, octx->draw_buffers);
+		ody_validate(ctx);
+	}
+}
+
+/* an attribute of the draw as tnl's bind_inputs: float arrays in place, else false */
+static bool ody_direct_attr(struct gl_context *ctx, gl_vert_attrib attr, GLuint count,
+			    GLvector4f *v, struct gl_buffer_object **mapped, unsigned *nmapped)
+{
+	const struct gl_vertex_array_object *vao = ctx->Array._DrawVAO;
+	const struct gl_array_attributes *attrib;
+	const struct gl_vertex_buffer_binding *binding;
+	const GLubyte *ptr;
+
+	if (ctx->Array._DrawVAOEnabledAttribs & BITFIELD_BIT(attr)) {
+		attrib = _mesa_draw_array_attrib(vao, attr);
+		binding = &vao->BufferBinding[attrib->BufferBindingIndex];
+	} else {
+		attrib = _vbo_current_attrib(ctx, attr);
+		binding = _vbo_current_binding(ctx);
+	}
+	if (attrib->Format.Type != GL_FLOAT)
+		return false;
+	if (binding->BufferObj) {
+		struct gl_buffer_object *bo = binding->BufferObj;
+
+		if (!bo->Mappings[MAP_INTERNAL].Pointer) {
+			ctx->Driver.MapBufferRange(ctx, 0, bo->Size, GL_MAP_READ_BIT, bo, MAP_INTERNAL);
+			mapped[(*nmapped)++] = bo;
+		}
+		ptr = (const GLubyte *)bo->Mappings[MAP_INTERNAL].Pointer + binding->Offset +
+		      attrib->RelativeOffset;
+	} else {
+		ptr = attrib->Ptr;
+	}
+	if (((uintptr_t)ptr | binding->Stride) & (sizeof(GLfloat) - 1))
+		return false;
+	v->data = (GLfloat (*)[4])ptr;
+	v->start = (GLfloat *)ptr;
+	v->count = count;
+	v->stride = binding->Stride;
+	v->size = attrib->Format.Size;
+	v->flags = ((1 << v->size) - 1) | VEC_NOT_WRITEABLE;
+	v->storage = NULL;
+	return true;
+}
+
+/*
+ * Non-indexed fixed-function draws of position, normal, colour and texture
+ * unit 0 floats in fill mode on the GE: straight from the arrays, without
+ * tnl's import and pipeline.  false: the caller draws through tnl.
+ */
+bool ody_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prims, unsigned nr_prims,
+		     const struct _mesa_index_buffer *ib, unsigned num_instances)
+{
+	struct ody_context *octx = ody_context(ctx);
+	const GLbitfield allowed = VERT_BIT_POS | VERT_BIT_NORMAL | VERT_BIT_COLOR0 | VERT_BIT_TEX0;
+	const GLbitfield enabled = ctx->Array._DrawVAOEnabledAttribs;
+	const bool old_mat = octx->vtx_materials, old_lines = octx->vtx_lines;
+	const bool old_alpha = octx->vtx_alpha;
+	struct gl_buffer_object *mapped[4];
+	unsigned nmapped = 0, i;
+	GLvector4f vpos, vcol, vtex, vnrm;
+	GLuint count = 0;
+	bool lines = false, ok;
+
+	if (ib || num_instances != 1 || octx->no_tcl || octx->no_direct || !(enabled & VERT_BIT_POS) || (enabled & ~allowed) ||
+	    ctx->VertexProgram._VPMode != VP_MODE_FF || ctx->Polygon.FrontMode != GL_FILL ||
+	    ctx->Polygon.BackMode != GL_FILL || (ctx->Texture._EnabledCoordUnits & ~1u) ||
+	    (ctx->Light.Enabled && ctx->Light.ColorMaterialEnabled &&
+	     util_bitcount(ctx->Transform.ClipPlanesEnabled) > 1))
+		return false;
+	for (i = 0; i < nr_prims; i++) {
+		lines |= prims[i].mode < GL_TRIANGLES;
+		count = MAX2(count, prims[i].start + prims[i].count);
+	}
+	octx->vtx_materials = false;
+	octx->vtx_lines = lines;
+	octx->vtx_alpha = false;
+	if (old_mat || old_lines != lines || old_alpha)
+		octx->state_dirty = true;
+	ody_render_validate(ctx);
+	if (octx->fallback || !octx->hw_tcl || octx->hw.ge.sclip)
+		return false;
+	if (!_mesa_check_conditional_render(ctx))
+		return true;
+
+	ok = ody_direct_attr(ctx, VERT_ATTRIB_POS, count, &vpos, mapped, &nmapped) &&
+	     ody_direct_attr(ctx, VERT_ATTRIB_COLOR0, count, &vcol, mapped, &nmapped) &&
+	     (!ctx->Texture._EnabledCoordUnits ||
+	      ody_direct_attr(ctx, VERT_ATTRIB_TEX0, count, &vtex, mapped, &nmapped)) &&
+	     (!octx->hw.ge.lit ||
+	      ody_direct_attr(ctx, VERT_ATTRIB_NORMAL, count, &vnrm, mapped, &nmapped));
+	if (ok) {
+		octx->tri_flags = ctx->Light.Enabled && ctx->Light.Model.TwoSide ? ODY_TRI_TWOSIDE : 0;
+		if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
+			octx->tri_flags |= ODY_TRI_CULL_ALL;
+		octx->edge_hw = false;
+		octx->edge_array = false;
+		octx->edge_every = false;
+		if (octx->stats_on)
+			ody_stats_draw(octx);
+		octx->vtx_cur = 0;
+		octx->tcl_pos = &vpos;
+		octx->tcl_col = &vcol;
+		octx->tcl_tex = ctx->Texture._EnabledCoordUnits ? &vtex : NULL;
+		octx->tcl_nrm = octx->hw.ge.lit ? &vnrm : NULL;
+		ody_tcl_prims(ctx, prims, nr_prims, NULL);
+		octx->tcl_pos = octx->tcl_col = octx->tcl_tex = octx->tcl_nrm = NULL;
+	}
+	for (i = 0; i < nmapped; i++)
+		ctx->Driver.UnmapBuffer(ctx, mapped[i], MAP_INTERNAL);
+	return ok;
+}
 
 static void ody_run_pipeline(struct gl_context *ctx)
 {
@@ -1475,15 +1611,7 @@ static void ody_run_pipeline(struct gl_context *ctx)
 	    old_alpha != octx->vtx_alpha)
 		octx->state_dirty = true;
 
-	ody_prepare_render(octx);
-	if (ctx->NewState)
-		_mesa_update_state_locked(ctx);
-	ody_update_fallbacks(ctx);
-	if (!(octx->fallback & ODY_FALLBACK_NO_BOARD)) {
-		ody_sync_framebuffer(octx, ctx->DrawBuffer, false);
-		ody_cmd_select(octx, octx->draw_bo, octx->read_bo, octx->draw_buffers);
-		ody_validate(ctx);
-	}
+	ody_render_validate(ctx);
 	octx->tri_flags = 0;
 	octx->edge_hw = false;
 	octx->edge_array = false;

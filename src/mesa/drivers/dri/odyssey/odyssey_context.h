@@ -284,6 +284,7 @@ struct ody_context {
 	unsigned nstats, stats_cap;
 	uint64_t stats_ge, stats_swrast, stats_swaps;
 	bool stats_on;
+	bool no_direct;			/* ODYSSEY_DIRECT=0: every draw through tnl */
 	uint8_t overlay_loaded;		/* ODY_GE_OV_* on the board */
 	/* light slots and colours on the board: re-sent only when they change (ge reference 9) */
 	uint32_t ge_slot[ODY_GE_LIGHTS][16], ge_lcol[ODY_GE_LIGHTS][3][4];
@@ -480,6 +481,8 @@ uint32_t ody_ge_normal_scale(struct gl_context *ctx);
 
 /* odyssey_render.c */
 void ody_init_render(struct gl_context *ctx);
+bool ody_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prims, unsigned nr_prims,
+		     const struct _mesa_index_buffer *ib, unsigned num_instances);
 void ody_render_state_changed(struct gl_context *ctx);
 extern const struct tnl_pipeline_stage *ody_pipeline[];
 
