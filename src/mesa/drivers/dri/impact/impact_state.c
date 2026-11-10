@@ -730,6 +730,18 @@ impact_hw_tcl_possible(struct gl_context *ctx)
    if (ctx->Transform.RescaleNormals &&
        (IMPACT_DEBUG & IMPACT_DEBUG_SW_RESCALE))
       return false;
+   /* the GE's infinite-light path leaves the spot out: libGLcore's words drew
+    * piglit infinite-spot-light at 1.0 for 0.5 on the board; tnl lights it */
+   if (ctx->Light.Enabled) {
+      GLbitfield m = ctx->Light._EnabledLights;
+
+      while (m) {
+         const unsigned l = u_bit_scan(&m);
+
+         if ((ctx->Light.Light[l]._Flags & (LIGHT_SPOT | LIGHT_POSITIONAL)) == LIGHT_SPOT)
+            return false;
+      }
+   }
    /* REPLACE takes the lit alpha (or colour for ALPHA textures) */
    if (ctx->Light.Enabled && impact_texture_enabled(ctx) &&
        impact_env_mode(ctx) == GL_REPLACE &&
