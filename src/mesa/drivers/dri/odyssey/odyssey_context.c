@@ -346,7 +346,7 @@ static void ody_draw(struct gl_context *ctx, const struct _mesa_prim *prims, uns
 			count += prims[i].count;
 		ody_mark_emit(octx, "draw %u %u", prims[0].mode, count);
 	}
-	if (ody_draw_direct(ctx, prims, nr_prims, ib, num_instances))
+	if (ody_draw_direct(ctx, prims, nr_prims, ib, primitive_restart, num_instances))
 		return;
 	_tnl_draw(ctx, prims, nr_prims, ib, index_bounds_valid, primitive_restart, restart_index,
 		  min_index, max_index, num_instances, base_instance);
@@ -585,6 +585,8 @@ void ody_destroy_context(__DRIcontext *dri)
 			(unsigned long long)st[ODY_ST_DRAIN_NS] / 1000000, (unsigned long long)st[ODY_ST_NDRAIN]);
 	}
 	ody_bo_reference(&octx->scratch, NULL);
+	free(octx->direct_elts);
+	free(octx->direct_col);
 	ody_bo_reference(&octx->rgba4_stage, NULL);
 	_mesa_reference_texobj(&octx->tex_bound, NULL);
 	if (octx->hwctx) {

@@ -326,8 +326,8 @@ static const __DRIconfig **ody_init_screen(__DRIscreen *driScreen)
 		uint64_t buzz = 0;
 
 		os->buzz = ody_getparam(os->fd, ODYSSEY_PARAM_BUZZ, &buzz) ? 0x001 : (uint32_t)buzz;
-		/* opt-in until the kernel keeps the strips inside a DID compare clip */
-		os->fast_clear_off = !getenv("ODYSSEY_FAST_CLEAR") || !atoi(getenv("ODYSSEY_FAST_CLEAR"));
+		/* the kernel splits the strips per visible rectangle (DID compare clip); ODYSSEY_FAST_CLEAR=0: off */
+		os->fast_clear_off = getenv("ODYSSEY_FAST_CLEAR") && !atoi(getenv("ODYSSEY_FAST_CLEAR"));
 	}
 	if (!ody_getparam(os->fd, ODYSSEY_PARAM_UCODE, &ucode))
 		os->ucode = ucode == 1;

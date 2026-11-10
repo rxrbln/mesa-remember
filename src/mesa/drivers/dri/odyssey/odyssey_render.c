@@ -1470,23 +1470,50 @@ static void ody_render_validate(struct gl_context *ctx)
 }
 
 /* an attribute of the draw as tnl's bind_inputs: float arrays in place, else false */
-static bool ody_direct_attr(struct gl_context *ctx, gl_vert_attrib attr, GLuint count,
-			    GLvector4f *v, struct gl_buffer_object **mapped, unsigned *nmapped)
+/* the array or current value of attr */
+static const struct gl_array_attributes *ody_direct_src(struct gl_context *ctx, gl_vert_attrib attr,
+						       const struct gl_vertex_buffer_binding **binding)
 {
 	const struct gl_vertex_array_object *vao = ctx->Array._DrawVAO;
 	const struct gl_array_attributes *attrib;
-	const struct gl_vertex_buffer_binding *binding;
-	const GLubyte *ptr;
 
 	if (ctx->Array._DrawVAOEnabledAttribs & BITFIELD_BIT(attr)) {
 		attrib = _mesa_draw_array_attrib(vao, attr);
-		binding = &vao->BufferBinding[attrib->BufferBindingIndex];
+		*binding = &vao->BufferBinding[attrib->BufferBindingIndex];
 	} else {
 		attrib = _vbo_current_attrib(ctx, attr);
-		binding = _vbo_current_binding(ctx);
+		*binding = _vbo_current_binding(ctx);
 	}
-	if (attrib->Format.Type != GL_FLOAT)
+	return attrib;
+}
+
+/* floats, and RGB(A) unsigned byte colours (Quake 3), before any validation */
+static bool ody_direct_types(struct gl_context *ctx)
+{
+	static const gl_vert_attrib a[] = { VERT_ATTRIB_POS, VERT_ATTRIB_COLOR0, VERT_ATTRIB_TEX0,
+					    VERT_ATTRIB_NORMAL };
+	unsigned i;
+
+	for (i = 0; i < ARRAY_SIZE(a); i++) {
+		const struct gl_vertex_buffer_binding *b;
+		const struct gl_array_attributes *at = ody_direct_src(ctx, a[i], &b);
+
+		if (at->Format.Type == GL_FLOAT ||
+		    (a[i] == VERT_ATTRIB_COLOR0 && at->Format.Type == GL_UNSIGNED_BYTE &&
+		     at->Format.Format != GL_BGRA && at->Format.Size >= 3))
+			continue;
 		return false;
+	}
+	return true;
+}
+
+static bool ody_direct_attr(struct gl_context *ctx, gl_vert_attrib attr, GLuint count,
+			    GLvector4f *v, struct gl_buffer_object **mapped, unsigned *nmapped)
+{
+	struct ody_context *octx = ody_context(ctx);
+	const struct gl_vertex_buffer_binding *binding;
+	const struct gl_array_attributes *attrib = ody_direct_src(ctx, attr, &binding);
+	const GLubyte *ptr;
 	if (binding->BufferObj) {
 		struct gl_buffer_object *bo = binding->BufferObj;
 
@@ -1498,6 +1525,39 @@ static bool ody_direct_attr(struct gl_context *ctx, gl_vert_attrib attr, GLuint 
 		      attrib->RelativeOffset;
 	} else {
 		ptr = attrib->Ptr;
+	}
+	/* unsigned byte colours as floats, as tnl's import */
+	if (attrib->Format.Type == GL_UNSIGNED_BYTE) {
+		const unsigned sz = attrib->Format.Size;
+		GLfloat *f;
+		GLuint i, k;
+
+		if (count * 4 > octx->direct_col_size) {
+			f = realloc(octx->direct_col, count * 4 * sizeof(*f));
+			if (!f)
+				return false;
+			octx->direct_col = f;
+			octx->direct_col_size = count * 4;
+		}
+		f = octx->direct_col;
+		for (i = 0; i < count; i++, ptr += binding->Stride, f += 4) {
+			for (k = 0; k < sz; k++)
+				f[k] = UBYTE_TO_FLOAT(ptr[k]);
+			if (sz == 3)
+				f[3] = 1.0f;
+			if (!binding->Stride) {
+				count = 1;
+				break;
+			}
+		}
+		v->data = (GLfloat (*)[4])octx->direct_col;
+		v->start = octx->direct_col;
+		v->count = count;
+		v->stride = binding->Stride ? 4 * sizeof(GLfloat) : 0;
+		v->size = 4;
+		v->flags = 0xf | VEC_NOT_WRITEABLE;
+		v->storage = NULL;
+		return true;
 	}
 	if (((uintptr_t)ptr | binding->Stride) & (sizeof(GLfloat) - 1))
 		return false;
@@ -1512,12 +1572,65 @@ static bool ody_direct_attr(struct gl_context *ctx, gl_vert_attrib attr, GLuint 
 }
 
 /*
- * Non-indexed fixed-function draws of position, normal, colour and texture
- * unit 0 floats in fill mode on the GE: straight from the arrays, without
- * tnl's import and pipeline.  false: the caller draws through tnl.
+ * The indices of the prims as GLuint (base vertex added) at the prims'
+ * own offsets, into octx->direct_elts; *maxv the largest.  false: no
+ * memory or mapping.
+ */
+static bool ody_direct_elts(struct gl_context *ctx, const struct _mesa_prim *prims, unsigned nr,
+			    const struct _mesa_index_buffer *ib, GLuint *maxv)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct gl_buffer_object *bo = ib->obj;
+	const GLubyte *src;
+	bool mapped = false;
+	GLuint end = 0, i, k, m = 0;
+
+	for (i = 0; i < nr; i++)
+		end = MAX2(end, prims[i].start + prims[i].count);
+	if (end > octx->direct_elts_size) {
+		GLuint *e = realloc(octx->direct_elts, end * sizeof(*e));
+
+		if (!e)
+			return false;
+		octx->direct_elts = e;
+		octx->direct_elts_size = end;
+	}
+	if (bo) {
+		if (!bo->Mappings[MAP_INTERNAL].Pointer) {
+			ctx->Driver.MapBufferRange(ctx, 0, bo->Size, GL_MAP_READ_BIT, bo, MAP_INTERNAL);
+			mapped = true;
+		}
+		src = (const GLubyte *)bo->Mappings[MAP_INTERNAL].Pointer + (uintptr_t)ib->ptr;
+	} else {
+		src = ib->ptr;
+	}
+	for (i = 0; i < nr; i++) {
+		const GLint bv = prims[i].basevertex;
+
+		for (k = prims[i].start; k < prims[i].start + prims[i].count; k++) {
+			const GLuint v = (ib->index_size_shift == 0 ? src[k] :
+					  ib->index_size_shift == 1 ? ((const GLushort *)src)[k] :
+					  ((const GLuint *)src)[k]) + bv;
+
+			octx->direct_elts[k] = v;
+			m = MAX2(m, v);
+		}
+	}
+	if (mapped)
+		ctx->Driver.UnmapBuffer(ctx, bo, MAP_INTERNAL);
+	*maxv = m;
+	return true;
+}
+
+/*
+ * Fixed-function draws of position, normal, colour and texture unit 0
+ * floats in fill mode on the GE, also indexed (Quake 3's glDrawElements):
+ * straight from the arrays, without tnl's import and pipeline.  false: the
+ * caller draws through tnl.
  */
 bool ody_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prims, unsigned nr_prims,
-		     const struct _mesa_index_buffer *ib, unsigned num_instances)
+		     const struct _mesa_index_buffer *ib, bool primitive_restart,
+		     unsigned num_instances)
 {
 	struct ody_context *octx = ody_context(ctx);
 	const GLbitfield allowed = VERT_BIT_POS | VERT_BIT_NORMAL | VERT_BIT_COLOR0 | VERT_BIT_TEX0;
@@ -1530,15 +1643,16 @@ bool ody_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prims, uns
 	GLuint count = 0;
 	bool lines = false, ok;
 
-	if (ib || num_instances != 1 || octx->no_tcl || octx->no_direct || !(enabled & VERT_BIT_POS) || (enabled & ~allowed) ||
+	if (primitive_restart || num_instances != 1 || octx->no_tcl || octx->no_direct || !(enabled & VERT_BIT_POS) || (enabled & ~allowed) ||
 	    ctx->VertexProgram._VPMode != VP_MODE_FF || ctx->Polygon.FrontMode != GL_FILL ||
 	    ctx->Polygon.BackMode != GL_FILL || (ctx->Texture._EnabledCoordUnits & ~1u) ||
 	    (ctx->Light.Enabled && ctx->Light.ColorMaterialEnabled &&
-	     util_bitcount(ctx->Transform.ClipPlanesEnabled) > 1))
+	     util_bitcount(ctx->Transform.ClipPlanesEnabled) > 1) || !ody_direct_types(ctx))
 		return false;
 	for (i = 0; i < nr_prims; i++) {
 		lines |= prims[i].mode < GL_TRIANGLES;
-		count = MAX2(count, prims[i].start + prims[i].count);
+		if (!ib)
+			count = MAX2(count, prims[i].start + prims[i].count);
 	}
 	octx->vtx_materials = false;
 	octx->vtx_lines = lines;
@@ -1550,6 +1664,13 @@ bool ody_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prims, uns
 		return false;
 	if (!_mesa_check_conditional_render(ctx))
 		return true;
+	if (ib) {
+		GLuint maxv;
+
+		if (!ody_direct_elts(ctx, prims, nr_prims, ib, &maxv))
+			return false;
+		count = maxv + 1;
+	}
 
 	ok = ody_direct_attr(ctx, VERT_ATTRIB_POS, count, &vpos, mapped, &nmapped) &&
 	     ody_direct_attr(ctx, VERT_ATTRIB_COLOR0, count, &vcol, mapped, &nmapped) &&
@@ -1571,7 +1692,7 @@ bool ody_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prims, uns
 		octx->tcl_col = &vcol;
 		octx->tcl_tex = ctx->Texture._EnabledCoordUnits ? &vtex : NULL;
 		octx->tcl_nrm = octx->hw.ge.lit ? &vnrm : NULL;
-		ody_tcl_prims(ctx, prims, nr_prims, NULL);
+		ody_tcl_prims(ctx, prims, nr_prims, ib ? octx->direct_elts : NULL);
 		octx->tcl_pos = octx->tcl_col = octx->tcl_tex = octx->tcl_nrm = NULL;
 	}
 	for (i = 0; i < nmapped; i++)

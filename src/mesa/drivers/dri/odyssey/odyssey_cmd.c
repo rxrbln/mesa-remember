@@ -763,11 +763,15 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 		/*
 		 * libGLcore's fast clear gate (0xd967584..6bc, S): colour with
 		 * every write bit, the depth and stencil the window has with full
-		 * masks (stencil all or none), area >= threshold (10000 on A)
+		 * masks (stencil all or none), area >= threshold (10000 on A);
+		 * traced only for the single-buffered visual with depth (variants
+		 * §5, T): a double-buffered window without depth stopped the board
+		 * (piglit dlist-fdo31590)
 		 */
 		const int area = (fb->_Xmax - fb->_Xmin) * (fb->_Ymax - fb->_Ymin);
 		const unsigned sm = ctx->Stencil.WriteMask[0] & 0xff;
-		bool fast = ody_rb_window(t) && !ody_buzz_b(octx->screen) && cmask == 0x00f00000 &&
+		bool fast = ody_rb_window(t) && !t->double_buffered && fb->Visual.depthBits &&
+			    !ody_buzz_b(octx->screen) && cmask == 0x00f00000 &&
 			    (hw & BUFFER_BITS_COLOR) && area >= 10000 &&
 			    (!fb->Visual.depthBits || ((hw & BUFFER_BIT_DEPTH) && ctx->Depth.Mask)) &&
 			    (!fb->Visual.stencilBits || ((hw & BUFFER_BIT_STENCIL) && (sm == 0xff || !sm)));

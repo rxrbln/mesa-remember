@@ -1446,6 +1446,56 @@ bool ody_rgba4_read(struct ody_context *octx, struct ody_renderbuffer *orb, unsi
 	return ok;
 }
 
+/* one combiner term: source and operand */
+static bool ody_cterm(const struct gl_tex_env_combine_state *c, bool alpha, unsigned i, GLenum src)
+{
+	const GLenum s = alpha ? c->SourceA[i] : c->SourceRGB[i];
+	const GLenum o = alpha ? c->OperandA[i] : c->OperandRGB[i];
+
+	/* unit 0: PREVIOUS is the primary colour */
+	return (s == src || (src == GL_PRIMARY_COLOR && s == GL_PREVIOUS)) &&
+	       o == (alpha ? GL_SRC_ALPHA : GL_SRC_COLOR);
+}
+
+/* the two terms texture and primary colour, in either order */
+static bool ody_cpair(const struct gl_tex_env_combine_state *c, bool alpha)
+{
+	return (ody_cterm(c, alpha, 0, GL_TEXTURE) && ody_cterm(c, alpha, 1, GL_PRIMARY_COLOR)) ||
+	       (ody_cterm(c, alpha, 0, GL_PRIMARY_COLOR) && ody_cterm(c, alpha, 1, GL_TEXTURE));
+}
+
+/*
+ * GL_COMBINE of unit 0 that equals one of the board's environments for
+ * the texture's base format (GL 1.3 combine source table: an ALPHA
+ * texture's colour is 0, a texture without alpha has alpha 1): the
+ * environment code, 0 none.
+ */
+static uint32_t ody_combine_env(const struct gl_fixedfunc_texture_unit *fu, GLenum base)
+{
+	const struct gl_tex_env_combine_state *c = &fu->Combine;
+	const bool talpha = base == GL_RGBA || base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY;
+
+	if (c->ScaleShiftRGB || c->ScaleShiftA || base == GL_ALPHA)
+		return 0;
+	/* MODULATE: colour and alpha texture x primary, every format but ALPHA */
+	if (c->ModeRGB == GL_MODULATE && c->ModeA == GL_MODULATE && ody_cpair(c, false) &&
+	    ody_cpair(c, true))
+		return 2;
+	/* REPLACE: the texture's colour and alpha, formats with alpha */
+	if (c->ModeRGB == GL_REPLACE && c->ModeA == GL_REPLACE && talpha &&
+	    ody_cterm(c, false, 0, GL_TEXTURE) && ody_cterm(c, true, 0, GL_TEXTURE))
+		return 1;
+	/* REPLACE colour, primary alpha: legacy REPLACE of a format without alpha */
+	if (c->ModeRGB == GL_REPLACE && c->ModeA == GL_REPLACE && !talpha &&
+	    ody_cterm(c, false, 0, GL_TEXTURE) && ody_cterm(c, true, 0, GL_PRIMARY_COLOR))
+		return 1;
+	/* ADD colour, MODULATE alpha: legacy ADD (INTENSITY adds its alpha) */
+	if (c->ModeRGB == GL_ADD && c->ModeA == GL_MODULATE && base != GL_INTENSITY &&
+	    ody_cpair(c, false) && ody_cpair(c, true))
+		return 5;
+	return 0;
+}
+
 bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 {
 	struct ody_context *octx = ody_context(ctx);
@@ -1543,6 +1593,11 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 	case GL_DECAL: env = 3; break;
 	case GL_BLEND: env = 4; break;
 	case GL_ADD: env = 5; break;
+	case GL_COMBINE:
+		env = ody_combine_env(fu, base->_BaseFormat);
+		if (!env)
+			return false;
+		break;
 	default: return false;
 	}
 	/*

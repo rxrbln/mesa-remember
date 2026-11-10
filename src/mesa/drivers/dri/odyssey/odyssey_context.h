@@ -52,7 +52,7 @@ struct ody_screen {
 	bool ucode;
 	bool stereo;			/* DRM_ODYSSEY_SCREEN: stereo video format at screen creation */
 	uint32_t buzz;			/* ODYSSEY_PARAM_BUZZ: major << 8 | minor */
-	bool fast_clear_off;		/* not ODYSSEY_FAST_CLEAR=1 (GL_ODY_FAST_CLEAR) */
+	bool fast_clear_off;		/* ODYSSEY_FAST_CLEAR=0 (GL_ODY_FAST_CLEAR) */
 	char renderer[64];		/* GL_RENDERER */
 	/* board memory: bytes of our BOARD objects against tex_mem, textures in LRU order */
 	uint64_t board_used;
@@ -292,6 +292,10 @@ struct ody_context {
 	uint64_t stats_ge, stats_swrast, stats_swaps;
 	bool stats_on;
 	bool no_direct;			/* ODYSSEY_DIRECT=0: every draw through tnl */
+	GLuint *direct_elts;		/* indices of a direct indexed draw */
+	GLuint direct_elts_size;
+	GLfloat *direct_col;		/* unsigned byte colours of a direct draw as floats */
+	GLuint direct_col_size;
 	bool no_frame_end;		/* ODYSSEY_FRAME_END=0: swaps drain the batches first */
 	bool frame_end_next;		/* the next batch carries SUBMIT_FLAG_FRAME_END */
 	const struct ody_bo *fe_bo;	/* window of the last frame end (no reference) */
@@ -495,7 +499,8 @@ void ody_init_render(struct gl_context *ctx);
 bool ody_flush_frame_end(struct ody_context *octx, struct gl_framebuffer *fb);
 void ody_cmd_wait_frame_end(struct ody_context *octx);
 bool ody_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prims, unsigned nr_prims,
-		     const struct _mesa_index_buffer *ib, unsigned num_instances);
+		     const struct _mesa_index_buffer *ib, bool primitive_restart,
+		     unsigned num_instances);
 void ody_render_state_changed(struct gl_context *ctx);
 extern const struct tnl_pipeline_stage *ody_pipeline[];
 
