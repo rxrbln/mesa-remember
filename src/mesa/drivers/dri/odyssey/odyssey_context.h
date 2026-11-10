@@ -370,6 +370,7 @@ struct ody_context {
 
 	GLuint fallback;
 	bool warned_fallback;
+	bool warned_copytex;
 	bool warned_upload;
 	bool soft_depth_used;		/* swrast depth/stencil written */
 	bool clip_clobbered;		/* the batch wrote the null clip into a window */

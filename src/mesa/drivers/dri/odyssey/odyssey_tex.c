@@ -308,6 +308,11 @@ static void ody_copy_tex_sub_image(struct gl_context *ctx, GLuint dims,
 		ody_tex_obj(img->TexObject)->stale |= 1u << img->Level;
 		return;
 	}
+	if (!ody_context(ctx)->warned_copytex && getenv("ODYSSEY_DEBUG")) {
+		fprintf(stderr, "odyssey: CopyTexSubImage %dx%d through the host (%s from %s)\n", w, h,
+			_mesa_get_format_name(img->TexFormat), _mesa_get_format_name(rb->Format));
+		ody_context(ctx)->warned_copytex = true;
+	}
 	buf = malloc((size_t)w * h * comps * sizeof(float));
 	if (!buf) {
 		_mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyTexSubImage");
@@ -1105,6 +1110,9 @@ static bool ody_tex_read_board(struct gl_context *ctx, struct ody_tex_obj *t,
 		ody_bo_reference(&stage, NULL);
 		return false;
 	}
+	/* a board copy's pixel state lost the transfer's first page (gl-copytex-rgb-probe): GL state first */
+	if (octx->state_dirty && octx->target)
+		ody_validate(ctx);
 	ody_cmd_finish(octx);
 	for (k = 0; ok && k < img->Depth; k++) {
 		GLubyte *map;
@@ -1213,8 +1221,11 @@ static bool ody_copy_tex_board(struct gl_context *ctx, struct gl_texture_image *
 	if (!ody_rb_board_target(r) || octx->screen->main_depth == 8 || !ody_copy_src_fmt(octx, r) ||
 	    r->bo->pitch16 > 0xff ||
 	    ctx->_ImageTransferState || i < 0 ||
-	    (t->dirty & (1u << i)) || _mesa_get_format_base_format(rb->Format) != GL_RGBA ||
-	    z < 0 || (unsigned)z >= img->Depth)
+	    (t->dirty & (1u << i)) || z < 0 || (unsigned)z >= img->Depth)
+		return false;
+	/* without framebuffer alpha only into RGB levels: their stored alpha is not sampled (gl-copytex-rgb-probe) */
+	if (_mesa_get_format_base_format(rb->Format) != GL_RGBA &&
+	    (_mesa_get_format_base_format(rb->Format) != GL_RGB || img->_BaseFormat != GL_RGB))
 		return false;
 	lw = img->Width;
 	lh = img->Height;
