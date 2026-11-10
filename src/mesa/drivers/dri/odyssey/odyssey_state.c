@@ -218,6 +218,10 @@ static unsigned ody_polymode_code(GLenum mode)
 	return mode == GL_POINT ? 0 : mode == GL_LINE ? 1 : 2;
 }
 
+/* GL state groups that change only raster and fragment words */
+#define ODY_RASTER_STATE	(_NEW_COLOR | _NEW_DEPTH | _NEW_STENCIL | _NEW_POLYGON | \
+				 _NEW_POLYGONSTIPPLE | _NEW_LINE)
+
 /* lit separate specular with texturing and a light (no light: as single colour, lights0-sep, T) */
 static bool ody_sep_tex(struct gl_context *ctx, const struct ody_hw *n)
 {
@@ -957,6 +961,86 @@ static bool ody_sp_key_update(struct gl_context *ctx, struct ody_context *octx)
 }
 
 /* bring the board to the GL state: called before every draw */
+/* the raster and fragment words of n that differ from o (all with force) */
+static void ody_emit_raster(struct ody_context *octx, const struct ody_hw *o, const struct ody_hw *n,
+			    bool force)
+{
+	ody_emit_sync(octx);
+	if (CHANGED(enables)) {
+		ody_cmd_space(octx, 2);
+		ody_out(octx, ODY_R_ENABLES);
+		ody_out(octx, n->enables);
+	}
+	/* entering the colour sum (bit 19): __glOdysseyValidateFragment's block (separate-specular-tex, T) */
+	if ((n->enables2 & 0x80000) && (force || !(o->enables2 & 0x80000))) {
+		static const uint32_t colsum[6] = { 0, 0x800, 0, 0x800, 0xffffff, 0xfffa00 };
+		unsigned i;
+
+		ody_cmd_space(octx, 9);
+		ody_out(octx, ODY_R_FRAG07);
+		ody_out(octx, 0);
+		ody_out(octx, ODY_R_COLSUM);
+		for (i = 0; i < 6; i++)
+			ody_out(octx, colsum[i]);
+	}
+	if (CHANGED(enables2)) {
+		ody_cmd_space(octx, 2);
+		ody_out(octx, ODY_R_ENABLES2);
+		ody_out(octx, n->enables2);
+	}
+	if (CHANGED(depthfunc)) {
+		ody_cmd_space(octx, 2);
+		ody_out(octx, ODY_R_DEPTHFUNC);
+		ody_out(octx, n->depthfunc);
+	}
+	if (CHANGED(stencil)) {
+		ody_cmd_space(octx, 2);
+		ody_out(octx, ODY_R_STENCIL);
+		ody_out(octx, n->stencil);
+	}
+	if (CHANGED(alpha)) {
+		ody_cmd_space(octx, 2);
+		ody_out(octx, ODY_R_ALPHA);
+		ody_out(octx, n->alpha);
+	}
+	if (CHANGED(logicop)) {
+		ody_cmd_space(octx, 2);
+		ody_out(octx, ODY_R_LOGICOP);
+		ody_out(octx, n->logicop);
+	}
+	if (CHANGED(polymode)) {
+		ody_cmd_space(octx, 2);
+		ody_out(octx, ODY_R_POLYMODE);
+		ody_out(octx, n->polymode);
+	}
+	if (CHANGED(polyofs)) {
+		ody_cmd_space(octx, 2);
+		ody_out(octx, ODY_R_POLYOFS);
+		ody_out(octx, n->polyofs);
+	}
+	if (CHANGED(blend))
+		ody_out_pkt(octx, ODY_R_BLEND, n->blend, 3);
+	if (CHANGED(masks)) {
+		ody_cmd_space(octx, 2);
+		ody_out(octx, ODY_R_MASKS);
+		ody_out(octx, n->masks);
+	}
+	if (CHANGED(scissor))
+		ody_out_pkt(octx, ODY_R_SCISSOR, n->scissor, 2);
+	if (CHANGED(widths))
+		ody_out_pkt(octx, ODY_R_WIDTHS, n->widths, 2);
+	if (CHANGED(lstipple))
+		ody_out_pkt(octx, ODY_R_LSTIPPLE, n->lstipple, 3);
+	if (CHANGED(pstipple)) {
+		ody_out_pkt(octx, ODY_R_PSTIPPLE0, n->pstipple, 16);
+		ody_out_pkt(octx, ODY_R_PSTIPPLE1, n->pstipple + 16, 16);
+	}
+	if (CHANGED(texenv))
+		ody_out_pkt(octx, ODY_R_TEXENV, n->texenv, 5);
+	if (CHANGED(fog))
+		ody_out_pkt(octx, ODY_R_FOG, n->fog, 6);
+}
+
 /* the texture inputs a texture-only validation must find unchanged */
 static void ody_tex_snap(struct gl_context *ctx, GLbitfield *v, GLenum *target)
 {
@@ -997,9 +1081,11 @@ static void ody_hw_tex_copy(struct ody_hw *d, const struct ody_hw *s)
 
 /*
  * Only texture bindings or images changed (Quake 2 binds a texture per
- * surface): the texture validation into a scratch state and the changed
- * texture and environment words, without the full state's copies,
- * recomputation and comparisons.  false: the full validation runs.
+ * surface), and raster state (Quake 3's blend, depth, cull and alpha per
+ * shader pass): the texture validation and, with raster_dirty, the raster
+ * words into a scratch state and the changed texture, environment and
+ * raster words, without the transform, GE program and material work of
+ * the full validation.  false: the full validation runs.
  */
 static bool ody_validate_tex(struct gl_context *ctx)
 {
@@ -1009,16 +1095,22 @@ static bool ody_validate_tex(struct gl_context *ctx)
 	GLenum target;
 	bool tex, env, setprog;
 
+	/* texgen modes and planes are GE words: the full validation */
 	if (!octx->hw_valid || octx->full_dirty || octx->clip_clobbered || octx->fallback ||
-	    octx->hw.ge.sclip)
+	    octx->hw.ge.sclip || ctx->Texture._TexGenEnabled || octx->no_fast_validate)
 		return false;
 	ody_tex_snap(ctx, snap, &target);
 	if (memcmp(snap, &octx->tex_snap.units, sizeof(snap)) || target != octx->tex_snap.target)
 		return false;
-	ody_hw_tex_copy(n, o);
+	if (octx->raster_dirty)
+		*n = *o;
+	else
+		ody_hw_tex_copy(n, o);
 	/* an upload or reduction changes the shadow out of band: the full validation re-sends */
 	if (!ody_tex_validate(ctx, n) || n->textured != o->textured || octx->full_dirty)
 		return false;
+	if (octx->raster_dirty)
+		ody_compute(ctx, n);
 	ody_cmd_space(octx, ODY_VALIDATE_DW);
 	const uint64_t st0 = ody_st_pos(octx);
 
@@ -1033,7 +1125,17 @@ static bool ody_validate_tex(struct gl_context *ctx)
 		ody_ge_put_trailer(ody_put_cmd, octx, &o->ge, o->ge.sel33, o->ge.patch, false, false);
 		ody_ge_put_entries(ody_put_cmd, octx, o->ge.entry);
 	}
-	if (env) {
+	if (octx->raster_dirty) {
+		if (memcmp(o->buffer, n->buffer, sizeof(n->buffer)))
+			ody_emit_buffer(octx, n);
+		if (o->height != n->height) {
+			ody_cmd_space(octx, 2);
+			ody_out(octx, ODY_R_HEIGHT);
+			ody_out(octx, n->height);
+		}
+		/* the texture environment goes with the raster words */
+		ody_emit_raster(octx, o, n, false);
+	} else if (env) {
 		ody_emit_sync(octx);
 		ody_out_pkt(octx, ODY_R_TEXENV, n->texenv, 5);
 	}
@@ -1042,7 +1144,11 @@ static bool ody_validate_tex(struct gl_context *ctx)
 		octx->st[ODY_ST_TEX] += ody_st_pos(octx) - st0;
 		octx->st[ODY_ST_NTEX]++;
 	}
-	ody_hw_tex_copy(o, n);
+	if (octx->raster_dirty)
+		*o = *n;
+	else
+		ody_hw_tex_copy(o, n);
+	octx->raster_dirty = false;
 	octx->st[ODY_ST_NTEXONLY]++;
 	octx->state_dirty = false;
 	if (octx->target)
@@ -1149,82 +1255,8 @@ void ody_validate(struct gl_context *ctx)
 	}
 	octx->st[ODY_ST_GE] += ody_st_pos(octx) - st1;
 	st1 = ody_st_pos(octx);
-	if (raster) {
-		ody_emit_sync(octx);
-		if (CHANGED(enables)) {
-			ody_cmd_space(octx, 2);
-			ody_out(octx, ODY_R_ENABLES);
-			ody_out(octx, n->enables);
-		}
-		/* entering the colour sum (bit 19): __glOdysseyValidateFragment's block (separate-specular-tex, T) */
-		if ((n->enables2 & 0x80000) && (force || !(o->enables2 & 0x80000))) {
-			static const uint32_t colsum[6] = { 0, 0x800, 0, 0x800, 0xffffff, 0xfffa00 };
-			unsigned i;
-
-			ody_cmd_space(octx, 9);
-			ody_out(octx, ODY_R_FRAG07);
-			ody_out(octx, 0);
-			ody_out(octx, ODY_R_COLSUM);
-			for (i = 0; i < 6; i++)
-				ody_out(octx, colsum[i]);
-		}
-		if (CHANGED(enables2)) {
-			ody_cmd_space(octx, 2);
-			ody_out(octx, ODY_R_ENABLES2);
-			ody_out(octx, n->enables2);
-		}
-		if (CHANGED(depthfunc)) {
-			ody_cmd_space(octx, 2);
-			ody_out(octx, ODY_R_DEPTHFUNC);
-			ody_out(octx, n->depthfunc);
-		}
-		if (CHANGED(stencil)) {
-			ody_cmd_space(octx, 2);
-			ody_out(octx, ODY_R_STENCIL);
-			ody_out(octx, n->stencil);
-		}
-		if (CHANGED(alpha)) {
-			ody_cmd_space(octx, 2);
-			ody_out(octx, ODY_R_ALPHA);
-			ody_out(octx, n->alpha);
-		}
-		if (CHANGED(logicop)) {
-			ody_cmd_space(octx, 2);
-			ody_out(octx, ODY_R_LOGICOP);
-			ody_out(octx, n->logicop);
-		}
-		if (CHANGED(polymode)) {
-			ody_cmd_space(octx, 2);
-			ody_out(octx, ODY_R_POLYMODE);
-			ody_out(octx, n->polymode);
-		}
-		if (CHANGED(polyofs)) {
-			ody_cmd_space(octx, 2);
-			ody_out(octx, ODY_R_POLYOFS);
-			ody_out(octx, n->polyofs);
-		}
-		if (CHANGED(blend))
-			ody_out_pkt(octx, ODY_R_BLEND, n->blend, 3);
-		if (CHANGED(masks)) {
-			ody_cmd_space(octx, 2);
-			ody_out(octx, ODY_R_MASKS);
-			ody_out(octx, n->masks);
-		}
-		if (CHANGED(scissor))
-			ody_out_pkt(octx, ODY_R_SCISSOR, n->scissor, 2);
-		if (CHANGED(widths))
-			ody_out_pkt(octx, ODY_R_WIDTHS, n->widths, 2);
-		if (CHANGED(lstipple))
-			ody_out_pkt(octx, ODY_R_LSTIPPLE, n->lstipple, 3);
-		if (CHANGED(pstipple)) {
-			ody_out_pkt(octx, ODY_R_PSTIPPLE0, n->pstipple, 16);
-			ody_out_pkt(octx, ODY_R_PSTIPPLE1, n->pstipple + 16, 16);
-		}
-		if (CHANGED(texenv))
-			ody_out_pkt(octx, ODY_R_TEXENV, n->texenv, 5);
-		if (CHANGED(fog))
-			ody_out_pkt(octx, ODY_R_FOG, n->fog, 6);
-	}
+	if (raster)
+		ody_emit_raster(octx, o, n, force);
 
 	octx->st[ODY_ST_RASTER] += ody_st_pos(octx) - st1;
 	st1 = ody_st_pos(octx);
@@ -1241,6 +1273,7 @@ void ody_validate(struct gl_context *ctx)
 	octx->hw_valid = true;
 	octx->state_dirty = false;
 	octx->full_dirty = false;
+	octx->raster_dirty = false;
 	ody_tex_snap(ctx, &octx->tex_snap.units, &octx->tex_snap.target);
 	if (octx->target)
 		ody_cmd_use_bo(octx, octx->target->bo);
@@ -1370,9 +1403,15 @@ static void ody_invalidate_state(struct gl_context *ctx)
 	GLuint new_state = ctx->NewState;
 
 	ody_context(ctx)->state_dirty = true;
-	/* the current attributes go with the vertices (glEnd updates them); the software clip path validates fully */
-	if (new_state & ~(_NEW_TEXTURE_OBJECT | _NEW_TEXTURE_STATE | _NEW_CURRENT_ATTRIB))
+	/*
+	 * the current attributes go with the vertices (glEnd updates them);
+	 * raster groups change no GE word (polygon modes and offsets: polymode-*,
+	 * polyoffset-*, T); the software clip path validates fully
+	 */
+	if (new_state & ~(_NEW_TEXTURE_OBJECT | _NEW_TEXTURE_STATE | _NEW_CURRENT_ATTRIB | ODY_RASTER_STATE))
 		ody_context(ctx)->full_dirty = true;
+	if (new_state & ODY_RASTER_STATE)
+		ody_context(ctx)->raster_dirty = true;
 	/* libGLcore's texture group 0x0200 and the scissor writer re-run SetProgram (GE reference 3a) */
 	if (new_state & (_NEW_TEXTURE_OBJECT | _NEW_TEXTURE_STATE | _NEW_SCISSOR))
 		ody_context(ctx)->sp_dirty = true;

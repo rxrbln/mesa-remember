@@ -275,7 +275,8 @@ struct ody_context {
 
 	struct ody_hw hw;		/* words last sent to the board */
 	struct ody_hw hw_tex;		/* texture words of a texture-only validation */
-	bool full_dirty;		/* state other than texture bindings changed */
+	bool full_dirty;		/* state other than texture bindings and raster groups changed */
+	bool raster_dirty;		/* raster groups (ODY_RASTER_STATE) changed */
 	struct {
 		GLbitfield units, texgen, genflags, texmat;
 		GLenum target;
@@ -298,6 +299,7 @@ struct ody_context {
 	unsigned tcl_col_ub_stride, tcl_col_ub_size;
 	uint32_t vtx_col_ub;		/* the last of them sent (with vtx_cur bit 0) */
 	bool no_frame_end;		/* ODYSSEY_FRAME_END=0: swaps drain the batches first */
+	bool no_fast_validate;		/* ODYSSEY_FAST_VALIDATE=0: every validation in full */
 	bool frame_end_next;		/* the next batch carries SUBMIT_FLAG_FRAME_END */
 	const struct ody_bo *fe_bo;	/* window of the last frame end (no reference) */
 	uint64_t batch_serial, fe_serial;	/* queued batches, the last frame end among them */
