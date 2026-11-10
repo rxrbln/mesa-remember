@@ -532,16 +532,17 @@ impact_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
 
       switch (buffers[i].attachment) {
       case __DRI_BUFFER_FRONT_LEFT:
+      case __DRI_BUFFER_FAKE_FRONT_LEFT:
+         /* a window's real front never reaches the client (xserver
+          * dri2ext.c send_buffers_reply), its fake front is the window's
+          * front bank (xf86-video-impact); the GE picks the bank drawn
+          * from the display ID's state, not from this object
+          */
          rb = ifb->color_rb[0];
          break;
       case __DRI_BUFFER_BACK_LEFT:
          rb = ifb->color_rb[1];
          break;
-      case __DRI_BUFFER_FAKE_FRONT_LEFT:
-         /* the X server adds it to a window's front; xf86-video-impact
-          * hands out the real front bank for it, drawn directly
-          */
-         continue;
       default:
          fprintf(stderr, "impact: unhandled buffer attachment %d\n",
                  buffers[i].attachment);
