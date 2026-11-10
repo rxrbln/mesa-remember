@@ -107,6 +107,8 @@ impactGetString(struct gl_context *ctx, GLenum name)
    case GL_RENDERER:
       return (const GLubyte *) IMPACT_CONTEXT(ctx)->screen->renderer;
    case GL_EXTENSIONS:
+      if (IMPACT_CONTEXT(ctx)->tx)
+         return (const GLubyte *) impact_texext_extensions(IMPACT_CONTEXT(ctx));
       return (const GLubyte *) impact_imaging_extensions(IMPACT_CONTEXT(ctx));
    default:
       return NULL;
@@ -455,6 +457,7 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
    _mesa_initialize_vbo_vtxfmt(ctx);
    impact_init_matrix_dispatch(imp);
    impact_imaging_init(imp);
+   impact_texext_init(imp);
    impact_init_eval(ctx);
 
    *error = __DRI_CTX_ERROR_SUCCESS;
@@ -497,6 +500,7 @@ impactDestroyContext(__DRIcontext *driContextPriv)
 
    impact_finish(imp);
    impact_dl_fini(imp);
+   impact_texext_destroy(imp);
    _mesa_meta_free(ctx);
    if (cur == ctx)
       _mesa_make_current(NULL, NULL, NULL);

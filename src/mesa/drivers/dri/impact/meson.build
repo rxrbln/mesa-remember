@@ -35,6 +35,8 @@ files_impact = files(
   'impact_screen.c',
   'impact_state.c',
   'impact_tex.c',
+  'impact_texext.c',
+  'impact_texext.h',
 )
 
 libimpact = static_library(

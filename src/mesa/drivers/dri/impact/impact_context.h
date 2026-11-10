@@ -35,6 +35,7 @@
 #include "impact_cmd.h"
 #include "impact_hqsym.h"
 #include "impact_imaging.h"
+#include "impact_texext.h"
 
 /* Textures of this process holding TEX_ALLOC ranges, for LRU eviction */
 /* TEX_ALLOC blocks of this process (impact_tex.c), LRU eviction per block */
@@ -91,6 +92,7 @@ struct impact_texture_object {
    uint32_t slot;		/* mgrTM slot, IMPACT_SLOT_NONE before the upload */
    bool dirty;			/* levels to upload */
    GLuint uploaded_levels;	/* last level + 1 in TRAM */
+   struct impact_texext_obj ext;	/* IMPACT_DEBUG texext state */
 };
 
 #define IMPACT_SLOT_NONE 0xffffffffu
@@ -231,6 +233,7 @@ struct impact_context {
    GLboolean front_buffer_dirty;
 
    struct impact_imaging *img;	/* IMPACT_DEBUG imaging, else NULL */
+   struct impact_texext *tx;	/* IMPACT_DEBUG texext, else NULL */
 };
 
 static inline struct impact_context *
@@ -312,6 +315,8 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_SUB_STAGING	0x1000000
 /* no imaging subset (impact_imaging.c) */
 #define IMPACT_DEBUG_NO_IMAGING	0x2000000
+/* texture select, detail texture, texture colour table (impact_texext.c) */
+#define IMPACT_DEBUG_TEXEXT	0x4000000
 /* no kernel command lists for display-list draws */
 #define IMPACT_DEBUG_NO_LISTS	0x8000000
 

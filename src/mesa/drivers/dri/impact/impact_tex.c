@@ -199,6 +199,7 @@ struct impact_texobj {
    unsigned nlevels;
    unsigned base_level;		/* BASE_LEVEL of the placed chain */
    bool mip;			/* placed for a mipmap filter (0x1a1 0xe00) */
+   bool detail;			/* a detail texture: two copies, units of its own */
    uint64_t last_use;
    struct impact_tex_level level[MAX_TEXTURE_LEVELS];
    uint8_t unpack_align[MAX_TEXTURE_LEVELS];	/* GL_UNPACK_ALIGNMENT at the TexImage of a level */
@@ -218,19 +219,53 @@ tex_placed(const struct impact_texobj *t)
  * before [S, T: subtex, texfmt, m-l8-mip; that the board ignores S for
  * RGB/RGBA I].  ownsel: the texture's own channel, 0 for RGB/RGBA.
  */
+/*
+ * SGIS_texture_select (texext): the texel view of the selected group, 0x111
+ * bits 4:3 L (DUAL A/L/I, QUAD) or LA (DUAL_LUMINANCE_ALPHA), mapping 11:9
+ * 0x200 A / 0x400 L, LA / 0x600 I; the texture colour table's bits 15:12
+ * and, with an LA or INTENSITY table, luminance mapping 0 and intensity
+ * 0x200 (3D reference §5.14 [S, T: sel-*, tct-*-on-*])
+ */
 static uint32_t
-tex_r111(const struct impact_context *imp, const struct impact_texobj *t)
+tex_class_r111(struct impact_context *imp, const struct impact_texobj *t)
 {
-   if (IMPACT_DEBUG & IMPACT_DEBUG_OWN_SEL)
-      return t->cls->r111 | (tex_placed(t) ? t->channel << 7 : 0);
-   return t->cls->r111 | (imp->tex_sel & 3) << 7;
+   struct impact_texsel sel;
+   uint32_t w = t->cls->r111, clear, tct;
+
+   if (!imp->tx)
+      return w;
+   if (impact_texext_select(&t->base.base, &sel))
+      w = (w & ~0xe18u) | sel.view << 3 | sel.map;
+   tct = impact_texext_tct_bits(imp, (w >> 3) & 3, &clear);
+   if (clear && (w & 0xe00) == 0x400 && ((w >> 3) & 3) <= IMPACT_TEX_LA)
+      w &= ~0xe00u;
+   else if (clear && (w & 0xe00) == 0x600)
+      w = (w & ~0xe00u) | 0x200;
+   return w | tct;
 }
 
-/* mgrTM_DrawSetup's tram_select of a placed texture (rule 7) */
+static uint32_t
+tex_r111(struct impact_context *imp, const struct impact_texobj *t)
+{
+   if (IMPACT_DEBUG & IMPACT_DEBUG_OWN_SEL)
+      return tex_class_r111(imp, t) | (tex_placed(t) ? t->channel << 7 : 0);
+   return tex_class_r111(imp, t) | (imp->tex_sel & 3) << 7;
+}
+
+/* mgrTM_DrawSetup's tram_select of a placed texture (rule 7); a select
+ * format: channel << 1 | DUAL select when placed, else the DUAL / QUAD
+ * select (mgrTM_tram_select [S, T: sel-*])
+ */
 static void
 tex_draw_sel(struct impact_context *imp, const struct impact_texobj *t)
 {
-   if (tex_placed(t))
+   const struct impact_texext_obj *e = &t->base.ext;
+   struct impact_texsel sel;
+
+   if (imp->tx && impact_texext_select(&t->base.base, &sel))
+      imp->tex_sel = tex_placed(t) ? t->channel << 1 | e->dual_sel :
+                     sel.dual ? e->dual_sel : e->quad_sel;
+   else if (tex_placed(t))
       imp->tex_sel = t->channel;
 }
 
@@ -461,7 +496,7 @@ tram_place(struct impact_screen *screen, struct impact_texobj *t,
            unsigned pages)
 {
    static const uint8_t order_l[3] = { 1, 3, 2 }, order_la[1] = { 1 };
-   const bool share = tex_placed(t) && !(IMPACT_DEBUG & IMPACT_DEBUG_TRAM_OWN);
+   const bool share = tex_placed(t) && !t->detail && !(IMPACT_DEBUG & IMPACT_DEBUG_TRAM_OWN);
    struct impact_tram_block *b = NULL;
    int u = -1;
    unsigned k, i;
@@ -1272,8 +1307,12 @@ env_bits(GLenum mode)
  * (irixemu texfmt REPLACE / MODULATE / BLEND [T])
  */
 static uint32_t
-tex_env(const struct impact_texobj *t, GLenum mode)
+tex_env(struct impact_context *imp, const struct impact_texobj *t, GLenum mode)
 {
+   struct impact_texsel sel;
+
+   if (imp->tx && impact_texext_select(&t->base.base, &sel))
+      return sel.alpha ? 3 << 1 : env_bits(mode);
    return t->cls->alpha ? 3 << 1 : env_bits(mode);
 }
 
@@ -1303,6 +1342,9 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    impact_reglist(cb, pre, 3);
    tex_load_sel(imp, t);
    impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
+   /* a detail texture: 0x192 = its unit [T: dt-detail] */
+   if (t->detail)
+      impact_reg1(cb, 0x192, t->level[0].slot & 0xff, imp->screen->ge_sym[69]);
    impact_ge_fence(cb);
    impact_reg1(cb, 0x1a1, tex_r1a1(t) | (mip ? 0xe00 : 0), hq->tag_1a1);
    impact_reg1(cb, 0x1a2, r1a2, hq->tag_1a2);
@@ -1318,8 +1360,16 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    tw = MIN2(W, strip_texels(imp));
    for (x = 0; x < W; x += tw)
       upload_strip(imp, t->cls, f, sel, W, H, 1, x, tw, 0, 0, pitch, soff);
-
    impact_op0(cb, IMP_OP_TEXLOAD_END);
+
+   /* the detail texture's second copy: the strips again, no tex_load words [T: dt-*] */
+   if (t->detail) {
+      impact_op0(cb, IMP_OP_TEXLOAD_BEGIN);
+      impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
+      for (x = 0; x < W; x += tw)
+         upload_strip(imp, t->cls, f, sel, W, H, 1, x, tw, 0, 0, pitch, soff);
+      impact_op0(cb, IMP_OP_TEXLOAD_END);
+   }
    impact_op0(cb, IMP_OP_RSS_RESTORE);
    impact_reg1(cb, 0x181, 0, hq->tag_181);
    imp->r181 = 0;
@@ -1354,7 +1404,7 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    tex3d_words(t->cls, W, H, D, &w);
    if (D == 1) {
       emit_level_upload(imp, t, f, sel, W, H, 0, w.r1a2, false,
-                        tex_env(t, impact_env_mode(&imp->glCtx)), tex_pitch(W, f), 0);
+                        tex_env(imp, t, impact_env_mode(&imp->glCtx)), tex_pitch(W, f), 0);
       return;
    }
    /* TexDisable, 0x1a0/0x18b/0x111, 0x5f04, then the fence (irixemu texstrip [T]) */
@@ -1625,9 +1675,10 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
        * 0x221 for level 1 of an 8x8 chain); the chain's last level made the GE
        * expect a smaller level than the DMA delivered and hung it
        */
+      /* a detail texture: the width of both copies (128² 0x780 [T: dt-detail]) */
       emit_level_upload(imp, t, f, sel, W, H, hwlevel,
-                        (ilog2(H) << 8) | (ilog2(W) << 4) | hwlevel, mip,
-                        tex_env(t, impact_env_mode(ctx)), pitch, soff);
+                        (ilog2(H) << 8) | ((ilog2(W) + t->detail) << 4) | hwlevel, mip,
+                        tex_env(imp, t, impact_env_mode(ctx)), pitch, soff);
    if (bo != own && !stream)
       impact_staging_put(imp, bo);
    return sel >= 0;
@@ -1719,6 +1770,54 @@ mirrored(GLenum wrap)
 static bool tex_make_resident(struct impact_context *imp,
                               struct gl_texture_object *tobj);
 
+/*
+ * A detail texture (texext): its level 0 in a range of twice its units of
+ * its own on channel 0, slot word 4 the unit before, word 5 both copies
+ * (libGLcore's detail TexImage2D: e3d {W, 0, 0, unit, unit - 1, 2 x units},
+ * 128² RGBA8 8 units, 256² 32 [T: dt-*]; L8 on channel 0 [T: dt-fmt-l8])
+ */
+static bool
+detail_make_resident(struct impact_context *imp, struct impact_texobj *t)
+{
+   struct gl_texture_image *img = t->base.base.Image[0][0];
+   const struct impact_tex_class *cls;
+   unsigned w5, unit;
+
+   if (!img)
+      return false;
+   t->last_use = ++imp->screen->tram.clock;
+   if (t->block)
+      t->block->last_use = t->last_use;
+   if (!t->base.dirty && t->resident)
+      return true;
+   cls = tex_class(imp->screen, img->_BaseFormat, img->InternalFormat, true);
+   t->detail = true;
+   if (t->cls != cls) {
+      t->cls = cls;
+      tram_release(imp->screen, t);
+   }
+   w5 = MAX2(level_w5(cls, img->Width, img->Height), 1);
+   if (!t->resident && !tram_place(imp->screen, t, 2 * w5))
+      return false;
+   unit = t->offset / tram_unit(imp->screen);
+   t->nlevels = 1;
+   t->base_level = 0;
+   t->mip = false;
+   t->level[0].slot = unit;
+   t->level[0].w4 = unit - 1;
+   t->level[0].w5 = 2 * w5;
+   t->level[0].w = img->Width;
+   t->level[0].h = img->Height;
+   if (!upload_level(imp, t, img, 0, 0, img->Width, img->Height, false)) {
+      tram_release(imp->screen, t);
+      return false;
+   }
+   t->base.dirty = false;
+   imp->tex_on = false;
+   impact_state_clobber(imp, IMPACT_ST_TEXTURE);
+   return true;
+}
+
 /* Texture state without a board path: the draw goes to swrast */
 GLbitfield
 impact_tex_fallback(struct gl_context *ctx)
@@ -1735,6 +1834,14 @@ impact_tex_fallback(struct gl_context *ctx)
             !tex_make_resident(IMPACT_CONTEXT(ctx),
                                (struct gl_texture_object *) t))
       fb |= IMPACT_FALLBACK_NOTRAM;
+   else if (IMPACT_CONTEXT(ctx)->tx) {
+      unsigned code;
+      struct gl_texture_object *d = impact_texext_detail(IMPACT_CONTEXT(ctx), t, &code);
+
+      /* without memory for it the draw samples LINEAR */
+      if (d)
+         detail_make_resident(IMPACT_CONTEXT(ctx), (struct impact_texobj *) d);
+   }
    if (impact_env_mode(ctx) == GL_NONE)
       fb |= IMPACT_FALLBACK_TEXENV;
    samp = _mesa_get_samplerobj(ctx, 0);
@@ -1868,7 +1975,7 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
            hq->tag_180 },
       };
       const uint32_t r111[3] = {
-         0x111, tex_r111(imp, t) | tex_env(t, impact_env_mode(ctx)) | 1,
+         0x111, tex_r111(imp, t) | tex_env(imp, t, impact_env_mode(ctx)) | 1,
          hq->tag_111
       };
       const uint32_t r184[3][3] = {
@@ -2038,6 +2145,35 @@ tex_lod_range(const struct gl_sampler_object *samp, unsigned base,
    return (uint32_t) ((base + lo) * 64.0f) << 16 | MAX2(*last, 1);
 }
 
+/*
+ * Draw words of a detail texture (texext): 0x192 = the detail's unit
+ * (libGLcore at the detail TexImage2D and MAG_FILTER LINEAR_DETAIL [T]),
+ * the LOD function as 0x190 = 0 and 32 x 0xec10 {0xc52, 0xc78, 0x194,
+ * entry} when the board holds another one (libGLcore at glDetailTexFuncSGIS
+ * [T: dt-func-*]); here at the draw [I]
+ */
+static void
+emit_detail(struct impact_context *imp, struct gl_texture_object *tobj,
+            struct gl_texture_object *detail)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_hq *hq = imp->hq;
+   const struct impact_texobj *d = (const struct impact_texobj *) detail;
+   uint32_t tab[IMPACT_DETAIL_ENTRIES];
+   unsigned k;
+
+   impact_reg1(cb, 0x192, d->level[0].slot & 0xff, imp->screen->ge_sym[69]);
+   impact_texext_detail_table(tobj, tab);
+   if (!impact_texext_dtab_send(imp, tab))
+      return;
+   impact_reg1(cb, 0x190, 0, hq->tag_190);
+   for (k = 0; k < IMPACT_DETAIL_ENTRIES; k++) {
+      const uint32_t s4[4] = { hq->slot_sel, imp->screen->ge_sym[71], 0x194, tab[k] };
+
+      impact_opv(cb, IMP_OP_TEX_SLOT, 4, s4);
+   }
+}
+
 void
 impact_emit_texture_state(struct impact_context *imp)
 {
@@ -2049,8 +2185,9 @@ impact_emit_texture_state(struct impact_context *imp)
    struct impact_texobj *t;
    const struct gl_sampler_object *samp;
    unsigned w[MAX_TEXTURE_LEVELS], h[MAX_TEXTURE_LEVELS];
-   unsigned nlevels, l, first, last, base;
+   unsigned nlevels, l, first, last, base, dcode = 0;
    uint32_t env, r180, r183, dw, dh;
+   struct gl_texture_object *detail = NULL;
    bool mip;
 
    if (!impact_texture_enabled(ctx)) {
@@ -2102,9 +2239,19 @@ impact_emit_texture_state(struct impact_context *imp)
       dh = h[0];
    }
 
+   /* detail texture (texext): 0x181 bits 18:16 = level code */
+   if (imp->tx) {
+      detail = impact_texext_detail(imp, tobj, &dcode);
+      if (!detail || !((struct impact_texobj *) detail)->resident ||
+          ((struct impact_texobj *) detail)->base.dirty) {
+         detail = NULL;
+         dcode = 0;
+      }
+   }
+
    /* register 0x111: class word, env bits, bit 0 enabled [T] */
    tex_draw_sel(imp, t);
-   env = tex_r111(imp, t) | tex_env(t, impact_env_mode(ctx));
+   env = tex_r111(imp, t) | tex_env(imp, t, impact_env_mode(ctx));
 
    if (u->EnvMode == GL_BLEND) {
       const uint32_t ec[2][3] = {
@@ -2126,7 +2273,7 @@ impact_emit_texture_state(struct impact_context *imp)
          { 0x190, first, hq->tag_190 }
       };
       const uint32_t dims[3][3] = {
-         { 0x181, tex_dims(dw, dh), hq->tag_181 },
+         { 0x181, tex_dims(dw, dh) | dcode << 16, hq->tag_181 },
          { 0x183, r183, hq->tag_183 },
          /* width at bit 13 [T: t-size-*, t-host-1x16 0x2010, t3 4x8 0x8008] */
          { 0x18c, (dw << 13) | dh, hq->tag_18c },
@@ -2140,6 +2287,8 @@ impact_emit_texture_state(struct impact_context *imp)
          impact_reg1(cb, 0x1a1, 0, hq->tag_1a1);
          imp->ld_r1a1 = 0;
       }
+      if (detail)
+         emit_detail(imp, tobj, detail);
       impact_reg1(cb, 0x180, r180, hq->tag_180);
       impact_op0(cb, IMP_OP_TEX_ENABLE);
       impact_reglist(cb, &r111, 1);
@@ -2204,6 +2353,7 @@ impactNewTextureObject(struct gl_context *ctx, GLuint name, GLenum target)
    _mesa_initialize_texture_object(ctx, &t->base.base, name, target);
    t->base.slot = IMPACT_SLOT_NONE;
    t->base.dirty = true;
+   t->base.ext.detail_level = -4;
    t->cls = &class_rgba;
    return &t->base.base;
 }
@@ -2212,6 +2362,7 @@ static void
 impactDeleteTexture(struct gl_context *ctx, struct gl_texture_object *tobj)
 {
    tram_release(IMPACT_CONTEXT(ctx)->screen, (struct impact_texobj *) tobj);
+   impact_texext_obj_free(tobj);
    _mesa_delete_texture_object(ctx, tobj);
 }
 

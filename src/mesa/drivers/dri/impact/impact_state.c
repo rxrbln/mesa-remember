@@ -674,8 +674,10 @@ impact_state_clobber(struct impact_context *imp, GLbitfield bits)
    unsigned i;
 
    imp->dirty |= bits;
-   if (bits == IMPACT_ST_ALL)
+   if (bits == IMPACT_ST_ALL) {
       imp->ld_valid = imp->r181_valid = false;
+      impact_texext_clobber(imp);
+   }
    for (i = 0; i < IMPACT_ST_NUM; i++)
       if (bits & (1u << i))
          imp->atom_cache[i].ok = false;
