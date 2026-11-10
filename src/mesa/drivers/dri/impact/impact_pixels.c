@@ -31,9 +31,10 @@
  * and pixel maps (LUT in an ERAM block), depth ub/us/ui/f and
  * stencil ub/us/ui/f by their per-type chains, PIO up to 4 KiB and DMA
  * above, the stencil fast path for DMA.  CopyPixels is readback + draw (no
- * on-board copy).  The renderbuffer mappings swrast and the core use read
- * by DMA and write colour, depth and stencil back by the same draws.  The
- * accumulation buffer is a host buffer (§5.6).
+ * on-board copy).  glBitmap by the GE's packed bitmap command (§4.10).  The
+ * renderbuffer mappings swrast and the core use read by DMA and write
+ * colour, depth and stencil back by the same draws.  The accumulation
+ * buffer is a host buffer (§5.6).
  */
 
 #include <math.h>
@@ -929,8 +930,8 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
  * the window with depth 0..1, then RasterPos3f (eye z = -z); the GL groups
  * are re-sent at the next validation [T tokens]
  */
-void
-impact_set_raster_window(struct impact_context *imp, float x, float y, float z)
+static void
+emit_raster_window(struct impact_context *imp, float x, float y, float z)
 {
    struct gl_context *ctx = &imp->glCtx;
    struct impact_cmdbuf *cb = &imp->cmd;
@@ -943,7 +944,7 @@ impact_set_raster_window(struct impact_context *imp, float x, float y, float z)
    unsigned i;
    uint32_t *p;
 
-   impact_validate_state(imp);
+   imp->bm.valid = false;
    impact_op1(cb, IMP_OP_MATRIX_MODE, GL_PROJECTION);
    impact_op0(cb, IMP_OP_LOAD_IDENTITY);
    impact_opf(cb, IMP_OP_ORTHO, 6, ortho);
@@ -969,6 +970,13 @@ impact_set_raster_window(struct impact_context *imp, float x, float y, float z)
 
    impact_state_clobber(imp, IMPACT_ST_MATRIX | IMPACT_ST_VIEWPORT | IMPACT_ST_LIGHT |
                         IMPACT_ST_MATERIAL | IMPACT_ST_TRANSFORM);
+}
+
+void
+impact_set_raster_window(struct impact_context *imp, float x, float y, float z)
+{
+   impact_validate_state(imp);
+   emit_raster_window(imp, x, y, z);
 }
 
 static GLenum
@@ -1544,6 +1552,154 @@ impactBlitFramebuffer(struct gl_context *ctx, struct gl_framebuffer *readFb,
                            dstX0, dstY0, dstX1, dstY1, mask, filter);
 }
 
+/* 0x9420 takes up to 512 words of rows [T: 128x128 alignment 1] */
+#define BM_MAX_BYTES 2048
+
+/* GE state a bitmap does not use: left dirty for the next primitive */
+#define BM_KEEP_DIRTY (IMPACT_ST_VIEWPORT | IMPACT_ST_MATRIX | IMPACT_ST_LIGHT | \
+                       IMPACT_ST_MATERIAL | IMPACT_ST_TRANSFORM | IMPACT_ST_TEXGEN)
+
+/* Bitmaps meta draws: user framebuffers; texturing and fog (the anchor has
+ * no raster texture coordinates or fog distance); polygon stipple
+ * (libGLcore leaves it on [T], whether the RE stipples bitmaps is open
+ * [I]); the RE fallbacks of the draw path
+ */
+static bool
+bitmap_meta(struct impact_context *imp, const struct gl_pixelstore_attrib *unpack)
+{
+   struct gl_context *ctx = &imp->glCtx;
+
+   if (!_mesa_is_winsys_fbo(ctx->DrawBuffer) || ctx->Texture._EnabledCoordUnits ||
+       ctx->Fog.Enabled || ctx->Polygon.StippleFlag || unpack->Invert)
+      return true;
+   impact_check_fallback(imp);
+   return imp->fallback & (IMPACT_FALLBACK_BLEND_SQUARE | IMPACT_FALLBACK_STENCIL_WRAP);
+}
+
+/* w bits from bit s of src (LSB or MSB first) as ceil(w / 8) MSB-first
+ * bytes from byte pos of the words wd; reads only the bytes holding them
+ */
+static void
+bitmap_row(uint32_t *wd, unsigned pos, const GLubyte *src, unsigned s,
+           unsigned w, bool lsb)
+{
+   const unsigned bytes = (w + 7) / 8, last = (s + w - 1) / 8;
+   unsigned i;
+
+   for (i = 0; i < bytes; i++, pos++) {
+      unsigned a = src[i], b = i < last ? src[i + 1] : 0;
+
+      if (lsb) {
+         a = util_bitreverse(a) >> 24;
+         b = util_bitreverse(b) >> 24;
+      }
+      wd[pos >> 2] |= ((a << s | b >> (8 - s)) & 0xff) << (24 - 8 * (pos & 3));
+   }
+}
+
+/* h rows at window (x, y) as one 0x9420 against the anchor, moves 0 */
+static void
+emit_bitmap(struct impact_context *imp, int x, int y, unsigned w, unsigned h,
+            const GLubyte *row0, int stride, unsigned s, bool lsb)
+{
+   const unsigned bpr = (w + 7) / 8, n = DIV_ROUND_UP(bpr * h, 4);
+   /* bits 16:14 the pad bytes of a row's last doubleword [T] */
+   const uint32_t hdr[8] = {
+      ((8 - bpr) & 7) << 14 | 0xf, w, h,
+      impact_fui((float) (imp->bm.x - x)), impact_fui((float) (imp->bm.y - y)),
+      0, 0, n
+   };
+   uint32_t *wd;
+   unsigned r;
+
+   impact_opv(&imp->cmd, IMP_OP_BITMAP, 8, hdr);
+   wd = impact_raw(&imp->cmd, n);
+   memset(wd, 0, 4 * n);
+   for (r = 0; r < h; r++)
+      bitmap_row(wd, r * bpr, row0 + r * stride, s, w, lsb);
+}
+
+/*
+ * glBitmap by libGLcore's packed command (3D command reference §4.10,
+ * IMPACT_DEBUG=gebitmap), clipped to the window and scissor box, repacked
+ * from any unpack state.  The GE raster position is set once per raster
+ * colour and z at window (x + 0.25, y + 0.25); integer origins place each
+ * bitmap against it.
+ */
+static void
+impactBitmap(struct gl_context *ctx, GLint px, GLint py, GLsizei width,
+             GLsizei height, const struct gl_pixelstore_attrib *unpack,
+             const GLubyte *bitmap)
+{
+   struct impact_context *imp = IMPACT_CONTEXT(ctx);
+   const GLfloat *c = ctx->Current.RasterColor, z = ctx->Current.RasterPos[2];
+   struct gl_framebuffer *fb;
+   const GLubyte *bits, *row0;
+   int x0, y0, stride;
+   unsigned w, h, band, r;
+
+   if (!(IMPACT_DEBUG & IMPACT_DEBUG_GE_BITMAP)) {
+      _mesa_meta_Bitmap(ctx, px, py, width, height, unpack, bitmap);
+      return;
+   }
+   impact_prepare_render(imp);
+   if (ctx->NewState)
+      _mesa_update_state(ctx);
+   fb = ctx->DrawBuffer;
+
+   if (bitmap_meta(imp, unpack)) {
+      _mesa_meta_Bitmap(ctx, px, py, width, height, unpack, bitmap);
+      return;
+   }
+   x0 = MAX2(px, fb->_Xmin);
+   y0 = MAX2(py, fb->_Ymin);
+   if ((int64_t) px + width <= x0 || (int64_t) py + height <= y0 ||
+       x0 >= fb->_Xmax || y0 >= fb->_Ymax)
+      return;
+   w = MIN2((int64_t) px + width, fb->_Xmax) - x0;
+   h = MIN2((int64_t) py + height, fb->_Ymax) - y0;
+   if ((w + 7) / 8 > BM_MAX_BYTES) {
+      _mesa_meta_Bitmap(ctx, px, py, width, height, unpack, bitmap);
+      return;
+   }
+
+   bits = _mesa_map_pbo_source(ctx, unpack, bitmap);
+   if (!bits)
+      return;
+   row0 = _mesa_image_address2d(unpack, bits, width, height, GL_COLOR_INDEX,
+                                GL_BITMAP, y0 - py, x0 - px);
+   stride = _mesa_image_row_stride(unpack, width, GL_COLOR_INDEX, GL_BITMAP);
+
+   impact_prim_close(imp);
+   {
+      const GLbitfield keep = imp->dirty & BM_KEEP_DIRTY;
+
+      imp->dirty &= ~keep;
+      impact_validate_state(imp);
+      imp->dirty |= keep;
+   }
+   if (!imp->bm.valid || imp->bm.z != z ||
+       memcmp(imp->bm.color, c, sizeof(imp->bm.color)) || imp->bm.fb != fb ||
+       imp->bm.fb_w != fb->Width || imp->bm.fb_h != fb->Height) {
+      emit_raster_window(imp, x0 + 0.25f, y0 + 0.25f, z);
+      imp->bm.valid = true;
+      imp->bm.x = x0;
+      imp->bm.y = y0;
+      imp->bm.z = z;
+      memcpy(imp->bm.color, c, sizeof(imp->bm.color));
+      imp->bm.fb = fb;
+      imp->bm.fb_w = fb->Width;
+      imp->bm.fb_h = fb->Height;
+   }
+   band = BM_MAX_BYTES / ((w + 7) / 8);
+   for (r = 0; r < h; r += band)
+      emit_bitmap(imp, x0, y0 + r, w, MIN2(band, h - r), row0 + r * stride,
+                  stride, (unpack->SkipPixels + x0 - px) & 7, unpack->LsbFirst);
+   _mesa_unmap_pbo_source(ctx, unpack);
+   if (imp->cmd.used > IMPACT_FLUSH_WORDS)
+      impact_flush_cmds(imp);
+}
+
 void
 impactInitPixelFuncs(struct dd_function_table *functions)
 {
@@ -1553,5 +1709,5 @@ impactInitPixelFuncs(struct dd_function_table *functions)
    functions->ReadPixels = impactReadPixels;
    functions->DrawPixels = impactDrawPixels;
    functions->CopyPixels = impactCopyPixels;
-   functions->Bitmap = _mesa_meta_Bitmap;
+   functions->Bitmap = impactBitmap;
 }

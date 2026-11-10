@@ -205,6 +205,18 @@ struct impact_context {
    uint32_t *lut_words;
    unsigned lut_len, lut_max;
 
+   /* GE raster position glBitmap places against: window (x, y) + 0.25,
+    * z, colour, framebuffer and its size; void after any other raster
+    * position or a GE state reset
+    */
+   struct {
+      bool valid;
+      int x, y;
+      const struct gl_framebuffer *fb;
+      unsigned fb_w, fb_h;
+      GLfloat z, color[4];
+   } bm;
+
    /* staging host objects for DMA */
    struct impact_bo **staging;
    unsigned nr_staging, max_staging;
@@ -285,6 +297,10 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_HW_AA_STIPPLE	0x200000
 /* every draw through tnl (no impact_draw_direct) */
 #define IMPACT_DEBUG_TNL_DRAW	0x400000
+/* glBitmap by the GE's bitmap command instead of meta [I: placement
+ * against the anchor, opt-in until board-verified]
+ */
+#define IMPACT_DEBUG_GE_BITMAP	0x800000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 

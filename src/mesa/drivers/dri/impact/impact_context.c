@@ -87,6 +87,7 @@ impact_flush_cmds(struct impact_context *imp)
    if (impact_cmd_submit(&imp->cmd)) {
       impact_pp_invalidate(&imp->cmd);
       impact_state_clobber(imp, IMPACT_ST_ALL);
+      imp->bm.valid = false;
    }
 }
 
@@ -267,6 +268,7 @@ impact_emit_initial_state(struct impact_context *imp, unsigned width,
    p[screen->mc_scissor + 3] = height - 1;
    impact_state_clobber(imp, IMPACT_ST_ALL);
    impact_pp_invalidate(&imp->cmd);
+   imp->bm.valid = false;
 }
 
 GLboolean

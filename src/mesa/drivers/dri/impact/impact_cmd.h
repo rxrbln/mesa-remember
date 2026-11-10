@@ -181,6 +181,7 @@ enum impact_op {
    IMP_OP_REGLIST_B = 0x7f,
    IMP_OP_CRAM = 0x80,
    IMP_OP_PIXEL_XFER = 0x8d,
+   IMP_OP_BITMAP = 0x94,		/* __glMgrim_Bitmap, packed rows */
    IMP_OP_TEXLOAD_BEGIN = 0x9b,
    IMP_OP_TEXLOAD_END = 0x9c,
    IMP_OP_READ_BEGIN = 0x96,
