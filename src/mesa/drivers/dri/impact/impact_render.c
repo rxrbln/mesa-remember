@@ -1534,9 +1534,13 @@ impact_EvalMesh2(GLenum mode, GLint i1, GLint i2, GLint j1, GLint j2)
 /*
  * Clear values as libGLcore [T: irixemu clear set, octane-mxi-hw and
  * octane-sit]: each glClearColor / glClearDepth / glClearStencil call sends
- * its word, unchanged values too; colour clamped to [0, 1], depth
- * trunc(d * 0xffffff), stencil & 0xff.  clear_sent[6] holds which of the
- * three words the GE has since the last clobber of the CLEARVAL atom.
+ * its word, unchanged values too; colour clamped to [0, 1], stencil & 0xff.
+ * Depth: libGLcore sends trunc(d * 0xffffff), but the GE rasterizes depth d
+ * as d * 2^24 (board: clear 0.75 stored 0xbfffff, a quad at 0.75 drawn
+ * 0xc00000), so depth EQUAL / LEQUAL against a clear failed (piglit
+ * fbo-depthstencil clear); the word is the GE's d * 2^24, 1.0 as 0xffffff
+ * [T 0.75, I rounding].  clear_sent[6] holds which of the three words the
+ * GE has since the last clobber of the CLEARVAL atom.
  */
 #define CLEAR_SENT_COLOR	1
 #define CLEAR_SENT_DEPTH	2
@@ -1559,7 +1563,7 @@ clear_words(struct gl_context *ctx, uint32_t v[6])
 
    for (k = 0; k < 4; k++)
       v[k] = impact_fui(CLAMP(ctx->Color.ClearColor.f[k], 0.0f, 1.0f));
-   v[4] = (uint32_t)(CLAMP(ctx->Depth.Clear, 0.0, 1.0) * 0xffffff);
+   v[4] = MIN2((uint32_t)(CLAMP(ctx->Depth.Clear, 0.0, 1.0) * 16777216.0), 0xffffff);
    v[5] = ctx->Stencil.Clear & 0xff;
 }
 
