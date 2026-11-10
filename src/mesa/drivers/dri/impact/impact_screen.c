@@ -547,6 +547,39 @@ impact_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
    impact_state_clobber(imp, IMPACT_ST_VIEWPORT | IMPACT_ST_SCISSOR | IMPACT_ST_BUFFERS);
 }
 
+/*
+ * The part of the read drawable on the screen, window coordinates from the
+ * bottom, x1/y1 exclusive: libGLcore reads only the pixels the board has
+ * (window origin from the GE, __glMgrDoReadPixels [S, T irixemu offscreen]);
+ * false: no window (pbuffer, no board object), nothing to clip
+ */
+bool
+impact_read_visible(struct impact_context *imp, int *x0, int *y0, int *x1, int *y1)
+{
+   struct gl_framebuffer *fb = imp->glCtx.ReadBuffer;
+   struct impact_framebuffer *ifb = (struct impact_framebuffer *) fb;
+   struct drm_impact_bo_window win;
+   struct impact_bo *bo;
+   int by;
+
+   if (!fb || !_mesa_is_winsys_fbo(fb) || fb == _mesa_get_incomplete_framebuffer())
+      return false;
+   bo = ifb->color_rb[1] && ifb->color_rb[1]->bo ? ifb->color_rb[1]->bo :
+        ifb->color_rb[0] ? ifb->color_rb[0]->bo : NULL;
+   if (!bo)
+      return false;
+   memset(&win, 0, sizeof(win));
+   win.handle = bo->handle;
+   if (drmIoctl(bo->bom->fd, DRM_IOCTL_IMPACT_BO_WINDOW, &win))
+      return false;
+   by = (int) win.screen_height - (win.y + (int) win.height);
+   *x0 = MAX2(-win.x, 0);
+   *x1 = MIN2((int) win.width, (int) win.screen_width - win.x);
+   *y0 = MAX2(-by, 0);
+   *y1 = MIN2((int) win.height, (int) win.screen_height - by);
+   return true;
+}
+
 void
 impact_prepare_render(struct impact_context *imp)
 {

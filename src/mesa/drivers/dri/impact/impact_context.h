@@ -308,6 +308,7 @@ void impact_emit_initial_state(struct impact_context *imp,
 void impact_update_renderbuffers(__DRIcontext *context,
                                  __DRIdrawable *drawable);
 void impact_prepare_render(struct impact_context *imp);
+bool impact_read_visible(struct impact_context *imp, int *x0, int *y0, int *x1, int *y1);
 
 /* impact_state.c */
 void impactInitStateFuncs(struct dd_function_table *functions);

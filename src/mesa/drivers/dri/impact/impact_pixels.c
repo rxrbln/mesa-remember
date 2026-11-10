@@ -113,7 +113,21 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
    static const uint32_t desc[3] = { 0x00c00080, 0x00c00023, 0x00c00010 };
    static const unsigned cpp[3] = { 4, 4, 1 };
    static const uint32_t e31e[1] = { 0x18d };
-   int cx, cw, sel;
+   int cx, cw, sel, vx0, vy0, vx1, vy1;
+
+   /* pixels outside the screen do not exist: skipped, dst keeps its bytes there */
+   if (impact_read_visible(imp, &vx0, &vy0, &vx1, &vy1)) {
+      const int nx = MAX2(x, vx0), ny = MAX2(y, vy0);
+      const int nw = MIN2(x + w, vx1) - nx, nh = MIN2(y + h, vy1) - ny;
+
+      if (nw <= 0 || nh <= 0)
+         return true;
+      dst_offset += (nx - x) * cpp[plane] + (ny - y) * dst_pitch;
+      x = nx;
+      y = ny;
+      w = nw;
+      h = nh;
+   }
 
    impact_validate_state(imp);
    /* libGLcore reads through the ReadBuffer state; a select of its own only
