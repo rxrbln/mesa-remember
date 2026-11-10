@@ -657,9 +657,14 @@ emit_aa_piece(struct impact_cmdbuf *cb, struct impact_vsrc *s, const struct aa_s
 /*
  * A run from window parameter t0 to t1.  A major-axis column belongs to a
  * line piece by the GE's rule (AA lines: columns floor(x0) .. floor(x1) - 1
- * on the board); at cap0 / cap1 (a pattern transition, a strip join, with
- * coverage every end) the partly covered column goes as a piece of its own
- * from column edge to edge with the covered fraction in alpha.
+ * on the board), so contiguous lines and strip joins take each column once;
+ * at a pattern transition (cap0 / cap1) the partly covered column goes as a
+ * piece of its own from column edge to edge with the covered fraction in
+ * alpha.  Line ends keep the GE's rule: the board's blend truncates each
+ * piece's contribution (line-smooth-coverage's four quarter pieces of 31.875
+ * read 124 for 128), whole-column ownership sums exactly.  A transition in
+ * the column of an uncapped end is left to the rule as well (the next line
+ * of a strip may own that column).
  */
 static GLuint
 emit_aa_run(struct impact_cmdbuf *cb, struct impact_vsrc *s, const struct aa_seg *g,
@@ -671,8 +676,11 @@ emit_aa_run(struct impact_cmdbuf *cb, struct impact_vsrc *s, const struct aa_seg
    GLfloat a = x0, b = x1;
    GLuint n = 0;
 
-   if (c0 == c1 && (cap0 || cap1))
-      return emit_aa_piece(cb, s, g, sgn, c0, c0 + 1.0f, x1 - x0);
+   if (c0 == c1) {
+      if (cap0 && cap1)
+         return emit_aa_piece(cb, s, g, sgn, c0, c0 + 1.0f, x1 - x0);
+      cap0 = cap1 = false;
+   }
    if (cap0) {
       n += emit_aa_piece(cb, s, g, sgn, c0, c0 + 1.0f, c0 + 1.0f - x0);
       a = c0 + 1.0f;
@@ -685,12 +693,11 @@ emit_aa_run(struct impact_cmdbuf *cb, struct impact_vsrc *s, const struct aa_seg
 }
 
 /* One line from vertex a to b, stippled in on runs of the pattern (the
- * distance goes on in imp->line_stip_dist); join0 / join1: its start / end
- * joins another line of the strip.  Returns the vertices sent.
+ * distance goes on in imp->line_stip_dist).  Returns the vertices sent.
  */
 static GLuint
 emit_aa_line(struct impact_context *imp, struct vertex_buffer *VB,
-             struct impact_vsrc *s, GLuint a, GLuint b, bool join0, bool join1)
+             struct impact_vsrc *s, GLuint a, GLuint b)
 {
    struct gl_context *ctx = &imp->glCtx;
    struct impact_cmdbuf *cb = &imp->cmd;
@@ -772,15 +779,13 @@ emit_aa_line(struct impact_context *imp, struct vertex_buffer *VB,
             run0 = d;
          on = true;
       } else if (on) {
-         sent += emit_aa_run(cb, s, &g, (run0 - d0) / len, (d - d0) / len,
-                             cover || run0 > d0 || join0, true);
+         sent += emit_aa_run(cb, s, &g, (run0 - d0) / len, (d - d0) / len, run0 > d0, true);
          on = false;
       }
       d = next;
    }
    if (on)
-      sent += emit_aa_run(cb, s, &g, (run0 - d0) / len, 1.0f,
-                          cover || run0 > d0 || join0, cover || join1);
+      sent += emit_aa_run(cb, s, &g, (run0 - d0) / len, 1.0f, run0 > d0, false);
    if (stipple)
       imp->line_stip_dist = fmodf(end, 16.0f * factor);
    return sent;
@@ -826,9 +831,7 @@ emit_aa_prim(struct impact_context *imp, struct vertex_buffer *VB,
 
       if (!strip)
          imp->line_stip_dist = 0.0f;
-      n += emit_aa_line(imp, VB, s, vidx(VB, j - 1), vidx(VB, j),
-                        strip && (j > start + 1 || !prim->begin),
-                        strip && (j + 1 < start + count || close || !prim->end));
+      n += emit_aa_line(imp, VB, s, vidx(VB, j - 1), vidx(VB, j));
       if (cb->used > IMPACT_FLUSH_WORDS) {
          if (n)
             impact_op0(cb, prim_end[GL_LINES]);
@@ -841,8 +844,7 @@ emit_aa_prim(struct impact_context *imp, struct vertex_buffer *VB,
       }
    }
    if (close)
-      n += emit_aa_line(imp, VB, s, vidx(VB, start + count - 1), vidx(VB, prim->start),
-                        true, false);
+      n += emit_aa_line(imp, VB, s, vidx(VB, start + count - 1), vidx(VB, prim->start));
    if (n)
       impact_op0(cb, prim_end[GL_LINES]);
    else
