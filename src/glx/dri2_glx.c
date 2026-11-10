@@ -90,6 +90,9 @@ struct dri2_drawable
 
    uint64_t previous_time;
    unsigned frames;
+
+   /* further GLX drawables of the same X drawable (dri2Hash holds the first) */
+   struct dri2_drawable *next_same;
 };
 
 static const struct glx_context_vtable dri2_context_vtable;
@@ -295,7 +298,20 @@ dri2DestroyDrawable(__GLXDRIdrawable *base)
    struct glx_display *dpyPriv = psc->base.display;
    struct dri2_display *pdp = (struct dri2_display *)dpyPriv->dri2Display;
 
-   __glxHashDelete(pdp->dri2Hash, pdraw->base.xDrawable);
+   struct dri2_drawable *head;
+
+   if (__glxHashLookup(pdp->dri2Hash, pdraw->base.xDrawable, (void *) &head) == 0) {
+      if (head == pdraw) {
+         __glxHashDelete(pdp->dri2Hash, pdraw->base.xDrawable);
+         if (pdraw->next_same)
+            __glxHashInsert(pdp->dri2Hash, pdraw->base.xDrawable, pdraw->next_same);
+      } else {
+         while (head->next_same && head->next_same != pdraw)
+            head = head->next_same;
+         if (head->next_same == pdraw)
+            head->next_same = pdraw->next_same;
+      }
+   }
    (*psc->core->destroyDrawable) (pdraw->driDrawable);
 
    /* If it's a GLX 1.3 drawables, we can destroy the DRI2 drawable
@@ -367,7 +383,12 @@ dri2CreateDrawable(struct glx_screen *base, XID xDrawable,
       return NULL;
    }
 
-   if (__glxHashInsert(pdp->dri2Hash, xDrawable, pdraw)) {
+   /* GLXPixmaps / GLXWindows sharing one X drawable share its DRI2 drawable */
+   struct dri2_drawable *head;
+   if (__glxHashLookup(pdp->dri2Hash, xDrawable, (void *) &head) == 0) {
+      pdraw->next_same = head->next_same;
+      head->next_same = pdraw;
+   } else if (__glxHashInsert(pdp->dri2Hash, xDrawable, pdraw)) {
       (*psc->core->destroyDrawable) (pdraw->driDrawable);
       DRI2DestroyDrawable(psc->base.dpy, xDrawable);
       free(pdraw);
@@ -968,7 +989,8 @@ dri2InvalidateBuffers(Display *dpy, XID drawable)
    psc = (struct dri2_screen *) pdraw->psc;
 
    if (psc->f && psc->f->base.version >= 3 && psc->f->invalidate)
-       psc->f->invalidate(pdp->driDrawable);
+      for (; pdp; pdp = pdp->next_same)
+         psc->f->invalidate(pdp->driDrawable);
 }
 
 static void
