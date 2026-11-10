@@ -1368,6 +1368,8 @@ static GLboolean ody_tcl_run(struct gl_context *ctx, struct tnl_pipeline_stage *
 	GLuint i;
 
 	(void)stage;
+	if (octx->stats_on)
+		ody_stats_draw(octx);
 	if (!octx->hw_tcl || octx->fallback)
 		return GL_TRUE;
 	if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode == GL_FRONT_AND_BACK)
@@ -1548,4 +1550,53 @@ void ody_fallback(struct ody_context *octx, GLuint bit, bool on)
 		_tnl_invalidate_vertices(ctx, ~0);
 		octx->vtx_attrs = ~0u;
 	}
+}
+
+/* ODYSSEY_STATS=1: pipeline runs on the GE, swrast and per refusing GE check */
+void ody_stats_draw(struct ody_context *octx)
+{
+	unsigned i;
+
+	if (octx->fallback) {
+		octx->stats_swrast++;
+		return;
+	}
+	if (octx->hw_tcl) {
+		octx->stats_ge++;
+		return;
+	}
+	for (i = 0; i < octx->nstats; i++)
+		if (octx->ge_stats[i].line == octx->sw_why)
+			break;
+	if (i == octx->nstats) {
+		if (octx->nstats == octx->stats_cap) {
+			unsigned cap = octx->stats_cap ? 2 * octx->stats_cap : 16;
+			struct ody_stat_line *p = realloc(octx->ge_stats, cap * sizeof(*p));
+
+			if (!p)
+				return;
+			octx->ge_stats = p;
+			octx->stats_cap = cap;
+		}
+		octx->ge_stats[octx->nstats++] = (struct ody_stat_line){ octx->sw_why, 0 };
+	}
+	octx->ge_stats[i].draws++;
+}
+
+void ody_stats_print(struct ody_context *octx, bool final)
+{
+	unsigned i;
+
+	if (!octx->stats_on)
+		return;
+	fprintf(stderr, "odyssey stats: GE %llu, swrast %llu\n",
+		(unsigned long long)octx->stats_ge, (unsigned long long)octx->stats_swrast);
+	for (i = 0; i < octx->nstats; i++)
+		fprintf(stderr, "odyssey stats: software transform %llu (odyssey_ge.c:%d)\n",
+			(unsigned long long)octx->ge_stats[i].draws, octx->ge_stats[i].line);
+	if (!final)
+		return;
+	free(octx->ge_stats);
+	octx->ge_stats = NULL;
+	octx->nstats = octx->stats_cap = 0;
 }

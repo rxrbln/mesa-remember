@@ -469,6 +469,7 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 		ody_fallback(octx, ODY_FALLBACK_DISABLE, true);
 	}
 	octx->no_tcl = driQueryOptionb(&octx->optionCache, "odyssey_no_tcl");
+	octx->stats_on = getenv("ODYSSEY_STATS") && atoi(getenv("ODYSSEY_STATS"));
 	octx->tex_downscale = driQueryOptionb(&octx->optionCache, "odyssey_tex_downscale");
 	octx->tex_reduce = driQueryOptionb(&octx->optionCache, "odyssey_tex_reduce");
 	octx->trace_marks = env_var_as_boolean("ODYSSEY_TRACE_MARKS", false);
@@ -510,6 +511,7 @@ void ody_destroy_context(__DRIcontext *dri)
 
 	if (!octx)
 		return;
+	ody_stats_print(octx, true);
 	ctx = &octx->ctx;
 	/* texture objects go through the current context's DeleteTexture */
 	if (cur != ctx)

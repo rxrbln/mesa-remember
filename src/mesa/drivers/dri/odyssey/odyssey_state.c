@@ -965,8 +965,10 @@ void ody_validate(struct gl_context *ctx)
 	/* texture uploads first: each level keeps the shadow consistent */
 	ody_fallback(octx, ODY_FALLBACK_TEXTURE, !ody_tex_validate(ctx, n));
 	/* the GE program of the transform/lighting state, if traced (3D 10a) */
+	ody_ge_why = 0;
 	octx->hw_tcl = !octx->no_tcl && ody_tcl_capable(ctx) &&
 		       ody_ge_compute(ctx, n->textured, &n->ge);
+	octx->sw_why = octx->no_tcl ? -1 : ody_ge_why;
 	if (!octx->hw_tcl)
 		ody_ge_basic(n->textured, &n->ge);
 	ody_ge_materials(ctx, &n->mat);
