@@ -208,6 +208,18 @@ MakeContextCurrent(Display * dpy, GLXDrawable draw,
       }
    }
 
+   /* GLX spec 3.3: If ctx is current to some other thread, then
+    * glXMakeContextCurrent will generate a BadAccess error
+    */
+   if (gc && gc->currentDpy) {
+      __glXSetCurrentContextNull();
+      if (oldGC->thread_refcount == 0 && oldGC != &dummyContext && oldGC->xid == None)
+         oldGC->vtable->destroy(oldGC);
+      __glXUnlock();
+      __glXSendError(dpy, BadAccess, None, opcode, True);
+      return False;
+   }
+
    if (gc) {
       /* Attempt to bind the context.  We do this before mucking with
        * gc and __glXSetCurrentContext to properly handle our state in
