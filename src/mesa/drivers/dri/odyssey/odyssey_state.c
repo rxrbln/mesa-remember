@@ -904,8 +904,18 @@ static void ody_emit_tex(struct ody_context *octx, const struct ody_hw *o, const
 	 * all entries as libGLcore (1.2): with only the changed ones a texture
 	 * switch samples texels of the texture before (two-pass lightmap scene)
 	 */
-	for (i = 0; i < levels; i++)
-		ody_out_pkt(octx, ODY_R_TEXLEVEL(i), n->texlevel[i], 3);
+	ody_cmd_space(octx, 4 * levels);
+	{
+		uint32_t *w = octx->cmd + octx->cmd_count;
+
+		for (i = 0; i < levels; i++, w += 4) {
+			w[0] = ODY_R_TEXLEVEL(i);
+			w[1] = n->texlevel[i][0];
+			w[2] = n->texlevel[i][1];
+			w[3] = n->texlevel[i][2];
+		}
+		octx->cmd_count += 4 * levels;
+	}
 	ody_cmd_space(octx, 3);
 	ody_out(octx, ODY_R_06);
 	ody_out(octx, 0);
