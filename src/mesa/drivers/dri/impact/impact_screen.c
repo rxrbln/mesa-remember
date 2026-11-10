@@ -83,7 +83,7 @@ static const struct debug_control debug_control[] = {
    { "tnldraw", IMPACT_DEBUG_TNL_DRAW },
    { "metabitmap", IMPACT_DEBUG_META_BITMAP },
    { "substaging", IMPACT_DEBUG_SUB_STAGING },
-   { "imaging", IMPACT_DEBUG_IMAGING },
+   { "noimaging", IMPACT_DEBUG_NO_IMAGING },
    { NULL,   0 }
 };
 

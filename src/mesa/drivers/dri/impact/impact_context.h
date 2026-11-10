@@ -307,8 +307,8 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_META_BITMAP	0x800000
 /* texture loads copy into staging objects (no image rows for sub-loads, no upload stream) */
 #define IMPACT_DEBUG_SUB_STAGING	0x1000000
-/* imaging subset (impact_imaging.c), opt-in until board-verified */
-#define IMPACT_DEBUG_IMAGING	0x2000000
+/* no imaging subset (impact_imaging.c) */
+#define IMPACT_DEBUG_NO_IMAGING	0x2000000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 

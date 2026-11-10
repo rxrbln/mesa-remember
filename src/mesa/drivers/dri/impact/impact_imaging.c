@@ -7,7 +7,7 @@
  * \file impact_imaging.c
  * The imaging subset libGLcore exposes on IMPACT (3D command reference
  * §5.12): SGI_color_table, SGI_color_matrix, EXT_convolution and
- * EXT_histogram, opt-in by IMPACT_DEBUG=imaging.  Mesa 21.3 has only error
+ * EXT_histogram, IMPACT_DEBUG=noimaging turns it off.  Mesa 21.3 has only error
  * stubs for these: the driver installs its own exec dispatch entries and
  * keeps the state.  DrawPixels / CopyPixels of RGBA ub without zoom take the
  * three colour tables, the colour matrix and its scale/bias on the board's
@@ -2863,7 +2863,7 @@ impact_imaging_init(struct impact_context *imp)
    struct impact_imaging *img;
    unsigned i;
 
-   if (!(IMPACT_DEBUG & IMPACT_DEBUG_IMAGING))
+   if (IMPACT_DEBUG & IMPACT_DEBUG_NO_IMAGING)
       return;
    img = calloc(1, sizeof(*img));
    if (!img)
