@@ -86,6 +86,7 @@ static const struct debug_control debug_control[] = {
    { "noimaging", IMPACT_DEBUG_NO_IMAGING },
    { "texext", IMPACT_DEBUG_TEXEXT },
    { "nolists", IMPACT_DEBUG_NO_LISTS },
+   { "imagingboard", IMPACT_DEBUG_IMAGING_BOARD },
    { NULL,   0 }
 };
 
