@@ -750,12 +750,23 @@ static bool ody_ge_light_program(struct gl_context *ctx, bool textured, struct o
 	/* libGLcore drops the spot of directional lights; GL applies it (software transform) */
 	if (L.dirspot)
 		return ody_refuse(__LINE__);
+	/*
+	 * no light enabled (lights0* captures): the one directional light lists
+	 * with black light colours, whatever NORMALIZE, local viewer, separate specular
+	 */
+	if (!*n) {
+		if (two)
+			return textured ? ody_ge_set(ge, l2s, 5, 0x6a3, 0x6bd, 0x6d8, 0) :
+					  ody_ge_set(ge, l2s, 5, 0x675, 0x688, 0x69a, 0);
+		return textured ? ody_ge_set(ge, l437, 4, 0x58d, 0x5a2, 0x5b6, 0) :
+				  ody_ge_set(ge, l41e, 4, 0x568, 0x575, 0x582, 0);
+	}
 
 	if (sep) {
 		const GLfloat *sp = ctx->Light.Material.Attrib[MAT_ATTRIB_FRONT_SPECULAR];
 
 		/* textured: always 300 39c 441, spots not in the list, 2de kept (GE reference 4) */
-		if (lv || two || nrm || !*n || !(sp[0] || sp[1] || sp[2]))
+		if (lv || two || nrm || !(sp[0] || sp[1] || sp[2]))
 			return ody_refuse(__LINE__);
 		if (*n == 1 && L.ndir == 1)
 			return ody_ge_set(ge, lsep, 5, 0x738, 0x462, 0x462, ODY_GE_OV_SEPSPEC_TEX);
@@ -794,8 +805,6 @@ static bool ody_ge_light_program(struct gl_context *ctx, bool textured, struct o
 		return *n == 1 ? ody_ge_set(ge, l4ac, 4, 0x6e3, 0x705, 0x726, ODY_GE_OV_POS1) :
 				 ody_ge_set(ge, l2pos, 3, 0x738, 0x75f, 0x785, ODY_GE_OV_POS2);
 	}
-	if (!*n)
-		return ody_refuse(__LINE__);
 	return ody_ge_general(ge, L.k, L.att, *n, lv, two, nrm, false);
 }
 
