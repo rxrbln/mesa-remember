@@ -183,6 +183,7 @@ struct impact_context {
    bool ld_valid, r181_valid;
    const void *tex_chain_fmt, *tex_chain_cls;	/* host format, class of the last load's chain */
    GLbitfield fallback;		/* IMPACT_FALLBACK_* of the last draw */
+   unsigned face_pass;		/* IMPACT_FACES_* pass of a polygon offset split, 0 none */
    /* a GE primitive left open across a Mesa vertex buffer split (as
     * libGLcore streams one Begin/End), its mode or -1, the split part's
     * vertex count, the vertices since Begin and the Begin word's position
@@ -311,6 +312,8 @@ void impact_validate_state(struct impact_context *imp);
 void impact_set_tcl_mode(struct impact_context *imp,
                          enum impact_tcl_mode mode);
 bool impact_hw_tcl_possible(struct gl_context *ctx);
+enum { IMPACT_FACES_FILL = 1, IMPACT_FACES_OTHER };
+bool impact_offset_face_split(const struct gl_context *ctx);
 bool impact_check_fallback(struct impact_context *imp);
 void impact_emit_passthrough_fragment(struct impact_context *imp,
                                       unsigned plane);

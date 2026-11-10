@@ -436,8 +436,45 @@ emit_texgen(struct impact_context *imp)
    imp->dirty |= IMPACT_ST_MATRIX;
 }
 
+/* the mode of the face that is not FILL, GL_FILL when both are */
+static GLenum
+other_mode(const struct gl_context *ctx)
+{
+   return ctx->Polygon.FrontMode != GL_FILL ? ctx->Polygon.FrontMode : ctx->Polygon.BackMode;
+}
+
+/*
+ * The GE gives LINE and POINT mode polygons the FILL offset too [T: board
+ * gl-offset-mode-probe, a LINE polygon under the FILL enable alone moved by
+ * its units]: with one face FILL, the other LINE / POINT without its own
+ * enable and no culling, the draw goes in two passes (the FILL faces with the
+ * offset, then the others with the FILL bit off, each pass culling the other
+ * kind)
+ */
+bool
+impact_offset_face_split(const struct gl_context *ctx)
+{
+   const GLenum m = other_mode(ctx);
+
+   return ctx->Polygon.OffsetFill && !ctx->Polygon.CullFlag &&
+          ctx->Polygon.FrontMode != ctx->Polygon.BackMode &&
+          (ctx->Polygon.FrontMode == GL_FILL || ctx->Polygon.BackMode == GL_FILL) &&
+          !(m == GL_LINE ? ctx->Polygon.OffsetLine : ctx->Polygon.OffsetPoint);
+}
+
+/* a face drawn in FILL mode (not culled) */
+static bool
+fills(const struct gl_context *ctx)
+{
+   const GLenum c = ctx->Polygon.CullFlag ? ctx->Polygon.CullFaceMode : GL_NONE;
+
+   return (ctx->Polygon.FrontMode == GL_FILL && c != GL_FRONT && c != GL_FRONT_AND_BACK) ||
+          (ctx->Polygon.BackMode == GL_FILL && c != GL_BACK && c != GL_FRONT_AND_BACK);
+}
+
 /* PolygonMode 0xa808, cull, front face, offset 0xe70c f u 1.1: the third
- * float is the constant 0x3f8ccccd for every factor/units pair [T: po-*]
+ * float is the constant 0x3f8ccccd for every factor/units pair [T: po-*];
+ * the enable mask without FILL where no face fills (impact_offset_face_split)
  */
 static void
 emit_polygon(struct impact_context *imp)
@@ -448,6 +485,9 @@ emit_polygon(struct impact_context *imp)
       impact_fui(ctx->Polygon.OffsetFactor),
       impact_fui(ctx->Polygon.OffsetUnits), 0x3f8ccccd
    };
+   const GLenum fill = ctx->Polygon.FrontMode == GL_FILL ? GL_FRONT : GL_BACK;
+   GLenum cull = ctx->Polygon.CullFaceMode;
+   bool cull_on = ctx->Polygon.CullFlag, ofill = ctx->Polygon.OffsetFill;
 
    if (ctx->Polygon.FrontMode == ctx->Polygon.BackMode) {
       const uint32_t m[2] = { GL_FRONT_AND_BACK, ctx->Polygon.FrontMode };
@@ -458,12 +498,19 @@ emit_polygon(struct impact_context *imp)
       impact_opv(cb, IMP_OP_POLYGON_MODE, 2, f);
       impact_opv(cb, IMP_OP_POLYGON_MODE, 2, b);
    }
-   impact_op1(cb, IMP_OP_CULL_FACE, ctx->Polygon.CullFaceMode);
+   if (imp->face_pass) {
+      cull_on = true;
+      cull = imp->face_pass == IMPACT_FACES_FILL ? (fill == GL_FRONT ? GL_BACK : GL_FRONT) : fill;
+      ofill = imp->face_pass == IMPACT_FACES_FILL;
+   } else if (!fills(ctx)) {
+      ofill = false;
+   }
+   impact_op1(cb, IMP_OP_CULL_FACE, cull);
    impact_op1(cb, IMP_OP_FRONT_FACE, ctx->Polygon.FrontFace);
-   impact_op0(cb, ctx->Polygon.CullFlag ? IMP_OP_CULL_ON : IMP_OP_CULL_OFF);
+   impact_op0(cb, cull_on ? IMP_OP_CULL_ON : IMP_OP_CULL_OFF);
    impact_opv(cb, IMP_OP_POLY_OFFSET, 3, offset);
    /* enable mask 0xe804: bit 0 FILL, 1 LINE, 2 POINT [T: po-*] */
-   impact_op1(cb, IMP_OP_POLY_OFFSET_ENABLE, ctx->Polygon.OffsetFill |
+   impact_op1(cb, IMP_OP_POLY_OFFSET_ENABLE, ofill |
               ctx->Polygon.OffsetLine << 1 | ctx->Polygon.OffsetPoint << 2);
 }
 

@@ -85,6 +85,7 @@ struct impact_vsrc {
    enum impact_replace replace;
    bool eye;		/* positions multiplied by the modelview here */
    bool aa_stipple;	/* AA stippled lines as segments (eye path) */
+   bool polys_only;	/* the second pass of a polygon offset split */
    const GLfloat *mv;
    GLfloat nscale;	/* RESCALE_NORMAL factor applied before the GE */
    unsigned tex_size;	/* texcoord components the texture target uses */
@@ -650,7 +651,7 @@ emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
       GLenum mode = prim->mode;
       bool close = false, cont;
 
-      if (!count || mode > GL_POLYGON)
+      if (!count || mode > GL_POLYGON || (s->polys_only && mode < GL_TRIANGLES))
          continue;
       if (s->aa_stipple && is_line_mode(mode)) {
          impact_prim_close(imp);
@@ -684,7 +685,7 @@ emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
             start += skip;
             count -= skip;
          } else {
-            if (prim->end) {
+            if (prim->end || imp->face_pass) {
                count = trim_count(mode, count);
                if (!count)
                   continue;
@@ -873,6 +874,45 @@ replay_words(struct impact_context *imp)
    return true;
 }
 
+static bool
+vb_has_polys(const struct vertex_buffer *VB)
+{
+   GLuint i;
+
+   for (i = 0; i < VB->PrimitiveCount; i++)
+      if (VB->Primitive[i].count && VB->Primitive[i].mode >= GL_TRIANGLES &&
+          VB->Primitive[i].mode <= GL_POLYGON)
+         return true;
+   return false;
+}
+
+/* a polygon offset split (impact_offset_face_split): the FILL faces, then the
+ * others; each pass ends its primitives, a split part starts anew with tnl's
+ * copied vertices
+ */
+static void
+emit_draw(struct impact_context *imp, struct vertex_buffer *VB, struct impact_vsrc *s)
+{
+   unsigned pass;
+
+   if (!impact_offset_face_split(&imp->glCtx) || !vb_has_polys(VB)) {
+      emit_prims(imp, VB, s);
+      return;
+   }
+   impact_prim_close(imp);
+   for (pass = IMPACT_FACES_FILL; pass <= IMPACT_FACES_OTHER; pass++) {
+      imp->face_pass = pass;
+      imp->dirty |= IMPACT_ST_POLYGON;
+      impact_validate_state(imp);
+      s->polys_only = pass == IMPACT_FACES_OTHER;
+      emit_prims(imp, VB, s);
+      impact_prim_close(imp);
+   }
+   imp->face_pass = 0;
+   s->polys_only = false;
+   imp->dirty |= IMPACT_ST_POLYGON;
+}
+
 static GLboolean
 impact_run_hwtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 {
@@ -918,7 +958,7 @@ impact_run_hwtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 
    if (replay_words(imp))
       return GL_FALSE;
-   emit_prims(imp, VB, &s);
+   emit_draw(imp, VB, &s);
    return GL_FALSE;
 }
 
@@ -954,7 +994,7 @@ impact_run_swtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    s.mv = ctx->ModelviewMatrixStack.Top->m;
    s.aa_stipple = aa_stipple_split(ctx);
 
-   emit_prims(imp, VB, &s);
+   emit_draw(imp, VB, &s);
    return GL_FALSE;
 }
 
