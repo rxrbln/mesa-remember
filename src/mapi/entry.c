@@ -66,6 +66,9 @@ entry_current_get(void)
 {
 #ifdef MAPI_MODE_BRIDGE
    return GET_DISPATCH();
+#elif !defined(USE_ELF_TLS)
+   /* single-threaded the global: no thread id read per call (rdhwr traps before MIPS R2) */
+   return u_current_table ? u_current_table : u_current_get_table_internal();
 #else
    return u_current_get_table_internal();
 #endif
