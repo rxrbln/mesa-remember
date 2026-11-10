@@ -1163,11 +1163,11 @@ static void
 upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
              const struct impact_host_fmt *f, int sel, unsigned W,
              unsigned H, unsigned D, unsigned x0, unsigned tw, unsigned dx,
-             unsigned dy, unsigned spitch)
+             unsigned dy, unsigned spitch, unsigned soff)
 {
    const unsigned rowbytes = tw * f->cpp;
    const unsigned row_words = DIV_ROUND_UP(rowbytes, 4);
-   const bool dma_coalesce = tw == W && !(rowbytes % 8);
+   const bool dma_coalesce = tw == W && !(rowbytes % 8) && spitch == rowbytes;
    const bool two_ge = imp->cmd.num_ge > 1;
    const bool rgba = f->cpp == 4;
    /* texels of the first GE when two share the rows, 0 for one GE */
@@ -1245,9 +1245,9 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
    memcpy(imp->tx_dma, dma, sizeof(dma));
    imp->tx_valid = true;
    if (dma_coalesce)
-      impact_emit_dma_rows(imp, sel, 0, H * D, rowbytes);
+      impact_emit_dma_rows(imp, sel, soff, H * D, rowbytes);
    else
-      impact_emit_dma_write(imp, sel, spitch, x0 * f->cpp, H * D, rowbytes);
+      impact_emit_dma_write(imp, sel, spitch, soff + x0 * f->cpp, H * D, rowbytes);
    impact_reglist_b(&imp->cmd, r156, 1);
 }
 
@@ -1317,7 +1317,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
 
    tw = MIN2(W, strip_texels(imp));
    for (x = 0; x < W; x += tw)
-      upload_strip(imp, t->cls, f, sel, W, H, 1, x, tw, 0, 0, pitch);
+      upload_strip(imp, t->cls, f, sel, W, H, 1, x, tw, 0, 0, pitch, 0);
 
    impact_op0(cb, IMP_OP_TEXLOAD_END);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
@@ -1374,7 +1374,7 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    emit_tex_chain(imp, t->cls, f);
    impact_gemem(cb, false, hq->tex_load, e3d, 6, NULL, 0);
    impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
-   upload_strip(imp, t->cls, f, sel, W, H, D, 0, W, 0, 0, tex_pitch(W, f));
+   upload_strip(imp, t->cls, f, sel, W, H, D, 0, W, 0, 0, tex_pitch(W, f), 0);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
 }
 
@@ -2267,8 +2267,8 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
    static const uint32_t e31e[1] = { 0x152 };
    static const uint32_t save_rss[5] = { 0xffffffff, 0x01400000, 0, 0, 3 };
    uint32_t r1a1, r1a2;
-   struct impact_bo *bo;
-   unsigned o, tw, lead, pitch;
+   struct impact_bo *bo, *own;
+   unsigned o, tw, lead, pitch, soff = 0;
    int sel;
 
    if ((IMPACT_DEBUG & IMPACT_DEBUG_NO_SUBLOAD) || imp->screen->chip != IMPACT_CHIP_HQ4 ||
@@ -2285,20 +2285,30 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
        img->_BaseFormat == GL_ALPHA || img->_BaseFormat == GL_INTENSITY)
       return false;
 
-   /* the DMA reads the client's rows as libGLcore: rows of the unpack
-    * alignment (subtex2/subtex3 alignment 1: L 61, RGB 177 [T]; others I)
-    */
-   pitch = ALIGN(w * f->cpp, MAX2(ctx->Unpack.Alignment, 1));
-   bo = impact_staging_get(imp, (uint64_t) pitch * h);
-   if (!bo)
-      return false;
-   if (!copy_rect(ctx, img, 0, x, y, w, h, f, pitch, bo->map)) {
-      impact_staging_put(imp, bo);
-      return false;
+   own = impact_teximage(img)->bo;
+   if (own && !(IMPACT_DEBUG & IMPACT_DEBUG_SUB_STAGING) && host_fmt(img->TexFormat) == f &&
+       !(f == &host_rgba && img->_BaseFormat == GL_ALPHA && img->TexFormat != MESA_FORMAT_A_UNORM8)) {
+      /* the image's own rows: no copy, the rectangle at its offset and row pitch */
+      bo = own;
+      pitch = impact_teximage(img)->sw.RowStride;
+      soff = y * pitch + x * f->cpp;
+   } else {
+      /* the DMA reads the client's rows as libGLcore: rows of the unpack
+       * alignment (subtex2/subtex3 alignment 1: L 61, RGB 177 [T]; others I)
+       */
+      pitch = ALIGN(w * f->cpp, MAX2(ctx->Unpack.Alignment, 1));
+      bo = impact_staging_get(imp, (uint64_t) pitch * h);
+      if (!bo)
+         return false;
+      if (!copy_rect(ctx, img, 0, x, y, w, h, f, pitch, bo->map)) {
+         impact_staging_put(imp, bo);
+         return false;
+      }
    }
    sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_READ);
    if (sel < 0) {
-      impact_staging_put(imp, bo);
+      if (bo != own)
+         impact_staging_put(imp, bo);
       return false;
    }
 
@@ -2338,13 +2348,14 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
       if (o && o == lead)
          impact_pp_stages_reset(cb);
       tw = sub_strip(imp, x + o, w - o);
-      upload_strip(imp, t->cls, f, sel, w, h, 1, o, tw, x, y, pitch);
+      upload_strip(imp, t->cls, f, sel, w, h, 1, o, tw, x, y, pitch, soff);
    }
    impact_op0(cb, IMP_OP_TEXLOAD_END);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
    impact_reg1(cb, 0x181, imp->r181, hq->tag_181);
    tex_load_sel(imp, t);
-   impact_staging_put(imp, bo);
+   if (bo != own)
+      impact_staging_put(imp, bo);
    return true;
 }
 

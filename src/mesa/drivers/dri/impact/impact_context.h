@@ -299,6 +299,8 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_TNL_DRAW	0x400000
 /* glBitmap by meta instead of the GE's bitmap command */
 #define IMPACT_DEBUG_META_BITMAP	0x800000
+/* TexSubImage loads copy into a staging object instead of DMAing the image's rows */
+#define IMPACT_DEBUG_SUB_STAGING	0x1000000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 

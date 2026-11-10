@@ -82,6 +82,7 @@ static const struct debug_control debug_control[] = {
    { "hwaastipple", IMPACT_DEBUG_HW_AA_STIPPLE },
    { "tnldraw", IMPACT_DEBUG_TNL_DRAW },
    { "metabitmap", IMPACT_DEBUG_META_BITMAP },
+   { "substaging", IMPACT_DEBUG_SUB_STAGING },
    { NULL,   0 }
 };
 
