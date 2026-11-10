@@ -33,11 +33,15 @@
 #define K_FAR1		8589901823.0
 #define K_COMB		0.99999999
 /*
- * ctx+0xe5c: 239.99609375 at 480 rows (T).  With it a y-major line upwards
- * from a pixel centre leaves out its first pixel and draws its last (a
- * GL-allowed variant of the diamond exit rule, piglit linestipple)
+ * The board samples 1/256 px right of and below the pixel centre (edge
+ * sweeps, gl-sample-probe); libGLcore's ctx+0xe5c (239.99609375 at 480
+ * rows, T) adds another 1/256 below, which drops the first pixel of upward
+ * lines.  The vertices go 1/256 - 1/4096 down instead, about 1/4096 below
+ * stays: GL's line ends and triangle-rasterization's top-left cases.  x
+ * keeps the board's 1/256: GE clip edges land up to ~0.002 px off
+ * (user-clip-all-planes)
  */
-#define VIEWPORT_EPS	(1.0f / 256.0f)
+#define ODY_BIAS_Y	(1.0f / 256.0f - 1.0f / 4096.0f)
 
 /* __glOdysseyUpdateTransform, branch without the ctx+0x19dc4 option */
 static void ody_update_nf(struct ody_xform *xf, const GLfloat *P)
@@ -157,7 +161,7 @@ void ody_xform_update(struct gl_context *ctx, struct ody_xform *xf)
 	xf->ox = vp->X + xf->sx;
 	hh = vp->Height * half;
 	xf->sy = -hh;
-	xf->oy = (height - VIEWPORT_EPS) - (vp->Y + hh);
+	xf->oy = (height + ODY_BIAS_Y) - (vp->Y + hh);
 	xf->zs = (float)((df - dn) * (double)dmax);
 	xf->zc = (float)((df + dn) * (double)dmax);
 	ody_update_nf(xf, ctx->ProjectionMatrixStack.Top->m);
