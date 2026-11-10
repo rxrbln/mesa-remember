@@ -195,6 +195,7 @@ struct impact_context {
    GLuint prim_part, prim_total, prim_begin_pos;
    /* stipple distance of an AA stippled line strip across vertex buffer parts */
    GLfloat line_stip_dist;
+   bool aa_line_coverage;	/* driconf aa_line_coverage */
 
    /* ERAM block of the pixel-map LUT (ERAM_ALLOC index) and its tables */
    bool lut_valid;

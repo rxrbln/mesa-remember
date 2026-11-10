@@ -318,6 +318,14 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
    imp->cmd.hw_ctx = imp->hw_ctx;
    imp->cmd.pp_off = IMPACT_DEBUG & IMPACT_DEBUG_NO_PP_CACHE;
    imp->prim_mode = -1;
+   {
+      driOptionCache opts;
+
+      driParseConfigFiles(&opts, &screen->optionCache, sPriv->myNum, "impact",
+                          NULL, NULL, NULL, 0, NULL, 0);
+      imp->aa_line_coverage = driQueryOptionb(&opts, "aa_line_coverage");
+      driDestroyOptionCache(&opts);
+   }
 
    _mesa_init_driver_functions(&functions);
    _tnl_init_driver_draw_function(&functions);

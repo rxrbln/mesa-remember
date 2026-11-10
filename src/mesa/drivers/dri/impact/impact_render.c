@@ -84,7 +84,7 @@ struct impact_vsrc {
    bool use_color, use_spec, use_normal, use_tex;
    enum impact_replace replace;
    bool eye;		/* positions multiplied by the modelview here */
-   bool aa_stipple;	/* AA stippled lines as segments (eye path) */
+   int aa_mode;		/* AA_* of lines (eye path) */
    bool polys_only;	/* the second pass of a polygon offset split */
    const GLfloat *mv;
    GLfloat nscale;	/* RESCALE_NORMAL factor applied before the GE */
@@ -421,18 +421,31 @@ impact_prim_close(struct impact_context *imp)
 }
 
 /*
- * Antialiased stippled lines: libGLcore leaves them to the GE's stipple [T],
- * which misses GL's fractional coverage at the pattern's run ends (piglit
- * line-smooth-stipple).  GL 1.2 §3.4.4 divides the AA rectangle into unit
- * lengths: the on runs go as unstippled AA lines, the GE's AA line ends give
- * the run ends' coverage (contiguous fractional AA segments sum exactly on
- * the board: piglit line-smooth-coverage) [I]
+ * Antialiased lines.  libGLcore sends LINE_SMOOTH (0x6904) and the GE's
+ * stipple as for any line [T]; on the board the GE's AA lines carry no
+ * coverage (gl-aaline-probe 2026-11-10: alpha 0 below width 1.5, 1 above,
+ * the same in every row; ends truncated to whole columns), so thin AA lines
+ * vanish under SRC_ALPHA blends and stipple run ends fall on whole columns.
+ * aa_line_coverage (driconf, default): each line goes as aliased width-1
+ * lines along its rows (x-major) or columns, the box coverage of GL's AA
+ * rectangle (GL 1.2 §3.4.4) per row in alpha, linear between the points
+ * where the rectangle's edges cross a row edge, the end columns by the
+ * covered fraction, the stipple by unit lengths.  Off: the GE's AA lines,
+ * stippled ones split into the pattern's runs.
  */
-static bool
-aa_stipple_split(const struct gl_context *ctx)
+enum { AA_NONE, AA_STIPPLE_RUNS, AA_COVERAGE };
+
+static int
+aa_line_mode(const struct gl_context *ctx)
 {
-   return ctx->Line.SmoothFlag && ctx->Line.StippleFlag &&
-          !(IMPACT_DEBUG & IMPACT_DEBUG_HW_AA_STIPPLE);
+   const struct impact_context *imp = IMPACT_CONTEXT((struct gl_context *) ctx);
+
+   if (!ctx->Line.SmoothFlag)
+      return AA_NONE;
+   if (imp->aa_line_coverage)
+      return AA_COVERAGE;
+   return ctx->Line.StippleFlag && !(IMPACT_DEBUG & IMPACT_DEBUG_HW_AA_STIPPLE) ?
+          AA_STIPPLE_RUNS : AA_NONE;
 }
 
 static bool
@@ -454,9 +467,16 @@ vb_has_lines(const struct vertex_buffer *VB)
 
 struct aa_seg {
    GLuint a, b;			/* vertex indices */
+   GLfloat c0[4], c1[4];	/* their clip coordinates */
    GLfloat sa, sb;		/* visible part as clip-space parameters */
    GLfloat wa, wb;		/* its end points' clip w */
    GLfloat ma, mb;		/* their window major axis coordinates */
+   GLfloat na, nb;		/* and minor axis coordinates */
+   GLfloat h;			/* half the rectangle's extent along the minor axis */
+   unsigned axis;		/* major axis: 0 x, 1 y */
+   bool cover;			/* AA_COVERAGE pieces */
+   GLfloat scale[3], tr[3];	/* viewport */
+   const GLfloat *inv;		/* inverse of the modelview-projection */
    GLfloat col_t;		/* colour parameter of flat shading, < 0 smooth */
 };
 
@@ -480,27 +500,43 @@ aa_clip_param(const struct aa_seg *g, GLfloat t)
 }
 
 /* the point at window parameter t (a column edge may lie past the line's
- * ends), attributes perspective-correct as GL's line attributes, alpha
+ * ends), on the line or with coverage pieces at minor window coordinate
+ * minor; attributes perspective-correct as GL's line attributes, alpha
  * times cov
  */
 static void
 emit_aa_point(struct impact_cmdbuf *cb, struct impact_vsrc *s, const struct aa_seg *g,
-              GLfloat t, GLfloat cov)
+              GLfloat t, GLfloat minor, GLfloat cov)
 {
    const GLfloat u = aa_clip_param(g, t);
    const GLfloat au = aa_clip_param(g, CLAMP(t, 0.0f, 1.0f));
    const GLfloat cu = g->col_t >= 0.0f ? g->col_t : au;
-   const GLfloat *p0 = attr_at(&s->pos, g->a), *p1 = attr_at(&s->pos, g->b);
-   static const GLfloat def[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
    struct impact_vsrc v = *s;
    GLfloat pos[4], col[4], spec[4], tex[4];
    unsigned c;
 
-   for (c = 0; c < 4; c++) {
-      const GLfloat x0 = c < s->pos.size ? p0[c] : def[c];
-      const GLfloat x1 = c < s->pos.size ? p1[c] : def[c];
+   if (g->cover) {
+      GLfloat clip[4], win[2];
 
-      pos[c] = x0 + u * (x1 - x0);
+      for (c = 0; c < 4; c++)
+         clip[c] = g->c0[c] + u * (g->c1[c] - g->c0[c]);
+      win[g->axis] = g->ma + t * (g->mb - g->ma);
+      win[!g->axis] = minor;
+      for (c = 0; c < 2; c++)
+         clip[c] = (win[c] - g->tr[c]) / g->scale[c] * clip[3];
+      for (c = 0; c < 4; c++)
+         pos[c] = g->inv[c] * clip[0] + g->inv[4 + c] * clip[1] +
+                  g->inv[8 + c] * clip[2] + g->inv[12 + c] * clip[3];
+   } else {
+      const GLfloat *p0 = attr_at(&s->pos, g->a), *p1 = attr_at(&s->pos, g->b);
+      static const GLfloat def[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+      for (c = 0; c < 4; c++) {
+         const GLfloat x0 = c < s->pos.size ? p0[c] : def[c];
+         const GLfloat x1 = c < s->pos.size ? p1[c] : def[c];
+
+         pos[c] = x0 + u * (x1 - x0);
+      }
    }
    v.pos.data = pos;
    v.pos.size = 4;
@@ -517,10 +553,87 @@ emit_aa_point(struct impact_cmdbuf *cb, struct impact_vsrc *s, const struct aa_s
       v.tex.data = tex;
    }
    if (s->use_color)
-      emit_color_cov(cb, &v, 0, cov);
+      emit_color_cov(cb, &v, 0, MIN2(cov, 1.0f));
    if (s->use_tex && s->tex.stride)
       emit_tex(cb, &v, 0);
    emit_pos(cb, &v, 0);
+}
+
+/* the box coverage of row r by the rectangle's minor extent around y */
+static GLfloat
+row_cover(GLfloat r, GLfloat y, GLfloat h)
+{
+   return CLAMP(MIN2(r + 1.0f, y + h) - MAX2(r, y - h), 0.0f, 1.0f);
+}
+
+/* the minor rows of window parameters t0..t1 (no rectangle edge crossing a
+ * row edge between): aliased lines through the row centres, alpha cov times
+ * the row's coverage at both ends
+ */
+static GLuint
+emit_cover_rows(struct impact_cmdbuf *cb, struct impact_vsrc *s, const struct aa_seg *g,
+                GLfloat t0, GLfloat t1, GLfloat cov)
+{
+   const GLfloat y0 = g->na + t0 * (g->nb - g->na), y1 = g->na + t1 * (g->nb - g->na);
+   const GLfloat lo = floorf(MIN2(y0, y1) - g->h), hi = floorf(MAX2(y0, y1) + g->h);
+   GLuint n = 0;
+   GLfloat r;
+
+   for (r = lo; r <= hi; r += 1.0f) {
+      const GLfloat k0 = row_cover(r, y0, g->h), k1 = row_cover(r, y1, g->h);
+
+      if (k0 * cov < 1e-6f && k1 * cov < 1e-6f)
+         continue;
+      emit_aa_point(cb, s, g, t0, r + 0.5f, k0 * cov);
+      emit_aa_point(cb, s, g, t1, r + 0.5f, k1 * cov);
+      n += 2;
+   }
+   return n;
+}
+
+/* the rectangle from window parameter t0 to t1 as row pieces, split where
+ * its minor edges (centre +- h) cross a row edge
+ */
+static GLuint
+emit_cover_span(struct impact_cmdbuf *cb, struct impact_vsrc *s, const struct aa_seg *g,
+                GLfloat t0, GLfloat t1, GLfloat cov)
+{
+   const GLfloat dn = g->nb - g->na;
+   GLfloat y = g->na + t0 * dn, t = t0;
+   const GLfloat yend = g->na + t1 * dn;
+   const GLfloat dir = (t1 > t0) == (dn > 0.0f) ? 1.0f : -1.0f;
+   GLuint n = 0;
+
+   if (fabsf(dn) < 1e-6f)
+      return emit_cover_rows(cb, s, g, t0, t1, cov);
+   while ((yend - y) * dir > 1e-5f) {
+      GLfloat e1, e2, ny, nt;
+
+      if (dir > 0.0f) {
+         e1 = floorf(y - g->h + 1e-5f) + 1.0f + g->h;
+         e2 = floorf(y + g->h + 1e-5f) + 1.0f - g->h;
+         ny = MIN3(e1, e2, yend);
+      } else {
+         e1 = ceilf(y - g->h - 1e-5f) - 1.0f + g->h;
+         e2 = ceilf(y + g->h - 1e-5f) - 1.0f - g->h;
+         ny = MAX3(e1, e2, yend);
+      }
+      nt = (ny - g->na) / dn;
+      n += emit_cover_rows(cb, s, g, t, nt, cov);
+      y = ny;
+      t = nt;
+   }
+   return n;
+}
+
+/* window position of x in run direction coordinates: a column edge a
+ * quarter into the next column, the same columns by the centre and the
+ * truncating end rule, whichever rounding the transform adds
+ */
+static GLfloat
+aa_window_major(GLfloat sgn, GLfloat x)
+{
+   return sgn * x + (x == floorf(x) ? 0.25f : 0.0f);
 }
 
 /* a piece from x0 to x1 in run direction coordinates (sgn * major axis) */
@@ -529,23 +642,24 @@ emit_aa_piece(struct impact_cmdbuf *cb, struct impact_vsrc *s, const struct aa_s
               GLfloat sgn, GLfloat x0, GLfloat x1, GLfloat cov)
 {
    const GLfloat dm = g->mb - g->ma;
+   const GLfloat t0 = (aa_window_major(sgn, x0) - g->ma) / dm;
+   const GLfloat t1 = (aa_window_major(sgn, x1) - g->ma) / dm;
 
-   if (cov < 1.0f / 512 || x1 <= x0)
+   if (cov < 1e-6f || x1 <= x0)
       return 0;
-   emit_aa_point(cb, s, g, (sgn * x0 - g->ma) / dm, MIN2(cov, 1.0f));
-   emit_aa_point(cb, s, g, (sgn * x1 - g->ma) / dm, MIN2(cov, 1.0f));
+   if (g->cover)
+      return emit_cover_span(cb, s, g, t0, t1, cov);
+   emit_aa_point(cb, s, g, t0, 0.0f, cov);
+   emit_aa_point(cb, s, g, t1, 0.0f, cov);
    return 2;
 }
 
 /*
- * A run from window parameter t0 to t1.  The GE's AA line ends are not
- * antialiased: a major-axis column belongs to a line when its centre lies
- * on it (piglit line-smooth-stipple on the board: a run ending 0.25 into
- * column 9 left it empty, the next run starting there filled it).  At a
- * pattern transition and at a strip join (cap0 / cap1) the partly covered
- * column goes as a piece of its own from column edge to edge with the
- * covered fraction in alpha, GL's AA coverage; the line's own ends keep
- * the GE's rule.
+ * A run from window parameter t0 to t1.  A major-axis column belongs to a
+ * line piece by the GE's rule (AA lines: columns floor(x0) .. floor(x1) - 1
+ * on the board); at cap0 / cap1 (a pattern transition, a strip join, with
+ * coverage every end) the partly covered column goes as a piece of its own
+ * from column edge to edge with the covered fraction in alpha.
  */
 static GLuint
 emit_aa_run(struct impact_cmdbuf *cb, struct impact_vsrc *s, const struct aa_seg *g,
@@ -570,13 +684,13 @@ emit_aa_run(struct impact_cmdbuf *cb, struct impact_vsrc *s, const struct aa_seg
    return n + emit_aa_piece(cb, s, g, sgn, a, b, 1.0f);
 }
 
-/* One line from vertex a to b in on runs of the pattern; the stipple
- * distance goes on in imp->line_stip_dist; join0 / join1: its start / end
+/* One line from vertex a to b, stippled in on runs of the pattern (the
+ * distance goes on in imp->line_stip_dist); join0 / join1: its start / end
  * joins another line of the strip.  Returns the vertices sent.
  */
 static GLuint
-emit_aa_stipple_line(struct impact_context *imp, struct vertex_buffer *VB,
-                     struct impact_vsrc *s, GLuint a, GLuint b, bool join0, bool join1)
+emit_aa_line(struct impact_context *imp, struct vertex_buffer *VB,
+             struct impact_vsrc *s, GLuint a, GLuint b, bool join0, bool join1)
 {
    struct gl_context *ctx = &imp->glCtx;
    struct impact_cmdbuf *cb = &imp->cmd;
@@ -584,14 +698,23 @@ emit_aa_stipple_line(struct impact_context *imp, struct vertex_buffer *VB,
    const GLfloat *c0 = (const GLfloat *)((const GLubyte *) clip->data + a * clip->stride);
    const GLfloat *c1 = (const GLfloat *)((const GLubyte *) clip->data + b * clip->stride);
    const GLfloat n0 = c0[2] + c0[3], n1 = c1[2] + c1[3];
+   const bool stipple = ctx->Line.StippleFlag;
    const GLuint factor = ctx->Line.StippleFactor;
-   const GLushort pattern = ctx->Line.StipplePattern;
-   struct aa_seg g = { a, b, 0.0f, 1.0f, c0[3], c1[3], 0.0f, 0.0f, -1.0f };
-   GLfloat scale[3], tr[3], ca[4], cb_[4], wa[2], wb[2], dx, dy, len, d, d0, end, run0 = 0.0f;
+   const GLushort pattern = stipple ? ctx->Line.StipplePattern : 0xffff;
+   const bool cover = s->aa_mode == AA_COVERAGE;
+   struct aa_seg g;
+   GLfloat ca[4], cb_[4], wa[2], wb[2], dx, dy, len, d, d0, end, run0 = 0.0f;
    GLuint sent = 0;
    bool on = false;
    unsigned k;
 
+   memset(&g, 0, sizeof(g));
+   g.a = a;
+   g.b = b;
+   memcpy(g.c0, c0, sizeof(g.c0));
+   memcpy(g.c1, c1, sizeof(g.c1));
+   g.sb = 1.0f;
+   g.col_t = -1.0f;
    if (ctx->Light.ShadeModel == GL_FLAT)
       g.col_t = ctx->Light.ProvokingVertex == GL_FIRST_VERTEX_CONVENTION ? 0.0f : 1.0f;
 
@@ -609,32 +732,40 @@ emit_aa_stipple_line(struct impact_context *imp, struct vertex_buffer *VB,
    g.wa = ca[3];
    g.wb = cb_[3];
    if (g.wa <= 0.0f || g.wb <= 0.0f) {
-      /* no window length: the visible part unstippled */
-      emit_aa_point(cb, s, &g, 0.0f, 1.0f);
-      emit_aa_point(cb, s, &g, 1.0f, 1.0f);
+      /* no window length: the visible part as one line */
+      emit_aa_point(cb, s, &g, 0.0f, 0.0f, 1.0f);
+      emit_aa_point(cb, s, &g, 1.0f, 0.0f, 1.0f);
       return 2;
    }
-   _mesa_get_viewport_xform(ctx, 0, scale, tr);
+   _mesa_get_viewport_xform(ctx, 0, g.scale, g.tr);
    for (k = 0; k < 2; k++) {
-      wa[k] = ca[k] / g.wa * scale[k] + tr[k];
-      wb[k] = cb_[k] / g.wb * scale[k] + tr[k];
+      wa[k] = ca[k] / g.wa * g.scale[k] + g.tr[k];
+      wb[k] = cb_[k] / g.wb * g.scale[k] + g.tr[k];
    }
    dx = wb[0] - wa[0];
    dy = wb[1] - wa[1];
    len = sqrtf(dx * dx + dy * dy);
-   k = fabsf(dx) >= fabsf(dy) ? 0 : 1;
-   g.ma = wa[k];
-   g.mb = wb[k];
+   if (len <= 0.0f)
+      return 0;
+   g.axis = fabsf(dx) >= fabsf(dy) ? 0 : 1;
+   g.ma = wa[g.axis];
+   g.mb = wb[g.axis];
+   g.na = wa[!g.axis];
+   g.nb = wb[!g.axis];
+   g.cover = cover && g.scale[0] != 0.0f && g.scale[1] != 0.0f;
+   g.h = CLAMP(ctx->Line.Width, ctx->Const.MinLineWidthAA, ctx->Const.MaxLineWidthAA) *
+         0.5f * len / fabsf(g.mb - g.ma);
+   g.inv = ctx->_ModelProjectMatrix.inv;
 
    /* a distance carried a rounding step below a unit end starts no run */
-   d = imp->line_stip_dist;
+   d = stipple ? imp->line_stip_dist : 0.0f;
    if (fabsf(d - roundf(d)) < 1e-4f)
-      imp->line_stip_dist = d = roundf(d);
+      d = roundf(d);
    d0 = d;
    end = d + len;
    while (d < end) {
-      const GLuint bit = (GLuint) d / factor;
-      const GLfloat next = MIN2((GLfloat)((bit + 1) * factor), end);
+      const GLuint bit = stipple ? (GLuint) d / factor : 0;
+      const GLfloat next = stipple ? MIN2((GLfloat)((bit + 1) * factor), end) : end;
 
       if (pattern >> (bit & 15) & 1) {
          if (!on)
@@ -642,25 +773,28 @@ emit_aa_stipple_line(struct impact_context *imp, struct vertex_buffer *VB,
          on = true;
       } else if (on) {
          sent += emit_aa_run(cb, s, &g, (run0 - d0) / len, (d - d0) / len,
-                             run0 > d0 || join0, true);
+                             cover || run0 > d0 || join0, true);
          on = false;
       }
       d = next;
    }
    if (on)
-      sent += emit_aa_run(cb, s, &g, (run0 - d0) / len, 1.0f, run0 > d0 || join0, join1);
-   imp->line_stip_dist = fmodf(end, 16.0f * factor);
+      sent += emit_aa_run(cb, s, &g, (run0 - d0) / len, 1.0f,
+                          cover || run0 > d0 || join0, cover || join1);
+   if (stipple)
+      imp->line_stip_dist = fmodf(end, 16.0f * factor);
    return sent;
 }
 
-/* A line primitive (part) as independent AA lines, the GE's stipple off
- * around them; strips and loops carry the stipple distance, GL_LINES and
- * glBegin restart it (tnl t_vb_rendertmp.h)
+/* A line primitive (part) as independent lines, the GE's stipple (and with
+ * coverage its AA and width) off around them; strips and loops carry the
+ * stipple distance, GL_LINES and glBegin restart it (tnl t_vb_rendertmp.h)
  */
 static void
-emit_aa_stipple_prim(struct impact_context *imp, struct vertex_buffer *VB,
-                     struct impact_vsrc *s, const struct _mesa_prim *prim)
+emit_aa_prim(struct impact_context *imp, struct vertex_buffer *VB,
+             struct impact_vsrc *s, const struct _mesa_prim *prim)
 {
+   struct gl_context *ctx = &imp->glCtx;
    struct impact_cmdbuf *cb = &imp->cmd;
    GLuint start = prim->start, count = prim->count, j, begin_pos, n = 0;
    const GLenum mode = prim->mode;
@@ -681,6 +815,10 @@ emit_aa_stipple_prim(struct impact_context *imp, struct vertex_buffer *VB,
       imp->line_stip_dist = 0.0f;
 
    impact_op1(cb, IMP_OP_LINE_STIPPLE_ENABLE, 0);
+   if (s->aa_mode == AA_COVERAGE) {
+      impact_op1(cb, IMP_OP_LINE_SMOOTH, 0);
+      impact_op1(cb, IMP_OP_LINE_WIDTH, impact_fui(1.0f));
+   }
    impact_op0(cb, prim_begin[GL_LINES]);
    begin_pos = cb->used - 1;
    for (j = start + 1; j < start + count; j += mode == GL_LINES ? 2 : 1) {
@@ -688,9 +826,9 @@ emit_aa_stipple_prim(struct impact_context *imp, struct vertex_buffer *VB,
 
       if (!strip)
          imp->line_stip_dist = 0.0f;
-      n += emit_aa_stipple_line(imp, VB, s, vidx(VB, j - 1), vidx(VB, j),
-                                strip && (j > start + 1 || !prim->begin),
-                                strip && (j + 1 < start + count || close || !prim->end));
+      n += emit_aa_line(imp, VB, s, vidx(VB, j - 1), vidx(VB, j),
+                        strip && (j > start + 1 || !prim->begin),
+                        strip && (j + 1 < start + count || close || !prim->end));
       if (cb->used > IMPACT_FLUSH_WORDS) {
          if (n)
             impact_op0(cb, prim_end[GL_LINES]);
@@ -703,13 +841,17 @@ emit_aa_stipple_prim(struct impact_context *imp, struct vertex_buffer *VB,
       }
    }
    if (close)
-      n += emit_aa_stipple_line(imp, VB, s, vidx(VB, start + count - 1), vidx(VB, prim->start),
-                                true, false);
+      n += emit_aa_line(imp, VB, s, vidx(VB, start + count - 1), vidx(VB, prim->start),
+                        true, false);
    if (n)
       impact_op0(cb, prim_end[GL_LINES]);
    else
       cb->used = begin_pos;
-   impact_op1(cb, IMP_OP_LINE_STIPPLE_ENABLE, 1);
+   if (s->aa_mode == AA_COVERAGE) {
+      impact_op1(cb, IMP_OP_LINE_WIDTH, impact_fui(ctx->Line.Width));
+      impact_op1(cb, IMP_OP_LINE_SMOOTH, 1);
+   }
+   impact_op1(cb, IMP_OP_LINE_STIPPLE_ENABLE, ctx->Line.StippleFlag);
    /* the GE's current colour is the last piece's now */
    s->last_c = NULL;
    if (s->use_color && !s->color.stride && !s->use_spec)
@@ -739,9 +881,9 @@ emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
 
       if (!count || mode > GL_POLYGON || (s->polys_only && mode < GL_TRIANGLES))
          continue;
-      if (s->aa_stipple && is_line_mode(mode)) {
+      if (s->aa_mode != AA_NONE && is_line_mode(mode)) {
          impact_prim_close(imp);
-         emit_aa_stipple_prim(imp, VB, s, prim);
+         emit_aa_prim(imp, VB, s, prim);
          if (cb->used > IMPACT_FLUSH_WORDS)
             impact_flush_cmds(imp);
          continue;
@@ -1013,8 +1155,8 @@ impact_run_hwtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
       impact_prim_close(imp);
       return GL_TRUE;
    }
-   /* AA stippled lines are split in window space: tnl's clip coordinates */
-   if (!impact_hw_tcl_possible(ctx) || (aa_stipple_split(ctx) && vb_has_lines(VB))) {
+   /* AA lines are drawn from window positions: tnl's clip coordinates */
+   if (!impact_hw_tcl_possible(ctx) || (aa_line_mode(ctx) != AA_NONE && vb_has_lines(VB))) {
       impact_prim_close(imp);
       impact_set_tcl_mode(imp, IMPACT_TCL_SW);
       return GL_TRUE;
@@ -1078,7 +1220,7 @@ impact_run_swtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    s.tex_size = tex_coord_size(ctx);
    s.eye = true;
    s.mv = ctx->ModelviewMatrixStack.Top->m;
-   s.aa_stipple = aa_stipple_split(ctx);
+   s.aa_mode = aa_line_mode(ctx);
 
    emit_draw(imp, VB, &s);
    return GL_FALSE;
