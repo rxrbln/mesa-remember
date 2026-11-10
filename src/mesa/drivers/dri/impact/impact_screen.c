@@ -619,9 +619,19 @@ impactUnbindContext(__DRIcontext *driContextPriv)
 {
    struct impact_context *imp = driContextPriv->driverPrivate;
 
-   /* LoseCurrent flushes; the GE state stays in the context slot [T] */
-   if (imp)
+   /*
+    * libGLcore's LoseCurrent: glFlush 0x3600 and 0x20010 = 0x100000 before
+    * the switch, also after a swap [T irixemu ctx2]; the GE state stays in
+    * the context slot [T]
+    */
+   if (imp) {
+      struct gl_context *ctx = &imp->glCtx;
+
+      FLUSH_VERTICES(ctx, 0, 0);
+      impact_op0(&imp->cmd, IMP_OP_FLUSH);
+      imp->cmd.flags |= IMPACT_SUBMIT_FLUSH;
       impact_flush_cmds(imp);
+   }
    _mesa_make_current(NULL, NULL, NULL);
    return GL_TRUE;
 }
