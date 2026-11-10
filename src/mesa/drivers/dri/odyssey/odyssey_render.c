@@ -710,11 +710,12 @@ static inline const uint32_t *ody_vecu(const GLvector4f *v, GLuint i)
  * the colour/normal cache in locals, constant (stride 0) colour and normal
  * looked at for the first vertex only.
  */
-static void ody_tcl_verts(struct ody_context *octx, const GLuint *elts, GLuint from, GLuint n,
-			  unsigned vsize)
+static inline __attribute__((always_inline)) void
+ody_tcl_verts_t(struct ody_context *octx, const GLuint *elts, GLuint from, GLuint n, unsigned vsize,
+		const bool ub, const bool nrm)
 {
 	const GLvector4f *vp = octx->tcl_pos, *vc = octx->tcl_col, *vt = octx->tcl_tex;
-	const GLvector4f *vn = octx->tcl_nrm;
+	const GLvector4f *vn = nrm ? octx->tcl_nrm : NULL;
 	const GLuint psize = vp->size, csize = vc->size, tsize = vt ? vt->size : 0;
 	const bool col_var = vc->stride != 0, nrm_var = vn && vn->stride != 0;
 	const uint32_t one = 0x3f800000u;
@@ -722,7 +723,7 @@ static void ody_tcl_verts(struct ody_context *octx, const GLuint *elts, GLuint f
 	uint32_t c0 = octx->vtx_col[0], c1 = octx->vtx_col[1], c2 = octx->vtx_col[2];
 	uint32_t c3 = octx->vtx_col[3];
 	uint32_t n0 = octx->vtx_nrm[0], n1 = octx->vtx_nrm[1], n2 = octx->vtx_nrm[2];
-	const GLubyte *cub = octx->tcl_col_ub;
+	const GLubyte *cub = ub ? octx->tcl_col_ub : NULL;
 	const unsigned cub_stride = octx->tcl_col_ub_stride, cub_size = octx->tcl_col_ub_size;
 	uint32_t cub_last = octx->vtx_col_ub;
 	uint32_t *w;
@@ -733,7 +734,7 @@ static void ody_tcl_verts(struct ody_context *octx, const GLuint *elts, GLuint f
 	for (k = from; k < from + n; k++) {
 		const GLuint e = elts ? elts[k] : k;
 
-		if (cub) {
+		if (ub) {
 			/* unsigned byte colours as Color4ub, zero-extended bytes (3D 11, T) */
 			const GLubyte *c = cub + e * cub_stride;
 			const uint32_t a = cub_size > 3 ? c[3] : 0xff;
@@ -838,6 +839,22 @@ static void ody_tcl_verts(struct ody_context *octx, const GLuint *elts, GLuint f
 	octx->vtx_nrm[0] = n0;
 	octx->vtx_nrm[1] = n1;
 	octx->vtx_nrm[2] = n2;
+}
+
+/* ody_tcl_verts_t per byte colours and normals (the branches folded) */
+static void ody_tcl_verts(struct ody_context *octx, const GLuint *elts, GLuint from, GLuint n,
+			  unsigned vsize)
+{
+	if (octx->tcl_col_ub) {
+		if (octx->tcl_nrm)
+			ody_tcl_verts_t(octx, elts, from, n, vsize, true, true);
+		else
+			ody_tcl_verts_t(octx, elts, from, n, vsize, true, false);
+	} else if (octx->tcl_nrm) {
+		ody_tcl_verts_t(octx, elts, from, n, vsize, false, true);
+	} else {
+		ody_tcl_verts_t(octx, elts, from, n, vsize, false, false);
+	}
 }
 
 /*
@@ -1593,16 +1610,19 @@ static bool ody_direct_attr(struct gl_context *ctx, gl_vert_attrib attr, GLuint 
  * memory or mapping.
  */
 static bool ody_direct_elts(struct gl_context *ctx, const struct _mesa_prim *prims, unsigned nr,
-			    const struct _mesa_index_buffer *ib, GLuint *maxv)
+			    const struct _mesa_index_buffer *ib, GLuint *maxv, const GLuint **elts,
+			    struct gl_buffer_object **mapped_bo)
 {
 	struct ody_context *octx = ody_context(ctx);
 	struct gl_buffer_object *bo = ib->obj;
 	const GLubyte *src;
-	bool mapped = false;
+	bool mapped = false, base = false;
 	GLuint end = 0, i, k, m = 0;
 
-	for (i = 0; i < nr; i++)
+	for (i = 0; i < nr; i++) {
 		end = MAX2(end, prims[i].start + prims[i].count);
+		base |= prims[i].basevertex != 0;
+	}
 	if (end > octx->direct_elts_size) {
 		GLuint *e = realloc(octx->direct_elts, end * sizeof(*e));
 
@@ -1620,6 +1640,18 @@ static bool ody_direct_elts(struct gl_context *ctx, const struct _mesa_prim *pri
 	} else {
 		src = ib->ptr;
 	}
+	/* 32-bit indices without base vertex: in place (Quake 3), the buffer mapped until the draw ends */
+	if (ib->index_size_shift == 2 && !base && !((uintptr_t)src & 3)) {
+		const GLuint *u = (const GLuint *)src;
+
+		for (i = 0; i < nr; i++)
+			for (k = prims[i].start; k < prims[i].start + prims[i].count; k++)
+				m = MAX2(m, u[k]);
+		*elts = u;
+		*mapped_bo = mapped ? bo : NULL;
+		*maxv = m;
+		return true;
+	}
 	for (i = 0; i < nr; i++) {
 		const GLint bv = prims[i].basevertex;
 
@@ -1634,6 +1666,8 @@ static bool ody_direct_elts(struct gl_context *ctx, const struct _mesa_prim *pri
 	}
 	if (mapped)
 		ctx->Driver.UnmapBuffer(ctx, bo, MAP_INTERNAL);
+	*elts = octx->direct_elts;
+	*mapped_bo = NULL;
 	*maxv = m;
 	return true;
 }
@@ -1653,9 +1687,10 @@ bool ody_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prims, uns
 	const GLbitfield enabled = ctx->Array._DrawVAOEnabledAttribs;
 	const bool old_mat = octx->vtx_materials, old_lines = octx->vtx_lines;
 	const bool old_alpha = octx->vtx_alpha;
-	struct gl_buffer_object *mapped[4];
+	struct gl_buffer_object *mapped[5];
 	unsigned nmapped = 0, i;
 	GLvector4f vpos, vcol, vtex, vnrm;
+	const GLuint *elts = NULL;
 	GLuint count = 0;
 	bool lines = false, ok;
 
@@ -1681,10 +1716,13 @@ bool ody_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prims, uns
 	if (!_mesa_check_conditional_render(ctx))
 		return true;
 	if (ib) {
+		struct gl_buffer_object *ibo = NULL;
 		GLuint maxv;
 
-		if (!ody_direct_elts(ctx, prims, nr_prims, ib, &maxv))
+		if (!ody_direct_elts(ctx, prims, nr_prims, ib, &maxv, &elts, &ibo))
 			return false;
+		if (ibo)
+			mapped[nmapped++] = ibo;
 		count = maxv + 1;
 	}
 
@@ -1708,7 +1746,7 @@ bool ody_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prims, uns
 		octx->tcl_col = &vcol;
 		octx->tcl_tex = ctx->Texture._EnabledCoordUnits ? &vtex : NULL;
 		octx->tcl_nrm = octx->hw.ge.lit ? &vnrm : NULL;
-		ody_tcl_prims(ctx, prims, nr_prims, ib ? octx->direct_elts : NULL);
+		ody_tcl_prims(ctx, prims, nr_prims, elts);
 		octx->tcl_pos = octx->tcl_col = octx->tcl_tex = octx->tcl_nrm = NULL;
 	}
 	octx->tcl_col_ub = NULL;
