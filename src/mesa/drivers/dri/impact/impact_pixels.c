@@ -132,9 +132,10 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
    impact_validate_state(imp);
    /* libGLcore reads through the ReadBuffer state; a select of its own only
     * for another bank (mapped draw buffers, depth/stencil of the drawing bank)
-    * [T: pgscissor, dsclear]
+    * or while a buffer change is not yet validated [T: pgscissor, dsclear]
     */
-   if (buffer != state_read_buffer(&imp->glCtx)) {
+   if (buffer != state_read_buffer(&imp->glCtx) ||
+       (imp->glCtx.NewState & _NEW_BUFFERS)) {
       emit_read_buffer(cb, hq, buffer);
       impact_state_clobber(imp, IMPACT_ST_BUFFERS);
    }
@@ -1525,9 +1526,28 @@ impactCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
    impact_staging_put(imp, bo);
 }
 
+/* swrast's blit over the mapped buffers; core's glBlitFramebuffer leaves
+ * the GL state unprocessed, so the board's read select would still be the
+ * one before a glReadBuffer (piglit fbo-blit-check-limits read the front)
+ */
+static void
+impactBlitFramebuffer(struct gl_context *ctx, struct gl_framebuffer *readFb,
+                      struct gl_framebuffer *drawFb,
+                      GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
+                      GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
+                      GLbitfield mask, GLenum filter)
+{
+   impact_prepare_render(IMPACT_CONTEXT(ctx));
+   if (ctx->NewState)
+      _mesa_update_state(ctx);
+   _swrast_BlitFramebuffer(ctx, readFb, drawFb, srcX0, srcY0, srcX1, srcY1,
+                           dstX0, dstY0, dstX1, dstY1, mask, filter);
+}
+
 void
 impactInitPixelFuncs(struct dd_function_table *functions)
 {
+   functions->BlitFramebuffer = impactBlitFramebuffer;
    functions->MapRenderbuffer = impactMapRenderbuffer;
    functions->UnmapRenderbuffer = impactUnmapRenderbuffer;
    functions->ReadPixels = impactReadPixels;
