@@ -267,17 +267,15 @@ zext(unsigned n, float z)
    return (unsigned) ceilf(n * fabsf(z));
 }
 
-/* PIO up to 4 KiB of host bytes, depth us/ui/f below 8 KiB, DMA above;
- * zoom_x != +-1 and CopyPixels always DMA, the stencil fast path DMA [T:
- * zd-*, pz-*, rule I; depth 6400 bytes PIO, 8192 DMA: pgdepthw]
+/* PIO below 8 KiB of host bytes, DMA from 8 KiB; zoom_x != +-1 and
+ * CopyPixels always DMA, the stencil fast path DMA [T: zd-*, pz-*; depth
+ * 6400 bytes PIO, 8192 DMA (pgdepthw); RGBA ub 5120 PIO, 14884 DMA
+ * (pgrgba); stencil I]
  */
 static bool
 pix_dma(const struct impact_pix_draw *d)
 {
-   const bool depth = d->type >= IMPACT_PIX_DEPTH_US && d->type <= IMPACT_PIX_DEPTH_F;
-   const uint64_t pio = depth ? 8191 : 4096;
-
-   return d->dma || (uint64_t) d->pitch * d->h > pio ||
+   return d->dma || (uint64_t) d->pitch * d->h >= 8192 ||
           fabsf(d->zx) != 1.0f;
 }
 
@@ -543,10 +541,12 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
       emit_pix_stages_ge(&a, hq, d, wpl, wpl * t->cpw, rows_per, lbytes, tables);
       return;
    }
-   /* GE 1's line ends inside its last word: its pixels, not words x cpw [T: us 123 -> 63] */
+   /* GE 1's line ends inside its last word: the components of its bytes, not
+    * words x cpw [T: depth us 123 -> 63, RGBA ub 123 -> 252 (c24 10, m24 12)]
+    */
    a.record = true;
    emit_pix_stages_ge(&a, hq, d, wpl, wpl * t->cpw, rows_per, lbytes, tables);
-   emit_pix_stages_ge(&b, hq, d, wpl_b, lbytes_b / t->cpp, rows_per, lbytes_b, tables);
+   emit_pix_stages_ge(&b, hq, d, wpl_b, lbytes_b * t->cpw / 4, rows_per, lbytes_b, tables);
    assert(a.nrec == b.nrec);
    for (i = 0; i < a.nrec; i++) {
       const struct pp_rec *ra = &a.rec[i], *rb = &b.rec[i];
@@ -755,7 +755,14 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
       x0 = zext(cx, d->zx);
       x1 = zext(cx + cw, d->zx);
       if (split && t->cpp >= 2) {
+         /* GE 1 at most a line of the chunk: GE 0 takes the rest [T: RGBA ub
+          * 135 -> 68/67]
+          */
+         const unsigned capw = zs2 ? zs2_cap(t->cpp) / t->cpw : chunk / 2;
+
          gewords = (row_words / 2) & ~1u;
+         if (row_words - gewords > capw)
+            gewords = capw;
          odd_split = 2 * gewords != row_words || 4 * row_words != rowbytes;
       } else {
          gewords = split ? row_words / 2 : row_words;
