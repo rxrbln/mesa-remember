@@ -84,6 +84,7 @@ static const struct debug_control debug_control[] = {
    { "metabitmap", IMPACT_DEBUG_META_BITMAP },
    { "substaging", IMPACT_DEBUG_SUB_STAGING },
    { "noimaging", IMPACT_DEBUG_NO_IMAGING },
+   { "texext", IMPACT_DEBUG_TEXEXT },
    { "nolists", IMPACT_DEBUG_NO_LISTS },
    { NULL,   0 }
 };
