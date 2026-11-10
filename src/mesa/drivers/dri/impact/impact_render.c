@@ -47,6 +47,7 @@
 #include "main/dispatch.h"
 #include "main/draw.h"
 #include "main/arrayobj.h"
+#include "main/bufferobj.h"
 #include "main/condrender.h"
 #include "vbo/vbo.h"
 #include "math/m_matrix.h"
@@ -1232,32 +1233,83 @@ direct_attr(struct gl_context *ctx, gl_vert_attrib attr, struct impact_attr *a,
    return true;
 }
 
+/* the draw's indices as 32-bit, each prim's basevertex added; NULL: tnl takes it */
+static const GLuint *
+direct_elts(struct impact_context *imp, const struct _mesa_prim *prim, unsigned nr_prims,
+            const struct _mesa_index_buffer *ib, unsigned end, struct gl_buffer_object **bo,
+            unsigned *nbo)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   const GLubyte *ptr;
+   bool rebase = false;
+   unsigned i, j;
+
+   if (ib->obj) {
+      if (!_mesa_bufferobj_mapped(ib->obj, MAP_INTERNAL)) {
+         ptr = ctx->Driver.MapBufferRange(ctx, (GLsizeiptr) ib->ptr, end << ib->index_size_shift,
+                                          GL_MAP_READ_BIT, ib->obj, MAP_INTERNAL);
+         bo[(*nbo)++] = ib->obj;
+      } else {
+         ptr = ADD_POINTERS(ib->obj->Mappings[MAP_INTERNAL].Pointer, ib->ptr);
+      }
+   } else {
+      ptr = ib->ptr;
+   }
+   if (!ptr)
+      return NULL;
+   for (i = 0; i < nr_prims; i++)
+      rebase |= prim[i].basevertex != 0;
+   if (ib->index_size_shift == 2 && !rebase)
+      return (const GLuint *) ptr;
+
+   if (end > imp->elts_size) {
+      GLuint *e = realloc(imp->elts, end * sizeof(GLuint));
+
+      if (!e)
+         return NULL;
+      imp->elts = e;
+      imp->elts_size = end;
+   }
+   for (i = 0; i < nr_prims; i++) {
+      const int bv = prim[i].basevertex;
+
+      for (j = prim[i].start; j < prim[i].start + prim[i].count; j++)
+         imp->elts[j] = (ib->index_size_shift == 2 ? ((const GLuint *) ptr)[j] :
+                         ib->index_size_shift == 1 ? ((const GLushort *) ptr)[j] :
+                         ptr[j]) + bv;
+   }
+   return imp->elts;
+}
+
 /*
- * Non-indexed draws of the GE T&L path straight from the draw's arrays, as
+ * GE T&L draws straight from the draw's arrays (and indices), as
  * impact_run_hwtcl takes them from tnl's vertex buffer: tnl's per-draw import
- * of every attribute (bind_inputs, 5 % of Q2) left out.  Lighting, texgen,
- * polygon modes, indexed and instanced draws go through tnl.
+ * of every attribute (bind_inputs, 5 % of Q2) left out.  Per-vertex materials,
+ * vertex programs, instanced draws, primitive restart and prims whose index
+ * ranges overlap with different base vertices go through tnl.
  */
 static bool
 impact_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prim,
                    unsigned nr_prims, const struct _mesa_index_buffer *ib,
-                   unsigned num_instances, unsigned base_instance)
+                   bool primitive_restart, unsigned num_instances, unsigned base_instance)
 {
    struct impact_context *imp = IMPACT_CONTEXT(ctx);
-   struct gl_buffer_object *bo[3];
+   struct gl_buffer_object *bo[5];
    struct vertex_buffer vb;
    struct impact_vsrc s;
    unsigned nbo = 0, i, end = 0;
-   bool lines = false;
+   bool lines = false, texgen_normals, ok = true;
 
-   if ((IMPACT_DEBUG & IMPACT_DEBUG_TNL_DRAW) || ib || num_instances != 1 || base_instance ||
-       ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
-       ctx->VertexProgram._VPMode != VP_MODE_FF || ctx->Light.Enabled ||
-       ctx->Texture.FixedFuncUnit[0].TexGenEnabled ||
-       ctx->Polygon.FrontMode != GL_FILL || ctx->Polygon.BackMode != GL_FILL)
+   if ((IMPACT_DEBUG & IMPACT_DEBUG_TNL_DRAW) || num_instances != 1 || base_instance ||
+       primitive_restart || ctx->RenderMode != GL_RENDER ||
+       !_mesa_is_winsys_fbo(ctx->DrawBuffer) || ctx->VertexProgram._VPMode != VP_MODE_FF ||
+       (ctx->Array._DrawVAOEnabledAttribs & VERT_BIT_MAT_ALL))
       return false;
    for (i = 0; i < nr_prims; i++) {
-      if (prim[i].basevertex)
+      if (!ib && prim[i].basevertex)
+         return false;
+      /* one index array for all prims: their basevertex must agree */
+      if (ib && i && prim[i].basevertex != prim[0].basevertex)
          return false;
       lines |= prim[i].count && is_line_mode(prim[i].mode);
       end = MAX2(end, prim[i].start + prim[i].count);
@@ -1270,16 +1322,19 @@ impact_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prim,
        (lines && aa_line_mode(ctx) != AA_NONE))
       return false;
 
+   texgen_normals = ctx->Texture.FixedFuncUnit[0].TexGenEnabled &&
+                    (ctx->Texture.FixedFuncUnit[0]._GenFlags & TEXGEN_SPHERE_MAP);
    memset(&s, 0, sizeof(s));
+   s.use_normal = ctx->Light.Enabled || texgen_normals;
+   memset(&vb, 0, sizeof(vb));
    if (!direct_attr(ctx, VERT_ATTRIB_POS, &s.pos, bo, &nbo) ||
        !direct_attr(ctx, VERT_ATTRIB_COLOR0, &s.color, bo, &nbo) ||
-       !direct_attr(ctx, VERT_ATTRIB_TEX0, &s.tex, bo, &nbo)) {
-      for (i = 0; i < nbo; i++)
-         ctx->Driver.UnmapBuffer(ctx, bo[i], MAP_INTERNAL);
-      return false;
-   }
+       !direct_attr(ctx, VERT_ATTRIB_TEX0, &s.tex, bo, &nbo) ||
+       (s.use_normal && !direct_attr(ctx, VERT_ATTRIB_NORMAL, &s.normal, bo, &nbo)) ||
+       (ib && end && !(vb.Elts = (GLuint *) direct_elts(imp, prim, nr_prims, ib, end, bo, &nbo))))
+      ok = false;
 
-   if (end && !scissor_empty(ctx)) {
+   if (ok && end && !scissor_empty(ctx)) {
       impact_set_tcl_mode(imp, IMPACT_TCL_HW);
       update_replace(imp);
       impact_validate_state(imp);
@@ -1287,18 +1342,17 @@ impact_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prim,
       s.use_color = true;
       s.replace = imp->tex_replace;
       s.use_tex = impact_texture_enabled(ctx);
-      s.nscale = 1.0f;
+      s.nscale = s.use_normal ? rescale_factor(ctx) : 1.0f;
       s.tex_size = tex_coord_size(ctx);
       vb.Primitive = (struct _mesa_prim *) prim;
       vb.PrimitiveCount = nr_prims;
-      vb.Elts = NULL;
       vb.Count = end;
       if (!replay_words(imp))
          emit_draw(imp, &vb, &s);
    }
    for (i = 0; i < nbo; i++)
       ctx->Driver.UnmapBuffer(ctx, bo[i], MAP_INTERNAL);
-   return true;
+   return ok;
 }
 
 void
@@ -1307,7 +1361,8 @@ impact_draw(struct gl_context *ctx, const struct _mesa_prim *prim, unsigned nr_p
             bool primitive_restart, unsigned restart_index, unsigned min_index,
             unsigned max_index, unsigned num_instances, unsigned base_instance)
 {
-   if (!impact_draw_direct(ctx, prim, nr_prims, ib, num_instances, base_instance))
+   if (!impact_draw_direct(ctx, prim, nr_prims, ib, primitive_restart, num_instances,
+                           base_instance))
       _tnl_draw(ctx, prim, nr_prims, ib, index_bounds_valid, primitive_restart,
                 restart_index, min_index, max_index, num_instances, base_instance);
 }

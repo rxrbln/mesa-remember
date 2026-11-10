@@ -472,6 +472,7 @@ impactDestroyContext(__DRIcontext *driContextPriv)
       impact_bo_unref(imp->staging[i]);
    free(imp->staging);
    free(imp->lut_words);
+   free(imp->elts);
    impact_bo_unref(imp->bound_bo);
    impact_bo_unref(imp->bound_read_bo);
    impact_cmd_fini(&imp->cmd);

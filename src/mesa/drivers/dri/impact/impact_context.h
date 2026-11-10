@@ -186,6 +186,8 @@ struct impact_context {
    bool ld_valid, r181_valid;
    const void *tex_chain_fmt, *tex_chain_cls;	/* host format, class of the last load's chain */
    GLbitfield fallback;		/* IMPACT_FALLBACK_* of the last draw */
+   GLuint *elts;			/* direct draws: 8/16-bit or rebased indices as 32-bit */
+   unsigned elts_size;
    unsigned face_pass;		/* IMPACT_FACES_* pass of a polygon offset split, 0 none */
    /* a GE primitive left open across a Mesa vertex buffer split (as
     * libGLcore streams one Begin/End), its mode or -1, the split part's
