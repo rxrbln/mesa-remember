@@ -48,6 +48,7 @@
  *                 drivers!  No changes to the public glapi interface.
  */
 
+#include <stdbool.h>
 #include "c11/threads.h"
 #include "util/u_thread.h"
 #include "u_current.h"
@@ -229,7 +230,18 @@ u_current_get_context_internal(void)
 void
 u_current_set_table(const struct _glapi_table *tbl)
 {
+#if !defined(USE_ELF_TLS)
+   /* the thread check runs at MakeCurrent (u_current_set_context): a thread
+    * switches tables (glBegin/glEnd) only with its own current context */
+   static bool table_init;
+
+   if (!table_init) {
+      u_current_init();
+      table_init = true;
+   }
+#else
    u_current_init();
+#endif
 
    stub_init_once();
 
