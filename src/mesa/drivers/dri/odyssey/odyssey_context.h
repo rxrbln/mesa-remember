@@ -237,7 +237,8 @@ struct ody_hw {
 /* ODYSSEY_STATS counters: words (and calls) per kind */
 enum ody_stat {
 	ODY_ST_WORDS, ODY_ST_SUBMITS, ODY_ST_VALIDATE, ODY_ST_NVALIDATE, ODY_ST_GE, ODY_ST_RASTER,
-	ODY_ST_TEX, ODY_ST_NTEX, ODY_ST_TCL, ODY_ST_NTCL, ODY_ST_NTEXONLY, ODY_ST_N
+	ODY_ST_TEX, ODY_ST_NTEX, ODY_ST_TCL, ODY_ST_NTCL, ODY_ST_NTEXONLY, ODY_ST_QWAIT_NS, ODY_ST_NQWAIT,
+	ODY_ST_DRAIN_NS, ODY_ST_NDRAIN, ODY_ST_N
 };
 
 /* the end of a pixel transfer: DrawPixels / X image DMA, PIO pixels, texture upload */
@@ -291,6 +292,10 @@ struct ody_context {
 	uint64_t stats_ge, stats_swrast, stats_swaps;
 	bool stats_on;
 	bool no_direct;			/* ODYSSEY_DIRECT=0: every draw through tnl */
+	bool no_frame_end;		/* ODYSSEY_FRAME_END=0: swaps drain the batches first */
+	bool frame_end_next;		/* the next batch carries SUBMIT_FLAG_FRAME_END */
+	const struct ody_bo *fe_bo;	/* window of the last frame end (no reference) */
+	uint64_t batch_serial, fe_serial;	/* queued batches, the last frame end among them */
 	uint8_t overlay_loaded;		/* ODY_GE_OV_* on the board */
 	/* light slots and colours on the board: re-sent only when they change (ge reference 9) */
 	uint32_t ge_slot[ODY_GE_LIGHTS][16], ge_lcol[ODY_GE_LIGHTS][3][4];
@@ -487,6 +492,8 @@ uint32_t ody_ge_normal_scale(struct gl_context *ctx);
 
 /* odyssey_render.c */
 void ody_init_render(struct gl_context *ctx);
+bool ody_flush_frame_end(struct ody_context *octx, struct gl_framebuffer *fb);
+void ody_cmd_wait_frame_end(struct ody_context *octx);
 bool ody_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prims, unsigned nr_prims,
 		     const struct _mesa_index_buffer *ib, unsigned num_instances);
 void ody_render_state_changed(struct gl_context *ctx);

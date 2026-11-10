@@ -43,7 +43,7 @@
 #define ODY_TEX_MAX_LEVELS	16	/* log2(32768) + 1 */
 #define ODY_TEX_REDUCE_ENTRY	60	/* level table entry of the reduction source (1.2) */
 #define ODY_TEX_REDUCE_CUTOFF	5	/* GL_ODY_AUTO_MIPMAP_LEVELS_CUTOFF default: 32 */
-#define ODY_TEX_DMA_TEXELS	16384	/* vendor switch from PIO to DMA (1.4) */
+#define ODY_TEX_DMA_TEXELS	65536	/* vendor switch from PIO to DMA (1.4) */
 /* PIO strip width (1.4): 48 texels on Buzz A, 112 on Buzz B (variants reference 4, T) */
 #define ODY_TEX_STRIP(os)	(ody_buzz_b(os) ? 112u : 48u)
 #define ODY_TEX_PIECE_DW	16384	/* PIO words of one rectangle */

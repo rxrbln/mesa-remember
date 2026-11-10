@@ -16,6 +16,7 @@
 #include <xf86drm.h>
 
 #include "main/glheader.h"
+#include "util/os_time.h"
 #include "main/context.h"
 #include "main/fbobject.h"
 #include "main/framebuffer.h"
@@ -38,6 +39,7 @@ struct ody_batch {
 	struct util_queue_fence fence;
 	int fd;
 	uint64_t fc_cpu;
+	uint64_t serial;		/* queue order, from 1 */
 	bool queued;
 	int err;
 	struct drm_odyssey_submit sub;
@@ -282,6 +284,13 @@ static void ody_batch_retire(struct ody_context *octx, struct ody_batch *b)
 
 	if (!b->queued)
 		return;
+	if (octx->stats && !util_queue_fence_is_signalled(&b->fence)) {
+		const int64_t t0 = os_time_get_nano();
+
+		util_queue_fence_wait(&b->fence);
+		octx->st[ODY_ST_QWAIT_NS] += os_time_get_nano() - t0;
+		octx->st[ODY_ST_NQWAIT]++;
+	}
 	util_queue_fence_wait(&b->fence);
 	ody_submit_result(octx, b->err, b->sub.ndw, b->sub.fence);
 	for (i = 0; i < b->nbos; i++)
@@ -290,15 +299,35 @@ static void ody_batch_retire(struct ody_context *octx, struct ody_batch *b)
 	b->queued = false;
 }
 
+/*
+ * The batch of the last frame end in the kernel (it waits there for the
+ * swap before it): at most two swaps of a window in flight
+ */
+void ody_cmd_wait_frame_end(struct ody_context *octx)
+{
+	unsigned i;
+
+	for (i = 0; octx->fe_serial && i < ODY_CMD_BATCHES; i++)
+		if (octx->batches[i].queued && octx->batches[i].serial == octx->fe_serial)
+			ody_batch_retire(octx, &octx->batches[i]);
+	octx->fe_serial = 0;
+}
+
 /* every queued batch in the kernel: before waits, transfers and other clients' work */
 void ody_cmd_drain(struct ody_context *octx)
 {
 	unsigned i;
 
+	const int64_t t0 = octx->stats ? os_time_get_nano() : 0;
+
 	if (!octx->async)
 		return;
 	for (i = 0; i < ODY_CMD_BATCHES; i++)
 		ody_batch_retire(octx, &octx->batches[(octx->next_batch + i) % ODY_CMD_BATCHES]);
+	if (octx->stats) {
+		octx->st[ODY_ST_DRAIN_NS] += os_time_get_nano() - t0;
+		octx->st[ODY_ST_NDRAIN]++;
+	}
 }
 
 #define ODY_SWAP(a, b) do { __typeof__(a) t_ = (a); (a) = (b); (b) = t_; } while (0)
@@ -324,6 +353,9 @@ static void ody_cmd_queue(struct ody_context *octx, const struct drm_odyssey_sub
 	b->fc_cpu = octx->screen->fc_cpu;
 	b->err = 0;
 	b->queued = true;
+	b->serial = ++octx->batch_serial;
+	if (sub->flags & ODYSSEY_SUBMIT_FLAG_FRAME_END)
+		octx->fe_serial = b->serial;
 	util_queue_add_job(&octx->submit_q, b, &b->fence, ody_batch_exec, NULL, 0);
 	octx->next_batch = (octx->next_batch + 1) % ODY_CMD_BATCHES;
 	/* the arrays of a never used batch: room as at init */
@@ -352,7 +384,9 @@ void ody_cmd_flush(struct ody_context *octx)
 	sub.nbos = octx->nbos;
 	sub.ctx = octx->hwctx;
 	sub.flags = (octx->first_submit ? ODYSSEY_SUBMIT_FLAG_RESTORE : 0) |
-		    (octx->hold_next ? ODYSSEY_SUBMIT_FLAG_HOLD : 0);
+		    (octx->hold_next ? ODYSSEY_SUBMIT_FLAG_HOLD : 0) |
+		    (octx->frame_end_next ? ODYSSEY_SUBMIT_FLAG_FRAME_END : 0);
+	octx->frame_end_next = false;
 	if (octx->hold_next) {
 		sub.close = (uintptr_t)octx->hold_close;
 		sub.close_ndw = octx->hold_close_ndw;

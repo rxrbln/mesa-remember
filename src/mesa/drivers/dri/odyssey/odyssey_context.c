@@ -55,8 +55,52 @@ static void ody_flush(struct gl_context *ctx, unsigned gallium_flush_flags)
 	if (fb && _mesa_is_winsys_fbo(fb) && fb != ctx->WinSysDrawBuffer)
 		ody_sync_framebuffer(octx, fb, true);
 	ody_cmd_flush(octx);
-	/* X and other clients act on the drawable after a flush */
-	ody_cmd_drain(octx);
+	/*
+	 * X and other clients act on the drawable after a flush; a window's
+	 * back buffers are seen only after the swap, which the frame end orders
+	 * (Quake 2 flushes before every swap)
+	 */
+	if (!(octx->target && ody_rb_window(octx->target) && !(octx->draw_buffers & ODY_BUF_FRONT) &&
+	      !octx->no_frame_end && (octx->screen->submit_flags & ODYSSEY_SUBMIT_FLAG_FRAME_END)))
+		ody_cmd_drain(octx);
+}
+
+static struct ody_renderbuffer *ody_fb_rb(struct gl_framebuffer *fb, gl_buffer_index i);
+
+/*
+ * The flush before a DRI2 swap of fb's window: the batch carries
+ * SUBMIT_FLAG_FRAME_END and the kernel orders X's swap after it, so the
+ * GL thread does not wait for the queue to reach the kernel.  The first
+ * frame end into a window still drains (the kernel learns its client
+ * there).  false: an ordinary flush is needed.
+ */
+bool ody_flush_frame_end(struct ody_context *octx, struct gl_framebuffer *fb)
+{
+	struct gl_context *ctx = &octx->ctx;
+	struct ody_renderbuffer *rb = fb ? ody_fb_rb(fb, BUFFER_BACK_LEFT) : NULL;
+
+	if (octx->no_frame_end || !octx->async || !rb || !rb->bo || !ody_rb_window(rb) ||
+	    !(octx->screen->submit_flags & ODYSSEY_SUBMIT_FLAG_FRAME_END))
+		return false;
+	if (ctx->Driver.CurrentExecPrimitive == PRIM_OUTSIDE_BEGIN_END)
+		_swrast_flush(ctx);
+	ody_prim_end(octx);
+	ody_sync_framebuffer(octx, ctx->WinSysDrawBuffer, true);
+	if (ctx->WinSysReadBuffer != ctx->WinSysDrawBuffer)
+		ody_sync_framebuffer(octx, ctx->WinSysReadBuffer, true);
+	/* the frame end names the window: a batch of its own when the last one drew elsewhere */
+	if (octx->batch_draw != rb->bo->handle)
+		ody_cmd_select(octx, rb->bo, rb->bo, ODYSSEY_BUF_BACK_LEFT);
+	if (!octx->cmd_count)
+		ody_emit_sync(octx);
+	ody_cmd_wait_frame_end(octx);
+	octx->frame_end_next = true;
+	ody_cmd_flush(octx);
+	if (octx->fe_bo != rb->bo) {
+		ody_cmd_drain(octx);
+		octx->fe_bo = rb->bo;
+	}
+	return true;
 }
 
 static void ody_finish(struct gl_context *ctx)
@@ -480,6 +524,7 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	octx->dump = env_var_as_boolean("ODYSSEY_DUMP", false);
 	octx->fbo_board = env_var_as_boolean("ODYSSEY_FBO_BOARD", true);
 	octx->no_direct = !env_var_as_boolean("ODYSSEY_DIRECT", true);
+	octx->no_frame_end = !env_var_as_boolean("ODYSSEY_FRAME_END", true);
 	octx->frontback_octbytes = driQueryOptionb(&octx->optionCache,
 						   "odyssey_frontback_octbytes");
 	octx->setprogram_vendor = driQueryOptionb(&octx->optionCache,
@@ -535,6 +580,9 @@ void ody_destroy_context(__DRIcontext *dri)
 			(unsigned long long)st[ODY_ST_TEX], (unsigned long long)st[ODY_ST_NTEX],
 			(unsigned long long)st[ODY_ST_NTEXONLY],
 			(unsigned long long)st[ODY_ST_TCL], (unsigned long long)st[ODY_ST_NTCL]);
+		fprintf(stderr, "odyssey stats: %llu ms in %llu batch slot waits, %llu ms in %llu drains\n",
+			(unsigned long long)st[ODY_ST_QWAIT_NS] / 1000000, (unsigned long long)st[ODY_ST_NQWAIT],
+			(unsigned long long)st[ODY_ST_DRAIN_NS] / 1000000, (unsigned long long)st[ODY_ST_NDRAIN]);
 	}
 	ody_bo_reference(&octx->scratch, NULL);
 	ody_bo_reference(&octx->rgba4_stage, NULL);

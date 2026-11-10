@@ -78,7 +78,9 @@ static void ody_dri2_flush_with_flags(__DRIcontext *dri, __DRIdrawable *drawable
 	/* the swapped drawable need not be the current draw buffer */
 	if (drawable && (flags & __DRI2_FLUSH_DRAWABLE))
 		ody_sync_framebuffer(octx, drawable->driverPrivate, true);
-	octx->ctx.Driver.Flush(&octx->ctx, 0);
+	if (reason != __DRI2_THROTTLE_SWAPBUFFER || !drawable ||
+	    !ody_flush_frame_end(octx, drawable->driverPrivate))
+		octx->ctx.Driver.Flush(&octx->ctx, 0);
 	if (reason == __DRI2_THROTTLE_SWAPBUFFER) {
 		ody_mark(octx, "swap");
 		/* SIGINT ends demos without a context destroy */
