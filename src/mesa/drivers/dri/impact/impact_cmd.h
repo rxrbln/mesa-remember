@@ -230,6 +230,7 @@ enum impact_op {
 #define IMP_VERTEX3F		0x2000000cu
 #define IMP_VERTEX4F		0x00000010u
 #define IMP_COLOR4F		0x00000210u
+#define IMP_COLOR4UB		0x14800204u	/* {r << 24 | g << 16 | b << 8 | a} [T] */
 #define IMP_NORMAL3F		0x0000070cu
 #define IMP_TEXCOORD2F		0x40000808u
 #define IMP_TEXCOORD3F		0x2000080cu	/* [S] by the prefix rule */

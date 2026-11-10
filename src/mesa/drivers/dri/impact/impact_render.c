@@ -71,6 +71,7 @@ struct impact_attr {
    const GLfloat *data;
    unsigned stride;	/* bytes, 0: constant */
    unsigned size;
+   bool ub, bgra;	/* direct draws: normalized GLubyte colours (RGBA / BGRA order) */
 };
 
 /* Material attribute changing per vertex: 0x1118 before the vertex */
@@ -161,10 +162,33 @@ emit_color_cov(struct impact_cmdbuf *cb, const struct impact_vsrc *s, GLuint i,
    put_current(cb, IMP_COLOR4F, w + 1, 4, cb->cur_color, &cb->cur_color_ok);
 }
 
+/* a GLubyte colour as Color4ub {r << 24 | g << 16 | b << 8 | a} (3D reference §4.1 [T]) */
+static void
+emit_color_ub(struct impact_cmdbuf *cb, const struct impact_vsrc *s, GLuint i)
+{
+   const GLubyte *c = (const GLubyte *) attr_at(&s->color, i);
+   uint32_t r = c[s->color.bgra ? 2 : 0], g = c[1], b = c[s->color.bgra ? 0 : 2];
+   uint32_t a = s->color.size > 3 ? c[3] : 255, *p;
+
+   if (s->replace == IMPACT_REPLACE_WHITE)
+      r = g = b = a = 255;
+   else if (s->replace == IMPACT_REPLACE_WHITE_RGB)
+      r = g = b = 255;
+   else if (s->replace == IMPACT_REPLACE_ALPHA_ONE)
+      a = 255;
+   p = impact_cmd_space(cb, 2);
+   p[0] = IMP_COLOR4UB;
+   p[1] = r << 24 | g << 16 | b << 8 | a;
+   cb->cur_color_ok = false;
+}
+
 static void
 emit_color(struct impact_cmdbuf *cb, const struct impact_vsrc *s, GLuint i)
 {
-   emit_color_cov(cb, s, i, 1.0f);
+   if (s->color.ub)
+      emit_color_ub(cb, s, i);
+   else
+      emit_color_cov(cb, s, i, 1.0f);
 }
 
 static void
@@ -309,7 +333,7 @@ attr_changed(const struct impact_attr *a, GLuint i, const GLfloat **last)
 {
    const GLfloat *v = attr_at(a, i);
 
-   if (*last && !memcmp(*last, v, a->size * sizeof(GLfloat)))
+   if (*last && !memcmp(*last, v, a->ub ? 4 : a->size * sizeof(GLfloat)))
       return false;
    *last = v;
    return true;
@@ -1201,6 +1225,7 @@ static bool
 direct_attr(struct gl_context *ctx, gl_vert_attrib attr, struct impact_attr *a,
             struct gl_buffer_object **bo, unsigned *nbo)
 {
+   bool ub;
    const struct gl_vertex_array_object *vao = ctx->Array._DrawVAO;
    const struct gl_array_attributes *at;
    const struct gl_vertex_buffer_binding *b;
@@ -1213,7 +1238,10 @@ direct_attr(struct gl_context *ctx, gl_vert_attrib attr, struct impact_attr *a,
       at = _vbo_current_attrib(ctx, attr);
       b = _vbo_current_binding(ctx);
    }
-   if (at->Format.Type != GL_FLOAT || at->Format.Doubles || at->Format.Integer)
+   /* colours also as normalized GLubyte, 3 or 4 components */
+   ub = attr == VERT_ATTRIB_COLOR0 && at->Format.Type == GL_UNSIGNED_BYTE &&
+        at->Format.Normalized && at->Format.Size >= 3;
+   if ((at->Format.Type != GL_FLOAT && !ub) || at->Format.Doubles || at->Format.Integer)
       return false;
    if (b->BufferObj) {
       /* mapped as tnl's bind_inputs does, unmapped after the draw */
@@ -1230,6 +1258,8 @@ direct_attr(struct gl_context *ctx, gl_vert_attrib attr, struct impact_attr *a,
    a->data = (const GLfloat *) ptr;
    a->stride = b->Stride;
    a->size = at->Format.Size;
+   a->ub = ub;
+   a->bgra = ub && at->Format.Format == GL_BGRA;
    return true;
 }
 
