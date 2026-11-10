@@ -50,6 +50,7 @@
 #include "main/texstore.h"
 #include "main/mipmap.h"
 #include "swrast/swrast.h"
+#include "swrast/s_context.h"
 #include "drivers/common/meta.h"
 
 #include "impact_context.h"
@@ -1477,6 +1478,102 @@ upload_3d(struct impact_context *imp, struct impact_texobj *t,
    return sel >= 0;
 }
 
+/* Large 2D images keep their texels in a host object, which the level
+ * load DMAs from (libGLcore DMAs from the application's memory:
+ * mgrasFillTxTbl curproc_vtopv [T]); smaller ones stay in malloc memory
+ */
+#define IMPACT_TEXBO_MIN (64 * 1024)
+
+struct impact_teximage {
+   struct swrast_texture_image sw;
+   struct impact_bo *bo;
+};
+
+static struct impact_teximage *
+impact_teximage(struct gl_texture_image *img)
+{
+   return (struct impact_teximage *) img;
+}
+
+static struct gl_texture_image *
+impactNewTextureImage(struct gl_context *ctx)
+{
+   struct impact_teximage *ti = CALLOC_STRUCT(impact_teximage);
+
+   return ti ? &ti->sw.Base : NULL;
+}
+
+static GLboolean
+impactAllocTextureImageBuffer(struct gl_context *ctx,
+                              struct gl_texture_image *img)
+{
+   struct impact_context *imp = IMPACT_CONTEXT(ctx);
+   struct impact_teximage *ti = impact_teximage(img);
+   const GLuint bytes = _mesa_format_image_size(img->TexFormat, img->Width,
+                                                img->Height, 1);
+
+   if (img->TexObject->Target != GL_TEXTURE_2D || bytes < IMPACT_TEXBO_MIN)
+      return _swrast_alloc_texture_image_buffer(ctx, img);
+   if (!_swrast_init_texture_image(img))
+      return GL_FALSE;
+   ti->bo = impact_staging_get(imp, bytes);
+   if (!ti->bo) {
+      free(ti->sw.ImageSlices);
+      ti->sw.ImageSlices = NULL;
+      return GL_FALSE;
+   }
+   ti->sw.Buffer = ti->bo->map;
+   ti->sw.RowStride = _mesa_format_row_stride(img->TexFormat, img->Width);
+   ti->sw.ImageSlices[0] = ti->sw.Buffer;
+   return GL_TRUE;
+}
+
+static void
+impactFreeTextureImageBuffer(struct gl_context *ctx,
+                             struct gl_texture_image *img)
+{
+   struct impact_teximage *ti = impact_teximage(img);
+
+   if (!ti->bo) {
+      _swrast_free_texture_image_buffer(ctx, img);
+      return;
+   }
+   /* reused once idle (impact_staging_get) */
+   impact_staging_put(IMPACT_CONTEXT(ctx), ti->bo);
+   ti->bo = NULL;
+   ti->sw.Buffer = NULL;
+   free(ti->sw.ImageSlices);
+   ti->sw.ImageSlices = NULL;
+}
+
+/* Listed in the unsent stream or its submission not retired */
+static bool
+tex_bo_busy(struct impact_context *imp, struct impact_bo *bo)
+{
+   unsigned i;
+
+   for (i = 0; i < imp->cmd.nr_bos; i++)
+      if (imp->cmd.bo_refs[i] == bo)
+         return true;
+   return impact_cmd_wait_seq(&imp->cmd, bo->last_seq, true) == -EBUSY;
+}
+
+/* CPU writes wait for the loads that read the object */
+static void
+impactMapTextureImage(struct gl_context *ctx, struct gl_texture_image *img,
+                      GLuint slice, GLuint x, GLuint y, GLuint w, GLuint h,
+                      GLbitfield mode, GLubyte **map, GLint *stride)
+{
+   struct impact_context *imp = IMPACT_CONTEXT(ctx);
+   struct impact_teximage *ti = impact_teximage(img);
+
+   if (ti->bo && (mode & GL_MAP_WRITE_BIT) && tex_bo_busy(imp, ti->bo)) {
+      impact_flush_cmds(imp);
+      impact_cmd_wait_seq(&imp->cmd, ti->bo->last_seq, false);
+   }
+   _swrast_map_teximage(ctx, img, slice, x, y, w, h, mode, map, stride);
+}
+
 static bool
 upload_level(struct impact_context *imp, struct impact_texobj *t,
              struct gl_texture_image *img, unsigned hwlevel, unsigned last,
@@ -1491,15 +1588,23 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
     */
    const unsigned pitch = ALIGN(W * f->cpp, t->unpack_align[img->Level] ?
                                             t->unpack_align[img->Level] : 4);
-   struct impact_bo *bo;
+   struct impact_bo *bo, *own = impact_teximage(img)->bo;
    int sel;
 
-   bo = impact_staging_get(imp, (uint64_t) pitch * H);
-   if (!bo)
-      return false;
-   if (!copy_slice(ctx, img, 0, f, pitch, bo->map)) {
-      impact_staging_put(imp, bo);
-      return false;
+   /* the image's own rows when they are the DMA's */
+   if (own && host_fmt(img->TexFormat) == f &&
+       (GLuint) impact_teximage(img)->sw.RowStride == pitch &&
+       !(f == &host_rgba && img->_BaseFormat == GL_ALPHA &&
+         img->TexFormat != MESA_FORMAT_A_UNORM8)) {
+      bo = own;
+   } else {
+      bo = impact_staging_get(imp, (uint64_t) pitch * H);
+      if (!bo)
+         return false;
+      if (!copy_slice(ctx, img, 0, f, pitch, bo->map)) {
+         impact_staging_put(imp, bo);
+         return false;
+      }
    }
 
    sel = impact_dma_bo(imp, bo, IMPACT_SUBMIT_BO_READ);
@@ -1511,7 +1616,8 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
       emit_level_upload(imp, t, f, sel, W, H, hwlevel,
                         (ilog2(H) << 8) | (ilog2(W) << 4) | hwlevel, mip,
                         tex_env(t, impact_env_mode(ctx)), pitch);
-   impact_staging_put(imp, bo);
+   if (bo != own)
+      impact_staging_put(imp, bo);
    return sel >= 0;
 }
 
@@ -2213,6 +2319,10 @@ void
 impactInitTextureFuncs(struct dd_function_table *functions)
 {
    functions->FinishRenderTexture = impactFinishRenderTexture;
+   functions->NewTextureImage = impactNewTextureImage;
+   functions->AllocTextureImageBuffer = impactAllocTextureImageBuffer;
+   functions->FreeTextureImageBuffer = impactFreeTextureImageBuffer;
+   functions->MapTextureImage = impactMapTextureImage;
    functions->ChooseTextureFormat = impactChooseTextureFormat;
    functions->NewTextureObject = impactNewTextureObject;
    functions->DeleteTexture = impactDeleteTexture;
