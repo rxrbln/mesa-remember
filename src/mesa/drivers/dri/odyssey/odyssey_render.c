@@ -1763,14 +1763,17 @@ static void ody_run_pipeline(struct gl_context *ctx)
 	const bool old_alpha = octx->vtx_alpha;
 	unsigned a;
 
-	/* materials changing per vertex are not in the GE captures */
+	/*
+	 * materials changing per vertex are not in the GE captures; colour
+	 * index materials do nothing in RGBA (mesa-demos geartrain)
+	 */
 	octx->vtx_materials = false;
 	octx->vtx_lines = false;
 	octx->vtx_alpha = false;
 	for (a = 0; a < VB->PrimitiveCount; a++)
 		if (VB->Primitive[a].mode < GL_TRIANGLES)
 			octx->vtx_lines = true;
-	for (a = _TNL_FIRST_MAT; ctx->Light.Enabled && a <= _TNL_LAST_MAT; a++)
+	for (a = _TNL_FIRST_MAT; ctx->Light.Enabled && a < _TNL_ATTRIB_MAT_FRONT_INDEXES; a++)
 		if (VB->AttribPtr[a] && VB->AttribPtr[a]->stride)
 			octx->vtx_materials = true;
 	/* colour material on the lit clip path: the lit alpha is the vertex alpha */
