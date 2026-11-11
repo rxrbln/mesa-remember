@@ -121,7 +121,7 @@ struct ody_renderbuffer {
 	bool double_buffered;		/* the window has a back buffer */
 	bool zpixel;			/* the window's visual has depth in its pixel */
 	bool rgba4;			/* 8-byte layer: the window's colour is 4/4/4/4 */
-	bool fbo;			/* user FBO colour buffer in the pbuffer layout */
+	bool fbo;			/* user FBO colour buffer in the pbuffer layout; depth/stencil: paired with one */
 	struct gl_texture_image *rtt_image;	/* render to texture: the level drawn */
 	struct gl_framebuffer *rtt_fb;
 	struct gl_renderbuffer_attachment *rtt_att;
@@ -607,6 +607,9 @@ bool ody_accum_clear(struct gl_context *ctx);
 /* odyssey_depth.c */
 struct ody_renderbuffer *ody_create_ds_renderbuffer(enum ody_rb_kind kind);
 bool ody_rb_ds_board(const struct ody_context *octx, const struct ody_renderbuffer *orb);
+void ody_fbo_pair_ds(struct ody_context *octx, struct gl_framebuffer *fb, struct ody_renderbuffer *t);
+GLboolean ody_ds_alloc(struct ody_renderbuffer *orb, enum ody_rb_kind kind, GLenum internalFormat,
+		       GLuint width, GLuint height);
 void ody_ds_map(struct gl_context *ctx, struct ody_renderbuffer *orb, GLuint x, GLuint y,
 		GLuint w, GLuint h, GLbitfield mode, GLubyte **out_map, GLint *out_stride);
 void ody_ds_unmap(struct gl_context *ctx, struct ody_renderbuffer *orb);

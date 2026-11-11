@@ -549,6 +549,14 @@ void ody_target_drawn(struct ody_context *octx)
 		return;
 	t->board_dirty = true;
 	ody_rb_invalidate_host(t);
+	if (fb && t->fbo) {
+		if (ctx->Depth.Test && ctx->Depth.Mask &&
+		    ody_rb_ds_board(octx, ody_fb_ody_rb(fb, BUFFER_DEPTH)))
+			ody_rb_invalidate_host(ody_fb_ody_rb(fb, BUFFER_DEPTH));
+		if (_mesa_stencil_is_enabled(ctx) &&
+		    ody_rb_ds_board(octx, ody_fb_ody_rb(fb, BUFFER_STENCIL)))
+			ody_rb_invalidate_host(ody_fb_ody_rb(fb, BUFFER_STENCIL));
+	}
 	if (!fb || !ody_rb_window(t))
 		return;
 	for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
@@ -1596,7 +1604,14 @@ static void ody_delete_renderbuffer(struct gl_context *ctx, struct gl_renderbuff
 
 	if (ctx)
 		ody_rb_detach(ody_context(ctx), orb);
-	ody_rb_release_board(ctx, orb);
+	if (orb->kind != ODY_RB_COLOR) {
+		free(orb->orig);
+		orb->orig = NULL;
+		ody_bo_reference(&orb->stage, NULL);
+		ody_bo_reference(&orb->bo, NULL);
+	} else {
+		ody_rb_release_board(ctx, orb);
+	}
 	free(orb->base.Buffer);
 	orb->base.Buffer = NULL;
 	_mesa_delete_renderbuffer(ctx, rb);
@@ -1651,6 +1666,18 @@ static GLboolean ody_rb_storage(struct gl_context *ctx, struct gl_renderbuffer *
 	orb->base.Buffer = NULL;
 	orb->fbo = false;
 	orb->soft = false;
+	/* depth or stencil alone: the Z/S word of the colour partner's elements (3D 12n) */
+	if ((base == GL_DEPTH_COMPONENT || base == GL_STENCIL_INDEX) && octx->fbo_board &&
+	    octx->screen->ucode && octx->screen->main_depth != 32 && width && height)
+		return ody_ds_alloc(orb, base == GL_DEPTH_COMPONENT ? ODY_RB_DEPTH : ODY_RB_STENCIL,
+				    internalFormat, width, height);
+	if (orb->kind != ODY_RB_COLOR) {
+		free(orb->orig);
+		orb->orig = NULL;
+		ody_bo_reference(&orb->stage, NULL);
+		ody_bo_reference(&orb->bo, NULL);
+		orb->kind = ODY_RB_COLOR;
+	}
 	if (fmt != MESA_FORMAT_NONE && ody_rb_alloc_board(ctx, orb, width, height)) {
 		rb->Format = fmt;
 		rb->_BaseFormat = base;

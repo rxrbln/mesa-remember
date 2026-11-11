@@ -20,6 +20,7 @@
 
 #include "main/glheader.h"
 #include "main/context.h"
+#include "main/fbobject.h"
 #include "main/format_pack.h"
 #include "main/format_unpack.h"
 #include "main/image.h"
@@ -72,10 +73,13 @@ static unsigned ody_ds_cpp(const struct ody_renderbuffer *orb)
 	return orb->kind == ODY_RB_DEPTH ? 4 : 1;
 }
 
-/* the transfer runs on the window's EyeZ24 / STENCIL8 descriptors (3.3) */
+/*
+ * The transfer runs on the window's EyeZ24 / STENCIL8 descriptors (3.3), or
+ * an FBO's in the Z/S word of its colour object's 8-byte elements (3D 12n)
+ */
 bool ody_rb_ds_board(const struct ody_context *octx, const struct ody_renderbuffer *orb)
 {
-	return orb && orb->kind != ODY_RB_COLOR && ody_rb_window(orb) &&
+	return orb && orb->kind != ODY_RB_COLOR && (ody_rb_window(orb) || (orb->fbo && orb->bo)) &&
 	       ody_layer_pixel_words(octx->screen) && octx->screen->ucode &&
 	       !(octx->fallback & ODY_FALLBACK_DISABLE);
 }
@@ -229,7 +233,7 @@ static void ody_ds_draw_state(struct ody_context *octx, struct ody_renderbuffer 
 	hs->buffer[0] = orb->bo->board_base;
 	hs->buffer[1] = orb->bo->pitch16;
 	hs->buffer[2] = ody_buffer_mode(octx, orb);
-	hs->buffer[3] = orb->bo->board_base;
+	hs->buffer[3] = ody_rb_window(orb) ? orb->bo->board_base : 0;
 	if (orb->kind == ODY_RB_STENCIL) {
 		/* the stencil draw zeroes the blend words (px-draw256-stencil, T); w2 keeps
 		 * the drawable's bit 22, cleared it pairs rows (gl-dspix-probe GRID) */
@@ -325,7 +329,8 @@ void ody_ds_sync_board(struct ody_context *octx, struct ody_renderbuffer *orb)
 
 void ody_ds_invalidate(struct ody_renderbuffer *orb)
 {
-	if (orb && !orb->host_dirty)
+	/* an unpaired FBO buffer has only the host copy */
+	if (orb && orb->bo && !orb->host_dirty)
 		orb->host_valid = false;
 }
 
@@ -367,10 +372,110 @@ void ody_ds_map(struct gl_context *ctx, struct ody_renderbuffer *orb, GLuint x, 
 
 void ody_ds_unmap(struct gl_context *ctx, struct ody_renderbuffer *orb)
 {
-	(void)ctx;
-	if ((orb->map_mode & GL_MAP_WRITE_BIT) && orb->host_valid)
+	/* without a board object the host copy holds the contents */
+	if ((orb->map_mode & GL_MAP_WRITE_BIT) && !ody_rb_ds_board(ody_context(ctx), orb))
+		orb->host_valid = true;
+	else if ((orb->map_mode & GL_MAP_WRITE_BIT) && orb->host_valid)
 		orb->host_dirty = true;
 	orb->map_mode = 0;
+}
+
+/* the host copy goes to a new board object whole: every pixel counts as changed */
+static bool ody_ds_adopt(struct ody_context *octx, struct ody_renderbuffer *orb)
+{
+	struct gl_renderbuffer *rb = &orb->base.Base;
+	const size_t size = (size_t)rb->Width * rb->Height * ody_ds_cpp(orb);
+	size_t i;
+
+	if (!ody_ds_host(orb))
+		return false;
+	if (!orb->orig)
+		orb->orig = malloc(MAX2(size, 1));
+	if (!orb->stage || orb->stage->size < size) {
+		ody_bo_reference(&orb->stage, NULL);
+		orb->stage = ody_bo_create_system(octx->screen->fd, MAX2(size, 1));
+		if (orb->stage && !ody_bo_map(orb->stage))
+			ody_bo_reference(&orb->stage, NULL);
+	}
+	if (!orb->orig || !orb->stage)
+		return false;
+	for (i = 0; i < size; i++)
+		((GLubyte *)orb->orig)[i] = ~((const GLubyte *)orb->base.Buffer)[i];
+	ody_xform_update(&octx->ctx, &octx->xf);
+	orb->zkey = octx->xf;
+	orb->zkey_set = true;
+	orb->host_valid = orb->host_dirty = true;
+	return true;
+}
+
+/*
+ * Depth / stencil renderbuffers of a user FBO live in the Z/S word of its
+ * board colour object (3D 12n: one 8-byte element of RGBA8 and Z24S8); a
+ * new colour partner, none, or a size mismatch moves the contents through
+ * the host copy.
+ */
+void ody_fbo_pair_ds(struct ody_context *octx, struct gl_framebuffer *fb, struct ody_renderbuffer *t)
+{
+	static const gl_buffer_index idx[] = { BUFFER_DEPTH, BUFFER_STENCIL };
+	unsigned i;
+
+	if (!fb || !_mesa_is_user_fbo(fb))
+		return;
+	for (i = 0; i < ARRAY_SIZE(idx); i++) {
+		struct gl_renderbuffer *rb = fb->Attachment[idx[i]].Renderbuffer;
+		struct ody_renderbuffer *orb;
+		struct ody_bo *want;
+
+		if (!rb || rb->ClassID != ODY_RB_CLASS)
+			continue;
+		orb = ody_renderbuffer(rb);
+		if (orb->kind == ODY_RB_COLOR || ody_rb_window(orb))
+			continue;
+		want = t && t->fbo && t->bo && !t->soft && octx->screen->main_depth != 32 &&
+		       t->base.Base.Width == rb->Width && t->base.Base.Height == rb->Height ? t->bo : NULL;
+		if (orb->bo == want)
+			continue;
+		ody_prim_end(octx);
+		if (ody_rb_ds_board(octx, orb) && !orb->host_dirty &&
+		    !orb->host_valid && ody_ds_fetch_rows(octx, orb, 0, rb->Height))
+			orb->host_valid = true;
+		ody_bo_reference(&orb->bo, want);
+		orb->fbo = want != NULL;
+		orb->double_buffered = false;
+		orb->zpixel = true;
+		orb->host_dirty = false;
+		if (want && orb->host_valid && !ody_ds_adopt(octx, orb))
+			orb->host_valid = false;
+	}
+}
+
+/* glRenderbufferStorage of a depth or stencil format: host copy, board words once paired */
+GLboolean ody_ds_alloc(struct ody_renderbuffer *orb, enum ody_rb_kind kind, GLenum internalFormat,
+		       GLuint width, GLuint height)
+{
+	struct gl_renderbuffer *rb = &orb->base.Base;
+
+	ody_bo_reference(&orb->stage, NULL);
+	ody_bo_reference(&orb->bo, NULL);
+	free(orb->base.Buffer);
+	free(orb->orig);
+	orb->base.Buffer = NULL;
+	orb->orig = NULL;
+	orb->kind = kind;
+	orb->fbo = false;
+	orb->zkey_set = false;
+	orb->host_valid = orb->host_dirty = false;
+	if (kind == ODY_RB_DEPTH) {
+		rb->Format = MESA_FORMAT_Z24_UNORM_X8_UINT;
+		rb->_BaseFormat = GL_DEPTH_COMPONENT;
+	} else {
+		rb->Format = MESA_FORMAT_S_UINT8;
+		rb->_BaseFormat = GL_STENCIL_INDEX;
+	}
+	rb->InternalFormat = internalFormat;
+	rb->Width = width;
+	rb->Height = height;
+	return ody_ds_host(orb);
 }
 
 static GLboolean ody_ds_storage(struct gl_context *ctx, struct gl_renderbuffer *rb,

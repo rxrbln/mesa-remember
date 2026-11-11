@@ -246,6 +246,10 @@ static void ody_compute(struct gl_context *ctx, struct ody_hw *n)
 		n->buffer[1] = rt->bo->pitch16;
 		n->buffer[2] = ody_buffer_mode(octx, rt);
 		n->buffer[3] = ody_rb_window(rt) ? rt->bo->board_base : 0;
+		/* FBO elements: w2 bit 29 clear while depth or stencil is tested (3D 12n item 3) */
+		if (rt->fbo && fb && ((ctx->Depth.Test && fb->Visual.depthBits) ||
+				      _mesa_stencil_is_enabled(ctx)))
+			n->buffer[2] &= ~ODY_BUF_PIXEL_PATH;
 	}
 	n->height = fb ? ody_target_height(octx, fb) : 0;
 
@@ -1430,6 +1434,13 @@ static void ody_invalidate_state(struct gl_context *ctx)
 	ody_render_state_changed(ctx);
 }
 
+static struct ody_renderbuffer *ody_fb_ds_rb(struct gl_framebuffer *fb, gl_buffer_index i)
+{
+	struct gl_renderbuffer *rb = fb->Attachment[i].Renderbuffer;
+
+	return rb && rb->ClassID == ODY_RB_CLASS ? ody_renderbuffer(rb) : NULL;
+}
+
 void ody_update_fallbacks(struct gl_context *ctx)
 {
 	struct ody_context *octx = ody_context(ctx);
@@ -1437,11 +1448,13 @@ void ody_update_fallbacks(struct gl_context *ctx)
 	ody_fallback(octx, ODY_FALLBACK_RENDERMODE, ctx->RenderMode != GL_RENDER);
 	ody_fallback(octx, ODY_FALLBACK_TARGET, !octx->target || !octx->target->bo ||
 		     !ody_buffer_mode(octx, octx->target));
-	/* where the pbuffer layout keeps depth/stencil is open: those FBOs in swrast */
+	/* FBO depth/stencil on the board only in the colour object's Z/S word (3D 12n) */
 	ody_fallback(octx, ODY_FALLBACK_FBO_DS,
 		     octx->target && octx->target->fbo && ctx->DrawBuffer &&
-		     ((ctx->Depth.Test && ctx->DrawBuffer->Visual.depthBits) ||
-		      _mesa_stencil_is_enabled(ctx)));
+		     ((ctx->Depth.Test && ctx->DrawBuffer->Visual.depthBits &&
+		       !ody_rb_ds_board(octx, ody_fb_ds_rb(ctx->DrawBuffer, BUFFER_DEPTH))) ||
+		      (_mesa_stencil_is_enabled(ctx) &&
+		       !ody_rb_ds_board(octx, ody_fb_ds_rb(ctx->DrawBuffer, BUFFER_STENCIL)))));
 	/* the fog curve is of eye distance (3D 9a): no fog coordinate source */
 	ody_fallback(octx, ODY_FALLBACK_FOG,
 		     ctx->Fog.Enabled && ctx->Fog.FogCoordinateSource == GL_FOG_COORDINATE_EXT);

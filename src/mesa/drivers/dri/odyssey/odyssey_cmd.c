@@ -791,12 +791,14 @@ void ody_clear(struct gl_context *ctx, GLbitfield mask)
 			    (ody_rb_window(t) && ody_renderbuffer(rb)->bo == t->bo))
 				hw |= 1u << idx;
 		}
-		/* FBOs: their depth/stencil attachments are swrast buffers */
-		if ((mask & BUFFER_BIT_DEPTH) && fb->Visual.depthBits && !t->fbo) {
+		/* FBOs: depth/stencil paired with the colour object (3D 12n), else swrast buffers */
+		if ((mask & BUFFER_BIT_DEPTH) && fb->Visual.depthBits &&
+		    (!t->fbo || ody_rb_ds_board(octx, ody_fb_ds(fb, BUFFER_DEPTH)))) {
 			hw |= BUFFER_BIT_DEPTH;
 			dsmask |= ctx->Depth.Mask ? 1u << 24 : 0;
 		}
-		if ((mask & BUFFER_BIT_STENCIL) && fb->Visual.stencilBits && !t->fbo) {
+		if ((mask & BUFFER_BIT_STENCIL) && fb->Visual.stencilBits &&
+		    (!t->fbo || ody_rb_ds_board(octx, ody_fb_ds(fb, BUFFER_STENCIL)))) {
 			hw |= BUFFER_BIT_STENCIL;
 			dsmask |= (ctx->Stencil.WriteMask[0] & 0xff) << 12;
 		}

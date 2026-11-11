@@ -171,6 +171,8 @@ void ody_update_target(struct ody_context *octx)
 		    (m & ODY_BUF_BACK) == (m & ODY_BUF_FRONT) << 2 && !ody_frontback_one_pass(octx, t))
 			m &= ODY_BUF_FRONT;
 	}
+	if (fb && _mesa_is_user_fbo(fb))
+		ody_fbo_pair_ds(octx, fb, t);
 	if (t != octx->target) {
 		ody_prim_end(octx);
 		octx->target = t;
