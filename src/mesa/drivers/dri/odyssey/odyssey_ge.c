@@ -162,9 +162,20 @@ void ody_xform_update(struct gl_context *ctx, struct ody_xform *xf)
 	hh = vp->Height * half;
 	xf->sy = -hh;
 	xf->oy = (height + ODY_BIAS_Y) - (vp->Y + hh);
-	xf->zs = (float)((df - dn) * (double)dmax);
-	xf->zc = (float)((df + dn) * (double)dmax);
 	ody_update_nf(xf, ctx->ProjectionMatrixStack.Top->m);
+	/*
+	 * __glOdysseyValidateDepthRange(NewXform): __glim_DepthRange of the
+	 * range as normalized eye depths (RE 2026-11-11 3.3, T: rows equal to
+	 * libGLcore's for perspective ranges inside 0..1; linear projections
+	 * and 0/1 ends unchanged)
+	 */
+	{
+		const double n = ody_window_to_norm_eye_z(xf, (float)dn);
+		const double f = ody_window_to_norm_eye_z(xf, (float)df);
+
+		xf->zs = (float)((f - n) * (double)dmax);
+		xf->zc = (float)((f + n) * (double)dmax);
+	}
 }
 
 /*
