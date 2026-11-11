@@ -859,7 +859,9 @@ static bool ody_pixel_rect_ok(struct gl_context *ctx)
 	struct ody_context *octx = ody_context(ctx);
 	const struct ody_renderbuffer *t = octx->target;
 
-	return t && ody_rb_window(t) && !octx->fallback && ody_layer_pixel_words(octx->screen) &&
+	/* windows, and FBO colour objects by the pbuffer descriptors (3D 12n: write w4 82223000) */
+	return t && (ody_rb_window(t) || (t->fbo && t->bo && !t->soft)) && !octx->fallback &&
+	       ody_layer_pixel_words(octx->screen) &&
 	       ctx->Pixel.ZoomX == 1.0f && ctx->Pixel.ZoomY == 1.0f &&
 	       !ctx->Texture._EnabledCoordUnits && !ctx->Fog.Enabled &&
 	       ctx->Current.RasterPosValid;
