@@ -2076,6 +2076,16 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
       const struct impact_tex_class *cls;
 
       nlevels = tex_levels(tobj, samp, w, h);
+      /* a detail draw lists level 1 of a non-mipmapped base too */
+      if (!mip && imp->tx) {
+         unsigned code;
+
+         if (impact_texext_detail(imp, tobj, &code) && code) {
+            w[1] = tobj->Image[0][1]->Width;
+            h[1] = tobj->Image[0][1]->Height;
+            nlevels = 2;
+         }
+      }
       if (!t->base.dirty && t->resident && t->nlevels == nlevels &&
           t->base_level == base)
          return true;
@@ -2105,7 +2115,7 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
       }
       for (l = 0; l < nlevels; l++) {
          if (!upload_level(imp, t, tobj->Image[0][base + l], l, nlevels - 1,
-                           w[nlevels - 1], h[nlevels - 1], mip)) {
+                           w[nlevels - 1], h[nlevels - 1], mip || nlevels > 1)) {
             tram_release(imp->screen, t);
             return false;
          }
@@ -2242,11 +2252,21 @@ impact_emit_texture_state(struct impact_context *imp)
    /* detail texture (texext): 0x181 bits 18:16 = level code */
    if (imp->tx) {
       detail = impact_texext_detail(imp, tobj, &dcode);
-      if (!detail || !((struct impact_texobj *) detail)->resident ||
-          ((struct impact_texobj *) detail)->base.dirty) {
+      if (!detail || !dcode || !((struct impact_texobj *) detail)->resident ||
+          ((struct impact_texobj *) detail)->base.dirty || t->nlevels < 2) {
          detail = NULL;
          dcode = 0;
       }
+   }
+   /* libGLcore's detail draw (mgrTM_DrawSetup 0x0d99f704, 0x0d99f9ec..0x0d99fa80
+    * [S, T: dtl-*, dt-mip-nearest]): levels to at least 1, 0x180
+    * bits 19, 10 (128² detail), 9, 6, 5, 0x183 bits 15:10 of the function
+    */
+   if (detail) {
+      r180 |= 0x80000 | 0x200 | 0x40 | 0x20 |
+              (detail->Image[0][0]->Width == 128 ? 0x400 : 0);
+      last = MAX2(last, 1);
+      r183 |= impact_texext_detail_r183(tobj);
    }
 
    /* register 0x111: class word, env bits, bit 0 enabled [T] */

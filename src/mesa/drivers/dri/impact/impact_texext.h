@@ -52,13 +52,15 @@ bool impact_texext_select(const struct gl_texture_object *t,
 /* 0x111 bits 15:12 of the texture colour table and the mapping bits it clears */
 uint32_t impact_texext_tct_bits(struct impact_context *imp, unsigned kind,
                                 uint32_t *clear);
-/* the detail texture the draw samples with t, NULL none; level code of 0x181 */
+/* the detail texture of t, NULL none; level code of 0x181, 0: not sampled */
 struct gl_texture_object *impact_texext_detail(struct impact_context *imp,
                                                const struct gl_texture_object *t,
                                                unsigned *code);
 /* 0x194 entries of t's detail function */
 void impact_texext_detail_table(const struct gl_texture_object *t,
                                 uint32_t tab[IMPACT_DETAIL_ENTRIES]);
+/* 0x183 bits 15:10 of a draw with t's detail function */
+uint32_t impact_texext_detail_r183(const struct gl_texture_object *t);
 /* true when the board does not hold tab (recorded as sent) */
 bool impact_texext_dtab_send(struct impact_context *imp,
                              const uint32_t tab[IMPACT_DETAIL_ENTRIES]);

@@ -739,6 +739,24 @@ impact_texext_detail_table(const struct gl_texture_object *t,
       tab[k] = v[k] < 0 ? 0 : (uint32_t) v[k];
 }
 
+/* __glMgrim_DetailTexFuncSGIS 0x0d97b380 / mgrTM_DrawSetup 0x0d99fa64: 2 x
+ * the last nonzero entry; the default function 0 [S, T: dtl-2lv, dtl-6lv-lmn-256:
+ * 0x183 1 / 0xf805]
+ */
+uint32_t
+impact_texext_detail_r183(const struct gl_texture_object *t)
+{
+   uint32_t tab[IMPACT_DETAIL_ENTRIES];
+   int k;
+
+   if (!EXT(t)->dfunc)
+      return 0;
+   impact_texext_detail_table(t, tab);
+   for (k = IMPACT_DETAIL_ENTRIES - 1; k > 0 && !tab[k]; k--)
+      ;
+   return (uint32_t) (2 * k) << 10;
+}
+
 bool
 impact_texext_dtab_send(struct impact_context *imp,
                         const uint32_t tab[IMPACT_DETAIL_ENTRIES])
@@ -795,9 +813,10 @@ impact_texext_detail(struct impact_context *imp, const struct gl_texture_object 
    if (EXT(t)->sel_ifmt[t->Attrib.BaseLevel] &&
        (e->dual_sel != EXT(tx->detail)->dual_sel || e->quad_sel != EXT(tx->detail)->quad_sel))
       return NULL;
-   *code = detail_code(e->detail_level);
-   if (!*code)
-      return NULL;
+   /* libGLcore samples it with base level 0 and a level 1 image, used or
+    * not (mgrTM_DrawSetup 0x0d99f6c4 / 0x0d99f6d0 [S, T: dtl-1lv, dtl-2lv])
+    */
+   *code = t->Attrib.BaseLevel || !t->Image[0][1] ? 0 : detail_code(e->detail_level);
    return tx->detail;
 }
 
@@ -848,24 +867,43 @@ tct_base(struct gl_context *ctx, GLenum ifmt)
 /*
  * The RE table (__glMgrLoadTextureColorLUT [S, T: tct-rgba-*]): 0x15c =
  * 0x90000000, then 256 bytes of red, of green, of blue, each entry 256 / n
- * times; LUMINANCE tables L, L, L, the others the R, G, B of the table
- * (libGLcore also for ALPHA / LA / INTENSITY [T: tct-if-*])
+ * times.  RGB / RGBA tables R, G, B; LUMINANCE L, L, L.  libGLcore loads
+ * R, G, B for ALPHA / LA / INTENSITY too [T: tct-if-*], but the board's
+ * alpha lookup (0x111 bits 12) reads the third table (board 2026-11-11:
+ * alpha 127 = B[255] of gl-texext-check's table; libGLcore's LA data
+ * layout L, 0, A [T: tct-fmt-la]): ALPHA A, A, A, LA L, L, A, INTENSITY
+ * I, I, I [I]
  */
 static void
 tct_load(struct impact_context *imp)
 {
+   static const uint8_t comp[][3] = { { 0, 1, 2 }, { 0, 0, 0 }, { 3, 3, 3 }, { 0, 0, 3 } };
    struct impact_texext *tx = imp->tx;
    const uint32_t tag = imp->screen->ge_sym[78];
    const unsigned rep = TCT_MAX / tx->tct_width;
+   const uint8_t *sel;
    uint32_t list[64][3];
    unsigned c, i, r, n = 0;
 
+   switch (tx->tct_base) {
+   case GL_LUMINANCE: case GL_INTENSITY:
+      sel = comp[1];
+      break;
+   case GL_ALPHA:
+      sel = comp[2];
+      break;
+   case GL_LUMINANCE_ALPHA:
+      sel = comp[3];
+      break;
+   default:
+      sel = comp[0];
+      break;
+   }
    impact_prim_close(imp);
    impact_reg1(&imp->cmd, 0x15c, 0x90000000, tag);
    for (c = 0; c < 3; c++) {
       for (i = 0; i < (unsigned) tx->tct_width; i++) {
-         const GLfloat *e = tx->tct_rgba[i];
-         const GLfloat v = tx->tct_base == GL_LUMINANCE ? e[0] : e[c];
+         const GLfloat v = tx->tct_rgba[i][sel[c]];
          const uint32_t b = (uint32_t) (CLAMP(v, 0.0f, 1.0f) * 255.0f + 0.5f);
 
          for (r = 0; r < rep; r++) {
