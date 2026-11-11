@@ -1981,11 +1981,18 @@ bool ody_tex_validate(struct gl_context *ctx, struct ody_hw *hw)
 			  (is3d ? ody_wrap(samp->Attrib.WrapR) << 8 : 0) |
 			  (ody_min_filter(samp->Attrib.MinFilter) << 5) |
 			  (samp->Attrib.MagFilter == GL_LINEAR ? 1u << 1 : 0);
-	/* border colour, sent with every wrap mode (2.1) */
-	hw->texsetup[5] = ody_c12_4096(samp->Attrib.state.border_color.f[0]) << 12 |
-			  ody_c12_4096(samp->Attrib.state.border_color.f[1]);
-	hw->texsetup[6] = ody_c12_4096(samp->Attrib.state.border_color.f[2]) << 12 |
-			  ody_c12_4096(samp->Attrib.state.border_color.f[3]);
+	/* border colour, sent with every wrap mode (2.1); LA8 / I8 storage takes it unconverted */
+	{
+		const float *b = samp->Attrib.state.border_color.f;
+		float bc[4] = { b[0], b[1], b[2], b[3] };
+
+		if (st == ODY_ST_LA8)
+			bc[0] = bc[1] = bc[2] = base->_BaseFormat == GL_ALPHA ? 1.0f : b[0];
+		else if (st == ODY_ST_I8)
+			bc[1] = bc[2] = bc[3] = b[0];
+		hw->texsetup[5] = ody_c12_4096(bc[0]) << 12 | ody_c12_4096(bc[1]);
+		hw->texsetup[6] = ody_c12_4096(bc[2]) << 12 | ody_c12_4096(bc[3]);
+	}
 	/* LOD bias S/T, min LOD s5.8, max LOD u4.8 or the reduced level count (2.4) */
 	lod = samp->Attrib.LodBias + unit->LodBias;
 	hw->tex13[0] = ody_s58(lod);
