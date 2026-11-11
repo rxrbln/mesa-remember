@@ -29,6 +29,7 @@
 #include "drivers/common/driverfuncs.h"
 #include "drivers/common/meta.h"
 #include "util/debug.h"
+#include "util/os_misc.h"
 #include "util/u_memory.h"
 #include "utils.h"
 #include "drm-uapi/odyssey_drm.h"
@@ -467,6 +468,13 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	/* 512 below 128 MiB, 2048 at 128 MiB (variants reference 3.2, S + T) */
 	ctx->Const.MaxTextureSize = octx->screen->board_mem < (128ull << 20) ? 512 : 2048;
 	ctx->Const.StripTextureBorder = GL_TRUE;
+	/* one texture of at most an eighth of the host memory: larger ones exhausted Octanes without swap */
+	{
+		uint64_t ram;
+
+		if (os_get_total_physical_memory(&ram))
+			ctx->Const.MaxTextureMbytes = MIN2(ctx->Const.MaxTextureMbytes, MAX2(ram >> 23, 16));
+	}
 	/* one drawn colour buffer; any of the attachments through glDrawBuffer */
 	ctx->Const.MaxDrawBuffers = 1;
 	ctx->Const.MaxColorAttachments = MAX_COLOR_ATTACHMENTS;
