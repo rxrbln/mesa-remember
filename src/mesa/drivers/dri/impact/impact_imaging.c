@@ -30,12 +30,10 @@
 
 enum { CT_COLOR, CT_POSTCONV, CT_POSTCM, CT_NUM };
 
-/* board chains in the short CRAM form: 13 pairs [T]; longer ones the
- * vendor writes as 0x8110 + inline words (§5.12.6), not done here
+/* board chains in the short CRAM form: 13 pairs [T]; libGLcore's 14+ pair
+ * header 0x8000 + bytes (0x8110) hung the MXI (HQ4 0xaa6): those run on the host
  */
 #define MAX_CHAIN_PAIRS	13
-/* 0x81 form up to 0x1ff bytes: 4 (4 pairs) + 0x20 */
-#define MAX_CHAIN_PAIRS_LONG	24
 
 /* a colour table's board LUT: R|G, then B|A, 16 bits each, in its ERAM block */
 struct img_board_table {
@@ -229,8 +227,7 @@ impact_imaging_board_possible(struct impact_context *imp)
       pairs++;
    if (ctx->_ImageTransferState & IMAGE_MAP_COLOR_BIT)
       pairs += 3;
-   /* 14+ pairs in the 0x8000 + bytes CRAM form (kernel op 0x81 rule) */
-   return pairs <= (hm ? MAX_CHAIN_PAIRS_LONG : MAX_CHAIN_PAIRS);
+   return pairs <= MAX_CHAIN_PAIRS;
 }
 
 bool

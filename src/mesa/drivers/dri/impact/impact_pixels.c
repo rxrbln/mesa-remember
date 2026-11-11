@@ -675,38 +675,9 @@ emit_img_chain(struct impact_context *imp, const struct impact_pix_draw *d)
    }
    c[2 * i] = hq->ent234;
    c[2 * i + 1] = st[2 * i + 1];
-   if (n <= 13) {
-      impact_emit_chain(imp, c, 2 * n);
-      return;
-   }
-   /*
-    * 14+ pairs: the CRAM packet's byte count runs into the op byte, header
-    * 0x8000 + bytes, the words inline (no raw block) [T: imgscene
-    * combo-noconv 0x8110]
-    */
-   {
-      static const uint32_t zero1[1] = { 0 };
-      struct impact_cmdbuf *cb = &imp->cmd;
-      const unsigned na = 2 * n, nb = cb->num_ge > 1 ? na : 0;
-      const unsigned bytes = 4 * (na + nb) + 0x20, start = cb->used;
-      uint32_t *p = impact_cmd_space(cb, 1 + bytes / 4);
-
-      assert(bytes < 0x200);
-      p[0] = 0x8000 | bytes;
-      p[1] = na / 5;
-      p[2] = na % 5;
-      p[3] = 4 * na;
-      p[4] = hq->pp_chain;
-      p[5] = 0;
-      p[6] = (nb == 0) << 1;
-      p[7] = na;
-      memcpy(p + 8, c, 4 * na);
-      p[8 + na] = nb;
-      if (nb)
-         memcpy(p + 9 + na, c, 4 * nb);
-      impact_gemem(cb, true, hq->pp_chain_end, zero1, 1, NULL, 0);
-      impact_pp_end(cb, IMPACT_PP_CHAIN, start);
-   }
+   /* longer chains run on the host (impact_imaging_board_possible) */
+   assert(n <= 13);
+   impact_emit_chain(imp, c, 2 * n);
 }
 
 /* The pixel-path program of a draw [T: chains of pz-*, pt-*, pm-*, zd-*] */
