@@ -17,10 +17,8 @@
 
 struct impact_context;
 
-/* IMPACT_DEBUG: histogram / minmax and chains of 14+ stages on the board
- * (opt-in until board-verified)
- */
-#define IMPACT_DEBUG_IMAGING_BOARD	0x10000000
+/* IMPACT_DEBUG: histogram / minmax on the host (board-verified 2026-11-11) */
+#define IMPACT_DEBUG_NO_IMAGING_BOARD	0x10000000
 
 /* .u symbol indices of the imaging stages [T values HQ4 / hq3.u] */
 #define IMPACT_SYM_EMH		256	/* 0xc99 / 0xc0d ERAM resource variables */

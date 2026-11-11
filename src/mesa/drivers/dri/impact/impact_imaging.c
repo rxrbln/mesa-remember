@@ -10,7 +10,7 @@
  * dri_imaging (IMPACT_DEBUG=noimaging turns it off).  DrawPixels /
  * CopyPixels of RGBA ub without zoom take the three colour tables, the
  * colour matrix and its scale/bias on the board's pixel path as libGLcore
- * does, histogram and minmax with IMPACT_DEBUG=imagingboard; convolution,
+ * does, histogram and minmax too (IMPACT_DEBUG=noimagingboard: host); convolution,
  * ReadPixels (libGLcore: readback, then host) and texture images run the GL
  * pipeline on the host, the board draws or loads the result.
  */
@@ -51,7 +51,7 @@ struct impact_imaging {
    unsigned pending_serial[CT_NUM];
    struct img_board_table ct[CT_NUM];
    uint32_t sym_clamp[CT_NUM], sym_lut[CT_NUM], sym_i2f[CT_NUM], sym_cm_sb;
-   /* IMPACT_DEBUG imagingboard: histogram memory (ERAM) and minmax memory
+   /* histogram memory (ERAM) and minmax memory
     * (CRAM) on the board, holding counts / values since their last reset
     */
    bool hist_eram, hist_used, mm_used;
@@ -180,7 +180,7 @@ emit_color_matrix(struct impact_context *imp, const GLfloat *m)
 static bool
 board_hm(struct impact_context *imp)
 {
-   return (IMPACT_DEBUG & IMPACT_DEBUG_IMAGING_BOARD) && imp->img && imp->img->board &&
+   return !(IMPACT_DEBUG & IMPACT_DEBUG_NO_IMAGING_BOARD) && imp->img && imp->img->board &&
           imp->img->sym_hist != IMPACT_HQSYM_UNUSED && imp->img->sym_mm != IMPACT_HQSYM_UNUSED &&
           imp->img->sym_mm_mem != IMPACT_HQSYM_UNUSED;
 }
@@ -335,7 +335,7 @@ impact_imaging_board_done(struct impact_context *imp)
 }
 
 /* ------------------------------------------------------------------ */
-/* board histogram / minmax (§5.12.5), IMPACT_DEBUG imagingboard */
+/* board histogram / minmax (§5.12.5) */
 
 /* __glMgrResetHistogramMemory: 0x830c {0x100, 0, var} [T] */
 static void
