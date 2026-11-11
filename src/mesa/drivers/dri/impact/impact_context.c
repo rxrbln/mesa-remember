@@ -109,7 +109,7 @@ impactGetString(struct gl_context *ctx, GLenum name)
    case GL_EXTENSIONS:
       if (IMPACT_CONTEXT(ctx)->tx)
          return (const GLubyte *) impact_texext_extensions(IMPACT_CONTEXT(ctx));
-      return (const GLubyte *) impact_imaging_extensions(IMPACT_CONTEXT(ctx));
+      return (const GLubyte *) dri_imaging_extensions(ctx);
    default:
       return NULL;
    }

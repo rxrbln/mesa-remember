@@ -1313,10 +1313,10 @@ impactReadPixels(struct gl_context *ctx, GLint x, GLint y,
    if (ctx->NewState)
       _mesa_update_state(ctx);
 
-   if (impact_imaging_active(imp) && _mesa_is_color_format(format) &&
+   if (dri_imaging_active(ctx) && _mesa_is_color_format(format) &&
        format != GL_COLOR_INDEX) {
-      impact_imaging_read_pixels(imp, x, y, width, height, format, type, pack,
-                                 pixels);
+      dri_imaging_read_pixels(ctx, x, y, width, height, format, type, pack,
+                              pixels);
       return;
    }
    if (format != GL_RGBA || type != GL_UNSIGNED_BYTE ||
@@ -1583,7 +1583,7 @@ impactDrawPixels(struct gl_context *ctx, GLint x, GLint y,
    /* imaging: RGBA ub without zoom on the board's stages, the rest on the
     * host and the result drawn (§5.12)
     */
-   if (impact_imaging_active(imp) && _mesa_is_color_format(format)) {
+   if (dri_imaging_active(ctx) && _mesa_is_color_format(format)) {
       d.type = IMPACT_PIX_RGBA_UB;
       if (format != GL_RGBA || type != GL_UNSIGNED_BYTE || unpack->BufferObj ||
           !simple_pixelstore(unpack) || ctx->Fog.Enabled ||
@@ -1592,8 +1592,8 @@ impactDrawPixels(struct gl_context *ctx, GLint x, GLint y,
           pix_needs_swrast(ctx, false, false) ||
           ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
           !impact_imaging_board_possible(imp) || !pix_transfer(imp, &d)) {
-         impact_imaging_draw_pixels(imp, x, y, width, height, format, type,
-                                    unpack, pixels);
+         dri_imaging_draw_pixels(ctx, x, y, width, height, format, type,
+                                 unpack, pixels);
          return;
       }
       img_board = true;
@@ -1636,8 +1636,8 @@ impactDrawPixels(struct gl_context *ctx, GLint x, GLint y,
    if (img_board) {
       if (!impact_imaging_board(imp, &ig)) {
          impact_staging_put(imp, bo);
-         impact_imaging_draw_pixels(imp, x0, y0, w0, h0, format, type, unpack,
-                                    pixels);
+         dri_imaging_draw_pixels(ctx, x0, y0, w0, h0, format, type, unpack,
+                                 pixels);
          return;
       }
       d.img = &ig;
@@ -1664,7 +1664,7 @@ impactCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
    struct impact_pix_draw d;
    struct impact_img_draw ig;
    struct impact_bo *bo;
-   const bool imaging = type == GL_COLOR && impact_imaging_active(imp);
+   const bool imaging = type == GL_COLOR && dri_imaging_active(ctx);
    unsigned plane;
    GLenum buffer;
 
@@ -1676,7 +1676,7 @@ impactCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
    if (imaging && (pix_needs_swrast(ctx, false, false) ||
                    ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
                    !impact_imaging_board_possible(imp))) {
-      impact_imaging_copy_pixels(imp, srcx, srcy, width, height, dstx, dsty);
+      dri_imaging_copy_pixels(ctx, srcx, srcy, width, height, dstx, dsty);
       return;
    }
    /* depth and stencil together: swrast's copy of both planes */
@@ -1712,7 +1712,7 @@ impactCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
         !_mesa_clip_copytexsubimage(ctx, &dstx, &dsty, &srcx, &srcy,
                                     &width, &height))) {
       if (imaging)
-         impact_imaging_copy_pixels(imp, srcx, srcy, width, height, dstx, dsty);
+         dri_imaging_copy_pixels(ctx, srcx, srcy, width, height, dstx, dsty);
       else
          _mesa_meta_CopyPixels(ctx, srcx, srcy, width, height, dstx, dsty, type);
       return;
@@ -1734,7 +1734,7 @@ impactCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
    if (imaging) {
       if (!impact_imaging_board(imp, &ig)) {
          impact_staging_put(imp, bo);
-         impact_imaging_copy_pixels(imp, srcx, srcy, width, height, dstx, dsty);
+         dri_imaging_copy_pixels(ctx, srcx, srcy, width, height, dstx, dsty);
          return;
       }
       d.img = &ig;

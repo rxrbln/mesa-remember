@@ -1365,7 +1365,7 @@ impact_texext_extensions(struct impact_context *imp)
    static const char names[] =
       " GL_SGIS_detail_texture GL_SGIS_texture_select GL_SGI_texture_color_table";
    struct impact_texext *tx = imp->tx;
-   const char *img = impact_imaging_extensions(imp);
+   const char *img = dri_imaging_extensions(&imp->glCtx);
    char *base = NULL;
 
    if (tx->ext)

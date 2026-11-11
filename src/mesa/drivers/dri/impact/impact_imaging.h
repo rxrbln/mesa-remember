@@ -2,8 +2,8 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  * SPDX-License-Identifier: MIT
  *
- * OpenGL imaging subset of libGLcore on IMPACT (3D command reference §5.12):
- * SGI_color_table, SGI_color_matrix, EXT_convolution, EXT_histogram.
+ * Board stages of the OpenGL imaging subset of libGLcore on IMPACT (3D
+ * command reference §5.12) over the shared dri_imaging.
  */
 #ifndef IMPACT_IMAGING_H
 #define IMPACT_IMAGING_H
@@ -13,8 +13,8 @@
 
 #include "main/glheader.h"
 
-struct gl_context;
-struct gl_pixelstore_attrib;
+#include "dri_imaging.h"
+
 struct impact_context;
 
 /* IMPACT_DEBUG: histogram / minmax and chains of 14+ stages on the board
@@ -50,30 +50,13 @@ struct impact_img_draw {
    GLfloat hist_scale;		/* width - 1 */
 };
 
+/* dri_imaging (API, state, host pipeline) and the board stages below */
 void impact_imaging_init(struct impact_context *imp);
 void impact_imaging_destroy(struct impact_context *imp);
-const char *impact_imaging_extensions(struct impact_context *imp);
 
-/* imaging state that changes RGBA pixel transfers */
-bool impact_imaging_active(struct impact_context *imp);
-bool impact_imaging_bypass(struct impact_context *imp);
 /* board stages of an RGBA ub transfer without zoom: false = software */
 bool impact_imaging_board_possible(struct impact_context *imp);
 bool impact_imaging_board(struct impact_context *imp, struct impact_img_draw *s);
 void impact_imaging_board_done(struct impact_context *imp);
-
-/* software path: the whole pipeline of a host image */
-void impact_imaging_draw_pixels(struct impact_context *imp, GLint x, GLint y,
-                                GLsizei w, GLsizei h, GLenum format,
-                                GLenum type,
-                                const struct gl_pixelstore_attrib *unpack,
-                                const GLvoid *pixels);
-void impact_imaging_copy_pixels(struct impact_context *imp, GLint sx, GLint sy,
-                                GLsizei w, GLsizei h, GLint dx, GLint dy);
-void impact_imaging_read_pixels(struct impact_context *imp, GLint x, GLint y,
-                                GLsizei w, GLsizei h, GLenum format,
-                                GLenum type,
-                                const struct gl_pixelstore_attrib *pack,
-                                GLvoid *pixels);
 
 #endif
