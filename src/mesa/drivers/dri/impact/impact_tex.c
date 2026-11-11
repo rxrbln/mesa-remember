@@ -41,6 +41,7 @@
 #include <xf86drm.h>
 
 #include "main/enums.h"
+#include "main/errors.h"
 #include "main/glformats.h"
 #include "main/macros.h"
 #include "util/u_memory.h"
@@ -146,9 +147,9 @@ tex_size(bool big, unsigned kind, GLint ifmt)
  * an L channel as libGLcore uploads it (irixemu texfmt [T]), with C = 0 RGBA
  * with white colour [no capture]; INTENSITY (refused by libGLcore as a
  * pixel format [T]) RGBA.  12/16-bit storage (size 2): with C = 2 every
- * kind, levels and chains, with C = 0 one small L level, through the 8-bit
- * host paths with clamp 65535 and 16-bit packing (irixemu deeptex,
- * deepshape [T]); 3D textures 8-bit [not traced]; nodeep: 8-bit
+ * kind, levels, chains and 3D textures, with C = 0 one small L level,
+ * through the host paths with clamp 65535 and 16-bit packing (irixemu
+ * deeptex, deepshape, deeptex2 [T]); nodeep: 8-bit
  */
 static const struct impact_tex_class *
 tex_class(const struct impact_screen *screen, GLenum base, GLint ifmt,
@@ -747,12 +748,15 @@ struct impact_host_fmt {
    uint32_t store;
    const uint32_t *pack;
    uint32_t clamp;	/* the clamp stage's limit: 255.0, 65535.0 for 12/16-bit storage */
+   bool us;		/* 16-bit host components (UNSIGNED_SHORT) */
 };
 
 /*
- * 12/16-bit storage (size 2): the 8-bit host paths with clamp 65535 and
- * 16-bit packing (irixemu deeptex L / LA / RGB / RGBA from bytes, octane-sit
- * and octane-mxi [T])
+ * 12/16-bit storage (size 2): the host paths with clamp 65535 and 16-bit
+ * packing (irixemu deeptex L / LA / RGB / RGBA from bytes, octane-sit and
+ * octane-mxi [T]).  UNSIGNED_SHORT hosts: the same paths with 16-bit
+ * components, I2F scale 1/65535 and 0xe43 word 4 = 3, into 8-bit storage
+ * with clamp 255 (deeptex, deeptex2 *-us [T])
  */
 static const uint32_t pack_16[8] = {
    0x103000, 0x102000, 0x101000, 0x40100000, 0x103000, 0x102000, 0x101000,
@@ -764,26 +768,33 @@ static const uint32_t pack_la16[8] = {
 };
 #define CLAMP_8		0x437f0000	/* 255.0 */
 #define CLAMP_16	0x477fff00	/* 65535.0 */
-static const struct impact_host_fmt host_rgba = { 4, 0, { 0 }, 0, 0, pack_rgba, CLAMP_8 };
-static const struct impact_host_fmt host_rgba16 = { 4, 0, { 0 }, 0, 0, pack_16, CLAMP_16 };
-static const struct impact_host_fmt host_l = {
-   1, IMPACT_HQ_HOST_L, { 4, 0, 0x3f800000, 0x3f800000 }, 4, 1, pack_rgba, CLAMP_8
+#define I2F_1_255	0x3b808081
+#define I2F_1_65535	0x37800080
+
+#define HOST_FMT(kind, us, deep) { \
+   ((kind) + 1) * ((us) ? 2 : 1), kind, \
+   { (kind) == IMPACT_HQ_HOST_L ? 4 : (kind) == IMPACT_HQ_HOST_LA ? 5 : \
+     (kind) == IMPACT_HQ_HOST_RGB ? 6 : 0, 0, \
+     (kind) != IMPACT_HQ_HOST_RGBA ? 0x3f800000 : 0, \
+     (kind) <= IMPACT_HQ_HOST_LA ? 0x3f800000 : 0 }, \
+   (kind) == IMPACT_HQ_HOST_RGB ? 3 : (kind) == IMPACT_HQ_HOST_RGBA ? 0 : 4, \
+   (kind) == IMPACT_HQ_HOST_RGB ? 4 : (kind) == IMPACT_HQ_HOST_RGBA ? 0 : (kind) + 1, \
+   (kind) == IMPACT_HQ_HOST_LA ? ((deep) ? pack_la16 : pack_la) : \
+                                 ((deep) ? pack_16 : pack_rgba), \
+   (deep) ? CLAMP_16 : CLAMP_8, us }
+#define HOST_KINDS(us, deep) { \
+   HOST_FMT(IMPACT_HQ_HOST_L, us, deep), HOST_FMT(IMPACT_HQ_HOST_LA, us, deep), \
+   HOST_FMT(IMPACT_HQ_HOST_RGB, us, deep), HOST_FMT(IMPACT_HQ_HOST_RGBA, us, deep) }
+
+/* [UNSIGNED_SHORT host][12/16-bit storage][IMPACT_HQ_HOST_*] */
+static const struct impact_host_fmt host_fmts[2][2][IMPACT_HQ_HOST_NUM] = {
+   { HOST_KINDS(false, false), HOST_KINDS(false, true) },
+   { HOST_KINDS(true, false), HOST_KINDS(true, true) },
 };
-static const struct impact_host_fmt host_l16 = {
-   1, IMPACT_HQ_HOST_L, { 4, 0, 0x3f800000, 0x3f800000 }, 4, 1, pack_16, CLAMP_16
-};
-static const struct impact_host_fmt host_la = {
-   2, IMPACT_HQ_HOST_LA, { 5, 0, 0x3f800000, 0x3f800000 }, 4, 2, pack_la, CLAMP_8
-};
-static const struct impact_host_fmt host_la16 = {
-   2, IMPACT_HQ_HOST_LA, { 5, 0, 0x3f800000, 0x3f800000 }, 4, 2, pack_la16, CLAMP_16
-};
-static const struct impact_host_fmt host_rgb = {
-   3, IMPACT_HQ_HOST_RGB, { 6, 0, 0x3f800000 }, 3, 4, pack_rgba, CLAMP_8
-};
-static const struct impact_host_fmt host_rgb16 = {
-   3, IMPACT_HQ_HOST_RGB, { 6, 0, 0x3f800000 }, 3, 4, pack_16, CLAMP_16
-};
+#define host_rgba	host_fmts[0][0][IMPACT_HQ_HOST_RGBA]
+#define host_rgb	host_fmts[0][0][IMPACT_HQ_HOST_RGB]
+#define host_la		host_fmts[0][0][IMPACT_HQ_HOST_LA]
+#define host_l		host_fmts[0][0][IMPACT_HQ_HOST_L]
 
 static const struct impact_host_fmt *
 host_fmt(mesa_format f)
@@ -798,6 +809,14 @@ host_fmt(mesa_format f)
    case MESA_FORMAT_A_UNORM8:
       /* ALPHA texels go up as L bytes (libGLcore 0x159 0xc00090 [T]) */
       return &host_l;
+   case MESA_FORMAT_L_UNORM16:
+      return &host_fmts[1][0][IMPACT_HQ_HOST_L];
+   case MESA_FORMAT_LA_UNORM16:
+      return &host_fmts[1][0][IMPACT_HQ_HOST_LA];
+   case MESA_FORMAT_RGBX_UNORM16:
+      return &host_fmts[1][0][IMPACT_HQ_HOST_RGB];
+   case MESA_FORMAT_RGBA_UNORM16:
+      return &host_fmts[1][0][IMPACT_HQ_HOST_RGBA];
    default:
       return &host_rgba;
    }
@@ -809,8 +828,21 @@ host_fmt16(mesa_format f)
 {
    const struct impact_host_fmt *h = host_fmt(f);
 
-   return h == &host_l ? &host_l16 : h == &host_la ? &host_la16 :
-          h == &host_rgb ? &host_rgb16 : &host_rgba16;
+   return &host_fmts[h->us][1][h->host];
+}
+
+/* RGBA host rows by the RGBA path, the others by the expand path */
+static bool
+host_is_rgba(const struct impact_host_fmt *f)
+{
+   return f->host == IMPACT_HQ_HOST_RGBA;
+}
+
+/* 16-bit host components (UNSIGNED_SHORT path) or bytes per component */
+static unsigned
+host_comps(const struct impact_host_fmt *f, unsigned bytes)
+{
+   return f->us ? bytes / 2 : bytes;
 }
 
 /* Expand-path stages for n texels per GE line (one source row): I2F of
@@ -832,7 +864,8 @@ expand_words(const struct impact_hq *hq, const struct impact_host_fmt *f,
              unsigned n, struct expand_words *s)
 {
    const uint32_t pw = hq->pp_word;
-   const unsigned comps = n * f->cpp, wpl = DIV_ROUND_UP(comps, 4);
+   const unsigned wpl = DIV_ROUND_UP(n * f->cpp, 4);
+   const unsigned comps = host_comps(f, n * f->cpp);
    const unsigned rgba = 4 * n;
    unsigned i;
 
@@ -841,7 +874,7 @@ expand_words(const struct impact_hq *hq, const struct impact_host_fmt *f,
    s->i2f[2] = pw;
    s->i2f[3] = comps / 24;
    s->i2f[4] = comps % 24;
-   s->i2f[5] = 0x3b808081;
+   s->i2f[5] = f->us ? I2F_1_65535 : I2F_1_255;
    memset(s->expand, 0, sizeof(s->expand));
    s->expand[0] = pw;
    s->expand[2] = pw;
@@ -934,7 +967,7 @@ emit_tex_chain(struct impact_context *imp, const struct impact_tex_class *cls,
    imp->tex_chain_fmt = f;
    imp->tex_chain_cls = cls;
 
-   if (f->cpp == 4) {
+   if (host_is_rgba(f)) {
       const uint32_t c[8] = {
          hq->ent229, 0, hq->ent223, hq->pp_i2f, hq->ent222, hq->pp_cmat,
          hq->ent234, hq->pp_clamp
@@ -955,8 +988,9 @@ emit_tex_chain(struct impact_context *imp, const struct impact_tex_class *cls,
 /* RGBA-ub pixel-path stages for wpl words per GE line (3D §6b, §6c):
  * I2F {4 (wpl | 1), i2f_host RGBA (0x4064), pp_word, comps / 24,
  * comps % 24, 1/255},
- * colour matrix {bytes / 8, bytes % 8}, clamp, cleanup with w0 32.0 for
- * lines that are no multiple of 8 bytes [T]
+ * colour matrix {comps / 8, comps % 8}, clamp, cleanup with w0 32.0 for
+ * lines that are no multiple of 8 bytes [T]; UNSIGNED_SHORT: the components
+ * are half the bytes, I2F 1/65535 (deeptex2 rgba16-*-us [T])
  */
 struct rgba_ub_words {
    uint32_t i2f[6], cmat[5], clamp[17], cleanup[7];
@@ -967,7 +1001,7 @@ rgba_ub_words(const struct impact_hq *hq, const struct impact_host_fmt *f,
               unsigned wpl, uint32_t cleanup_w6, struct rgba_ub_words *s)
 {
    const uint32_t pw = hq->pp_word;
-   const unsigned comps = 4 * wpl, bytes = 4 * wpl;
+   const unsigned comps = host_comps(f, 4 * wpl);
    unsigned i;
 
    s->i2f[0] = 4 * (wpl | 1);
@@ -975,9 +1009,9 @@ rgba_ub_words(const struct impact_hq *hq, const struct impact_host_fmt *f,
    s->i2f[2] = pw;
    s->i2f[3] = comps / 24;
    s->i2f[4] = comps % 24;
-   s->i2f[5] = 0x3b808081;
-   s->cmat[0] = bytes / 8;
-   s->cmat[1] = bytes % 8;
+   s->i2f[5] = f->us ? I2F_1_65535 : I2F_1_255;
+   s->cmat[0] = comps / 8;
+   s->cmat[1] = comps % 8;
    s->cmat[2] = 0;
    s->cmat[3] = s->cmat[4] = pw;
    s->clamp[0] = pw;
@@ -987,7 +1021,7 @@ rgba_ub_words(const struct impact_hq *hq, const struct impact_host_fmt *f,
    s->clamp[4] = comps % 24;
    for (i = 5; i < 17; i++)
       s->clamp[i] = f->clamp;
-   s->cleanup[0] = ((f->clamp == CLAMP_16 ? 2 * bytes : bytes) % 8) ? 0x42000000 : 0;
+   s->cleanup[0] = ((f->clamp == CLAMP_16 ? 2 * comps : comps) % 8) ? 0x42000000 : 0;
    s->cleanup[1] = 0x42010000;
    s->cleanup[2] = 4 * (wpl | 1);
    s->cleanup[3] = 1;
@@ -1168,10 +1202,10 @@ static unsigned
 ge_split(bool two_ge, unsigned n, unsigned cpp, bool contig)
 {
    const unsigned words = DIV_ROUND_UP(n * cpp, 4);
-   const unsigned u = cpp == 3 ? 6 : 2, tu = 4 * u / cpp;
+   const unsigned u = cpp % 3 ? 2 : 6, tu = 4 * u / cpp;
    unsigned a;
 
-   if (!two_ge || (words < 32 && (cpp == 4 || n <= 64)))
+   if (!two_ge || (words < 32 && (cpp >= 4 || n <= 64)))
       return 0;
    a = words / 2 / u * u * 4 / cpp;
    if (contig && n - a > 64)
@@ -1186,14 +1220,16 @@ ge_split(bool two_ge, unsigned n, unsigned cpp, bool contig)
  * d the largest divisor of H whose d rows stay within 64 words on either
  * GE; rows merge only when the strip is the whole source row and its
  * stored row a multiple of 8 bytes (RGBA8 odd and one texel wide rows keep
- * theirs, RGBA16 ones merge: deepshape 1x4 [T]).
+ * theirs, RGBA16 ones merge: deepshape 1x4 [T]).  UNSIGNED_SHORT rows (cpp 8):
+ * the same texels per line, twice the words (deeptex2 rgba16-*-us [T]).
  * Cleanup word 6: d, else H for rows of exactly one line (tw = 64 G), else 1.
  */
 static bool
-rgba_lines(bool two_ge, unsigned tw, unsigned H, bool contig, bool deep,
-           unsigned *wpl, unsigned *wpl_b, unsigned *lines, unsigned *w6)
+rgba_lines(bool two_ge, unsigned tw, unsigned H, unsigned cpp, bool contig,
+           bool deep, unsigned *wpl, unsigned *wpl_b, unsigned *lines,
+           unsigned *w6)
 {
-   const unsigned a = ge_split(two_ge, tw, 4, contig);
+   const unsigned a = ge_split(two_ge, tw, cpp, contig);
    const unsigned g = a ? 2 : 1;
    const unsigned ra = a ? a : tw, rb = a ? tw - a : 0;
    unsigned d = 1, k;
@@ -1202,8 +1238,8 @@ rgba_lines(bool two_ge, unsigned tw, unsigned H, bool contig, bool deep,
       for (k = 2; k <= H && k * MAX2(ra, rb) <= 64; k++)
          if (!(H % k))
             d = k;
-   *wpl = d * ra;
-   *wpl_b = d * rb;
+   *wpl = d * ra * cpp / 4;
+   *wpl_b = d * rb * cpp / 4;
    *lines = H / d;
    *w6 = d > 1 ? d : (contig && tw == 64 * g ? H : 1);
    return true;
@@ -1230,22 +1266,23 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
    const unsigned row_words = DIV_ROUND_UP(rowbytes, 4);
    const bool dma_coalesce = tw == W && !(rowbytes % 8) && spitch == rowbytes;
    const bool two_ge = imp->cmd.num_ge > 1;
-   const bool rgba = f->cpp == 4;
+   const bool rgba = host_is_rgba(f);
    /* texels of the first GE when two share the rows, 0 for one GE */
-   const unsigned ta = rgba ? ge_split(two_ge, tw, 4, tw == W) :
-                              ge_split(two_ge, tw, f->cpp, tw == W);
+   const unsigned ta = ge_split(two_ge, tw, f->cpp, tw == W);
    const bool split = ta != 0;
    unsigned wpl, wpl_b, lines, gebytes;
    uint32_t r159v;
    const uint32_t e34[5] = { dx + x0, dy, tw, H, (H << 16) | tw };
-   static const uint32_t e43[6] = { 0, 0, 0, 0, 1, 0 };
+   /* word 4: host component type, 1 bytes, 3 UNSIGNED_SHORT [T] */
+   const uint32_t e43[6] = { 0, 0, 0, 0, f->us ? 3 : 1, 0 };
    static const uint32_t r156[1][2] = { { 0x156, 0xffffffff } };
 
    uint32_t xw[8], pitch = spitch, crows = H * D, cbytes = rowbytes, dma[3];
    unsigned w6 = 1;
 
    if (rgba) {
-      rgba_lines(two_ge, tw, H, tw == W, f->clamp == CLAMP_16, &wpl, &wpl_b, &lines, &w6);
+      rgba_lines(two_ge, tw, H, f->cpp, tw == W, f->clamp == CLAMP_16, &wpl, &wpl_b,
+                 &lines, &w6);
       gebytes = 4 * (wpl_b ? wpl_b : wpl);
    } else if (split) {
       /* 0x159 carries the second GE's line: the first's is whole words */
@@ -1281,13 +1318,14 @@ upload_strip(struct impact_context *imp, const struct impact_tex_class *cls,
       rgba_ub_path(imp, f, wpl, wpl_b, w6, two_ge && !split);
    else
       emit_expand_path(imp, f, split ? ta : tw, split ? tw - ta : 0, two_ge && !split);
-   /* 0x159: word parity and unused bytes of the (second GE's) line, of its
-    * 16-bit components with 12/16-bit storage (deeptex small levels [T])
+   /* 0x159: word parity and unused bytes of the (second GE's) line in its
+    * stored components, 16-bit with 12/16-bit storage (deeptex small levels,
+    * deeptex2 *-us [T])
     */
    {
-      const bool deep = f->clamp == CLAMP_16;
-      const unsigned gb = deep ? 2 * gebytes : gebytes;
-      const unsigned ow = deep ? DIV_ROUND_UP(gb, 4) : (wpl_b ? wpl_b : wpl);
+      const unsigned comps = host_comps(f, gebytes);
+      const unsigned gb = f->clamp == CLAMP_16 ? 2 * comps : comps;
+      const unsigned ow = DIV_ROUND_UP(gb, 4);
 
       r159v = 0x00c00000 | cls->r159 | ((ow & 1) << 16);
       if (!rgba)
@@ -1340,6 +1378,25 @@ tex_env(struct impact_context *imp, const struct impact_texobj *t, GLenum mode)
    if (imp->tx && impact_texext_select(&t->base.base, &sel))
       return sel.alpha ? 3 << 1 : env_bits(mode);
    return t->cls->alpha ? 3 << 1 : env_bits(mode);
+}
+
+/* Rule 12: 12/16-bit RGB/RGBA with C = 2: 0x1a1 = 0 at the end of each
+ * load, TexImage levels, TexSubImage and 3D (deeptex, deeptex2 chains, s-*,
+ * t3-rgba16 [T]); a 3D draw sends it again (tex_rule12)
+ */
+static bool
+tex_rule12(const struct impact_tex_class *cls)
+{
+   return cls->big && cls->size == 2 && cls->kind >= IMPACT_TEX_RGB;
+}
+
+static void
+tex_load_end_1a1(struct impact_context *imp, const struct impact_texobj *t)
+{
+   if (!tex_rule12(t->cls))
+      return;
+   impact_reg1(&imp->cmd, 0x1a1, 0, imp->hq->tag_1a1);
+   imp->ld_r1a1 = 0;
 }
 
 static void
@@ -1400,6 +1457,7 @@ emit_level_upload(struct impact_context *imp, const struct impact_texobj *t,
    impact_reg1(cb, 0x181, 0, hq->tag_181);
    imp->r181 = 0;
    imp->r181_valid = true;
+   tex_load_end_1a1(imp, t);
 }
 
 /* TexImage3DEXT of the vendor client: 2D setup with the 3D 0x1a2, chain
@@ -1452,11 +1510,12 @@ emit_upload_3d(struct impact_context *imp, const struct impact_texobj *t,
    impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
    upload_strip(imp, t->cls, f, sel, W, H, D, 0, W, 0, 0, tex_pitch(W, f), 0);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
+   tex_load_end_1a1(imp, t);
 }
 
 /* Host layout an image goes up in: L/LA/RGB storage by the expand path,
  * except non-power-of-two images (traced only as INVALID_VALUE) [T];
- * 12/16-bit luminance as RGBA host bytes
+ * 16-bit images by the UNSIGNED_SHORT paths
  */
 static const struct impact_host_fmt *
 upload_fmt(const struct impact_texobj *t, const struct gl_texture_image *img)
@@ -1479,6 +1538,43 @@ tex_pitch(unsigned W, const struct impact_host_fmt *f)
    return ALIGN(W * f->cpp, 4);
 }
 
+/* One row of W stored texels (src layout, sbytes each) in the host layout
+ * f: L, LA, RGB storage as RGBA for the RGBA path, RGBX16 as RGB16 rows
+ */
+static void
+convert_row(GLubyte *dst, const GLubyte *s, unsigned W,
+            const struct impact_host_fmt *src, unsigned sbytes,
+            const struct impact_host_fmt *f)
+{
+   const unsigned sn = src->host + 1, dn = f->host + 1;
+   const unsigned one = f->us ? 0xffff : 0xff;
+   unsigned x, c;
+
+   for (x = 0; x < W; x++, s += sbytes) {
+      unsigned v[4];
+
+      for (c = 0; c < sn; c++) {
+         v[c] = src->us ? ((const uint16_t *) s)[c] : s[c];
+         if (src->us != f->us)
+            v[c] = f->us ? v[c] * 257 : (v[c] * 255 + 32767) / 65535;
+      }
+      if (sn <= 2) {
+         v[3] = sn == 2 ? v[1] : one;
+         v[1] = v[2] = v[0];
+      } else if (sn == 3) {
+         v[3] = one;
+      }
+      for (c = 0; c < dn; c++) {
+         const unsigned k = dn == 2 && c == 1 ? 3 : c;
+
+         if (f->us)
+            ((uint16_t *) dst)[dn * x + c] = v[k];
+         else
+            dst[dn * x + c] = v[k];
+      }
+   }
+}
+
 /* A W x H rectangle at x0, y0 of an image slice as rows of the host
  * layout f at tex_pitch(W)
  */
@@ -1488,6 +1584,7 @@ copy_rect(struct gl_context *ctx, struct gl_texture_image *img,
           const struct impact_host_fmt *f, unsigned pitch, GLubyte *dst)
 {
    const struct impact_host_fmt *src = host_fmt(img->TexFormat);
+   const unsigned sbytes = _mesa_get_format_bytes(img->TexFormat);
    GLubyte *map;
    GLint stride;
    unsigned x, y;
@@ -1499,17 +1596,10 @@ copy_rect(struct gl_context *ctx, struct gl_texture_image *img,
    for (y = 0; y < H; y++, dst += pitch) {
       const GLubyte *s = map + y * stride;
 
-      if (src->cpp == f->cpp) {
+      if (sbytes == f->cpp && src->host == f->host)
          memcpy(dst, s, W * f->cpp);
-      } else {
-         /* L, LA, RGB storage as RGBA for the RGBA path */
-         for (x = 0; x < W; x++, s += src->cpp) {
-            dst[4 * x + 0] = s[0];
-            dst[4 * x + 1] = src == &host_rgb ? s[1] : s[0];
-            dst[4 * x + 2] = src == &host_rgb ? s[2] : s[0];
-            dst[4 * x + 3] = src == &host_la ? s[1] : 0xff;
-         }
-      }
+      else
+         convert_row(dst, s, W, src, sbytes, f);
       /* ALPHA images are stored with zero colour, the board sees RGBA */
       if (f == &host_rgba && img->_BaseFormat == GL_ALPHA &&
           img->TexFormat != MESA_FORMAT_A_UNORM8)
@@ -1518,6 +1608,19 @@ copy_rect(struct gl_context *ctx, struct gl_texture_image *img,
    }
    ctx->Driver.UnmapTextureImage(ctx, img, slice);
    return true;
+}
+
+/* The stored texels are the host layout f byte for byte */
+static bool
+host_rows_same(const struct gl_texture_image *img,
+               const struct impact_host_fmt *f)
+{
+   const struct impact_host_fmt *src = host_fmt(img->TexFormat);
+
+   return _mesa_get_format_bytes(img->TexFormat) == f->cpp &&
+          src->host == f->host && src->us == f->us &&
+          !(f == &host_rgba && img->_BaseFormat == GL_ALPHA &&
+            img->TexFormat != MESA_FORMAT_A_UNORM8);
 }
 
 /* One slice of an image as rows of the host layout f at tex_pitch */
@@ -1675,10 +1778,8 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
    int sel;
 
    /* the image's own rows when they are the DMA's */
-   if (own && host_fmt(img->TexFormat) == f &&
-       (GLuint) impact_teximage(img)->sw.RowStride == pitch &&
-       !(f == &host_rgba && img->_BaseFormat == GL_ALPHA &&
-         img->TexFormat != MESA_FORMAT_A_UNORM8)) {
+   if (own && host_rows_same(img, f) &&
+       (GLuint) impact_teximage(img)->sw.RowStride == pitch) {
       bo = own;
    } else {
       bo = (IMPACT_DEBUG & IMPACT_DEBUG_SUB_STAGING) ? NULL :
@@ -1711,6 +1812,7 @@ upload_level(struct impact_context *imp, struct impact_texobj *t,
 }
 
 static bool is_mipmap_filter(GLenum f);
+static bool deep_source(GLenum type);
 
 /* 3D textures on the board as the vendor takes them: one level, width
  * >= 2, power-of-two sides, depth <= 16 (0x18a table), MIN NEAREST or
@@ -1992,8 +2094,13 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
    imp->tex_on = true;
    tex_draw_sel(imp, t);
    {
-      const uint32_t setup[2][3] = {
+      /* rule 12 at every 3D draw: 0x1a1 = 0 between 0x18a and 0x180
+       * (mgrTM_DrawSetup 0x0d99fb68 [S], deeptex2 t3-rgba16, redraw [T])
+       */
+      const bool r12 = tex_rule12(t->cls);
+      uint32_t setup[3][3] = {
          { 0x18a, w.r18a, hq->tag_18a },
+         { 0x1a1, 0, hq->tag_1a1 },
          { 0x180, 0x800000 | t->cls->r180 | wrap_r |
                   (min == GL_LINEAR ? 0x40 : 0) |
                   impact_tex_filter_word(min, samp->Attrib.MagFilter,
@@ -2018,7 +2125,11 @@ emit_texture_state_3d(struct impact_context *imp, struct impact_texobj *t,
          { 0x18c, (W << 13) | H, hq->tag_18c },
       };
 
-      impact_reglist(cb, setup, 2);
+      if (r12)
+         imp->ld_r1a1 = 0;
+      else
+         memcpy(setup[1], setup[2], sizeof(setup[1]));
+      impact_reglist(cb, (const uint32_t (*)[3]) setup, r12 ? 3 : 2);
       impact_op0(cb, IMP_OP_TEX_ENABLE);
       impact_reglist(cb, &r111, 1);
       impact_op1(cb, IMP_OP_TEX_DRAW_5F, 0);
@@ -2147,7 +2258,7 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
       if (!t->base.dirty && t->resident)
          return true;
       t->cls = tex_class(imp->screen, img0->_BaseFormat,
-                         img0->InternalFormat, false);
+                         img0->InternalFormat, imp->screen->tram_big);
       tram_release(imp->screen, t);
       if (!assign_slots_3d(imp->screen, t, img0->Width, img0->Height,
                            img0->Depth) || !upload_3d(imp, t, img0)) {
@@ -2391,14 +2502,6 @@ impact_emit_texture_state(struct impact_context *imp)
          { 0x18c, (dw << 13) | dh, hq->tag_18c },
       };
 
-      /* rule 12: 12/16-bit RGB/RGBA with C = 2, 0x1a1 = 0 after the load's
-       * (mgrTM_DrawSetup 0x0d99fb68 [S], deeptex rgb12 / rgba16 [T])
-       */
-      if (t->cls->big && t->cls->size == 2 && t->cls->kind >= IMPACT_TEX_RGB &&
-          imp->ld_valid && imp->ld_r1a1) {
-         impact_reg1(cb, 0x1a1, 0, hq->tag_1a1);
-         imp->ld_r1a1 = 0;
-      }
       if (detail)
          emit_detail(imp, tobj, detail);
       impact_reg1(cb, 0x180, r180, hq->tag_180);
@@ -2430,6 +2533,65 @@ impact_emit_texture_state(struct impact_context *imp)
    }
 }
 
+/* Source types with more than 8 bits per component */
+static bool
+deep_source(GLenum type)
+{
+   switch (type) {
+   case GL_UNSIGNED_SHORT:
+   case GL_SHORT:
+   case GL_UNSIGNED_INT:
+   case GL_INT:
+   case GL_FLOAT:
+   case GL_HALF_FLOAT:
+   case GL_UNSIGNED_INT_10_10_10_2:
+   case GL_UNSIGNED_INT_2_10_10_10_REV:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/*
+ * 16-bit images of 1D/2D textures whose class stores 8 or 12/16 bits, for
+ * the UNSIGNED_SHORT host path from wider sources (libGLcore: deeptex,
+ * deeptex2 *-us, 8-bit l8-64-us / rgba8-32-us [T]; other wide types go up
+ * the same way: I).  Generic RGB/RGBA (texture_shrink may store them 4-bit,
+ * no traced 16-bit host load) and the 4-bit formats keep 8-bit images.
+ */
+static mesa_format
+image16_format(struct gl_context *ctx, GLenum target, GLint ifmt)
+{
+   const GLenum base = _mesa_base_tex_format(ctx, ifmt);
+   const unsigned kind = base == GL_LUMINANCE ? IMPACT_TEX_L :
+                         base == GL_LUMINANCE_ALPHA ? IMPACT_TEX_LA :
+                         base == GL_RGB ? IMPACT_TEX_RGB : IMPACT_TEX_RGBA;
+   unsigned size;
+
+   if (!IMPACT_CONTEXT(ctx)->screen->tram_big ||
+       (IMPACT_DEBUG & (IMPACT_DEBUG_RGBA_TEX | IMPACT_DEBUG_NO_DEEP)) ||
+       (target != GL_TEXTURE_2D && target != GL_PROXY_TEXTURE_2D &&
+        target != GL_TEXTURE_1D && target != GL_PROXY_TEXTURE_1D) ||
+       _mesa_is_compressed_format(ctx, ifmt) ||
+       ifmt == GL_RGB || ifmt == GL_RGBA || ifmt == 3 || ifmt == 4)
+      return MESA_FORMAT_NONE;
+   size = tex_size(true, kind, ifmt);
+   if (!size)
+      return MESA_FORMAT_NONE;
+   switch (base) {
+   case GL_LUMINANCE:
+      return MESA_FORMAT_L_UNORM16;
+   case GL_LUMINANCE_ALPHA:
+      return MESA_FORMAT_LA_UNORM16;
+   case GL_RGB:
+      return MESA_FORMAT_RGBX_UNORM16;
+   case GL_RGBA:
+      return MESA_FORMAT_RGBA_UNORM16;
+   default:
+      return MESA_FORMAT_NONE;
+   }
+}
+
 static mesa_format
 impactChooseTextureFormat(struct gl_context *ctx, GLenum target,
                           GLint internalFormat, GLenum format, GLenum type)
@@ -2438,6 +2600,11 @@ impactChooseTextureFormat(struct gl_context *ctx, GLenum target,
     * the RGBA images of the earlier path
     */
    if (!(IMPACT_DEBUG & IMPACT_DEBUG_RGBA_TEX)) {
+      const mesa_format f16 = deep_source(type) ?
+         image16_format(ctx, target, internalFormat) : MESA_FORMAT_NONE;
+
+      if (f16 != MESA_FORMAT_NONE)
+         return f16;
       switch (_mesa_base_tex_format(ctx, internalFormat)) {
       case GL_LUMINANCE:
          return MESA_FORMAT_L_UNORM8;
@@ -2518,13 +2685,15 @@ sub_strip(const struct impact_context *imp, unsigned x, unsigned left)
  * the draw state stays.  A rectangle libGLcore takes: (x + w) % 32 == 0 or
  * x + w == W, and w >= 32 or w == W (its check at 0x0d9793bc, else
  * INVALID_VALUE [T dis]).  Rows over two GEs split as ge_split (subtex2,
- * subtex3 [T]).  Other rectangles, formats without a traced sub-load
- * (ALPHA, INTENSITY, 12/16-bit L) and 3D reload the level, as on boards
- * other than HQ4 (Indigo2: other libGLcore, not traced).
+ * subtex3 [T]).  12/16-bit levels the same way, RGB/RGBA ones ending with
+ * 0x1a1 = 0, the host path the call's type (deeptex2 s-* [T]).  Other
+ * rectangles, formats without a traced sub-load (ALPHA, INTENSITY) and 3D
+ * reload the level, as on boards other than HQ4 (Indigo2: other libGLcore,
+ * not traced).
  */
 static bool
 sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
-         unsigned y, unsigned w, unsigned h)
+         unsigned y, unsigned w, unsigned h, GLenum type)
 {
    struct impact_context *imp = IMPACT_CONTEXT(ctx);
    struct gl_texture_object *tobj = img->TexObject;
@@ -2555,15 +2724,15 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
       return false;
    if (((x + w) % 32 && x + w != W) || (w < 32 && w != W))
       return false;
-   f = upload_fmt(t, img);
-   /* 12/16-bit sub-loads: not traced, the level again */
-   if (t->cls->alpha || f != host_fmt(img->TexFormat) || t->cls->size == 2 ||
-       img->_BaseFormat == GL_ALPHA || img->_BaseFormat == GL_INTENSITY)
+   if (t->cls->alpha || img->_BaseFormat == GL_ALPHA || img->_BaseFormat == GL_INTENSITY)
       return false;
+   f = upload_fmt(t, img);
+   /* a byte source into a 16-bit image: the byte path, its texels exact */
+   if (f->us && !deep_source(type))
+      f = &host_fmts[0][f->clamp == CLAMP_16][f->host];
 
    own = impact_teximage(img)->bo;
-   if (own && !(IMPACT_DEBUG & IMPACT_DEBUG_SUB_STAGING) && host_fmt(img->TexFormat) == f &&
-       !(f == &host_rgba && img->_BaseFormat == GL_ALPHA && img->TexFormat != MESA_FORMAT_A_UNORM8)) {
+   if (own && !(IMPACT_DEBUG & IMPACT_DEBUG_SUB_STAGING) && host_rows_same(img, f)) {
       /* the image's own rows: no copy, the rectangle at its offset and row pitch */
       bo = own;
       pitch = impact_teximage(img)->sw.RowStride;
@@ -2634,10 +2803,65 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
    impact_op0(cb, IMP_OP_TEXLOAD_END);
    impact_op0(cb, IMP_OP_RSS_RESTORE);
    impact_reg1(cb, 0x181, imp->r181, hq->tag_181);
+   tex_load_end_1a1(imp, t);
    tex_load_sel(imp, t);
    if (bo != own && !stream)
       impact_staging_put(imp, bo);
    return true;
+}
+
+/*
+ * An 8-bit 2D image as the 16-bit format f16 (texels x 257): a wider
+ * TexSubImage source into an image stored from bytes, which libGLcore
+ * loads by the UNSIGNED_SHORT path (deeptex2 s-*-sub with US [T])
+ */
+static bool
+widen_image(struct gl_context *ctx, struct gl_texture_image *img,
+            mesa_format f16)
+{
+   const struct impact_host_fmt *src = host_fmt(img->TexFormat);
+   const unsigned sbytes = _mesa_get_format_bytes(img->TexFormat);
+   const unsigned dbytes = _mesa_get_format_bytes(f16);
+   const unsigned sn = src->host + 1, dn = dbytes / 2;
+   const unsigned W = img->Width, H = img->Height;
+   uint16_t *tmp = malloc((size_t) W * H * dbytes), *d = tmp;
+   GLubyte *map;
+   GLint stride;
+   unsigned x, y, c;
+
+   if (!tmp)
+      return false;
+   ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, W, H, GL_MAP_READ_BIT,
+                               &map, &stride);
+   if (!map) {
+      free(tmp);
+      return false;
+   }
+   for (y = 0; y < H; y++) {
+      const GLubyte *s = map + y * stride;
+
+      for (x = 0; x < W; x++, s += sbytes)
+         for (c = 0; c < dn; c++)
+            *d++ = c < sn ? s[c] * 257 : 0xffff;
+   }
+   ctx->Driver.UnmapTextureImage(ctx, img, 0);
+   ctx->Driver.FreeTextureImageBuffer(ctx, img);
+   img->TexFormat = f16;
+   if (!ctx->Driver.AllocTextureImageBuffer(ctx, img)) {
+      free(tmp);
+      return false;
+   }
+   ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, W, H, GL_MAP_WRITE_BIT,
+                               &map, &stride);
+   if (map) {
+      for (y = 0; y < H; y++)
+         memcpy(map + y * stride, tmp + (size_t) y * W * dn, (size_t) W * dbytes);
+      ctx->Driver.UnmapTextureImage(ctx, img, 0);
+   }
+   free(tmp);
+   /* swrast's texel fetch of the new format; the board state is unchanged */
+   _swrast_InvalidateState(ctx, _NEW_TEXTURE_OBJECT);
+   return map != NULL;
 }
 
 static void
@@ -2648,11 +2872,20 @@ impactTexSubImage(struct gl_context *ctx, GLuint dims,
                   GLenum format, GLenum type, const GLvoid *pixels,
                   const struct gl_pixelstore_attrib *packing)
 {
+   if (dims == 2 && deep_source(type) && !host_fmt(texImage->TexFormat)->us) {
+      const mesa_format f16 = image16_format(ctx, texImage->TexObject->Target,
+                                             texImage->InternalFormat);
+
+      if (f16 != MESA_FORMAT_NONE && !widen_image(ctx, texImage, f16)) {
+         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexSubImage2D");
+         return;
+      }
+   }
    _mesa_store_texsubimage(ctx, dims, texImage, xoffset, yoffset, zoffset,
                            width, height, depth, format, type, pixels, packing);
    if (!width || !height || !depth)
       return;
-   if (dims != 2 || !sub_load(ctx, texImage, xoffset, yoffset, width, height))
+   if (dims != 2 || !sub_load(ctx, texImage, xoffset, yoffset, width, height, type))
       mark_dirty(ctx, texImage->TexObject);
 }
 
