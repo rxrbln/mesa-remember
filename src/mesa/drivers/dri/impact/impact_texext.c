@@ -1400,8 +1400,9 @@ tx_PopAttrib(void)
 const char *
 impact_texext_extensions(struct impact_context *imp)
 {
+   /* Mesa's string ends each name with a space, these too (piglit glinfo) */
    static const char names[] =
-      " GL_SGIS_detail_texture GL_SGIS_texture_select GL_SGI_texture_color_table";
+      "GL_SGIS_detail_texture GL_SGIS_texture_select GL_SGI_texture_color_table ";
    struct impact_texext *tx = imp->tx;
    const char *img = dri_imaging_extensions(&imp->glCtx);
    char *base = NULL;
