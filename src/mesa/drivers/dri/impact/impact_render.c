@@ -50,6 +50,7 @@
 #include "main/bufferobj.h"
 #include "main/condrender.h"
 #include "vbo/vbo.h"
+#include "vbo/vbo_private.h"
 #include "util/hash_table.h"
 #include <xf86drm.h>
 #include "math/m_matrix.h"
@@ -1336,6 +1337,7 @@ direct_elts(struct impact_context *imp, const struct _mesa_prim *prim, unsigned 
 struct impact_dl {
    struct gl_buffer_object *vbo, *ibo;
    const void *ib_ptr;
+   const void *data[4];		/* pos, colour, normal, tex arrays in the list's buffer */
    unsigned nr_prims, ib_shift, flags;
    GLfloat nscale;
    uint32_t handle;		/* 0: the kernel took no list */
@@ -1351,6 +1353,7 @@ dl_hash(const void *key)
 
    h = _mesa_hash_data_with_seed(&d->ibo, sizeof(d->ibo), h);
    h = _mesa_hash_data_with_seed(&d->ib_ptr, sizeof(d->ib_ptr), h);
+   h = _mesa_hash_data_with_seed(d->data, sizeof(d->data), h);
    h = _mesa_hash_data_with_seed(&d->flags, sizeof(d->flags), h);
    for (i = 0; i < d->nr_prims; i++) {
       h = _mesa_hash_data_with_seed(&d->prims[i].start, sizeof(GLuint), h);
@@ -1366,6 +1369,7 @@ dl_equal(const void *a, const void *b)
    unsigned i;
 
    if (x->vbo != y->vbo || x->ibo != y->ibo || x->ib_ptr != y->ib_ptr ||
+       memcmp(x->data, y->data, sizeof(x->data)) ||
        x->nr_prims != y->nr_prims || x->ib_shift != y->ib_shift ||
        x->flags != y->flags || x->nscale != y->nscale)
       return false;
@@ -1417,6 +1421,27 @@ dl_flags(const struct impact_vsrc *s)
           s->pos.size << 14 | s->color.size << 17 | s->tex.size << 20 | s->normal.size << 23;
 }
 
+/*
+ * A display list's draw: vbo_save binds the list's own VAO (name ~0, as
+ * vbo's immediate-mode VAO and the empty VAO, which are not lists).  Its
+ * buffer is not written after the compile; any other buffer may be
+ * (ListState.CallDepth is 1 outside lists too).
+ */
+static bool
+dl_playback(struct gl_context *ctx)
+{
+   const struct gl_vertex_array_object *vao = ctx->Array._DrawVAO;
+
+   return vao && vao->Name == ~0u && vao != vbo_context(ctx)->VAO &&
+          vao != ctx->Array._EmptyVAO;
+}
+
+static const void *
+dl_array(const struct impact_attr *a, bool used)
+{
+   return used && a->stride ? a->data : NULL;
+}
+
 /* the attribute from the draw's buffer object or constant */
 static bool
 dl_attr_ok(const struct impact_attr *a, bool used, const struct gl_buffer_object *vbo)
@@ -1442,7 +1467,7 @@ dl_draw(struct impact_context *imp, const struct _mesa_prim *prim, unsigned nr_p
    uint32_t *p;
 
    if (!imp->screen->cmd_lists || (IMPACT_DEBUG & IMPACT_DEBUG_NO_LISTS) ||
-       !ctx->ListState.CallDepth || !vbo || nr_prims > IMPACT_DL_MAX_PRIMS ||
+       !dl_playback(ctx) || !vbo || nr_prims > IMPACT_DL_MAX_PRIMS ||
        (ib && !ib->obj) || impact_offset_face_split(ctx) ||
        !dl_attr_ok(&s->color, s->use_color, vbo) || !dl_attr_ok(&s->normal, s->use_normal, vbo) ||
        !dl_attr_ok(&s->tex, s->use_tex, vbo))
@@ -1456,6 +1481,10 @@ dl_draw(struct impact_context *imp, const struct _mesa_prim *prim, unsigned nr_p
    k.d.ibo = ib ? ib->obj : NULL;
    k.d.ib_ptr = ib ? ib->ptr : NULL;
    k.d.ib_shift = ib ? ib->index_size_shift : 0;
+   k.d.data[0] = dl_array(&s->pos, true);
+   k.d.data[1] = dl_array(&s->color, s->use_color);
+   k.d.data[2] = dl_array(&s->normal, s->use_normal);
+   k.d.data[3] = dl_array(&s->tex, s->use_tex);
    k.d.nr_prims = nr_prims;
    k.d.flags = dl_flags(s);
    k.d.nscale = s->nscale;
