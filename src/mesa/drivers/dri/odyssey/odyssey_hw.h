@@ -70,6 +70,8 @@
 #define ODY_R_3B		0x0001203b	/* 8 words */
 #define ODY_R_38		0x00013c38	/* 16 words */
 #define ODY_R_18		0x00010018
+#define ODY_R_LUT_RG(i)		(0x00013e00 + (i))	/* 16 words: colour-table LUT R12 << 12 | G12, entries 16i.. */
+#define ODY_R_LUT_BA(i)		(0x00013e10 + (i))	/* 16 words: B12 << 12 | A12 */
 #define ODY_R_06		0x00010406
 #define ODY_R_CLIPCTL		0x00010841	/* 2 words */
 #define ODY_R_CLIPBASE		0x00010840	/* 2 words */

@@ -270,6 +270,7 @@ struct ody_context {
 	unsigned hold_close_ndw;
 	struct ody_bo *xfer_next;	/* stage of the transfer after the next batch */
 	struct drm_odyssey_xfer xfer_args;
+	struct ody_bo *lut_stage;	/* colour-table DrawPixels staging level (ody_tex_lut_draw) */
 	uint64_t last_fence;
 	/* asynchronous submission: batches queued to a submit thread (odyssey_cmd.c) */
 	bool async;
@@ -299,6 +300,7 @@ struct ody_context {
 	unsigned stats_every;		/* ODYSSEY_STATS=N > 1: print every N swaps, else 256 */
 	bool no_direct;			/* ODYSSEY_DIRECT=0: every draw through tnl */
 	bool imaging;			/* dri_imaging subset installed */
+	bool imaging_board;		/* ODYSSEY_IMAGING_BOARD=1: colour tables on the board */
 	unsigned gen_mipmap;		/* ODYSSEY_GENMIPMAP: 0 host, 1 board NEAREST, 2 board box */
 	GLuint *direct_elts;		/* indices of a direct indexed draw */
 	GLuint direct_elts_size;
@@ -447,6 +449,8 @@ void ody_cmd_flush(struct ody_context *octx);
 void ody_cmd_drain(struct ody_context *octx);
 void ody_cmd_finish(struct ody_context *octx);
 void ody_cmd_finish_hold(struct ody_context *octx, enum ody_pixel_end end);
+bool ody_tex_lut_draw(struct ody_context *octx, int x, int y, unsigned w, unsigned h,
+		      const GLubyte *rgba, const GLfloat lut[256][4]);
 void ody_cmd_flush_xfer(struct ody_context *octx, enum ody_pixel_end end,
 			const struct drm_odyssey_xfer *xf, struct ody_bo *stage);
 unsigned ody_pixel_end_words(const struct ody_context *octx, enum ody_pixel_end kind, bool unit,

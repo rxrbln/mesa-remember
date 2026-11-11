@@ -948,6 +948,186 @@ static void ody_tex_reduce_levels(struct ody_context *octx, struct ody_tex_obj *
 	s->ge.nprog = 0;
 }
 
+/*
+ * A colour-table DrawPixels on the board as libGLcore draws it
+ * (irixemu c-colortable-draw, c-ct-*, T): the image staged in texture
+ * memory, then drawn into the window as a textured rectangle through level
+ * table entry 60 with the LUT on (0x11c16 w4 bit 0).  libGLcore stages
+ * through the pixel path into an 8-byte object (format 0x8210); here the
+ * stage is an RGBA8 level of 512x64 loaded by the texture PIO path (the
+ * LUT on an RGBA8 source is I).  rgba: w x h RGBA bytes, rows bottom up;
+ * (x, y) the window position of the bottom left pixel.
+ */
+static uint32_t ody_log2(unsigned v);
+
+#define ODY_LUT_STAGE_W		512
+#define ODY_LUT_STAGE_H		64
+
+bool ody_tex_lut_draw(struct ody_context *octx, int x, int y, unsigned w, unsigned h,
+		      const GLubyte *rgba, const GLfloat lut[256][4])
+{
+	static const uint32_t prologue[] = {
+		0x28008000, 0x60808037, 0x28008001, 0x60008203, 0x28008002, 0x60808062,
+	};
+	const struct ody_storage *st = &ody_storages[ODY_ST_RGBA8];
+	const unsigned cols = ody_tex_cols(ODY_LUT_STAGE_W);
+	struct ody_renderbuffer *t = octx->target;
+	uint32_t words[2][256], buffer[4];
+	unsigned cx, cy, i, j, c;
+	GLubyte *chunk;
+	int ox, oy, H;
+
+	if (!t || !t->bo || !ody_rb_window(t))
+		return false;
+	if (!octx->lut_stage) {
+		octx->lut_stage = ody_board_alloc(octx, ODYSSEY_GEM_TYPE_TEXTURE, ODY_LUT_STAGE_W,
+						  ODY_LUT_STAGE_H, st->cpp,
+						  (uint64_t)ody_level_units(ODY_LUT_STAGE_W, ODY_LUT_STAGE_H, 1,
+									    st->cpp) * 16);
+		if (!octx->lut_stage)
+			return false;
+	}
+	chunk = malloc((size_t)ODY_LUT_STAGE_W * ODY_LUT_STAGE_H * 4);
+	if (!chunk)
+		return false;
+	/* 12-bit components, two per word (c-ct-*, T) */
+	for (i = 0; i < 256; i++) {
+		uint32_t v[4];
+
+		for (c = 0; c < 4; c++)
+			v[c] = (uint32_t)(CLAMP(lut[i][c], 0.0f, 1.0f) * 4095.0f + 0.5f);
+		words[0][i] = v[0] << 12 | v[1];
+		words[1][i] = v[2] << 12 | v[3];
+	}
+	ody_window_origin(octx, t, &ox, &oy);
+	H = (int)t->base.Base.Height;
+	for (cy = 0; cy < h; cy += ODY_LUT_STAGE_H) {
+		const unsigned ch = MIN2(ODY_LUT_STAGE_H, h - cy);
+
+		for (cx = 0; cx < w; cx += ODY_LUT_STAGE_W) {
+			const unsigned cw = MIN2(ODY_LUT_STAGE_W, w - cx);
+			const float x0 = (float)(x + ox + (int)cx), x1 = x0 + cw;
+			/* board rows from the top, the sample offset as libGLcore (479.996 for row 0 of 480) */
+			const float y0 = (float)(H - y - (int)cy + oy) - 1.0f / 256.0f;
+			const float y1 = y0 - ch;
+			struct ody_hw *s;
+
+			for (j = 0; j < ch; j++)
+				memcpy(chunk + (size_t)j * cw * 4, rgba + ((size_t)(cy + j) * w + cx) * 4,
+				       (size_t)cw * 4);
+			ody_cmd_use_bo(octx, octx->lut_stage);
+			ody_tex_pio(octx, ODY_ST_RGBA8, octx->lut_stage->board_base, cols, chunk, cw, ch);
+			/* a new batch: the kernel puts the window clip back */
+			ody_cmd_flush(octx);
+			ody_validate(&octx->ctx);
+			memcpy(buffer, octx->hw.buffer, sizeof(buffer));
+			s = ody_hw_oob(octx);
+			ody_cmd_use_bo(octx, octx->lut_stage);
+			ody_cmd_space(octx, 160 + 2 * 16 * 17);
+			ody_emit_sync(octx);
+			memcpy(octx->cmd + octx->cmd_count, prologue, sizeof(prologue));
+			octx->cmd_count += ARRAY_SIZE(prologue);
+			ody_out(octx, ODY_R_TEXLEVEL(ODY_TEX_REDUCE_ENTRY));
+			ody_out(octx, octx->lut_stage->board_base);
+			ody_out(octx, st->level_fmt << 16 | cols);
+			ody_out(octx, 0);
+			ody_emit_sync(octx);
+			s->enables = ody_pixel_enables(s->enables);
+			s->enables2 = 0x00002410;
+			ody_out(octx, ODY_R_ENABLES);
+			ody_out(octx, s->enables);
+			ody_out(octx, ODY_R_ENABLES2);
+			ody_out(octx, s->enables2);
+			ody_emit_sync_long(octx);
+			ody_out(octx, ODY_R_BUFFER);
+			for (i = 0; i < 4; i++)
+				ody_out(octx, buffer[i]);
+			ody_emit_sync_after(octx);
+			memset(s->texsetup, 0, sizeof(s->texsetup));
+			s->texsetup[0] = ody_log2(ODY_LUT_STAGE_W) << 10 | ody_log2(ODY_LUT_STAGE_H) << 5;
+			s->texsetup[1] = ODY_LUT_STAGE_W;
+			s->texsetup[2] = ODY_LUT_STAGE_H;
+			s->texsetup[4] = 0x03640001;
+			ody_out(octx, ODY_R_TEXSETUP);
+			for (i = 0; i < 7; i++)
+				ody_out(octx, s->texsetup[i]);
+			s->blend[0] = 0x200;
+			s->blend[1] = s->blend[2] = 0;
+			ody_out(octx, ODY_R_BLEND);
+			for (i = 0; i < 3; i++)
+				ody_out(octx, s->blend[i]);
+			memset(s->texenv, 0, sizeof(s->texenv));
+			s->texenv[0] = 1;
+			ody_out(octx, ODY_R_TEXENV);
+			for (i = 0; i < 5; i++)
+				ody_out(octx, s->texenv[i]);
+			ody_out(octx, ODY_R_3E);
+			for (i = 0; i < 3; i++)
+				ody_out(octx, 0);
+			ody_out(octx, ODY_R_3B);
+			for (i = 0; i < 4; i++) {
+				ody_out(octx, 0x1000);
+				ody_out(octx, 0);
+			}
+			ody_out(octx, ODY_R_38);
+			for (i = 0; i < 16; i++)
+				ody_out(octx, 0);
+			ody_out(octx, ODY_R_06);
+			ody_out(octx, ODY_TEX_REDUCE_ENTRY);
+			ody_emit_sync(octx);
+			ody_out(octx, ODY_R_18);
+			ody_emit_sync(octx);
+			ody_out(octx, ODY_R_MASKS);
+			ody_out(octx, s->masks);
+			ody_out(octx, ODY_R_SCISSOR);
+			ody_out(octx, octx->px_scissor[0]);
+			ody_out(octx, octx->px_scissor[1]);
+			ody_out(octx, ODY_R_51);
+			ody_out(octx, 1);
+			s->polymode = 0xa;
+			ody_out(octx, ODY_R_POLYMODE);
+			ody_out(octx, s->polymode);
+			/* the LUT right before the rectangle, R|G and B|A per 16 entries */
+			for (i = 0; i < 16; i++) {
+				ody_out(octx, ODY_R_LUT_RG(i));
+				memcpy(octx->cmd + octx->cmd_count, words[0] + 16 * i, 16 * sizeof(uint32_t));
+				octx->cmd_count += 16;
+				ody_out(octx, ODY_R_LUT_BA(i));
+				memcpy(octx->cmd + octx->cmd_count, words[1] + 16 * i, 16 * sizeof(uint32_t));
+				octx->cmd_count += 16;
+			}
+			ody_prim_begin(octx, GL_QUADS);
+			ody_out(octx, ODY_TEX_RECT);
+			for (i = 0; i < 3; i++)
+				ody_outf(octx, 0.0f);
+			ody_outf(octx, 1.0f);
+			ody_outf(octx, x0);
+			ody_outf(octx, y0);
+			ody_outf(octx, 0.0f);
+			ody_outf(octx, x1);
+			ody_outf(octx, y1);
+			ody_outf(octx, 0.0f);
+			ody_outf(octx, 0.0f);
+			ody_outf(octx, 0.0f);
+			ody_outf(octx, (float)cw / ODY_LUT_STAGE_W);
+			ody_outf(octx, (float)ch / ODY_LUT_STAGE_H);
+			ody_prim_end(octx);
+			ody_emit_sync(octx);
+			ody_cmd_space(octx, 4);
+			ody_out(octx, ODY_R_TEXLEVEL(ODY_TEX_REDUCE_ENTRY));
+			ody_out(octx, 0);
+			ody_out(octx, 0);
+			ody_out(octx, 0);
+			ody_emit_sync(octx);
+			memset(s->texlevel[ODY_TEX_REDUCE_ENTRY], 0, sizeof(s->texlevel[0]));
+			s->ge.nprog = 0;
+		}
+	}
+	free(chunk);
+	ody_target_drawn(octx);
+	return true;
+}
+
 /* the reduced levels of a non-mipmapped texture (1.3, T) */
 static void ody_tex_reduce(struct ody_context *octx, struct ody_tex_obj *t, int storage)
 {

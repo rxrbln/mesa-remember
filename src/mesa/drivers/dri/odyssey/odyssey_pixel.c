@@ -41,6 +41,7 @@
 
 #include "odyssey_context.h"
 #include "dri_imaging.h"
+#include "util/bitscan.h"
 
 /*
  * Where a window's origin would enter the board coordinates of the command
@@ -984,6 +985,73 @@ static struct ody_bo *ody_draw_pixels_stage(struct gl_context *ctx, GLsizei w, G
  * logical front; gl-drawbuffer and gl-drawbuffer-single, T).  Depth and
  * stencil images go as EyeZ24 / index words (odyssey_depth.c).
  */
+/*
+ * Imaging with colour tables only on the board (ODYSSEY_IMAGING_BOARD=1,
+ * board test pending): RGBA / RGB unsigned byte images without pixel transfer
+ * operations, zoom or fragment operations into one window buffer; the
+ * tables as one LUT (each 8-bit value is GL's table index), the image
+ * through ody_tex_lut_draw.  false: the host pipeline.
+ */
+static bool ody_draw_pixels_lut(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h,
+				GLenum format, GLenum type, const struct gl_pixelstore_attrib *unpack,
+				const GLvoid *pixels)
+{
+	struct ody_context *octx = ody_context(ctx);
+	struct gl_pixelstore_attrib clip = *unpack;
+	static GLfloat lut[256][4];
+	const GLvoid *src;
+	GLubyte *rgba;
+	GLint j;
+	bool ok;
+
+	if (!octx->imaging_board || type != GL_UNSIGNED_BYTE || (format != GL_RGBA && format != GL_RGB) ||
+	    clip.SwapBytes || clip.LsbFirst || ctx->_ImageTransferState ||
+	    ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f || ctx->Color.BlendEnabled ||
+	    ctx->Depth.Test || _mesa_stencil_is_enabled(ctx) || ctx->Color.AlphaEnabled ||
+	    ctx->Color.ColorLogicOpEnabled || ctx->Fog.Enabled ||
+	    GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf ||
+	    util_bitcount(octx->draw_buffers) != 1 || !ody_pixel_rect_ok(ctx))
+		return false;
+	ody_prepare_render(octx);
+	if (ctx->NewState)
+		_mesa_update_state(ctx);
+	ody_update_fallbacks(ctx);
+	if (octx->fallback || !octx->target || !ody_rb_window(octx->target) ||
+	    !dri_imaging_tables_lut(ctx, 256, lut))
+		return false;
+	if (!_mesa_clip_drawpixels(ctx, &x, &y, &w, &h, &clip))
+		return true;
+	rgba = malloc((size_t)w * h * 4);
+	if (!rgba)
+		return false;
+	src = _mesa_map_pbo_source(ctx, &clip, pixels);
+	if (!src) {
+		free(rgba);
+		return true;
+	}
+	for (j = 0; j < h; j++) {
+		const GLubyte *row = _mesa_image_address2d(&clip, src, w, h, format, type, j, 0);
+		GLubyte *d = rgba + (size_t)j * w * 4;
+		GLint i;
+
+		if (format == GL_RGBA) {
+			memcpy(d, row, (size_t)w * 4);
+		} else {
+			for (i = 0; i < w; i++) {
+				memcpy(d + 4 * i, row + 3 * i, 3);
+				d[4 * i + 3] = 0xff;
+			}
+		}
+	}
+	_mesa_unmap_pbo_source(ctx, &clip);
+	ody_mark(octx, "drawpixels %dx%d colour-table LUT", w, h);
+	ody_sync_framebuffer(octx, ctx->DrawBuffer, false);
+	ody_cmd_select(octx, octx->draw_bo, octx->read_bo, octx->draw_buffers);
+	ok = ody_tex_lut_draw(octx, x, y, w, h, rgba, lut);
+	free(rgba);
+	return ok;
+}
+
 static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h,
 			    GLenum format, GLenum type, const struct gl_pixelstore_attrib *unpack,
 			    const GLvoid *pixels)
@@ -1002,6 +1070,8 @@ static void ody_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w,
 
 	/* imaging: the host pipeline, the result drawn through this path again */
 	if (octx->imaging && _mesa_is_color_format(format) && dri_imaging_active(ctx)) {
+		if (ody_draw_pixels_lut(ctx, x, y, w, h, format, type, unpack, pixels))
+			return;
 		ody_mark(octx, "drawpixels %dx%d imaging", w, h);
 		dri_imaging_draw_pixels(ctx, x, y, w, h, format, type, unpack, pixels);
 		return;

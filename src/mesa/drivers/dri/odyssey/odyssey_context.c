@@ -566,6 +566,7 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	/* the imaging subset of libGLcore's extension list (ODYSSEY_IMAGING=0: off) */
 	if (env_var_as_boolean("ODYSSEY_IMAGING", true))
 		octx->imaging = dri_imaging_init(ctx);
+	octx->imaging_board = octx->imaging && env_var_as_boolean("ODYSSEY_IMAGING_BOARD", false);
 	*error = __DRI_CTX_ERROR_SUCCESS;
 	return GL_TRUE;
 }
@@ -601,6 +602,7 @@ void ody_destroy_context(__DRIcontext *dri)
 	ctx->Driver.Flush = NULL;
 	if (octx->imaging)
 		dri_imaging_destroy(ctx);
+	ody_bo_reference(&octx->lut_stage, NULL);
 	_swsetup_DestroyContext(ctx);
 	_tnl_DestroyContext(ctx);
 	_vbo_DestroyContext(ctx);
