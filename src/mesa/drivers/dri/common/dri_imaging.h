@@ -44,6 +44,8 @@ bool dri_imaging_bypass(struct gl_context *ctx);
 unsigned dri_imaging_stages(struct gl_context *ctx);
 /* table 0 colour table, 1 post convolution, 2 post colour matrix */
 bool dri_imaging_table(struct gl_context *ctx, unsigned i, struct dri_imaging_table *out);
+/* the active colour tables as a map of 8-bit inputs when they are the only stages */
+bool dri_imaging_tables_lut(struct gl_context *ctx, GLint max_width, GLfloat lut[256][4]);
 /* the current colour matrix, column major */
 const GLfloat *dri_imaging_color_matrix(struct gl_context *ctx);
 

@@ -2837,3 +2837,30 @@ dri_imaging_color_matrix(struct gl_context *ctx)
 
    return img ? img->cm[img->cm_top] : identity;
 }
+
+/*
+ * The active colour tables of a transfer whose only stages are colour
+ * tables as one map of 256 8-bit input values (each output component
+ * depends only on the same input component): a board LUT.  false: other
+ * stages are active or a table is wider than max_width.
+ */
+bool
+dri_imaging_tables_lut(struct gl_context *ctx, GLint max_width, GLfloat lut[256][4])
+{
+   struct dri_imaging *img = IMG(ctx);
+   const unsigned st = dri_imaging_stages(ctx);
+   unsigned i, e, c;
+
+   if (!img || !st || (st & ~(DRI_IMAGING_CT | DRI_IMAGING_PCCT | DRI_IMAGING_PCMCT)))
+      return false;
+   for (i = 0; i < CT_NUM; i++)
+      if ((st & (DRI_IMAGING_CT << i)) && img->ct[i].width > max_width)
+         return false;
+   for (e = 0; e < 256; e++)
+      for (c = 0; c < 4; c++)
+         lut[e][c] = e / 255.0f;
+   for (i = 0; i < CT_NUM; i++)
+      if (st & (DRI_IMAGING_CT << i))
+         table_lookup(&img->ct[i], lut[0], 256);
+   return true;
+}
