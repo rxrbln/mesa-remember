@@ -1414,6 +1414,146 @@ static void ody_sclip_run(struct gl_context *ctx)
 	}
 }
 
+/* a triangle with its smallest index in the last GE slot, its facing kept */
+static inline void ody_rot_min_last(GLuint t[3])
+{
+	const GLuint a = t[0], b = t[1], c = t[2];
+
+	if (a <= b && a <= c) {
+		t[0] = b;
+		t[1] = c;
+		t[2] = a;
+	} else if (b <= a && b <= c) {
+		t[0] = c;
+		t[1] = a;
+		t[2] = b;
+	}
+}
+
+static bool ody_join_reserve(struct ody_context *octx, unsigned n)
+{
+	if (n > octx->join_cap) {
+		const unsigned cap = MAX2(n, 2 * octx->join_cap);
+		GLuint *p = realloc(octx->join_idx, cap * sizeof(*p));
+
+		if (!p)
+			return false;
+		octx->join_idx = p;
+		octx->join_cap = cap;
+	}
+	return true;
+}
+
+/* room for nv vertices of mode in the batch, the primitive open */
+static unsigned ody_join_room(struct ody_context *octx, GLenum mode, unsigned nv, unsigned vsize)
+{
+	unsigned avail = ody_avail_vertices(octx, vsize);
+
+	if (avail < nv + 1) {
+		ody_prim_end(octx);
+		ody_cmd_flush(octx);
+		avail = ody_avail_vertices(octx, vsize);
+	}
+	if (!octx->in_prim || octx->prim != mode) {
+		ody_prim_end(octx);
+		ody_prim_begin(octx, mode);
+	}
+	return avail - 1;
+}
+
+static void ody_join_list(struct ody_context *octx, unsigned n, unsigned vsize)
+{
+	unsigned from = 0;
+
+	while (from < n) {
+		unsigned k = MIN2(ody_join_room(octx, GL_TRIANGLES, MIN2(n - from, 3), vsize), n - from);
+
+		k -= k % 3;
+		ody_tcl_verts(octx, octx->join_idx, from, k, vsize);
+		from += k;
+	}
+}
+
+/*
+ * Smooth independent triangles exact and with fewer vertices: the GE fills a
+ * list triangle's slots in the order sent and a fan's with (prev, next,
+ * centre), every second fan triangle mirrored.  Each triangle goes with its
+ * smallest index last (the same slots in every draw, Quake 3's subset redraws
+ * with depth EQUAL), runs around one centre (polygon faces (c, i-1, i)) as
+ * fans c x1 y1 x2 y2 .. with x(k+1) = y(k): the odd triangles have zero area
+ * (V6 2026-11-11, tools/gl-join-probe: depth equal both ways, equal blend).
+ */
+static void ody_emit_tris_joined(struct gl_context *ctx, const GLuint *elts, GLuint start,
+				 GLuint count, unsigned vsize)
+{
+	struct ody_context *octx = ody_context(ctx);
+	const GLuint ntri = count / 3;
+	unsigned nl = 0;
+	GLuint i = 0;
+
+#define TRI(j, t) do { \
+		(t)[0] = elts ? elts[start + 3 * (j)] : start + 3 * (j); \
+		(t)[1] = elts ? elts[start + 3 * (j) + 1] : start + 3 * (j) + 1; \
+		(t)[2] = elts ? elts[start + 3 * (j) + 2] : start + 3 * (j) + 2; \
+		ody_rot_min_last(t); \
+	} while (0)
+	if (!ody_join_reserve(octx, count)) {
+		ody_emit_prim(ctx, GL_TRIANGLES, elts, start, count, ody_tcl_vert);
+		return;
+	}
+	while (i < ntri) {
+		GLuint t[3], u[3], y, m = 1;
+
+		TRI(i, t);
+		y = t[1];
+		while (i + m < ntri) {
+			TRI(i + m, u);
+			if (u[2] != t[2] || u[0] != y)
+				break;
+			y = u[1];
+			m++;
+		}
+		if (m < 2) {
+			GLuint *q = octx->join_idx + nl;
+
+			q[0] = t[0];
+			q[1] = t[1];
+			q[2] = t[2];
+			nl += 3;
+			i++;
+			continue;
+		}
+		/* the list triangles before, then the fan in pieces that fit a batch */
+		if (nl) {
+			ody_join_list(octx, nl, vsize);
+			nl = 0;
+		}
+		while (m) {
+			unsigned piece = (ody_join_room(octx, GL_TRIANGLE_FAN, 5, vsize) - 1) / 2, n = 0, k;
+			GLuint *q = octx->join_idx;
+
+			piece = MIN2(piece, m);
+			TRI(i, t);
+			q[n++] = t[2];
+			q[n++] = t[0];
+			q[n++] = t[1];
+			for (k = 1; k < piece; k++) {
+				TRI(i + k, u);
+				q[n++] = u[0];
+				q[n++] = u[1];
+			}
+			ody_tcl_verts(octx, q, 0, n, vsize);
+			ody_prim_end(octx);
+			i += piece;
+			m -= piece;
+		}
+	}
+	if (nl)
+		ody_join_list(octx, nl, vsize);
+	ody_prim_end(octx);
+#undef TRI
+}
+
 /* the primitives on the GE path from octx->tcl_* (VB indices through elts) */
 static void ody_tcl_prims(struct gl_context *ctx, const struct _mesa_prim *prims, GLuint nr,
 			  const GLuint *elts)
@@ -1448,7 +1588,11 @@ static void ody_tcl_prims(struct gl_context *ctx, const struct _mesa_prim *prims
 			}
 			continue;
 		}
-		ody_emit_prim(ctx, mode, elts, start, count, ody_tcl_vert);
+		if (mode == GL_TRIANGLES && octx->join && !octx->edge_array && !octx->edge_hw &&
+		    ctx->Light.ShadeModel == GL_SMOOTH)
+			ody_emit_tris_joined(ctx, elts, start, count, ody_vertex_words(ctx));
+		else
+			ody_emit_prim(ctx, mode, elts, start, count, ody_tcl_vert);
 	}
 	ody_prim_end(octx);
 	octx->st[ODY_ST_TCL] += ody_st_pos(octx) - st0;

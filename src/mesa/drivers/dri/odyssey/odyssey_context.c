@@ -546,6 +546,7 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	octx->fbo_board = env_var_as_boolean("ODYSSEY_FBO_BOARD", true);
 	octx->no_direct = !env_var_as_boolean("ODYSSEY_DIRECT", true);
 	octx->gen_mipmap = getenv("ODYSSEY_GENMIPMAP") ? atoi(getenv("ODYSSEY_GENMIPMAP")) : 2;
+	octx->join = env_var_as_boolean("ODYSSEY_JOIN", false);
 	octx->no_frame_end = !env_var_as_boolean("ODYSSEY_FRAME_END", true);
 	octx->no_fast_validate = !env_var_as_boolean("ODYSSEY_FAST_VALIDATE", true);
 	octx->frontback_octbytes = driQueryOptionb(&octx->optionCache,
@@ -611,6 +612,7 @@ void ody_destroy_context(__DRIcontext *dri)
 	if (octx->imaging)
 		dri_imaging_destroy(ctx);
 	ody_bo_reference(&octx->lut_stage, NULL);
+	free(octx->join_idx);
 	_swsetup_DestroyContext(ctx);
 	_tnl_DestroyContext(ctx);
 	_vbo_DestroyContext(ctx);

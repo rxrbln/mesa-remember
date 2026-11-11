@@ -302,6 +302,9 @@ struct ody_context {
 	bool imaging;			/* dri_imaging subset installed */
 	bool imaging_board;		/* colour tables on the board (ODYSSEY_IMAGING_BOARD=0: host) */
 	unsigned gen_mipmap;		/* ODYSSEY_GENMIPMAP: 0 host, 1 board NEAREST, 2 board box (default) */
+	bool join;			/* ODYSSEY_JOIN: smooth list triangles rotated, centre runs as fans */
+	GLuint *join_idx;		/* their VB indices */
+	unsigned join_cap;
 	GLuint *direct_elts;		/* indices of a direct indexed draw */
 	GLuint direct_elts_size;
 	const GLubyte *tcl_col_ub;	/* unsigned byte colours of a direct draw, else NULL */
