@@ -366,6 +366,8 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
       driParseConfigFiles(&opts, &screen->optionCache, sPriv->myNum, "impact",
                           NULL, NULL, NULL, 0, NULL, 0);
       imp->aa_line_coverage = driQueryOptionb(&opts, "aa_line_coverage");
+      imp->tex_shrink = driQueryOptionb(&opts, "texture_shrink") &&
+                        !(IMPACT_DEBUG & IMPACT_DEBUG_NO_SHRINK);
       driDestroyOptionCache(&opts);
    }
 

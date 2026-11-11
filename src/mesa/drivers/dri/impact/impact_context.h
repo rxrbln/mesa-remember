@@ -205,6 +205,7 @@ struct impact_context {
    /* stipple distance of an AA stippled line strip across vertex buffer parts */
    GLfloat line_stip_dist;
    bool aa_line_coverage;	/* driconf aa_line_coverage */
+   bool tex_shrink;		/* driconf texture_shrink */
 
    /* ERAM block of the pixel-map LUT (ERAM_ALLOC index) and its tables */
    bool lut_valid;
@@ -319,6 +320,8 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_TEXEXT	0x4000000
 /* no kernel command lists for display-list draws */
 #define IMPACT_DEBUG_NO_LISTS	0x8000000
+/* no 4-bit storage of generic RGB/RGBA textures when texture memory is full */
+#define IMPACT_DEBUG_NO_SHRINK	0x20000000
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 

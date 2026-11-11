@@ -87,6 +87,7 @@ static const struct debug_control debug_control[] = {
    { "texext", IMPACT_DEBUG_TEXEXT },
    { "nolists", IMPACT_DEBUG_NO_LISTS },
    { "noimagingboard", IMPACT_DEBUG_NO_IMAGING_BOARD },
+   { "noshrink", IMPACT_DEBUG_NO_SHRINK },
    { NULL,   0 }
 };
 
@@ -95,6 +96,9 @@ static const driOptionDescription impact_driconf[] = {
       DRI_CONF_OPT_B(aa_line_coverage, true,
                      "Antialiased lines with GL's coverage in alpha by aliased row pieces "
                      "(the GE's AA lines carry none); false: the GE's AA lines as libGLcore")
+      DRI_CONF_OPT_B(texture_shrink, true,
+                     "Store generic RGB/RGBA textures 4-bit when texture memory is full, "
+                     "as libGLcore on small-TRAM boards, instead of evicting and reloading textures")
    DRI_CONF_SECTION_END
    DRI_CONF_SECTION_DEBUG
       DRI_CONF_ALWAYS_FLUSH_BATCH(false)

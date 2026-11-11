@@ -200,6 +200,7 @@ struct impact_texobj {
    unsigned base_level;		/* BASE_LEVEL of the placed chain */
    bool mip;			/* placed for a mipmap filter (0x1a1 0xe00) */
    bool detail;			/* a detail texture: two copies, units of its own */
+   bool shrunk;			/* generic RGB/RGBA stored 4-bit (texture_shrink) */
    uint64_t last_use;
    struct impact_tex_level level[MAX_TEXTURE_LEVELS];
    uint8_t unpack_align[MAX_TEXTURE_LEVELS];	/* GL_UNPACK_ALIGNMENT at the TexImage of a level */
@@ -377,12 +378,12 @@ impact_tram_fini(struct impact_screen *screen)
    screen->tram.nr = screen->tram.max = 0;
 }
 
-/* Memory for a new range: emptied channel ranges first, then the least
- * recently used range with its textures, which upload again at their next
- * use
+/* Memory for a new range: emptied channel ranges first, then (lru) the
+ * least recently used range with its textures, which upload again at their
+ * next use
  */
 static bool
-tram_evict(struct impact_screen *screen)
+tram_evict(struct impact_screen *screen, bool lru_ok)
 {
    struct impact_tram *tram = &screen->tram;
    struct impact_tram_block *lru = NULL;
@@ -398,14 +399,14 @@ tram_evict(struct impact_screen *screen)
       if (!lru || b->last_use < lru->last_use)
          lru = b;
    }
-   if (!lru)
+   if (!lru || !lru_ok)
       return false;
    block_free(screen, lru);
    return true;
 }
 
 static struct impact_tram_block *
-block_new(struct impact_screen *screen, unsigned pages, bool whole)
+block_new(struct impact_screen *screen, unsigned pages, bool whole, bool lru)
 {
    struct impact_tram *tram = &screen->tram;
    struct drm_impact_tex_alloc req;
@@ -418,9 +419,10 @@ block_new(struct impact_screen *screen, unsigned pages, bool whole)
       req.align = tram_unit(screen);
       if (drmIoctl(screen->sPriv->fd, DRM_IOCTL_IMPACT_TEX_ALLOC, &req) == 0)
          break;
-      if ((errno != ENOMEM && errno != ENOSPC) || !tram_evict(screen)) {
-         fprintf(stderr, "impact: TEX_ALLOC of %u bytes failed: %s\n",
-                 req.size, strerror(errno));
+      if ((errno != ENOMEM && errno != ENOSPC) || !tram_evict(screen, lru)) {
+         if (lru)
+            fprintf(stderr, "impact: TEX_ALLOC of %u bytes failed: %s\n",
+                    req.size, strerror(errno));
          return NULL;
       }
    }
@@ -493,7 +495,7 @@ chan_find(const struct impact_screen *screen, unsigned pages, unsigned m,
  */
 static bool
 tram_place(struct impact_screen *screen, struct impact_texobj *t,
-           unsigned pages)
+           unsigned pages, bool lru)
 {
    static const uint8_t order_l[3] = { 1, 3, 2 }, order_la[1] = { 1 };
    const bool share = tex_placed(t) && !t->detail && !(IMPACT_DEBUG & IMPACT_DEBUG_TRAM_OWN);
@@ -514,7 +516,7 @@ tram_place(struct impact_screen *screen, struct impact_texobj *t,
          t->channel = 0;
    }
    if (u < 0) {
-      b = block_new(screen, pages, !share);
+      b = block_new(screen, pages, !share, lru);
       if (!b)
          return false;
       u = 0;
@@ -564,10 +566,14 @@ level_w5(const struct impact_tex_class *cls, unsigned w, unsigned h)
     */
    if ((cls->big || cls->size == 2) && !(IMPACT_DEBUG & IMPACT_DEBUG_OLD_UNITS)) {
       const unsigned h2 = cls->size == 2 ? 2 * h : h;
+      /* C = 2 4-bit levels as 8-bit ones of half the width (irixemu tram4:
+       * 99 RGBA4 shapes, RGB4, L4, LA4, 3D slice pairs [T])
+       */
+      const unsigned w2 = cls->big && !cls->size ? MAX2(w / 2, 1) : w;
 
-      if (w < 32 && h2 <= 32)
+      if (w2 < 32 && h2 <= 32)
          return 0;
-      return DIV_ROUND_UP(w, 64) * DIV_ROUND_UP(h2, 64);
+      return DIV_ROUND_UP(w2, 64) * DIV_ROUND_UP(h2, 64);
    }
    if ((l8 || cls->big) && t >= 4096)
       return t / 4096;
@@ -586,27 +592,47 @@ chain_units(const struct impact_texobj *t, unsigned l, unsigned nlevels,
             unsigned w)
 {
    const unsigned w5 = t->level[l].w5;
+   const unsigned w8 = t->cls->big && !t->cls->size ? w / 2 : w;
 
    if (!w5)
       return 0;
-   /* 12/16-bit levels below 64 wide take no extra unit (deepshape 16x64,
-    * 32x128 chains [T]; 8-bit ones of that width not traced)
+   /* levels below 64 8-bit texels wide (4-bit: 128 texels) take no extra
+    * unit with C = 2 and at 12/16 bits (deepshape 16x64, 32x128 chains;
+    * irixemu tram4 RGBA8 32x128 / 32x256, RGBA4 64x128 / 64x256 [T])
     */
-   if (t->cls->size == 2 && w < 64 &&
+   if ((t->cls->size == 2 || t->cls->big) && w8 < 64 &&
        !(IMPACT_DEBUG & IMPACT_DEBUG_OLD_UNITS))
       return w5;
    return w5 + (w5 > 1 || (l + 1 < nlevels && t->level[l + 1].w5));
 }
 
+/* 4-bit RGB/RGBA chains with C = 2 end before their 1x1 level: libGLcore
+ * neither loads nor draws it (irixemu tram4: 25 chains, 1x1 single levels
+ * loaded [T]; chains ending above 1x1 by MAX_LEVEL not traced).  libGLcore
+ * loads log2(max(2 w, h)) levels of the 8-bit-equivalent w x h of level 0:
+ * also no 1x1 for 8-bit chains higher than wide [T], kept here
+ */
+static unsigned
+class_levels(const struct impact_tex_class *cls, const unsigned *w,
+             const unsigned *h, unsigned nlevels)
+{
+   if (nlevels > 1 && cls->big && !cls->size && cls->kind >= IMPACT_TEX_RGB &&
+       w[nlevels - 1] == 1 && h[nlevels - 1] == 1)
+      return nlevels - 1;
+   return nlevels;
+}
+
 /* Slot words from unit start on, returns the units used (mgrTM_DoTexLoad):
  * single levels take max(w5, 1) units, word 4 the unit before; in a chain
- * word 4 is the level's last unit, levels below one unit share one; odd
- * levels sit in the second bank (bit 8) [T values]
+ * (also one that class_levels cuts to a level) word 4 is the level's last
+ * unit, levels below one unit share one; odd levels sit in the second bank
+ * (bit 8) [T values, irixemu tram4 2x2 chain]
  */
 static unsigned
 layout_slots(struct impact_texobj *t, const unsigned *w, const unsigned *h,
-             unsigned nlevels, unsigned start)
+             unsigned levels, unsigned start)
 {
+   const unsigned nlevels = class_levels(t->cls, w, h, levels);
    unsigned l, cur = start;
    bool small = false;
 
@@ -615,7 +641,7 @@ layout_slots(struct impact_texobj *t, const unsigned *w, const unsigned *h,
       t->level[l].w = w[l];
       t->level[l].h = h[l];
    }
-   if (nlevels == 1) {
+   if (levels == 1) {
       t->level[0].slot = start;
       t->level[0].w4 = start - 1;	/* 0xffffffff at unit 0 [T] */
       return MAX2(t->level[0].w5, 1);
@@ -641,11 +667,11 @@ layout_slots(struct impact_texobj *t, const unsigned *w, const unsigned *h,
 
 static bool
 assign_slots(struct impact_screen *screen, struct impact_texobj *t,
-             const unsigned *w, const unsigned *h, unsigned nlevels)
+             const unsigned *w, const unsigned *h, unsigned nlevels, bool lru)
 {
-   if (!tram_place(screen, t, layout_slots(t, w, h, nlevels, 0)))
+   if (!tram_place(screen, t, layout_slots(t, w, h, nlevels, 0), lru))
       return false;
-   t->nlevels = nlevels;
+   t->nlevels = class_levels(t->cls, w, h, nlevels);
    layout_slots(t, w, h, nlevels, t->offset / tram_unit(screen));
    return true;
 }
@@ -690,7 +716,7 @@ assign_slots_3d(struct impact_screen *screen, struct impact_texobj *t,
    unsigned cur;
 
    tex3d_words(t->cls, W, H, D, &w);
-   if (!tram_place(screen, t, w.w5 * MAX2(D / 2, 1)))
+   if (!tram_place(screen, t, w.w5 * MAX2(D / 2, 1), true))
       return false;
    cur = t->offset / tram_unit(screen);
    t->nlevels = 1;
@@ -1797,7 +1823,7 @@ detail_make_resident(struct impact_context *imp, struct impact_texobj *t)
       tram_release(imp->screen, t);
    }
    w5 = MAX2(level_w5(cls, img->Width, img->Height), 1);
-   if (!t->resident && !tram_place(imp->screen, t, 2 * w5))
+   if (!t->resident && !tram_place(imp->screen, t, 2 * w5, true))
       return false;
    unit = t->offset / tram_unit(imp->screen);
    t->nlevels = 1;
@@ -2023,6 +2049,63 @@ tex_levels(const struct gl_texture_object *tobj,
    return nlevels;
 }
 
+/* texture_shrink: a generic RGB/RGBA format with C = 2, whose precision
+ * the application left to the GL (libGLcore stores every RGB/RGBA 4-bit
+ * on small-TRAM boards, rule 5 [T]); explicit sized formats keep theirs
+ */
+static bool
+shrink_ok(const struct impact_context *imp, const struct impact_tex_class *cls,
+          GLint ifmt)
+{
+   return imp->tex_shrink && cls->big && cls->size == 1 &&
+          cls->kind >= IMPACT_TEX_RGB &&
+          (ifmt == GL_RGB || ifmt == GL_RGBA || ifmt == 3 || ifmt == 4);
+}
+
+/* internal format of a report: 1..4 as the component count */
+static const char *
+ifmt_name(GLint ifmt)
+{
+   static const char *const n[4] = { "1", "2", "3", "4" };
+
+   return ifmt >= 1 && ifmt <= 4 ? n[ifmt - 1] : _mesa_enum_to_string(ifmt);
+}
+
+/*
+ * Placement of a texture's levels; a generic RGB/RGBA texture that fits in
+ * fewer units 4-bit first takes free texture memory only, without it the
+ * 4-bit class and stays there (shrunk) instead of evicting textures that
+ * load again at their next bind
+ */
+static bool
+place_levels(struct impact_context *imp, struct impact_texobj *t,
+             const struct gl_texture_image *img0, const unsigned *w,
+             const unsigned *h, unsigned nlevels, bool shrink)
+{
+   static unsigned reported;
+   const struct impact_tex_class *cls = t->cls, *small;
+   unsigned n8, n4;
+
+   if (!shrink || t->shrunk)
+      return assign_slots(imp->screen, t, w, h, nlevels, true);
+   small = &tex_classes[cls->big][cls->kind][0];
+   n8 = layout_slots(t, w, h, nlevels, 0);
+   t->cls = small;
+   n4 = layout_slots(t, w, h, nlevels, 0);
+   t->cls = cls;
+   if (n4 >= n8)
+      return assign_slots(imp->screen, t, w, h, nlevels, true);
+   if (assign_slots(imp->screen, t, w, h, nlevels, false))
+      return true;
+   t->cls = small;
+   t->shrunk = true;
+   if (reported++ < 8)
+      fprintf(stderr, "impact: texture %ux%u, %u levels, %s: no texture memory for %u units, "
+              "stored 4-bit in %u units\n", w[0], h[0], nlevels, ifmt_name(img0->InternalFormat),
+              n8, n4);
+   return assign_slots(imp->screen, t, w, h, nlevels, true);
+}
+
 /* Texture memory for the bound texture and its upload when changed; false
  * without texture memory or when it cannot be made resident: that draw
  * goes to swrast instead of going out untextured
@@ -2074,6 +2157,8 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
    } else {
       const bool mip = is_mipmap_filter(samp->Attrib.MinFilter);
       const struct impact_tex_class *cls;
+      unsigned nl;
+      bool shrink;
 
       nlevels = tex_levels(tobj, samp, w, h);
       /* a detail draw lists level 1 of a non-mipmapped base too, loaded
@@ -2088,8 +2173,8 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
             nlevels = 2;
          }
       }
-      if (!t->base.dirty && t->resident && t->nlevels == nlevels &&
-          t->base_level == base)
+      if (!t->base.dirty && t->resident &&
+          t->nlevels == class_levels(t->cls, w, h, nlevels) && t->base_level == base)
          return true;
       /* 12/16-bit storage for 2D levels and chains with C = 2 (deeptex,
        * deepshape [T]); with C = 0 one small L level (libGLcore takes every
@@ -2098,26 +2183,31 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
       cls = tex_class(imp->screen, img0->_BaseFormat, img0->InternalFormat,
                       imp->screen->tram_big ||
                       (nlevels == 1 && !level_w5(&tex_classes[0][IMPACT_TEX_L][1], w[0], h[0])));
+      shrink = shrink_ok(imp, cls, img0->InternalFormat);
+      if (shrink && t->shrunk)
+         cls = &tex_classes[cls->big][cls->kind][0];
+      nl = class_levels(cls, w, h, nlevels);
       /* a re-specified texture of the same class and sizes loads into its
        * placement (libGLcore: texfmt, reload, subtex init [T])
        */
-      if (!same_placement(t, cls, w, h, nlevels, base, mip)) {
+      if (!same_placement(t, cls, w, h, nl, base, mip)) {
          t->cls = cls;
          tram_release(imp->screen, t);
       }
-      if (!t->resident && !assign_slots(imp->screen, t, w, h, nlevels)) {
+      if (!t->resident && !place_levels(imp, t, img0, w, h, nlevels, shrink)) {
          static unsigned reported;
 
          /* which texture does not fit: the first few per process */
          if (reported++ < 8)
             fprintf(stderr, "impact: texture %ux%u, %u levels, %s (base %s) kind %u size %u: no texture memory\n",
-                    w[0], h[0], nlevels, _mesa_enum_to_string(img0->InternalFormat),
+                    w[0], h[0], nlevels, ifmt_name(img0->InternalFormat),
                     _mesa_enum_to_string(img0->_BaseFormat), t->cls->kind, t->cls->size);
          return false;
       }
-      for (l = 0; l < nlevels; l++) {
-         if (!upload_level(imp, t, tobj->Image[0][base + l], l, nlevels - 1,
-                           w[nlevels - 1], h[nlevels - 1], mip)) {
+      nl = t->nlevels;
+      for (l = 0; l < nl; l++) {
+         if (!upload_level(imp, t, tobj->Image[0][base + l], l, nl - 1,
+                           w[nl - 1], h[nl - 1], mip)) {
             tram_release(imp->screen, t);
             return false;
          }
@@ -2224,7 +2314,7 @@ impact_emit_texture_state(struct impact_context *imp)
       emit_texture_state_3d(imp, t, samp);
       return;
    }
-   nlevels = tex_levels(tobj, samp, w, h);
+   nlevels = class_levels(t->cls, w, h, tex_levels(tobj, samp, w, h));
    base = tobj->Attrib.BaseLevel;
    mip = is_mipmap_filter(samp->Attrib.MinFilter);
    r180 = t->cls->r180 | impact_tex_filter_word(samp->Attrib.MinFilter,
@@ -2452,6 +2542,11 @@ sub_load(struct gl_context *ctx, struct gl_texture_image *img, unsigned x,
    bool stream = false;
    int sel;
 
+   /* the 1x1 level a placed 4-bit chain leaves out (class_levels) */
+   if (tobj->Target == GL_TEXTURE_2D && t->resident && !t->base.dirty && t->mip &&
+       img->Level >= tobj->Attrib.BaseLevel && l == t->nlevels && W == 1 && H == 1 &&
+       t->cls->big && !t->cls->size && t->cls->kind >= IMPACT_TEX_RGB)
+      return true;
    if ((IMPACT_DEBUG & IMPACT_DEBUG_NO_SUBLOAD) || imp->screen->chip != IMPACT_CHIP_HQ4 ||
        tobj->Target != GL_TEXTURE_2D ||
        !t->resident || t->base.dirty || img->Level < tobj->Attrib.BaseLevel ||
