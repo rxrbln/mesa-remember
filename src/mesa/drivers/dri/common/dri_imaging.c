@@ -109,6 +109,7 @@ struct dri_imaging {
    struct img_attr attr[MAX_ATTRIB_STACK_DEPTH];
    unsigned attr_depth;
    bool bypass;
+   const struct dri_imaging_hooks *hooks;	/* the board's histogram / minmax, NULL none */
    char *ext;
 };
 
@@ -1604,6 +1605,8 @@ img_Histogram(GLenum target, GLsizei width, GLenum ifmt, GLboolean sink)
    img->hist.width = width;
    img->hist.ifmt = color_base(ctx, ifmt, false);
    img->hist.sink = sink;
+   if (img->hooks)
+      img->hooks->hist_define(ctx, width);
 }
 
 static void GLAPIENTRY
@@ -1619,6 +1622,8 @@ img_ResetHistogram(GLenum target)
    }
    if (img->hist.count)
       memset(img->hist.count, 0, 4 * img->hist.width * sizeof(GLuint));
+   if (img->hooks)
+      img->hooks->hist_reset(ctx);
 }
 
 /* the counts as unnormalized components of type (clamped to its range) */
@@ -1685,11 +1690,29 @@ get_histogram(GLenum target, GLboolean reset, GLenum format, GLenum type,
                                      format, type, bufsize, values, "glGetHistogram");
    if (!dst)
       return;
-   pack_counts(ctx, img->hist.count, img->hist.width, img->hist.ifmt, format, type,
-               _mesa_image_address1d(&ctx->Pack, dst, img->hist.width, format, type, 0));
+   if (img->hooks) {
+      /* host counts (host-path transfers) and the board's */
+      GLuint *c = malloc(4 * img->hist.width * sizeof(GLuint));
+
+      if (c) {
+         memcpy(c, img->hist.count, 4 * img->hist.width * sizeof(GLuint));
+         img->hooks->hist_read(ctx, c, img->hist.width);
+         pack_counts(ctx, c, img->hist.width, img->hist.ifmt, format, type,
+                     _mesa_image_address1d(&ctx->Pack, dst, img->hist.width, format, type, 0));
+         free(c);
+      } else {
+         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glGetHistogram");
+      }
+   } else {
+      pack_counts(ctx, img->hist.count, img->hist.width, img->hist.ifmt, format, type,
+                  _mesa_image_address1d(&ctx->Pack, dst, img->hist.width, format, type, 0));
+   }
    _mesa_unmap_pbo_dest(ctx, &ctx->Pack);
-   if (reset)
+   if (reset) {
       memset(img->hist.count, 0, 4 * img->hist.width * sizeof(GLuint));
+      if (img->hooks)
+         img->hooks->hist_reset(ctx);
+   }
 }
 
 static void GLAPIENTRY
@@ -1789,6 +1812,8 @@ img_Minmax(GLenum target, GLenum ifmt, GLboolean sink)
    img->mm.ifmt = ifmt;
    img->mm.sink = sink;
    mm_reset(img);
+   if (img->hooks)
+      img->hooks->mm_reset(ctx);
 }
 
 static void GLAPIENTRY
@@ -1802,6 +1827,8 @@ img_ResetMinmax(GLenum target)
       return;
    }
    mm_reset(IMG(ctx));
+   if (IMG(ctx)->hooks)
+      IMG(ctx)->hooks->mm_reset(ctx);
 }
 
 static void
@@ -1825,12 +1852,17 @@ get_minmax(GLenum target, GLboolean reset, GLenum format, GLenum type,
       v[c] = img->mm.min[c];
       v[4 + c] = img->mm.max[c];
    }
+   if (img->hooks)
+      img->hooks->mm_read(ctx, v);
    reduce_rgba(color_base(ctx, img->mm.ifmt ? img->mm.ifmt : GL_RGBA, false), v);
    reduce_rgba(color_base(ctx, img->mm.ifmt ? img->mm.ifmt : GL_RGBA, false), v + 4);
    pack_rgba(ctx, 1, 2, 1, v, format, type, &ctx->Pack, bufsize, values,
              "glGetMinmax");
-   if (reset)
+   if (reset) {
       mm_reset(img);
+      if (img->hooks)
+         img->hooks->mm_reset(ctx);
+   }
 }
 
 static void GLAPIENTRY
@@ -2836,6 +2868,40 @@ dri_imaging_color_matrix(struct gl_context *ctx)
    const struct dri_imaging *img = IMG(ctx);
 
    return img ? img->cm[img->cm_top] : identity;
+}
+
+void
+dri_imaging_pcm_scale_bias(struct gl_context *ctx, const GLfloat **scale, const GLfloat **bias)
+{
+   const struct dri_imaging *img = IMG(ctx);
+
+   *scale = img ? img->pcm_scale : one4;
+   *bias = img ? img->pcm_bias : zero4;
+}
+
+bool
+dri_imaging_histmm(struct gl_context *ctx, struct dri_imaging_histmm *out)
+{
+   const struct dri_imaging *img = IMG(ctx);
+
+   memset(out, 0, sizeof(*out));
+   if (!img || img->bypass)
+      return false;
+   out->hist = img->enables & EN_HIST;
+   out->mm = (img->enables & EN_MINMAX) && img->mm.ifmt;
+   out->hist_width = img->hist.width;
+   out->hist_sink = img->hist.sink;
+   out->mm_sink = img->mm.sink;
+   return out->hist || out->mm;
+}
+
+void
+dri_imaging_set_hooks(struct gl_context *ctx, const struct dri_imaging_hooks *hooks)
+{
+   struct dri_imaging *img = IMG(ctx);
+
+   if (img)
+      img->hooks = hooks;
 }
 
 /*

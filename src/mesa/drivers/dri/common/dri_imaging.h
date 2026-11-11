@@ -48,6 +48,30 @@ bool dri_imaging_table(struct gl_context *ctx, unsigned i, struct dri_imaging_ta
 bool dri_imaging_tables_lut(struct gl_context *ctx, GLint max_width, GLfloat lut[256][4]);
 /* the current colour matrix, column major */
 const GLfloat *dri_imaging_color_matrix(struct gl_context *ctx);
+/* post colour matrix scale and bias (RGBA) */
+void dri_imaging_pcm_scale_bias(struct gl_context *ctx, const GLfloat **scale, const GLfloat **bias);
+
+struct dri_imaging_histmm {
+   bool hist, mm;		/* enabled */
+   GLint hist_width;
+   GLboolean hist_sink, mm_sink;
+};
+
+bool dri_imaging_histmm(struct gl_context *ctx, struct dri_imaging_histmm *out);
+
+/* a board's histogram / minmax memory beside the host's: define and reset
+ * with the GL calls, read adds its counts / folds its min (v[0..3]) and
+ * max (v[4..7]) into the host's at query time
+ */
+struct dri_imaging_hooks {
+   void (*hist_define)(struct gl_context *ctx, GLint width);
+   void (*hist_reset)(struct gl_context *ctx);
+   void (*hist_read)(struct gl_context *ctx, GLuint *count, GLint width);
+   void (*mm_reset)(struct gl_context *ctx);
+   void (*mm_read)(struct gl_context *ctx, GLfloat v[8]);
+};
+
+void dri_imaging_set_hooks(struct gl_context *ctx, const struct dri_imaging_hooks *hooks);
 
 /* the host pipeline of a transfer through the driver's plain paths */
 void dri_imaging_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h,
