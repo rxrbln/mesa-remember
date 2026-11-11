@@ -68,6 +68,8 @@ uint32_t ody_eyez24_word(const struct ody_xform *xf, float wz)
 	return MIN2(e - 0x60, 0x3fu) << 18 | (u & 0x7fffff) >> 5;
 }
 
+static void ody_ds_delete(struct gl_context *ctx, struct gl_renderbuffer *rb);
+
 static unsigned ody_ds_cpp(const struct ody_renderbuffer *orb)
 {
 	return orb->kind == ODY_RB_DEPTH ? 4 : 1;
@@ -95,6 +97,8 @@ static GLint ody_ds_flip(const struct ody_renderbuffer *orb)
  */
 bool ody_rb_ds_board(const struct ody_context *octx, const struct ody_renderbuffer *orb)
 {
+	if (orb && orb->kind == ODY_RB_PACKED)
+		orb = orb->comp[0];
 	return orb && orb->kind != ODY_RB_COLOR && (ody_rb_window(orb) || (orb->fbo && orb->bo)) &&
 	       ody_layer_pixel_words(octx->screen) && octx->screen->ucode &&
 	       !(octx->fallback & ODY_FALLBACK_DISABLE);
@@ -434,9 +438,153 @@ static bool ody_ds_adopt(struct ody_context *octx, struct ody_renderbuffer *orb)
  * new colour partner, none, or a size mismatch moves the contents through
  * the host copy.
  */
+/* one depth or stencil buffer onto the colour partner's object (want), or off it (NULL) */
+static void ody_ds_pair_one(struct ody_context *octx, struct ody_renderbuffer *orb,
+			    struct ody_renderbuffer *t, struct ody_bo *want)
+{
+	struct gl_renderbuffer *rb = &orb->base.Base;
+
+	if (ody_rb_ds_board(octx, orb) && !orb->host_dirty &&
+	    !orb->host_valid && ody_ds_fetch_rows(octx, orb, 0, rb->Height))
+		orb->host_valid = true;
+	ody_bo_reference(&orb->bo, want);
+	orb->fbo = want != NULL;
+	if (want) {
+		orb->ds_w = MIN2(rb->Width, t->base.Base.Width);
+		orb->ds_h = MIN2(rb->Height, t->base.Base.Height);
+		orb->ds_flip = t->base.Base.Height;
+	}
+	orb->double_buffered = false;
+	orb->zpixel = true;
+	orb->host_dirty = false;
+	if (want && orb->host_valid && !ody_ds_adopt(octx, orb))
+		orb->host_valid = false;
+}
+
+/*
+ * Packed GL_DEPTH_STENCIL: the renderbuffer keeps S8_Z24 host words (all of
+ * it while unpaired) and a depth and a stencil component for the board;
+ * paired, the components' host copies merge into the words on a map and a
+ * write splits back into them.
+ */
+static void ody_ds_packed_merge(struct ody_renderbuffer *orb, GLuint y0, GLuint h)
+{
+	const struct ody_renderbuffer *z = orb->comp[0], *st = orb->comp[1];
+	const GLuint w = orb->base.Base.Width;
+	GLuint x, y;
+
+	for (y = y0; y < y0 + h; y++) {
+		uint32_t *d = (uint32_t *)orb->base.Buffer + (size_t)y * w;
+		const uint32_t *zr = (const uint32_t *)z->base.Buffer + (size_t)y * w;
+		const GLubyte *sr = (const GLubyte *)st->base.Buffer + (size_t)y * w;
+
+		for (x = 0; x < w; x++)
+			d[x] = (zr[x] & 0xffffff) << 8 | sr[x];
+	}
+}
+
+static void ody_ds_packed_split(struct ody_renderbuffer *orb, GLuint y0, GLuint h)
+{
+	const GLuint w = orb->base.Base.Width;
+	GLuint x, y;
+
+	for (y = y0; y < y0 + h; y++) {
+		const uint32_t *s = (const uint32_t *)orb->base.Buffer + (size_t)y * w;
+		uint32_t *zr = (uint32_t *)orb->comp[0]->base.Buffer + (size_t)y * w;
+		GLubyte *sr = (GLubyte *)orb->comp[1]->base.Buffer + (size_t)y * w;
+
+		for (x = 0; x < w; x++) {
+			zr[x] = s[x] >> 8;
+			sr[x] = s[x] & 0xff;
+		}
+	}
+}
+
+/* the components' host copies current for the whole buffer */
+static bool ody_ds_packed_fetch(struct gl_context *ctx, struct ody_renderbuffer *orb, GLbitfield mode)
+{
+	unsigned c;
+
+	for (c = 0; c < 2; c++) {
+		GLubyte *m;
+		GLint stride;
+
+		ody_ds_map(ctx, orb->comp[c], 0, 0, orb->base.Base.Width, orb->base.Base.Height, mode,
+			   &m, &stride);
+		if (!m)
+			return false;
+		if (!(mode & GL_MAP_WRITE_BIT))
+			ody_ds_unmap(ctx, orb->comp[c]);
+	}
+	return true;
+}
+
+static void ody_ds_pair_packed(struct ody_context *octx, struct ody_renderbuffer *orb,
+			       struct ody_renderbuffer *t, struct ody_bo *want)
+{
+	struct gl_context *ctx = &octx->ctx;
+	const GLuint h = orb->base.Base.Height;
+	unsigned c;
+
+	/* leaving the board: its contents into the packed words */
+	if (ody_rb_ds_board(octx, orb->comp[0]) && ody_ds_packed_fetch(ctx, orb, GL_MAP_READ_BIT)) {
+		ody_ds_packed_merge(orb, 0, h);
+		orb->host_valid = true;
+	}
+	for (c = 0; c < 2; c++) {
+		orb->comp[c]->host_valid = false;
+		ody_ds_pair_one(octx, orb->comp[c], t, want);
+	}
+	/* onto the board: the packed words through the components */
+	if (want && orb->host_valid) {
+		ody_ds_packed_split(orb, 0, h);
+		for (c = 0; c < 2; c++)
+			if (!ody_ds_adopt(octx, orb->comp[c]))
+				orb->comp[c]->host_valid = false;
+	}
+	orb->fbo = want != NULL;
+}
+
+void ody_ds_packed_map(struct gl_context *ctx, struct ody_renderbuffer *orb, GLuint x, GLuint y,
+		       GLuint w, GLuint h, GLbitfield mode, GLubyte **out_map, GLint *out_stride)
+{
+	struct gl_renderbuffer *rb = &orb->base.Base;
+
+	(void)w;
+	if (ody_rb_ds_board(ody_context(ctx), orb->comp[0])) {
+		if (!ody_ds_packed_fetch(ctx, orb, mode | GL_MAP_READ_BIT)) {
+			*out_map = NULL;
+			*out_stride = 0;
+			return;
+		}
+		ody_ds_packed_merge(orb, 0, rb->Height);
+	}
+	*out_map = (GLubyte *)orb->base.Buffer + ((size_t)y * rb->Width + x) * 4;
+	*out_stride = rb->Width * 4;
+	orb->map_mode = mode;
+}
+
+void ody_ds_packed_unmap(struct gl_context *ctx, struct ody_renderbuffer *orb)
+{
+	unsigned c;
+
+	if (ody_rb_ds_board(ody_context(ctx), orb->comp[0])) {
+		if (orb->map_mode & GL_MAP_WRITE_BIT) {
+			ody_ds_packed_split(orb, 0, orb->base.Base.Height);
+			for (c = 0; c < 2; c++)
+				ody_ds_unmap(ctx, orb->comp[c]);
+		}
+	} else if (orb->map_mode & GL_MAP_WRITE_BIT) {
+		orb->host_valid = true;
+	}
+	orb->map_mode = 0;
+}
+
 void ody_fbo_pair_ds(struct ody_context *octx, struct gl_framebuffer *fb, struct ody_renderbuffer *t)
 {
 	static const gl_buffer_index idx[] = { BUFFER_DEPTH, BUFFER_STENCIL };
+	struct ody_bo *want = t && t->fbo && t->bo && !t->soft && octx->screen->main_depth != 32 ?
+			      t->bo : NULL;
 	unsigned i;
 
 	if (!fb || !_mesa_is_user_fbo(fb))
@@ -444,32 +592,66 @@ void ody_fbo_pair_ds(struct ody_context *octx, struct gl_framebuffer *fb, struct
 	for (i = 0; i < ARRAY_SIZE(idx); i++) {
 		struct gl_renderbuffer *rb = fb->Attachment[idx[i]].Renderbuffer;
 		struct ody_renderbuffer *orb;
-		struct ody_bo *want;
 
-		if (!rb || rb->ClassID != ODY_RB_CLASS)
+		if (!rb || rb->ClassID != ODY_RB_CLASS ||
+		    (i && rb == fb->Attachment[BUFFER_DEPTH].Renderbuffer))
 			continue;
 		orb = ody_renderbuffer(rb);
 		if (orb->kind == ODY_RB_COLOR || ody_rb_window(orb))
 			continue;
-		want = t && t->fbo && t->bo && !t->soft && octx->screen->main_depth != 32 ? t->bo : NULL;
+		if (orb->kind == ODY_RB_PACKED) {
+			if (orb->comp[0]->bo != want) {
+				ody_prim_end(octx);
+				ody_ds_pair_packed(octx, orb, t, want);
+			}
+			continue;
+		}
 		if (orb->bo == want)
 			continue;
 		ody_prim_end(octx);
-		if (ody_rb_ds_board(octx, orb) && !orb->host_dirty &&
-		    !orb->host_valid && ody_ds_fetch_rows(octx, orb, 0, rb->Height))
-			orb->host_valid = true;
-		ody_bo_reference(&orb->bo, want);
-		orb->fbo = want != NULL;
-		if (want) {
-			orb->ds_w = MIN2(rb->Width, t->base.Base.Width);
-			orb->ds_h = MIN2(rb->Height, t->base.Base.Height);
-			orb->ds_flip = t->base.Base.Height;
+		ody_ds_pair_one(octx, orb, t, want);
+	}
+}
+
+/* GL_DEPTH_STENCIL storage: the packed words and the two board components */
+GLboolean ody_ds_alloc_packed(struct gl_context *ctx, struct ody_renderbuffer *orb,
+			      GLenum internalFormat, GLuint width, GLuint height)
+{
+	struct gl_renderbuffer *rb = &orb->base.Base;
+	unsigned c;
+
+	ody_ds_free_packed(ctx, orb);
+	for (c = 0; c < 2; c++) {
+		orb->comp[c] = ody_create_ds_renderbuffer(c ? ODY_RB_STENCIL : ODY_RB_DEPTH);
+		if (!orb->comp[c] ||
+		    !ody_ds_alloc(orb->comp[c], c ? ODY_RB_STENCIL : ODY_RB_DEPTH,
+				  c ? GL_STENCIL_INDEX8 : GL_DEPTH_COMPONENT24, width, height)) {
+			ody_ds_free_packed(ctx, orb);
+			return GL_FALSE;
 		}
-		orb->double_buffered = false;
-		orb->zpixel = true;
-		orb->host_dirty = false;
-		if (want && orb->host_valid && !ody_ds_adopt(octx, orb))
-			orb->host_valid = false;
+	}
+	free(orb->base.Buffer);
+	orb->base.Buffer = calloc((size_t)width * height, 4);
+	orb->base.RowStride = width * 4;
+	orb->kind = ODY_RB_PACKED;
+	orb->fbo = false;
+	orb->host_valid = false;
+	rb->Format = MESA_FORMAT_S8_UINT_Z24_UNORM;
+	rb->_BaseFormat = GL_DEPTH_STENCIL;
+	rb->InternalFormat = internalFormat;
+	rb->Width = width;
+	rb->Height = height;
+	return orb->base.Buffer != NULL;
+}
+
+void ody_ds_free_packed(struct gl_context *ctx, struct ody_renderbuffer *orb)
+{
+	unsigned c;
+
+	for (c = 0; c < 2; c++) {
+		if (orb->comp[c])
+			ody_ds_delete(ctx, &orb->comp[c]->base.Base);
+		orb->comp[c] = NULL;
 	}
 }
 
@@ -567,7 +749,7 @@ static struct ody_renderbuffer *ody_fb_ds(const struct ody_context *octx,
 	struct gl_renderbuffer *rb = fb ? fb->Attachment[i].Renderbuffer : NULL;
 
 	return rb && rb->ClassID == ODY_RB_CLASS && ody_rb_ds_board(octx, ody_renderbuffer(rb)) ?
-	       ody_renderbuffer(rb) : NULL;
+	       ody_ds_part(ody_renderbuffer(rb), i) : NULL;
 }
 
 /*

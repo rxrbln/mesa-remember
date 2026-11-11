@@ -596,7 +596,7 @@ static struct ody_renderbuffer *ody_fb_ds(struct gl_framebuffer *fb, gl_buffer_i
 {
 	struct gl_renderbuffer *rb = fb ? fb->Attachment[i].Renderbuffer : NULL;
 
-	return rb && rb->ClassID == ODY_RB_CLASS ? ody_renderbuffer(rb) : NULL;
+	return rb && rb->ClassID == ODY_RB_CLASS ? ody_ds_part(ody_renderbuffer(rb), i) : NULL;
 }
 
 /*

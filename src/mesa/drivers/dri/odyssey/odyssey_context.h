@@ -110,6 +110,7 @@ enum ody_rb_kind {
 	ODY_RB_COLOR,
 	ODY_RB_DEPTH,		/* window depth: EyeZ24 words on the board */
 	ODY_RB_STENCIL,		/* window stencil: STENCIL8 transfers */
+	ODY_RB_PACKED,		/* FBO GL_DEPTH_STENCIL: S8_Z24 host words, comp[] on the board */
 };
 
 struct ody_renderbuffer {
@@ -123,6 +124,7 @@ struct ody_renderbuffer {
 	bool rgba4;			/* 8-byte layer: the window's colour is 4/4/4/4 */
 	bool fbo;			/* user FBO colour buffer in the pbuffer layout; depth/stencil: paired with one */
 	GLuint ds_w, ds_h, ds_flip;	/* paired depth/stencil: region on the board, the object's rows */
+	struct ody_renderbuffer *comp[2];	/* packed depth/stencil: its depth and stencil */
 	struct gl_texture_image *rtt_image;	/* render to texture: the level drawn */
 	struct gl_framebuffer *rtt_fb;
 	struct gl_renderbuffer_attachment *rtt_att;
@@ -611,6 +613,17 @@ bool ody_rb_ds_board(const struct ody_context *octx, const struct ody_renderbuff
 void ody_fbo_pair_ds(struct ody_context *octx, struct gl_framebuffer *fb, struct ody_renderbuffer *t);
 GLboolean ody_ds_alloc(struct ody_renderbuffer *orb, enum ody_rb_kind kind, GLenum internalFormat,
 		       GLuint width, GLuint height);
+GLboolean ody_ds_alloc_packed(struct gl_context *ctx, struct ody_renderbuffer *orb,
+			      GLenum internalFormat, GLuint width, GLuint height);
+void ody_ds_free_packed(struct gl_context *ctx, struct ody_renderbuffer *orb);
+void ody_ds_packed_map(struct gl_context *ctx, struct ody_renderbuffer *orb, GLuint x, GLuint y,
+		       GLuint w, GLuint h, GLbitfield mode, GLubyte **out_map, GLint *out_stride);
+void ody_ds_packed_unmap(struct gl_context *ctx, struct ody_renderbuffer *orb);
+/* the depth or stencil part of a packed buffer for attachment i */
+static inline struct ody_renderbuffer *ody_ds_part(struct ody_renderbuffer *orb, gl_buffer_index i)
+{
+	return orb && orb->kind == ODY_RB_PACKED ? orb->comp[i == BUFFER_STENCIL] : orb;
+}
 void ody_ds_map(struct gl_context *ctx, struct ody_renderbuffer *orb, GLuint x, GLuint y,
 		GLuint w, GLuint h, GLbitfield mode, GLubyte **out_map, GLint *out_stride);
 void ody_ds_unmap(struct gl_context *ctx, struct ody_renderbuffer *orb);

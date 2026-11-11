@@ -1438,7 +1438,7 @@ static struct ody_renderbuffer *ody_fb_ds_rb(struct gl_framebuffer *fb, gl_buffe
 {
 	struct gl_renderbuffer *rb = fb->Attachment[i].Renderbuffer;
 
-	return rb && rb->ClassID == ODY_RB_CLASS ? ody_renderbuffer(rb) : NULL;
+	return rb && rb->ClassID == ODY_RB_CLASS ? ody_ds_part(ody_renderbuffer(rb), i) : NULL;
 }
 
 void ody_update_fallbacks(struct gl_context *ctx)

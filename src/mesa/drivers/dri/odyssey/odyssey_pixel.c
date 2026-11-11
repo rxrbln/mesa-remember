@@ -508,7 +508,7 @@ static struct ody_renderbuffer *ody_fb_ody_rb(struct gl_framebuffer *fb, gl_buff
 {
 	struct gl_renderbuffer *rb = fb->Attachment[i].Renderbuffer;
 
-	return rb && rb->ClassID == ODY_RB_CLASS ? ody_renderbuffer(rb) : NULL;
+	return rb && rb->ClassID == ODY_RB_CLASS ? ody_ds_part(ody_renderbuffer(rb), i) : NULL;
 }
 
 /* CPU writes of a window's colour buffers, depth and stencil to the board; invalidate: drop the copies */
@@ -601,6 +601,10 @@ static void ody_map_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer 
 	bool ok;
 
 	(void)flip_y;
+	if (rb->ClassID == ODY_RB_CLASS && orb->kind == ODY_RB_PACKED) {
+		ody_ds_packed_map(ctx, orb, x, y, w, h, mode, out_map, out_stride);
+		return;
+	}
 	if (rb->ClassID == ODY_RB_CLASS && orb->kind != ODY_RB_COLOR) {
 		ody_ds_map(ctx, orb, x, y, w, h, mode, out_map, out_stride);
 		return;
@@ -661,6 +665,10 @@ static void ody_unmap_renderbuffer(struct gl_context *ctx, struct gl_renderbuffe
 {
 	struct ody_renderbuffer *orb = ody_renderbuffer(rb);
 
+	if (rb->ClassID == ODY_RB_CLASS && orb->kind == ODY_RB_PACKED) {
+		ody_ds_packed_unmap(ctx, orb);
+		return;
+	}
 	if (rb->ClassID == ODY_RB_CLASS && orb->kind != ODY_RB_COLOR) {
 		ody_ds_unmap(ctx, orb);
 		return;
@@ -1606,6 +1614,8 @@ static void ody_delete_renderbuffer(struct gl_context *ctx, struct gl_renderbuff
 
 	if (ctx)
 		ody_rb_detach(ody_context(ctx), orb);
+	if (orb->kind == ODY_RB_PACKED)
+		ody_ds_free_packed(ctx, orb);
 	if (orb->kind != ODY_RB_COLOR) {
 		free(orb->orig);
 		orb->orig = NULL;
@@ -1669,10 +1679,17 @@ static GLboolean ody_rb_storage(struct gl_context *ctx, struct gl_renderbuffer *
 	orb->fbo = false;
 	orb->soft = false;
 	/* depth or stencil alone: the Z/S word of the colour partner's elements (3D 12n) */
-	if ((base == GL_DEPTH_COMPONENT || base == GL_STENCIL_INDEX) && octx->fbo_board &&
-	    octx->screen->ucode && octx->screen->main_depth != 32 && width && height)
+	if ((base == GL_DEPTH_COMPONENT || base == GL_STENCIL_INDEX || base == GL_DEPTH_STENCIL) &&
+	    octx->fbo_board && octx->screen->ucode && octx->screen->main_depth != 32 && width && height) {
+		if (base == GL_DEPTH_STENCIL)
+			return ody_ds_alloc_packed(ctx, orb, internalFormat, width, height);
+		if (orb->kind == ODY_RB_PACKED)
+			ody_ds_free_packed(ctx, orb);
 		return ody_ds_alloc(orb, base == GL_DEPTH_COMPONENT ? ODY_RB_DEPTH : ODY_RB_STENCIL,
 				    internalFormat, width, height);
+	}
+	if (orb->kind == ODY_RB_PACKED)
+		ody_ds_free_packed(ctx, orb);
 	if (orb->kind != ODY_RB_COLOR) {
 		free(orb->orig);
 		orb->orig = NULL;
