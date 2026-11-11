@@ -986,8 +986,8 @@ static struct ody_bo *ody_draw_pixels_stage(struct gl_context *ctx, GLsizei w, G
  * stencil images go as EyeZ24 / index words (odyssey_depth.c).
  */
 /*
- * Imaging with colour tables only on the board (ODYSSEY_IMAGING_BOARD=1,
- * board test pending): RGBA / RGB unsigned byte images without pixel transfer
+ * Imaging with colour tables only on the board (default, verified on a V6;
+ * ODYSSEY_IMAGING_BOARD=0: host): RGBA / RGB unsigned byte images without pixel transfer
  * operations, zoom or fragment operations into one window buffer; the
  * tables as one LUT (each 8-bit value is GL's table index), the image
  * through ody_tex_lut_draw.  false: the host pipeline.

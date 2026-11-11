@@ -287,9 +287,9 @@ static void ody_tex_gen_host(struct gl_context *ctx, struct ody_tex_obj *t)
  * RGBA8 / RGB8 texture are drawn on the board from the level above at the
  * next validation (the reduction draw of 1.3), the host images allocated
  * without texels and read back when a host consumer maps them.
- * ODYSSEY_GENMIPMAP: 0 Mesa's host box filter (default), 1 the board as
- * libGLcore draws reductions (NEAREST), 2 the board with LINEAR at the
- * corners of each 2x2 source block.
+ * ODYSSEY_GENMIPMAP: 0 Mesa's host box filter, 1 the board as libGLcore
+ * draws reductions (NEAREST), 2 the board with LINEAR at the corners of
+ * each 2x2 source block (default: box within 1 of exact on a V6).
  */
 static void ody_generate_mipmap(struct gl_context *ctx, GLenum target,
 				struct gl_texture_object *tObj)
@@ -868,7 +868,7 @@ static void ody_tex_reduce_levels(struct ody_context *octx, struct ody_tex_obj *
 		s->texsetup[0] = l2w << 10 | l2h << 5;
 		s->texsetup[1] = sw;
 		s->texsetup[2] = sh;
-		/* box: LINEAR at the corner of each 2x2 source block (ODYSSEY_GENMIPMAP=2, I) */
+		/* box: LINEAR at the corner of each 2x2 source block (ODYSSEY_GENMIPMAP=2, V6 verified) */
 		s->texsetup[4] = 0x13640000 | (box ? (ody_min_filter(GL_LINEAR) << 5) | (1u << 1) : 0);
 		ody_out(octx, ODY_R_TEXSETUP);
 		for (i = 0; i < 7; i++)

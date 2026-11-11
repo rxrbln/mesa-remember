@@ -537,7 +537,7 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	octx->dump = env_var_as_boolean("ODYSSEY_DUMP", false);
 	octx->fbo_board = env_var_as_boolean("ODYSSEY_FBO_BOARD", true);
 	octx->no_direct = !env_var_as_boolean("ODYSSEY_DIRECT", true);
-	octx->gen_mipmap = getenv("ODYSSEY_GENMIPMAP") ? atoi(getenv("ODYSSEY_GENMIPMAP")) : 0;
+	octx->gen_mipmap = getenv("ODYSSEY_GENMIPMAP") ? atoi(getenv("ODYSSEY_GENMIPMAP")) : 2;
 	octx->no_frame_end = !env_var_as_boolean("ODYSSEY_FRAME_END", true);
 	octx->no_fast_validate = !env_var_as_boolean("ODYSSEY_FAST_VALIDATE", true);
 	octx->frontback_octbytes = driQueryOptionb(&octx->optionCache,
@@ -566,7 +566,7 @@ GLboolean ody_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	/* the imaging subset of libGLcore's extension list (ODYSSEY_IMAGING=0: off) */
 	if (env_var_as_boolean("ODYSSEY_IMAGING", true))
 		octx->imaging = dri_imaging_init(ctx);
-	octx->imaging_board = octx->imaging && env_var_as_boolean("ODYSSEY_IMAGING_BOARD", false);
+	octx->imaging_board = octx->imaging && env_var_as_boolean("ODYSSEY_IMAGING_BOARD", true);
 	*error = __DRI_CTX_ERROR_SUCCESS;
 	return GL_TRUE;
 }

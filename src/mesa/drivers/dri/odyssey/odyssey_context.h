@@ -300,8 +300,8 @@ struct ody_context {
 	unsigned stats_every;		/* ODYSSEY_STATS=N > 1: print every N swaps, else 256 */
 	bool no_direct;			/* ODYSSEY_DIRECT=0: every draw through tnl */
 	bool imaging;			/* dri_imaging subset installed */
-	bool imaging_board;		/* ODYSSEY_IMAGING_BOARD=1: colour tables on the board */
-	unsigned gen_mipmap;		/* ODYSSEY_GENMIPMAP: 0 host, 1 board NEAREST, 2 board box */
+	bool imaging_board;		/* colour tables on the board (ODYSSEY_IMAGING_BOARD=0: host) */
+	unsigned gen_mipmap;		/* ODYSSEY_GENMIPMAP: 0 host, 1 board NEAREST, 2 board box (default) */
 	GLuint *direct_elts;		/* indices of a direct indexed draw */
 	GLuint direct_elts_size;
 	const GLubyte *tcl_col_ub;	/* unsigned byte colours of a direct draw, else NULL */
