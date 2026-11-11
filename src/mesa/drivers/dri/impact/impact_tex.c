@@ -2076,7 +2076,9 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
       const struct impact_tex_class *cls;
 
       nlevels = tex_levels(tobj, samp, w, h);
-      /* a detail draw lists level 1 of a non-mipmapped base too */
+      /* a detail draw lists level 1 of a non-mipmapped base too, loaded
+       * with the MIN filter's 0x1a1 field (0x34026 [T: chk-dt-white])
+       */
       if (!mip && imp->tx) {
          unsigned code;
 
@@ -2115,7 +2117,7 @@ tex_make_resident(struct impact_context *imp, struct gl_texture_object *tobj)
       }
       for (l = 0; l < nlevels; l++) {
          if (!upload_level(imp, t, tobj->Image[0][base + l], l, nlevels - 1,
-                           w[nlevels - 1], h[nlevels - 1], mip || nlevels > 1)) {
+                           w[nlevels - 1], h[nlevels - 1], mip)) {
             tram_release(imp->screen, t);
             return false;
          }
