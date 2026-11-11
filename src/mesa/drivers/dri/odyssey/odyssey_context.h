@@ -122,6 +122,7 @@ struct ody_renderbuffer {
 	bool zpixel;			/* the window's visual has depth in its pixel */
 	bool rgba4;			/* 8-byte layer: the window's colour is 4/4/4/4 */
 	bool fbo;			/* user FBO colour buffer in the pbuffer layout; depth/stencil: paired with one */
+	GLuint ds_w, ds_h, ds_flip;	/* paired depth/stencil: region on the board, the object's rows */
 	struct gl_texture_image *rtt_image;	/* render to texture: the level drawn */
 	struct gl_framebuffer *rtt_fb;
 	struct gl_renderbuffer_attachment *rtt_att;

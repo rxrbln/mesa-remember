@@ -73,6 +73,22 @@ static unsigned ody_ds_cpp(const struct ody_renderbuffer *orb)
 	return orb->kind == ODY_RB_DEPTH ? 4 : 1;
 }
 
+/* the part on the board: an FBO's intersection with its colour partner, rows flipped by the object's */
+static GLuint ody_ds_bw(const struct ody_renderbuffer *orb)
+{
+	return orb->fbo ? orb->ds_w : orb->base.Base.Width;
+}
+
+static GLuint ody_ds_bh(const struct ody_renderbuffer *orb)
+{
+	return orb->fbo ? orb->ds_h : orb->base.Base.Height;
+}
+
+static GLint ody_ds_flip(const struct ody_renderbuffer *orb)
+{
+	return orb->fbo ? (GLint)orb->ds_flip : (GLint)orb->base.Base.Height;
+}
+
 /*
  * The transfer runs on the window's EyeZ24 / STENCIL8 descriptors (3.3), or
  * an FBO's in the Z/S word of its colour object's 8-byte elements (3D 12n)
@@ -123,7 +139,7 @@ static bool ody_ds_fetch_rows(struct ody_context *octx, struct ody_renderbuffer 
 	const unsigned cpp = ody_ds_cpp(orb), pitch = rb->Width * cpp;
 	const uint64_t size = (uint64_t)pitch * rb->Height;
 	GLubyte *buf;
-	GLuint y, i;
+	GLuint y, i, bw;
 
 	if (!ody_ds_host(orb))
 		return false;
@@ -137,14 +153,17 @@ static bool ody_ds_fetch_rows(struct ody_context *octx, struct ody_renderbuffer 
 	}
 	if (!orb->orig || !orb->stage)
 		return false;
-	if (!h || !rb->Width)
+	/* rows and columns outside the board part keep the host copy */
+	bw = ody_ds_bw(orb);
+	h = y0 < ody_ds_bh(orb) ? MIN2(h, ody_ds_bh(orb) - y0) : 0;
+	if (!h || !bw)
 		return true;
 	ody_emit_read_drain(octx);
 	ody_cmd_finish(octx);
 	if (ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_HOST,
 		     orb->kind == ODY_RB_DEPTH ? ODYSSEY_FMT_DEPTH : ODYSSEY_FMT_STENCIL8,
 		     orb->bo->handle, orb->stage, (uint64_t)y0 * pitch, pitch, 0,
-		     rb->Height - y0 - h, rb->Width, h, ody_ds_flags(octx, orb), NULL)) {
+		     ody_ds_flip(orb) - y0 - h, bw, h, ody_ds_flags(octx, orb), NULL)) {
 		if (!octx->warned_upload)
 			fprintf(stderr, "odyssey: %s readback failed\n",
 				orb->kind == ODY_RB_DEPTH ? "depth" : "stencil");
@@ -162,16 +181,16 @@ static bool ody_ds_fetch_rows(struct ody_context *octx, struct ody_renderbuffer 
 			const uint32_t *w = (const uint32_t *)((GLubyte *)orb->stage->map +
 							       (size_t)y * pitch);
 
-			for (i = 0; i < rb->Width; i++)
+			for (i = 0; i < bw; i++)
 				z[i] = ody_eyez24_window_z(&octx->xf, w[i]);
-			_mesa_pack_float_z_row(rb->Format, rb->Width, z, buf + (size_t)y * pitch);
+			_mesa_pack_float_z_row(rb->Format, bw, z, buf + (size_t)y * pitch);
 		}
 		free(z);
 		orb->zkey = octx->xf;
 		orb->zkey_set = true;
 	} else {
-		memcpy(buf + (size_t)y0 * pitch, (GLubyte *)orb->stage->map + (size_t)y0 * pitch,
-		       (size_t)h * pitch);
+		for (y = y0; y < y0 + h; y++)
+			memcpy(buf + (size_t)y * pitch, (GLubyte *)orb->stage->map + (size_t)y * pitch, bw);
 	}
 	memcpy((GLubyte *)orb->orig + (size_t)y0 * pitch, buf + (size_t)y0 * pitch,
 	       (size_t)h * pitch);
@@ -185,19 +204,20 @@ static bool ody_ds_changed(const struct ody_renderbuffer *orb, GLuint *bx, GLuin
 	const struct gl_renderbuffer *rb = &orb->base.Base;
 	const unsigned cpp = ody_ds_cpp(orb), pitch = rb->Width * cpp;
 	const GLubyte *a = orb->base.Buffer, *b = orb->orig;
-	GLuint x0 = rb->Width, x1 = 0, y0 = rb->Height, y1 = 0, x, y;
+	const GLuint w = ody_ds_bw(orb), h = ody_ds_bh(orb);
+	GLuint x0 = w, x1 = 0, y0 = h, y1 = 0, x, y;
 
-	for (y = 0; y < rb->Height; y++) {
+	for (y = 0; y < h; y++) {
 		const GLubyte *ra = a + (size_t)y * pitch, *rb_ = b + (size_t)y * pitch;
 
-		if (!memcmp(ra, rb_, pitch))
+		if (!memcmp(ra, rb_, (size_t)w * cpp))
 			continue;
 		y0 = MIN2(y0, y);
 		y1 = y;
 		for (x = 0; x < x0 && memcmp(ra + x * cpp, rb_ + x * cpp, cpp) == 0; x++)
 			;
 		x0 = MIN2(x0, x);
-		for (x = rb->Width; x > x1 + 1 && memcmp(ra + (x - 1) * cpp, rb_ + (x - 1) * cpp,
+		for (x = w; x > x1 + 1 && memcmp(ra + (x - 1) * cpp, rb_ + (x - 1) * cpp,
 							   cpp) == 0; x--)
 			;
 		x1 = MAX2(x1, x - 1);
@@ -220,9 +240,9 @@ static bool ody_ds_changed(const struct ody_renderbuffer *orb, GLuint *bx, GLuin
 static void ody_ds_draw_state(struct ody_context *octx, struct ody_renderbuffer *orb,
 			      uint32_t enables, uint32_t masks, const uint32_t *rect_sc)
 {
-	struct gl_renderbuffer *rb = &orb->base.Base;
-	const uint32_t whole[2] = { ody_scissor_word(0, rb->Width - 1),
-				    ody_scissor_word(0, rb->Height - 1) };
+	const uint32_t whole[2] = { ody_scissor_word(0, ody_ds_bw(orb) - 1),
+				    ody_scissor_word(ody_ds_flip(orb) - ody_ds_bh(orb),
+						     ody_ds_flip(orb) - 1) };
 	const uint32_t *sc = rect_sc ? rect_sc : whole;
 	struct ody_hw *hs = ody_hw_oob(octx);
 
@@ -258,7 +278,7 @@ static int ody_ds_draw_words(struct ody_context *octx, struct ody_renderbuffer *
 	ody_cmd_finish_hold(octx, ODY_END_PIXEL);
 	ret = ody_xfer(octx->screen->fd, ODYSSEY_XFER_TO_BOARD,
 		       orb->kind == ODY_RB_DEPTH ? ODYSSEY_FMT_DEPTH : ODYSSEY_FMT_STENCIL8,
-		       orb->bo->handle, words, 0, pitch, x, orb->base.Base.Height - y - h, w, h,
+		       orb->bo->handle, words, 0, pitch, x, ody_ds_flip(orb) - y - h, w, h,
 		       ody_ds_flags(octx, orb), NULL);
 	ody_emit_pixel_end(octx, false);
 	ody_cmd_flush(octx);
@@ -431,8 +451,7 @@ void ody_fbo_pair_ds(struct ody_context *octx, struct gl_framebuffer *fb, struct
 		orb = ody_renderbuffer(rb);
 		if (orb->kind == ODY_RB_COLOR || ody_rb_window(orb))
 			continue;
-		want = t && t->fbo && t->bo && !t->soft && octx->screen->main_depth != 32 &&
-		       t->base.Base.Width == rb->Width && t->base.Base.Height == rb->Height ? t->bo : NULL;
+		want = t && t->fbo && t->bo && !t->soft && octx->screen->main_depth != 32 ? t->bo : NULL;
 		if (orb->bo == want)
 			continue;
 		ody_prim_end(octx);
@@ -441,6 +460,11 @@ void ody_fbo_pair_ds(struct ody_context *octx, struct gl_framebuffer *fb, struct
 			orb->host_valid = true;
 		ody_bo_reference(&orb->bo, want);
 		orb->fbo = want != NULL;
+		if (want) {
+			orb->ds_w = MIN2(rb->Width, t->base.Base.Width);
+			orb->ds_h = MIN2(rb->Height, t->base.Base.Height);
+			orb->ds_flip = t->base.Base.Height;
+		}
 		orb->double_buffered = false;
 		orb->zpixel = true;
 		orb->host_dirty = false;
@@ -600,7 +624,7 @@ static void ody_ds_pio_words(struct ody_context *octx, const uint32_t *w, GLint 
 static void ody_ds_draw_pio(struct ody_context *octx, struct ody_renderbuffer *orb,
 			    const uint32_t *words, GLint x, GLint y, GLsizei w, GLsizei h)
 {
-	const GLint top = (GLint)orb->base.Base.Height - y - h;
+	const GLint top = ody_ds_flip(orb) - y - h;
 	GLint c, r, i, k, sw;
 
 	ody_cmd_space(octx, ody_ds_pio_dw(w, h));
@@ -664,7 +688,7 @@ static bool ody_ds_draw_values(struct ody_context *octx, struct ody_renderbuffer
 		masks = octx->hw.masks & (0xffu << 12);
 	}
 	if (orb->kind == ODY_RB_STENCIL) {
-		const GLint top = (GLint)orb->base.Base.Height - y - h;
+		const GLint top = ody_ds_flip(orb) - y - h;
 		const uint32_t sc[2] = { ody_scissor_word(x, x + w), ody_scissor_word(top, top + h) };
 
 		/* the state and the rows in one batch: none ends inside the pixel program */
