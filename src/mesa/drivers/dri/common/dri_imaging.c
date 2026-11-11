@@ -2713,7 +2713,8 @@ img_CopyTexSubImage2D(GLenum target, GLint level, GLint xo, GLint yo, GLint x,
 const char *
 dri_imaging_extensions(struct gl_context *ctx)
 {
-   static const char names[] = " GL_EXT_convolution GL_EXT_histogram GL_SGI_color_matrix GL_SGI_color_table";
+   /* appended to Mesa's list, whose names each end with a space */
+   static const char names[] = "GL_EXT_convolution GL_EXT_histogram GL_SGI_color_matrix GL_SGI_color_table ";
    struct dri_imaging *img = IMG(ctx);
    char *base;
 
