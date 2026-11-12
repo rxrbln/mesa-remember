@@ -275,6 +275,5 @@ sis315UpdateTextureState(struct gl_context *ctx)
       smesa->nstages = smesa->tex[1] ? 2 : 1;
 
    smesa->dirty |= SIS315_UPLOAD_ALL;
-   smesa->NewGLState |= _NEW_TEXTURE;
    FALLBACK(smesa, SIS315_FALLBACK_TEXTURE, !ok);
 }

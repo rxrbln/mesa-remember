@@ -82,7 +82,7 @@ sis315CalcViewport(struct gl_context *ctx)
 static bool
 sis315_rt_ok(const struct sis315_renderbuffer *rb)
 {
-   return rb->bo && (rb->cpp == 2 || rb->cpp == 4) && rb->pitch % 16 == 0 &&
+   return rb->bo && (rb->cpp == 2 || rb->cpp == 4) && rb->pitch % 4 == 0 &&
           rb->pitch <= 0xfff * 4 &&
           rb->base.Base.Width * rb->cpp <= rb->pitch &&
           rb->base.Base.Width <= 4096 && rb->base.Base.Height <= 4096;
@@ -304,10 +304,12 @@ sis315UpdateHWState(struct gl_context *ctx)
       smesa->cull_mask = ctx->Polygon.CullFaceMode == GL_FRONT ? 1 :
                          ctx->Polygon.CullFaceMode == GL_BACK ? 2 : 3;
    smesa->front_bit = _mesa_polygon_get_front_bit(ctx);
-   smesa->line_width = ctx->Line.Width;
-   smesa->point_size = ctx->Point.Size;
-   smesa->wide_lines = ctx->Line.Width != 1.0F;
-   smesa->wide_points = ctx->Point.Size != 1.0F;
+   smesa->line_width = CLAMP(ctx->Line.Width, ctx->Const.MinLineWidth,
+                             ctx->Const.MaxLineWidth);
+   smesa->point_size = CLAMP(ctx->Point.Size, ctx->Const.MinPointSize,
+                             ctx->Const.MaxPointSize);
+   smesa->wide_lines = smesa->line_width != 1.0F;
+   smesa->wide_points = smesa->point_size != 1.0F;
 
    smesa->dirty |= SIS315_UPLOAD_FRAME;
 }
@@ -416,7 +418,8 @@ sis315EmitState(struct sis315_context *smesa, unsigned ndw)
 
 #define _SIS315_NEW_HWSTATE (_NEW_COLOR | _NEW_DEPTH | _NEW_STENCIL | \
                              _NEW_FOG | _NEW_LIGHT | _NEW_POLYGON | \
-                             _NEW_BUFFERS | _NEW_TEXTURE)
+                             _NEW_LINE | _NEW_POINT | _NEW_BUFFERS | \
+                             _NEW_TEXTURE)
 
 void
 sis315ValidateState(struct gl_context *ctx)

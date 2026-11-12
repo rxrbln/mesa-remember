@@ -93,15 +93,18 @@ sis315UploadTexImages(struct sis315_context *smesa, struct sis315_tex_obj *t)
 
    if (t->total_size == 0)
       return false;
-
-   if (t->bo && !t->dirty && t->bo->size >= t->total_size)
+   if (t->bo && !t->dirty)
       return true;
 
-   if (!t->bo || t->bo->size < t->total_size ||
+   /* The kernel checks max(pitch, 4 * width) for the last row */
+   const uint64_t size = t->total_size +
+      4 * (uint64_t) t->base.Image[0][t->first_level]->Width;
+
+   if (!t->bo || t->bo->size < size ||
        sis315_cmdbuf_references(&smesa->cmdbuf, t->bo) ||
        sis315_bo_busy(t->bo)) {
       struct sis315_bo *bo = sis315_bo_create(&smesa->screen->bom,
-                                              ALIGN(t->total_size, 4096),
+                                              ALIGN(size, 4096),
                                               SIS315_GEM_DOMAIN_VRAM);
       if (!bo)
          return false;

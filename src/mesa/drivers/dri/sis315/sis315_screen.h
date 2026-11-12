@@ -28,7 +28,7 @@
 #define DRI_CONF_NO_RAST(def) \
    DRI_CONF_OPT_B(no_rast, def, "Disable 3D acceleration")
 
-/* DXT pitch rules are not verified on the board yet */
+/* DXT block row layout of the DDraw HAL (STATIC), not tested on the board */
 #define DRI_CONF_SIS315_DXT(def) \
    DRI_CONF_OPT_B(sis315_dxt, def, "S3TC textures in hardware (untested)")
 
