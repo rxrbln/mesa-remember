@@ -12,7 +12,8 @@
  * software stages and sis315_tris.c draw the vertex buffer.
  *
  * Like the ICD, primitives go out as lists, the engine clips, culls,
- * lights and fogs; the texture matrix and w / q divides stay on the CPU.
+ * lights and fogs; S / T texgen, the texture matrix and w divides stay on
+ * the CPU.
  */
 
 #include <math.h>
@@ -54,6 +55,13 @@ pack_argb(const GLfloat *c, GLuint size)
    if (size > 3)
       UNCLAMPED_FLOAT_TO_UBYTE(a, c[3]);
    return SIS315_PACK8888(a, r, g, b);
+}
+
+static inline bool
+texgen_ok(GLenum mode)
+{
+   return mode == GL_OBJECT_LINEAR || mode == GL_EYE_LINEAR ||
+          mode == GL_SPHERE_MAP;
 }
 
 /* GL states the hardware path does not take, NULL when it does */
@@ -101,9 +109,16 @@ sis315TnlStateRefused(struct gl_context *ctx)
       const unsigned unit = smesa->tmu_source[i];
       const GLfloat *m = ctx->TextureMatrixStack[unit].Top->m;
 
-      /* The ICD generates coordinates on the CPU, TODO */
-      if (ctx->Texture._TexGenEnabled & (1u << unit))
-         return "texgen";
+      /* S / T texgen on the CPU like the ICD, cube map modes software */
+      if (ctx->Texture._TexGenEnabled & (1u << unit)) {
+         const struct gl_fixedfunc_texture_unit *u =
+            &ctx->Texture.FixedFuncUnit[unit];
+
+         if ((u->TexGenEnabled & (R_BIT | Q_BIT)) ||
+             ((u->TexGenEnabled & S_BIT) && !texgen_ok(u->GenS.Mode)) ||
+             ((u->TexGenEnabled & T_BIT) && !texgen_ok(u->GenT.Mode)))
+            return "texgen mode";
+      }
       if ((ctx->Texture._TexMatEnabled & ENABLE_TEXMAT(unit)) &&
           (m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f || m[15] != 1.0f))
          return "projective texture matrix";
@@ -313,6 +328,70 @@ grow(void **buf, unsigned *size, unsigned n, unsigned elt)
    return true;
 }
 
+static inline GLfloat
+dot4(const GLfloat *a, const GLfloat *b)
+{
+   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+}
+
+/* One generated coordinate, f = sphere map reflection with its 1 / m */
+static inline GLfloat
+texgen_coord(GLenum mode, const GLfloat *plane_obj, const GLfloat *plane_eye,
+             const GLfloat *obj, const GLfloat *eye, GLfloat f, GLfloat m)
+{
+   switch (mode) {
+   case GL_OBJECT_LINEAR: return dot4(plane_obj, obj);
+   case GL_EYE_LINEAR: return dot4(plane_eye, eye);
+   default: return f * m + 0.5f;
+   }
+}
+
+/* S / T texgen of vertex i (t_vb_texgen.c math) */
+static void
+sis315TnlTexgen(struct gl_context *ctx, const struct sis315_tnl *tnl,
+                const struct vertex_buffer *VB, unsigned unit, GLuint i,
+                GLfloat *s, GLfloat *t)
+{
+   const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[unit];
+   const GLvector4f *pv = VB->AttribPtr[_TNL_ATTRIB_POS];
+   const GLfloat *p = vec_elt(pv, i), *m = tnl->params.mv;
+   GLfloat obj[4] = { p[0], pv->size > 1 ? p[1] : 0.0f,
+                      pv->size > 2 ? p[2] : 0.0f, pv->size > 3 ? p[3] : 1.0f };
+   GLfloat eye[4], f[3] = { 0, 0, 0 }, mm = 0.0f;
+   unsigned r;
+
+   for (r = 0; r < 4; r++)
+      eye[r] = m[r] * obj[0] + m[4 + r] * obj[1] + m[8 + r] * obj[2] + m[12 + r] * obj[3];
+
+   if (((u->TexGenEnabled & S_BIT) && u->GenS.Mode == GL_SPHERE_MAP) ||
+       ((u->TexGenEnabled & T_BIT) && u->GenT.Mode == GL_SPHERE_MAP)) {
+      const GLfloat *nv = vec_elt(VB->AttribPtr[_TNL_ATTRIB_NORMAL], i);
+      const GLfloat *inv = tnl->params.mv_inv;
+      GLfloat n[3], e[3], two_nu;
+
+      for (r = 0; r < 3; r++)
+         n[r] = (inv[r * 4] * nv[0] + inv[r * 4 + 1] * nv[1] + inv[r * 4 + 2] * nv[2]) *
+                tnl->params.normal_scale;
+      if (tnl->params.normalize)
+         NORMALIZE_3FV(n);
+      COPY_3V(e, eye);
+      NORMALIZE_3FV(e);
+      two_nu = 2.0f * DOT3(n, e);
+      for (r = 0; r < 3; r++)
+         f[r] = e[r] - n[r] * two_nu;
+      mm = f[0] * f[0] + f[1] * f[1] + (f[2] + 1.0f) * (f[2] + 1.0f);
+      if (mm != 0.0f)
+         mm = 0.5f / sqrtf(mm);
+   }
+
+   if (u->TexGenEnabled & S_BIT)
+      *s = texgen_coord(u->GenS.Mode, u->ObjectPlane[GEN_S], u->EyePlane[GEN_S],
+                        obj, eye, f[0], mm);
+   if (u->TexGenEnabled & T_BIT)
+      *t = texgen_coord(u->GenT.Mode, u->ObjectPlane[GEN_T], u->EyePlane[GEN_T],
+                        obj, eye, f[1], mm);
+}
+
 /*
  * Vertices of the VB in the hardware layout; false for inputs only the
  * software path handles (per vertex materials, w <= 0, projective q).
@@ -393,6 +472,7 @@ sis315TnlPack(struct gl_context *ctx, struct sis315_tnl *tnl,
    for (t = 0; t < tnl->ntex; t++, off += 2) {
       const unsigned unit = smesa->tmu_source[t];
       const GLfloat *m = ctx->TextureMatrixStack[unit].Top->m;
+      const bool gen = ctx->Texture._TexGenEnabled & (1u << unit);
 
       v = VB->AttribPtr[_TNL_ATTRIB_TEX(unit)];
       for (i = 0, o = tnl->verts + off; i < n; i++, o += vs) {
@@ -401,6 +481,8 @@ sis315TnlPack(struct gl_context *ctx, struct sis315_tnl *tnl,
 
          if (v->size > 3 && p[3] != 1.0f)
             return false;
+         if (gen)
+            sis315TnlTexgen(ctx, tnl, VB, unit, i, &s, &tt);
          if (tnl->texmat[t]) {
             const GLfloat r = v->size > 2 ? p[2] : 0.0f;
             const GLfloat s0 = s;
