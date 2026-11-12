@@ -10,7 +10,7 @@
  * Like the vendor ICD the texels are written by the CPU (DDraw Lock);
  * the formats are the ones the ICD stores every GL format in (TRACE-NOTES
  * "Texture stage registers"): ARGB8888, XRGB8888, ARGB4444, XRGB1555 and
- * DXT1/3/5.
+ * DXT1/3/5, plus the D3D HAL's ARGB1555 for RGB5_A1.
  */
 
 #include <stdlib.h>
@@ -139,6 +139,9 @@ sis315ChooseTextureFormat(struct gl_context *ctx, GLenum target,
       case GL_UNSIGNED_SHORT_4_4_4_4:
       case GL_UNSIGNED_SHORT_4_4_4_4_REV:
          return MESA_FORMAT_B4G4R4A4_UNORM;
+      case GL_UNSIGNED_SHORT_5_5_5_1:
+      case GL_UNSIGNED_SHORT_1_5_5_5_REV:
+         return MESA_FORMAT_B5G5R5A1_UNORM;
       default:
          return do32 ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
       }
@@ -160,8 +163,11 @@ sis315ChooseTextureFormat(struct gl_context *ctx, GLenum target,
    case GL_RGB10_A2:
    case GL_RGBA12:
    case GL_RGBA16:
-   case GL_RGB5_A1:
       return force16 ? MESA_FORMAT_B4G4R4A4_UNORM : MESA_FORMAT_B8G8R8A8_UNORM;
+
+   /* 0x62, the D3D HAL's A1R5G5B5 (TRACE-NOTES "Texture stage registers") */
+   case GL_RGB5_A1:
+      return MESA_FORMAT_B5G5R5A1_UNORM;
 
    case GL_RGBA4:
    case GL_RGBA2:

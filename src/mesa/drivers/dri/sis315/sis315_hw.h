@@ -131,6 +131,7 @@
 
 /* Texture formats, stage +0x00 [31:24] */
 #define SIS315_TEXFMT_X1R5G5B5		0x60u
+#define SIS315_TEXFMT_A1R5G5B5		0x62u	/* D3D HAL A1R5G5B5, bitmap mask */
 #define SIS315_TEXFMT_A4R4G4B4		0x63u
 #define SIS315_TEXFMT_A8R8G8B8		0x73u
 #define SIS315_TEXFMT_X8R8G8B8		0x74u
