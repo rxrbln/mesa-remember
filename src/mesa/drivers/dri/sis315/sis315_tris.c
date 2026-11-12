@@ -35,6 +35,7 @@
 
 #include "sis315_context.h"
 #include "sis315_ioctl.h"
+#include "sis315_ptex.h"
 #include "sis315_span.h"
 #include "sis315_state.h"
 #include "sis315_tnlpack.h"
@@ -882,6 +883,114 @@ do {									\
    smesa->vertex_attr_count++;						\
 } while (0)
 
+/**********************************************************************/
+/*          Projective texture coordinates (T1P / T2P vertices)       */
+/**********************************************************************/
+
+/* q of a coordinate array at vertex i, 1 without a q component */
+static inline GLfloat
+sis315_vb_q(const GLvector4f *v, GLuint i)
+{
+   if (!v || v->size < 4)
+      return 1.0f;
+   return ((const GLfloat *) ((const GLubyte *) v->data + i * v->stride))[3];
+}
+
+/*
+ * The T1P vertex of the ICD (TRACE-NOTES "Projective texture
+ * coordinates"): one rhw for all sets, so the sets' q must keep a fixed
+ * ratio over the vertex buffer.  Sets *ref to the first set with q != 1;
+ * returns 0 for affine, 1 for representable and -1 for unrelated q.
+ */
+static int
+sis315_ptex_check(struct sis315_context *smesa, const struct vertex_buffer *VB,
+                  GLbitfield64 inputs, unsigned *ref)
+{
+   const GLvector4f *tc[SIS315_MAX_TEXTURES];
+   const GLuint n = VB->Count;
+   GLfloat q0[SIS315_MAX_TEXTURES];
+   GLuint i, k, r = ~0u;
+
+   for (k = 0; k < smesa->nstages; k++) {
+      const GLuint attr = _TNL_ATTRIB_TEX(smesa->tmu_source[k]);
+
+      tc[k] = (inputs & BITFIELD64_BIT(attr)) ? VB->AttribPtr[attr] : NULL;
+      if (r != ~0u || !tc[k] || tc[k]->size < 4)
+         continue;
+      for (i = 0; i < n; i++)
+         if (sis315_vb_q(tc[k], i) != 1.0f)
+            break;
+      if (i < n)
+         r = k;
+   }
+   if (r == ~0u)
+      return 0;
+   *ref = r;
+
+   /* q_k * q_ref(0) == q_k(0) * q_ref within float rounding */
+   for (k = 0; k < smesa->nstages; k++)
+      q0[k] = sis315_vb_q(tc[k], 0);
+   for (k = 0; k < smesa->nstages; k++) {
+      if (k == r)
+         continue;
+      for (i = 1; i < n; i++) {
+         const GLfloat x = sis315_vb_q(tc[k], i) * q0[r];
+         const GLfloat y = q0[k] * sis315_vb_q(tc[r], i);
+
+         if (fabsf(x - y) > (fabsf(x) + fabsf(y)) * (1.0f / 65536.0f))
+            return -1;
+      }
+   }
+   return 1;
+}
+
+/* Dword of coordinate set 0 in the vertex */
+static inline unsigned
+sis315_tex_dword(const struct sis315_context *smesa)
+{
+   return smesa->spec ? 6 : 5;
+}
+
+static void
+sis315BuildVerticesPtex(struct gl_context *ctx, GLuint start, GLuint end,
+                        GLuint newinputs)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+   const GLuint stride = smesa->vertex_size * 4;
+   const GLvector4f *tc[SIS315_MAX_TEXTURES];
+   GLfloat q[SIS315_MAX_TEXTURES];
+   GLuint i, k;
+
+   for (k = 0; k < SIS315_MAX_TEXTURES; k++)
+      tc[k] = k < smesa->ntex ?
+              VB->AttribPtr[_TNL_ATTRIB_TEX(smesa->tmu_source[k])] : NULL;
+   _tnl_build_vertices(ctx, start, end, newinputs);
+   for (i = start; i < end; i++) {
+      for (k = 0; k < SIS315_MAX_TEXTURES; k++)
+         q[k] = sis315_vb_q(tc[k], i);
+      sis315_ptex_vertex((float *) (smesa->verts + i * stride),
+                         sis315_tex_dword(smesa), smesa->ntex,
+                         smesa->ptex_ref, q);
+   }
+}
+
+static void
+sis315InterpPtex(struct gl_context *ctx, GLfloat t, GLuint edst, GLuint eout,
+                 GLuint ein, GLboolean force_boundary)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   const GLfloat (*clip)[4] = (const GLfloat (*)[4]) TNL_CONTEXT(ctx)->vb.ClipPtr->data;
+   const GLuint stride = smesa->vertex_size * 4;
+
+   _tnl_interp(ctx, t, edst, eout, ein, force_boundary);
+   sis315_ptex_interp((float *) (smesa->verts + edst * stride),
+                      (const float *) (smesa->verts + eout * stride),
+                      (const float *) (smesa->verts + ein * stride),
+                      clip[eout][3], clip[ein][3], t, sis315_tex_dword(smesa),
+                      smesa->ntex);
+}
+
 /*
  * The vertex of _pSiS325RdrTriangleState: x y z rhw diffuse [specular
  * with the fog factor in alpha] [s0 t0] [s1 t1], host endian dwords.
@@ -897,6 +1006,7 @@ sis315SetVertexFormat(struct gl_context *ctx)
    const bool spec = (index_bitset & (BITFIELD64_BIT(_TNL_ATTRIB_COLOR1) |
                                       BITFIELD64_BIT(_TNL_ATTRIB_FOG))) != 0;
    unsigned i;
+   int ptex;
 
    VB->AttribPtr[VERT_ATTRIB_POS] = VB->NdcPtr;
    smesa->vertex_attr_count = 0;
@@ -932,18 +1042,23 @@ sis315SetVertexFormat(struct gl_context *ctx)
 #endif
    }
 
-   /* Projective coordinates have no hardware path */
    for (i = 0; i < smesa->nstages; i++) {
       const GLuint attr = _TNL_ATTRIB_TEX(smesa->tmu_source[i]);
 
-      if (index_bitset & BITFIELD64_BIT(attr)) {
-         if (VB->AttribPtr[attr]->size > 3)
-            return false;
+      if (index_bitset & BITFIELD64_BIT(attr))
          EMIT_ATTR(attr, EMIT_2F);
-      } else {
+      else
          EMIT_PAD(2 * sizeof(GLfloat));
-      }
    }
+
+   /* Projective sets as the T1P vertex, unrelated q per set in software */
+   ptex = sis315_ptex_check(smesa, VB, index_bitset, &smesa->ptex_ref);
+   if (ptex < 0)
+      return false;
+   smesa->ptex = ptex > 0;
+   tnl->Driver.Render.BuildVertices = smesa->ptex ? sis315BuildVerticesPtex :
+                                                    _tnl_build_vertices;
+   tnl->Driver.Render.Interp = smesa->ptex ? sis315InterpPtex : _tnl_interp;
 
    if (spec != smesa->spec || smesa->ntex != smesa->nstages)
       sis315FlushVertices(smesa);
@@ -963,7 +1078,7 @@ sis315RenderStart(struct gl_context *ctx)
    TNLcontext *tnl = TNL_CONTEXT(ctx);
 
    if (!sis315SetVertexFormat(ctx)) {
-      sis315Fallback(ctx, SIS315_FALLBACK_TEXTURE, GL_TRUE);
+      sis315Fallback(ctx, SIS315_FALLBACK_PTEX, GL_TRUE);
       tnl->Driver.Render.Start(ctx);
    }
 }
@@ -986,6 +1101,7 @@ static const char * const fallbackStrings[] = {
    "glRenderMode(selection or feedback)",
    "Blend function or equation",
    "no_rast",
+   "Projective coordinates with unrelated q",
 };
 
 static const char *
@@ -1051,6 +1167,9 @@ sis315SwRenderFinish(struct gl_context *ctx)
 
    smesa->sw_render_finish(ctx);
    sis315SpanClearBounds(smesa);
+   /* The next vertex buffer chooses again */
+   if (smesa->Fallback & SIS315_FALLBACK_PTEX)
+      sis315Fallback(ctx, SIS315_FALLBACK_PTEX, GL_FALSE);
 }
 
 void

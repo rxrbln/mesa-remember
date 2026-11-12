@@ -32,6 +32,7 @@
 #define SIS315_FALLBACK_RENDERMODE	0x0008
 #define SIS315_FALLBACK_BLEND		0x0010
 #define SIS315_FALLBACK_DISABLE		0x0020
+#define SIS315_FALLBACK_PTEX		0x0040	/* per vertex buffer */
 
 /* State to be emitted before the next primitive */
 #define SIS315_UPLOAD_FRAME		0x1
@@ -157,6 +158,9 @@ struct sis315_context {
    unsigned specoffset;		/* dword of the specular colour, 0 without */
    unsigned ntex;		/* texture coordinate sets in the vertex */
    bool spec;
+   /* Projective sets: rhw * q of set ptex_ref, s / q and t / q of each */
+   bool ptex;
+   unsigned ptex_ref;
    GLmatrix ViewportMatrix;
 
    /* Open vertex burst of the stream, ~0u when closed */
