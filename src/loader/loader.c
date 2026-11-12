@@ -209,6 +209,17 @@ is_kernel_sis(int fd)
    return is_sis;
 }
 
+/* The SiS 310 family is driven by the sis315 kernel driver */
+bool
+is_kernel_sis315(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_sis315 = kernel_driver && strcmp(kernel_driver, "sis315") == 0;
+
+   free(kernel_driver);
+   return is_sis315;
+}
+
 /* VIA Chrome9 and the openchrome KMS driver are not handled by unichrome */
 bool
 is_kernel_via(int fd)

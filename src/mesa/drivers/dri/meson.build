@@ -94,6 +94,11 @@ if with_dri_sis
   _dri_drivers += libsis
   _dri_link += 'sis_dri.so'
 endif
+if with_dri_sis315
+  subdir('sis315')
+  _dri_drivers += libsis315
+  _dri_link += 'sis315_dri.so'
+endif
 if with_dri_unichrome
   subdir('unichrome')
   _dri_drivers += libunichrome
