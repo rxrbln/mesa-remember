@@ -19,6 +19,7 @@ struct sis315_reloc {
    uint32_t dw;
    uint32_t bo;		/* buffer list index of the submission */
    uint32_t offset;
+   uint32_t pad;
 };
 
 #define SIS315_RELOC_NO_BO	0xffffffffu
@@ -103,7 +104,7 @@ struct sis315_texunit {
    unsigned nlevels;
    unsigned bo;
    uint32_t level_offset[SIS315_TEX_MAX_LEVELS];
-   uint8_t log2_pitch[SIS315_TEX_MAX_LEVELS];
+   uint32_t pitch[SIS315_TEX_MAX_LEVELS];	/* bytes */
 };
 
 void sis315_emit_init(struct sis315_stream *s, const struct sis315_chip *chip);

@@ -227,6 +227,8 @@ struct sis315_chip {
 
 /* Chip word as the vendor display driver reports it, variant = bits 15:8 */
 const struct sis315_chip *sis315_chip_lookup(uint16_t chip, uint8_t variant);
+/* Family and sub id as the kernel reports them, NULL if unknown */
+const struct sis315_chip *sis315_chip_from_ids(uint16_t family, uint16_t id);
 
 static inline bool
 sis315_is_330(const struct sis315_chip *chip)
@@ -281,26 +283,74 @@ sis315_clip_range(unsigned lo, unsigned hi)
    return ((lo & 0x1fffu) << 13) | (hi & 0x1fffu);
 }
 
-/* Z formats of 0x8b08 */
+/*
+ * Z formats of 0x8b08 [26:20] (3D-NOTES "Depth formats"): Z16 unorm, Z24S8
+ * as the ICD's mode 3, Z in [23:0] as unsigned float E7 M17 (1.0 =
+ * 0x800000), stencil in [31:24]
+ */
 enum sis315_zfmt {
    SIS315_Z_NONE,
    SIS315_Z16,
    SIS315_Z24S8,
 };
 
-uint32_t sis315_zset_format(const struct sis315_chip *chip, enum sis315_zfmt z,
-                            bool stencil);
+uint32_t sis315_zset_format(const struct sis315_chip *chip, enum sis315_zfmt z);
+
+/* FloatToFloat for E7 M17, depth in [0, 1]; tiny values flush to 0 */
+static inline uint32_t
+sis315_z24_from_float(float d)
+{
+   uint32_t u, e;
+
+   if (!(d > 0.0f))
+      return 0;
+   if (d >= 1.0f)
+      return 0x00800000;
+   memcpy(&u, &d, 4);
+   e = u >> 23;
+   if (e < 127 - 63)
+      return 0;
+   return ((e - 127 + 64) << 17) | ((u & 0x7fffff) >> 6);
+}
+
+static inline float
+sis315_z24_to_float(uint32_t z)
+{
+   uint32_t u;
+   float d;
+
+   z &= 0x00ffffff;
+   if (!z)
+      return 0.0f;
+   u = (((z >> 17) + 63) << 23) | ((z & 0x1ffff) << 6);
+   memcpy(&d, &u, 4);
+   return d;
+}
 
 /* 0x8b00 / 0x8b04 frame values without the optional enables */
 uint32_t sis315_en0_base(const struct sis315_chip *chip, unsigned cpp,
                          bool dither);
 uint32_t sis315_en1_base(const struct sis315_chip *chip);
 
-/* Texture level pitch word, even level in [31:16] */
+/* TransferTexturePitch: e << 9 | pitch >> e, e = trailing zeros (max 15) */
 static inline uint32_t
-sis315_tex_pitch_field(unsigned log2_pitch)
+sis315_tex_pitch_field(uint32_t pitch)
 {
-   return (log2_pitch << 9) | 1;
+   unsigned e = pitch ? __builtin_ctz(pitch) : 0;
+
+   if (e > 15)
+      e = 15;
+   return (e << 9) | ((pitch >> e) & 0x1ff);
+}
+
+/* Stage +0x04 [14:5] LOD bias, s4.5 fixed point (D3D-NOTES, STATIC) */
+static inline uint32_t
+sis315_tex_lod_bias(float bias)
+{
+   int b = (int) (bias * 32.0f);
+
+   b = b < -512 ? -512 : b > 511 ? 511 : b;
+   return ((uint32_t) b & 0x3ff) << 5;
 }
 
 #endif

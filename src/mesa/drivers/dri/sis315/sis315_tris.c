@@ -1,0 +1,790 @@
+/*
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * SPDX-License-Identifier: MIT
+ */
+
+/**
+ * \file sis315_tris.c
+ * Software T&L primitives as pre-transformed vertex bursts.
+ *
+ * Every primitive goes out as a list: the vendor ICD sends strips and
+ * fans as separate triangles as well (TRACE-NOTES "Primitive register").
+ * Faces are culled on the CPU like the ICD does, which also saves bus
+ * bandwidth on this PCI board; wide lines and large points are drawn as
+ * triangles, the engine draws them one pixel wide.
+ */
+
+#include <math.h>
+
+#include "main/glheader.h"
+#include "main/mtypes.h"
+#include "main/colormac.h"
+#include "main/macros.h"
+#include "main/state.h"
+#include "util/u_endian.h"
+
+#include "swrast/swrast.h"
+#include "swrast_setup/swrast_setup.h"
+#include "tnl/tnl.h"
+#include "tnl/t_context.h"
+#include "tnl/t_pipeline.h"
+#include "tnl/t_vertex.h"
+
+#include "sis315_context.h"
+#include "sis315_ioctl.h"
+#include "sis315_state.h"
+#include "sis315_tris.h"
+
+static void sis315RasterPrimitive(struct gl_context *ctx, enum sis315_prim prim);
+static void sis315RenderPrimitive(struct gl_context *ctx, GLenum prim);
+
+/* Primitive class of a GL primitive, wide lines and points as triangles */
+static inline enum sis315_prim
+sis315_hw_prim(const struct sis315_context *smesa, GLenum prim)
+{
+   if (prim == GL_POINTS)
+      return smesa->wide_points ? SIS315_PRIM_TRIANGLES : SIS315_PRIM_POINTS;
+   if (prim <= GL_LINE_STRIP)
+      return smesa->wide_lines ? SIS315_PRIM_TRIANGLES : SIS315_PRIM_LINES;
+   return SIS315_PRIM_TRIANGLES;
+}
+
+/***********************************************************************
+ *                    Emit primitives into the burst                   *
+ ***********************************************************************/
+
+#define HAVE_QUADS 0
+#define HAVE_LINES 1
+#define HAVE_POINTS 1
+#define CTX_ARG struct sis315_context *smesa
+#define GET_VERTEX_DWORDS() smesa->vertex_size
+#define ALLOC_VERTS(n, size) sis315AllocVerts(smesa, (n) * (size))
+#undef LOCAL_VARS
+#define LOCAL_VARS						\
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);		\
+   const char *vertptr = (const char *) smesa->verts;
+#define VERT(x) (sis315Vertex *)(vertptr + ((x) * vertsize * sizeof(int)))
+#define VERTEX sis315Vertex
+#undef TAG
+#define TAG(x) sis315_##x
+#include "tnl_dd/t_dd_triemit.h"
+#undef TAG
+#undef LOCAL_VARS
+
+/* Signed area in the top-down window: positive is clockwise in GL terms */
+static inline bool
+sis315_culled(const struct sis315_context *smesa, const sis315Vertex *v0,
+              const sis315Vertex *v1, const sis315Vertex *v2)
+{
+   const float ex = v0->v.x - v2->v.x, ey = v0->v.y - v2->v.y;
+   const float fx = v1->v.x - v2->v.x, fy = v1->v.y - v2->v.y;
+   const float cc = ex * fy - ey * fx;
+   unsigned back;
+
+   if (!smesa->cull_mask)
+      return false;
+   if (!(cc != 0.0f))
+      return true;
+   back = (cc > 0.0f) ^ smesa->front_bit;
+   return (smesa->cull_mask >> back) & 1;
+}
+
+static void
+sis315_tri(struct sis315_context *smesa, sis315Vertex *v0, sis315Vertex *v1,
+           sis315Vertex *v2)
+{
+   if (!sis315_culled(smesa, v0, v1, v2))
+      sis315_triangle(smesa, v0, v1, v2);
+}
+
+static void
+sis315_quad_cull(struct sis315_context *smesa, sis315Vertex *v0,
+                 sis315Vertex *v1, sis315Vertex *v2, sis315Vertex *v3)
+{
+   if (!sis315_culled(smesa, v0, v1, v3))
+      sis315_quad(smesa, v0, v1, v2, v3);
+}
+
+/* Copy of v moved by dx, dy */
+static inline uint32_t *
+sis315_copy_moved(const struct sis315_context *smesa, uint32_t *vb,
+                  const sis315Vertex *v, float dx, float dy)
+{
+   sis315Vertex *o = (sis315Vertex *) vb;
+
+   memcpy(vb, v, smesa->vertex_size * 4);
+   o->v.x += dx;
+   o->v.y += dy;
+   return vb + smesa->vertex_size;
+}
+
+/* GL wide lines: x major lines widened in y, y major in x */
+static void
+sis315_wide_line(struct sis315_context *smesa, sis315Vertex *v0,
+                 sis315Vertex *v1)
+{
+   const float w = smesa->line_width * 0.5f;
+   const float dx = v1->v.x - v0->v.x, dy = v1->v.y - v0->v.y;
+   const float ox = fabsf(dx) >= fabsf(dy) ? 0.0f : w;
+   const float oy = ox ? 0.0f : w;
+   uint32_t *vb = sis315AllocVerts(smesa, 6 * smesa->vertex_size);
+
+   /* v1 last in both triangles, the flat shading vertex */
+   vb = sis315_copy_moved(smesa, vb, v0, -ox, -oy);
+   vb = sis315_copy_moved(smesa, vb, v0, ox, oy);
+   vb = sis315_copy_moved(smesa, vb, v1, -ox, -oy);
+   vb = sis315_copy_moved(smesa, vb, v0, ox, oy);
+   vb = sis315_copy_moved(smesa, vb, v1, ox, oy);
+   sis315_copy_moved(smesa, vb, v1, -ox, -oy);
+}
+
+static void
+sis315_wide_point(struct sis315_context *smesa, sis315Vertex *v0)
+{
+   const float r = smesa->point_size * 0.5f;
+   uint32_t *vb = sis315AllocVerts(smesa, 6 * smesa->vertex_size);
+
+   vb = sis315_copy_moved(smesa, vb, v0, -r, -r);
+   vb = sis315_copy_moved(smesa, vb, v0, r, -r);
+   vb = sis315_copy_moved(smesa, vb, v0, -r, r);
+   vb = sis315_copy_moved(smesa, vb, v0, r, -r);
+   vb = sis315_copy_moved(smesa, vb, v0, r, r);
+   sis315_copy_moved(smesa, vb, v0, -r, r);
+}
+
+static void
+sis315_line_any(struct sis315_context *smesa, sis315Vertex *v0,
+                sis315Vertex *v1)
+{
+   if (smesa->wide_lines)
+      sis315_wide_line(smesa, v0, v1);
+   else
+      sis315_line(smesa, v0, v1);
+}
+
+static void
+sis315_point_any(struct sis315_context *smesa, sis315Vertex *v0)
+{
+   if (smesa->wide_points)
+      sis315_wide_point(smesa, v0);
+   else
+      sis315_point(smesa, v0);
+}
+
+/* Clipped polygons as fans, the provoking vertex last */
+static void
+sis315_clipped_poly(struct gl_context *ctx, const GLuint *elts, GLuint n)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   const GLuint stride = smesa->vertex_size * sizeof(int);
+   GLubyte *verts = smesa->verts;
+   sis315Vertex *start = (sis315Vertex *) (verts + elts[0] * stride);
+   GLuint i;
+
+   for (i = 2; i < n; i++)
+      sis315_tri(smesa, (sis315Vertex *) (verts + elts[i - 1] * stride),
+                 (sis315Vertex *) (verts + elts[i] * stride), start);
+}
+
+/***********************************************************************
+ *          Macros for t_dd_tritmp.h to draw basic primitives          *
+ ***********************************************************************/
+
+#define TRI(a, b, c)				\
+do {						\
+   if (DO_FALLBACK)				\
+      smesa->draw_tri(smesa, a, b, c);		\
+   else						\
+      sis315_tri(smesa, a, b, c);		\
+} while (0)
+
+#define QUAD(a, b, c, d)			\
+do {						\
+   if (DO_FALLBACK) {				\
+      smesa->draw_tri(smesa, a, b, d);		\
+      smesa->draw_tri(smesa, b, c, d);		\
+   } else					\
+      sis315_quad_cull(smesa, a, b, c, d);	\
+} while (0)
+
+#define LINE(v0, v1)				\
+do {						\
+   if (DO_FALLBACK)				\
+      smesa->draw_line(smesa, v0, v1);		\
+   else						\
+      sis315_line_any(smesa, v0, v1);		\
+} while (0)
+
+#define POINT(v0)				\
+do {						\
+   if (DO_FALLBACK)				\
+      smesa->draw_point(smesa, v0);		\
+   else						\
+      sis315_point_any(smesa, v0);		\
+} while (0)
+
+/***********************************************************************
+ *              Build render functions from dd templates               *
+ ***********************************************************************/
+
+#define SIS315_OFFSET_BIT	0x01
+#define SIS315_TWOSIDE_BIT	0x02
+#define SIS315_UNFILLED_BIT	0x04
+#define SIS315_FALLBACK_BIT	0x08
+#define SIS315_MAX_TRIFUNC	0x10
+
+static struct {
+   tnl_points_func points;
+   tnl_line_func line;
+   tnl_triangle_func triangle;
+   tnl_quad_func quad;
+} rast_tab[SIS315_MAX_TRIFUNC];
+
+#define DO_FALLBACK (IND & SIS315_FALLBACK_BIT)
+#define DO_OFFSET   (IND & SIS315_OFFSET_BIT)
+#define DO_UNFILLED (IND & SIS315_UNFILLED_BIT)
+#define DO_TWOSIDE  (IND & SIS315_TWOSIDE_BIT)
+#define DO_FLAT      0
+#define DO_TRI       1
+#define DO_QUAD      1
+#define DO_LINE      1
+#define DO_POINTS    1
+#define DO_FULL_QUAD 1
+
+#define HAVE_SPEC   1
+#define HAVE_BACK_COLORS  0
+#define HAVE_HW_FLATSHADE 1
+#define VERTEX sis315Vertex
+#define TAB rast_tab
+
+#define DEPTH_SCALE smesa->depth_scale
+#define UNFILLED_TRI unfilled_tri
+#define UNFILLED_QUAD unfilled_quad
+#define VERT_X(_v) _v->v.x
+#define VERT_Y(_v) _v->v.y
+#define VERT_Z(_v) _v->v.z
+#define AREA_IS_CCW(a) (a > 0)
+#define GET_VERTEX(e) (smesa->verts + ((e) * smesa->vertex_size * sizeof(int)))
+
+#define VERT_SET_RGBA(v, c)					\
+do {								\
+   GLubyte *color = (GLubyte *) &((v)->ui[4]);			\
+   UNCLAMPED_FLOAT_TO_UBYTE(color[SIS315_B], (c)[2]);		\
+   UNCLAMPED_FLOAT_TO_UBYTE(color[SIS315_G], (c)[1]);		\
+   UNCLAMPED_FLOAT_TO_UBYTE(color[SIS315_R], (c)[0]);		\
+   UNCLAMPED_FLOAT_TO_UBYTE(color[SIS315_A], (c)[3]);		\
+} while (0)
+
+#define VERT_COPY_RGBA(v0, v1) v0->ui[4] = v1->ui[4]
+
+#define VERT_SET_SPEC(v, c)					\
+do {								\
+   if (specoffset != 0) {					\
+      GLubyte *spec = (GLubyte *) &((v)->ui[specoffset]);	\
+      UNCLAMPED_FLOAT_TO_UBYTE(spec[SIS315_B], (c)[2]);	\
+      UNCLAMPED_FLOAT_TO_UBYTE(spec[SIS315_G], (c)[1]);	\
+      UNCLAMPED_FLOAT_TO_UBYTE(spec[SIS315_R], (c)[0]);	\
+   }								\
+} while (0)
+#define VERT_COPY_SPEC(v0, v1)					\
+do {								\
+   if (specoffset != 0)						\
+      v0->ui[specoffset] = (v0->ui[specoffset] & 0xff000000) |	\
+                           (v1->ui[specoffset] & 0x00ffffff);	\
+} while (0)
+
+#define VERT_SAVE_RGBA(idx)    color[idx] = v[idx]->ui[4]
+#define VERT_RESTORE_RGBA(idx) v[idx]->ui[4] = color[idx]
+#define VERT_SAVE_SPEC(idx)    if (specoffset != 0) spec[idx] = v[idx]->ui[specoffset]
+#define VERT_RESTORE_SPEC(idx) if (specoffset != 0) v[idx]->ui[specoffset] = spec[idx]
+
+#define LOCAL_VARS(n)						\
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);		\
+   GLuint color[n] = { 0 };					\
+   GLuint spec[n] = { 0 };					\
+   GLuint specoffset = smesa->specoffset;			\
+   (void) color; (void) spec; (void) specoffset;
+
+/***********************************************************************
+ *                Helpers for rendering unfilled primitives            *
+ ***********************************************************************/
+
+#define RASTERIZE(x) sis315RasterPrimitive(ctx, sis315_hw_prim(smesa, x))
+#define RENDER_PRIMITIVE smesa->render_primitive
+#define IND SIS315_FALLBACK_BIT
+#define TAG(x) x
+#include "tnl_dd/t_dd_unfilled.h"
+#undef IND
+
+/***********************************************************************
+ *                      Generate GL render functions                   *
+ ***********************************************************************/
+
+#define IND (0)
+#define TAG(x) x
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_OFFSET_BIT)
+#define TAG(x) x##_offset
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_TWOSIDE_BIT)
+#define TAG(x) x##_twoside
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_TWOSIDE_BIT|SIS315_OFFSET_BIT)
+#define TAG(x) x##_twoside_offset
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_UNFILLED_BIT)
+#define TAG(x) x##_unfilled
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_OFFSET_BIT|SIS315_UNFILLED_BIT)
+#define TAG(x) x##_offset_unfilled
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_TWOSIDE_BIT|SIS315_UNFILLED_BIT)
+#define TAG(x) x##_twoside_unfilled
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_TWOSIDE_BIT|SIS315_OFFSET_BIT|SIS315_UNFILLED_BIT)
+#define TAG(x) x##_twoside_offset_unfilled
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_FALLBACK_BIT)
+#define TAG(x) x##_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_OFFSET_BIT|SIS315_FALLBACK_BIT)
+#define TAG(x) x##_offset_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_TWOSIDE_BIT|SIS315_FALLBACK_BIT)
+#define TAG(x) x##_twoside_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_TWOSIDE_BIT|SIS315_OFFSET_BIT|SIS315_FALLBACK_BIT)
+#define TAG(x) x##_twoside_offset_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_UNFILLED_BIT|SIS315_FALLBACK_BIT)
+#define TAG(x) x##_unfilled_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_OFFSET_BIT|SIS315_UNFILLED_BIT|SIS315_FALLBACK_BIT)
+#define TAG(x) x##_offset_unfilled_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_TWOSIDE_BIT|SIS315_UNFILLED_BIT|SIS315_FALLBACK_BIT)
+#define TAG(x) x##_twoside_unfilled_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+#define IND (SIS315_TWOSIDE_BIT|SIS315_OFFSET_BIT|SIS315_UNFILLED_BIT| \
+             SIS315_FALLBACK_BIT)
+#define TAG(x) x##_twoside_offset_unfilled_fallback
+#include "tnl_dd/t_dd_tritmp.h"
+
+static void
+init_rast_tab(void)
+{
+   init();
+   init_offset();
+   init_twoside();
+   init_twoside_offset();
+   init_unfilled();
+   init_offset_unfilled();
+   init_twoside_unfilled();
+   init_twoside_offset_unfilled();
+   init_fallback();
+   init_offset_fallback();
+   init_twoside_fallback();
+   init_twoside_offset_fallback();
+   init_unfilled_fallback();
+   init_offset_unfilled_fallback();
+   init_twoside_unfilled_fallback();
+   init_twoside_offset_unfilled_fallback();
+}
+
+/***********************************************************************
+ *                    Rasterization fallback helpers                   *
+ ***********************************************************************/
+
+static void
+sis315_fallback_tri(struct sis315_context *smesa, sis315Vertex *v0,
+                    sis315Vertex *v1, sis315Vertex *v2)
+{
+   struct gl_context *ctx = &smesa->glCtx;
+   SWvertex v[3];
+
+   sis315FlushVertices(smesa);
+   _swsetup_Translate(ctx, v0, &v[0]);
+   _swsetup_Translate(ctx, v1, &v[1]);
+   _swsetup_Translate(ctx, v2, &v[2]);
+   _swrast_render_start(ctx);
+   _swrast_Triangle(ctx, &v[0], &v[1], &v[2]);
+   _swrast_render_finish(ctx);
+}
+
+static void
+sis315_fallback_line(struct sis315_context *smesa, sis315Vertex *v0,
+                     sis315Vertex *v1)
+{
+   struct gl_context *ctx = &smesa->glCtx;
+   SWvertex v[2];
+
+   sis315FlushVertices(smesa);
+   _swsetup_Translate(ctx, v0, &v[0]);
+   _swsetup_Translate(ctx, v1, &v[1]);
+   _swrast_render_start(ctx);
+   _swrast_Line(ctx, &v[0], &v[1]);
+   _swrast_render_finish(ctx);
+}
+
+/**********************************************************************/
+/*               Render unclipped begin/end objects                   */
+/**********************************************************************/
+
+#define IND 0
+#define V(x) (sis315Vertex *)(vertptr + ((x) * vertsize * sizeof(int)))
+#define RENDER_POINTS(start, count)		\
+   for ( ; start < count ; start++)		\
+      POINT(V(ELT(start)))
+#define RENDER_LINE(v0, v1)         LINE(V(v0), V(v1))
+#define RENDER_TRI(v0, v1, v2)      TRI(V(v0), V(v1), V(v2))
+#define RENDER_QUAD(v0, v1, v2, v3) QUAD(V(v0), V(v1), V(v2), V(v3))
+#define INIT(x) sis315RenderPrimitive(ctx, x)
+#undef LOCAL_VARS
+#define LOCAL_VARS						\
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);		\
+   const GLuint vertsize = smesa->vertex_size;			\
+   const char *vertptr = (char *) smesa->verts;			\
+   const GLuint * const elt = TNL_CONTEXT(ctx)->vb.Elts;	\
+   (void) elt;
+#define RESET_STIPPLE
+#define RESET_OCCLUSION
+#define PRESERVE_VB_DEFS
+#define ELT(x) (x)
+#define TAG(x) sis315_##x##_verts
+#include "tnl/t_vb_rendertmp.h"
+#undef ELT
+#undef TAG
+#define TAG(x) sis315_##x##_elts
+#define ELT(x) elt[x]
+#include "tnl/t_vb_rendertmp.h"
+
+/**********************************************************************/
+/*                    Choose render functions                         */
+/**********************************************************************/
+
+#define DD_TRI_LIGHT_TWOSIDE (1 << 1)
+#define DD_TRI_UNFILLED      (1 << 2)
+#define DD_TRI_STIPPLE       (1 << 4)
+#define DD_TRI_OFFSET        (1 << 5)
+#define DD_LINE_STIPPLE      (1 << 7)
+
+/* Stipples are not emulated yet (the ICD uses a pattern texture) */
+#define LINE_FALLBACK (DD_LINE_STIPPLE)
+#define TRI_FALLBACK (DD_TRI_STIPPLE)
+#define ANY_FALLBACK_FLAGS (LINE_FALLBACK | TRI_FALLBACK)
+#define ANY_RASTER_FLAGS (DD_TRI_LIGHT_TWOSIDE | DD_TRI_OFFSET | DD_TRI_UNFILLED)
+
+void
+sis315ChooseRenderState(struct gl_context *ctx)
+{
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   const GLuint flags =
+      ((ctx->Light.Enabled && ctx->Light.Model.TwoSide) ?
+       DD_TRI_LIGHT_TWOSIDE : 0) |
+      ((ctx->Polygon.FrontMode != GL_FILL ||
+        ctx->Polygon.BackMode != GL_FILL) ? DD_TRI_UNFILLED : 0) |
+      (ctx->Polygon.StippleFlag ? DD_TRI_STIPPLE : 0) |
+      ((ctx->Polygon.OffsetPoint || ctx->Polygon.OffsetLine ||
+        ctx->Polygon.OffsetFill) ? DD_TRI_OFFSET : 0) |
+      (ctx->Line.StippleFlag ? DD_LINE_STIPPLE : 0);
+   GLuint index = 0;
+
+   if (smesa->Fallback)
+      return;
+
+   if (flags & (ANY_RASTER_FLAGS | ANY_FALLBACK_FLAGS)) {
+      if (flags & DD_TRI_LIGHT_TWOSIDE)
+         index |= SIS315_TWOSIDE_BIT;
+      if (flags & DD_TRI_OFFSET)
+         index |= SIS315_OFFSET_BIT;
+      if (flags & DD_TRI_UNFILLED)
+         index |= SIS315_UNFILLED_BIT;
+
+      smesa->draw_point = sis315_point_any;
+      smesa->draw_line = sis315_line_any;
+      smesa->draw_tri = sis315_tri;
+      if (flags & ANY_FALLBACK_FLAGS) {
+         if (flags & LINE_FALLBACK)
+            smesa->draw_line = sis315_fallback_line;
+         if (flags & TRI_FALLBACK)
+            smesa->draw_tri = sis315_fallback_tri;
+         index |= SIS315_FALLBACK_BIT;
+      }
+   }
+
+   if (index != smesa->RenderIndex) {
+      smesa->RenderIndex = index;
+
+      tnl->Driver.Render.Points = rast_tab[index].points;
+      tnl->Driver.Render.Line = rast_tab[index].line;
+      tnl->Driver.Render.ClippedLine = rast_tab[index].line;
+      tnl->Driver.Render.Triangle = rast_tab[index].triangle;
+      tnl->Driver.Render.Quad = rast_tab[index].quad;
+
+      if (index == 0) {
+         tnl->Driver.Render.PrimTabVerts = sis315_render_tab_verts;
+         tnl->Driver.Render.PrimTabElts = sis315_render_tab_elts;
+      } else {
+         tnl->Driver.Render.PrimTabVerts = _tnl_render_tab_verts;
+         tnl->Driver.Render.PrimTabElts = _tnl_render_tab_elts;
+         tnl->Driver.Render.ClippedPolygon = _tnl_RenderClippedPolygon;
+      }
+   }
+
+   /* Clipped polygons need the face test only with culling */
+   if (index == 0)
+      tnl->Driver.Render.ClippedPolygon = smesa->cull_mask ?
+         sis315_clipped_poly : sis315_fast_clipped_poly;
+}
+
+/**********************************************************************/
+/*                 High level hooks for t_vb_render.c                 */
+/**********************************************************************/
+
+static void
+sis315RasterPrimitive(struct gl_context *ctx, enum sis315_prim prim)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+
+   if (smesa->hw_prim != prim) {
+      sis315FlushVertices(smesa);
+      smesa->hw_prim = prim;
+   }
+}
+
+static void
+sis315RenderPrimitive(struct gl_context *ctx, GLenum prim)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+
+   smesa->render_primitive = prim;
+
+   if (prim >= GL_TRIANGLES && (ctx->Polygon.FrontMode != GL_FILL ||
+                                ctx->Polygon.BackMode != GL_FILL))
+      return;
+   sis315RasterPrimitive(ctx, sis315_hw_prim(smesa, prim));
+}
+
+#define EMIT_ATTR(ATTR, STYLE)						\
+do {									\
+   smesa->vertex_attrs[smesa->vertex_attr_count].attrib = (ATTR);	\
+   smesa->vertex_attrs[smesa->vertex_attr_count].format = (STYLE);	\
+   smesa->vertex_attr_count++;						\
+} while (0)
+
+#define EMIT_PAD(N)							\
+do {									\
+   smesa->vertex_attrs[smesa->vertex_attr_count].attrib = 0;		\
+   smesa->vertex_attrs[smesa->vertex_attr_count].format = EMIT_PAD;	\
+   smesa->vertex_attrs[smesa->vertex_attr_count].offset = (N);		\
+   smesa->vertex_attr_count++;						\
+} while (0)
+
+/*
+ * The vertex of _pSiS325RdrTriangleState: x y z rhw diffuse [specular
+ * with the fog factor in alpha] [s0 t0] [s1 t1], host endian dwords.
+ * Returns false for vertices the engine can not take.
+ */
+static bool
+sis315SetVertexFormat(struct gl_context *ctx)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+   struct vertex_buffer *VB = &tnl->vb;
+   const GLbitfield64 index_bitset = tnl->render_inputs_bitset;
+   const bool spec = (index_bitset & (BITFIELD64_BIT(_TNL_ATTRIB_COLOR1) |
+                                      BITFIELD64_BIT(_TNL_ATTRIB_FOG))) != 0;
+   unsigned i;
+
+   VB->AttribPtr[VERT_ATTRIB_POS] = VB->NdcPtr;
+   smesa->vertex_attr_count = 0;
+
+   EMIT_ATTR(_TNL_ATTRIB_POS, EMIT_4F_VIEWPORT);
+#if UTIL_ARCH_LITTLE_ENDIAN
+   EMIT_ATTR(_TNL_ATTRIB_COLOR0, EMIT_4UB_4F_BGRA);
+#else
+   EMIT_ATTR(_TNL_ATTRIB_COLOR0, EMIT_4UB_4F_ARGB);
+#endif
+
+   smesa->specoffset = 0;
+   if (spec) {
+      smesa->specoffset = 5;
+#if UTIL_ARCH_LITTLE_ENDIAN
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1))
+         EMIT_ATTR(_TNL_ATTRIB_COLOR1, EMIT_3UB_3F_BGR);
+      else
+         EMIT_PAD(3);
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))
+         EMIT_ATTR(_TNL_ATTRIB_FOG, EMIT_1UB_1F);
+      else
+         EMIT_PAD(1);
+#else
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))
+         EMIT_ATTR(_TNL_ATTRIB_FOG, EMIT_1UB_1F);
+      else
+         EMIT_PAD(1);
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1))
+         EMIT_ATTR(_TNL_ATTRIB_COLOR1, EMIT_3UB_3F_RGB);
+      else
+         EMIT_PAD(3);
+#endif
+   }
+
+   /* Projective coordinates have no hardware path */
+   for (i = 0; i < smesa->nstages; i++) {
+      const GLuint attr = _TNL_ATTRIB_TEX(smesa->tmu_source[i]);
+
+      if (index_bitset & BITFIELD64_BIT(attr)) {
+         if (VB->AttribPtr[attr]->size > 3)
+            return false;
+         EMIT_ATTR(attr, EMIT_2F);
+      } else {
+         EMIT_PAD(2 * sizeof(GLfloat));
+      }
+   }
+
+   if (spec != smesa->spec || smesa->ntex != smesa->nstages)
+      sis315FlushVertices(smesa);
+   smesa->spec = spec;
+   smesa->ntex = smesa->nstages;
+
+   smesa->vertex_size = _tnl_install_attrs(ctx, smesa->vertex_attrs,
+                                           smesa->vertex_attr_count,
+                                           smesa->ViewportMatrix.m, 0) / 4;
+   smesa->verts = (GLubyte *) tnl->clipspace.vertex_buf;
+   return true;
+}
+
+static void
+sis315RenderStart(struct gl_context *ctx)
+{
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+
+   if (!sis315SetVertexFormat(ctx)) {
+      sis315Fallback(ctx, SIS315_FALLBACK_TEXTURE, GL_TRUE);
+      tnl->Driver.Render.Start(ctx);
+   }
+}
+
+static void
+sis315RenderFinish(struct gl_context *ctx)
+{
+   if (SIS315_CONTEXT(ctx)->RenderIndex & SIS315_FALLBACK_BIT)
+      _swrast_flush(ctx);
+}
+
+/**********************************************************************/
+/*           Transition to/from hardware rasterization.               */
+/**********************************************************************/
+
+static const char * const fallbackStrings[] = {
+   "Texture mode",
+   "Draw buffer",
+   "Stencil without Z24S8 buffer",
+   "glRenderMode(selection or feedback)",
+   "Blend function or equation",
+   "no_rast",
+};
+
+static const char *
+getFallbackString(GLuint bit)
+{
+   int i = 0;
+
+   while (bit > 1) {
+      i++;
+      bit >>= 1;
+   }
+   return fallbackStrings[i];
+}
+
+void
+sis315Fallback(struct gl_context *ctx, GLuint bit, GLboolean mode)
+{
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   const GLuint oldfallback = smesa->Fallback;
+
+   if (mode) {
+      smesa->Fallback |= bit;
+      if (oldfallback == 0) {
+         sis315FlushVertices(smesa);
+         _swsetup_Wakeup(ctx);
+         smesa->RenderIndex = ~0;
+         if (SIS315_DEBUG & DEBUG_FALLBACKS)
+            fprintf(stderr, "sis315: begin fallback 0x%x %s\n", bit,
+                    getFallbackString(bit));
+      }
+   } else {
+      smesa->Fallback &= ~bit;
+      if (oldfallback == bit) {
+         _swrast_flush(ctx);
+         tnl->Driver.Render.Start = sis315RenderStart;
+         tnl->Driver.Render.PrimitiveNotify = sis315RenderPrimitive;
+         tnl->Driver.Render.Finish = sis315RenderFinish;
+
+         tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
+         tnl->Driver.Render.CopyPV = _tnl_copy_pv;
+         tnl->Driver.Render.Interp = _tnl_interp;
+
+         _tnl_invalidate_vertex_state(ctx, ~0);
+         _tnl_invalidate_vertices(ctx, ~0);
+         smesa->vertex_size = 0;
+         smesa->NewGLState |= _NEW_POLYGON | _NEW_LINE | _NEW_POINT;
+         if (SIS315_DEBUG & DEBUG_FALLBACKS)
+            fprintf(stderr, "sis315: end fallback 0x%x %s\n", bit,
+                    getFallbackString(bit));
+      }
+   }
+}
+
+/**********************************************************************/
+/*                            Initialization.                         */
+/**********************************************************************/
+
+#define SIS315_MAX_VERTEX_SIZE	(10 * sizeof(GLfloat))
+
+void
+sis315InitTriFuncs(struct gl_context *ctx)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+   static int firsttime = 1;
+
+   if (firsttime) {
+      init_rast_tab();
+      firsttime = 0;
+   }
+
+   smesa->RenderIndex = ~0;
+
+   tnl->Driver.Render.Start = sis315RenderStart;
+   tnl->Driver.Render.Finish = sis315RenderFinish;
+   tnl->Driver.Render.PrimitiveNotify = sis315RenderPrimitive;
+   tnl->Driver.Render.ResetLineStipple = _swrast_ResetLineStipple;
+
+   tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
+   tnl->Driver.Render.CopyPV = _tnl_copy_pv;
+   tnl->Driver.Render.Interp = _tnl_interp;
+
+   _tnl_init_vertices(ctx, ctx->Const.MaxArrayLockSize + 12,
+                      SIS315_MAX_VERTEX_SIZE);
+
+   smesa->verts = (GLubyte *) tnl->clipspace.vertex_buf;
+}

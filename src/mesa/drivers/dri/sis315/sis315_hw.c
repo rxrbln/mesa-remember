@@ -12,19 +12,28 @@
 
 /* GetChipVer: families 0x100 / 0x200 have no render paths in the ICD */
 static const struct sis315_chip chips[] = {
-   { "SiS 310", SIS315_FAMILY_325, 0, false, true },
-   { "SiS 315", SIS315_FAMILY_325, 0, false, true },
+   { "SiS 310", 0x100, 0, false, true },
+   { "SiS 315", 0x200, 0, false, true },
    { "SiS 315PRO", SIS315_FAMILY_325, 0, false, false },
    { "SiS 640", SIS315_FAMILY_325, 0x402, false, false },
    { "SiS 740", SIS315_FAMILY_325, 0x401, false, false },
-   { "SiS 650", SIS315_FAMILY_325, 0x403, false, false },
-   { "SiS 651/M650", SIS315_FAMILY_325, 0x403, false, false },
+   { "SiS 650/651/M650", SIS315_FAMILY_325, 0x403, false, false },
    { "SiS 661", SIS315_FAMILY_325, 0x802, false, false },
    { "SiS 330", SIS315_FAMILY_330, 0x800, false, false },
    { "SiS 660", SIS315_FAMILY_330, 0x801, false, false },
    { "SiS 760", SIS315_FAMILY_330, 0x803, false, false },
-   { "SiS 310 family (unknown, as 315PRO)", SIS315_FAMILY_325, 0, false, false },
 };
+
+const struct sis315_chip *
+sis315_chip_from_ids(uint16_t family, uint16_t id)
+{
+   unsigned i;
+
+   for (i = 0; i < sizeof(chips) / sizeof(chips[0]); i++)
+      if (chips[i].family == family && chips[i].id == id)
+         return &chips[i];
+   return NULL;
+}
 
 const struct sis315_chip *
 sis315_chip_lookup(uint16_t chip, uint8_t variant)
@@ -37,15 +46,14 @@ sis315_chip_lookup(uint16_t chip, uint8_t variant)
       switch (variant) {
       case 1: return &chips[3];
       case 2: return &chips[4];
-      case 3: return &chips[5];
-      case 4: return &chips[6];
-      default: return &chips[8];
+      case 3: case 4: return &chips[5];
+      default: return &chips[7];
       }
-   case 0x0661: return &chips[7];
-   case 0x0330: return &chips[8];
-   case 0x6330: return &chips[9];
-   case 0x0760: return &chips[10];
-   default: return &chips[11];
+   case 0x0661: return &chips[6];
+   case 0x0330: return &chips[7];
+   case 0x6330: return &chips[8];
+   case 0x0760: return &chips[9];
+   default: return &chips[2];
    }
 }
 
@@ -121,14 +129,11 @@ sis315_clear_prim_word(const struct sis315_chip *chip)
 }
 
 uint32_t
-sis315_zset_format(const struct sis315_chip *chip, enum sis315_zfmt z,
-                   bool stencil)
+sis315_zset_format(const struct sis315_chip *chip, enum sis315_zfmt z)
 {
    if (z != SIS315_Z24S8)
       return 0;
-   if (sis315_is_330(chip))
-      return 0x01800000 | (stencil ? 0x00700000 : 0);
-   return 0x00800000 | (stencil ? 0x00300000 : 0);
+   return sis315_is_330(chip) ? 0x1f << 20 : 0x0b << 20;
 }
 
 uint32_t

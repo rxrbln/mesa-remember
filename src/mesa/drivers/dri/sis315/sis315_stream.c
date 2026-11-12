@@ -78,6 +78,7 @@ sis315_reloc_add(struct sis315_stream *s, unsigned bo, uint32_t offset)
    r->dw = s->used;
    r->bo = bo;
    r->offset = offset;
+   r->pad = 0;
    return true;
 }
 
@@ -328,7 +329,7 @@ sis315_emit_texunit(struct sis315_stream *s, const struct sis315_chip *chip,
    for (l = 0; l < t->nlevels; l++)
       sis315_reloc(s, base + SIS315_TEX_LEVEL(l), t->bo, t->level_offset[l], 0);
    for (l = 0; l < t->nlevels; l++) {
-      const uint32_t f = sis315_tex_pitch_field(t->log2_pitch[l]);
+      const uint32_t f = sis315_tex_pitch_field(t->pitch[l]);
 
       if (l & 1) {
          sis315_reg(s, base + SIS315_TEX_PITCH(l), pitch | f);
@@ -428,7 +429,7 @@ sis315_emit_clear3d(struct sis315_stream *s, const struct sis315_chip *chip,
    sis315_reloc(s, SIS315_REG_DSTADDR, dst->bo, dst->offset, 0);
    if (zs && f->has_depth) {
       sis315_reg(s, SIS315_REG_ZSET, 0xf0000000 | (f->zset & 0x00070000) |
-                 sis315_zset_format(chip, f->zfmt, true) |
+                 sis315_zset_format(chip, f->zfmt) |
                  ((f->depth.pitch >> 2) & 0xfff));
       sis315_reloc(s, SIS315_REG_ZADDR, f->depth.bo, f->depth.offset, 0);
    }

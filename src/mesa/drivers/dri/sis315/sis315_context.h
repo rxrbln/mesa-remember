@@ -1,0 +1,205 @@
+/*
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * SPDX-License-Identifier: MIT
+ */
+
+/**
+ * \file sis315_context.h
+ * SiS 310 family DRI2 driver: context, render buffers, texture objects.
+ */
+
+#ifndef SIS315_CONTEXT_H
+#define SIS315_CONTEXT_H
+
+#include <stdint.h>
+#include "dri_util.h"
+#include "main/mtypes.h"
+#include "main/macros.h"
+#include "math/m_matrix.h"
+#include "tnl/t_vertex.h"
+#include "swrast/s_context.h"
+#include "util/xmlconfig.h"
+
+#include "sis315_screen.h"
+#include "sis315_bo.h"
+#include "sis315_cmdbuf.h"
+#include "sis315_combine.h"
+
+/* Rasterization fallbacks */
+#define SIS315_FALLBACK_TEXTURE		0x0001
+#define SIS315_FALLBACK_DRAW_BUFFER	0x0002
+#define SIS315_FALLBACK_STENCIL		0x0004
+#define SIS315_FALLBACK_RENDERMODE	0x0008
+#define SIS315_FALLBACK_BLEND		0x0010
+#define SIS315_FALLBACK_DISABLE		0x0020
+
+/* State to be emitted before the next primitive */
+#define SIS315_UPLOAD_FRAME		0x1
+#define SIS315_UPLOAD_TEX		0x2
+#define SIS315_UPLOAD_ALL		0x3
+
+#define SIS315_MAX_TEXTURES		2
+#define SIS315_MAX_TEXTURE_SIZE		2048
+
+/* Vertex as tnl builds it: x y z rhw diffuse [specular] [s0 t0] [s1 t1] */
+typedef union {
+   struct {
+      float x, y, z, w;
+      uint32_t color;
+   } v;
+   float f[10];
+   uint32_t ui[10];
+} sis315Vertex;
+
+struct sis315_tex_obj {
+   struct gl_texture_object base;
+
+   struct sis315_bo *bo;
+   uint32_t offsets[SIS315_TEX_MAX_LEVELS];
+   uint32_t pitches[SIS315_TEX_MAX_LEVELS];
+   uint32_t total_size;
+   int first_level, last_level;
+   bool dirty;			/* system memory images changed */
+   uint32_t hwformat;		/* SIS315_TEXFMT_* */
+   GLenum base_format;
+};
+
+static inline struct sis315_tex_obj *
+sis315_tex_obj(struct gl_texture_object *obj)
+{
+   return (struct sis315_tex_obj *) obj;
+}
+
+struct sis315_renderbuffer {
+   struct swrast_renderbuffer base;
+
+   struct sis315_bo *bo;
+   unsigned cpp;
+   unsigned pitch;		/* bytes */
+   __DRIdrawable *dPriv;
+
+   /* Converted copy of a mapping: byte order, Z24 float depth */
+   GLubyte *map_buffer;
+   GLbitfield map_mode;
+   unsigned map_row, map_rows;
+   bool z24f;
+};
+
+static inline struct sis315_renderbuffer *
+sis315_renderbuffer(struct gl_renderbuffer *rb)
+{
+   return (struct sis315_renderbuffer *) rb;
+}
+
+struct sis315_framebuffer {
+   struct gl_framebuffer base;
+   struct sis315_renderbuffer *color_rb[2];
+   struct sis315_renderbuffer *depth_rb;
+};
+
+struct sis315_context;
+
+typedef void (*sis315_tri_func)(struct sis315_context *, sis315Vertex *,
+                                sis315Vertex *, sis315Vertex *);
+typedef void (*sis315_line_func)(struct sis315_context *, sis315Vertex *,
+                                 sis315Vertex *);
+typedef void (*sis315_point_func)(struct sis315_context *, sis315Vertex *);
+
+struct sis315_context {
+   struct gl_context glCtx;
+   __DRIcontext *driContext;
+   struct sis315_screen *screen;
+   const struct sis315_chip *chip;
+
+   /* Vertex layout */
+   unsigned vertex_size;	/* dwords */
+   struct tnl_attr_map vertex_attrs[VERT_ATTRIB_MAX];
+   unsigned vertex_attr_count;
+   GLubyte *verts;		/* tnl->clipspace.vertex_buf */
+   unsigned specoffset;		/* dword of the specular colour, 0 without */
+   unsigned ntex;		/* texture coordinate sets in the vertex */
+   bool spec;
+   GLmatrix ViewportMatrix;
+
+   /* Open vertex burst of the stream, ~0u when closed */
+   unsigned burst;
+   enum sis315_prim hw_prim;	/* primitive class of the burst */
+   GLenum render_primitive;
+   GLenum raster_primitive;
+
+   GLuint NewGLState;
+   GLuint Fallback;
+   GLuint RenderIndex;
+   GLuint dirty;		/* SIS315_UPLOAD_* */
+
+   sis315_point_func draw_point;
+   sis315_line_func draw_line;
+   sis315_tri_func draw_tri;
+
+   /* Register state of the frame block, the targets filled at emission */
+   struct sis315_frame frame;
+   bool flat_shade;
+   bool cull_bit;		/* 0x8ae8 bit 31 */
+   unsigned cull_mask;		/* bit 0 front, bit 1 back faces culled */
+   bool front_bit;		/* _mesa_polygon_get_front_bit */
+   bool clip_empty;
+   bool wide_lines, wide_points;
+   float line_width, point_size;
+   float depth_scale;		/* polygon offset units per _MRD */
+   enum sis315_zfmt zfmt;
+   unsigned color_mask;		/* frame buffer format write mask of all */
+
+   /* Texture stages */
+   struct sis315_tex_obj *tex[SIS315_MAX_TEXTURES];
+   unsigned tmu_source[SIS315_MAX_TEXTURES];
+   unsigned nstages;
+   struct sis315_texunit texunit[SIS315_MAX_TEXTURES];
+   uint32_t comb_color[SIS315_MAX_TEXTURES];
+   uint32_t comb_alpha[SIS315_MAX_TEXTURES];
+   uint32_t env_color;
+
+   /* Current render target */
+   struct sis315_renderbuffer *draw_rb;
+   struct sis315_renderbuffer *depth_rb;
+   bool front_buffer_dirty;
+
+   struct sis315_cmdbuf cmdbuf;
+   unsigned stream_limit;	/* dwords of one submission */
+   uint32_t *scratch;		/* vertices without a render target */
+   unsigned scratch_size;
+
+   /* Fences of the last submission and the last two frames */
+   uint64_t last_seqno;
+   uint64_t frame_seqno[2];
+   unsigned frame_count;
+
+   driOptionCache optionCache;
+   int texture_depth;
+   bool dxt;
+};
+
+#define SIS315_CONTEXT(ctx)	((struct sis315_context *)(ctx))
+
+GLboolean sis315CreateContext(gl_api api, const struct gl_config *visual,
+                              __DRIcontext *driContextPriv,
+                              const struct __DriverContextConfig *ctx_config,
+                              unsigned *error, void *sharedContextPrivate);
+void sis315DestroyContext(__DRIcontext *driContextPriv);
+GLboolean sis315MakeCurrent(__DRIcontext *driContextPriv,
+                            __DRIdrawable *driDrawPriv,
+                            __DRIdrawable *driReadPriv);
+GLboolean sis315UnbindContext(__DRIcontext *driContextPriv);
+
+extern int SIS315_DEBUG;
+
+#define DEBUG_FALLBACKS		0x01
+#define DEBUG_IOCTL		0x02
+#define DEBUG_DRI		0x04
+#define DEBUG_DUMP		0x08
+
+#define SIS315_PACK8888(a, r, g, b) \
+   (((uint32_t) (a) << 24) | ((r) << 16) | ((g) << 8) | (b))
+#define SIS315_PACK565(r, g, b) \
+   ((((r) & 0xf8) << 8) | (((g) & 0xfc) << 3) | (((b) & 0xf8) >> 3))
+
+#endif

@@ -1,0 +1,58 @@
+/*
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef SIS315_SCREEN_H
+#define SIS315_SCREEN_H
+
+#include <stdint.h>
+#include "dri_util.h"
+#include "util/xmlconfig.h"
+#include "util/driconf.h"
+#include "sis315_bo.h"
+#include "sis315_hw.h"
+
+#define DRI_CONF_TEXTURE_DEPTH_FB       0
+#define DRI_CONF_TEXTURE_DEPTH_32       1
+#define DRI_CONF_TEXTURE_DEPTH_16       2
+#define DRI_CONF_TEXTURE_DEPTH_FORCE_16 3
+#define DRI_CONF_TEXTURE_DEPTH(def) \
+   DRI_CONF_OPT_E(texture_depth, def, 0, 3, \
+                  "Texture color depth", \
+                  DRI_CONF_ENUM(0, "Prefer frame buffer color depth") \
+                  DRI_CONF_ENUM(1, "Prefer 32 bits per texel") \
+                  DRI_CONF_ENUM(2, "Prefer 16 bits per texel") \
+                  DRI_CONF_ENUM(3, "Force 16 bits per texel"))
+
+#define DRI_CONF_NO_RAST(def) \
+   DRI_CONF_OPT_B(no_rast, def, "Disable 3D acceleration")
+
+/* DXT pitch rules are not verified on the board yet */
+#define DRI_CONF_SIS315_DXT(def) \
+   DRI_CONF_OPT_B(sis315_dxt, def, "S3TC textures in hardware (untested)")
+
+struct sis315_context;
+
+struct sis315_screen {
+   __DRIscreen *driScreen;
+   struct sis315_bo_manager bom;
+   const struct sis315_chip *chip;
+   uint32_t pci_id;
+   uint32_t host_id;
+   bool tested;
+   uint64_t vram_size;
+   uint64_t vram_avail;
+   uint32_t max_submit;		/* bytes */
+
+   driOptionCache optionCache;
+};
+
+void sis315_update_renderbuffers(__DRIcontext *context,
+                                 __DRIdrawable *drawable);
+void sis315PrepareRender(struct sis315_context *smesa);
+const char *sis315GetRendererString(const struct sis315_screen *screen);
+
+const __DRIextension **__driDriverGetExtensions_sis315(void);
+
+#endif
