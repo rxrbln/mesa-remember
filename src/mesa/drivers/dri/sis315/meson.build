@@ -33,6 +33,8 @@ files_sis315 = files(
   'sis315_tnl.h',
   'sis315_tnlhw.c',
   'sis315_tnlhw.h',
+  'sis315_tnlpack.c',
+  'sis315_tnlpack.h',
   'sis315_tris.c',
   'sis315_tris.h',
 )

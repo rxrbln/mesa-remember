@@ -12,7 +12,7 @@
 #ifndef SIS315_TNL_H
 #define SIS315_TNL_H
 
-#include "sis315_tnlhw.h"
+#include "sis315_tnlpack.h"
 
 struct gl_context;
 struct sis315_context;
@@ -33,18 +33,23 @@ struct sis315_tnl {
    struct sis315_tnl_params params;
    struct sis315_tnl_image image;
    struct sis315_tnl_shadow shadow;
+   bool synced;			/* the shadow holds the image */
+   bool texgen;			/* texgen or texture matrix on a stage */
+   unsigned pending;		/* _NEW_* since the last image build */
+   sis315_tnl_emit_func emit;
 
-   uint32_t *verts;		/* vertices of the VB in the hardware layout */
-   unsigned verts_size;
-   GLuint *idx;			/* primitives as lists */
-   unsigned idx_size;
+   /* Scratch: CPU computed positions / coordinates, colours, indices */
+   float *pos_tmp, *tex_tmp[2];
+   uint32_t *color_tmp[2], color_const[2];
+   uint32_t *elts, *idx;
+   unsigned pos_size, tex_size[2], color_size[2], elts_size, idx_size;
 };
 
 void sis315InitTnl(struct gl_context *ctx);
 void sis315DestroyTnl(struct sis315_context *smesa);
 
-/* After the frame state: hardware T&L choice, register image */
-void sis315TnlValidate(struct gl_context *ctx);
+/* After the frame state: hardware T&L choice, register image on new_state */
+void sis315TnlValidate(struct gl_context *ctx, unsigned new_state);
 
 /* New submission, the init list resets the T&L registers */
 void sis315TnlStreamInit(struct sis315_context *smesa);

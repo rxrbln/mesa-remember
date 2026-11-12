@@ -5,11 +5,13 @@
 
 /**
  * \file sis315_tnl.c
- * Hardware T&L stage: runs first in the tnl pipeline and, when the GL
- * state is one the vendor ICD keeps on the T&L engine (SiSCheckDisableTnL,
- * probed with icdemu, docs/sis315 TRACE-NOTES "Hardware T&L"), sends the
- * object space vertices itself and ends the pipeline.  Otherwise the
- * software stages and sis315_tris.c draw the vertex buffer.
+ * Hardware T&L: when the GL state is one the vendor ICD keeps on the T&L
+ * engine (SiSCheckDisableTnL, probed with icdemu, docs/sis315 TRACE-NOTES
+ * "Hardware T&L"), the draw hook sends float arrays (byte colours) straight
+ * into the burst; other inputs go through tnl's import to a stage running
+ * first in the pipeline, which sends the object space vertices itself and
+ * ends the pipeline.  Otherwise the software stages and sis315_tris.c draw
+ * the vertex buffer.
  *
  * Like the ICD, primitives go out as lists, the engine clips, culls,
  * lights and fogs; S / T texgen, the texture matrix and w divides stay on
@@ -21,10 +23,12 @@
 #include "main/glheader.h"
 #include "main/mtypes.h"
 #include "main/colormac.h"
+#include "main/condrender.h"
 #include "main/macros.h"
 #include "main/state.h"
 #include "math/m_matrix.h"
 #include "util/bitscan.h"
+#include "vbo/vbo.h"
 
 #include "tnl/tnl.h"
 #include "tnl/t_context.h"
@@ -32,29 +36,24 @@
 
 #include "sis315_context.h"
 #include "sis315_ioctl.h"
+#include "sis315_screen.h"
 #include "sis315_state.h"
 #include "sis315_tnl.h"
+#include "sis315_tnlpack.h"
 
 /* Vertices per burst allocation, whole points, lines and triangles */
-#define SIS315_TNL_CHUNK	48
+#define SIS315_TNL_CHUNK	240
+
+/* GL state the register image is built from (sis315TnlParams) */
+#define SIS315_TNL_IMAGE_STATE	(_NEW_MODELVIEW | _NEW_PROJECTION | _NEW_VIEWPORT | \
+				 _NEW_BUFFERS | _NEW_POLYGON | _NEW_TRANSFORM | \
+				 _NEW_LIGHT_CONSTANTS | _NEW_LIGHT_STATE | \
+				 _NEW_MATERIAL | _NEW_FOG | _NEW_PROGRAM)
 
 static inline const GLfloat *
 vec_elt(const GLvector4f *v, GLuint i)
 {
    return (const GLfloat *) ((const GLubyte *) v->start + i * v->stride);
-}
-
-static inline uint32_t
-pack_argb(const GLfloat *c, GLuint size)
-{
-   GLubyte r, g, b, a = 0xff;
-
-   UNCLAMPED_FLOAT_TO_UBYTE(r, c[0]);
-   UNCLAMPED_FLOAT_TO_UBYTE(g, c[1]);
-   UNCLAMPED_FLOAT_TO_UBYTE(b, c[2]);
-   if (size > 3)
-      UNCLAMPED_FLOAT_TO_UBYTE(a, c[3]);
-   return SIS315_PACK8888(a, r, g, b);
 }
 
 static inline bool
@@ -228,11 +227,12 @@ sis315TnlParams(struct gl_context *ctx, struct sis315_tnl_params *p)
 }
 
 void
-sis315TnlValidate(struct gl_context *ctx)
+sis315TnlValidate(struct gl_context *ctx, unsigned new_state)
 {
    struct sis315_context *smesa = SIS315_CONTEXT(ctx);
    struct sis315_tnl *tnl = smesa->tnl;
    const char *refused;
+   GLbitfield image_state = SIS315_TNL_IMAGE_STATE;
    uint32_t en0;
    unsigned i;
 
@@ -245,11 +245,20 @@ sis315TnlValidate(struct gl_context *ctx)
               refused ? ": " : "", refused ? refused : "");
    tnl->active = !refused;
 
+   /* Colour material copies the current colour into the material */
+   if (ctx->Light.Enabled && ctx->Light.ColorMaterialEnabled)
+      image_state |= _NEW_CURRENT_ATTRIB;
+   tnl->pending |= new_state;
+
    if (tnl->active) {
       struct sis315_tnl_params *p = &tnl->params;
 
-      sis315TnlParams(ctx, p);
-      sis315_tnl_build(smesa->chip, p, &tnl->image);
+      if (tnl->pending & image_state) {
+         sis315TnlParams(ctx, p);
+         sis315_tnl_build(smesa->chip, p, &tnl->image);
+         tnl->pending = 0;
+         tnl->synced = false;
+      }
 
       tnl->vflags = p->lighting ? SIS315_TNL_VTX_NORMAL : SIS315_TNL_VTX_DIFFUSE;
       if (p->lighting && p->colormat != SIS315_TNL_CM_NONE)
@@ -257,10 +266,15 @@ sis315TnlValidate(struct gl_context *ctx)
       if (p->vtx_specular)
          tnl->vflags |= SIS315_TNL_VTX_SPECULAR;
       tnl->ntex = smesa->nstages;
-      for (i = 0; i < tnl->ntex; i++)
-         tnl->texmat[i] = (ctx->Texture._TexMatEnabled &
-                           ENABLE_TEXMAT(smesa->tmu_source[i])) != 0;
+      tnl->texgen = false;
+      for (i = 0; i < tnl->ntex; i++) {
+         const unsigned unit = smesa->tmu_source[i];
+
+         tnl->texmat[i] = (ctx->Texture._TexMatEnabled & ENABLE_TEXMAT(unit)) != 0;
+         tnl->texgen |= tnl->texmat[i] || (ctx->Texture._TexGenEnabled & (1u << unit));
+      }
       sis315_tnl_vtxfmt_init(smesa->chip, tnl->vflags, tnl->ntex, &tnl->fmt);
+      tnl->emit = sis315_tnl_emitter(tnl->vflags, tnl->ntex);
 
       /* 0x8ae8 bit 31 as the ICD: cull FRONT with CCW or BACK with CW */
       tnl->cull = ctx->Polygon.CullFlag;
@@ -287,6 +301,7 @@ sis315TnlStreamInit(struct sis315_context *smesa)
 {
    sis315_tnl_shadow_init(smesa->chip, &smesa->tnl->shadow);
    smesa->tnl->live = false;
+   smesa->tnl->synced = false;
 }
 
 void
@@ -295,7 +310,11 @@ sis315TnlStartPrimitive(struct sis315_context *smesa)
    struct sis315_tnl *tnl = smesa->tnl;
    struct sis315_stream *s = &smesa->cmdbuf.s;
 
-   sis315_tnl_emit(s, &tnl->image, &tnl->shadow);
+   /* The shadow compare of the whole image only after a change */
+   if (!tnl->synced) {
+      sis315_tnl_emit(s, &tnl->image, &tnl->shadow);
+      tnl->synced = true;
+   }
    sis315_tnl_emit_vtxfmt(s, smesa->chip, tnl->prim[smesa->hw_prim], tnl->vflags,
                           &tnl->fmt);
    tnl->live = true;
@@ -309,6 +328,7 @@ sis315TnlLeave(struct sis315_context *smesa)
    if (tnl->live) {
       sis315_tnl_emit_leave(&smesa->cmdbuf.s, smesa->chip, &tnl->shadow);
       tnl->live = false;
+      tnl->synced = false;
    }
 }
 
@@ -327,6 +347,7 @@ grow(void **buf, unsigned *size, unsigned n, unsigned elt)
    *size = n;
    return true;
 }
+
 
 static inline GLfloat
 dot4(const GLfloat *a, const GLfloat *b)
@@ -392,90 +413,107 @@ sis315TnlTexgen(struct gl_context *ctx, const struct sis315_tnl *tnl,
                         obj, eye, f[1], mm);
 }
 
+/* Colour k (0 diffuse, 1 specular) of n tnl vertices as ARGB dwords */
+static bool
+sis315TnlColorVB(struct sis315_tnl *tnl, const GLvector4f *v, unsigned k,
+                 unsigned n, const uint8_t **ptr, unsigned *stride)
+{
+   if (v->stride == 0) {
+      tnl->color_const[k] = sis315_tnl_argb(v->start, v->size);
+      *ptr = (const uint8_t *) &tnl->color_const[k];
+      *stride = 0;
+      return true;
+   }
+   if (!grow((void **) &tnl->color_tmp[k], &tnl->color_size[k], n, sizeof(uint32_t)))
+      return false;
+   sis315_tnl_argb_from_float(tnl->color_tmp[k], v->start, v->stride, v->size, n);
+   *ptr = (const uint8_t *) tnl->color_tmp[k];
+   *stride = 4;
+   return true;
+}
+
 /*
- * Vertices of the VB in the hardware layout; false for inputs only the
- * software path handles (per vertex materials, w <= 0, projective q).
+ * Sources of the tnl vertex buffer; positions and texture coordinates the
+ * CPU changes (w divide, texgen, texture matrix) go through scratch arrays.
+ * False for inputs only the software path handles (per vertex materials,
+ * w <= 0, projective q).
  */
 static bool
-sis315TnlPack(struct gl_context *ctx, struct sis315_tnl *tnl,
-              struct vertex_buffer *VB)
+sis315TnlSourceVB(struct gl_context *ctx, struct sis315_tnl *tnl,
+                  struct vertex_buffer *VB, struct sis315_tnl_src *src)
 {
    struct sis315_context *smesa = SIS315_CONTEXT(ctx);
-   const unsigned n = VB->Count, vs = tnl->fmt.dwords;
+   const unsigned n = VB->Count;
    const GLvector4f *v;
-   unsigned i, t, off;
-   uint32_t *o;
+   unsigned i, t;
 
    if (tnl->params.lighting)
       for (i = _TNL_FIRST_MAT; i <= _TNL_LAST_MAT; i++)
          if (VB->AttribPtr[i]->stride)
             return false;
 
-   if (!grow((void **) &tnl->verts, &tnl->verts_size, n * vs, sizeof(uint32_t)))
-      return false;
-
    /* Object space x y z, homogeneous positions divided like the ICD */
    v = VB->AttribPtr[_TNL_ATTRIB_POS];
-   for (i = 0, o = tnl->verts; i < n; i++, o += vs) {
-      const GLfloat *p = vec_elt(v, i);
-      GLfloat x = p[0], y = v->size > 1 ? p[1] : 0.0f;
-      GLfloat z = v->size > 2 ? p[2] : 0.0f;
+   if (v->size == 3) {
+      src->pos = (const uint8_t *) v->start;
+      src->pos_stride = v->stride;
+   } else {
+      GLfloat *o;
 
-      if (v->size > 3 && p[3] != 1.0f) {
-         const GLfloat rw = 1.0f / p[3];
+      if (!grow((void **) &tnl->pos_tmp, &tnl->pos_size, 3 * n, sizeof(GLfloat)))
+         return false;
+      for (i = 0, o = tnl->pos_tmp; i < n; i++, o += 3) {
+         const GLfloat *p = vec_elt(v, i);
+         GLfloat x = p[0], y = v->size > 1 ? p[1] : 0.0f;
+         GLfloat z = v->size > 2 ? p[2] : 0.0f;
 
-         if (!(p[3] > 0.0f))
-            return false;
-         x *= rw;
-         y *= rw;
-         z *= rw;
+         if (v->size > 3 && p[3] != 1.0f) {
+            const GLfloat rw = 1.0f / p[3];
+
+            if (!(p[3] > 0.0f))
+               return false;
+            x *= rw;
+            y *= rw;
+            z *= rw;
+         }
+         o[0] = x;
+         o[1] = y;
+         o[2] = z;
       }
-      o[0] = sis315_fui(x);
-      o[1] = sis315_fui(y);
-      o[2] = sis315_fui(z);
+      src->pos = (const uint8_t *) tnl->pos_tmp;
+      src->pos_stride = 3 * sizeof(GLfloat);
    }
-   off = 3;
 
    if (tnl->vflags & SIS315_TNL_VTX_NORMAL) {
       v = VB->AttribPtr[_TNL_ATTRIB_NORMAL];
-      for (i = 0, o = tnl->verts + off; i < n; i++, o += vs) {
-         const GLfloat *p = vec_elt(v, i);
-
-         o[0] = sis315_fui(p[0]);
-         o[1] = sis315_fui(p[1]);
-         o[2] = sis315_fui(p[2]);
-      }
-      off += 3;
+      src->normal = (const uint8_t *) v->start;
+      src->normal_stride = v->stride;
    }
+   if ((tnl->vflags & SIS315_TNL_VTX_DIFFUSE) &&
+       !sis315TnlColorVB(tnl, VB->AttribPtr[_TNL_ATTRIB_COLOR0], 0, n,
+                         &src->diffuse, &src->diffuse_stride))
+      return false;
+   if ((tnl->vflags & SIS315_TNL_VTX_SPECULAR) &&
+       !sis315TnlColorVB(tnl, VB->AttribPtr[_TNL_ATTRIB_COLOR1], 1, n,
+                         &src->specular, &src->specular_stride))
+      return false;
 
-   if (tnl->vflags & SIS315_TNL_VTX_DIFFUSE) {
-      v = VB->AttribPtr[_TNL_ATTRIB_COLOR0];
-      if (v->stride == 0) {
-         const uint32_t c = pack_argb(v->start, v->size);
-
-         for (i = 0, o = tnl->verts + off; i < n; i++, o += vs)
-            *o = c;
-      } else {
-         for (i = 0, o = tnl->verts + off; i < n; i++, o += vs)
-            *o = pack_argb(vec_elt(v, i), v->size);
-      }
-      off++;
-   }
-
-   if (tnl->vflags & SIS315_TNL_VTX_SPECULAR) {
-      v = VB->AttribPtr[_TNL_ATTRIB_COLOR1];
-      for (i = 0, o = tnl->verts + off; i < n; i++, o += vs)
-         *o = pack_argb(vec_elt(v, i), v->size);
-      off++;
-   }
-
-   for (t = 0; t < tnl->ntex; t++, off += 2) {
+   for (t = 0; t < tnl->ntex; t++) {
       const unsigned unit = smesa->tmu_source[t];
       const GLfloat *m = ctx->TextureMatrixStack[unit].Top->m;
       const bool gen = ctx->Texture._TexGenEnabled & (1u << unit);
+      GLfloat *o;
 
       v = VB->AttribPtr[_TNL_ATTRIB_TEX(unit)];
-      for (i = 0, o = tnl->verts + off; i < n; i++, o += vs) {
+      if (v->size == 2 && !gen && !tnl->texmat[t]) {
+         src->tex[t] = (const uint8_t *) v->start;
+         src->tex_stride[t] = v->stride;
+         continue;
+      }
+
+      if (!grow((void **) &tnl->tex_tmp[t], &tnl->tex_size[t], 2 * n, sizeof(GLfloat)))
+         return false;
+      for (i = 0, o = tnl->tex_tmp[t]; i < n; i++, o += 2) {
          const GLfloat *p = vec_elt(v, i);
          GLfloat s = p[0], tt = v->size > 1 ? p[1] : 0.0f;
 
@@ -490,104 +528,51 @@ sis315TnlPack(struct gl_context *ctx, struct sis315_tnl *tnl,
             s = m[0] * s0 + m[4] * tt + m[8] * r + m[12];
             tt = m[1] * s0 + m[5] * tt + m[9] * r + m[13];
          }
-         o[0] = sis315_fui(s);
-         o[1] = sis315_fui(tt);
+         o[0] = s;
+         o[1] = tt;
       }
+      src->tex[t] = (const uint8_t *) tnl->tex_tmp[t];
+      src->tex_stride[t] = 2 * sizeof(GLfloat);
    }
    return true;
 }
 
-/* Lists of the primitive in the order of t_vb_rendertmp.h, last vertex provoking */
-static unsigned
-sis315TnlLists(struct sis315_tnl *tnl, const GLuint *elts, GLenum mode,
-               GLuint start, GLuint count, bool begin, bool end)
-{
-   GLuint *d = tnl->idx;
-   const GLuint e = start + count;
-   GLuint j;
-
-#define ELT(x) (elts ? elts[x] : (x))
-#define TRI(a, b, c) do { *d++ = ELT(a); *d++ = ELT(b); *d++ = ELT(c); } while (0)
-#define LINE(a, b) do { *d++ = ELT(a); *d++ = ELT(b); } while (0)
-
-   switch (mode) {
-   case GL_POINTS:
-      for (j = start; j < e; j++)
-         *d++ = ELT(j);
-      break;
-   case GL_LINES:
-      for (j = start + 1; j < e; j += 2)
-         LINE(j - 1, j);
-      break;
-   case GL_LINE_STRIP:
-      for (j = start + 1; j < e; j++)
-         LINE(j - 1, j);
-      break;
-   case GL_LINE_LOOP:
-      if (count < 2)
-         break;
-      if (begin)
-         LINE(start, start + 1);
-      for (j = start + 2; j < e; j++)
-         LINE(j - 1, j);
-      if (end)
-         LINE(e - 1, start);
-      break;
-   case GL_TRIANGLES:
-      for (j = start + 2; j < e; j += 3)
-         TRI(j - 2, j - 1, j);
-      break;
-   case GL_TRIANGLE_STRIP: {
-      GLuint parity = 0;
-
-      for (j = start + 2; j < e; j++, parity ^= 1)
-         TRI(j - 2 + parity, j - 1 - parity, j);
-      break;
-   }
-   case GL_TRIANGLE_FAN:
-      for (j = start + 2; j < e; j++)
-         TRI(start, j - 1, j);
-      break;
-   case GL_QUADS:
-      for (j = start + 3; j < e; j += 4) {
-         TRI(j - 3, j - 2, j);
-         TRI(j - 2, j - 1, j);
-      }
-      break;
-   case GL_QUAD_STRIP:
-      for (j = start + 3; j < e; j += 2) {
-         TRI(j - 1, j - 3, j);
-         TRI(j - 3, j - 2, j);
-      }
-      break;
-   case GL_POLYGON:
-      for (j = start + 2; j < e; j++)
-         TRI(j - 1, j, start);
-      break;
-   default:
-      break;
-   }
-#undef ELT
-#undef TRI
-#undef LINE
-   return d - tnl->idx;
-}
-
+/* One GL primitive as lists into the open burst, elts index the sources */
 static void
-sis315TnlEmitList(struct sis315_context *smesa, struct sis315_tnl *tnl,
-                  unsigned n)
+sis315TnlEmitPrim(struct sis315_context *smesa, struct sis315_tnl *tnl,
+                  const struct sis315_tnl_src *src, GLenum mode,
+                  const uint32_t *elts, unsigned start, unsigned count,
+                  bool begin, bool end)
 {
    const unsigned vs = tnl->fmt.dwords;
-   unsigned i = 0;
+   const enum sis315_prim cls = sis315_tnl_prim_class(mode);
+   const uint32_t *list;
+   unsigned n, i, seq;
 
-   while (i < n) {
+   if (sis315_tnl_is_list(mode)) {
+      n = sis315_tnl_list_count(mode, count);
+      list = elts ? elts + start : NULL;
+      seq = start;
+   } else {
+      if (!grow((void **) &tnl->idx, &tnl->idx_size, SIS315_TNL_LISTS_MAX(count),
+                sizeof(uint32_t)))
+         return;
+      n = sis315_tnl_lists(tnl->idx, elts, mode, start, count, begin, end);
+      list = tnl->idx;
+      seq = 0;
+   }
+   if (!n)
+      return;
+
+   if (smesa->hw_prim != cls) {
+      sis315FlushVertices(smesa);
+      smesa->hw_prim = cls;
+   }
+   for (i = 0; i < n; i += SIS315_TNL_CHUNK) {
       const unsigned k = MIN2(n - i, SIS315_TNL_CHUNK);
-      uint32_t *dst = sis315AllocVerts(smesa, k * vs);
-      unsigned j;
 
-      for (j = 0; j < k; j++, dst += vs)
-         memcpy(dst, tnl->verts + tnl->idx[i + j] * vs, vs * sizeof(uint32_t));
-      i += k;
+      tnl->emit(src, sis315AllocVerts(smesa, k * vs), list ? list + i : NULL,
+                seq + i, k);
    }
 }
 
@@ -597,37 +582,303 @@ sis315RunTnl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    struct sis315_context *smesa = SIS315_CONTEXT(ctx);
    struct sis315_tnl *tnl = smesa->tnl;
    struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+   struct sis315_tnl_src src;
    unsigned i;
 
    (void) stage;
-   if (!tnl->active || smesa->Fallback || !sis315TnlPack(ctx, tnl, VB))
+   if (!tnl->active || smesa->Fallback || !sis315TnlSourceVB(ctx, tnl, VB, &src))
       return GL_TRUE;
 
    smesa->tnl_emit = true;
    for (i = 0; i < VB->PrimitiveCount; i++) {
       const struct _mesa_prim *pr = &VB->Primitive[i];
-      const enum sis315_prim cls = pr->mode == GL_POINTS ? SIS315_PRIM_POINTS :
-                                   pr->mode <= GL_LINE_STRIP ? SIS315_PRIM_LINES :
-                                   SIS315_PRIM_TRIANGLES;
-      unsigned n;
 
-      if (!pr->count)
-         continue;
-      if (!grow((void **) &tnl->idx, &tnl->idx_size, 3 * pr->count + 6,
-                sizeof(GLuint)))
-         break;
-      n = sis315TnlLists(tnl, VB->Elts, pr->mode, pr->start, pr->count,
-                         pr->begin, pr->end);
-      if (!n)
-         continue;
-      if (smesa->hw_prim != cls) {
-         sis315FlushVertices(smesa);
-         smesa->hw_prim = cls;
-      }
-      sis315TnlEmitList(smesa, tnl, n);
+      if (pr->count)
+         sis315TnlEmitPrim(smesa, tnl, &src, pr->mode, VB->Elts, pr->start,
+                           pr->count, pr->begin, pr->end);
    }
    smesa->tnl_emit = false;
    return GL_FALSE;
+}
+
+/* Array of an attribute as tnl's bind_inputs reads it, mapping its buffer */
+static const GLubyte *
+sis315TnlArrayPtr(struct gl_context *ctx, const struct tnl_vertex_array *a,
+                  struct gl_buffer_object **bo, unsigned *nr_bo)
+{
+   const struct gl_vertex_buffer_binding *binding = a->BufferBinding;
+   struct gl_buffer_object *obj = binding->BufferObj;
+
+   if (!obj)
+      return a->VertexAttrib->Ptr;
+   if (!obj->Mappings[MAP_INTERNAL].Pointer) {
+      ctx->Driver.MapBufferRange(ctx, 0, obj->Size, GL_MAP_READ_BIT, obj,
+                                 MAP_INTERNAL);
+      if (!obj->Mappings[MAP_INTERNAL].Pointer)
+         return NULL;
+      bo[(*nr_bo)++] = obj;
+   }
+   return ADD_POINTERS(obj->Mappings[MAP_INTERNAL].Pointer,
+                       binding->Offset + a->VertexAttrib->RelativeOffset);
+}
+
+static inline bool
+sis315_aligned(const void *p, unsigned stride)
+{
+   return !(((uintptr_t) p | stride) & 3);
+}
+
+/* Float array of size components, vertex lo first */
+static bool
+sis315TnlFloatArray(struct gl_context *ctx, const struct tnl_vertex_array *a,
+                    unsigned size, unsigned lo, struct gl_buffer_object **bo,
+                    unsigned *nr_bo, const uint8_t **ptr, unsigned *stride)
+{
+   const GLubyte *p;
+
+   if (a->VertexAttrib->Format.Type != GL_FLOAT ||
+       a->VertexAttrib->Format.Size != size)
+      return false;
+   p = sis315TnlArrayPtr(ctx, a, bo, nr_bo);
+   *stride = a->BufferBinding->Stride;
+   if (!p || !sis315_aligned(p, *stride))
+      return false;
+   *ptr = p + lo * *stride;
+   return true;
+}
+
+/* Colour array as ARGB dwords: BGRA bytes as they are, others converted */
+static bool
+sis315TnlColorArray(struct gl_context *ctx, struct sis315_tnl *tnl,
+                    const struct tnl_vertex_array *a, unsigned k, unsigned lo,
+                    unsigned n, struct gl_buffer_object **bo, unsigned *nr_bo,
+                    const uint8_t **ptr, unsigned *stride)
+{
+   const struct gl_vertex_format *f = &a->VertexAttrib->Format;
+   const unsigned s = a->BufferBinding->Stride;
+   const GLubyte *p;
+
+   if (f->Type == GL_FLOAT ? f->Size < 3 :
+       f->Type != GL_UNSIGNED_BYTE || f->Size != 4)
+      return false;
+   p = sis315TnlArrayPtr(ctx, a, bo, nr_bo);
+   if (!p)
+      return false;
+   p += lo * s;
+
+   if (f->Type == GL_UNSIGNED_BYTE && f->Format == GL_BGRA && sis315_aligned(p, s)) {
+      *ptr = p;
+      *stride = s;
+      return true;
+   }
+   if (s == 0) {
+      if (f->Type == GL_FLOAT)
+         tnl->color_const[k] = sis315_tnl_argb((const GLfloat *) p, f->Size);
+      else if (f->Format == GL_BGRA)
+         sis315_tnl_argb_from_bgra8(&tnl->color_const[k], p, 0, 1);
+      else
+         sis315_tnl_argb_from_rgba8(&tnl->color_const[k], p, 0, 1);
+      *ptr = (const uint8_t *) &tnl->color_const[k];
+      *stride = 0;
+      return true;
+   }
+
+   if ((f->Type == GL_FLOAT && !sis315_aligned(p, s)) ||
+       !grow((void **) &tnl->color_tmp[k], &tnl->color_size[k], n, sizeof(uint32_t)))
+      return false;
+   if (f->Type == GL_FLOAT)
+      sis315_tnl_argb_from_float(tnl->color_tmp[k], p, s, f->Size, n);
+   else if (f->Format == GL_BGRA)
+      sis315_tnl_argb_from_bgra8(tnl->color_tmp[k], p, s, n);
+   else
+      sis315_tnl_argb_from_rgba8(tnl->color_tmp[k], p, s, n);
+   *ptr = (const uint8_t *) tnl->color_tmp[k];
+   *stride = 4;
+   return true;
+}
+
+/* Sources straight from the arrays for vertices lo .. lo + n - 1 */
+static bool
+sis315TnlSourceArrays(struct gl_context *ctx, struct sis315_tnl *tnl,
+                      const struct tnl_vertex_array *arrays, unsigned lo,
+                      unsigned n, struct gl_buffer_object **bo, unsigned *nr_bo,
+                      struct sis315_tnl_src *src)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   unsigned t;
+
+   if (!sis315TnlFloatArray(ctx, &arrays[VERT_ATTRIB_POS], 3, lo, bo, nr_bo,
+                            &src->pos, &src->pos_stride))
+      return false;
+   if ((tnl->vflags & SIS315_TNL_VTX_NORMAL) &&
+       !sis315TnlFloatArray(ctx, &arrays[VERT_ATTRIB_NORMAL], 3, lo, bo, nr_bo,
+                            &src->normal, &src->normal_stride))
+      return false;
+   if ((tnl->vflags & SIS315_TNL_VTX_DIFFUSE) &&
+       !sis315TnlColorArray(ctx, tnl, &arrays[VERT_ATTRIB_COLOR0], 0, lo, n,
+                            bo, nr_bo, &src->diffuse, &src->diffuse_stride))
+      return false;
+   if ((tnl->vflags & SIS315_TNL_VTX_SPECULAR) &&
+       !sis315TnlColorArray(ctx, tnl, &arrays[VERT_ATTRIB_COLOR1], 1, lo, n,
+                            bo, nr_bo, &src->specular, &src->specular_stride))
+      return false;
+   for (t = 0; t < tnl->ntex; t++)
+      if (!sis315TnlFloatArray(ctx, &arrays[VERT_ATTRIB_TEX(smesa->tmu_source[t])],
+                               2, lo, bo, nr_bo, &src->tex[t], &src->tex_stride[t]))
+         return false;
+   return true;
+}
+
+/* Indices of a primitive relative to the first source vertex */
+static const uint32_t *
+sis315TnlElts(struct sis315_tnl *tnl, const void *ib, unsigned shift,
+              unsigned start, unsigned count, int bias)
+{
+   unsigned i;
+
+   if (shift == 2 && bias == 0)
+      return (const uint32_t *) ib + start;
+   if (!grow((void **) &tnl->elts, &tnl->elts_size, count, sizeof(uint32_t)))
+      return NULL;
+   if (shift == 2) {
+      const uint32_t *in = (const uint32_t *) ib + start;
+
+      for (i = 0; i < count; i++)
+         tnl->elts[i] = in[i] + bias;
+   } else if (shift == 1) {
+      const uint16_t *in = (const uint16_t *) ib + start;
+
+      for (i = 0; i < count; i++)
+         tnl->elts[i] = in[i] + bias;
+   } else {
+      const uint8_t *in = (const uint8_t *) ib + start;
+
+      for (i = 0; i < count; i++)
+         tnl->elts[i] = in[i] + bias;
+   }
+   return tnl->elts;
+}
+
+/*
+ * The draw without tnl's input import and pipeline: float arrays (unsigned
+ * byte colours) go straight into the burst.  False leaves it to _tnl_draw
+ * and the stage above (other types, texgen, texture matrices, w != 1).
+ */
+static bool
+sis315TnlDrawDirect(struct gl_context *ctx, const struct _mesa_prim *prim,
+                    unsigned nr_prims, const struct _mesa_index_buffer *ib,
+                    bool index_bounds_valid, unsigned min_index, unsigned max_index)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   struct sis315_tnl *tnl = smesa->tnl;
+   struct gl_buffer_object *bo[8];
+   struct sis315_tnl_src src;
+   const GLubyte *ibp = NULL;
+   unsigned nr_bo = 0, i;
+   int64_t lo, hi;
+   bool ok = false;
+
+   if (!tnl->active || smesa->Fallback || tnl->texgen ||
+       (tnl->params.lighting &&
+        (ctx->Array._DrawVAOEnabledAttribs & VERT_BIT_MAT_ALL)))
+      return false;
+   if (!_mesa_check_conditional_render(ctx))
+      return true;
+
+   if (ib) {
+      int bmin = prim[0].basevertex, bmax = bmin;
+
+      for (i = 1; i < nr_prims; i++) {
+         bmin = MIN2(bmin, prim[i].basevertex);
+         bmax = MAX2(bmax, prim[i].basevertex);
+      }
+      if (!index_bounds_valid)
+         vbo_get_minmax_indices(ctx, prim, ib, &min_index, &max_index, nr_prims,
+                                false, 0);
+      lo = (int64_t) min_index + bmin;
+      hi = (int64_t) max_index + bmax;
+   } else {
+      lo = UINT32_MAX;
+      hi = 0;
+      for (i = 0; i < nr_prims; i++) {
+         if (!prim[i].count)
+            continue;
+         lo = MIN2(lo, prim[i].start);
+         hi = MAX2(hi, (int64_t) prim[i].start + prim[i].count - 1);
+      }
+   }
+   if (lo < 0 || hi < lo || hi > UINT32_MAX)
+      return hi < lo;
+
+   if (!sis315TnlSourceArrays(ctx, tnl, _tnl_bind_inputs(ctx), lo, hi - lo + 1,
+                              bo, &nr_bo, &src))
+      goto unmap;
+
+   if (ib) {
+      struct gl_buffer_object *obj = ib->obj;
+
+      if (!obj) {
+         ibp = ib->ptr;
+      } else {
+         if (!obj->Mappings[MAP_INTERNAL].Pointer) {
+            ctx->Driver.MapBufferRange(ctx, 0, obj->Size, GL_MAP_READ_BIT, obj,
+                                       MAP_INTERNAL);
+            if (!obj->Mappings[MAP_INTERNAL].Pointer)
+               goto unmap;
+            bo[nr_bo++] = obj;
+         } else if (obj->Mappings[MAP_INTERNAL].Offset) {
+            goto unmap;
+         }
+         ibp = ADD_POINTERS(obj->Mappings[MAP_INTERNAL].Pointer, ib->ptr);
+      }
+   }
+
+   ok = true;
+   smesa->tnl_emit = true;
+   for (i = 0; i < nr_prims; i++) {
+      const struct _mesa_prim *pr = &prim[i];
+
+      if (!pr->count)
+         continue;
+      if (ib) {
+         const uint32_t *elts = sis315TnlElts(tnl, ibp, ib->index_size_shift,
+                                              pr->start, pr->count,
+                                              pr->basevertex - (int) lo);
+         if (elts)
+            sis315TnlEmitPrim(smesa, tnl, &src, pr->mode, elts, 0, pr->count,
+                              pr->begin, pr->end);
+      } else {
+         sis315TnlEmitPrim(smesa, tnl, &src, pr->mode, NULL, pr->start - lo,
+                           pr->count, pr->begin, pr->end);
+      }
+   }
+   smesa->tnl_emit = false;
+
+unmap:
+   for (i = 0; i < nr_bo; i++)
+      ctx->Driver.UnmapBuffer(ctx, bo[i], MAP_INTERNAL);
+   return ok;
+}
+
+static void
+sis315TnlDraw(struct gl_context *ctx, const struct _mesa_prim *prim,
+              unsigned nr_prims, const struct _mesa_index_buffer *ib,
+              bool index_bounds_valid, bool primitive_restart,
+              unsigned restart_index, unsigned min_index, unsigned max_index,
+              unsigned num_instances, unsigned base_instance)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+
+   if (num_instances == 1 && !primitive_restart) {
+      sis315PrepareRender(smesa);
+      if (smesa->NewGLState)
+         sis315ValidateState(ctx);
+      if (sis315TnlDrawDirect(ctx, prim, nr_prims, ib, index_bounds_valid,
+                              min_index, max_index))
+         return;
+   }
+   _tnl_draw(ctx, prim, nr_prims, ib, index_bounds_valid, primitive_restart,
+             restart_index, min_index, max_index, num_instances, base_instance);
 }
 
 static const struct tnl_pipeline_stage sis315_tnl_stage = {
@@ -663,19 +914,29 @@ sis315InitTnl(struct gl_context *ctx)
    smesa->tnl = calloc(1, sizeof(*smesa->tnl));
    if (!smesa->tnl)
       return;
+   smesa->tnl->pending = ~0u;
    sis315_tnl_shadow_init(smesa->chip, &smesa->tnl->shadow);
 
    _tnl_destroy_pipeline(ctx);
    _tnl_install_pipeline(ctx, sis315_pipeline);
+   ctx->Driver.Draw = sis315TnlDraw;
 }
 
 void
 sis315DestroyTnl(struct sis315_context *smesa)
 {
-   if (!smesa->tnl)
+   struct sis315_tnl *tnl = smesa->tnl;
+   unsigned i;
+
+   if (!tnl)
       return;
-   free(smesa->tnl->verts);
-   free(smesa->tnl->idx);
-   free(smesa->tnl);
+   free(tnl->pos_tmp);
+   for (i = 0; i < 2; i++) {
+      free(tnl->color_tmp[i]);
+      free(tnl->tex_tmp[i]);
+   }
+   free(tnl->elts);
+   free(tnl->idx);
+   free(tnl);
    smesa->tnl = NULL;
 }

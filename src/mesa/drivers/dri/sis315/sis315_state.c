@@ -454,7 +454,7 @@ sis315ValidateState(struct gl_context *ctx)
    if (!smesa->Fallback)
       sis315ChooseRenderState(ctx);
 
-   sis315TnlValidate(ctx);
+   sis315TnlValidate(ctx, smesa->NewGLState);
    smesa->NewGLState = 0;
 }
 
