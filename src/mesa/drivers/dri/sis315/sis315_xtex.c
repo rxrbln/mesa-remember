@@ -388,6 +388,16 @@ xtex_tri(struct sis315_context *smesa, sis315Vertex *v0, sis315Vertex *v1,
    }
 }
 
+/* Primitive class of the open burst, the way sis315RasterPrimitive sets it */
+static inline void
+xtex_class(struct sis315_context *smesa, enum sis315_prim prim)
+{
+   if (smesa->hw_prim != prim) {
+      sis315FlushVertices(smesa);
+      smesa->hw_prim = prim;
+   }
+}
+
 static void
 xtex_line(struct sis315_context *smesa, sis315Vertex *v0, sis315Vertex *v1)
 {
@@ -397,7 +407,8 @@ xtex_line(struct sis315_context *smesa, sis315Vertex *v0, sis315Vertex *v1)
    const float period = 16.0f * ctx->Line.StippleFactor;
    const float s0 = x->counter / period, s1 = (x->counter + len) / period;
    enum sis315_xtex_kind kind = SIS315_XTEX_NONE;
-   unsigned sets, n;
+   unsigned sets;
+   bool quad;
    uint32_t *vb;
 
    if (x->lpat && !smesa->wide_lines)
@@ -413,12 +424,14 @@ xtex_line(struct sis315_context *smesa, sis315Vertex *v0, sis315Vertex *v1)
       x->sw_line(smesa, v0, v1);
       return;
    }
+   /* The line class misses the mask behind a user texture (board): quads */
+   quad = smesa->wide_lines || (kind == SIS315_XTEX_LSTIPPLE && smesa->ntex);
+   xtex_class(smesa, quad ? SIS315_PRIM_TRIANGLES : SIS315_PRIM_LINES);
    sets = 2 * sis315XtexSets(smesa);
-   n = smesa->wide_lines ? 6 : 2;
-   vb = sis315AllocVerts(smesa, n * (smesa->vertex_size + sets));
-   if (smesa->wide_lines) {
+   vb = sis315AllocVerts(smesa, (quad ? 6 : 2) * (smesa->vertex_size + sets));
+   if (quad) {
       /* sis315_wide_line: x major widened in y, v1 last in both */
-      const float w = smesa->line_width * 0.5f;
+      const float w = smesa->wide_lines ? smesa->line_width * 0.5f : 0.5f;
       const float ox = fabsf(v1->v.x - v0->v.x) >= fabsf(v1->v.y - v0->v.y) ?
                        0.0f : w;
       const float oy = ox ? 0.0f : w;
