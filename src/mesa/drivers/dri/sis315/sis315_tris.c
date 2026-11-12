@@ -73,20 +73,24 @@ sis315_hw_prim(const struct sis315_context *smesa, GLenum prim)
 
 /* Signed area in the top-down window: positive is clockwise in GL terms */
 static inline bool
+sis315_culled_area(const struct sis315_context *smesa, float cc)
+{
+   unsigned back;
+
+   if (!(cc != 0.0f))
+      return true;
+   back = (cc > 0.0f) ^ smesa->front_bit;
+   return (smesa->cull_mask >> back) & 1;
+}
+
+static inline bool
 sis315_culled(const struct sis315_context *smesa, const sis315Vertex *v0,
               const sis315Vertex *v1, const sis315Vertex *v2)
 {
    const float ex = v0->v.x - v2->v.x, ey = v0->v.y - v2->v.y;
    const float fx = v1->v.x - v2->v.x, fy = v1->v.y - v2->v.y;
-   const float cc = ex * fy - ey * fx;
-   unsigned back;
 
-   if (!smesa->cull_mask)
-      return false;
-   if (!(cc != 0.0f))
-      return true;
-   back = (cc > 0.0f) ^ smesa->front_bit;
-   return (smesa->cull_mask >> back) & 1;
+   return smesa->cull_mask && sis315_culled_area(smesa, ex * fy - ey * fx);
 }
 
 static void
@@ -101,7 +105,13 @@ static void
 sis315_quad_cull(struct sis315_context *smesa, sis315Vertex *v0,
                  sis315Vertex *v1, sis315Vertex *v2, sis315Vertex *v3)
 {
-   if (!sis315_culled(smesa, v0, v1, v3))
+   /* Facing from the diagonals like t_dd_tritmp.h: quad strips repeat
+    * vertices, so one of the two triangles alone can be degenerate
+    */
+   const float ex = v2->v.x - v0->v.x, ey = v2->v.y - v0->v.y;
+   const float fx = v3->v.x - v1->v.x, fy = v3->v.y - v1->v.y;
+
+   if (!smesa->cull_mask || !sis315_culled_area(smesa, ex * fy - ey * fx))
       sis315_quad(smesa, v0, v1, v2, v3);
 }
 
