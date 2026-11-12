@@ -29,6 +29,10 @@ files_sis315 = files(
   'sis315_tex.c',
   'sis315_tex.h',
   'sis315_texstate.c',
+  'sis315_tnl.c',
+  'sis315_tnl.h',
+  'sis315_tnlhw.c',
+  'sis315_tnlhw.h',
   'sis315_tris.c',
   'sis315_tris.h',
 )

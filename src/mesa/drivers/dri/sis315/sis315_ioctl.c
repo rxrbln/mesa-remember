@@ -33,6 +33,7 @@
 #include "sis315_pixel.h"
 #include "sis315_span.h"
 #include "sis315_state.h"
+#include "sis315_tnl.h"
 #include "sis315_tris.h"
 
 /* Share of the video memory one submission may reference */
@@ -92,6 +93,8 @@ sis315BeginBatch(struct sis315_context *smesa, struct sis315_bo *const *bos,
    if (cb->s.used == 0) {
       sis315_emit_init(&cb->s, smesa->chip);
       smesa->dirty |= SIS315_UPLOAD_ALL;
+      if (smesa->tnl)
+         sis315TnlStreamInit(smesa);
       extra = sis315_cmdbuf_extra_size(cb, bos, nr_bos);
    }
 
@@ -126,14 +129,21 @@ sis315StartPrimitive(struct sis315_context *smesa, unsigned ndw)
 
    if (!smesa->draw_rb || !smesa->draw_rb->bo)
       return false;
-   if (!sis315EmitState(smesa, ndw))
+   if (!sis315EmitState(smesa, ndw + (smesa->tnl_emit ? SIS315_TNL_STATE_DWORDS : 0)))
       return false;
 
-   sis315_vtxfmt_init(smesa->chip, smesa->ntex, smesa->spec, &fmt);
-   sis315_emit_vtxfmt(s, smesa->chip,
-                      sis315_prim_word(smesa->chip, smesa->hw_prim,
-                                       smesa->flat_shade, smesa->cull_bit),
-                      &fmt);
+   if (smesa->tnl_emit) {
+      sis315TnlStartPrimitive(smesa);
+   } else {
+      if (smesa->tnl)
+         sis315TnlLeave(smesa);
+      sis315_vtxfmt_init(smesa->chip, smesa->ntex, smesa->spec, &fmt);
+      sis315_emit_vtxfmt(s, smesa->chip,
+                         sis315_prim_word(smesa->chip, smesa->hw_prim,
+                                          smesa->flat_shade, smesa->cull_bit),
+                         &fmt);
+   }
+   smesa->tnl_burst = smesa->tnl_emit;
    sis315_emit_clear_cache(s, smesa->chip, smesa->frame.en0, smesa->frame.en1);
    smesa->burst = sis315_burst_begin(s);
    return !s->oom;
@@ -144,6 +154,10 @@ uint32_t *
 sis315AllocVertsSlow(struct sis315_context *smesa, unsigned ndw)
 {
    struct sis315_stream *s = &smesa->cmdbuf.s;
+
+   /* Hardware T&L and pre-transformed vertices never share a burst */
+   if (smesa->burst != SIS315_BURST_CLOSED && smesa->tnl_burst != smesa->tnl_emit)
+      sis315FlushVertices(smesa);
 
    if (smesa->burst != SIS315_BURST_CLOSED &&
        s->used + ndw + 64 > smesa->stream_limit) {

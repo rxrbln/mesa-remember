@@ -32,6 +32,7 @@ sis315AllocVerts(struct sis315_context *smesa, unsigned ndw)
    struct sis315_stream *s = &smesa->cmdbuf.s;
 
    if (smesa->burst != SIS315_BURST_CLOSED &&
+       smesa->tnl_burst == smesa->tnl_emit &&
        s->used + ndw + 64 <= smesa->stream_limit &&
        s->used + ndw <= s->size) {
       uint32_t *p = s->buf + s->used;

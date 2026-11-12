@@ -103,6 +103,7 @@ struct sis315_framebuffer {
 };
 
 struct sis315_context;
+struct sis315_tnl;
 
 typedef void (*sis315_tri_func)(struct sis315_context *, sis315Vertex *,
                                 sis315Vertex *, sis315Vertex *);
@@ -189,6 +190,11 @@ struct sis315_context {
    } sw;
    void (*sw_render_start)(struct gl_context *ctx);	/* swrast_setup's */
    void (*sw_render_finish)(struct gl_context *ctx);
+
+   /* Hardware T&L (sis315_tnl.c), NULL with software T&L only */
+   struct sis315_tnl *tnl;
+   bool tnl_emit;		/* vertices being emitted are T&L input */
+   bool tnl_burst;		/* the open burst holds T&L input */
 
    struct sis315_cmdbuf cmdbuf;
    unsigned stream_limit;	/* dwords of one submission */

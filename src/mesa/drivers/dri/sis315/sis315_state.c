@@ -13,6 +13,7 @@
 #include "sis315_ioctl.h"
 #include "sis315_state.h"
 #include "sis315_tex.h"
+#include "sis315_tnl.h"
 #include "sis315_tris.h"
 
 #include "main/context.h"
@@ -453,6 +454,7 @@ sis315ValidateState(struct gl_context *ctx)
    if (!smesa->Fallback)
       sis315ChooseRenderState(ctx);
 
+   sis315TnlValidate(ctx);
    smesa->NewGLState = 0;
 }
 
