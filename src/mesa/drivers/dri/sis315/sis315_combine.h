@@ -24,13 +24,26 @@ struct sis315_texenv {
    unsigned shift_rgb, shift_a;	/* log2 of the scales */
 };
 
+#define SIS315_TEXENV_UNITS	4
+
+/* Textures the environments can read (GL_TEXTURE, crossbar GL_TEXTUREn) */
+struct sis315_texsrc {
+   int stage[SIS315_TEXENV_UNITS];	/* hardware stage of GL unit n, -1 off */
+   GLenum base[SIS315_TEXENV_UNITS];	/* GL base format of its texture */
+};
+
 /* Fills the GL defaults of a texture unit */
 void sis315_texenv_defaults(struct sis315_texenv *env);
 
 /*
- * Combiner words of hardware stage `stage` for a texture of GL base format
- * base_format; returns false when the result is an approximation.
+ * Combiner words of GL unit `unit` (hardware stage src->stage[unit]);
+ * returns false when the result is an approximation.
  */
+bool sis315_texenv_encode_unit(const struct sis315_texenv *env, unsigned unit,
+                               const struct sis315_texsrc *src,
+                               uint32_t *color, uint32_t *alpha);
+
+/* Same for GL unit `stage` on that hardware stage without other textures */
 bool sis315_texenv_encode(const struct sis315_texenv *env, unsigned stage,
                           GLenum base_format, uint32_t *color,
                           uint32_t *alpha);

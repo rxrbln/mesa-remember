@@ -187,17 +187,12 @@ sis315_uses_constant(const struct sis315_texenv *env)
 }
 
 static bool
-sis315UpdateTextureUnit(struct gl_context *ctx, int hw_unit, bool *env_used)
+sis315UpdateTextureUnit(struct gl_context *ctx, int hw_unit)
 {
    struct sis315_context *smesa = SIS315_CONTEXT(ctx);
    const int source = smesa->tmu_source[hw_unit];
    struct gl_texture_object *tObj = ctx->Texture.Unit[source]._Current;
    const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, source);
-   const struct gl_fixedfunc_texture_unit *unit =
-      &ctx->Texture.FixedFuncUnit[source];
-   struct sis315_texenv env;
-   GLubyte c[4];
-   uint32_t packed;
 
    if (!tObj || !(ctx->Texture._EnabledCoordUnits & (1 << source))) {
       smesa->tex[hw_unit] = NULL;
@@ -214,11 +209,26 @@ sis315UpdateTextureUnit(struct gl_context *ctx, int hw_unit, bool *env_used)
 
    smesa->tex[hw_unit] = sis315_tex_obj(tObj);
    sis315SetTexUnitRegs(ctx, hw_unit, source, samp);
+   return true;
+}
+
+/* Combiner words of a stage, crossbar sources from every enabled stage */
+static void
+sis315UpdateTextureEnv(struct gl_context *ctx, int hw_unit,
+                       const struct sis315_texsrc *src, bool *env_used)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   const int source = smesa->tmu_source[hw_unit];
+   const struct gl_fixedfunc_texture_unit *unit =
+      &ctx->Texture.FixedFuncUnit[source];
+   struct sis315_texenv env;
+   GLubyte c[4];
+   uint32_t packed;
 
    sis315_texenv_from_gl(unit, &env);
-   if (!sis315_texenv_encode(&env, hw_unit, smesa->tex[hw_unit]->base_format,
-                             &smesa->comb_color[hw_unit],
-                             &smesa->comb_alpha[hw_unit]) &&
+   if (!sis315_texenv_encode_unit(&env, source, src,
+                                  &smesa->comb_color[hw_unit],
+                                  &smesa->comb_alpha[hw_unit]) &&
        (SIS315_DEBUG & DEBUG_FALLBACKS))
       fprintf(stderr, "sis315: texture env of unit %d approximated\n", source);
 
@@ -236,7 +246,6 @@ sis315UpdateTextureUnit(struct gl_context *ctx, int hw_unit, bool *env_used)
          smesa->env_color = packed;
       *env_used = true;
    }
-   return true;
 }
 
 /*
@@ -248,6 +257,7 @@ sis315UpdateTextureState(struct gl_context *ctx)
 {
    struct sis315_context *smesa = SIS315_CONTEXT(ctx);
    const unsigned units = ctx->Const.MaxTextureUnits;
+   struct sis315_texsrc src;
    bool ok = true, env_used = false;
    unsigned i;
 
@@ -264,7 +274,7 @@ sis315UpdateTextureState(struct gl_context *ctx)
    for (i = 0; i < SIS315_MAX_TEXTURES; i++)
       smesa->tex[i] = NULL;
    for (i = 0; i < units && ok; i++)
-      ok = sis315UpdateTextureUnit(ctx, i, &env_used);
+      ok = sis315UpdateTextureUnit(ctx, i);
 
    if (!ok) {
       smesa->tex[0] = NULL;
@@ -274,6 +284,17 @@ sis315UpdateTextureState(struct gl_context *ctx)
    smesa->nstages = 0;
    if (smesa->tex[0])
       smesa->nstages = smesa->tex[1] ? 2 : 1;
+
+   for (i = 0; i < SIS315_TEXENV_UNITS; i++) {
+      src.stage[i] = -1;
+      src.base[i] = 0;
+   }
+   for (i = 0; i < smesa->nstages; i++) {
+      src.stage[smesa->tmu_source[i]] = i;
+      src.base[smesa->tmu_source[i]] = smesa->tex[i]->base_format;
+   }
+   for (i = 0; i < smesa->nstages; i++)
+      sis315UpdateTextureEnv(ctx, i, &src, &env_used);
 
    smesa->dirty |= SIS315_UPLOAD_ALL;
    FALLBACK(smesa, SIS315_FALLBACK_TEXTURE, !ok);

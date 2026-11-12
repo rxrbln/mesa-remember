@@ -186,6 +186,8 @@ sis315CreateContext(gl_api api, const struct gl_config *glVisual,
 
    ctx->Extensions.ARB_texture_border_clamp = true;
    ctx->Extensions.ARB_texture_env_combine = true;
+   /* GL_TEXTUREn = combiner source 6 + stage (TRACE-NOTES "Crossbar") */
+   ctx->Extensions.ARB_texture_env_crossbar = true;
    ctx->Extensions.ARB_texture_env_dot3 = true;
    ctx->Extensions.EXT_texture_env_dot3 = true;
    ctx->Extensions.EXT_blend_minmax = true;

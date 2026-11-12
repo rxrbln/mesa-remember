@@ -10,7 +10,8 @@
  * Both words compute (A + B) * C + D or (A - B) * C + D (TRACE-NOTES
  * "Texture combiners"); the fixed function modes are first turned into
  * their GL_COMBINE equivalents per base format, the way the traced ICD
- * words are built.
+ * words are built.  Crossbar sources GL_TEXTUREn read the texture of the
+ * stage unit n runs on (source 6 + stage, TRACE-NOTES "Crossbar sources").
  */
 
 #include "sis315_combine.h"
@@ -43,6 +44,36 @@ struct comb {
    GLenum src[3];
    GLenum op[3];
 };
+
+/* Texture a source reads, false for a disabled crossbar unit */
+struct tsrc {
+   unsigned stage;
+   GLenum base;
+};
+
+static bool
+tex_of(GLenum src, unsigned unit, const struct sis315_texsrc *ts,
+       struct tsrc *t)
+{
+   unsigned u = unit;
+
+   if (src >= GL_TEXTURE0 && src < GL_TEXTURE0 + SIS315_TEXENV_UNITS)
+      u = src - GL_TEXTURE0;
+   else if (src != GL_TEXTURE)
+      return true;
+   if (ts->stage[u] < 0)
+      return false;
+   t->stage = ts->stage[u];
+   t->base = ts->base[u];
+   return true;
+}
+
+static bool
+is_tex(GLenum src)
+{
+   return src == GL_TEXTURE ||
+          (src >= GL_TEXTURE0 && src < GL_TEXTURE0 + SIS315_TEXENV_UNITS);
+}
 
 static bool
 has_alpha(GLenum base)
@@ -132,10 +163,11 @@ legacy_env(GLenum mode, GLenum base, struct comb *rgb, struct comb *a)
 }
 
 static unsigned
-csrc(GLenum src, unsigned stage)
+csrc(GLenum src, const struct tsrc *t)
 {
+   if (is_tex(src))
+      return SIS315_CSRC_TEXTURE(t->stage);
    switch (src) {
-   case GL_TEXTURE:       return SIS315_CSRC_TEXTURE(stage);
    case GL_CONSTANT:      return SIS315_CSRC_CONST;
    case GL_PRIMARY_COLOR: return SIS315_CSRC_PRIMARY;
    default:               return SIS315_CSRC_PREVIOUS;
@@ -144,9 +176,9 @@ csrc(GLenum src, unsigned stage)
 
 /* Texture alpha of formats without alpha is one */
 static unsigned
-comb_carg(GLenum src, GLenum op, unsigned stage, GLenum base)
+comb_carg(GLenum src, GLenum op, const struct tsrc *t)
 {
-   if (src == GL_TEXTURE && !has_alpha(base)) {
+   if (is_tex(src) && !has_alpha(t->base)) {
       if (op == GL_SRC_ALPHA)
          return SIS315_CARG_ONE;
       if (op == GL_ONE_MINUS_SRC_ALPHA)
@@ -155,24 +187,24 @@ comb_carg(GLenum src, GLenum op, unsigned stage, GLenum base)
 
    switch (op) {
    case GL_ONE_MINUS_SRC_COLOR:
-      return SIS315_CARG(csrc(src, stage), SIS315_COP_INV_COLOR);
+      return SIS315_CARG(csrc(src, t), SIS315_COP_INV_COLOR);
    case GL_SRC_ALPHA:
-      return SIS315_CARG(csrc(src, stage), SIS315_COP_ALPHA);
+      return SIS315_CARG(csrc(src, t), SIS315_COP_ALPHA);
    case GL_ONE_MINUS_SRC_ALPHA:
-      return SIS315_CARG(csrc(src, stage), SIS315_COP_INV_ALPHA);
+      return SIS315_CARG(csrc(src, t), SIS315_COP_INV_ALPHA);
    default:
-      return SIS315_CARG(csrc(src, stage), SIS315_COP_COLOR);
+      return SIS315_CARG(csrc(src, t), SIS315_COP_COLOR);
    }
 }
 
 static unsigned
-comb_aarg(GLenum src, GLenum op, unsigned stage, GLenum base)
+comb_aarg(GLenum src, GLenum op, const struct tsrc *t)
 {
    const bool inv = op == GL_ONE_MINUS_SRC_ALPHA;
 
-   if (src == GL_TEXTURE && !has_alpha(base))
+   if (is_tex(src) && !has_alpha(t->base))
       return inv ? SIS315_AARG_ZERO : SIS315_AARG_ONE;
-   return SIS315_AARG(csrc(src, stage), inv);
+   return SIS315_AARG(csrc(src, t), inv);
 }
 
 /* Arguments a, b, c, d and subtract of a combine function */
@@ -211,12 +243,15 @@ comb_args(GLenum func, const unsigned *arg, unsigned zero, unsigned one,
 }
 
 bool
-sis315_texenv_encode(const struct sis315_texenv *env, unsigned stage,
-                     GLenum base, uint32_t *color, uint32_t *alpha)
+sis315_texenv_encode_unit(const struct sis315_texenv *env, unsigned unit,
+                          const struct sis315_texsrc *src, uint32_t *color,
+                          uint32_t *alpha)
 {
-   struct comb rgb, a;
+   const GLenum base = src->base[unit];
+   struct comb rgb = { 0 }, a = { 0 };
+   struct tsrc ct[3], at[3];
    unsigned ca[3], aa[3], co[4], ao[4], i;
-   bool exact = true, csub, asub, dot3 = false;
+   bool exact = true, csub, asub, dot3 = false, off = false;
 
    if (env->mode == GL_COMBINE) {
       rgb.func = env->combine_rgb;
@@ -231,9 +266,21 @@ sis315_texenv_encode(const struct sis315_texenv *env, unsigned stage,
       legacy_env(env->mode, base, &rgb, &a);
    }
 
+   /* A disabled crossbar unit disables the stage's blending (ARB spec) */
    for (i = 0; i < 3; i++) {
-      ca[i] = comb_carg(rgb.src[i], rgb.op[i], stage, base);
-      aa[i] = comb_aarg(a.src[i], a.op[i], stage, base);
+      ct[i].stage = at[i].stage = 0;
+      ct[i].base = at[i].base = GL_RGBA;
+      off |= !tex_of(rgb.src[i], unit, src, &ct[i]);
+      off |= !tex_of(a.src[i], unit, src, &at[i]);
+   }
+   if (off) {
+      set1(&rgb, GL_REPLACE, GL_PREVIOUS, GL_SRC_COLOR);
+      set1(&a, GL_REPLACE, GL_PREVIOUS, GL_SRC_ALPHA);
+   }
+
+   for (i = 0; i < 3; i++) {
+      ca[i] = comb_carg(rgb.src[i], rgb.op[i], &ct[i]);
+      aa[i] = comb_aarg(a.src[i], a.op[i], &at[i]);
    }
 
    if (rgb.func == GL_DOT3_RGB || rgb.func == GL_DOT3_RGBA) {
@@ -251,13 +298,29 @@ sis315_texenv_encode(const struct sis315_texenv *env, unsigned stage,
                       SIS315_AARG(SIS315_CSRC_HALF, 0), ao, &asub);
 
    *color = sis315_comb_color(co[0], co[1], co[2], co[3], csub,
-                              env->mode == GL_COMBINE ? env->shift_rgb : 0,
+                              env->mode == GL_COMBINE && !off ? env->shift_rgb : 0,
                               dot3);
    *alpha = sis315_comb_alpha(ao[0], ao[1], ao[2], ao[3], asub,
-                              env->mode == GL_COMBINE ? env->shift_a : 0);
+                              env->mode == GL_COMBINE && !off ? env->shift_a : 0);
 
    /* TRACED DOT3_RGBA alpha word (default operands), fields OPEN */
    if (rgb.func == GL_DOT3_RGBA)
       *alpha = 0x1002d1c0;
    return exact;
+}
+
+bool
+sis315_texenv_encode(const struct sis315_texenv *env, unsigned stage,
+                     GLenum base, uint32_t *color, uint32_t *alpha)
+{
+   struct sis315_texsrc src;
+   unsigned i;
+
+   for (i = 0; i < SIS315_TEXENV_UNITS; i++) {
+      src.stage[i] = -1;
+      src.base[i] = 0;
+   }
+   src.stage[stage] = stage;
+   src.base[stage] = base;
+   return sis315_texenv_encode_unit(env, stage, &src, color, alpha);
 }
