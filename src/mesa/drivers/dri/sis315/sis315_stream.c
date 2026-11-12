@@ -127,6 +127,56 @@ sis315_burst_end(struct sis315_stream *s, unsigned start)
 }
 
 unsigned
+sis315_idx_begin(struct sis315_stream *s, uint32_t stride, uint32_t prim,
+                 unsigned bo, uint32_t offset, unsigned *count_dw)
+{
+   sis315_reg(s, SIS315_REG_VTX_STRIDE, stride);
+   *count_dw = s->used - 1;
+   sis315_reg(s, SIS315_REG_PRIM, prim);
+   sis315_reloc(s, SIS315_REG_VB_ADDR, bo, offset, 0);
+   sis315_reg(s, SIS315_REG_VB_CTL, SIS315_VB_CTL_INDEXED);
+   sis315_reg(s, SIS315_REG_VB_MODE, 1);
+   return sis315_burst_begin(s);
+}
+
+void
+sis315_idx_end(struct sis315_stream *s, unsigned start, unsigned count_dw,
+               unsigned n)
+{
+   if (s->oom)
+      return;
+   s->buf[count_dw] |= n;
+   sis315_burst_end(s, start);
+}
+
+void
+sis315_emit_packet_mode(struct sis315_stream *s, uint32_t stride)
+{
+   sis315_reg(s, SIS315_REG_VB_MODE, 0);
+   sis315_reg(s, SIS315_REG_VTX_STRIDE, stride);
+}
+
+void
+sis315_emit_indexed(struct sis315_stream *s, const struct sis315_chip *chip,
+                    uint32_t stride, uint32_t prim, unsigned bo,
+                    uint32_t offset, const uint16_t *idx, unsigned n)
+{
+   unsigned i, k, m, start, count_dw;
+
+   for (i = 0; i < n; i += m) {
+      m = n - i < SIS315_IDX_MAX ? n - i : SIS315_IDX_MAX;
+      start = sis315_idx_begin(s, stride, prim, bo, offset, &count_dw);
+      if (!sis315_stream_reserve(s, (m + 1) / 2))
+         return;
+      for (k = 0; k < m; k++)
+         sis315_idx_put(s, k, idx[i + k]);
+      sis315_idx_end(s, start, count_dw, m);
+      sis315_emit_end_list(s, chip);
+   }
+   sis315_emit_packet_mode(s, stride);
+}
+
+unsigned
 sis315_burst_next(struct sis315_stream *s, const struct sis315_chip *chip,
                   unsigned start, uint32_t prim)
 {

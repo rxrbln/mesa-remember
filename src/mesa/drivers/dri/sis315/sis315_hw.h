@@ -40,6 +40,9 @@
 #define SIS315_REG_VTX_SLOT1		0x8ab4	/* nibbles 8..15 */
 #define SIS315_REG_VTX_SLOT2		0x8ab8
 #define SIS315_REG_VTX_SLOT3		0x8abc
+#define SIS315_REG_VB_ADDR		0x8ac0	/* vertex data, bytes, 16 byte aligned */
+#define SIS315_REG_VB_CTL		0x8ac8
+#define SIS315_REG_VB_MODE		0x8ad0	/* 1 indexed, 0 packet mode */
 #define SIS315_REG_8AD4			0x8ad4
 #define SIS315_REG_8AD8			0x8ad8
 #define SIS315_REG_VTX_8ADC		0x8adc
@@ -207,6 +210,26 @@ sis315_comb_alpha(unsigned a, unsigned b, unsigned c, unsigned d, bool sub,
 #define SIS315_VC_660_S0		0xcu
 #define SIS315_VC_660_T0		0xdu
 
+/*
+ * Indexed buffer mode (3D-NOTES "Vertex buffer and indexed buffer mode"):
+ * the engine fetches vertices at 0x8ac0, the burst carries 16 bit indices
+ * (first in bits 15:0), 0x8ae0 [19:0] their count.  The D3D HAL takes
+ * vertices above 12 bytes only.
+ */
+#define SIS315_VB_CTL_INDEXED		0x40000000u
+#define SIS315_VB_COUNT_MASK		0x000fffffu
+#define SIS315_IDX_MAX			4096u	/* indices per burst */
+#define SIS315_VB_MIN_DWORDS		4u
+
+/* 0x8ae8 of the indexed mode: no inline vertices (bit 7), the ICD's 0x50,
+ * bit 15 the vertex cache of the D3D HAL (INFERRED)
+ */
+static inline uint32_t
+sis315_prim_indexed(uint32_t prim, bool vcache)
+{
+   return (prim & ~0x80u) | 0x50u | (vcache ? 0x8000u : 0);
+}
+
 /* Primitive classes of 0x8ae8 */
 enum sis315_prim {
    SIS315_PRIM_POINTS,
@@ -290,6 +313,13 @@ sis315_cz_layout(unsigned w, unsigned h, struct sis315_cz_layout *l)
    l->grid = (bw / 4) << 8 | bh / 4;
    l->size = l->pitch * bh;
    return true;
+}
+
+/* Indexed buffer mode accepted by the kernel: family 0x400 without the 661 */
+static inline bool
+sis315_has_vbuf(const struct sis315_chip *chip)
+{
+   return chip->family == SIS315_FAMILY_325 && chip->id != 0x802;
 }
 
 /* 760 and 660: Z buffer 8 pixels wider than the window */

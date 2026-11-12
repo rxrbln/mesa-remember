@@ -40,7 +40,7 @@ sis315AllocVerts(struct sis315_context *smesa, unsigned ndw)
 
    if (smesa->burst != SIS315_BURST_CLOSED &&
        smesa->tnl_burst == smesa->tnl_emit &&
-       smesa->burst_topo == SIS315_TOPO_LIST &&
+       smesa->burst_topo == SIS315_TOPO_LIST && !smesa->vbuf.open &&
        s->used + ndw + 64 <= smesa->stream_limit &&
        s->used + ndw <= s->size) {
       uint32_t *p = s->buf + s->used;
@@ -49,6 +49,32 @@ sis315AllocVerts(struct sis315_context *smesa, unsigned ndw)
       return p;
    }
    return sis315AllocVertsSlow(smesa, ndw);
+}
+
+/*
+ * Room for n more indices in an index burst on the vertices of the draw
+ * (smesa->vbuf), opened or split as needed; false drops them.  Lists
+ * ask for whole primitives.
+ */
+bool sis315AllocIdxSlow(struct sis315_context *smesa, unsigned n);
+
+static inline bool
+sis315AllocIdx(struct sis315_context *smesa, unsigned n)
+{
+   const struct sis315_stream *s = &smesa->cmdbuf.s;
+
+   if (smesa->vbuf.open && smesa->tnl_burst == smesa->tnl_emit &&
+       smesa->vbuf.n + n <= SIS315_IDX_MAX &&
+       s->used + n / 2 + 65 <= smesa->stream_limit &&
+       s->used + n / 2 + 1 <= s->size)
+      return true;
+   return sis315AllocIdxSlow(smesa, n);
+}
+
+static inline void
+sis315PutIdx(struct sis315_context *smesa, uint32_t i)
+{
+   sis315_idx_put(&smesa->cmdbuf.s, smesa->vbuf.n++, i);
 }
 
 /* Stream dwords a native primitive costs over lists: its burst and the

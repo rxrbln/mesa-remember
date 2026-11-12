@@ -23,6 +23,7 @@
 #include "sis315_screen.h"
 #include "sis315_bo.h"
 #include "sis315_cmdbuf.h"
+#include "sis315_vbuf.h"
 #include "sis315_combine.h"
 
 /* Rasterization fallbacks */
@@ -241,6 +242,7 @@ struct sis315_context {
    bool tnl_burst;		/* the open burst holds T&L input */
 
    struct sis315_cmdbuf cmdbuf;
+   struct sis315_vbuf vbuf;	/* indexed buffer mode */
    unsigned stream_limit;	/* dwords of one submission */
    uint32_t *scratch;		/* vertices without a render target */
    unsigned scratch_size;

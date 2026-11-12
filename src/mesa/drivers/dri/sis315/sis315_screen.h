@@ -38,6 +38,11 @@
 #define DRI_CONF_SIS315_ZFILL(def) \
    DRI_CONF_OPT_B(sis315_zfill, def, "Z24S8 clears by 2D fills while the stencil is uniform (untested)")
 
+/* 3D-NOTES "Vertex buffer and indexed buffer mode" */
+#define DRI_CONF_SIS315_VBUF(def) \
+   DRI_CONF_OPT_I(sis315_vbuf, def, 0, 2, \
+                  "Indexed draws from a video memory vertex buffer: 0 off, 1 on, 2 also the vertex cache bit (untested)")
+
 #define DRI_CONF_SIS315_STRIPS(def) \
    DRI_CONF_OPT_I(sis315_strips, def, 0, 2, \
                   "Native strips / fans: 0 lists only, 1 on, 2 also flat shaded ones with the last vertex assumed (untested)")
@@ -74,6 +79,7 @@ struct sis315_screen {
    uint64_t vram_avail;
    uint32_t max_submit;		/* bytes */
    bool coarse_z;		/* chip and kernel */
+   bool vbuf;			/* kernel accepts the indexed buffer mode */
 
    driOptionCache optionCache;
 };

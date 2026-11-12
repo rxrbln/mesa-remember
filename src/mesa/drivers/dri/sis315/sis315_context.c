@@ -174,6 +174,7 @@ sis315CreateContext(gl_api api, const struct gl_config *glVisual,
                      driQueryOptionb(&smesa->optionCache, "sis315_coarsez");
    smesa->zfill = driQueryOptionb(&smesa->optionCache, "sis315_zfill");
    smesa->strips = driQueryOptioni(&smesa->optionCache, "sis315_strips");
+   sis315VbufInit(smesa);
    if (!sis315_is_330(smesa->chip)) {
       smesa->tex_swizzle = driQueryOptioni(&smesa->optionCache, "sis315_texswizzle");
       smesa->z_swizzle = glVisual->depthBits ?
@@ -242,6 +243,7 @@ fail:
    sis315_cmdbuf_fini(&smesa->cmdbuf);
    sis315DestroyTnl(smesa);
    sis315XtexDestroy(smesa);
+   sis315VbufDestroy(smesa);
    driDestroyOptionCache(&smesa->optionCache);
    align_free(smesa);
    return GL_FALSE;
@@ -276,6 +278,7 @@ sis315DestroyContext(__DRIcontext *driContextPriv)
    sis315_bo_reference(&smesa->bitmap_bo, NULL);
    free(smesa->bitmap_texels);
    free(smesa->scratch);
+   sis315VbufDestroy(smesa);
    driDestroyOptionCache(&smesa->optionCache);
    align_free(smesa);
    driContextPriv->driverPrivate = NULL;

@@ -77,6 +77,32 @@ sis315_burst_next_dwords(const struct sis315_chip *chip)
    return 1 + (sis315_is_330(chip) ? 2 : 8) + 2 + 2;
 }
 
+/*
+ * Indexed burst into the vertices at bo + offset: 0x8ae0 = stride and the
+ * count (patched at the end, *count_dw), 0x8ae8 = prim, 0x8ac0, 0x8ac8,
+ * 0x8ad0 = 1, the burst header.  Indices go in with sis315_idx_put.
+ */
+unsigned sis315_idx_begin(struct sis315_stream *s, uint32_t stride,
+                          uint32_t prim, unsigned bo, uint32_t offset,
+                          unsigned *count_dw);
+void sis315_idx_end(struct sis315_stream *s, unsigned start, unsigned count_dw,
+                    unsigned n);
+/* Index n of the open burst, the stream has room for it */
+static inline void
+sis315_idx_put(struct sis315_stream *s, unsigned n, uint32_t i)
+{
+   if (n & 1)
+      s->buf[s->used - 1] |= i << 16;
+   else
+      s->buf[s->used++] = i;
+}
+/* Packet mode after the end of list of the last indexed burst */
+void sis315_emit_packet_mode(struct sis315_stream *s, uint32_t stride);
+/* One indexed group of n indices in bursts of SIS315_IDX_MAX (host tests) */
+void sis315_emit_indexed(struct sis315_stream *s, const struct sis315_chip *chip,
+                         uint32_t stride, uint32_t prim, unsigned bo,
+                         uint32_t offset, const uint16_t *idx, unsigned n);
+
 /* NIL padding to a multiple of n dwords */
 void sis315_pad(struct sis315_stream *s, unsigned n);
 

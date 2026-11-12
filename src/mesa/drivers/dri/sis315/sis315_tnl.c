@@ -41,6 +41,7 @@
 #include "sis315_state.h"
 #include "sis315_tnl.h"
 #include "sis315_tnlpack.h"
+#include "sis315_vbuf.h"
 
 /* Vertices per burst allocation, whole points, lines and triangles */
 #define SIS315_TNL_CHUNK	240
@@ -639,6 +640,74 @@ sis315TnlEmitPrim(struct sis315_context *smesa, struct sis315_tnl *tnl,
    }
 }
 
+/*
+ * Indexed buffer mode (3D-NOTES "Vertex buffer and indexed buffer mode")
+ * when the triangle primitives save bytes: source vertices 0 .. n - 1
+ * once into the vertex buffer, true when they are there.
+ */
+static bool
+sis315TnlVbuf(struct sis315_context *smesa, struct sis315_tnl *tnl,
+              const struct sis315_tnl_src *src, const struct _mesa_prim *prim,
+              unsigned nr_prims, unsigned n)
+{
+   unsigned inl = 0, nidx = 0, i;
+   void *map;
+
+   if (!smesa->vbuf.mode)
+      return false;
+   for (i = 0; i < nr_prims; i++) {
+      if (!prim[i].count ||
+          sis315_tnl_prim_class(prim[i].mode) != SIS315_PRIM_TRIANGLES)
+         continue;
+      nidx += sis315_vbuf_tri_indices(prim[i].mode, prim[i].count);
+      inl += sis315_vbuf_inline_vertices(prim[i].mode, prim[i].count,
+                                         smesa->strips);
+   }
+   if (!nidx || !sis315_vbuf_worth(n, nidx, inl, tnl->fmt.dwords))
+      return false;
+   map = sis315VbufVertices(smesa, n, tnl->fmt.dwords);
+   if (!map)
+      return false;
+   tnl->emit(src, map, NULL, 0, n);
+   sis315VbufDone(smesa);
+   return true;
+}
+
+/* A triangle class primitive as indices into the vertex buffer */
+static void
+sis315TnlEmitPrimIdx(struct sis315_context *smesa, struct sis315_tnl *tnl,
+                     GLenum mode, const uint32_t *elts, unsigned start,
+                     unsigned count, bool begin, bool end)
+{
+   const uint32_t *list;
+   unsigned n, i, k, j, seq;
+
+   if (smesa->hw_prim != SIS315_PRIM_TRIANGLES) {
+      sis315FlushVertices(smesa);
+      smesa->hw_prim = SIS315_PRIM_TRIANGLES;
+   }
+   if (mode == GL_TRIANGLES) {
+      n = sis315_tnl_list_count(mode, count);
+      list = elts ? elts + start : NULL;
+      seq = start;
+   } else {
+      if (!grow((void **) &tnl->idx, &tnl->idx_size, SIS315_TNL_LISTS_MAX(count),
+                sizeof(uint32_t)))
+         return;
+      n = sis315_tnl_lists(tnl->idx, elts, mode, start, count, begin, end);
+      list = tnl->idx;
+      seq = 0;
+   }
+
+   for (i = 0; i < n; i += k) {
+      k = MIN2(n - i, SIS315_TNL_CHUNK);
+      if (!sis315AllocIdx(smesa, k))
+         return;
+      for (j = i; j < i + k; j++)
+         sis315PutIdx(smesa, list ? list[j] : seq + j);
+   }
+}
+
 static GLboolean
 sis315RunTnl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 {
@@ -647,16 +716,24 @@ sis315RunTnl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
    struct sis315_tnl_src src;
    unsigned i;
+   bool vbuf;
 
    (void) stage;
    if (!tnl->active || smesa->Fallback || !sis315TnlSourceVB(ctx, tnl, VB, &src))
       return GL_TRUE;
 
    smesa->tnl_emit = true;
+   vbuf = sis315TnlVbuf(smesa, tnl, &src, VB->Primitive, VB->PrimitiveCount,
+                        VB->Count);
    for (i = 0; i < VB->PrimitiveCount; i++) {
       const struct _mesa_prim *pr = &VB->Primitive[i];
 
-      if (pr->count)
+      if (!pr->count)
+         continue;
+      if (vbuf && sis315_tnl_prim_class(pr->mode) == SIS315_PRIM_TRIANGLES)
+         sis315TnlEmitPrimIdx(smesa, tnl, pr->mode, VB->Elts, pr->start,
+                              pr->count, pr->begin, pr->end);
+      else
          sis315TnlEmitPrim(smesa, tnl, &src, pr->mode, VB->Elts, pr->start,
                            pr->count, pr->begin, pr->end);
    }
@@ -839,7 +916,7 @@ sis315TnlDrawDirect(struct gl_context *ctx, const struct _mesa_prim *prim,
    const GLubyte *ibp = NULL;
    unsigned nr_bo = 0, i;
    int64_t lo, hi;
-   bool ok = false;
+   bool ok = false, vbuf;
 
    if (!tnl->active || smesa->Fallback || tnl->texgen ||
        (tnl->params.lighting &&
@@ -898,8 +975,11 @@ sis315TnlDrawDirect(struct gl_context *ctx, const struct _mesa_prim *prim,
 
    ok = true;
    smesa->tnl_emit = true;
+   vbuf = sis315TnlVbuf(smesa, tnl, &src, prim, nr_prims, hi - lo + 1);
    for (i = 0; i < nr_prims; i++) {
       const struct _mesa_prim *pr = &prim[i];
+      const bool idx = vbuf &&
+                       sis315_tnl_prim_class(pr->mode) == SIS315_PRIM_TRIANGLES;
 
       if (!pr->count)
          continue;
@@ -907,9 +987,15 @@ sis315TnlDrawDirect(struct gl_context *ctx, const struct _mesa_prim *prim,
          const uint32_t *elts = sis315TnlElts(tnl, ibp, ib->index_size_shift,
                                               pr->start, pr->count,
                                               pr->basevertex - (int) lo);
-         if (elts)
+         if (elts && idx)
+            sis315TnlEmitPrimIdx(smesa, tnl, pr->mode, elts, 0, pr->count,
+                                 pr->begin, pr->end);
+         else if (elts)
             sis315TnlEmitPrim(smesa, tnl, &src, pr->mode, elts, 0, pr->count,
                               pr->begin, pr->end);
+      } else if (idx) {
+         sis315TnlEmitPrimIdx(smesa, tnl, pr->mode, NULL, pr->start - lo,
+                              pr->count, pr->begin, pr->end);
       } else {
          sis315TnlEmitPrim(smesa, tnl, &src, pr->mode, NULL, pr->start - lo,
                            pr->count, pr->begin, pr->end);

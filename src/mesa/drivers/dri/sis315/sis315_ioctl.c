@@ -112,8 +112,22 @@ sis315FlushVertices(struct sis315_context *smesa)
    if (smesa->burst == SIS315_BURST_CLOSED)
       return;
 
-   sis315_burst_end(s, smesa->burst);
-   sis315_emit_end_list(s, smesa->chip);
+   if (smesa->vbuf.open) {
+      struct sis315_vbuf *vb = &smesa->vbuf;
+
+      /* Every triangle culled: no draw, the kernel refuses empty ones */
+      if (vb->n) {
+         sis315_idx_end(s, smesa->burst, vb->count_dw, vb->n);
+         sis315_emit_end_list(s, smesa->chip);
+      } else {
+         s->used = smesa->burst;
+      }
+      sis315_emit_packet_mode(s, vb->stride);
+      vb->open = false;
+   } else {
+      sis315_burst_end(s, smesa->burst);
+      sis315_emit_end_list(s, smesa->chip);
+   }
    sis315_emit_clear_cache(s, smesa->chip, smesa->frame.en0, smesa->frame.en1);
    smesa->burst = SIS315_BURST_CLOSED;
 
@@ -122,10 +136,10 @@ sis315FlushVertices(struct sis315_context *smesa)
       smesa->front_buffer_dirty = true;
 }
 
-/* Opens a burst for the current primitive class, state first */
+/* Group of the current primitive class: state, vertex format, cache clear */
 static bool
-sis315StartPrimitive(struct sis315_context *smesa, enum sis315_topo topo,
-                     unsigned ndw)
+sis315StartGroup(struct sis315_context *smesa, enum sis315_topo topo,
+                 unsigned ndw)
 {
    struct sis315_stream *s = &smesa->cmdbuf.s;
    struct sis315_vtxfmt fmt;
@@ -137,6 +151,7 @@ sis315StartPrimitive(struct sis315_context *smesa, enum sis315_topo topo,
 
    if (smesa->tnl_emit) {
       smesa->burst_prim = sis315TnlStartPrimitive(smesa, topo);
+      smesa->vbuf.stride = smesa->tnl->fmt.stride;
    } else {
       if (smesa->tnl)
          sis315TnlLeave(smesa);
@@ -145,12 +160,62 @@ sis315StartPrimitive(struct sis315_context *smesa, enum sis315_topo topo,
       sis315_vtxfmt_init(smesa->chip, smesa->ntex + sis315XtexSets(smesa),
                          smesa->spec, &fmt);
       sis315_emit_vtxfmt(s, smesa->chip, smesa->burst_prim | topo, &fmt);
+      smesa->vbuf.stride = fmt.stride;
    }
    smesa->tnl_burst = smesa->tnl_emit;
    smesa->burst_topo = topo;
    sis315_emit_clear_cache(s, smesa->chip, smesa->frame.en0, smesa->frame.en1);
+   return !s->oom;
+}
+
+/* Opens a burst for the current primitive class, state first */
+static bool
+sis315StartPrimitive(struct sis315_context *smesa, enum sis315_topo topo,
+                     unsigned ndw)
+{
+   struct sis315_stream *s = &smesa->cmdbuf.s;
+
+   if (!sis315StartGroup(smesa, topo, ndw))
+      return false;
    smesa->burst = sis315_burst_begin(s);
    return !s->oom;
+}
+
+/* Index burst on the vertices of smesa->vbuf, triangle lists */
+static bool
+sis315StartIndexed(struct sis315_context *smesa, unsigned ndw)
+{
+   struct sis315_vbuf *vb = &smesa->vbuf;
+   struct sis315_stream *s = &smesa->cmdbuf.s;
+   int bo;
+
+   if (!sis315StartGroup(smesa, SIS315_TOPO_LIST, ndw))
+      return false;
+   bo = sis315_cmdbuf_add_bo(&smesa->cmdbuf, vb->bo, SIS315_SUBMIT_BO_READ);
+   if (bo < 0)
+      return false;
+   smesa->burst = sis315_idx_begin(s, vb->stride,
+                                   sis315_prim_indexed(smesa->burst_prim,
+                                                       vb->mode == SIS315_VBUF_VCACHE),
+                                   bo, vb->offset, &vb->count_dw);
+   vb->open = true;
+   vb->n = 0;
+   return !s->oom;
+}
+
+bool
+sis315AllocIdxSlow(struct sis315_context *smesa, unsigned n)
+{
+   struct sis315_stream *s = &smesa->cmdbuf.s;
+   const unsigned ndw = n / 2 + 1;
+
+   if (smesa->burst != SIS315_BURST_CLOSED)
+      sis315FlushVertices(smesa);
+   if (s->used + ndw + 128 > smesa->stream_limit)
+      sis315Submit(smesa);
+   if (!sis315StartIndexed(smesa, ndw))
+      return false;
+   return sis315_stream_reserve(s, ndw);
 }
 
 /*
@@ -165,7 +230,8 @@ sis315AllocBurst(struct sis315_context *smesa, enum sis315_topo topo,
    const unsigned next = sis315_burst_next_dwords(smesa->chip);
 
    /* Hardware T&L and pre-transformed vertices never share a burst */
-   if (smesa->burst != SIS315_BURST_CLOSED && smesa->tnl_burst != smesa->tnl_emit)
+   if (smesa->burst != SIS315_BURST_CLOSED &&
+       (smesa->tnl_burst != smesa->tnl_emit || smesa->vbuf.open))
       sis315FlushVertices(smesa);
 
    if (smesa->burst != SIS315_BURST_CLOSED &&

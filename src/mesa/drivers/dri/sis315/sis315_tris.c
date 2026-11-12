@@ -40,6 +40,7 @@
 #include "sis315_state.h"
 #include "sis315_tnlpack.h"
 #include "sis315_tris.h"
+#include "sis315_vbuf.h"
 #include "sis315_xtex.h"
 
 static void sis315RasterPrimitive(struct gl_context *ctx, enum sis315_prim prim);
@@ -762,6 +763,147 @@ init_native_tab(void)
 }
 
 /**********************************************************************/
+/*  Indexed buffer mode (3D-NOTES "Vertex buffer and indexed buffer   */
+/*  mode"): the vertex buffer once in video memory, triangle indices  */
+/**********************************************************************/
+
+/* Indexed when the triangle primitives of the vertex buffer save bytes */
+static bool
+sis315_vb_decide(struct gl_context *ctx)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   const struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+   unsigned inl = 0, nidx = 0, i;
+   void *map;
+
+   if (!smesa->vbuf.mode)
+      return false;
+   for (i = 0; i < VB->PrimitiveCount; i++) {
+      const struct _mesa_prim *pr = &VB->Primitive[i];
+
+      if (pr->mode < GL_TRIANGLES || !pr->count)
+         continue;
+      nidx += sis315_vbuf_tri_indices(pr->mode, pr->count);
+      inl += sis315_vbuf_inline_vertices(pr->mode, pr->count, smesa->strips);
+   }
+   if (!nidx || !sis315_vbuf_worth(VB->Count, nidx, inl, smesa->vertex_size))
+      return false;
+   map = sis315VbufVertices(smesa, VB->Count, smesa->vertex_size);
+   if (!map)
+      return false;
+   memcpy(map, smesa->verts, VB->Count * smesa->vertex_size * 4);
+   sis315VbufDone(smesa);
+   return true;
+}
+
+static bool
+sis315_vb_indexed(struct gl_context *ctx)
+{
+   struct sis315_vbuf *vb = &SIS315_CONTEXT(ctx)->vbuf;
+
+   if (vb->vb == SIS315_VBUF_UNDECIDED)
+      vb->vb = sis315_vb_decide(ctx) ? SIS315_VBUF_USE : SIS315_VBUF_INLINE;
+   return vb->vb == SIS315_VBUF_USE;
+}
+
+/* Triangles of the lists as indices, faces culled like the lists */
+static inline void
+sis315_idx_tri(struct sis315_context *smesa, const char *vertptr,
+               GLuint vertsize, GLuint a, GLuint b, GLuint c)
+{
+   if (sis315_culled(smesa, V(a), V(b), V(c)) || !sis315AllocIdx(smesa, 3))
+      return;
+   sis315PutIdx(smesa, a);
+   sis315PutIdx(smesa, b);
+   sis315PutIdx(smesa, c);
+}
+
+/* Split like t_dd_triemit.h: v0 v1 v3, v1 v2 v3 */
+static inline void
+sis315_idx_quad(struct sis315_context *smesa, const char *vertptr,
+                GLuint vertsize, GLuint a, GLuint b, GLuint c, GLuint d)
+{
+   if (sis315_quad_culled(smesa, V(a), V(b), V(c), V(d)) ||
+       !sis315AllocIdx(smesa, 6))
+      return;
+   sis315PutIdx(smesa, a);
+   sis315PutIdx(smesa, b);
+   sis315PutIdx(smesa, d);
+   sis315PutIdx(smesa, b);
+   sis315PutIdx(smesa, c);
+   sis315PutIdx(smesa, d);
+}
+
+#define RENDER_POINTS(start, count)		\
+   for ( ; start < count ; start++)		\
+      POINT(V(ELT(start)))
+#define RENDER_LINE(v0, v1)         LINE(V(v0), V(v1))
+#define RENDER_TRI(v0, v1, v2)      sis315_idx_tri(smesa, vertptr, vertsize, v0, v1, v2)
+#define RENDER_QUAD(v0, v1, v2, v3) \
+   sis315_idx_quad(smesa, vertptr, vertsize, v0, v1, v2, v3)
+#define INIT(x) sis315RenderPrimitive(ctx, x)
+#define LOCAL_VARS						\
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);		\
+   const GLuint vertsize = smesa->vertex_size;			\
+   const char *vertptr = (char *) smesa->verts;			\
+   const GLuint * const elt = TNL_CONTEXT(ctx)->vb.Elts;	\
+   (void) elt;
+#define RESET_STIPPLE
+#define RESET_OCCLUSION
+#define PRESERVE_VB_DEFS
+#define ELT(x) (x)
+#define TAG(x) sis315_##x##_iverts
+#include "tnl/t_vb_rendertmp.h"
+#undef ELT
+#undef TAG
+#define TAG(x) sis315_##x##_ielts
+#define ELT(x) elt[x]
+#include "tnl/t_vb_rendertmp.h"
+
+/* The render tabs before the indexed mode, the choice per vertex buffer */
+static tnl_render_func sis315_inline_tab_verts[GL_POLYGON + 2];
+static tnl_render_func sis315_inline_tab_elts[GL_POLYGON + 2];
+
+#define VBUF(name, mode, kind)						\
+static void								\
+sis315_vbuf_##name##_##kind(struct gl_context *ctx, GLuint start,	\
+                            GLuint count, GLuint flags)		\
+{									\
+   if (sis315_vb_indexed(ctx))						\
+      sis315_render_tab_i##kind[mode](ctx, start, count, flags);	\
+   else									\
+      sis315_inline_tab_##kind[mode](ctx, start, count, flags);	\
+}
+#define VBUF_BOTH(name, mode) VBUF(name, mode, verts) VBUF(name, mode, elts)
+
+VBUF_BOTH(triangles, GL_TRIANGLES)
+VBUF_BOTH(tri_strip, GL_TRIANGLE_STRIP)
+VBUF_BOTH(tri_fan, GL_TRIANGLE_FAN)
+VBUF_BOTH(quads, GL_QUADS)
+VBUF_BOTH(quad_strip, GL_QUAD_STRIP)
+VBUF_BOTH(poly, GL_POLYGON)
+
+#define VBUF_TAB(name, mode) do {					\
+   sis315_render_tab_verts[mode] = sis315_vbuf_##name##_verts;		\
+   sis315_render_tab_elts[mode] = sis315_vbuf_##name##_elts;		\
+} while (0)
+
+static void
+init_vbuf_tab(void)
+{
+   memcpy(sis315_inline_tab_verts, sis315_render_tab_verts,
+          sizeof(sis315_inline_tab_verts));
+   memcpy(sis315_inline_tab_elts, sis315_render_tab_elts,
+          sizeof(sis315_inline_tab_elts));
+   VBUF_TAB(triangles, GL_TRIANGLES);
+   VBUF_TAB(tri_strip, GL_TRIANGLE_STRIP);
+   VBUF_TAB(tri_fan, GL_TRIANGLE_FAN);
+   VBUF_TAB(quads, GL_QUADS);
+   VBUF_TAB(quad_strip, GL_QUAD_STRIP);
+   VBUF_TAB(poly, GL_POLYGON);
+}
+
+/**********************************************************************/
 /*                    Choose render functions                         */
 /**********************************************************************/
 
@@ -1081,6 +1223,7 @@ sis315RenderStart(struct gl_context *ctx)
 {
    TNLcontext *tnl = TNL_CONTEXT(ctx);
 
+   SIS315_CONTEXT(ctx)->vbuf.vb = SIS315_VBUF_UNDECIDED;
    if (!sis315SetVertexFormat(ctx)) {
       sis315Fallback(ctx, SIS315_FALLBACK_PTEX, GL_TRUE);
       tnl->Driver.Render.Start(ctx);
@@ -1236,6 +1379,7 @@ sis315InitTriFuncs(struct gl_context *ctx)
    if (firsttime) {
       init_rast_tab();
       init_native_tab();
+      init_vbuf_tab();
       firsttime = 0;
    }
 
