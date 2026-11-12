@@ -14,6 +14,7 @@
 
 #include "sis315_context.h"
 #include "sis315_ioctl.h"
+#include "sis315_pixel.h"
 #include "sis315_span.h"
 #include "sis315_state.h"
 #include "sis315_tex.h"
@@ -110,6 +111,7 @@ sis315CreateContext(gl_api api, const struct gl_config *glVisual,
    functions.GetString = sis315GetString;
    sis315InitTextureFuncs(&functions);
    sis315InitIoctlFuncs(&functions);
+   sis315InitPixelFuncs(&functions);
    sis315InitRenderbufferFuncs(&functions);
 
    shareCtx = sharedContextPrivate ?
@@ -251,6 +253,8 @@ sis315DestroyContext(__DRIcontext *driContextPriv)
    _mesa_free_context_data(ctx, true);
 
    sis315_cmdbuf_fini(&smesa->cmdbuf);
+   sis315_bo_reference(&smesa->bitmap_bo, NULL);
+   free(smesa->bitmap_texels);
    free(smesa->scratch);
    driDestroyOptionCache(&smesa->optionCache);
    align_free(smesa);

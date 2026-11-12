@@ -30,6 +30,8 @@
 
 #include "sis315_context.h"
 #include "sis315_ioctl.h"
+#include "sis315_pixel.h"
+#include "sis315_span.h"
 #include "sis315_state.h"
 #include "sis315_tris.h"
 
@@ -515,8 +517,16 @@ sis315CopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
                  GLsizei width, GLsizei height,
                  GLint dstx, GLint dsty, GLenum type)
 {
-   if (!sis315TryCopyPixels(ctx, srcx, srcy, width, height, dstx, dsty, type))
-      _swrast_CopyPixels(ctx, srcx, srcy, width, height, dstx, dsty, type);
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+
+   if (sis315TryCopyPixels(ctx, srcx, srcy, width, height, dstx, dsty, type))
+      return;
+
+   /* Source and destination rectangles bound the software copy */
+   sis315SpanAddBounds(smesa, srcx, srcy, width, height, type != GL_COLOR);
+   sis315PixelBounds(smesa, dstx, dsty, width, height, type != GL_COLOR);
+   _swrast_CopyPixels(ctx, srcx, srcy, width, height, dstx, dsty, type);
+   sis315SpanClearBounds(smesa);
 }
 
 void

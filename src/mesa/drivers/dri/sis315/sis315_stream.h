@@ -140,4 +140,28 @@ void sis315_emit_clear3d(struct sis315_stream *s, const struct sis315_chip *chip
                          const struct sis315_frame *f,
                          const struct sis315_clear3d *c);
 
+/*
+ * glBitmap quad (SiSBitmap, SiSSetBitmapTex / SiSUnSetBitmapTex): A1R5G5B5
+ * mask texture in stage 0, top-down window rectangle, colour per vertex;
+ * spec adds the specular dword (fog factor in alpha) to the vertex.
+ */
+struct sis315_bitmap {
+   unsigned bo;
+   uint32_t offset;
+   unsigned texw, texh;	/* powers of two, texw >= 8 */
+   float x0, x1;	/* left, right */
+   float ybot, ytop;	/* ybot > ytop */
+   float s1, t1;	/* texture extent of the quad */
+   float z;
+   uint32_t color;
+   bool spec;
+   uint32_t specular;
+};
+
+#define SIS315_BITMAP_TEXFMT		0x62u	/* A1R5G5B5, 0 or 0xffff */
+
+void sis315_emit_bitmap(struct sis315_stream *s, const struct sis315_chip *chip,
+                        const struct sis315_frame *f,
+                        const struct sis315_bitmap *b);
+
 #endif

@@ -15,6 +15,8 @@ files_sis315 = files(
   'sis315_hw.h',
   'sis315_ioctl.c',
   'sis315_ioctl.h',
+  'sis315_pixel.c',
+  'sis315_pixel.h',
   'sis315_screen.c',
   'sis315_screen.h',
   'sis315_span.c',

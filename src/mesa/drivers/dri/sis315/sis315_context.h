@@ -78,10 +78,15 @@ struct sis315_renderbuffer {
    unsigned pitch;		/* bytes */
    __DRIdrawable *dPriv;
 
-   /* Converted copy of a mapping: byte order, Z24 float depth */
-   GLubyte *map_buffer;
+   /*
+    * Converted copy for CPU access (byte order, Z24 float depth) in the
+    * buffer layout; orig keeps the converted values to write back changes only
+    */
+   GLubyte *shadow, *orig;
+   size_t shadow_size;
+   unsigned map_count;
    GLbitfield map_mode;
-   unsigned map_row, map_rows;
+   int valid_x0, valid_y0, valid_x1, valid_y1;	/* converted, top-down */
    bool z24f;
 };
 
@@ -162,6 +167,28 @@ struct sis315_context {
    struct sis315_renderbuffer *draw_rb;
    struct sis315_renderbuffer *depth_rb;
    bool front_buffer_dirty;
+
+   /* glBitmap mask textures, the engine holds the bitmap stage 0 state */
+   struct sis315_bo *bitmap_bo;
+   uint32_t bitmap_offset;
+   bool bitmap_regs;
+   uint16_t *bitmap_texels;
+   size_t bitmap_texels_size;
+   unsigned frame_emits;	/* frame state blocks emitted */
+
+   /*
+    * Pixels a software operation touches (GL coordinates, exclusive) and
+    * whether it uses the depth / stencil buffer regardless of the tests
+    */
+   struct {
+      bool set, zs;
+      int x0, y0, x1, y1;
+      GLbitfield mapped;	/* attachments mapped by SpanRenderStart */
+      bool swrast;		/* user framebuffer, swrast's own mapping */
+      bool auto_bounds;
+   } sw;
+   void (*sw_render_start)(struct gl_context *ctx);	/* swrast_setup's */
+   void (*sw_render_finish)(struct gl_context *ctx);
 
    struct sis315_cmdbuf cmdbuf;
    unsigned stream_limit;	/* dwords of one submission */

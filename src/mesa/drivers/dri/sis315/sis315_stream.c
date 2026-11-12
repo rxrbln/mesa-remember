@@ -224,6 +224,16 @@ sis315_emit_clear_cache(struct sis315_stream *s, const struct sis315_chip *chip,
    sis315_reg(s, SIS315_REG_ENABLE0, en0);
 }
 
+static uint32_t
+sis315_dstset(const struct sis315_frame *f)
+{
+   const struct sis315_surface *c = &f->color;
+
+   return (f->rop << 24) |
+          ((c->cpp == 2 ? SIS315_DST_RGB565 : SIS315_DST_ARGB8888) << 16) |
+          ((c->pitch >> 2) & 0xfff);
+}
+
 static void
 sis315_emit_target(struct sis315_stream *s, const struct sis315_frame *f,
                    uint32_t zset)
@@ -238,9 +248,7 @@ sis315_emit_target(struct sis315_stream *s, const struct sis315_frame *f,
    sis315_reg(s, SIS315_REG_ZMASK, f->zmask);
    if (f->alpha_test)
       sis315_reg(s, SIS315_REG_ALPHA, f->alpha);
-   sis315_reg(s, SIS315_REG_DSTSET, (f->rop << 24) |
-              ((c->cpp == 2 ? SIS315_DST_RGB565 : SIS315_DST_ARGB8888) << 16) |
-              ((c->pitch >> 2) & 0xfff));
+   sis315_reg(s, SIS315_REG_DSTSET, sis315_dstset(f));
    sis315_reg(s, SIS315_REG_DSTMASK, f->cmask);
    sis315_reloc(s, SIS315_REG_DSTADDR, c->bo, c->offset, 0);
 }
@@ -471,4 +479,92 @@ sis315_emit_clear3d(struct sis315_stream *s, const struct sis315_chip *chip,
    sis315_burst_end(s, start);
    sis315_emit_end_list(s, chip);
    sis315_emit_clear_cache(s, chip, f->en0, f->en1);
+}
+
+static uint32_t *
+sis315_bitmap_vertex(uint32_t *v, const struct sis315_bitmap *b, float x,
+                     float y, float s, float t)
+{
+   *v++ = sis315_fui(x);
+   *v++ = sis315_fui(y);
+   *v++ = sis315_fui(b->z);
+   *v++ = sis315_fui(1.0f);
+   *v++ = b->color;
+   if (b->spec)
+      *v++ = b->specular;
+   *v++ = sis315_fui(s);
+   *v++ = sis315_fui(t);
+   return v;
+}
+
+/*
+ * SetBitmapTex, two triangles (bottom left, top left, top right / bottom
+ * left, top right, bottom right), end of list, cache clear, UnSetBitmapTex
+ * 8b00 / 8b04 / 8a84; the texture stage comes back with the next state.
+ */
+void
+sis315_emit_bitmap(struct sis315_stream *s, const struct sis315_chip *chip,
+                   const struct sis315_frame *f, const struct sis315_bitmap *b)
+{
+   const bool is330 = sis315_is_330(chip);
+   const uint32_t r8a84 = is330 ? 0x84060000 : 0x04000000;
+   const uint32_t stage = SIS315_REG_TEX_STAGE(0);
+   struct sis315_vtxfmt fmt;
+   unsigned start;
+   uint32_t *v;
+
+   /* The ICD ORs bit 12 into [14:12], 0x3000 with two stages (TRACED) */
+   sis315_reg(s, SIS315_REG_ENABLE0,
+              (f->en0 & ~(SIS315_EN0_TEX_A | SIS315_EN0_CULL |
+                          SIS315_EN0_STAGES(7))) |
+              SIS315_EN0_TEX_B | SIS315_EN0_STAGES(1));
+   sis315_reg(s, SIS315_REG_ENABLE1, f->en1 | 0x10000000);
+   sis315_reg(s, SIS315_REG_DSTSET, sis315_dstset(f));
+   sis315_reloc(s, SIS315_REG_DSTADDR, f->color.bo, f->color.offset, 0);
+   sis315_reg(s, SIS315_REG_8A84, (r8a84 & 0xe7ffffff) | (is330 ? 0x60000 : 0));
+   sis315_reg(s, stage + SIS315_TEX_CTL, (SIS315_BITMAP_TEXFMT << 24) |
+              SIS315_WRAP_S_REPEAT | SIS315_WRAP_T_REPEAT | (is330 ? 1 : 4));
+   sis315_reg(s, stage + SIS315_TEX_FILTER, 0);
+   sis315_reg(s, stage + SIS315_TEX_SIZE, (b->texw << 12) | b->texh |
+              (is330 ? 0x01000000 : 0));
+
+   /* T1 layout as traced; T1 + specular is the textured fog triangle's */
+   sis315_vtxfmt_init(chip, 1, b->spec, &fmt);
+   if (!b->spec) {
+      fmt.mask = 0x7f;
+      fmt.slot[0] = 0x09863210;
+      fmt.stride = 7u << 20;
+      fmt.dwords = 7;
+   }
+   sis315_reg(s, SIS315_REG_VTX_MASK, fmt.mask);
+   sis315_reg(s, SIS315_REG_VTX_SLOT0, fmt.slot[0]);
+   if (b->spec)
+      sis315_reg(s, SIS315_REG_VTX_SLOT1, fmt.slot[1]);
+   sis315_reg(s, SIS315_REG_PRIM, sis315_clear_prim_word(chip));
+   sis315_reg(s, SIS315_REG_VTX_8ADC, 0);
+   sis315_reg(s, SIS315_REG_VTX_STRIDE, fmt.stride);
+   sis315_reg(s, stage + SIS315_TEX_BORDER, 0);
+   sis315_reloc(s, stage + SIS315_TEX_LEVEL(0), b->bo, b->offset, 0);
+   sis315_reg(s, stage + SIS315_TEX_PITCH(0),
+              sis315_tex_pitch_field(b->texw * 2) << 16);
+   sis315_reg(s, stage + 0x0c, 0x80808080);
+   sis315_reg(s, stage + 0x10, 0);
+
+   start = sis315_burst_begin(s);
+   v = sis315_burst_alloc(s, 6 * fmt.dwords);
+   if (v) {
+      v = sis315_bitmap_vertex(v, b, b->x0, b->ybot, 0.0f, 0.0f);
+      v = sis315_bitmap_vertex(v, b, b->x0, b->ytop, 0.0f, b->t1);
+      v = sis315_bitmap_vertex(v, b, b->x1, b->ytop, b->s1, b->t1);
+      v = sis315_bitmap_vertex(v, b, b->x0, b->ybot, 0.0f, 0.0f);
+      v = sis315_bitmap_vertex(v, b, b->x1, b->ytop, b->s1, b->t1);
+      sis315_bitmap_vertex(v, b, b->x1, b->ybot, b->s1, 0.0f);
+   }
+   sis315_burst_end(s, start);
+   sis315_emit_end_list(s, chip);
+   sis315_emit_clear_cache(s, chip, f->en0, f->en1);
+
+   sis315_reg(s, SIS315_REG_ENABLE0, f->en0);
+   sis315_reg(s, SIS315_REG_ENABLE1, f->en1);
+   sis315_reg(s, SIS315_REG_8A84, r8a84);
 }

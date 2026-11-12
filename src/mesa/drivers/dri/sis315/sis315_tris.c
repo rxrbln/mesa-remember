@@ -21,6 +21,8 @@
 #include "main/colormac.h"
 #include "main/macros.h"
 #include "main/state.h"
+#include "main/viewport.h"
+#include "main/fbobject.h"
 #include "util/u_endian.h"
 
 #include "swrast/swrast.h"
@@ -32,6 +34,7 @@
 
 #include "sis315_context.h"
 #include "sis315_ioctl.h"
+#include "sis315_span.h"
 #include "sis315_state.h"
 #include "sis315_tris.h"
 
@@ -420,10 +423,34 @@ init_rast_tab(void)
  *                    Rasterization fallback helpers                   *
  ***********************************************************************/
 
+/* Software primitive bounds from its top-down window vertices */
+static void
+sis315_sw_bounds(struct sis315_context *smesa, const sis315Vertex **v,
+                 unsigned n)
+{
+   const float h = smesa->glCtx.DrawBuffer->Height;
+   const float m = MAX2(smesa->line_width, smesa->point_size) * 0.5f + 2.0f;
+   float x0 = v[0]->v.x, x1 = x0, y0 = v[0]->v.y, y1 = y0;
+   unsigned i;
+   int gx0, gy0;
+
+   for (i = 1; i < n; i++) {
+      x0 = MIN2(x0, v[i]->v.x);
+      x1 = MAX2(x1, v[i]->v.x);
+      y0 = MIN2(y0, v[i]->v.y);
+      y1 = MAX2(y1, v[i]->v.y);
+   }
+   gx0 = (int) floorf(x0 - m);
+   gy0 = (int) floorf(h - y1 - m);
+   sis315SpanAddBounds(smesa, gx0, gy0, (int) ceilf(x1 + m) - gx0,
+                       (int) ceilf(h - y0 + m) - gy0, false);
+}
+
 static void
 sis315_fallback_tri(struct sis315_context *smesa, sis315Vertex *v0,
                     sis315Vertex *v1, sis315Vertex *v2)
 {
+   const sis315Vertex *bv[3] = { v0, v1, v2 };
    struct gl_context *ctx = &smesa->glCtx;
    SWvertex v[3];
 
@@ -431,24 +458,29 @@ sis315_fallback_tri(struct sis315_context *smesa, sis315Vertex *v0,
    _swsetup_Translate(ctx, v0, &v[0]);
    _swsetup_Translate(ctx, v1, &v[1]);
    _swsetup_Translate(ctx, v2, &v[2]);
+   sis315_sw_bounds(smesa, bv, 3);
    _swrast_render_start(ctx);
    _swrast_Triangle(ctx, &v[0], &v[1], &v[2]);
    _swrast_render_finish(ctx);
+   sis315SpanClearBounds(smesa);
 }
 
 static void
 sis315_fallback_line(struct sis315_context *smesa, sis315Vertex *v0,
                      sis315Vertex *v1)
 {
+   const sis315Vertex *bv[2] = { v0, v1 };
    struct gl_context *ctx = &smesa->glCtx;
    SWvertex v[2];
 
    sis315FlushVertices(smesa);
    _swsetup_Translate(ctx, v0, &v[0]);
    _swsetup_Translate(ctx, v1, &v[1]);
+   sis315_sw_bounds(smesa, bv, 2);
    _swrast_render_start(ctx);
    _swrast_Line(ctx, &v[0], &v[1]);
    _swrast_render_finish(ctx);
+   sis315SpanClearBounds(smesa);
 }
 
 /**********************************************************************/
@@ -724,6 +756,59 @@ getFallbackString(GLuint bit)
    return fallbackStrings[i];
 }
 
+/*
+ * Full software rasterization: the vertices of the pipeline run (the
+ * viewport when clipped) bound the pixels swrast converts.
+ */
+static void
+sis315SwRenderStart(struct gl_context *ctx)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+   const float m = MAX2(smesa->line_width, smesa->point_size) * 0.5f + 2.0f;
+   float scale[3], translate[3], x0, y0, x1, y1;
+   GLuint i;
+   int gx0, gy0;
+
+   if (_mesa_is_winsys_fbo(ctx->DrawBuffer) && VB->Count) {
+      _mesa_get_viewport_xform(ctx, 0, scale, translate);
+      x0 = translate[0] - fabsf(scale[0]);
+      x1 = translate[0] + fabsf(scale[0]);
+      y0 = translate[1] - fabsf(scale[1]);
+      y1 = translate[1] + fabsf(scale[1]);
+      if (!VB->ClipOrMask && VB->NdcPtr && VB->NdcPtr->size >= 2) {
+         const GLubyte *p = (const GLubyte *) VB->NdcPtr->data;
+
+         x0 = y0 = INFINITY;
+         x1 = y1 = -INFINITY;
+         for (i = 0; i < VB->Count; i++, p += VB->NdcPtr->stride) {
+            const GLfloat *ndc = (const GLfloat *) p;
+            const float x = ndc[0] * scale[0] + translate[0];
+            const float y = ndc[1] * scale[1] + translate[1];
+
+            x0 = MIN2(x0, x);
+            x1 = MAX2(x1, x);
+            y0 = MIN2(y0, y);
+            y1 = MAX2(y1, y);
+         }
+      }
+      gx0 = (int) floorf(x0 - m);
+      gy0 = (int) floorf(y0 - m);
+      sis315SpanAddBounds(smesa, gx0, gy0, (int) ceilf(x1 + m) - gx0,
+                          (int) ceilf(y1 + m) - gy0, false);
+   }
+   smesa->sw_render_start(ctx);
+}
+
+static void
+sis315SwRenderFinish(struct gl_context *ctx)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+
+   smesa->sw_render_finish(ctx);
+   sis315SpanClearBounds(smesa);
+}
+
 void
 sis315Fallback(struct gl_context *ctx, GLuint bit, GLboolean mode)
 {
@@ -736,6 +821,10 @@ sis315Fallback(struct gl_context *ctx, GLuint bit, GLboolean mode)
       if (oldfallback == 0) {
          sis315FlushVertices(smesa);
          _swsetup_Wakeup(ctx);
+         smesa->sw_render_start = tnl->Driver.Render.Start;
+         smesa->sw_render_finish = tnl->Driver.Render.Finish;
+         tnl->Driver.Render.Start = sis315SwRenderStart;
+         tnl->Driver.Render.Finish = sis315SwRenderFinish;
          smesa->RenderIndex = ~0;
          if (SIS315_DEBUG & DEBUG_FALLBACKS)
             fprintf(stderr, "sis315: begin fallback 0x%x %s\n", bit,

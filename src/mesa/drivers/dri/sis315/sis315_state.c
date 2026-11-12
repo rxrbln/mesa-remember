@@ -392,6 +392,12 @@ sis315EmitState(struct sis315_context *smesa, unsigned ndw)
    if (smesa->clip_empty)
       return false;
 
+   /* A bitmap left its stage 0 and enables in the engine */
+   if (smesa->bitmap_regs) {
+      smesa->dirty |= SIS315_UPLOAD_ALL;
+      smesa->bitmap_regs = false;
+   }
+
    bos[nr_bos++] = smesa->draw_rb->bo;
    if (smesa->depth_rb)
       bos[nr_bos++] = smesa->depth_rb->bo;
@@ -407,6 +413,7 @@ sis315EmitState(struct sis315_context *smesa, unsigned ndw)
       if (!sis315SetupTargets(smesa, &smesa->frame))
          return false;
       sis315_emit_frame(&smesa->cmdbuf.s, smesa->chip, &smesa->frame);
+      smesa->frame_emits++;
    }
    if ((smesa->dirty & SIS315_UPLOAD_TEX) && smesa->nstages &&
        !sis315EmitTextures(smesa))
