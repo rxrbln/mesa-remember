@@ -69,7 +69,26 @@ sis315_blend_dst(GLenum f)
    }
 }
 
-/* REVERSE_SUBTRACT only on the 330 (code 5, STATIC) */
+static inline bool
+sis315_blend_constant(GLenum f)
+{
+   return f == GL_CONSTANT_COLOR || f == GL_ONE_MINUS_CONSTANT_COLOR ||
+          f == GL_CONSTANT_ALPHA || f == GL_ONE_MINUS_CONSTANT_ALPHA;
+}
+
+/* 0x8b60 as the ICD packs glBlendColorEXT (___glim_BlendColorEXT):
+ * R << 24 | G << 16 | B << 8 | A; whether the engine reads it is OPEN
+ */
+static inline uint32_t
+sis315_blend_color_word(const uint8_t rgba[4])
+{
+   return (uint32_t) rgba[0] << 24 | (uint32_t) rgba[1] << 16 |
+          (uint32_t) rgba[2] << 8 | rgba[3];
+}
+
+/* REVERSE_SUBTRACT only on the 330 (code 5, STATIC: ICD SiSPickBlendProcs,
+ * the D3D HAL turns it into ADD on the 315PRO without the BLENDOP cap)
+ */
 static inline uint32_t
 sis315_blend_eq(const struct sis315_chip *chip, GLenum eq)
 {

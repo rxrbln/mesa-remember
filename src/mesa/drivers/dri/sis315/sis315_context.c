@@ -52,6 +52,7 @@ static const struct debug_control debug_control[] = {
    { "ioctl", DEBUG_IOCTL },
    { "dri",   DEBUG_DRI },
    { "dump",  DEBUG_DUMP },
+   { "blendcolor", DEBUG_BLEND_COLOR },
    { NULL,    0 }
 };
 

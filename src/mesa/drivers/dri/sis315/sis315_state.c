@@ -222,8 +222,13 @@ sis315UpdateHWState(struct gl_context *ctx)
       const uint32_t src = sis315_blend_src(ctx->Color.Blend[0].SrcRGB);
       const uint32_t dst = sis315_blend_dst(ctx->Color.Blend[0].DstRGB);
       const uint32_t eq = sis315_blend_eq(chip, ctx->Color.Blend[0].EquationRGB);
+      /* No blend constant register is proven (3D-NOTES "Blend constant") */
+      const bool constant = sis315_blend_constant(ctx->Color.Blend[0].SrcRGB) ||
+                            sis315_blend_constant(ctx->Color.Blend[0].DstRGB);
+      GLubyte bc[4];
 
       if (src == ~0u || dst == ~0u || eq == ~0u ||
+          (constant && !(SIS315_DEBUG & DEBUG_BLEND_COLOR)) ||
           ctx->Color.Blend[0].SrcRGB != ctx->Color.Blend[0].SrcA ||
           ctx->Color.Blend[0].DstRGB != ctx->Color.Blend[0].DstA ||
           ctx->Color.Blend[0].EquationRGB != ctx->Color.Blend[0].EquationA) {
@@ -231,6 +236,13 @@ sis315UpdateHWState(struct gl_context *ctx)
       } else {
          f->blend = sis315_blend_word(eq, src, dst);
          f->blend_color = 0;
+         if (constant) {
+            UNCLAMPED_FLOAT_TO_UBYTE(bc[0], ctx->Color.BlendColor[0]);
+            UNCLAMPED_FLOAT_TO_UBYTE(bc[1], ctx->Color.BlendColor[1]);
+            UNCLAMPED_FLOAT_TO_UBYTE(bc[2], ctx->Color.BlendColor[2]);
+            UNCLAMPED_FLOAT_TO_UBYTE(bc[3], ctx->Color.BlendColor[3]);
+            f->blend_color = sis315_blend_color_word(bc);
+         }
          f->blend_en = true;
          en0 |= SIS315_EN0_BLEND;
       }

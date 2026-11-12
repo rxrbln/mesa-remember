@@ -274,6 +274,7 @@ extern int SIS315_DEBUG;
 #define DEBUG_IOCTL		0x02
 #define DEBUG_DRI		0x04
 #define DEBUG_DUMP		0x08
+#define DEBUG_BLEND_COLOR	0x10	/* board probe: CONSTANT_* factors with 0x8b60 */
 
 #define SIS315_PACK8888(a, r, g, b) \
    (((uint32_t) (a) << 24) | ((r) << 16) | ((g) << 8) | (b))
