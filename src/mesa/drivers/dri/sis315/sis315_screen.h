@@ -34,7 +34,7 @@
 
 /* 3D-NOTES "Coarse Z", ICD mode 1; Z24S8 fills: stencil << 24 | E7 M17 */
 #define DRI_CONF_SIS315_COARSEZ(def) \
-   DRI_CONF_OPT_B(sis315_coarsez, def, "Coarse Z (hierarchical Z) on the 315 class (untested)")
+   DRI_CONF_OPT_B(sis315_coarsez, def, "Coarse Z (hierarchical Z) on the 315 class: no gain measured, Quake 3 slower")
 #define DRI_CONF_SIS315_ZFILL(def) \
    DRI_CONF_OPT_B(sis315_zfill, def, "Z24S8 clears by 2D fills while the stencil is uniform (untested)")
 
