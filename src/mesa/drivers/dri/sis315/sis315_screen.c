@@ -25,6 +25,7 @@
 #include "sis315_span.h"
 #include "sis315_state.h"
 #include "sis315_tnl.h"
+#include "sis315_coarsez.h"
 
 #include "utils.h"
 
@@ -37,6 +38,8 @@ static const driOptionDescription sis315_driconf[] = {
    DRI_CONF_SECTION_PERFORMANCE
       DRI_CONF_SIS315_DXT(true)
       DRI_CONF_SIS315_TNL(1)
+      DRI_CONF_SIS315_COARSEZ(true)
+      DRI_CONF_SIS315_ZFILL(true)
       DRI_CONF_SIS315_STRIPS(1)
    DRI_CONF_SECTION_END
    DRI_CONF_SECTION_DEBUG
@@ -249,6 +252,8 @@ sis315InitScreen(__DRIscreen *sPriv)
    if (sis315GetParam(sPriv->fd, SIS315_PARAM_VRAM_AVAIL, &screen->vram_avail) ||
        !screen->vram_avail)
       screen->vram_avail = screen->vram_size;
+   if (sis315GetParam(sPriv->fd, SIS315_PARAM_COARSE_Z, &value) == 0)
+      screen->coarse_z = value && sis315_has_coarse_z(screen->chip);
 
    if (!sis315_bo_manager_init(&screen->bom, sPriv->fd))
       goto fail;
@@ -418,6 +423,8 @@ sis315_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
    }
 
    if (drb && drawable->w > 0 && drawable->h > 0) {
+      bool new_depth = false;
+
       const unsigned width = drawable->w + sis315_z_extra_width(sscreen->chip);
       const unsigned pitch = ALIGN(width * drb->cpp, 16);
       const uint64_t size = (uint64_t) pitch * drawable->h;
@@ -429,7 +436,11 @@ sis315_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
          sis315_bo_reference(&drb->bo, bo);
          sis315_bo_unref(bo);
          drb->pitch = pitch;
+         drb->stencil_uniform = true;
+         drb->stencil_value = 0;
+         new_depth = true;
       }
+      sis315CoarseZUpdate(smesa, drb, drawable->w, drawable->h, new_depth);
    }
 
    smesa->dirty |= SIS315_UPLOAD_ALL;

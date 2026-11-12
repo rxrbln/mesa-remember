@@ -168,6 +168,9 @@ sis315CreateContext(gl_api api, const struct gl_config *glVisual,
                              DRI_CONF_TEXTURE_DEPTH_32 :
                              DRI_CONF_TEXTURE_DEPTH_16;
    smesa->dxt = driQueryOptionb(&smesa->optionCache, "sis315_dxt");
+   smesa->coarse_z = smesa->screen->coarse_z && glVisual->depthBits &&
+                     driQueryOptionb(&smesa->optionCache, "sis315_coarsez");
+   smesa->zfill = driQueryOptionb(&smesa->optionCache, "sis315_zfill");
    smesa->strips = driQueryOptioni(&smesa->optionCache, "sis315_strips");
 
    _swrast_CreateContext(ctx);

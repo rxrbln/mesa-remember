@@ -32,6 +32,12 @@
 #define DRI_CONF_SIS315_DXT(def) \
    DRI_CONF_OPT_B(sis315_dxt, def, "S3TC textures in hardware (untested)")
 
+/* 3D-NOTES "Coarse Z", ICD mode 1; Z24S8 fills: stencil << 24 | E7 M17 */
+#define DRI_CONF_SIS315_COARSEZ(def) \
+   DRI_CONF_OPT_B(sis315_coarsez, def, "Coarse Z (hierarchical Z) on the 315 class (untested)")
+#define DRI_CONF_SIS315_ZFILL(def) \
+   DRI_CONF_OPT_B(sis315_zfill, def, "Z24S8 clears by 2D fills while the stencil is uniform (untested)")
+
 #define DRI_CONF_SIS315_STRIPS(def) \
    DRI_CONF_OPT_I(sis315_strips, def, 0, 2, \
                   "Native strips / fans: 0 lists only, 1 on, 2 also flat shaded ones with the last vertex assumed (untested)")
@@ -48,6 +54,7 @@ struct sis315_screen {
    uint64_t vram_size;
    uint64_t vram_avail;
    uint32_t max_submit;		/* bytes */
+   bool coarse_z;		/* chip and kernel */
 
    driOptionCache optionCache;
 };

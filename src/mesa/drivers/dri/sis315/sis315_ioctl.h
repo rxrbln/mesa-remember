@@ -26,6 +26,10 @@ uint32_t *sis315AllocNative(struct sis315_context *smesa, enum sis315_topo topo,
                             unsigned ndw);
 void sis315WaitRenderbuffer(struct sis315_context *smesa,
                             struct sis315_renderbuffer *rb, GLbitfield mode);
+bool sis315Fill(struct sis315_context *smesa, struct sis315_renderbuffer *rb,
+                unsigned x, unsigned y, unsigned w, unsigned h, uint32_t value);
+bool sis315Clear3D(struct sis315_context *smesa, bool color, uint32_t zmask,
+                   unsigned x, unsigned y, unsigned w, unsigned h);
 void sis315InitIoctlFuncs(struct dd_function_table *functions);
 
 /* Vertex dwords in the open list burst of the current primitive class */

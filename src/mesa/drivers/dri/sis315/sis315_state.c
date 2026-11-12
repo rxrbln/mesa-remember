@@ -251,6 +251,7 @@ sis315UpdateHWState(struct gl_context *ctx)
       en0 |= SIS315_EN0_Z_WRITE;
 
    /* Depth writes keep the interleaved stencil like the ICD's Z clear */
+   f->cz_zwrite = zwrite;
    f->zmask = 0xffffffff;
    f->stencil_en = stencil;
    if (stencil) {
@@ -349,6 +350,19 @@ sis315SetupTargets(struct sis315_context *smesa, struct sis315_frame *f)
       f->depth.height = rb->base.Base.Height;
       f->depth.cpp = drb->cpp;
    }
+
+   f->cz = drb && smesa->coarse_z && drb->cz_bo &&
+           drb->cz_state == SIS315_CZ_VALID;
+   if (f->cz) {
+      bo = sis315_cmdbuf_add_bo(cb, drb->cz_bo, SIS315_SUBMIT_BO_READ |
+                                SIS315_SUBMIT_BO_WRITE);
+      if (bo < 0)
+         return false;
+      f->cz_bo = bo;
+      f->cz_pitch = drb->cz_pitch;
+      f->cz_grid = drb->cz_clear << 16 | drb->cz_grid;
+      f->cz_zword = drb->cz_zword;
+   }
    return true;
 }
 
@@ -387,7 +401,7 @@ sis315EmitTextures(struct sis315_context *smesa)
 bool
 sis315EmitState(struct sis315_context *smesa, unsigned ndw)
 {
-   struct sis315_bo *bos[2 + SIS315_MAX_TEXTURES];
+   struct sis315_bo *bos[3 + SIS315_MAX_TEXTURES];
    unsigned nr_bos = 0, i;
 
    if (smesa->clip_empty)
@@ -402,6 +416,8 @@ sis315EmitState(struct sis315_context *smesa, unsigned ndw)
    bos[nr_bos++] = smesa->draw_rb->bo;
    if (smesa->depth_rb)
       bos[nr_bos++] = smesa->depth_rb->bo;
+   if (smesa->depth_rb && smesa->depth_rb->cz_bo)
+      bos[nr_bos++] = smesa->depth_rb->cz_bo;
    for (i = 0; i < smesa->nstages; i++)
       bos[nr_bos++] = smesa->tex[i]->bo;
 
@@ -415,6 +431,8 @@ sis315EmitState(struct sis315_context *smesa, unsigned ndw)
          return false;
       sis315_emit_frame(&smesa->cmdbuf.s, smesa->chip, &smesa->frame);
       smesa->frame_emits++;
+      if (smesa->frame.stencil_en)
+         smesa->depth_rb->stencil_uniform = false;
    }
    if ((smesa->dirty & SIS315_UPLOAD_TEX) && smesa->nstages &&
        !sis315EmitTextures(smesa))

@@ -29,6 +29,7 @@
 #include "swrast/swrast.h"
 
 #include "sis315_context.h"
+#include "sis315_coarsez.h"
 #include "sis315_ioctl.h"
 #include "sis315_pixel.h"
 #include "sis315_span.h"
@@ -258,7 +259,7 @@ sis315_2d_ok(const struct sis315_renderbuffer *rb)
           rb->base.Base.Height <= 2048;
 }
 
-static bool
+bool
 sis315Fill(struct sis315_context *smesa, struct sis315_renderbuffer *rb,
            unsigned x, unsigned y, unsigned w, unsigned h, uint32_t value)
 {
@@ -330,20 +331,21 @@ sis315Blit(struct sis315_context *smesa,
 }
 
 /* SiSClearRegion3D: masked colour or Z24S8 depth / stencil */
-static bool
+bool
 sis315Clear3D(struct sis315_context *smesa, bool color, uint32_t zmask,
               unsigned x, unsigned y, unsigned w, unsigned h)
 {
    struct gl_context *ctx = &smesa->glCtx;
    struct sis315_clear3d c;
-   struct sis315_bo *bos[2] = { smesa->draw_rb->bo,
-                                smesa->depth_rb ? smesa->depth_rb->bo : NULL };
+   struct sis315_bo *bos[3] = { smesa->draw_rb->bo,
+                                smesa->depth_rb ? smesa->depth_rb->bo : NULL,
+                                smesa->depth_rb ? smesa->depth_rb->cz_bo : NULL };
    GLubyte cc[4];
    unsigned i;
 
    if (zmask && !bos[1])
       return false;
-   if (!sis315BeginBatch(smesa, bos, 2, 160))
+   if (!sis315BeginBatch(smesa, bos, bos[2] ? 3 : 2, 160))
       return false;
    if (!sis315SetupTargets(smesa, &smesa->frame))
       return false;
@@ -432,27 +434,9 @@ sis315Clear(struct gl_context *ctx, GLbitfield mask)
       }
    }
 
-   if ((mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL)) && drb && drb->bo) {
-      bool done;
-
-      if (smesa->zfmt == SIS315_Z16) {
-         GLuint value;
-
-         CLAMPED_FLOAT_TO_USHORT(value, ctx->Depth.Clear);
-         done = sis315Fill(smesa, drb, cx, cy, cw, ch, value);
-      } else {
-         /* The Z24S8 memory encoding is OPEN: the engine writes it */
-         uint32_t zmask = 0;
-
-         if (mask & BUFFER_BIT_DEPTH)
-            zmask |= 0x00ffffff;
-         if (mask & BUFFER_BIT_STENCIL)
-            zmask |= (uint32_t) (ctx->Stencil.WriteMask[0] & 0xff) << 24;
-         done = sis315Clear3D(smesa, false, zmask, cx, cy, cw, ch);
-      }
-      if (done)
-         mask &= ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
-   }
+   if ((mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL)) && drb && drb->bo &&
+       sis315ClearDepth(smesa, mask, cx, cy, cw, ch))
+      mask &= ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
 
    if (front)
       smesa->front_buffer_dirty = true;

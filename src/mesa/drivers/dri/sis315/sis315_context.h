@@ -70,6 +70,14 @@ sis315_tex_obj(struct gl_texture_object *obj)
    return (struct sis315_tex_obj *) obj;
 }
 
+/* Coarse Z buffer content (sis315_coarsez.c) */
+enum sis315_cz_state {
+   SIS315_CZ_NONE,
+   SIS315_CZ_RESET,	/* 0xff bytes, the ICD's initial content */
+   SIS315_CZ_VALID,	/* in step with Z, enabled while drawing */
+   SIS315_CZ_STALE,	/* Z written without it */
+};
+
 struct sis315_renderbuffer {
    struct swrast_renderbuffer base;
 
@@ -88,12 +96,36 @@ struct sis315_renderbuffer {
    GLbitfield map_mode;
    int valid_x0, valid_y0, valid_x1, valid_y1;	/* converted, top-down */
    bool z24f;
+
+   /* Depth buffers: coarse Z, 8a9c [31:16] / 8aa4 of its last clear */
+   struct sis315_bo *cz_bo;
+   unsigned cz_pitch;
+   uint32_t cz_grid, cz_clear, cz_zword;
+   enum sis315_cz_state cz_state;
+   /* Z24S8: every stencil byte holds stencil_value (2D fill clears) */
+   bool stencil_uniform;
+   uint8_t stencil_value;
 };
 
 static inline struct sis315_renderbuffer *
 sis315_renderbuffer(struct gl_renderbuffer *rb)
 {
    return (struct sis315_renderbuffer *) rb;
+}
+
+/* Z written without the coarse Z buffer */
+static inline void
+sis315CoarseZStale(struct sis315_renderbuffer *rb)
+{
+   if (rb->cz_state == SIS315_CZ_VALID)
+      rb->cz_state = SIS315_CZ_STALE;
+}
+
+static inline void
+sis315CpuWrite(struct sis315_renderbuffer *rb)
+{
+   sis315CoarseZStale(rb);
+   rb->stencil_uniform = false;
 }
 
 struct sis315_framebuffer {
@@ -212,6 +244,8 @@ struct sis315_context {
    driOptionCache optionCache;
    int texture_depth;
    bool dxt;
+   bool coarse_z;		/* sis315_coarsez and kernel support */
+   bool zfill;			/* sis315_zfill: Z24S8 clears by 2D fills */
 };
 
 #define SIS315_CONTEXT(ctx)	((struct sis315_context *)(ctx))

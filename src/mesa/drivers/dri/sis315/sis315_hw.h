@@ -243,6 +243,43 @@ sis315_is_330(const struct sis315_chip *chip)
    return chip->family == SIS315_FAMILY_330;
 }
 
+/* Coarse Z, ICD mode 1 of family 0x400 (3D-NOTES "Coarse Z") */
+#define SIS315_REG_CZ_ADDR		0x8a90
+#define SIS315_REG_CZ_STEREO		0x8a94
+#define SIS315_REG_CZ_PITCH		0x8a98
+#define SIS315_REG_CZ_GRID		0x8a9c	/* clear << 16 | w / 4 << 8 | h / 4 */
+#define SIS315_REG_CZ_CLEAR		0x8d5c
+#define SIS315_8A84_CZ_MODE1		0x10000000u
+#define SIS315_8A84_CZ_ZWRITE		0x08000000u
+#define SIS315_CZ_CLEAR_TRIGGER		0x40u
+
+/* The ICD maps the 661 to family 0x800 */
+static inline bool
+sis315_has_coarse_z(const struct sis315_chip *chip)
+{
+   return chip->family == SIS315_FAMILY_325 && chip->id != 0x802;
+}
+
+/* SiSCheckCoarseZSize mode 1: 8x4 blocks rounded to 4 each way, 8 bytes */
+struct sis315_cz_layout {
+   unsigned pitch;	/* bytes */
+   uint32_t grid;	/* 0x8a9c [15:0] */
+   uint32_t size;
+};
+
+static inline bool
+sis315_cz_layout(unsigned w, unsigned h, struct sis315_cz_layout *l)
+{
+   const unsigned bw = ((w + 7) / 8 + 3) & ~3u, bh = ((h + 3) / 4 + 3) & ~3u;
+
+   if (!w || !h || bw / 4 > 0xff || bh / 4 > 0xff)
+      return false;
+   l->pitch = bw * 8;
+   l->grid = (bw / 4) << 8 | bh / 4;
+   l->size = l->pitch * bh;
+   return true;
+}
+
 /* 760 and 660: Z buffer 8 pixels wider than the window */
 static inline unsigned
 sis315_z_extra_width(const struct sis315_chip *chip)

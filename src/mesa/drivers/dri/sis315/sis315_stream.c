@@ -273,6 +273,37 @@ sis315_emit_clipf(struct sis315_stream *s, float y0, float y1, float x0,
    sis315_reg(s, SIS315_REG_CLIPF(3), sis315_fui(x1));
 }
 
+/* 8a84 of the frame state: coarse Z mode 1 while drawing */
+static uint32_t
+sis315_frame_8a84(const struct sis315_chip *chip, const struct sis315_frame *f)
+{
+   if (sis315_is_330(chip))
+      return 0x84060000;
+   return 0x04000000 | (f->cz ? SIS315_8A84_CZ_MODE1 : 0) |
+          (f->cz && f->cz_zwrite ? SIS315_8A84_CZ_ZWRITE : 0);
+}
+
+/* 8a84 and the coarse Z images in the ICD's order */
+static void
+sis315_emit_cz(struct sis315_stream *s, const struct sis315_frame *f,
+               uint32_t r8a84)
+{
+   sis315_reg(s, SIS315_REG_8A84, r8a84);
+   sis315_reloc(s, SIS315_REG_CZ_ADDR, f->cz_bo, 0, 0);
+   sis315_reg(s, SIS315_REG_CZ_STEREO, 0);
+   sis315_reg(s, SIS315_REG_CZ_PITCH, f->cz_pitch << 14 | f->cz_pitch);
+   sis315_reg(s, SIS315_REG_CZ_GRID, f->cz_grid);
+}
+
+void
+sis315_emit_cz_clear(struct sis315_stream *s, const struct sis315_chip *chip,
+                     const struct sis315_frame *f)
+{
+   sis315_emit_cz(s, f, sis315_frame_8a84(chip, f) | SIS315_8A84_CZ_ZWRITE);
+   sis315_reg(s, SIS315_REG_CZ_CLEAR, SIS315_CZ_CLEAR_TRIGGER);
+   sis315_emit_end_list(s, chip);
+}
+
 void
 sis315_emit_frame(struct sis315_stream *s, const struct sis315_chip *chip,
                   const struct sis315_frame *f)
@@ -316,8 +347,15 @@ sis315_emit_frame(struct sis315_stream *s, const struct sis315_chip *chip,
    sis315_reg(s, SIS315_REG_CLIP_X, sis315_clip_range(f->clip_x0, f->clip_x1));
    if (is330)
       sis315_emit_clipf(s, f->clip_y0, f->clip_y1, f->clip_x0, f->clip_x1);
-   sis315_reg(s, SIS315_REG_8A84, is330 ? 0x84060000 : 0x04000000);
+   sis315_reg(s, SIS315_REG_8A84, sis315_frame_8a84(chip, f));
    sis315_reg(s, SIS315_REG_8A88, 0x3f800000);
+   if (f->cz) {
+      sis315_reloc(s, SIS315_REG_CZ_ADDR, f->cz_bo, 0, 0);
+      sis315_reg(s, SIS315_REG_CZ_STEREO, 0);
+      sis315_reg(s, SIS315_REG_CZ_PITCH, f->cz_pitch << 14 | f->cz_pitch);
+      sis315_reg(s, SIS315_REG_CZ_GRID, f->cz_grid);
+      sis315_reg(s, SIS315_REG_8AA4, f->cz_zword);
+   }
    if (is330)
       for (i = 0; i < 8; i++)
          sis315_reg(s, SIS315_REG_8D90(i), 0);
@@ -445,6 +483,8 @@ sis315_emit_clear3d(struct sis315_stream *s, const struct sis315_chip *chip,
               ((dst->cpp == 2 ? SIS315_DST_RGB565 : SIS315_DST_ARGB8888) << 16) |
               ((dst->pitch >> 2) & 0xfff));
    sis315_reloc(s, SIS315_REG_DSTADDR, dst->bo, dst->offset, 0);
+   if (zs && f->cz)
+      sis315_emit_cz(s, f, sis315_frame_8a84(chip, f) | SIS315_8A84_CZ_ZWRITE);
    if (zs && f->has_depth) {
       sis315_reg(s, SIS315_REG_ZSET, 0xf0000000 | (f->zset & 0x00070000) |
                  sis315_zset_format(chip, f->zfmt) |
@@ -576,5 +616,5 @@ sis315_emit_bitmap(struct sis315_stream *s, const struct sis315_chip *chip,
 
    sis315_reg(s, SIS315_REG_ENABLE0, f->en0);
    sis315_reg(s, SIS315_REG_ENABLE1, f->en1);
-   sis315_reg(s, SIS315_REG_8A84, r8a84);
+   sis315_reg(s, SIS315_REG_8A84, sis315_frame_8a84(chip, f));
 }

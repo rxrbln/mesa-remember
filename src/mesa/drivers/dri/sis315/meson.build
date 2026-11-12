@@ -8,6 +8,8 @@ files_sis315 = files(
   'sis315_cmdbuf.h',
   'sis315_combine.c',
   'sis315_combine.h',
+  'sis315_coarsez.c',
+  'sis315_coarsez.h',
   'sis315_context.c',
   'sis315_context.h',
   'sis315_glenc.h',

@@ -106,6 +106,11 @@ struct sis315_frame {
    struct sis315_surface depth;
    enum sis315_zfmt zfmt;
    bool has_depth;
+   /* Coarse Z (3D-NOTES "Coarse Z"): buffer, 8a98 pitch, 8a9c, 8aa4 */
+   bool cz;
+   bool cz_zwrite;	/* 8a84 bit 27: depth test with depth writes */
+   unsigned cz_bo;
+   uint32_t cz_pitch, cz_grid, cz_zword;
 };
 
 struct sis315_texunit {
@@ -127,6 +132,9 @@ void sis315_emit_clear_cache(struct sis315_stream *s,
                              uint32_t en0, uint32_t en1);
 void sis315_emit_frame(struct sis315_stream *s, const struct sis315_chip *chip,
                        const struct sis315_frame *f);
+/* SiSClearCoarseZ (family 0x400): after the Z fill of the whole buffer */
+void sis315_emit_cz_clear(struct sis315_stream *s, const struct sis315_chip *chip,
+                          const struct sis315_frame *f);
 void sis315_emit_texunit(struct sis315_stream *s,
                          const struct sis315_chip *chip, unsigned stage,
                          unsigned nstages, const struct sis315_texunit *t);

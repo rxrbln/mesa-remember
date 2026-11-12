@@ -169,6 +169,11 @@ sis315_bitmap_tile(struct sis315_context *smesa, GLint px, GLint py,
    bo = sis315_cmdbuf_add_bo(cb, smesa->bitmap_bo, SIS315_SUBMIT_BO_READ);
    if (bo < 0)
       return false;
+   /* SetBitmapTex turns coarse Z off for the quads */
+   if (smesa->frame.cz && smesa->frame.cz_zwrite) {
+      sis315CoarseZStale(smesa->depth_rb);
+      smesa->frame.cz = false;
+   }
 
    memset(&b, 0, sizeof(b));
    b.bo = bo;

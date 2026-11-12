@@ -34,6 +34,7 @@
 static void
 sis315DeleteRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
 {
+   sis315_bo_reference(&sis315_renderbuffer(rb)->cz_bo, NULL);
    free(sis315_renderbuffer(rb)->shadow);
    free(sis315_renderbuffer(rb)->orig);
    sis315_bo_reference(&sis315_renderbuffer(rb)->bo, NULL);
@@ -235,6 +236,10 @@ sis315MapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
 
    if (!srb->map_count)
       sis315WaitRenderbuffer(smesa, srb, mode);
+   if (mode & GL_MAP_WRITE_BIT) {
+      sis315CpuWrite(srb);
+      smesa->dirty |= SIS315_UPLOAD_FRAME;
+   }
 
    map = sis315_bo_map(srb->bo);
    if (!map)
