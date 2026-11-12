@@ -32,6 +32,10 @@
 #define DRI_CONF_SIS315_DXT(def) \
    DRI_CONF_OPT_B(sis315_dxt, def, "S3TC textures in hardware (untested)")
 
+#define DRI_CONF_SIS315_STRIPS(def) \
+   DRI_CONF_OPT_I(sis315_strips, def, 0, 2, \
+                  "Native strips / fans: 0 lists only, 1 on, 2 also flat shaded ones with the last vertex assumed (untested)")
+
 struct sis315_context;
 
 struct sis315_screen {

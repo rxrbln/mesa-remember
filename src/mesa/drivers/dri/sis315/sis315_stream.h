@@ -64,6 +64,18 @@ void sis315_reloc(struct sis315_stream *s, uint32_t reg, unsigned bo,
 unsigned sis315_burst_begin(struct sis315_stream *s);
 uint32_t *sis315_burst_alloc(struct sis315_stream *s, unsigned ndw);
 void sis315_burst_end(struct sis315_stream *s, unsigned start);
+/*
+ * Next primitive of the open group (the D3D HAL's chunk sequence): ends
+ * the burst and the list, writes 0x8ae8 = prim, returns the new burst
+ */
+unsigned sis315_burst_next(struct sis315_stream *s, const struct sis315_chip *chip,
+                           unsigned start, uint32_t prim);
+/* Worst case stream dwords of sis315_burst_next */
+static inline unsigned
+sis315_burst_next_dwords(const struct sis315_chip *chip)
+{
+   return 1 + (sis315_is_330(chip) ? 2 : 8) + 2 + 2;
+}
 
 /* NIL padding to a multiple of n dwords */
 void sis315_pad(struct sis315_stream *s, unsigned n);

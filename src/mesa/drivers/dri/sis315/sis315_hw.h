@@ -213,6 +213,13 @@ enum sis315_prim {
    SIS315_PRIM_TRIANGLES,
 };
 
+/* Topology of 0x8ae8 [1:0], or-ed into the class word (3D-NOTES "Native strips and fans") */
+enum sis315_topo {
+   SIS315_TOPO_LIST = 0,
+   SIS315_TOPO_STRIP = 1,
+   SIS315_TOPO_FAN = 2,
+};
+
 /* GetChipVer family codes and sub ids (3D-NOTES "Chip family codes") */
 #define SIS315_FAMILY_325		0x400
 #define SIS315_FAMILY_330		0x800

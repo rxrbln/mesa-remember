@@ -7,11 +7,12 @@
  * \file sis315_tris.c
  * Software T&L primitives as pre-transformed vertex bursts.
  *
- * Every primitive goes out as a list: the vendor ICD sends strips and
- * fans as separate triangles as well (TRACE-NOTES "Primitive register").
- * Faces are culled on the CPU like the ICD does, which also saves bus
- * bandwidth on this PCI board; wide lines and large points are drawn as
- * triangles, the engine draws them one pixel wide.
+ * Unclipped strips, fans and line strips go out natively (0x8ae8 [1:0],
+ * 3D-NOTES "Native strips and fans") where that saves stream dwords, all
+ * else as lists like the vendor ICD.  Faces are culled on the CPU like the
+ * ICD does, which also saves bus bandwidth on this PCI board; wide lines
+ * and large points are drawn as triangles, the engine draws them one
+ * pixel wide.
  */
 
 #include <math.h>
@@ -36,6 +37,7 @@
 #include "sis315_ioctl.h"
 #include "sis315_span.h"
 #include "sis315_state.h"
+#include "sis315_tnlpack.h"
 #include "sis315_tris.h"
 
 static void sis315RasterPrimitive(struct gl_context *ctx, enum sis315_prim prim);
@@ -104,17 +106,25 @@ sis315_tri(struct sis315_context *smesa, sis315Vertex *v0, sis315Vertex *v1,
       sis315_triangle(smesa, v0, v1, v2);
 }
 
+/* Facing from the diagonals like t_dd_tritmp.h: quad strips repeat
+ * vertices, so one of the two triangles alone can be degenerate
+ */
+static inline bool
+sis315_quad_culled(const struct sis315_context *smesa, const sis315Vertex *v0,
+                   const sis315Vertex *v1, const sis315Vertex *v2,
+                   const sis315Vertex *v3)
+{
+   const float ex = v2->v.x - v0->v.x, ey = v2->v.y - v0->v.y;
+   const float fx = v3->v.x - v1->v.x, fy = v3->v.y - v1->v.y;
+
+   return smesa->cull_mask && sis315_culled_area(smesa, ex * fy - ey * fx);
+}
+
 static void
 sis315_quad_cull(struct sis315_context *smesa, sis315Vertex *v0,
                  sis315Vertex *v1, sis315Vertex *v2, sis315Vertex *v3)
 {
-   /* Facing from the diagonals like t_dd_tritmp.h: quad strips repeat
-    * vertices, so one of the two triangles alone can be degenerate
-    */
-   const float ex = v2->v.x - v0->v.x, ey = v2->v.y - v0->v.y;
-   const float fx = v3->v.x - v1->v.x, fy = v3->v.y - v1->v.y;
-
-   if (!smesa->cull_mask || !sis315_culled_area(smesa, ex * fy - ey * fx))
+   if (!sis315_quad_culled(smesa, v0, v1, v2, v3))
       sis315_quad(smesa, v0, v1, v2, v3);
 }
 
@@ -516,6 +526,240 @@ sis315_fallback_line(struct sis315_context *smesa, sis315Vertex *v0,
 #include "tnl/t_vb_rendertmp.h"
 
 /**********************************************************************/
+/*       Native strips and fans (3D-NOTES "Native strips and fans")   */
+/**********************************************************************/
+
+/* Vertex k of an unclipped GL primitive, loops close on vertex 0 */
+struct sis315_seq {
+   const GLubyte *verts;
+   GLuint stride;
+   const GLuint *elt;
+   GLuint start, count;
+};
+
+static inline sis315Vertex *
+seq_vert(const struct sis315_seq *q, GLuint k)
+{
+   const GLuint i = q->start + (k < q->count ? k : 0);
+
+   return (sis315Vertex *) (q->verts + (q->elt ? q->elt[i] : i) * q->stride);
+}
+
+/* Flat shading inputs: colour and specular RGB (fog stays per vertex) */
+static inline bool
+seq_alike(const struct sis315_context *smesa, const sis315Vertex *a,
+          const sis315Vertex *b)
+{
+   const unsigned so = smesa->specoffset;
+
+   return a->ui[4] == b->ui[4] &&
+          (!so || !((a->ui[so] ^ b->ui[so]) & 0x00ffffff));
+}
+
+static bool
+seq_flat_ok(const struct sis315_context *smesa, const struct sis315_seq *q,
+            enum sis315_flat_need need)
+{
+   GLuint k;
+
+   if (need == SIS315_FLAT_PAIRS) {
+      for (k = 3; k < q->count; k += 2)
+         if (!seq_alike(smesa, seq_vert(q, k - 1), seq_vert(q, k)))
+            return false;
+   } else if (need == SIS315_FLAT_UNIFORM) {
+      for (k = 1; k < q->count; k++)
+         if (!seq_alike(smesa, seq_vert(q, 0), seq_vert(q, k)))
+            return false;
+   }
+   return true;
+}
+
+/* m native vertices from seq vertex a on (fans: the centre is vertex 0) */
+static void
+seq_emit(struct sis315_context *smesa, enum sis315_topo topo, bool line,
+         const struct sis315_seq *q, GLuint a, GLuint m)
+{
+   const GLuint vs = smesa->vertex_size;
+   const bool fan = topo == SIS315_TOPO_FAN;
+   unsigned pos = 0, first, n, j;
+   GLuint i;
+
+   while (sis315_native_next(topo, line, m, &pos, &first, &n)) {
+      GLuint *vb = sis315AllocNative(smesa, topo, (n + fan) * vs);
+
+      if (fan)
+         COPY_DWORDS(i, vb, vs, seq_vert(q, 0));
+      for (j = first; j < first + n; j++)
+         COPY_DWORDS(i, vb, vs, seq_vert(q, a + j));
+   }
+}
+
+/* Triangle t of a strip, fan or polygon in the order of t_vb_rendertmp.h */
+static inline void
+seq_tri(const struct sis315_seq *q, GLenum mode, GLuint t, sis315Vertex **v)
+{
+   const GLuint p = t & 1;
+
+   if (mode == GL_TRIANGLE_STRIP) {
+      v[0] = seq_vert(q, t + p);
+      v[1] = seq_vert(q, t + 1 - p);
+      v[2] = seq_vert(q, t + 2);
+   } else if (mode == GL_TRIANGLE_FAN) {
+      v[0] = seq_vert(q, 0);
+      v[1] = seq_vert(q, t + 1);
+      v[2] = seq_vert(q, t + 2);
+   } else {
+      v[0] = seq_vert(q, t + 1);
+      v[1] = seq_vert(q, t + 2);
+      v[2] = seq_vert(q, 0);
+   }
+}
+
+/* Quad k of a quad strip in the order of t_vb_rendertmp.h */
+static inline void
+seq_quad(const struct sis315_seq *q, GLuint k, sis315Vertex **v)
+{
+   v[0] = seq_vert(q, 2 * k + 2);
+   v[1] = seq_vert(q, 2 * k);
+   v[2] = seq_vert(q, 2 * k + 1);
+   v[3] = seq_vert(q, 2 * k + 3);
+}
+
+/*
+ * CPU culling like the lists: runs of visible triangles (quads) go out
+ * natively, strips start on an even triangle as the engine counts the
+ * parity from the burst start, short runs as lists.
+ */
+static void
+seq_emit_culled(struct sis315_context *smesa, GLenum mode,
+                const struct sis315_seq *q)
+{
+   const enum sis315_topo topo = sis315_native_topo(mode);
+   const bool quads = mode == GL_QUAD_STRIP;
+   const GLuint nprim = quads ? (q->count - 2) / 2 : q->count - 2;
+   sis315Vertex *v[4];
+   GLuint t = 0, a, k;
+
+   while (t < nprim) {
+      for (a = t; t < nprim; t++) {
+         if (quads) {
+            seq_quad(q, t, v);
+            if (sis315_quad_culled(smesa, v[0], v[1], v[2], v[3]))
+               break;
+         } else {
+            seq_tri(q, mode, t, v);
+            if (sis315_culled(smesa, v[0], v[1], v[2]))
+               break;
+         }
+      }
+      if (!quads && topo == SIS315_TOPO_STRIP && (a & 1) && a < t) {
+         seq_tri(q, mode, a, v);
+         sis315_triangle(smesa, v[0], v[1], v[2]);
+         a++;
+      }
+      if (a < t) {
+         /* Run vertices: strips from a, fans after the centre, quads 2a */
+         const GLuint m = quads ? 2 * (t - a) + 2 : t - a + 2;
+
+         if (sis315_native_worth(mode, m, smesa->vertex_size,
+                                 sis315NativeOverhead(smesa))) {
+            seq_emit(smesa, topo, false, q, quads ? 2 * a : a, m);
+         } else {
+            for (k = a; k < t; k++) {
+               if (quads) {
+                  seq_quad(q, k, v);
+                  sis315_quad(smesa, v[0], v[1], v[2], v[3]);
+               } else {
+                  seq_tri(q, mode, k, v);
+                  sis315_triangle(smesa, v[0], v[1], v[2]);
+               }
+            }
+         }
+      }
+      t++;
+   }
+}
+
+/* An unclipped strip, fan or line strip natively, false for the lists */
+static bool
+sis315_render_native(struct gl_context *ctx, GLenum mode, const GLuint *elt,
+                     GLuint start, GLuint count, GLuint flags)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   const bool line = mode == GL_LINE_STRIP || mode == GL_LINE_LOOP;
+   struct sis315_seq q;
+
+   if (!smesa->strips || count <= start || (line && smesa->wide_lines) ||
+       (mode == GL_LINE_LOOP &&
+        (flags & (PRIM_BEGIN | PRIM_END)) != (PRIM_BEGIN | PRIM_END)) ||
+       !sis315_native_worth(mode, count - start, smesa->vertex_size,
+                            sis315NativeOverhead(smesa)))
+      return false;
+
+   q.verts = smesa->verts;
+   q.stride = smesa->vertex_size * sizeof(GLuint);
+   q.elt = elt;
+   q.start = start;
+   q.count = count - start;
+   if (smesa->flat_shade &&
+       (ctx->Light.ProvokingVertex != GL_LAST_VERTEX_CONVENTION_EXT ||
+        !seq_flat_ok(smesa, &q, sis315_native_flat_need(mode, smesa->strips))))
+      return false;
+
+   sis315RenderPrimitive(ctx, mode);
+   if (line || !smesa->cull_mask)
+      seq_emit(smesa, sis315_native_topo(mode), line, &q, 0,
+               sis315_native_vertices(mode, q.count));
+   else
+      seq_emit_culled(smesa, mode, &q);
+   return true;
+}
+
+#define NATIVE(name, mode)						\
+static void								\
+sis315_native_##name##_verts(struct gl_context *ctx, GLuint start,	\
+                             GLuint count, GLuint flags)		\
+{									\
+   if (!sis315_render_native(ctx, mode, NULL, start, count, flags))	\
+      sis315_render_##name##_verts(ctx, start, count, flags);		\
+}									\
+static void								\
+sis315_native_##name##_elts(struct gl_context *ctx, GLuint start,	\
+                            GLuint count, GLuint flags)		\
+{									\
+   if (!sis315_render_native(ctx, mode, TNL_CONTEXT(ctx)->vb.Elts,	\
+                             start, count, flags))			\
+      sis315_render_##name##_elts(ctx, start, count, flags);		\
+}
+
+NATIVE(line_strip, GL_LINE_STRIP)
+NATIVE(line_loop, GL_LINE_LOOP)
+NATIVE(tri_strip, GL_TRIANGLE_STRIP)
+NATIVE(tri_fan, GL_TRIANGLE_FAN)
+NATIVE(quad_strip, GL_QUAD_STRIP)
+NATIVE(poly, GL_POLYGON)
+
+#define NATIVE_TAB(name, mode, kind) \
+   sis315_render_tab_##kind[mode] = sis315_native_##name##_##kind
+
+static void
+init_native_tab(void)
+{
+   NATIVE_TAB(line_strip, GL_LINE_STRIP, verts);
+   NATIVE_TAB(line_loop, GL_LINE_LOOP, verts);
+   NATIVE_TAB(tri_strip, GL_TRIANGLE_STRIP, verts);
+   NATIVE_TAB(tri_fan, GL_TRIANGLE_FAN, verts);
+   NATIVE_TAB(quad_strip, GL_QUAD_STRIP, verts);
+   NATIVE_TAB(poly, GL_POLYGON, verts);
+   NATIVE_TAB(line_strip, GL_LINE_STRIP, elts);
+   NATIVE_TAB(line_loop, GL_LINE_LOOP, elts);
+   NATIVE_TAB(tri_strip, GL_TRIANGLE_STRIP, elts);
+   NATIVE_TAB(tri_fan, GL_TRIANGLE_FAN, elts);
+   NATIVE_TAB(quad_strip, GL_QUAD_STRIP, elts);
+   NATIVE_TAB(poly, GL_POLYGON, elts);
+}
+
+/**********************************************************************/
 /*                    Choose render functions                         */
 /**********************************************************************/
 
@@ -868,6 +1112,7 @@ sis315InitTriFuncs(struct gl_context *ctx)
 
    if (firsttime) {
       init_rast_tab();
+      init_native_tab();
       firsttime = 0;
    }
 

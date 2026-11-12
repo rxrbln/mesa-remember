@@ -168,6 +168,7 @@ sis315CreateContext(gl_api api, const struct gl_config *glVisual,
                              DRI_CONF_TEXTURE_DEPTH_32 :
                              DRI_CONF_TEXTURE_DEPTH_16;
    smesa->dxt = driQueryOptionb(&smesa->optionCache, "sis315_dxt");
+   smesa->strips = driQueryOptioni(&smesa->optionCache, "sis315_strips");
 
    _swrast_CreateContext(ctx);
    _vbo_CreateContext(ctx, false);

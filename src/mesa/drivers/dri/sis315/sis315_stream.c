@@ -126,6 +126,16 @@ sis315_burst_end(struct sis315_stream *s, unsigned start)
    sis315_pad(s, 2);
 }
 
+unsigned
+sis315_burst_next(struct sis315_stream *s, const struct sis315_chip *chip,
+                  unsigned start, uint32_t prim)
+{
+   sis315_burst_end(s, start);
+   sis315_emit_end_list(s, chip);
+   sis315_reg(s, SIS315_REG_PRIM, prim);
+   return sis315_burst_begin(s);
+}
+
 void
 sis315_pad(struct sis315_stream *s, unsigned n)
 {

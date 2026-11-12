@@ -130,6 +130,9 @@ struct sis315_context {
    /* Open vertex burst of the stream, ~0u when closed */
    unsigned burst;
    enum sis315_prim hw_prim;	/* primitive class of the burst */
+   enum sis315_topo burst_topo;	/* topology of the open burst */
+   uint32_t burst_prim;		/* 0x8ae8 of the group without the topology */
+   unsigned strips;		/* sis315_strips: 0 lists, 1 native, 2 + any flat */
    GLenum render_primitive;
    GLenum raster_primitive;
 

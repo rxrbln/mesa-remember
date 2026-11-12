@@ -21,11 +21,14 @@ void sis315FlushFrame(struct sis315_context *smesa);
 bool sis315BeginBatch(struct sis315_context *smesa, struct sis315_bo *const *bos,
                       unsigned nr_bos, unsigned ndw);
 uint32_t *sis315AllocVertsSlow(struct sis315_context *smesa, unsigned ndw);
+/* ndw dwords of one native strip / fan / line strip in a burst of its own */
+uint32_t *sis315AllocNative(struct sis315_context *smesa, enum sis315_topo topo,
+                            unsigned ndw);
 void sis315WaitRenderbuffer(struct sis315_context *smesa,
                             struct sis315_renderbuffer *rb, GLbitfield mode);
 void sis315InitIoctlFuncs(struct dd_function_table *functions);
 
-/* Vertex dwords in the open burst of the current primitive class */
+/* Vertex dwords in the open list burst of the current primitive class */
 static inline uint32_t *
 sis315AllocVerts(struct sis315_context *smesa, unsigned ndw)
 {
@@ -33,6 +36,7 @@ sis315AllocVerts(struct sis315_context *smesa, unsigned ndw)
 
    if (smesa->burst != SIS315_BURST_CLOSED &&
        smesa->tnl_burst == smesa->tnl_emit &&
+       smesa->burst_topo == SIS315_TOPO_LIST &&
        s->used + ndw + 64 <= smesa->stream_limit &&
        s->used + ndw <= s->size) {
       uint32_t *p = s->buf + s->used;
@@ -41,6 +45,17 @@ sis315AllocVerts(struct sis315_context *smesa, unsigned ndw)
       return p;
    }
    return sis315AllocVertsSlow(smesa, ndw);
+}
+
+/* Stream dwords a native primitive costs over lists: its burst and the
+ * next list burst after it */
+static inline unsigned
+sis315NativeOverhead(const struct sis315_context *smesa)
+{
+   const unsigned next = sis315_burst_next_dwords(smesa->chip);
+
+   return smesa->burst != SIS315_BURST_CLOSED &&
+          smesa->burst_topo == SIS315_TOPO_LIST ? 2 * next : next;
 }
 
 #define SIS315_STATECHANGE(smesa, flag) do {	\

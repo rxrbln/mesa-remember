@@ -13,9 +13,10 @@
  * ends the pipeline.  Otherwise the software stages and sis315_tris.c draw
  * the vertex buffer.
  *
- * Like the ICD, primitives go out as lists, the engine clips, culls,
- * lights and fogs; S / T texgen, the texture matrix and w divides stay on
- * the CPU.
+ * Strips, fans and line strips go out natively where they save stream
+ * dwords, the rest as lists like the ICD; the engine clips, culls, lights
+ * and fogs; S / T texgen, the texture matrix and w divides stay on the
+ * CPU.
  */
 
 #include <math.h>
@@ -276,6 +277,12 @@ sis315TnlValidate(struct gl_context *ctx, unsigned new_state)
       sis315_tnl_vtxfmt_init(smesa->chip, tnl->vflags, tnl->ntex, &tnl->fmt);
       tnl->emit = sis315_tnl_emitter(tnl->vflags, tnl->ntex);
 
+      /* Lit colours depend on the vertex inputs alone, not the position */
+      tnl->flat_inputs = !p->lighting || !p->local_viewer;
+      for (i = 0; p->lighting && i < p->nlights; i++)
+         if (p->light[i].type != SIS315_TNL_LIGHT_DIRECTIONAL)
+            tnl->flat_inputs = false;
+
       /* 0x8ae8 bit 31 as the ICD: cull FRONT with CCW or BACK with CW */
       tnl->cull = ctx->Polygon.CullFlag;
       tnl->cull_bit = (ctx->Polygon.CullFaceMode == GL_FRONT) != p->front_cw;
@@ -304,20 +311,21 @@ sis315TnlStreamInit(struct sis315_context *smesa)
    smesa->tnl->synced = false;
 }
 
-void
-sis315TnlStartPrimitive(struct sis315_context *smesa)
+uint32_t
+sis315TnlStartPrimitive(struct sis315_context *smesa, enum sis315_topo topo)
 {
    struct sis315_tnl *tnl = smesa->tnl;
    struct sis315_stream *s = &smesa->cmdbuf.s;
+   const uint32_t prim = tnl->prim[smesa->hw_prim];
 
    /* The shadow compare of the whole image only after a change */
    if (!tnl->synced) {
       sis315_tnl_emit(s, &tnl->image, &tnl->shadow);
       tnl->synced = true;
    }
-   sis315_tnl_emit_vtxfmt(s, smesa->chip, tnl->prim[smesa->hw_prim], tnl->vflags,
-                          &tnl->fmt);
+   sis315_tnl_emit_vtxfmt(s, smesa->chip, prim | topo, tnl->vflags, &tnl->fmt);
    tnl->live = true;
+   return prim;
 }
 
 void
@@ -537,7 +545,59 @@ sis315TnlSourceVB(struct gl_context *ctx, struct sis315_tnl *tnl,
    return true;
 }
 
-/* One GL primitive as lists into the open burst, elts index the sources */
+/*
+ * A strip, fan or line strip natively (3D-NOTES "Native strips and
+ * fans"), false leaves it to the lists; the engine culls the triangles.
+ */
+static bool
+sis315TnlEmitNative(struct sis315_context *smesa, struct sis315_tnl *tnl,
+                    const struct sis315_tnl_src *src, GLenum mode,
+                    const uint32_t *elts, unsigned start, unsigned count,
+                    bool begin, bool end)
+{
+   const enum sis315_topo topo = sis315_native_topo(mode);
+   const bool line = mode == GL_LINE_STRIP || mode == GL_LINE_LOOP;
+   const bool fan = topo == SIS315_TOPO_FAN;
+   const unsigned vs = tnl->fmt.dwords;
+   const unsigned m = sis315_native_vertices(mode, count);
+   const uint32_t *list = elts ? elts + start : NULL;
+   unsigned pos = 0, first, n, k;
+
+   if (!smesa->strips || topo == SIS315_TOPO_LIST || !m ||
+       (mode == GL_LINE_LOOP && !(begin && end)) ||
+       !sis315_native_worth(mode, count, vs, sis315NativeOverhead(smesa)))
+      return false;
+   if (smesa->flat_shade) {
+      const enum sis315_flat_need need = sis315_native_flat_need(mode, smesa->strips);
+
+      if (need != SIS315_FLAT_NONE &&
+          (!tnl->flat_inputs ||
+           !sis315_tnl_flat_alike(src, tnl->vflags, list, start, MIN2(m, count),
+                                  need == SIS315_FLAT_PAIRS)))
+         return false;
+   }
+
+   /* Loops close on their first vertex */
+   if (mode == GL_LINE_LOOP) {
+      if (!grow((void **) &tnl->idx, &tnl->idx_size, m, sizeof(uint32_t)))
+         return false;
+      for (k = 0; k < count; k++)
+         tnl->idx[k] = list ? list[k] : start + k;
+      tnl->idx[count] = tnl->idx[0];
+      list = tnl->idx;
+   }
+
+   while (sis315_native_next(topo, line, m, &pos, &first, &n)) {
+      uint32_t *d = sis315AllocNative(smesa, topo, (n + fan) * vs);
+
+      if (fan)
+         d = tnl->emit(src, d, list, start, 1);
+      tnl->emit(src, d, list ? list + first : NULL, start + first, n);
+   }
+   return true;
+}
+
+/* One GL primitive into the open burst, elts index the sources */
 static void
 sis315TnlEmitPrim(struct sis315_context *smesa, struct sis315_tnl *tnl,
                   const struct sis315_tnl_src *src, GLenum mode,
@@ -548,6 +608,13 @@ sis315TnlEmitPrim(struct sis315_context *smesa, struct sis315_tnl *tnl,
    const enum sis315_prim cls = sis315_tnl_prim_class(mode);
    const uint32_t *list;
    unsigned n, i, seq;
+
+   if (smesa->hw_prim != cls) {
+      sis315FlushVertices(smesa);
+      smesa->hw_prim = cls;
+   }
+   if (sis315TnlEmitNative(smesa, tnl, src, mode, elts, start, count, begin, end))
+      return;
 
    if (sis315_tnl_is_list(mode)) {
       n = sis315_tnl_list_count(mode, count);
@@ -564,10 +631,6 @@ sis315TnlEmitPrim(struct sis315_context *smesa, struct sis315_tnl *tnl,
    if (!n)
       return;
 
-   if (smesa->hw_prim != cls) {
-      sis315FlushVertices(smesa);
-      smesa->hw_prim = cls;
-   }
    for (i = 0; i < n; i += SIS315_TNL_CHUNK) {
       const unsigned k = MIN2(n - i, SIS315_TNL_CHUNK);
 

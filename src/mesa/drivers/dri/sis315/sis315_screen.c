@@ -37,6 +37,7 @@ static const driOptionDescription sis315_driconf[] = {
    DRI_CONF_SECTION_PERFORMANCE
       DRI_CONF_SIS315_DXT(true)
       DRI_CONF_SIS315_TNL(1)
+      DRI_CONF_SIS315_STRIPS(1)
    DRI_CONF_SECTION_END
    DRI_CONF_SECTION_DEBUG
       DRI_CONF_NO_RAST(false)

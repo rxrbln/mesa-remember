@@ -122,7 +122,8 @@ sis315FlushVertices(struct sis315_context *smesa)
 
 /* Opens a burst for the current primitive class, state first */
 static bool
-sis315StartPrimitive(struct sis315_context *smesa, unsigned ndw)
+sis315StartPrimitive(struct sis315_context *smesa, enum sis315_topo topo,
+                     unsigned ndw)
 {
    struct sis315_stream *s = &smesa->cmdbuf.s;
    struct sis315_vtxfmt fmt;
@@ -133,40 +134,51 @@ sis315StartPrimitive(struct sis315_context *smesa, unsigned ndw)
       return false;
 
    if (smesa->tnl_emit) {
-      sis315TnlStartPrimitive(smesa);
+      smesa->burst_prim = sis315TnlStartPrimitive(smesa, topo);
    } else {
       if (smesa->tnl)
          sis315TnlLeave(smesa);
+      smesa->burst_prim = sis315_prim_word(smesa->chip, smesa->hw_prim,
+                                           smesa->flat_shade, smesa->cull_bit);
       sis315_vtxfmt_init(smesa->chip, smesa->ntex, smesa->spec, &fmt);
-      sis315_emit_vtxfmt(s, smesa->chip,
-                         sis315_prim_word(smesa->chip, smesa->hw_prim,
-                                          smesa->flat_shade, smesa->cull_bit),
-                         &fmt);
+      sis315_emit_vtxfmt(s, smesa->chip, smesa->burst_prim | topo, &fmt);
    }
    smesa->tnl_burst = smesa->tnl_emit;
+   smesa->burst_topo = topo;
    sis315_emit_clear_cache(s, smesa->chip, smesa->frame.en0, smesa->frame.en1);
    smesa->burst = sis315_burst_begin(s);
    return !s->oom;
 }
 
-/* Vertices that do not fit the open burst start a new one */
-uint32_t *
-sis315AllocVertsSlow(struct sis315_context *smesa, unsigned ndw)
+/*
+ * Burst space for ndw dwords of topology topo: lists append to an open
+ * list burst, strips and fans (fresh) always get a burst of their own.
+ */
+static uint32_t *
+sis315AllocBurst(struct sis315_context *smesa, enum sis315_topo topo,
+                 unsigned ndw, bool fresh)
 {
    struct sis315_stream *s = &smesa->cmdbuf.s;
+   const unsigned next = sis315_burst_next_dwords(smesa->chip);
 
    /* Hardware T&L and pre-transformed vertices never share a burst */
    if (smesa->burst != SIS315_BURST_CLOSED && smesa->tnl_burst != smesa->tnl_emit)
       sis315FlushVertices(smesa);
 
    if (smesa->burst != SIS315_BURST_CLOSED &&
-       s->used + ndw + 64 > smesa->stream_limit) {
+       s->used + ndw + next + 64 > smesa->stream_limit) {
       sis315FlushVertices(smesa);
       sis315Submit(smesa);
    }
 
-   if (smesa->burst == SIS315_BURST_CLOSED && !sis315StartPrimitive(smesa, ndw))
-      goto drop;
+   if (smesa->burst == SIS315_BURST_CLOSED) {
+      if (!sis315StartPrimitive(smesa, topo, ndw))
+         goto drop;
+   } else if (fresh || smesa->burst_topo != topo) {
+      smesa->burst = sis315_burst_next(s, smesa->chip, smesa->burst,
+                                       smesa->burst_prim | topo);
+      smesa->burst_topo = topo;
+   }
 
    if (!sis315_stream_reserve(s, ndw))
       goto drop;
@@ -181,6 +193,20 @@ drop:
       smesa->scratch_size = smesa->scratch ? ndw : 0;
    }
    return smesa->scratch;
+}
+
+/* Vertices that do not fit the open burst start a new one */
+uint32_t *
+sis315AllocVertsSlow(struct sis315_context *smesa, unsigned ndw)
+{
+   return sis315AllocBurst(smesa, SIS315_TOPO_LIST, ndw, false);
+}
+
+uint32_t *
+sis315AllocNative(struct sis315_context *smesa, enum sis315_topo topo,
+                  unsigned ndw)
+{
+   return sis315AllocBurst(smesa, topo, ndw, true);
 }
 
 void

@@ -118,6 +118,95 @@ sis315_tnl_list_count(unsigned mode, unsigned count)
    }
 }
 
+enum sis315_topo
+sis315_native_topo(unsigned mode)
+{
+   switch (mode) {
+   case GL_LINE_STRIP:
+   case GL_LINE_LOOP:
+   case GL_TRIANGLE_STRIP:
+   case GL_QUAD_STRIP:
+      return SIS315_TOPO_STRIP;
+   case GL_TRIANGLE_FAN:
+   case GL_POLYGON:
+      return SIS315_TOPO_FAN;
+   default:
+      return SIS315_TOPO_LIST;
+   }
+}
+
+/* Whole primitives only: quad strips drop an odd last vertex */
+unsigned
+sis315_native_vertices(unsigned mode, unsigned count)
+{
+   switch (mode) {
+   case GL_LINE_STRIP: return count >= 2 ? count : 0;
+   case GL_LINE_LOOP: return count >= 2 ? count + 1 : 0;
+   case GL_QUAD_STRIP: return count >= 4 ? count & ~1u : 0;
+   default: return count >= 3 ? count : 0;
+   }
+}
+
+unsigned
+sis315_list_vertices(unsigned mode, unsigned count)
+{
+   const unsigned n = sis315_native_vertices(mode, count);
+
+   switch (mode) {
+   case GL_LINE_STRIP:
+   case GL_LINE_LOOP:
+      return n ? 2 * (n - 1) : 0;
+   default:
+      return n ? 3 * (n - 2) : 0;
+   }
+}
+
+enum sis315_flat_need
+sis315_native_flat_need(unsigned mode, unsigned strips)
+{
+   /* Polygons take the first vertex, a fan has no fixed slot for it */
+   if (strips < 2 || mode == GL_POLYGON)
+      return SIS315_FLAT_UNIFORM;
+   return mode == GL_QUAD_STRIP ? SIS315_FLAT_PAIRS : SIS315_FLAT_NONE;
+}
+
+static inline bool
+alike(const uint8_t *p, unsigned stride, unsigned a, unsigned b, unsigned dw)
+{
+   const u32a *x = (const u32a *) (p + a * stride);
+   const u32a *y = (const u32a *) (p + b * stride);
+   unsigned i;
+
+   for (i = 0; i < dw; i++)
+      if (x[i] != y[i])
+         return false;
+   return true;
+}
+
+bool
+sis315_tnl_flat_alike(const struct sis315_tnl_src *src, unsigned vflags,
+                      const uint32_t *elts, unsigned start, unsigned n,
+                      bool pairs)
+{
+   const bool nrm = (vflags & SIS315_TNL_VTX_NORMAL) && src->normal_stride;
+   const bool dif = (vflags & SIS315_TNL_VTX_DIFFUSE) && src->diffuse_stride;
+   const bool spc = (vflags & SIS315_TNL_VTX_SPECULAR) && src->specular_stride;
+   unsigned k;
+
+   if (!nrm && !dif && !spc)
+      return true;
+   for (k = pairs ? 3 : 1; k < n; k += pairs ? 2 : 1) {
+      const unsigned a = elts ? elts[pairs ? k - 1 : 0] : start + (pairs ? k - 1 : 0);
+      const unsigned b = elts ? elts[k] : start + k;
+
+      if ((nrm && !alike(src->normal, src->normal_stride, a, b, 3)) ||
+          (dif && !alike(src->diffuse, src->diffuse_stride, a, b, 1)) ||
+          (spc && !alike(src->specular, src->specular_stride, a, b, 1)))
+         return false;
+   }
+   return true;
+}
+
 unsigned
 sis315_tnl_lists(uint32_t *out, const uint32_t *elts, unsigned mode,
                  unsigned start, unsigned count, bool begin, bool end)

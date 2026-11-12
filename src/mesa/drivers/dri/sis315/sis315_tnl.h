@@ -37,6 +37,7 @@ struct sis315_tnl {
    bool texgen;			/* texgen or texture matrix on a stage */
    unsigned pending;		/* _NEW_* since the last image build */
    sis315_tnl_emit_func emit;
+   bool flat_inputs;		/* flat colours follow the compared vertex inputs */
 
    /* Scratch: CPU computed positions / coordinates, colours, indices */
    float *pos_tmp, *tex_tmp[2];
@@ -54,8 +55,9 @@ void sis315TnlValidate(struct gl_context *ctx, unsigned new_state);
 /* New submission, the init list resets the T&L registers */
 void sis315TnlStreamInit(struct sis315_context *smesa);
 
-/* Primitive start: T&L image and vertex format, or leaving T&L */
-void sis315TnlStartPrimitive(struct sis315_context *smesa);
+/* Primitive start: T&L image and vertex format (returns 0x8ae8 without
+ * the topology), or leaving T&L */
+uint32_t sis315TnlStartPrimitive(struct sis315_context *smesa, enum sis315_topo topo);
 void sis315TnlLeave(struct sis315_context *smesa);
 
 #endif
