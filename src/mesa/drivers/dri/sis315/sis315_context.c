@@ -20,6 +20,7 @@
 #include "sis315_tex.h"
 #include "sis315_tnl.h"
 #include "sis315_tris.h"
+#include "sis315_xtex.h"
 
 #include "main/api_exec.h"
 #include "main/context.h"
@@ -206,6 +207,7 @@ sis315CreateContext(gl_api api, const struct gl_config *glVisual,
    sis315DDInitState(smesa);
    sis315InitTriFuncs(ctx);
    sis315InitTnl(ctx);
+   sis315XtexInit(smesa);
    sis315DDInitSpanFuncs(ctx);
 
    sis315_cmdbuf_init(&smesa->cmdbuf);
@@ -239,6 +241,7 @@ fail:
    _mesa_free_context_data(ctx, true);
    sis315_cmdbuf_fini(&smesa->cmdbuf);
    sis315DestroyTnl(smesa);
+   sis315XtexDestroy(smesa);
    driDestroyOptionCache(&smesa->optionCache);
    align_free(smesa);
    return GL_FALSE;
@@ -269,6 +272,7 @@ sis315DestroyContext(__DRIcontext *driContextPriv)
 
    sis315_cmdbuf_fini(&smesa->cmdbuf);
    sis315DestroyTnl(smesa);
+   sis315XtexDestroy(smesa);
    sis315_bo_reference(&smesa->bitmap_bo, NULL);
    free(smesa->bitmap_texels);
    free(smesa->scratch);

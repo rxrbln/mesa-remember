@@ -271,8 +271,9 @@ sis315ChooseTexLayout(struct gl_context *ctx, unsigned nstages)
               (smesa->tex_swizzle == 1 && (nstages > 1 || smesa->tex[0]->swizzled));
    unsigned i;
 
-   /* The stipple pattern texture is linear */
-   if (ctx->Polygon.StippleFlag || ctx->Line.StippleFlag)
+   /* The stipple and smooth point textures are linear (sis315_xtex.c) */
+   if (ctx->Polygon.StippleFlag || ctx->Line.StippleFlag ||
+       ctx->Point.SmoothFlag)
       swz = false;
    for (i = 0; i < nstages; i++)
       if (!smesa->tex[i]->can_swizzle)

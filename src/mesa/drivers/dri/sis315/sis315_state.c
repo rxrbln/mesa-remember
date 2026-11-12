@@ -15,6 +15,7 @@
 #include "sis315_tex.h"
 #include "sis315_tnl.h"
 #include "sis315_tris.h"
+#include "sis315_xtex.h"
 
 #include "main/context.h"
 #include "main/framebuffer.h"
@@ -414,7 +415,7 @@ sis315EmitTextures(struct sis315_context *smesa)
 bool
 sis315EmitState(struct sis315_context *smesa, unsigned ndw)
 {
-   struct sis315_bo *bos[3 + SIS315_MAX_TEXTURES];
+   struct sis315_bo *bos[4 + SIS315_MAX_TEXTURES], *xbo;
    unsigned nr_bos = 0, i;
 
    if (smesa->clip_empty)
@@ -433,6 +434,8 @@ sis315EmitState(struct sis315_context *smesa, unsigned ndw)
       bos[nr_bos++] = smesa->depth_rb->cz_bo;
    for (i = 0; i < smesa->nstages; i++)
       bos[nr_bos++] = smesa->tex[i]->bo;
+   if ((xbo = sis315XtexBo(smesa)))
+      bos[nr_bos++] = xbo;
 
    if (!sis315BeginBatch(smesa, bos, nr_bos, 400 + ndw)) {
       fprintf(stderr, "sis315: render target and textures exceed video memory\n");
@@ -449,6 +452,8 @@ sis315EmitState(struct sis315_context *smesa, unsigned ndw)
    }
    if ((smesa->dirty & SIS315_UPLOAD_TEX) && smesa->nstages &&
        !sis315EmitTextures(smesa))
+      return false;
+   if ((smesa->dirty & SIS315_UPLOAD_TEX) && !sis315XtexEmit(smesa))
       return false;
 
    smesa->dirty = 0;
@@ -481,6 +486,8 @@ sis315ValidateState(struct gl_context *ctx)
 
    if (smesa->NewGLState & _SIS315_NEW_HWSTATE)
       sis315UpdateHWState(ctx);
+   sis315XtexValidate(ctx, smesa->NewGLState,
+                      smesa->NewGLState & _SIS315_NEW_HWSTATE);
 
    if (!smesa->Fallback)
       sis315ChooseRenderState(ctx);

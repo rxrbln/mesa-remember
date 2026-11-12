@@ -36,6 +36,7 @@
 #include "sis315_state.h"
 #include "sis315_tnl.h"
 #include "sis315_tris.h"
+#include "sis315_xtex.h"
 
 /* Share of the video memory one submission may reference */
 #define SIS315_BATCH_VRAM_PERCENT	70
@@ -141,7 +142,8 @@ sis315StartPrimitive(struct sis315_context *smesa, enum sis315_topo topo,
          sis315TnlLeave(smesa);
       smesa->burst_prim = sis315_prim_word(smesa->chip, smesa->hw_prim,
                                            smesa->flat_shade, smesa->cull_bit);
-      sis315_vtxfmt_init(smesa->chip, smesa->ntex, smesa->spec, &fmt);
+      sis315_vtxfmt_init(smesa->chip, smesa->ntex + sis315XtexSets(smesa),
+                         smesa->spec, &fmt);
       sis315_emit_vtxfmt(s, smesa->chip, smesa->burst_prim | topo, &fmt);
    }
    smesa->tnl_burst = smesa->tnl_emit;

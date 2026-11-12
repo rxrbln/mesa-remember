@@ -50,6 +50,17 @@
    DRI_CONF_OPT_I(sis315_zswizzle, def, 0, 2, \
                   "Board probe only, CPU depth access sees the raw layout: 1 Z swizzle, 2 also ZSwizzleMode")
 
+/* 3D-NOTES "Stipples and smooth points": the ICD's mask textures, 330 0x8b38 */
+#define DRI_CONF_SIS315_STIPPLE(def) \
+   DRI_CONF_OPT_I(sis315_stipple, def, 0, 2, \
+                  "Polygon / line stipple: 0 swrast, 1 hardware, 2 hardware, swrast for textured primitives with differing w")
+#define DRI_CONF_SIS315_LINE_PATTERN(def) \
+   DRI_CONF_OPT_I(sis315_line_pattern, def, 0, 2, \
+                  "Thin stippled lines by the 0x8b38 line pattern: 0 never, 1 330 class like the ICD, 2 also the 315 class (D3D HAL only, untested)")
+#define DRI_CONF_SIS315_POINT_SMOOTH(def) \
+   DRI_CONF_OPT_B(sis315_point_smooth, def, \
+                  "Smooth points larger than 1 through the ICD's alpha disc texture")
+
 struct sis315_context;
 
 struct sis315_screen {

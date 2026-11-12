@@ -41,6 +41,9 @@ files_sis315 = files(
   'sis315_tnlpack.h',
   'sis315_tris.c',
   'sis315_tris.h',
+  'sis315_xtex.c',
+  'sis315_xtex.h',
+  'sis315_xtexhw.h',
 )
 
 libsis315 = static_library(

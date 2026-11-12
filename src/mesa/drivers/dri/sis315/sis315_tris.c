@@ -40,6 +40,7 @@
 #include "sis315_state.h"
 #include "sis315_tnlpack.h"
 #include "sis315_tris.h"
+#include "sis315_xtex.h"
 
 static void sis315RasterPrimitive(struct gl_context *ctx, enum sis315_prim prim);
 static void sis315RenderPrimitive(struct gl_context *ctx, GLenum prim);
@@ -769,11 +770,12 @@ init_native_tab(void)
 #define DD_TRI_STIPPLE       (1 << 4)
 #define DD_TRI_OFFSET        (1 << 5)
 #define DD_LINE_STIPPLE      (1 << 7)
+#define DD_POINT_SMOOTH      (1 << 8)
 
-/* Stipples are not emulated yet (the ICD uses a pattern texture) */
+/* Stipples and smooth points: the ICD's textures (sis315_xtex.c) or swrast */
 #define LINE_FALLBACK (DD_LINE_STIPPLE)
 #define TRI_FALLBACK (DD_TRI_STIPPLE)
-#define ANY_FALLBACK_FLAGS (LINE_FALLBACK | TRI_FALLBACK)
+#define ANY_FALLBACK_FLAGS (LINE_FALLBACK | TRI_FALLBACK | DD_POINT_SMOOTH)
 #define ANY_RASTER_FLAGS (DD_TRI_LIGHT_TWOSIDE | DD_TRI_OFFSET | DD_TRI_UNFILLED)
 
 void
@@ -789,7 +791,8 @@ sis315ChooseRenderState(struct gl_context *ctx)
       (ctx->Polygon.StippleFlag ? DD_TRI_STIPPLE : 0) |
       ((ctx->Polygon.OffsetPoint || ctx->Polygon.OffsetLine ||
         ctx->Polygon.OffsetFill) ? DD_TRI_OFFSET : 0) |
-      (ctx->Line.StippleFlag ? DD_LINE_STIPPLE : 0);
+      (ctx->Line.StippleFlag ? DD_LINE_STIPPLE : 0) |
+      (sis315XtexPointSmooth(ctx) ? DD_POINT_SMOOTH : 0);
    GLuint index = 0;
 
    if (smesa->Fallback)
@@ -811,6 +814,7 @@ sis315ChooseRenderState(struct gl_context *ctx)
             smesa->draw_line = sis315_fallback_line;
          if (flags & TRI_FALLBACK)
             smesa->draw_tri = sis315_fallback_tri;
+         sis315XtexChooseRender(smesa, sis315_fallback_tri, sis315_fallback_line);
          index |= SIS315_FALLBACK_BIT;
       }
    }
@@ -1240,7 +1244,7 @@ sis315InitTriFuncs(struct gl_context *ctx)
    tnl->Driver.Render.Start = sis315RenderStart;
    tnl->Driver.Render.Finish = sis315RenderFinish;
    tnl->Driver.Render.PrimitiveNotify = sis315RenderPrimitive;
-   tnl->Driver.Render.ResetLineStipple = _swrast_ResetLineStipple;
+   tnl->Driver.Render.ResetLineStipple = sis315XtexResetLineStipple;
 
    tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
    tnl->Driver.Render.CopyPV = _tnl_copy_pv;
