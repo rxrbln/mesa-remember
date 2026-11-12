@@ -461,7 +461,7 @@ sis315ValidateState(struct gl_context *ctx)
 static void
 sis315DDInvalidateState(struct gl_context *ctx)
 {
-   const GLuint new_state = ctx->NewState;
+   GLuint new_state = ctx->NewState;
 
    if (new_state & (_NEW_SCISSOR | _NEW_BUFFERS | _NEW_VIEWPORT))
       _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
@@ -469,6 +469,9 @@ sis315DDInvalidateState(struct gl_context *ctx)
    _swrast_InvalidateState(ctx, new_state);
    _swsetup_InvalidateState(ctx, new_state);
    _tnl_InvalidateState(ctx, new_state);
+   /* Current values are no register state, except for T&L colour material */
+   if (!ctx->Light.Enabled || !ctx->Light.ColorMaterialEnabled)
+      new_state &= ~_NEW_CURRENT_ATTRIB;
    SIS315_CONTEXT(ctx)->NewGLState |= new_state;
 }
 
