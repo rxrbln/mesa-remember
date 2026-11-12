@@ -338,6 +338,7 @@ sis315SetupTargets(struct sis315_context *smesa, struct sis315_frame *f)
 
    f->has_depth = drb != NULL;
    f->zfmt = drb ? smesa->zfmt : SIS315_Z_NONE;
+   f->z_swizzle = drb ? smesa->z_swizzle : 0;
    memset(&f->depth, 0, sizeof(f->depth));
    if (drb) {
       bo = sis315_cmdbuf_add_bo(cb, drb->bo, SIS315_SUBMIT_BO_READ |

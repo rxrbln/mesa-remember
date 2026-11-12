@@ -21,6 +21,7 @@
 #include "sis315_ioctl.h"
 #include "sis315_state.h"
 #include "sis315_tex.h"
+#include "sis315_texlayout.h"
 
 static uint32_t
 sis315_tex_format(mesa_format format)
@@ -48,7 +49,8 @@ sis315_is_mipmap_filter(GLenum minf)
 /*
  * Level layout as the DDraw HAL allocates surfaces: start and pitch 16
  * byte aligned, DXT one pitch per row of 4x4 blocks (3D-NOTES "Surface
- * layout"); all levels in one buffer object.
+ * layout"); all levels in one buffer object.  A swizzled level keeps that
+ * footprint and pitch code (sisdx32 sub_baa36e90 codes the pitch first).
  */
 static bool
 sis315SetTexImages(struct sis315_context *smesa, struct gl_texture_object *tObj,
@@ -84,6 +86,7 @@ sis315SetTexImages(struct sis315_context *smesa, struct gl_texture_object *tObj,
    levels = MIN2(last - first + 1, SIS315_TEX_MAX_LEVELS);
 
    total = 0;
+   t->can_swizzle = true;
    for (i = 0; i < levels; i++) {
       const struct gl_texture_image *img = tObj->Image[0][i + first];
       unsigned bw, bh;
@@ -96,6 +99,9 @@ sis315SetTexImages(struct sis315_context *smesa, struct gl_texture_object *tObj,
       pitch = ALIGN(_mesa_format_row_stride(img->TexFormat, img->Width), 16);
       if (t->offsets[i] != total || t->pitches[i] != pitch)
          t->dirty = true;
+      if (!sis315_swz_pot(img->Width) || !sis315_swz_pot(img->Height) ||
+          img->Width >= SIS315_SWZ_MAX_SIZE || img->Height >= SIS315_SWZ_MAX_SIZE)
+         t->can_swizzle = false;
       t->offsets[i] = total;
       t->pitches[i] = pitch;
       total += ALIGN(pitch * ((img->Height + bh - 1) / bh), 16);
@@ -110,8 +116,11 @@ sis315SetTexImages(struct sis315_context *smesa, struct gl_texture_object *tObj,
    t->total_size = total;
    t->hwformat = hwformat;
    t->base_format = baseImage->_BaseFormat;
-
-   return sis315UploadTexImages(smesa, t);
+   if (!t->can_swizzle && t->swizzled) {
+      t->swizzled = false;
+      t->dirty = true;
+   }
+   return t->total_size != 0;
 }
 
 /* Stage block words: format, wrap, levels, filters, size, border */
@@ -249,6 +258,41 @@ sis315UpdateTextureEnv(struct gl_context *ctx, int hw_unit,
 }
 
 /*
+ * One layout for all stages of a draw (315 class: one 8a84 bit).  Like the
+ * D3D HAL mode 1 swizzles textures used with two stages and keeps a
+ * swizzled texture so when it is drawn alone; there is no way back to
+ * linear except a texture that cannot be swizzled in the same draw.
+ */
+static bool
+sis315ChooseTexLayout(struct gl_context *ctx, unsigned nstages)
+{
+   struct sis315_context *smesa = SIS315_CONTEXT(ctx);
+   bool swz = smesa->tex_swizzle == 2 ||
+              (smesa->tex_swizzle == 1 && (nstages > 1 || smesa->tex[0]->swizzled));
+   unsigned i;
+
+   /* The stipple pattern texture is linear */
+   if (ctx->Polygon.StippleFlag || ctx->Line.StippleFlag)
+      swz = false;
+   for (i = 0; i < nstages; i++)
+      if (!smesa->tex[i]->can_swizzle)
+         swz = false;
+
+   for (i = 0; i < nstages; i++) {
+      struct sis315_tex_obj *t = smesa->tex[i];
+
+      if (t->swizzled != swz) {
+         t->swizzled = swz;
+         t->dirty = true;
+      }
+      if (!sis315UploadTexImages(smesa, t))
+         return false;
+   }
+   smesa->frame.tex_swizzle = swz && nstages;
+   return true;
+}
+
+/*
  * Both stages; a single enabled GL unit 1 is mapped onto stage 0.  The
  * stage count goes to 0x8b00 [14:12] (sis315UpdateHWState).
  */
@@ -275,6 +319,10 @@ sis315UpdateTextureState(struct gl_context *ctx)
       smesa->tex[i] = NULL;
    for (i = 0; i < units && ok; i++)
       ok = sis315UpdateTextureUnit(ctx, i);
+
+   smesa->frame.tex_swizzle = false;
+   if (ok && smesa->tex[0])
+      ok = sis315ChooseTexLayout(ctx, smesa->tex[1] ? 2 : 1);
 
    if (!ok) {
       smesa->tex[0] = NULL;

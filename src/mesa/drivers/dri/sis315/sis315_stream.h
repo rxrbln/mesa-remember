@@ -111,6 +111,9 @@ struct sis315_frame {
    bool cz_zwrite;	/* 8a84 bit 27: depth test with depth writes */
    unsigned cz_bo;
    uint32_t cz_pitch, cz_grid, cz_zword;
+   /* 315 class layouts: Morton textures, Z swizzle 1 (8a84) / 2 (+ 8b08) */
+   bool tex_swizzle;
+   unsigned z_swizzle;
 };
 
 struct sis315_texunit {

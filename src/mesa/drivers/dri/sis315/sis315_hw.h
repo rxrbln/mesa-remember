@@ -254,6 +254,17 @@ sis315_is_330(const struct sis315_chip *chip)
 #define SIS315_8A84_CZ_ZWRITE		0x08000000u
 #define SIS315_CZ_CLEAR_TRIGGER		0x40u
 
+/*
+ * Memory layouts (TILING-NOTES): 315 class texture swizzle for all stages
+ * (D3D HAL), Z swizzle with Z in whole 8x4 blocks (ICD ZSwizzle /
+ * ZSwizzleMode, in-block order OPEN)
+ */
+#define SIS315_8A84_TEX_SWIZZLE		0x00200000u
+#define SIS315_8A84_Z_SWIZZLE		0x00001000u
+#define SIS315_ZSET_Z_SWIZZLE_MODE	0x08000000u	/* 8b08 bit 27 */
+#define SIS315_ZSWZ_BLOCK_W		8
+#define SIS315_ZSWZ_BLOCK_H		4
+
 /* The ICD maps the 661 to family 0x800 */
 static inline bool
 sis315_has_coarse_z(const struct sis315_chip *chip)

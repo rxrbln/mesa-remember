@@ -172,6 +172,11 @@ sis315CreateContext(gl_api api, const struct gl_config *glVisual,
                      driQueryOptionb(&smesa->optionCache, "sis315_coarsez");
    smesa->zfill = driQueryOptionb(&smesa->optionCache, "sis315_zfill");
    smesa->strips = driQueryOptioni(&smesa->optionCache, "sis315_strips");
+   if (!sis315_is_330(smesa->chip)) {
+      smesa->tex_swizzle = driQueryOptioni(&smesa->optionCache, "sis315_texswizzle");
+      smesa->z_swizzle = glVisual->depthBits ?
+                         driQueryOptioni(&smesa->optionCache, "sis315_zswizzle") : 0;
+   }
 
    _swrast_CreateContext(ctx);
    _vbo_CreateContext(ctx, false);

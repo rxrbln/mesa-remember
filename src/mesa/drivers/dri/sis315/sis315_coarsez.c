@@ -136,6 +136,19 @@ sis315ClearDepth(struct sis315_context *smesa, GLbitfield mask,
       }
    }
 
+   /*
+    * Z swizzle: 2D fills only of whole 8x4 blocks (D3D HAL Clear), a full
+    * clear covers the padding blocks of the allocation
+    */
+   if (fill && smesa->z_swizzle) {
+      if (full) {
+         w = ALIGN(w, SIS315_ZSWZ_BLOCK_W);
+         h = ALIGN(h, SIS315_ZSWZ_BLOCK_H);
+      } else if ((x | w) % SIS315_ZSWZ_BLOCK_W || (y | h) % SIS315_ZSWZ_BLOCK_H) {
+         fill = false;
+      }
+   }
+
    /* The coarse Z state of the frame block may change */
    smesa->dirty |= SIS315_UPLOAD_FRAME;
    if (fill) {

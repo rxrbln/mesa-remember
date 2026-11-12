@@ -244,6 +244,13 @@ sis315_dstset(const struct sis315_frame *f)
           ((c->pitch >> 2) & 0xfff);
 }
 
+/* 8b08 bit 27 of Z swizzle mode 2 */
+static uint32_t
+sis315_zset_swizzle(const struct sis315_frame *f)
+{
+   return f->z_swizzle > 1 ? SIS315_ZSET_Z_SWIZZLE_MODE : 0;
+}
+
 static void
 sis315_emit_target(struct sis315_stream *s, const struct sis315_frame *f,
                    uint32_t zset)
@@ -251,7 +258,8 @@ sis315_emit_target(struct sis315_stream *s, const struct sis315_frame *f,
    const struct sis315_surface *c = &f->color;
    const struct sis315_surface *z = &f->depth;
 
-   sis315_reg(s, SIS315_REG_ZSET, zset | (f->has_depth ? (z->pitch >> 2) & 0xfff : 0));
+   sis315_reg(s, SIS315_REG_ZSET, zset | sis315_zset_swizzle(f) |
+              (f->has_depth ? (z->pitch >> 2) & 0xfff : 0));
    sis315_reg(s, SIS315_REG_ZMASK, f->zmask);
    if (f->has_depth)
       sis315_reloc(s, SIS315_REG_ZADDR, z->bo, z->offset, 0);
@@ -273,14 +281,16 @@ sis315_emit_clipf(struct sis315_stream *s, float y0, float y1, float x0,
    sis315_reg(s, SIS315_REG_CLIPF(3), sis315_fui(x1));
 }
 
-/* 8a84 of the frame state: coarse Z mode 1 while drawing */
+/* 8a84 of the frame state: coarse Z mode 1 while drawing, layouts */
 static uint32_t
 sis315_frame_8a84(const struct sis315_chip *chip, const struct sis315_frame *f)
 {
    if (sis315_is_330(chip))
       return 0x84060000;
    return 0x04000000 | (f->cz ? SIS315_8A84_CZ_MODE1 : 0) |
-          (f->cz && f->cz_zwrite ? SIS315_8A84_CZ_ZWRITE : 0);
+          (f->cz && f->cz_zwrite ? SIS315_8A84_CZ_ZWRITE : 0) |
+          (f->tex_swizzle ? SIS315_8A84_TEX_SWIZZLE : 0) |
+          (f->z_swizzle ? SIS315_8A84_Z_SWIZZLE : 0);
 }
 
 /* 8a84 and the coarse Z images in the ICD's order */
@@ -487,7 +497,7 @@ sis315_emit_clear3d(struct sis315_stream *s, const struct sis315_chip *chip,
       sis315_emit_cz(s, f, sis315_frame_8a84(chip, f) | SIS315_8A84_CZ_ZWRITE);
    if (zs && f->has_depth) {
       sis315_reg(s, SIS315_REG_ZSET, 0xf0000000 | (f->zset & 0x00070000) |
-                 sis315_zset_format(chip, f->zfmt) |
+                 sis315_zset_format(chip, f->zfmt) | sis315_zset_swizzle(f) |
                  ((f->depth.pitch >> 2) & 0xfff));
       sis315_reloc(s, SIS315_REG_ZADDR, f->depth.bo, f->depth.offset, 0);
    }
@@ -571,7 +581,9 @@ sis315_emit_bitmap(struct sis315_stream *s, const struct sis315_chip *chip,
    sis315_reg(s, SIS315_REG_ENABLE1, f->en1 | 0x10000000);
    sis315_reg(s, SIS315_REG_DSTSET, sis315_dstset(f));
    sis315_reloc(s, SIS315_REG_DSTADDR, f->color.bo, f->color.offset, 0);
-   sis315_reg(s, SIS315_REG_8A84, (r8a84 & 0xe7ffffff) | (is330 ? 0x60000 : 0));
+   /* The bitmap texture is linear, Z keeps its layout */
+   sis315_reg(s, SIS315_REG_8A84, (r8a84 & 0xe7ffffff) | (is330 ? 0x60000 : 0) |
+              (!is330 && f->z_swizzle ? SIS315_8A84_Z_SWIZZLE : 0));
    sis315_reg(s, stage + SIS315_TEX_CTL, (SIS315_BITMAP_TEXFMT << 24) |
               SIS315_WRAP_S_REPEAT | SIS315_WRAP_T_REPEAT | (is330 ? 1 : 4));
    sis315_reg(s, stage + SIS315_TEX_FILTER, 0);

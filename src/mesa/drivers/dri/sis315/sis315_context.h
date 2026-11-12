@@ -63,6 +63,8 @@ struct sis315_tex_obj {
    bool dirty;			/* system memory images changed */
    uint32_t hwformat;		/* SIS315_TEXFMT_* */
    GLenum base_format;
+   bool can_swizzle;		/* power of two levels below 2048 */
+   bool swizzled;		/* video memory copy in the Morton layout */
 };
 
 static inline struct sis315_tex_obj *
@@ -250,6 +252,8 @@ struct sis315_context {
    bool dxt;
    bool coarse_z;		/* sis315_coarsez and kernel support */
    bool zfill;			/* sis315_zfill: Z24S8 clears by 2D fills */
+   int tex_swizzle;		/* sis315_texswizzle: 0 off, 1 multitexture, 2 all */
+   int z_swizzle;		/* sis315_zswizzle, probe only */
 };
 
 #define SIS315_CONTEXT(ctx)	((struct sis315_context *)(ctx))

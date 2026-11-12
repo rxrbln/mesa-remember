@@ -42,6 +42,14 @@
    DRI_CONF_OPT_I(sis315_strips, def, 0, 2, \
                   "Native strips / fans: 0 lists only, 1 on, 2 also flat shaded ones with the last vertex assumed (untested)")
 
+/* TILING-NOTES: D3D HAL Morton textures (8a84 bit 21), Z swizzle 8x4 blocks */
+#define DRI_CONF_SIS315_TEXSWIZZLE(def) \
+   DRI_CONF_OPT_I(sis315_texswizzle, def, 0, 2, \
+                  "Morton texture layout on the 315 class: 0 linear, 1 with two stages as the D3D HAL, 2 every power of two texture (untested)")
+#define DRI_CONF_SIS315_ZSWIZZLE(def) \
+   DRI_CONF_OPT_I(sis315_zswizzle, def, 0, 2, \
+                  "Board probe only, CPU depth access sees the raw layout: 1 Z swizzle, 2 also ZSwizzleMode")
+
 struct sis315_context;
 
 struct sis315_screen {

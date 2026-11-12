@@ -41,9 +41,11 @@ static const driOptionDescription sis315_driconf[] = {
       DRI_CONF_SIS315_COARSEZ(false)
       DRI_CONF_SIS315_ZFILL(true)
       DRI_CONF_SIS315_STRIPS(1)
+      DRI_CONF_SIS315_TEXSWIZZLE(0)
    DRI_CONF_SECTION_END
    DRI_CONF_SECTION_DEBUG
       DRI_CONF_NO_RAST(false)
+      DRI_CONF_SIS315_ZSWIZZLE(0)
    DRI_CONF_SECTION_END
 };
 
@@ -425,9 +427,12 @@ sis315_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
    if (drb && drawable->w > 0 && drawable->h > 0) {
       bool new_depth = false;
 
-      const unsigned width = drawable->w + sis315_z_extra_width(sscreen->chip);
+      /* Z swizzle: whole 8x4 blocks (SiSCreateDDrawDepthSurface) */
+      const unsigned bw = smesa->z_swizzle ? SIS315_ZSWZ_BLOCK_W : 1;
+      const unsigned bh = smesa->z_swizzle ? SIS315_ZSWZ_BLOCK_H : 1;
+      const unsigned width = ALIGN(drawable->w, bw) + sis315_z_extra_width(sscreen->chip);
       const unsigned pitch = ALIGN(width * drb->cpp, 16);
-      const uint64_t size = (uint64_t) pitch * drawable->h;
+      const uint64_t size = (uint64_t) pitch * ALIGN(drawable->h, bh);
 
       if (!drb->bo || drb->pitch != pitch || drb->bo->size < size) {
          struct sis315_bo *bo = sis315_bo_create(&sscreen->bom,

@@ -30,6 +30,7 @@
 #include "sis315_ioctl.h"
 #include "sis315_swap.h"
 #include "sis315_tex.h"
+#include "sis315_texlayout.h"
 
 void
 sis315DestroyTexObj(struct sis315_context *smesa, struct sis315_tex_obj *t)
@@ -46,7 +47,10 @@ sis315DestroyTexObj(struct sis315_context *smesa, struct sis315_tex_obj *t)
    sis315_bo_reference(&t->bo, NULL);
 }
 
-/* One level into the buffer object, block rows for DXT */
+/*
+ * One level into the buffer object, block rows for DXT; Morton order of
+ * texels or 4x4 blocks inside the linear level footprint when swizzled
+ */
 static void
 sis315UploadLevel(struct sis315_context *smesa, struct sis315_tex_obj *t,
                   GLubyte *map, int hwlevel)
@@ -71,10 +75,18 @@ sis315UploadLevel(struct sis315_context *smesa, struct sis315_tex_obj *t,
       return;
 
    dst = map + t->offsets[hwlevel];
-   for (row = 0; row < rows; row++) {
-      sis315_copy_swapped(dst, src, rowBytes, bw > 1 ? 1 : elem);
-      dst += t->pitches[hwlevel];
-      src += srcStride;
+   if (t->swizzled) {
+      const unsigned cols = (img->Width + bw - 1) / bw;
+      const unsigned size = _mesa_get_format_bytes(img->TexFormat);
+
+      sis315_swizzle_level(dst, src, srcStride, cols, rows, size,
+                           bw == 1 && sis315_swap_needed(elem) ? elem : 0);
+   } else {
+      for (row = 0; row < rows; row++) {
+         sis315_copy_swapped(dst, src, rowBytes, bw > 1 ? 1 : elem);
+         dst += t->pitches[hwlevel];
+         src += srcStride;
+      }
    }
 
    ctx->Driver.UnmapTextureImage(ctx, img, 0);

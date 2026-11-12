@@ -31,6 +31,7 @@ files_sis315 = files(
   'sis315_swap.h',
   'sis315_tex.c',
   'sis315_tex.h',
+  'sis315_texlayout.h',
   'sis315_texstate.c',
   'sis315_tnl.c',
   'sis315_tnl.h',
