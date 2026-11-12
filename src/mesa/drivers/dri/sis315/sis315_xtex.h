@@ -29,5 +29,7 @@ struct sis315_bo *sis315XtexBo(const struct sis315_context *smesa);
 /* Stage block of the extra texture, 0x8b38 (SIS315_UPLOAD_TEX) */
 bool sis315XtexEmit(struct sis315_context *smesa);
 void sis315XtexResetLineStipple(struct gl_context *ctx);
+/* No extra texture in the frame state (glBitmap's own stage 0 quad) */
+void sis315XtexNone(struct sis315_context *smesa);
 
 #endif

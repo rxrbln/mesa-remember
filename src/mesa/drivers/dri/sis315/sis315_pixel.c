@@ -33,6 +33,7 @@
 #include "sis315_pixel.h"
 #include "sis315_span.h"
 #include "sis315_state.h"
+#include "sis315_xtex.h"
 
 /* The ICD keeps a 512x512 16 bpp ring; tiles keep one texture below it */
 #define SIS315_BITMAP_RING	(256 * 1024)
@@ -226,6 +227,7 @@ sis315_bitmap_hw(struct gl_context *ctx, GLint px, GLint py,
    if (smesa->NewGLState)
       sis315ValidateState(ctx);
    sis315FlushVertices(smesa);
+   sis315XtexNone(smesa);
 
    /* Texturing does not apply to the ICD's bitmaps */
    if ((smesa->Fallback & ~SIS315_FALLBACK_TEXTURE) || !smesa->draw_rb ||

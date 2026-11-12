@@ -208,6 +208,13 @@ sis315XtexValidate(struct gl_context *ctx, GLuint new_state, bool hw_state)
       x->lst_valid = false;
 }
 
+void
+sis315XtexNone(struct sis315_context *smesa)
+{
+   if (smesa->xtex)
+      xtex_select(smesa, SIS315_XTEX_NONE);
+}
+
 bool
 sis315XtexPointSmooth(struct gl_context *ctx)
 {
