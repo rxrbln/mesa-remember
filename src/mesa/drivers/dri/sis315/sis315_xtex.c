@@ -167,13 +167,20 @@ static bool
 xtex_select(struct sis315_context *smesa, enum sis315_xtex_kind kind)
 {
    struct sis315_xtex *x = smesa->xtex;
-   uint32_t en0 = x->en0, en1 = x->en1;
+   uint32_t en0, en1;
 
    if (kind == x->cur)
       return true;
    sis315FlushVertices(smesa);
    if (!xtex_upload(smesa, kind))
       return false;
+   /* Without an extra texture the frame holds the plain enables */
+   if (x->cur == SIS315_XTEX_NONE) {
+      x->en0 = smesa->frame.en0;
+      x->en1 = smesa->frame.en1;
+   }
+   en0 = x->en0;
+   en1 = x->en1;
    x->cur = kind;
    x->stage = smesa->nstages;
    sis315_xtex_enables(kind, x->stage, &en0, &en1);
