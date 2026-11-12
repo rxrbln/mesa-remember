@@ -282,6 +282,9 @@ sis315ChooseTexLayout(struct gl_context *ctx, unsigned nstages)
       struct sis315_tex_obj *t = smesa->tex[i];
 
       if (t->swizzled != swz) {
+         if (SIS315_DEBUG & DEBUG_DRI)
+            fprintf(stderr, "sis315: texture %u %s\n", t->base.Name,
+                    swz ? "swizzled" : "linear");
          t->swizzled = swz;
          t->dirty = true;
       }
