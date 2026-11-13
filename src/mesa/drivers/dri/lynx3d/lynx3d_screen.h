@@ -44,6 +44,24 @@
    DRI_CONF_OPT_I(lynx3d_caps3d, def, -1, 0x7fffffff, \
                   "Caps3D quirk word override (D3D-NOTES Default Caps3D), -1 the kernel's")
 
+/* Hardware features, the board probe of each in DRIVER-NOTES "Mesa driver" */
+#define DRI_CONF_LYNX3D_HWLINES(def) \
+   DRI_CONF_OPT_B(lynx3d_hwlines, def, "One pixel lines by the line draw commands")
+#define DRI_CONF_LYNX3D_HWPOINTS(def) \
+   DRI_CONF_OPT_B(lynx3d_hwpoints, def, "One pixel points by the point draw command")
+#define DRI_CONF_LYNX3D_LOD_BIAS(def) \
+   DRI_CONF_OPT_B(lynx3d_lod_bias, def, "Texture LOD bias in CMD2 (Lynx3DM / 3DM+, encoding inferred)")
+#define DRI_CONF_LYNX3D_TABLE_FOG(def) \
+   DRI_CONF_OPT_B(lynx3d_table_fog, def, "Fog by the Z indexed global fog table (vertex fog without)")
+#define DRI_CONF_LYNX3D_AA(def) \
+   DRI_CONF_OPT_B(lynx3d_aa, def, "Smooth lines and polygons by the antialiased draw commands (untested)")
+#define DRI_CONF_LYNX3D_HWCLIP(def) \
+   DRI_CONF_OPT_B(lynx3d_hwclip, def, "Scissor by the 3D clip registers DPRAC / DPRB0 (untested)")
+#define DRI_CONF_LYNX3D_TEX2(def) \
+   DRI_CONF_OPT_B(lynx3d_tex2, def, "Second texture unit where the kernel accepts it (untested)")
+#define DRI_CONF_LYNX3D_FB8888(def) \
+   DRI_CONF_OPT_B(lynx3d_fb8888, def, "32 bpp render targets with Z16 (untested, the vendor renders 16 bpp only)")
+
 #define DRI_CONF_LYNX3D_STRIPS(def) \
    DRI_CONF_OPT_B(lynx3d_strips, def, "Strips and fans by one vertex per triangle (vertex set rotation)")
 
@@ -65,6 +83,14 @@ struct lynx3d_quirks {
    unsigned z_max_width;		/* drawables from this width on without Z (0820: 800) */
    bool force_zupdate;		/* CMD0 bit 27 always (rev 0xb0) */
    bool psr;			/* CMD2 bit 8, CMD1 bit 30 with nearest filtering (rev >= 0xb1) */
+   /* Hardware features beyond the vendor HAL's use (driconf) */
+   bool hw_lines, hw_points;	/* draw commands 1 / 2 / 3 */
+   bool lod_bias;		/* CMD2 [8:5] (0720, not with psr's bit 8) */
+   bool table_fog;		/* CMD1 [16:15] = 11, DPR300 table */
+   bool aa;			/* draw commands 4 / 5 / 6 */
+   bool hwclip;			/* scissor in DPRAC / DPRB0 */
+   bool tex2;			/* second texture, LYNX3D_PARAM_TEX2 */
+   bool fb8888;			/* 32 bpp targets */
 };
 
 struct lynx3d_screen {
@@ -75,6 +101,7 @@ struct lynx3d_screen {
    uint32_t pci_id, pci_rev;
    bool tested;
    bool tex2;			/* kernel accepts the second texture */
+   bool dma;			/* submissions run by bus master DMA */
    bool flip;
    uint64_t vram_size;
    uint64_t vram_avail;

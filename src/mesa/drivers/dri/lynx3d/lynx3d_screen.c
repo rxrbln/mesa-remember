@@ -32,6 +32,14 @@
 static const driOptionDescription lynx3d_driconf[] = {
    DRI_CONF_SECTION_QUALITY
       DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
+      DRI_CONF_LYNX3D_HWLINES(true)
+      DRI_CONF_LYNX3D_HWPOINTS(true)
+      DRI_CONF_LYNX3D_LOD_BIAS(true)
+      DRI_CONF_LYNX3D_TABLE_FOG(true)
+      DRI_CONF_LYNX3D_AA(false)
+      DRI_CONF_LYNX3D_HWCLIP(false)
+      DRI_CONF_LYNX3D_TEX2(false)
+      DRI_CONF_LYNX3D_FB8888(false)
    DRI_CONF_SECTION_END
    DRI_CONF_SECTION_PERFORMANCE
       DRI_CONF_LYNX3D_DXT(true)
@@ -131,6 +139,17 @@ lynx3d_init_quirks(struct lynx3d_screen *screen, uint32_t caps3d)
    q->force_zupdate = caps3d & LYNX3D_CAPS3D_FORCE_ZUPDATE;
    q->psr = c0720 && screen->pci_rev >= 0xb1 && (caps3d & LYNX3D_CAPS3D_PSR);
 
+   q->hw_lines = driQueryOptionb(&screen->optionCache, "lynx3d_hwlines");
+   q->hw_points = driQueryOptionb(&screen->optionCache, "lynx3d_hwpoints");
+   q->lod_bias = c0720 && !q->psr && driQueryOptionb(&screen->optionCache, "lynx3d_lod_bias");
+   q->table_fog = driQueryOptionb(&screen->optionCache, "lynx3d_table_fog");
+   q->aa = driQueryOptionb(&screen->optionCache, "lynx3d_aa");
+   q->hwclip = driQueryOptionb(&screen->optionCache, "lynx3d_hwclip");
+   /* texture 2 vertices only through the bus master path (uAPI) */
+   q->tex2 = screen->tex2 && screen->dma &&
+             driQueryOptionb(&screen->optionCache, "lynx3d_tex2");
+   q->fb8888 = driQueryOptionb(&screen->optionCache, "lynx3d_fb8888");
+
    if (getenv("LYNX3D_DEBUG"))
       fprintf(stderr, "lynx3d: %s rev 0x%02x Caps3D 0x%08x\n",
               screen->chip->name, screen->pci_rev, caps3d);
@@ -163,12 +182,17 @@ lynx3dGetParam(int fd, uint32_t param, uint64_t *value)
    return ret;
 }
 
-/* 16 bit render targets and Z16 only, like the D3D HAL (D3D-NOTES "Targets") */
+/*
+ * 16 bit render targets and Z16, like the D3D HAL (D3D-NOTES "Targets");
+ * 8888 (CMD1 [22:21] = 10) with lynx3d_fb8888
+ */
 static const __DRIconfig **
-lynx3dFillInModes(void)
+lynx3dFillInModes(bool fb8888)
 {
-   static const mesa_format formats[1] = {
+   static const mesa_format formats[3] = {
       MESA_FORMAT_B5G6R5_UNORM,
+      MESA_FORMAT_B8G8R8X8_UNORM,
+      MESA_FORMAT_B8G8R8A8_UNORM,
    };
    static const GLenum back_buffer_modes[] = {
       __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
@@ -179,7 +203,7 @@ lynx3dFillInModes(void)
    __DRIconfig **configs = NULL;
    unsigned i;
 
-   for (i = 0; i < ARRAY_SIZE(formats); i++) {
+   for (i = 0; i < (fb8888 ? ARRAY_SIZE(formats) : 1); i++) {
       __DRIconfig **new_configs;
 
       new_configs = driCreateConfigs(formats[i], depth_bits, stencil_bits,
@@ -334,14 +358,22 @@ lynx3dInitScreen(__DRIscreen *sPriv)
       screen->vram_avail = screen->vram_size;
    if (lynx3dGetParam(sPriv->fd, LYNX3D_PARAM_TEX2, &value) == 0)
       screen->tex2 = value;
+   if (lynx3dGetParam(sPriv->fd, LYNX3D_PARAM_DMA, &value) == 0)
+      screen->dma = value;
    if (lynx3dGetParam(sPriv->fd, LYNX3D_PARAM_FLIP, &value) == 0)
       screen->flip = value;
 
    if (!lynx3d_bo_manager_init(&screen->bom, sPriv->fd))
       goto fail;
 
-   driParseOptionInfo(&screen->optionCache, lynx3d_driconf,
-                      ARRAY_SIZE(lynx3d_driconf));
+   /* Defaults, then drirc and the environment for the screen's decisions */
+   driOptionCache options;
+
+   memset(&options, 0, sizeof(options));
+   driParseOptionInfo(&options, lynx3d_driconf, ARRAY_SIZE(lynx3d_driconf));
+   driParseConfigFiles(&screen->optionCache, &options, sPriv->myNum,
+                       "lynx3d", NULL, NULL, NULL, 0, NULL, 0);
+   driDestroyOptionCache(&options);
    if (lynx3dGetParam(sPriv->fd, LYNX3D_PARAM_CAPS3D, &value))
       value = lynx3d_default_caps3d(screen);
    lynx3d_init_quirks(screen, value);
@@ -349,7 +381,7 @@ lynx3dInitScreen(__DRIscreen *sPriv)
    sPriv->extensions = lynx3dScreenExtensions;
    sPriv->max_gl_compat_version = 13;
 
-   return lynx3dFillInModes();
+   return lynx3dFillInModes(screen->q.fb8888);
 
 fail:
    free(screen);

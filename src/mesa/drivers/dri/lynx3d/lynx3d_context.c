@@ -130,11 +130,13 @@ lynx3dCreateContext(gl_api api, const struct gl_config *glVisual,
 
    LYNX3D_DEBUG = parse_debug_string(getenv("LYNX3D_DEBUG"), debug_control);
 
-   /* The second texture's registers are OPEN (D3D-NOTES), one unit */
-   ctx->Const.MaxTextureUnits = 1;
-   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 1;
-   ctx->Const.MaxTextureCoordUnits = 1;
-   ctx->Const.MaxCombinedTextureImageUnits = 1;
+   /* Texture 2 only with lynx3d_tex2 where the kernel accepts it */
+   ctx->Const.MaxTextureUnits = screen->q.tex2 ? 2 : 1;
+   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits =
+      ctx->Const.MaxTextureUnits;
+   ctx->Const.MaxTextureCoordUnits = ctx->Const.MaxTextureUnits;
+   ctx->Const.MaxCombinedTextureImageUnits = ctx->Const.MaxTextureUnits;
+   ctx->Const.MaxTextureLodBias = 7.0f;
 
    ctx->Const.MaxTextureSize = LYNX3D_MAX_TEXTURE_SIZE;
    ctx->Const.Max3DTextureLevels = 1;

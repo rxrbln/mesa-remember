@@ -50,13 +50,15 @@
 #define LYNX3D_V_COLOR			4
 #define LYNX3D_V_SPEC			5
 #define LYNX3D_V_TEX			6
-#define LYNX3D_MAX_VERTEX_DWORDS	9
+#define LYNX3D_V_TEX2			9
+#define LYNX3D_MAX_VERTEX_DWORDS	11
 
 typedef union {
    struct {
       float x, y, z, w;
       uint32_t color, spec;
       float s, t, q;
+      float s2, t2;
    } v;
    float f[LYNX3D_MAX_VERTEX_DWORDS];
    uint32_t ui[LYNX3D_MAX_VERTEX_DWORDS];
@@ -68,6 +70,7 @@ struct lynx3d_tex_obj {
    struct lynx3d_bo *bo;
    uint32_t offsets[LYNX3D_MAX_LEVELS];
    uint32_t total_size;		/* chain as the kernel counts it */
+   uint32_t min_size;		/* bo size the kernel wants as texture 2 */
    int first_level;
    unsigned levels;		/* in bo, down to 1 x 1 with mipmaps */
    unsigned log2w, log2h;	/* GL size of first_level */
@@ -94,7 +97,7 @@ struct lynx3d_renderbuffer {
    __DRIdrawable *dPriv;
 
    /* Big-endian hosts: byte swapped copy of the mapped rows */
-   uint16_t *swap;
+   void *swap;
    unsigned swap_row, swap_rows;
    GLbitfield swap_mode;
 
@@ -139,6 +142,7 @@ struct lynx3d_context {
 
    /* Hardware vertex: FVF groups, Go bits of a draw, coordinate limits */
    uint32_t fvf;
+   uint32_t go_base;		/* ALL_GO, two textures */
    unsigned hw_vsize;		/* dwords */
    uint32_t go;
    bool flat;
@@ -149,9 +153,11 @@ struct lynx3d_context {
    float tex_w, tex_h;		/* texels of the base level */
    float texel_off;		/* 0.5 with bilinear filters */
    bool rebase;			/* wrap / mirror: u, v moved by even integers */
+   float tex2_w, tex2_h;
+   bool rebase2;
    /* Per triangle texture coordinate parameters the sets were sent with */
    float tp_scale;		/* 1/W scale, 0: affine */
-   float tp_bu, tp_bv;
+   float tp_bu, tp_bv, tp_bu2, tp_bv2;
 
    /* Vertex sets as the engine holds them after the last packet */
    const lynx3dVertex *hwset[3];
@@ -177,6 +183,11 @@ struct lynx3d_context {
    lynx3d_line_func draw_line;
    lynx3d_tri_func draw_tri;
 
+   /* Draw command (CMD1 [2:0]) in the engine and per primitive class */
+   uint32_t hw_draw, tri_cmd;
+   bool line_aa, hw_line_on, hw_point_on;
+   unsigned point_gen;		/* == gen: the sets hold points */
+
    bool cull_pos, cull_neg;	/* culled by the sign of the y down window area */
    float line_width, point_size;
    bool strips;			/* lynx3d_strips */
@@ -189,13 +200,16 @@ struct lynx3d_context {
    uint32_t cmd2_pulse;		/* one cycle bits of the next CMD2 write */
    uint32_t ckey_mask;		/* DPRA8 */
    uint32_t z_init;		/* DPR94 */
-   bool palette_on;
-   uint32_t palette[LYNX3D_PALETTE_DWORDS];
+   bool palette_on;		/* CI8 texture bound */
+   bool lut_on;			/* DPR300 holds palette[] */
+   uint32_t palette[LYNX3D_PALETTE_DWORDS];	/* CI8 palette or fog table */
+   bool fog_table;
+   uint32_t clip0, clip1;	/* DPRAC, DPRB0 */
    bool alpha_blend_test;	/* 0820: alpha test approximated by blending */
 
    /* Texture 1 (lynx3d_tex.c): CMD0 / CMD2 fields, blend, morph alpha */
-   struct lynx3d_tex_obj *tex;
-   uint32_t tex_cmd0, tex_cmd2;
+   struct lynx3d_tex_obj *tex, *tex2;
+   uint32_t tex_cmd0, tex_cmd2, tex2_blend;
    uint8_t morph;
 
    /* Current render target */

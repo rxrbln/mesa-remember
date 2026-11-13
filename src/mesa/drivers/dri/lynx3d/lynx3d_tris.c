@@ -61,6 +61,7 @@ static const GLenum reduced_prim[GL_POLYGON + 1] = {
 struct lynx3d_tp {
    float scale;		/* 0: affine */
    float bu, bv;
+   float bu2, bv2;	/* texture 2 */
 };
 
 #define LYNX3D_F_2		0x40000000	/* 2.0f */
@@ -114,7 +115,7 @@ static void
 lynx3d_tp_none(const struct lynx3d_context *lmesa, const lynx3dVertex *a,
                const lynx3dVertex *b, const lynx3dVertex *c, struct lynx3d_tp *p)
 {
-   p->scale = p->bu = p->bv = 0.0f;
+   p->scale = p->bu = p->bv = p->bu2 = p->bv2 = 0.0f;
 }
 
 static void
@@ -122,10 +123,21 @@ lynx3d_tp_tex(const struct lynx3d_context *lmesa, const lynx3dVertex *a,
               const lynx3dVertex *b, const lynx3dVertex *c, struct lynx3d_tp *p)
 {
    p->scale = lynx3d_rhw_scale(a->v.w, b->v.w, c->v.w);
-   p->bu = p->bv = 0.0f;
+   p->bu = p->bv = p->bu2 = p->bv2 = 0.0f;
    if (lmesa->rebase) {
       p->bu = lynx3d_rebase3(a->v.s, b->v.s, c->v.s);
       p->bv = lynx3d_rebase3(a->v.t, b->v.t, c->v.t);
+   }
+}
+
+static void
+lynx3d_tp_tex2(const struct lynx3d_context *lmesa, const lynx3dVertex *a,
+               const lynx3dVertex *b, const lynx3dVertex *c, struct lynx3d_tp *p)
+{
+   lynx3d_tp_tex(lmesa, a, b, c, p);
+   if (lmesa->rebase2) {
+      p->bu2 = lynx3d_rebase3(a->v.s2, b->v.s2, c->v.s2);
+      p->bv2 = lynx3d_rebase3(a->v.t2, b->v.t2, c->v.t2);
    }
 }
 
@@ -135,10 +147,14 @@ lynx3d_tp_ptex(const struct lynx3d_context *lmesa, const lynx3dVertex *a,
                const lynx3dVertex *b, const lynx3dVertex *c, struct lynx3d_tp *p)
 {
    p->scale = lynx3d_rhw_scale(a->v.w * a->v.q, b->v.w * b->v.q, c->v.w * c->v.q);
-   p->bu = p->bv = 0.0f;
+   p->bu = p->bv = p->bu2 = p->bv2 = 0.0f;
    if (lmesa->rebase) {
       p->bu = lynx3d_rebase3(a->v.s / a->v.q, b->v.s / b->v.q, c->v.s / c->v.q);
       p->bv = lynx3d_rebase3(a->v.t / a->v.q, b->v.t / b->v.q, c->v.t / c->v.q);
+   }
+   if (lmesa->tex2 && lmesa->rebase2) {
+      p->bu2 = lynx3d_rebase3(a->v.s2, b->v.s2, c->v.s2);
+      p->bv2 = lynx3d_rebase3(a->v.t2, b->v.t2, c->v.t2);
    }
 }
 
@@ -146,7 +162,7 @@ static inline bool
 lynx3d_tp_equal(const struct lynx3d_context *lmesa, const struct lynx3d_tp *p)
 {
    return lmesa->tp_scale == p->scale && lmesa->tp_bu == p->bu &&
-          lmesa->tp_bv == p->bv;
+          lmesa->tp_bv == p->bv && lmesa->tp_bu2 == p->bu2 && lmesa->tp_bv2 == p->bv2;
 }
 
 static inline void
@@ -155,6 +171,8 @@ lynx3d_tp_store(struct lynx3d_context *lmesa, const struct lynx3d_tp *p)
    lmesa->tp_scale = p->scale;
    lmesa->tp_bu = p->bu;
    lmesa->tp_bv = p->bv;
+   lmesa->tp_bu2 = p->bu2;
+   lmesa->tp_bv2 = p->bv2;
 }
 
 /*
@@ -169,6 +187,19 @@ lynx3d_emit_xyz(const struct lynx3d_context *lmesa, uint32_t *o,
 
    o[0] = x < 0 ? 0 : x > lmesa->xmax_bits ? lmesa->xmax_bits : x;
    o[1] = y < lmesa->ymin_bits ? 0 : y > lmesa->ymax_bits ? lmesa->ymax_bits : y;
+   o[2] = z < 0 ? 0 : z > lmesa->zmax_bits ? lmesa->zmax_bits : z;
+   return o + 3;
+}
+
+/* X major lines: y in the x register, x in the y register */
+static inline uint32_t *
+lynx3d_emit_yx(const struct lynx3d_context *lmesa, uint32_t *o,
+               const lynx3dVertex *v)
+{
+   const int32_t x = v->ui[0], y = v->ui[1], z = v->ui[2];
+
+   o[0] = y < lmesa->ymin_bits ? 0 : y > lmesa->ymax_bits ? lmesa->ymax_bits : y;
+   o[1] = x < 0 ? 0 : x > lmesa->xmax_bits ? lmesa->xmax_bits : x;
    o[2] = z < 0 ? 0 : z > lmesa->zmax_bits ? lmesa->zmax_bits : z;
    return o + 3;
 }
@@ -243,6 +274,46 @@ lynx3d_attr_cspt(const struct lynx3d_context *lmesa, uint32_t *o,
                          LYNX3D_AFFINE_W, v->v.s * iq - p->bu, v->v.t * iq - p->bv);
 }
 
+/* Texture 2: S2, T2 with the 1/W of texture 1 */
+static inline uint32_t *
+lynx3d_emit_st2(const struct lynx3d_context *lmesa, uint32_t *o,
+                const lynx3dVertex *v, const struct lynx3d_tp *p)
+{
+   const float w = uif(o[-3]);
+
+   o[0] = fui(((v->v.s2 - p->bu2) * lmesa->tex2_w - lmesa->texel_off) * w);
+   o[1] = fui(((v->v.t2 - p->bv2) * lmesa->tex2_h - lmesa->texel_off) * w);
+   return o + 2;
+}
+
+static uint32_t *
+lynx3d_attr_ct2(const struct lynx3d_context *lmesa, uint32_t *o,
+                const lynx3dVertex *v, const struct lynx3d_tp *p)
+{
+   return lynx3d_emit_st2(lmesa, lynx3d_attr_ct(lmesa, o, v, p), v, p);
+}
+
+static uint32_t *
+lynx3d_attr_cst2(const struct lynx3d_context *lmesa, uint32_t *o,
+                 const lynx3dVertex *v, const struct lynx3d_tp *p)
+{
+   return lynx3d_emit_st2(lmesa, lynx3d_attr_cst(lmesa, o, v, p), v, p);
+}
+
+static uint32_t *
+lynx3d_attr_cpt2(const struct lynx3d_context *lmesa, uint32_t *o,
+                 const lynx3dVertex *v, const struct lynx3d_tp *p)
+{
+   return lynx3d_emit_st2(lmesa, lynx3d_attr_cpt(lmesa, o, v, p), v, p);
+}
+
+static uint32_t *
+lynx3d_attr_cspt2(const struct lynx3d_context *lmesa, uint32_t *o,
+                  const lynx3dVertex *v, const struct lynx3d_tp *p)
+{
+   return lynx3d_emit_st2(lmesa, lynx3d_attr_cspt(lmesa, o, v, p), v, p);
+}
+
 #define EMIT_ATTR_V(l, o, v, p) ((lynx3d_attr_func) (l)->emit_attr)(l, o, v, p)
 #define TRI_PARAMS(l, a, b, c, p) ((lynx3d_tp_func) (l)->tri_params)(l, a, b, c, p)
 
@@ -251,13 +322,32 @@ static inline uint32_t
 lynx3d_go(const struct lynx3d_context *lmesa, const struct lynx3d_tp *p,
           unsigned flat_set)
 {
-   uint32_t go = LYNX3D_GO_ALL;
+   uint32_t go = lmesa->go_base;
 
    if (p->scale == 0.0f)
       go |= LYNX3D_GO_PERSP_OFF;
    if (lmesa->flat)
       go |= LYNX3D_GO_FLAT | LYNX3D_GO_FLAT_V(flat_set);
    return go;
+}
+
+/*
+ * CMD1 [2:0] of the next draws: with the state block pending it carries
+ * the command, else a CMD1 write switches it
+ */
+static void
+lynx3d_set_draw(struct lynx3d_context *lmesa, uint32_t cmd)
+{
+   lmesa->hw_draw = cmd;
+   if (!lmesa->dirty && lynx3dReserve(lmesa, 2))
+      lynx3d_reg(&lmesa->cmdbuf, LYNX3D_REG_CMD1, lmesa->cmd1 | LYNX3D_CMD1_DRAW(cmd));
+}
+
+static inline void
+lynx3d_tri_draw(struct lynx3d_context *lmesa)
+{
+   if (lmesa->hw_draw != lmesa->tri_cmd)
+      lynx3d_set_draw(lmesa, lmesa->tri_cmd);
 }
 
 static uint32_t *
@@ -287,9 +377,11 @@ lynx3d_emit_tri(struct lynx3d_context *lmesa, const lynx3dVertex *v0,
 {
    const lynx3dVertex *const v[3] = { v0, v1, v2 };
    struct lynx3d_tp tp;
-   uint32_t *p = lynx3dReserve(lmesa, 1 + 3 * lmesa->hw_vsize);
    unsigned hit = 0, miss = 0, nmiss = 0, i, j, pv = 2;
+   uint32_t *p;
 
+   lynx3d_tri_draw(lmesa);
+   p = lynx3dReserve(lmesa, 1 + 3 * lmesa->hw_vsize);
    if (!p)
       return;
    /* The dd templates change vertices in place (two-sided colours, offset) */
@@ -342,6 +434,7 @@ lynx3d_set_vertex(struct lynx3d_context *lmesa, unsigned s, const lynx3dVertex *
    struct lynx3d_tp tp;
    uint32_t *p;
 
+   lynx3d_tri_draw(lmesa);
    lmesa->hwset[s] = v;
    p = lynx3dReserve(lmesa, 1 + 3 * lmesa->hw_vsize);
    if (!p)
@@ -371,7 +464,7 @@ lynx3d_skip_vertex(struct lynx3d_context *lmesa, unsigned s, const lynx3dVertex 
 
 struct lynx3d_cv {
    float x, y, z, w;
-   float st[3];		/* s, t, q times 1/w: linear in window space */
+   float st[5];		/* s, t, q, s2, t2 times 1/w: linear in window space */
    float c[8];		/* diffuse and specular bytes */
 };
 
@@ -389,8 +482,10 @@ lynx3d_to_cv(const struct lynx3d_context *lmesa, const lynx3dVertex *v,
       c->st[0] = v->v.s * v->v.w;
       c->st[1] = v->v.t * v->v.w;
       c->st[2] = (lmesa->vtx_ptex ? v->v.q : 1.0f) * v->v.w;
+      c->st[3] = lmesa->tex2 ? v->v.s2 * v->v.w : 0.0f;
+      c->st[4] = lmesa->tex2 ? v->v.t2 * v->v.w : 0.0f;
    } else {
-      c->st[0] = c->st[1] = c->st[2] = 0.0f;
+      c->st[0] = c->st[1] = c->st[2] = c->st[3] = c->st[4] = 0.0f;
    }
    for (i = 0; i < 4; i++) {
       c->c[i] = (v->v.color >> (8 * i)) & 0xff;
@@ -416,6 +511,10 @@ lynx3d_from_cv(const struct lynx3d_context *lmesa, const struct lynx3d_cv *c,
       v->v.t = c->st[1] * iw;
       if (lmesa->vtx_ptex)
          v->v.q = c->st[2] * iw;
+      if (lmesa->tex2) {
+         v->v.s2 = c->st[3] * iw;
+         v->v.t2 = c->st[4] * iw;
+      }
    }
    for (i = 0; i < 4; i++) {
       col |= (uint32_t) (c->c[i] + 0.5f) << (8 * i);
@@ -435,7 +534,7 @@ lynx3d_cv_lerp(struct lynx3d_cv *d, const struct lynx3d_cv *a,
    d->y = a->y + (b->y - a->y) * t;
    d->z = a->z + (b->z - a->z) * t;
    d->w = a->w + (b->w - a->w) * t;
-   for (i = 0; i < 3; i++)
+   for (i = 0; i < 5; i++)
       d->st[i] = a->st[i] + (b->st[i] - a->st[i]) * t;
    for (i = 0; i < 8; i++)
       d->c[i] = a->c[i] + (b->c[i] - a->c[i]) * t;
@@ -589,6 +688,76 @@ lynx3d_quad4(struct lynx3d_context *lmesa, lynx3dVertex *q)
    lmesa->hwset_gen = 0;
 }
 
+/*
+ * One pixel lines by draw command 1 (Y major) / 2 (X major, x and y
+ * swapped in the vertex registers), 5 / 6 antialiased, the endpoints
+ * ordered by the major axis (vendor sub_baa01850); the third set repeats
+ * the end so the engine holds three valid sets
+ */
+static void
+lynx3d_hw_line(struct lynx3d_context *lmesa, const lynx3dVertex *v0,
+               const lynx3dVertex *v1)
+{
+   const bool xmajor = fabsf(v1->v.x - v0->v.x) > fabsf(v1->v.y - v0->v.y);
+   const bool swap = xmajor ? v1->v.x < v0->v.x : v1->v.y < v0->v.y;
+   const lynx3dVertex *a = swap ? v1 : v0, *b = swap ? v0 : v1;
+   const uint32_t cmd = (xmajor ? LYNX3D_DRAW_LINE_X : LYNX3D_DRAW_LINE_Y) +
+                        (lmesa->line_aa ? LYNX3D_DRAW_AA_OFFSET : 0);
+   struct lynx3d_tp tp;
+   unsigned i;
+   uint32_t *p;
+
+   if (lmesa->hw_draw != cmd)
+      lynx3d_set_draw(lmesa, cmd);
+   p = lynx3dReserve(lmesa, 1 + 3 * lmesa->hw_vsize);
+   if (!p)
+      return;
+   lmesa->hwset[0] = a;
+   lmesa->hwset[1] = b;
+   lmesa->hwset[2] = b;
+   TRI_PARAMS(lmesa, a, b, b, &tp);
+   /* GL's flat colour is the second vertex's */
+   *p++ = LYNX3D_VERTS(LYNX3D_VS_ALL, lmesa->fvf, lynx3d_go(lmesa, &tp, swap ? 0 : 1));
+   for (i = 0; i < 3; i++)
+      p = xmajor ? lynx3d_emit_yx(lmesa, p, lmesa->hwset[i]) :
+                   lynx3d_emit_xyz(lmesa, p, lmesa->hwset[i]);
+   for (i = 0; i < 3; i++)
+      p = EMIT_ATTR_V(lmesa, p, lmesa->hwset[i], &tp);
+   lynx3dCommit(lmesa, p);
+   lmesa->hwset_gen = 0;
+   lmesa->point_gen = 0;
+}
+
+/* One pixel points by draw command 3 from set 0, the sets primed once */
+static void
+lynx3d_hw_point(struct lynx3d_context *lmesa, const lynx3dVertex *v)
+{
+   struct lynx3d_tp tp;
+   unsigned i;
+   uint32_t *p;
+
+   if (lmesa->hw_draw != LYNX3D_DRAW_POINT)
+      lynx3d_set_draw(lmesa, LYNX3D_DRAW_POINT);
+   p = lynx3dReserve(lmesa, 1 + 3 * lmesa->hw_vsize);
+   if (!p)
+      return;
+   TRI_PARAMS(lmesa, v, v, v, &tp);
+   if (lmesa->point_gen == lmesa->gen) {
+      *p++ = LYNX3D_VERTS(LYNX3D_VS_V0, lmesa->fvf, lynx3d_go(lmesa, &tp, 0));
+      p = lynx3d_emit_xyz(lmesa, p, v);
+      p = EMIT_ATTR_V(lmesa, p, v, &tp);
+   } else {
+      *p++ = LYNX3D_VERTS(LYNX3D_VS_ALL, lmesa->fvf, lynx3d_go(lmesa, &tp, 0));
+      for (i = 0; i < 3; i++)
+         p = lynx3d_emit_xyz(lmesa, p, v);
+      for (i = 0; i < 3; i++)
+         p = EMIT_ATTR_V(lmesa, p, v, &tp);
+      lmesa->point_gen = lmesa->gen;
+   }
+   lynx3dCommit(lmesa, p);
+   lmesa->hwset_gen = 0;
+}
+
 static void
 lynx3d_line(struct lynx3d_context *lmesa, lynx3dVertex *v0, lynx3dVertex *v1)
 {
@@ -597,6 +766,10 @@ lynx3d_line(struct lynx3d_context *lmesa, lynx3dVertex *v0, lynx3dVertex *v1)
    lynx3dVertex q[4];
    float dx = 0.0f, dy = 0.0f;
 
+   if (lmesa->hw_line_on && !lmesa->clip_tris) {
+      lynx3d_hw_line(lmesa, v0, v1);
+      return;
+   }
    if (fabsf(v1->v.x - v0->v.x) >= fabsf(v1->v.y - v0->v.y))
       dy = hw;
    else
@@ -625,6 +798,10 @@ lynx3d_point(struct lynx3d_context *lmesa, lynx3dVertex *v0)
    lynx3dVertex q[4];
    unsigned i;
 
+   if (lmesa->hw_point_on && (!lmesa->clip_tris || lynx3d_inside(lmesa, v0))) {
+      lynx3d_hw_point(lmesa, v0);
+      return;
+   }
    for (i = 0; i < 4; i++) {
       memcpy(&q[i], v0, vsize);
       q[i].v.x += (i & 1) ? h : -h;
@@ -1320,7 +1497,16 @@ lynx3dSetVertexFormat(struct gl_context *ctx)
          lmesa->vtx_ptex = true;
       } else {
          EMIT_ATTR(_TNL_ATTRIB_TEX0, EMIT_2F);
+         if (lmesa->tex2)
+            EMIT_PAD(sizeof(GLfloat));
       }
+   }
+   /* Texture 2 at s2, t2 (the q of texture 1 applies) */
+   if (lmesa->tex2) {
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_TEX1))
+         EMIT_ATTR(_TNL_ATTRIB_TEX1, EMIT_2F);
+      else
+         EMIT_PAD(2 * sizeof(GLfloat));
    }
 
    lmesa->vertex_size = _tnl_install_attrs(ctx, lmesa->vertex_attrs,
@@ -1331,8 +1517,16 @@ lynx3dSetVertexFormat(struct gl_context *ctx)
    lmesa->fvf = LYNX3D_FVF_DIFFUSE | (spec ? LYNX3D_FVF_SPECULAR : 0);
    if (t)
       lmesa->fvf |= LYNX3D_FVF_TEX1;
+   if (lmesa->tex2)
+      lmesa->fvf |= LYNX3D_FVF_TEX2;
+   lmesa->go_base = LYNX3D_GO_ALL | (lmesa->tex2 ? LYNX3D_GO_TWO_TEX : 0);
    lmesa->hw_vsize = lynx3d_fvf_dwords(lmesa->fvf);
-   if (!t) {
+   if (lmesa->tex2) {
+      lmesa->tri_params = lmesa->vtx_ptex ? (void *) lynx3d_tp_ptex : (void *) lynx3d_tp_tex2;
+      lmesa->emit_attr = lmesa->vtx_ptex ?
+                         (spec ? (void *) lynx3d_attr_cspt2 : (void *) lynx3d_attr_cpt2) :
+                         (spec ? (void *) lynx3d_attr_cst2 : (void *) lynx3d_attr_ct2);
+   } else if (!t) {
       lmesa->tri_params = (void *) lynx3d_tp_none;
       lmesa->emit_attr = spec ? (void *) lynx3d_attr_cs : (void *) lynx3d_attr_c;
    } else if (lmesa->vtx_ptex) {

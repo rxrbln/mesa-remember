@@ -201,7 +201,7 @@ lynx3d_store_level(const struct lynx3d_context *lmesa, const struct lynx3d_tex_o
 }
 
 /* Grey RGB565 palette of CI8 luminance textures */
-static void
+void
 lynx3d_grey_palette(uint32_t *pal)
 {
    unsigned i;
@@ -363,11 +363,13 @@ lynx3dUploadTexImages(struct lynx3d_context *lmesa, struct lynx3d_tex_obj *t)
    if (t->bo && !t->dirty)
       return true;
 
-   if (!t->bo || t->bo->size < t->total_size ||
+   const uint32_t size = MAX2(t->total_size, t->min_size);
+
+   if (!t->bo || t->bo->size < size ||
        lynx3d_cmdbuf_references(&lmesa->cmdbuf, t->bo) ||
        lynx3d_bo_busy(t->bo)) {
       struct lynx3d_bo *bo = lynx3d_bo_create(&lmesa->screen->bom,
-                                              ALIGN(t->total_size, 4096),
+                                              ALIGN(size, 4096),
                                               LYNX3D_GEM_DOMAIN_VRAM);
       if (!bo)
          return false;
@@ -678,10 +680,11 @@ lynx3d_combine1(const struct gl_tex_env_combine_state *c, bool alpha,
  * Returns false where swrast has to combine.
  */
 static bool
-lynx3d_texenv_0720(struct lynx3d_context *lmesa, GLenum base, uint32_t *tb)
+lynx3d_texenv_0720(struct lynx3d_context *lmesa, unsigned unit, GLenum base,
+                   uint32_t *tb)
 {
    struct gl_context *ctx = &lmesa->glCtx;
-   const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
+   const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[unit];
    const bool rgb = base != GL_ALPHA;
    const bool alpha = base == GL_RGBA || base == GL_ALPHA ||
                       base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY;
@@ -824,41 +827,34 @@ lynx3d_set_tex_images(struct lynx3d_context *lmesa, struct lynx3d_tex_obj *t,
    return true;
 }
 
-void
-lynx3dUpdateTextureState(struct gl_context *ctx)
+/*
+ * LOD bias, CMD2 [8:5]: a 4 bit two's complement level count (INFERRED
+ * from the databook's "Hardware LOD calculation will be offset by this
+ * register", the board probe decides)
+ */
+static uint32_t
+lynx3d_lod_bias_bits(float bias)
 {
-   struct lynx3d_context *lmesa = LYNX3D_CONTEXT(ctx);
-   const struct lynx3d_quirks *q = &lmesa->screen->q;
-   struct gl_texture_object *tObj = ctx->Texture.Unit[0]._Current;
-   const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, 0);
-   struct lynx3d_tex_obj *t;
-   uint32_t filter, wrap, cmd0, tb;
-   bool mip, ok = true;
-   GLenum base;
+   const int b = (int) floorf(CLAMP(bias, -8.0f, 7.0f) + 0.5f);
 
-   lmesa->tex = NULL;
-   lmesa->tex_cmd0 = q->cmd2 ? 0 : LYNX3D_C0820_UNTEXTURED;
-   lmesa->tex_cmd2 = 0;
-   lmesa->tex_blend = 0;
-   lmesa->morph = 0;
-   lmesa->palette_on = false;
-   lmesa->dirty |= LYNX3D_UPLOAD_ALL;
+   return ((uint32_t) b & 0xf) << 5;
+}
 
-   /* Caps3D bit 12 draws untextured */
-   if (!tObj || !(ctx->Texture._EnabledCoordUnits & 1) || !q->texture) {
-      FALLBACK(lmesa, LYNX3D_FALLBACK_TEXTURE, false);
-      FALLBACK(lmesa, LYNX3D_FALLBACK_TEXENV, false);
-      return;
-   }
+/* Texture of one unit: images, address mode, CMD0 sampling fields */
+static bool
+lynx3d_setup_unit(struct lynx3d_context *lmesa, unsigned unit,
+                  struct lynx3d_tex_obj **tp, unsigned *wrapp, uint32_t *filterp,
+                  bool *mipp)
+{
+   struct gl_context *ctx = &lmesa->glCtx;
+   struct gl_texture_object *tObj = ctx->Texture.Unit[unit]._Current;
+   const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, unit);
+   struct lynx3d_tex_obj *t = lynx3d_tex_obj(tObj);
+   unsigned wrap;
 
-   t = lynx3d_tex_obj(tObj);
    if ((tObj->Target != GL_TEXTURE_1D && tObj->Target != GL_TEXTURE_2D) ||
-       !lynx3d_set_tex_images(lmesa, t, samp, &mip)) {
-      FALLBACK(lmesa, LYNX3D_FALLBACK_TEXTURE, true);
-      return;
-   }
-   FALLBACK(lmesa, LYNX3D_FALLBACK_TEXTURE, false);
-
+       !lynx3d_set_tex_images(lmesa, t, samp, mipp))
+      return false;
    wrap = lynx3d_wrap(samp->Attrib.WrapS, tObj->Target == GL_TEXTURE_1D ?
                       samp->Attrib.WrapS : samp->Attrib.WrapT);
    if (wrap != t->wrap) {
@@ -866,7 +862,47 @@ lynx3dUpdateTextureState(struct gl_context *ctx)
       if (t->levels > 1 || t->log2w < 3 || t->log2h < 3)
          t->dirty = true;
    }
-   filter = lynx3d_filter(q, samp->Attrib.MinFilter, samp->Attrib.MagFilter, mip);
+   *tp = t;
+   *wrapp = wrap;
+   *filterp = lynx3d_filter(&lmesa->screen->q, samp->Attrib.MinFilter,
+                            samp->Attrib.MagFilter, *mipp);
+   return true;
+}
+
+void
+lynx3dUpdateTextureState(struct gl_context *ctx)
+{
+   struct lynx3d_context *lmesa = LYNX3D_CONTEXT(ctx);
+   const struct lynx3d_quirks *q = &lmesa->screen->q;
+   const unsigned units = ctx->Texture._EnabledCoordUnits & (q->tex2 ? 3 : 1);
+   struct lynx3d_tex_obj *t, *t2;
+   uint32_t filter, filter2, cmd0, tb;
+   unsigned wrap, wrap2;
+   bool mip, mip2, ok = true;
+   GLenum base;
+
+   lmesa->tex = NULL;
+   lmesa->tex2 = NULL;
+   lmesa->tex_cmd0 = q->cmd2 ? 0 : LYNX3D_C0820_UNTEXTURED;
+   lmesa->tex_cmd2 = 0;
+   lmesa->tex_blend = 0;
+   lmesa->tex2_blend = 0;
+   lmesa->morph = 0;
+   lmesa->palette_on = false;
+   lmesa->dirty |= LYNX3D_UPLOAD_REGS;
+   FALLBACK(lmesa, LYNX3D_FALLBACK_TEXTURE, false);
+   FALLBACK(lmesa, LYNX3D_FALLBACK_TEXENV, false);
+
+   /* Caps3D bit 12 draws untextured */
+   if (!units || !q->texture)
+      return;
+   /* Texture 2 alone, or both without one format (CMD0 [10:8]): swrast */
+   if (!(units & 1) || !lynx3d_setup_unit(lmesa, 0, &t, &wrap, &filter, &mip) ||
+       ((units & 2) && (!lynx3d_setup_unit(lmesa, 1, &t2, &wrap2, &filter2, &mip2) ||
+                        t2->hwfmt != t->hwfmt || mip2 != mip || t2->palette))) {
+      FALLBACK(lmesa, LYNX3D_FALLBACK_TEXTURE, true);
+      return;
+   }
 
    cmd0 = LYNX3D_CMD0_TEXTURE | LYNX3D_CMD0_TEX1_WRAP(wrap) |
           LYNX3D_CMD0_FILTER(filter) | LYNX3D_CMD0_TEXFMT(t->hwfmt) |
@@ -875,19 +911,48 @@ lynx3dUpdateTextureState(struct gl_context *ctx)
    if (filter >= LYNX3D_FILTER_MIP_NEAREST)
       cmd0 |= LYNX3D_CMD0_MIPMAP;
 
-   base = tObj->Image[0][t->first_level]->_BaseFormat;
+   base = t->base.Image[0][t->first_level]->_BaseFormat;
    if (q->cmd2) {
-      ok = lynx3d_texenv_0720(lmesa, base, &tb);
+      ok = lynx3d_texenv_0720(lmesa, 0, base, &tb);
       lmesa->tex_blend = tb;
       /* LOD clamp at the level whose smaller side is 8 (D3D-NOTES INFERRED) */
       if (cmd0 & LYNX3D_CMD0_MIPMAP) {
          const int side8 = MAX2((int) MIN2(t->log2w, t->log2h) - LYNX3D_TEX_MIN_LOG2, 0);
-         const int last = MIN2(tObj->_MaxLevel - t->first_level, side8);
+         const int last = MIN2(t->base._MaxLevel - t->first_level, side8);
 
          lmesa->tex_cmd2 = LYNX3D_CMD2_LOD_CLAMP | LYNX3D_CMD2_LOD_LEVEL(MIN2(last, 15));
       }
+      if (q->lod_bias && (cmd0 & LYNX3D_CMD0_MIPMAP))
+         lmesa->tex_cmd2 |= lynx3d_lod_bias_bits(ctx->Texture.Unit[0].LodBias +
+                                                 _mesa_get_samplerobj(ctx, 0)->Attrib.LodBias);
    } else {
       cmd0 |= lynx3d_texenv_0820(ctx, base);
+   }
+
+   /*
+    * Texture 2 (lynx3d_tex2): DPRC0, DPRBC, address mode CMD0 [17:16],
+    * size CMD2 [23:16] (where the alpha test field would be: the 0820
+    * blending approximation takes over), the format and filter of
+    * texture 1; DPRBC args as DPRC8 with the diffuse code for the
+    * previous stage (INFERRED)
+    */
+   if (units & 2) {
+      base = t2->base.Image[0][t2->first_level]->_BaseFormat;
+      ok = ok && lynx3d_texenv_0720(lmesa, 1, base, &tb);
+      lmesa->tex2_blend = tb;
+      cmd0 |= LYNX3D_CMD0_TEX2_WRAP(wrap2);
+      lmesa->tex_cmd2 = (lmesa->tex_cmd2 & ~LYNX3D_CMD2_ALPHA(7)) |
+                        LYNX3D_CMD2_TEX2_SIZE(MAX2(t2->log2w, LYNX3D_TEX_MIN_LOG2),
+                                              MAX2(t2->log2h, LYNX3D_TEX_MIN_LOG2));
+      /* the kernel counts the texture 2 chain with 4 bytes per texel */
+      t2->min_size = lynx3d_tex_chain(LYNX3D_TEXFMT_ARGB8888, t2->log2w, t2->log2h,
+                                      t2->levels, NULL);
+      if (t2->bo && t2->bo->size < t2->min_size)
+         t2->dirty = true;
+      lmesa->tex2 = t2;
+      lmesa->tex2_w = (float) (1u << t2->log2w);
+      lmesa->tex2_h = (float) (1u << t2->log2h);
+      lmesa->rebase2 = wrap2 == LYNX3D_WRAP_REPEAT || wrap2 == LYNX3D_WRAP_MIRROR;
    }
    FALLBACK(lmesa, LYNX3D_FALLBACK_TEXENV, !ok);
 
@@ -897,10 +962,7 @@ lynx3dUpdateTextureState(struct gl_context *ctx)
    lmesa->tex_h = (float) (1u << t->log2h);
    lmesa->texel_off = (filter & 1) ? 0.5f : 0.0f;
    lmesa->rebase = wrap == LYNX3D_WRAP_REPEAT || wrap == LYNX3D_WRAP_MIRROR;
-   if (t->palette) {
-      lmesa->palette_on = true;
-      lynx3d_grey_palette(lmesa->palette);
-   }
+   lmesa->palette_on = t->palette;
 }
 
 void

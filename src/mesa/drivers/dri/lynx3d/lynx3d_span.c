@@ -6,9 +6,9 @@
 /**
  * \file lynx3d_span.c
  * CPU access to the render buffers for software fallbacks and readback:
- * GEM mmap after the batch using the buffer completed.  RGB565 and the
- * Z16 buffer (vertex Z x 65535, Z_UNORM16) are little-endian in video
- * memory; big-endian hosts get a byte swapped copy of the mapped rows.
+ * GEM mmap after the batch using the buffer completed.  RGB565 / 8888
+ * and the Z16 buffer (vertex Z x 65535, Z_UNORM16) are little-endian in
+ * video memory; big-endian hosts get a byte swapped copy of the rows.
  */
 
 #include <stdlib.h>
@@ -38,13 +38,25 @@ struct lynx3d_map {
    GLbitfield mode;
 };
 
+/* n bytes of 16 or 32 bit pixels */
 static void
-lynx3d_swap16(uint16_t *d, const uint16_t *s, size_t n)
+lynx3d_swap(void *dst, const void *src, size_t n, unsigned cpp)
 {
    size_t i;
 
-   for (i = 0; i < n; i++)
-      d[i] = util_bswap16(s[i]);
+   if (cpp == 4) {
+      uint32_t *d = dst;
+      const uint32_t *s = src;
+
+      for (i = 0; i < n / 4; i++)
+         d[i] = util_bswap32(s[i]);
+   } else {
+      uint16_t *d = dst;
+      const uint16_t *s = src;
+
+      for (i = 0; i < n / 2; i++)
+         d[i] = util_bswap16(s[i]);
+   }
 }
 
 static void
@@ -122,12 +134,12 @@ lynx3dMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
 
    if (UTIL_ARCH_BIG_ENDIAN) {
       const unsigned row = rb->Name == 0 ? rb->Height - y - h : y;
-      const size_t n = (size_t) h * stride / 2;
+      const size_t n = (size_t) h * stride;
 
-      lrb->swap = malloc(n * 2);
+      lrb->swap = malloc(n);
       if (!lrb->swap)
          return;
-      lynx3d_swap16(lrb->swap, (const uint16_t *) (map + (size_t) row * stride), n);
+      lynx3d_swap(lrb->swap, map + (size_t) row * stride, n, lrb->cpp);
       lrb->swap_row = row;
       lrb->swap_rows = h;
       lrb->swap_mode = mode;
@@ -165,8 +177,8 @@ lynx3dUnmapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
       GLubyte *map = lynx3d_bo_map(lrb->bo);
 
       if (map)
-         lynx3d_swap16((uint16_t *) (map + (size_t) lrb->swap_row * lrb->pitch),
-                       lrb->swap, (size_t) lrb->swap_rows * lrb->pitch / 2);
+         lynx3d_swap(map + (size_t) lrb->swap_row * lrb->pitch, lrb->swap,
+                     (size_t) lrb->swap_rows * lrb->pitch, lrb->cpp);
    }
    free(lrb->swap);
    lrb->swap = NULL;

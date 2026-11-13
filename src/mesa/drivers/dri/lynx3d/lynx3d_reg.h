@@ -24,6 +24,7 @@
 #define LYNX3D_CMD0_MIPMAP		(1u << 25)
 #define LYNX3D_CMD0_TEXTURE		(1u << 24)
 #define LYNX3D_CMD0_MAG_LINEAR		(1u << 23)
+#define LYNX3D_CMD0_TEX2_WRAP(m)	((uint32_t) (m) << 16)
 #define LYNX3D_CMD0_TEX1_WRAP(m)	((uint32_t) (m) << 14)
 #define LYNX3D_CMD0_FILTER(f)		((uint32_t) (f) << 11)
 #define LYNX3D_CMD0_TEXFMT(f)		((uint32_t) (f) << 8)
@@ -84,6 +85,10 @@
 #define LYNX3D_FOG_GLOBAL		3
 
 #define LYNX3D_DRAW_TRIANGLE		0
+#define LYNX3D_DRAW_LINE_Y		1
+#define LYNX3D_DRAW_LINE_X		2	/* x and y swapped in the vertices */
+#define LYNX3D_DRAW_POINT		3
+#define LYNX3D_DRAW_AA_OFFSET		4	/* 4 AA triangle, 5 / 6 AA lines */
 
 /* Blend factors, databook chapter 25 table (3D-NOTES "Blend factor encodings") */
 #define LYNX3D_BLEND_ZERO		0
@@ -107,6 +112,7 @@
 #define LYNX3D_CMD2_FLUSH_Z		(1u << 30)
 #define LYNX3D_CMD2_INIT_Z		(1u << 29)
 #define LYNX3D_CMD2_ZMAP_BYPASS		(1u << 28)
+#define LYNX3D_CMD2_TEX2_SIZE(w, h)	((uint32_t) (w) << 20 | (uint32_t) (h) << 16)
 #define LYNX3D_CMD2_ALPHA(f)		((uint32_t) (f) << 16)
 #define LYNX3D_CMD2_PSR		(1u << 8)	/* Caps3D bit 25 */
 #define LYNX3D_CMD2_LOD_CLAMP		(1u << 4)
@@ -141,6 +147,7 @@
 /* DPR9C: alpha reference [15:8], morph alpha (texture factor) [7:0] */
 #define LYNX3D_REG_ALPHA_REF		0x09c
 #define LYNX3D_REG_CKEY_MASK		0x0a8
+#define LYNX3D_REG_TEX2_BLEND		0x0bc	/* DPRBC, DPRC0 the base after it */
 #define LYNX3D_REG_CLIP0		0x0ac	/* DPRAC = 0 (vendor) */
 #define LYNX3D_REG_CLIP1		0x0b0	/* DPRB0 = (h - 1) << 16 | (w - 1) */
 #define LYNX3D_REG_FOG_COLOR		0x0ec

@@ -288,6 +288,8 @@ lynx3dClear(struct gl_context *ctx, GLbitfield mask)
             UNCLAMPED_FLOAT_TO_UBYTE(ub[j], c[j]);
          if (cmask == 0x7)
             done = lynx3dFill(lmesa, lmesa->draw_rb, cx, cy, cw, ch,
+                              lmesa->draw_rb->cpp == 4 ?
+                              LYNX3D_PACK8888(ub[3], ub[0], ub[1], ub[2]) :
                               LYNX3D_PACK565(ub[0], ub[1], ub[2]));
          if (done) {
             mask &= ~BITFIELD_BIT(idx);
