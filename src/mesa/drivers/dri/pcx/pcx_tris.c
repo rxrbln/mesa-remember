@@ -136,7 +136,8 @@ quad_planar(const struct pcx_context *pmesa, const struct pcx_vert *v0,
    if (st->kind >= PCX_K_TEX && !st->const_uv &&
        (!on_plane(l0, l1, l2, v0->s * v0->rhw, v1->s * v1->rhw, v2->s * v2->rhw, v3->s * v3->rhw) ||
         !on_plane(l0, l1, l2, v0->t * v0->rhw, v1->t * v1->rhw, v2->t * v2->rhw, v3->t * v3->rhw) ||
-        !on_plane(l0, l1, l2, v0->q * v0->rhw, v1->q * v1->rhw, v2->q * v2->rhw, v3->q * v3->rhw)))
+        (st->proj && !on_plane(l0, l1, l2, v0->q * v0->rhw, v1->q * v1->rhw,
+                               v2->q * v2->rhw, v3->q * v3->rhw))))
       return false;
    return true;
 }
@@ -247,8 +248,8 @@ static struct {
 #define VERT_X(_v) _v->v.x
 #define VERT_Y(_v) _v->v.y
 #define VERT_Z(_v) _v->v.z
-/* y down: GL's counter-clockwise is a negative area */
-#define AREA_IS_CCW(a) ((a) < 0)
+/* the template's facing sense with y down coordinates (verified by the twoside scene) */
+#define AREA_IS_CCW(a) ((a) > 0)
 #define GET_VERTEX(e) ((pcxVertex *) (pmesa->verts + ((e) * pmesa->vertex_size * sizeof(int))))
 
 #define VERT_SET_RGBA(v, c)					\
@@ -691,10 +692,16 @@ pcxSetVertexFormat(struct gl_context *ctx)
    else
       EMIT_PAD(3);
 #endif
-   if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_TEX0))
-      EMIT_ATTR(_TNL_ATTRIB_TEX0, EMIT_3F_XYW);
-   else
+   pmesa->st.proj = false;
+   if (!(index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_TEX0))) {
       EMIT_PAD(3 * sizeof(GLfloat));
+   } else if (VB->AttribPtr[_TNL_ATTRIB_TEX0]->size == 4) {
+      EMIT_ATTR(_TNL_ATTRIB_TEX0, EMIT_3F_XYW);
+      pmesa->st.proj = true;
+   } else {
+      EMIT_ATTR(_TNL_ATTRIB_TEX0, EMIT_2F);
+      EMIT_PAD(sizeof(GLfloat));
+   }
 
    pmesa->vertex_size = _tnl_install_attrs(ctx, pmesa->vertex_attrs,
                                            pmesa->vertex_attr_count,

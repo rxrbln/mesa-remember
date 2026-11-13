@@ -432,7 +432,7 @@ add_bin(struct pcx_scene *s, unsigned tile, unsigned list, uint32_t word,
    bn->word = word;
    bn->tile = tile;
    bn->list = list;
-   bn->pad = 0;
+   bn->pad = s->bin_tie;
    bn->tobj = tobj;
    return true;
 }
@@ -460,6 +460,7 @@ bin_object(struct pcx_scene *s, const struct pcx_state *st,
 
    if (list != PCX_LIST_TRANS)
       words += !!hl_word + !!fog_word;
+   s->bin_tie = st->tie_first;
    for (ty = ty0; ty <= ty1; ty++) {
       for (tx = tx0; tx <= tx1; tx++) {
          const unsigned tile = ty * s->xtiles + tx;
@@ -845,7 +846,25 @@ pcx_poly(struct pcx_scene *s, const struct pcx_state *st,
    if (n < 3)
       return true;
    if (n == 3)
-      return tri_core(s, st, v[0], v[1], v[2], pv);
+      return st->kind == PCX_K_SMOOTH || st->kind == PCX_K_TEX_SMOOTH ?
+             pcx_tri(s, st, v[0], v[1], v[2]) : tri_core(s, st, v[0], v[1], v[2], pv);
+   if (st->smooth == PCX_SMOOTH_SPLIT &&
+       (st->kind == PCX_K_SMOOTH || st->kind == PCX_K_TEX_SMOOTH)) {
+      struct pcx_mark m;
+
+      for (i = 2; i < n; i++)
+         if (pcx_hue_differs(v[0]->color, v[i - 1]->color, v[i]->color))
+            break;
+      if (i < n) {
+         mark(s, &m);
+         for (i = 2; i < n; i++)
+            if (!pcx_tri(s, st, v[i - 1], v[i], v[0])) {
+               restore(s, &m);
+               return false;
+            }
+         return true;
+      }
+   }
    if (n > PCX_OBJ_PCOUNT_MAX - 8)
       return false;
 
@@ -1203,8 +1222,12 @@ emit_tile(struct pcx_scene *s, struct pcx_rs *r, unsigned tx, unsigned ty,
              (tx << PCX_REG_XPOS_SHIFT) | ((h - 1) << PCX_REG_YSIZE_SHIFT));
    r->planes = 0;
    rs_obj(r, s->clear ? s->bg_clear : s->bg_keep);
+   /* equal depths: the later object in the list wins, so GL_LESS objects go in reverse */
+   for (i = count; i-- > 0;)
+      if (s->sorted[first + i].list == PCX_LIST_OPAQUE && s->sorted[first + i].pad)
+         rs_obj(r, s->sorted[first + i].word);
    for (i = 0; i < count; i++)
-      if (s->sorted[first + i].list == PCX_LIST_OPAQUE)
+      if (s->sorted[first + i].list == PCX_LIST_OPAQUE && !s->sorted[first + i].pad)
          rs_obj(r, s->sorted[first + i].word);
    while (r->planes < s->caps->plane_min)
       rs_obj(r, s->dummy_ptr);

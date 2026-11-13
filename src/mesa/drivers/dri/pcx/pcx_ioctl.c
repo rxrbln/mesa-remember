@@ -12,6 +12,7 @@
  */
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -292,8 +293,16 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
          uint32_t rgb;
          int j;
 
-         for (j = 0; j < 3; j++)
+         for (j = 0; j < 3; j++) {
             UNCLAMPED_FLOAT_TO_UBYTE(ub[j], c[j]);
+            /* 565 targets truncate: the nearest 5 / 6 bit value, replicated */
+            if (pmesa->draw_rb->cpp == 2) {
+               const unsigned bits = j == 1 ? 6 : 5;
+               const unsigned v = (unsigned) lrintf(CLAMP(c[j], 0.0f, 1.0f) * ((1 << bits) - 1));
+
+               ub[j] = (v << (8 - bits)) | (v >> (2 * bits - 8));
+            }
+         }
          rgb = ((uint32_t) ub[0] << 16) | ((uint32_t) ub[1] << 8) | ub[2];
          mask &= ~BITFIELD_BIT(idx);
          if (!cmask) {

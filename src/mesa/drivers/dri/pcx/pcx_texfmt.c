@@ -91,6 +91,10 @@ place(unsigned mode, unsigned X, unsigned w, unsigned n)
       return X < w + (n - w) / 2 ? (int) w - 1 : 0;
    case PCX_PLACE_BORDER:
       return X < w ? (int) X : -1;
+   case PCX_PLACE_EDGE_HALF:
+      if (X < w)
+         return X;
+      return X < w + (n - w) / 2 ? -2 - (int) (w - 1) : -2;
    default:
       return X % w;
    }
@@ -175,10 +179,20 @@ pcx_tex_build_level(const struct pcx_texplace *pl, const uint8_t *rgba,
          const int x = place(pl->place_s, X, pl->w, n);
          uint8_t c[4];
 
-         if (x < 0 || y < 0)
+         if (x == -1 || y == -1) {
             memcpy(c, &pl->border, 4);
-         else
+         } else if (x < -1 || y < -1) {
+            /* GL_CLAMP pad: the clamped edge texel half way to the border */
+            const int ex = x < -1 ? -2 - x : x, ey = y < -1 ? -2 - y : y;
+            const uint8_t *e = rgba + (size_t) ey * stride + 4 * ex;
+            const uint8_t *bc = (const uint8_t *) &pl->border;
+            unsigned k;
+
+            for (k = 0; k < 4; k++)
+               c[k] = (e[k] + bc[k] + 1) >> 1;
+         } else {
             memcpy(c, rgba + (size_t) y * stride + 4 * x, 4);
+         }
          modify(c, mod, ref);
          if (fmt == PCX_TF_332) {
             uint16_t *w = &out[pcx_twiddle(X >> 1, Y)];

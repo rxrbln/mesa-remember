@@ -33,8 +33,8 @@
 /* variant key: format, modification, reference, placements, flip, log2 */
 #define VKEY(fmt, mod, ref, ps, pt, flip, mip, l2) \
    ((uint32_t) (fmt) | ((uint32_t) (mod) << 3) | ((uint32_t) (ref) << 6) | \
-    ((uint32_t) (ps) << 14) | ((uint32_t) (pt) << 16) | ((uint32_t) (flip) << 18) | \
-    ((uint32_t) (mip) << 20) | ((uint32_t) (l2) << 21))
+    ((uint32_t) (ps) << 14) | ((uint32_t) (pt) << 17) | ((uint32_t) (flip) << 20) | \
+    ((uint32_t) (mip) << 22) | ((uint32_t) (l2) << 23))
 
 static mesa_format
 pcxChooseTextureFormat(struct gl_context *ctx, GLenum target,
@@ -220,6 +220,7 @@ struct pcx_vparams {
    uint8_t place_s, place_t;
    unsigned log2;
    bool mipmap;
+   bool alpha_only;
    uint32_t border;
 };
 
@@ -270,6 +271,13 @@ build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
       pl.place_s = p->place_s;
       pl.place_t = p->place_t;
       pl.border = p->border;
+      if (p->alpha_only) {
+         unsigned i;
+
+         /* GL_ALPHA: the fragment's colour passes, texels are white */
+         for (i = 0; i < cw * ch; i++)
+            cur[4 * i] = cur[4 * i + 1] = cur[4 * i + 2] = 255;
+      }
       pcx_tex_build_level(&pl, cur, cw * 4, p->fmt, p->mod, p->ref, words);
       count = p->fmt == PCX_TF_332 ? nk * nk / 2 : nk * nk;
       off = (l.level_bank[lk] ? bank : 0) + (uint64_t) l.level_off[lk] * 2;
@@ -303,10 +311,11 @@ is_mipmap_filter(GLenum f)
 }
 
 /* One direction: clamp padding (2 x), replicated mirror or the hardware flip */
-enum { DIR_REPEAT, DIR_MIRROR, DIR_CLAMP, DIR_BORDER };
+enum { DIR_REPEAT, DIR_MIRROR, DIR_CLAMP, DIR_BORDER, DIR_CLAMP_HALF };
 
+/* GL_CLAMP with linear filters reaches the border colour half way */
 static unsigned
-wrap_class(GLenum w)
+wrap_class(GLenum w, bool linear)
 {
    switch (w) {
    case GL_REPEAT:
@@ -315,9 +324,24 @@ wrap_class(GLenum w)
       return DIR_MIRROR;
    case GL_CLAMP_TO_BORDER:
       return DIR_BORDER;
+   case GL_CLAMP:
+      return linear ? DIR_CLAMP_HALF : DIR_CLAMP;
    default:
       return DIR_CLAMP;
    }
+}
+
+static inline bool
+is_clamp(unsigned d)
+{
+   return d == DIR_CLAMP || d == DIR_BORDER || d == DIR_CLAMP_HALF;
+}
+
+static inline uint8_t
+pad_place(unsigned d)
+{
+   return d == DIR_BORDER ? PCX_PLACE_BORDER : d == DIR_CLAMP_HALF ? PCX_PLACE_EDGE_HALF :
+          PCX_PLACE_EDGE;
 }
 
 static enum pcx_texfmt
@@ -375,18 +399,27 @@ pcxUpdateTextureState(struct gl_context *ctx, enum pcx_texmod mod, uint8_t ref,
    if (p.fmt == PCX_TF_332)
       p.mipmap = false;
    p.mod = mod;
+   p.alpha_only = img->_BaseFormat == GL_ALPHA;
    p.ref = (mod == PCX_TEXMOD_ATEST || mod == PCX_TEXMOD_ATEST_OPAQUE) ? ref : 0;
 
-   dir_s = wrap_class(samp->Attrib.WrapS);
-   dir_t = tobj->Target == GL_TEXTURE_1D ? DIR_REPEAT : wrap_class(samp->Attrib.WrapT);
-   pad_s = (dir_s == DIR_CLAMP || dir_s == DIR_BORDER) && !pmesa->screen->q.clamp_shrink;
-   pad_t = (dir_t == DIR_CLAMP || dir_t == DIR_BORDER) && !pmesa->screen->q.clamp_shrink;
+   {
+      const bool linear = samp->Attrib.MagFilter == GL_LINEAR ||
+                          samp->Attrib.MinFilter == GL_LINEAR ||
+                          samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_NEAREST ||
+                          samp->Attrib.MinFilter == GL_LINEAR_MIPMAP_LINEAR;
+
+      dir_s = wrap_class(samp->Attrib.WrapS, linear);
+      dir_t = tobj->Target == GL_TEXTURE_1D ? DIR_REPEAT :
+              wrap_class(samp->Attrib.WrapT, linear);
+   }
+   pad_s = is_clamp(dir_s) && !pmesa->screen->q.clamp_shrink;
+   pad_t = is_clamp(dir_t) && !pmesa->screen->q.clamp_shrink;
    if (pad_s && 2 * w > PCX_MAX_TEXTURE_SIZE)
       pad_s = false;
    if (pad_t && 2 * h > PCX_MAX_TEXTURE_SIZE)
       pad_t = false;
-   shrink_s = (dir_s == DIR_CLAMP || dir_s == DIR_BORDER) && !pad_s;
-   shrink_t = (dir_t == DIR_CLAMP || dir_t == DIR_BORDER) && !pad_t;
+   shrink_s = is_clamp(dir_s) && !pad_s;
+   shrink_t = is_clamp(dir_t) && !pad_t;
    ns = pad_s ? 2 * w : w;
    nt = pad_t ? 2 * h : h;
    p.log2 = util_logbase2(MAX3(ns, nt, 1u << PCX_MIN_TEX_LOG2));
@@ -394,8 +427,8 @@ pcxUpdateTextureState(struct gl_context *ctx, enum pcx_texmod mod, uint8_t ref,
       p.log2 = PCX_MAX_TEX_LOG2;
 
    /* mirrored repeat: replicated mirror where it fits, else the hardware flip */
-   p.place_s = pad_s ? (dir_s == DIR_BORDER ? PCX_PLACE_BORDER : PCX_PLACE_EDGE) : PCX_PLACE_REPEAT;
-   p.place_t = pad_t ? (dir_t == DIR_BORDER ? PCX_PLACE_BORDER : PCX_PLACE_EDGE) : PCX_PLACE_REPEAT;
+   p.place_s = pad_s ? pad_place(dir_s) : PCX_PLACE_REPEAT;
+   p.place_t = pad_t ? pad_place(dir_t) : PCX_PLACE_REPEAT;
    if (dir_s == DIR_MIRROR) {
       if (2 * w <= (1u << p.log2))
          p.place_s = PCX_PLACE_MIRROR;

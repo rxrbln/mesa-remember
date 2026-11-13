@@ -17,6 +17,8 @@
 #include <math.h>
 #include "pcx_scene.h"
 
+#define MIN2(a, b) ((a) < (b) ? (a) : (b))
+
 /* Source/dshade.c */
 #define DOWNGRADE_TO_FLAT	0.375f
 #define INTENSITY_OVERFLOW	0.21875f
@@ -311,12 +313,14 @@ sat_add(uint32_t a, uint32_t b)
 static inline uint32_t
 normalise(uint32_t c, unsigned m)
 {
+   unsigned r, g, b;
+
    if (!m)
       return c & 0xff000000u;
-   return (c & 0xff000000u) |
-          (((GET_R(c) * 255 + m / 2) / m) << 16) |
-          (((GET_G(c) * 255 + m / 2) / m) << 8) |
-          ((GET_B(c) * 255 + m / 2) / m);
+   r = MIN2((GET_R(c) * 255 + m / 2) / m, 255);
+   g = MIN2((GET_G(c) * 255 + m / 2) / m, 255);
+   b = MIN2((GET_B(c) * 255 + m / 2) / m, 255);
+   return (c & 0xff000000u) | (r << 16) | (g << 8) | b;
 }
 
 /*
@@ -447,7 +451,7 @@ rebase_of(const struct pcx_state *st, const struct pcx_vert *const *v, bool tc,
    m = HUGE_VALF;
    for (i = 0; i < 3; i++) {
       const float c = tc ? v[i]->t : v[i]->s;
-      const float x = (v[i]->q == 1.0f ? c : c / v[i]->q) * scale + off;
+      const float x = (!st->proj || v[i]->q == 1.0f ? c : c / v[i]->q) * scale + off;
 
       m = fminf(m, x);
    }
@@ -470,10 +474,11 @@ tex_coords(const struct pcx_state *st, const struct pcx_setup *t,
 
    for (i = 0; i < 3; i++) {
       const struct pcx_vert *v = t->v[i];
+      const float q = st->proj ? v->q : 1.0f;
 
-      U[i] = (v->s * st->us + (st->uo - hs - ks) * v->q) * v->rhw;
-      V[i] = (v->t * st->vs + (st->vo - hs - kt) * v->q) * v->rhw;
-      W[i] = v->q * v->rhw * its;
+      U[i] = (v->s * st->us + (st->uo - hs - ks) * q) * v->rhw;
+      V[i] = (v->t * st->vs + (st->vo - hs - kt) * q) * v->rhw;
+      W[i] = q * v->rhw * its;
    }
 }
 
@@ -483,35 +488,76 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
 {
    uint32_t ctrl = st->ctrl, col = t->color;
    uint32_t c0 = t->v[0]->color, c1 = t->v[1]->color, c2 = t->v[2]->color;
-   const bool smooth = st->kind == PCX_K_SMOOTH || st->kind == PCX_K_TEX_SMOOTH;
+   bool smooth = st->kind == PCX_K_SMOOTH || st->kind == PCX_K_TEX_SMOOTH;
+   unsigned kind = st->kind;
    uint32_t rep = 0, s1 = 0, s2 = 0;
 
-   if (st->alpha == PCX_ALPHA_VERTEX) {
-      ctrl |= smooth ? avg_vertex_trans(c0, c1, c2) :
-                       avg_vertex_trans(col, col, col);
-   } else if (st->alpha == PCX_ALPHA_LUM) {
-      const unsigned m = smooth ? max3(max_channel(c0), max_channel(c1),
-                                       max_channel(c2)) : max_channel(col);
-
-      ctrl |= (uint32_t) (15 - (m * 15 + 127) / 255) << PCX_TSP_GTRANS_SHIFT;
-      col = normalise(col, m);
-      c0 = normalise(c0, m);
-      c1 = normalise(c1, m);
-      c2 = normalise(c2, m);
-   } else {
-      ctrl |= (uint32_t) st->gtrans << PCX_TSP_GTRANS_SHIFT;
-   }
-   if (st->white)
-      col = c0 = c1 = c2 = 0xffffffu;
-   else if (st->add_spec && smooth) {
+   if (st->white) {
+      c0 = (c0 & 0xff000000u) | 0xffffffu;
+      c1 = (c1 & 0xff000000u) | 0xffffffu;
+      c2 = (c2 & 0xff000000u) | 0xffffffu;
+      col = (col & 0xff000000u) | 0xffffffu;
+   } else if (st->add_spec && smooth) {
       c0 = sat_add(c0, t->v[0]->spec);
       c1 = sat_add(c1, t->v[1]->spec);
       c2 = sat_add(c2, t->v[2]->spec);
    }
+   /* one colour: the flat block keeps 8 bits per channel */
+   if (smooth && c0 == c1 && c1 == c2) {
+      smooth = false;
+      kind = kind == PCX_K_SMOOTH ? PCX_K_FLAT : PCX_K_TEX;
+      col = c0;
+   }
+
+   switch (st->alpha) {
+   case PCX_ALPHA_VERTEX:
+      ctrl |= smooth ? avg_vertex_trans(c0, c1, c2) : avg_vertex_trans(col, col, col);
+      break;
+   case PCX_ALPHA_LUM:
+   case PCX_ALPHA_LUM_A: {
+      /* additive: dst (1 - o) + rgb / o * o with the opacity o of the brightest channel */
+      const unsigned m = smooth ? max3(max_channel(c0), max_channel(c1),
+                                       max_channel(c2)) : max_channel(col);
+      const unsigned a = st->alpha == PCX_ALPHA_LUM ? 255 :
+                         smooth ? ((c0 >> 24) + (c1 >> 24) + (c2 >> 24)) / 3 : col >> 24;
+      const unsigned o = (m * a + 127) / 255;
+
+      ctrl |= (uint32_t) (15 - (o * 15 + 127) / 255) << PCX_TSP_GTRANS_SHIFT;
+      col = normalise(col, m);
+      c0 = normalise(c0, m);
+      c1 = normalise(c1, m);
+      c2 = normalise(c2, m);
+      break;
+   }
+   case PCX_ALPHA_INVLUM: {
+      /* modulate: black over dst at the opacity 1 - luminance */
+      const uint32_t c = smooth ? c0 : col;
+      const unsigned l = (GET_R(c) * 77 + GET_G(c) * 150 + GET_B(c) * 29) >> 8;
+
+      ctrl |= (uint32_t) ((l * 15 + 127) / 255) << PCX_TSP_GTRANS_SHIFT;
+      col = c0 = c1 = c2 = 0;
+      smooth = false;
+      kind = kind == PCX_K_TEX_SMOOTH ? PCX_K_TEX : kind;
+      break;
+   }
+   case PCX_ALPHA_UNPREMUL: {
+      const unsigned a = smooth ? ((c0 >> 24) + (c1 >> 24) + (c2 >> 24)) / 3 : col >> 24;
+
+      ctrl |= (uint32_t) (15 - (a * 15 + 127) / 255) << PCX_TSP_GTRANS_SHIFT;
+      col = normalise(col, a);
+      c0 = normalise(c0, a);
+      c1 = normalise(c1, a);
+      c2 = normalise(c2, a);
+      break;
+   }
+   default:
+      ctrl |= (uint32_t) st->gtrans << PCX_TSP_GTRANS_SHIFT;
+      break;
+   }
    if (smooth)
       pack_smooth(t, c0, c1, c2, &rep, &s1, &s2);
 
-   switch (st->kind) {
+   switch (kind) {
    case PCX_K_FLAT:
       out[0] = pcx_le32(ctrl | ((col >> 16) & 0xff) |
                         (st->highlight ? PCX_TSP_FLAT_HIGHLIGHT : 0));
@@ -547,7 +593,7 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
       exp = pack_tex(st, t, U, V, W, st->texword, st->mipmap, out);
    }
 
-   if (st->kind == PCX_K_TEX_SMOOTH) {
+   if (kind == PCX_K_TEX_SMOOTH) {
       out[0] = pcx_le32(ctrl | PCX_TSP_TEXTURE | PCX_TSP_SMOOTH |
                         (exp << PCX_TSP_EXP_SHIFT));
       out[1] = pcx_le32(rep);

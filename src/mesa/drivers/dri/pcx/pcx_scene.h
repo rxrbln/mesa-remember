@@ -92,7 +92,10 @@ enum pcx_depth {
 enum pcx_alpha {
    PCX_ALPHA_CONST,		/* gtrans */
    PCX_ALPHA_VERTEX,		/* average vertex alpha (IMPLEMENT_AVG_VERTEX_TRANS) */
-   PCX_ALPHA_LUM,		/* additive approximation: opacity from the colour */
+   PCX_ALPHA_LUM,		/* (ONE, ONE): opacity max(rgb), colour rgb / max */
+   PCX_ALPHA_LUM_A,		/* (SRC_ALPHA, ONE): opacity a * max(rgb) */
+   PCX_ALPHA_INVLUM,		/* (DST_COLOR, ZERO): black at opacity 1 - luminance */
+   PCX_ALPHA_UNPREMUL,		/* (ONE, ONE_MINUS_SRC_ALPHA): colour rgb / a */
 };
 
 enum pcx_smooth {
@@ -118,11 +121,13 @@ struct pcx_state {
    bool hl_pass;		/* smooth highlight by an extra pass */
    bool fog_pass;		/* vertex fog by an extra pass */
    bool sortable;		/* translucent without depth writes: back to front */
+   bool tie_first;		/* GL_LESS / GREATER: the earlier object wins equal depths */
    bool white;			/* base colour white (GL_REPLACE) */
    bool add_spec;		/* untextured smooth: colour sum into the vertex colours */
    bool mipmap;
    bool scissor;		/* scissor planes where a bbox crosses the rect */
    bool const_uv;		/* untextured through the white texel */
+   bool proj;			/* vertex q valid (projective texture coordinates), else 1 */
    uint8_t rebase_s, rebase_t;	/* 1: by integers (repeat), 2: even integers (mirror) */
    uint32_t texword;		/* texture control word with address */
    float tex_size;		/* texels of the top level */
@@ -209,6 +214,8 @@ struct pcx_scene {
    uint32_t nbins, bins_cap;
    struct pcx_tobj *tobjs;
    uint32_t ntobjs, tobjs_cap;
+
+   uint8_t bin_tie;		/* tie order flag of the object being binned */
 
    /* depth of the nearest geometry so far (painter's order) */
    float bogus;

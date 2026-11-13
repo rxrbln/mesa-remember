@@ -40,6 +40,7 @@ static const driOptionDescription pcx_driconf[] = {
    DRI_CONF_SECTION_QUALITY
       DRI_CONF_PCX_SMOOTH(0)
       DRI_CONF_PCX_FOG(0)
+      DRI_CONF_PCX_FOG_TABLE(true)
       DRI_CONF_PCX_WBUFFER(false)
       DRI_CONF_PCX_TRANS_SORT(0)
       DRI_CONF_PCX_ALPHA_TEST(0)
@@ -193,6 +194,7 @@ pcx_init_caps(struct pcx_screen *screen)
 
    q->smooth = driQueryOptioni(o, "pcx_smooth");
    q->fog = driQueryOptioni(o, "pcx_fog");
+   q->fog_table = driQueryOptionb(o, "pcx_fog_table");
    q->wbuffer = driQueryOptionb(o, "pcx_wbuffer");
    q->trans_sort = driQueryOptioni(o, "pcx_trans_sort");
    q->alpha_test = driQueryOptioni(o, "pcx_alpha_test");

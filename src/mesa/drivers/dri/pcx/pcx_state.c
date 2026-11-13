@@ -181,7 +181,7 @@ pcx_update_fog(struct gl_context *ctx)
       pmesa->fog_table[i] = (uint32_t) lrintf(CLAMP(a, 0.0f, 1.0f) * 255.0f);
       mid += a > 0.03f && a < 0.97f;
    }
-   if (mid >= 12) {
+   if (mid >= 12 && pmesa->screen->q.fog_table) {
       pmesa->fog_custom = true;
       pmesa->fog_amount = shift;
    } else {
@@ -275,6 +275,8 @@ pcxUpdateHWState(struct gl_context *ctx)
          pmesa->skip = true;
       if (ctx->Depth.Func == GL_GREATER || ctx->Depth.Func == GL_GEQUAL)
          polarity = 2;
+      st->tie_first = ctx->Depth.Func == GL_LESS || ctx->Depth.Func == GL_GREATER ||
+                      ctx->Depth.Func == GL_NOTEQUAL;
    }
    if (q->wbuffer && polarity == 1) {
       const GLfloat *P = ctx->ProjectionMatrixStack.Top->m;
@@ -299,29 +301,33 @@ pcxUpdateHWState(struct gl_context *ctx)
       st->alpha = PCX_ALPHA_VERTEX;
       switch (bl) {
       case BL_ADD:
-         if (q->blend_factors)
+         if (q->blend_factors) {
             st->ctrl |= PCX_TSP_BLEND_ONE_SRC | PCX_TSP_BLEND_ONE_DST;
-         else if (approx) {
+         } else if (approx) {
             mod = PCX_TEXMOD_ADD;
             st->alpha = PCX_ALPHA_LUM;
          }
          break;
       case BL_ADD_ALPHA:
-         if (q->blend_factors)
+         if (q->blend_factors) {
             st->ctrl |= PCX_TSP_BLEND_ONE_DST;
-         else if (approx)
+         } else if (approx) {
             mod = PCX_TEXMOD_ADD_ALPHA;
+            st->alpha = PCX_ALPHA_LUM_A;
+         }
          break;
       case BL_PREMUL:
-         if (q->blend_factors)
+         if (q->blend_factors) {
             st->ctrl |= PCX_TSP_BLEND_ONE_SRC;
-         else if (approx)
+         } else if (approx) {
             mod = PCX_TEXMOD_UNPREMUL;
+            st->alpha = PCX_ALPHA_UNPREMUL;
+         }
          break;
       case BL_MODULATE:
          if (approx || q->blend_factors) {
             mod = PCX_TEXMOD_MODULATE;
-            st->alpha = PCX_ALPHA_CONST;
+            st->alpha = PCX_ALPHA_INVLUM;
          }
          break;
       default:
@@ -367,12 +373,13 @@ pcxUpdateHWState(struct gl_context *ctx)
                           base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY;
 
       st->kind = smooth ? PCX_K_TEX_SMOOTH : PCX_K_TEX;
-      if (env == GL_REPLACE || env == GL_DECAL) {
+      /* REPLACE / DECAL: the texel's colour (ALPHA textures keep the fragment's) */
+      if ((env == GL_REPLACE || env == GL_DECAL) && base != GL_ALPHA) {
          st->white = true;
          st->kind = PCX_K_TEX;
-         if (st->alpha == PCX_ALPHA_VERTEX && talpha && env == GL_REPLACE)
-            st->alpha = PCX_ALPHA_CONST;
       }
+      if (env == GL_REPLACE && talpha && st->alpha == PCX_ALPHA_VERTEX)
+         st->alpha = PCX_ALPHA_CONST;
       if (pmesa->scene_filter < 0 && pmesa->scene_open)
          pmesa->scene_filter = q->filter == 1 ? PCX_FILTER_BILINEAR :
                                q->filter == 2 ? PCX_FILTER_POINT : pmesa->tex_filter;
@@ -406,8 +413,6 @@ pcxUpdateHWState(struct gl_context *ctx)
          st->texword = pmesa->screen->tex.white;
          st->highlight = false;
          st->hl_pass = false;
-         if (mod == PCX_TEXMOD_MODULATE)
-            st->alpha = PCX_ALPHA_VERTEX;
          if (ref >= 0 && !trans)
             st->alpha = PCX_ALPHA_CONST;
       }

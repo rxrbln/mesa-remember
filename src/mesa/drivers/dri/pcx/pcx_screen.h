@@ -25,6 +25,8 @@
 #define DRI_CONF_PCX_FOG(def) \
    DRI_CONF_OPT_I(pcx_fog, def, 0, 2, \
                   "Fog: 0 per pixel table fog fitted to the GL fog mode, 1 per vertex fog by an extra pass, 2 off")
+#define DRI_CONF_PCX_FOG_TABLE(def) \
+   DRI_CONF_OPT_B(pcx_fog_table, def, "Per pixel fog by an uploaded fog table where the depth range allows, else the vendor table")
 #define DRI_CONF_PCX_WBUFFER(def) \
    DRI_CONF_OPT_B(pcx_wbuffer, def, "Depth from 1/w (W buffer, SGL) instead of window Z (D3D HAL, glDepthRange)")
 #define DRI_CONF_PCX_TRANS_SORT(def) \
@@ -57,6 +59,7 @@
 struct pcx_quirks {
    uint8_t smooth;		/* enum pcx_smooth */
    uint8_t fog;			/* 0 table, 1 vertex passes, 2 off */
+   bool fog_table;		/* uploaded fog table */
    bool wbuffer;
    uint8_t trans_sort;
    uint8_t alpha_test;

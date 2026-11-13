@@ -43,6 +43,7 @@ enum pcx_place {
    PCX_PLACE_MIRROR,		/* replicated with mirrored copies */
    PCX_PLACE_EDGE,		/* padded with the edge texels (clamp) */
    PCX_PLACE_BORDER,		/* padded with the border colour */
+   PCX_PLACE_EDGE_HALF,		/* GL_CLAMP, linear: edge and border colour 50 / 50 */
 };
 
 struct pcx_texplace {
