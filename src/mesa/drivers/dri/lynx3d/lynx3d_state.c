@@ -208,7 +208,11 @@ lynx3dCalcViewport(struct gl_context *ctx)
    _math_matrix_viewport(&lmesa->ViewportMatrix, scale, translate, LYNX3D_Z_MAX);
 }
 
-/* 16 bit targets like the D3D HAL, 8888 with lynx3d_fb8888 (byte stride); unpadded bos lose rows */
+/*
+ * 16 bit targets like the D3D HAL, 8888 with lynx3d_fb8888: DPRD8 holds
+ * the byte pitch in 12 bits, so 8888 targets wider than 1023 pixels go to
+ * swrast (vendor field limit, pending the 8888 probe); unpadded bos lose rows
+ */
 static bool
 lynx3d_rt_ok(const struct lynx3d_renderbuffer *rb)
 {
@@ -556,6 +560,7 @@ lynx3dEmitState(struct lynx3d_context *lmesa)
    fb = lynx3d_cmdbuf_add_bo(cb, rb->bo, LYNX3D_SUBMIT_BO_READ | LYNX3D_SUBMIT_BO_WRITE);
    if (fb < 0)
       return false;
+   /* Z written also with GL depth writes off: rev 0xb0's forced update (Caps3D bit 23) */
    if (drb && (z = lynx3d_cmdbuf_add_bo(cb, drb->bo, LYNX3D_SUBMIT_BO_READ |
                                                      LYNX3D_SUBMIT_BO_WRITE)) < 0)
       return false;
