@@ -219,7 +219,7 @@ pcx_init_caps(struct pcx_screen *screen)
 }
 
 /*
- * Colour formats of the display card's buffers (565, xRGB 8888); depth,
+ * Colour formats of the display card's buffers (565, xRGB 8888, x555); depth,
  * stencil and accumulation are swrast buffers: the PCX resolves
  * visibility per tile and has no depth buffer, depth bits only select
  * depth tested rendering
@@ -227,9 +227,10 @@ pcx_init_caps(struct pcx_screen *screen)
 static const __DRIconfig **
 pcxFillInModes(void)
 {
-   static const mesa_format formats[2] = {
+   static const mesa_format formats[3] = {
       MESA_FORMAT_B5G6R5_UNORM,
       MESA_FORMAT_B8G8R8X8_UNORM,
+      MESA_FORMAT_B5G5R5X1_UNORM,	/* X depth 15 (PACKMODE 555) */
    };
    static const GLenum back_buffer_modes[] = {
       __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
@@ -450,8 +451,11 @@ pcxCreateBuffer(__DRIscreen *driScrnPriv, __DRIdrawable *driDrawPriv,
    if (!pfb)
       return GL_FALSE;
    _mesa_initialize_window_framebuffer(&pfb->base, mesaVis);
-   rgbFormat = mesaVis->redBits == 5 ? MESA_FORMAT_B5G6R5_UNORM :
-                                       MESA_FORMAT_B8G8R8X8_UNORM;
+   if (mesaVis->redBits == 8)
+      rgbFormat = MESA_FORMAT_B8G8R8X8_UNORM;
+   else
+      rgbFormat = mesaVis->greenBits == 6 ? MESA_FORMAT_B5G6R5_UNORM :
+                                            MESA_FORMAT_B5G5R5X1_UNORM;
 
    pfb->color_rb[0] = pcx_create_renderbuffer(rgbFormat, driDrawPriv);
    _mesa_attach_and_own_rb(&pfb->base, BUFFER_FRONT_LEFT,
@@ -475,6 +479,13 @@ pcxDestroyBuffer(__DRIdrawable *driDrawPriv)
 {
    _mesa_reference_framebuffer((struct gl_framebuffer **)
                                (&(driDrawPriv->driverPrivate)), NULL);
+}
+
+/* DRI2 buffer format: the X depth, 15 for x555 */
+static unsigned
+pcx_rb_depth(const struct pcx_renderbuffer *rb)
+{
+   return rb->base.Base.Format == MESA_FORMAT_B5G5R5X1_UNORM ? 15 : rb->cpp * 8;
 }
 
 /* Colour buffers of the window system, imported from the display card */
@@ -504,11 +515,11 @@ pcx_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
        (_mesa_is_front_buffer_drawing(&pfb->base) ||
         _mesa_is_front_buffer_reading(&pfb->base) || !pfb->color_rb[1])) {
       attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
-      attachments[i++] = pfb->color_rb[0]->cpp * 8;
+      attachments[i++] = pcx_rb_depth(pfb->color_rb[0]);
    }
    if (pfb->color_rb[1]) {
       attachments[i++] = __DRI_BUFFER_BACK_LEFT;
-      attachments[i++] = pfb->color_rb[1]->cpp * 8;
+      attachments[i++] = pcx_rb_depth(pfb->color_rb[1]);
    }
 
    buffers = screen->dri2.loader->getBuffersWithFormat(drawable,

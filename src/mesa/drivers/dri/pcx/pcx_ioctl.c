@@ -131,7 +131,8 @@ pcxSceneOpen(struct pcx_context *pmesa)
 static uint32_t
 target_format(const struct pcx_context *pmesa, const struct pcx_renderbuffer *rb)
 {
-   uint32_t f = rb->cpp == 2 ? PCX_FMT_565 : PCX_FMT_8888;
+   uint32_t f = rb->cpp == 4 ? PCX_FMT_8888 :
+                rb->base.Base.Format == MESA_FORMAT_B5G5R5X1_UNORM ? PCX_FMT_555 : PCX_FMT_565;
 
    if (rb->cpp == 2 && pmesa->glCtx.Color.DitherFlag)
       f |= PCX_PACK_DITHER;
@@ -295,9 +296,10 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
 
          for (j = 0; j < 3; j++) {
             UNCLAMPED_FLOAT_TO_UBYTE(ub[j], c[j]);
-            /* 565 targets truncate: the nearest 5 / 6 bit value, replicated */
+            /* 565 / 555 targets truncate: the nearest 5 / 6 bit value, replicated */
             if (pmesa->draw_rb->cpp == 2) {
-               const unsigned bits = j == 1 ? 6 : 5;
+               const unsigned bits = j == 1 &&
+                  pmesa->draw_rb->base.Base.Format == MESA_FORMAT_B5G6R5_UNORM ? 6 : 5;
                const unsigned v = (unsigned) lrintf(CLAMP(c[j], 0.0f, 1.0f) * ((1 << bits) - 1));
 
                ub[j] = (v << (8 - bits)) | (v >> (2 * bits - 8));
