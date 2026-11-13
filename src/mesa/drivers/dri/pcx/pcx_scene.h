@@ -1,0 +1,315 @@
+/*
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * SPDX-License-Identifier: MIT
+ */
+
+/**
+ * \file pcx_scene.h
+ * Hardware independent core of the PCX driver: a frame's geometry as ISP
+ * planes, TSP parameter blocks and per tile object lists, and the region
+ * stream with the support objects the ISP needs (Baremetal Guide sections
+ * 4 to 7).  Knows nothing about Mesa or the kernel: the device layer hands
+ * in the CPU mappings of the parameter memories and gets the register
+ * values of the render back.
+ */
+
+#ifndef PCX_SCENE_H
+#define PCX_SCENE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "pcx_hw.h"
+
+enum pcx_chip {
+   PCX_C_PCX1,
+   PCX_C_PCX2,		/* PCX2_002 */
+   PCX_C_PCX2_003,
+};
+
+/* Per chip decisions, one row per chip in pcx_screen.c */
+struct pcx_caps {
+   const char *name;
+   enum pcx_chip chip;
+   bool ieee;			/* 4 word IEEE planes (IEEEFP = 7) */
+   bool float_fix;		/* C erratum clamp (PCX2_002) */
+   bool sw_edge_scale;		/* driver normalises perpendicular planes (PCX1) */
+   bool blend_factors;		/* control word bits 25 / 27 (PCX2_003) */
+   bool surface_bilinear;	/* control word bit 17 (PCX2_003) */
+   bool tex_1555_444;		/* 1555 / 444 texel formats (PCX2_003) */
+   bool vignette_fix;		/* pad the opaque pass over the plane cache */
+   bool region_tlb;		/* region stream in the TLB space (PCX2) */
+   unsigned words_per_plane;
+   unsigned plane_min, plane_lim;
+};
+
+/* Parameter memories of one render, mapped by the device layer */
+struct pcx_buffers {
+   uint32_t *isp;		/* plane area of the PARAM bo */
+   uint32_t isp_dwords;
+   uint32_t region_dwords;	/* region area of the PARAM bo */
+   uint32_t slot_dwords;	/* objects never cross these boundaries, 0: contiguous */
+   uint32_t *tsp;		/* TSP parameter blocks */
+   uint32_t tsp_dwords;
+   uint32_t tsp_tag_base;	/* tag (DWORD pair index) of tsp[0] */
+};
+
+/* Fixed textures of the screen (texture control words with address) */
+struct pcx_support_tex {
+   uint32_t white;		/* 2 x 2 opaque white, 555 */
+   uint32_t ramp;		/* 32 x 32 white 4444, alpha 15 - (x >> 1) */
+};
+
+/*
+ * Vertex as the core takes it: y down window coordinates, the depth
+ * value of the depth mapping (larger is nearer), host 0xAARRGGBB colours,
+ * the fog factor (255 no fog) in the specular alpha
+ */
+struct pcx_vert {
+   float x, y, z, rhw;
+   uint32_t color, spec;
+   float s, t, q;
+};
+
+enum pcx_kind {
+   PCX_K_FLAT,
+   PCX_K_SMOOTH,
+   PCX_K_TEX,
+   PCX_K_TEX_SMOOTH,
+};
+
+enum pcx_pass {
+   PCX_PASS_OPAQUE,
+   PCX_PASS_OTRANS,		/* one translucent pass, nearest wins (alpha test) */
+   PCX_PASS_TRANS,		/* ordered translucent passes */
+   PCX_PASS_COUNT,
+};
+
+enum pcx_depth {
+   PCX_DEPTH_TEST,		/* nearest wins */
+   PCX_DEPTH_PAINTER,		/* in front of everything before (depth test off) */
+};
+
+enum pcx_alpha {
+   PCX_ALPHA_CONST,		/* gtrans */
+   PCX_ALPHA_VERTEX,		/* average vertex alpha (IMPLEMENT_AVG_VERTEX_TRANS) */
+   PCX_ALPHA_LUM,		/* additive approximation: opacity from the colour */
+};
+
+enum pcx_smooth {
+   PCX_SMOOTH_SHARED,		/* shared hue + intensity (PackTSPSmoothGetI) */
+   PCX_SMOOTH_FLAT,		/* vertex colour average */
+   PCX_SMOOTH_SPLIT,		/* split triangles of differing hues */
+};
+
+#define PCX_CULL_POS	0x1		/* cull positive y down area (clockwise on screen) */
+#define PCX_CULL_NEG	0x2
+
+/* Per primitive state, rebuilt by the Mesa layer on state changes */
+struct pcx_state {
+   uint32_t ctrl;		/* TSP control bits without colour / exponent */
+   uint8_t kind;		/* enum pcx_kind */
+   uint8_t pass;		/* enum pcx_pass */
+   uint8_t depth;		/* enum pcx_depth */
+   uint8_t alpha;		/* enum pcx_alpha */
+   uint8_t smooth;		/* enum pcx_smooth */
+   uint8_t cull;		/* PCX_CULL_* */
+   uint8_t gtrans;		/* 0 opaque .. 15 transparent */
+   bool highlight;		/* flat highlight word from the specular colour */
+   bool hl_pass;		/* smooth highlight by an extra pass */
+   bool fog_pass;		/* vertex fog by an extra pass */
+   bool sortable;		/* translucent without depth writes: back to front */
+   bool white;			/* base colour white (GL_REPLACE) */
+   bool add_spec;		/* untextured smooth: colour sum into the vertex colours */
+   bool mipmap;
+   bool scissor;		/* scissor planes where a bbox crosses the rect */
+   bool const_uv;		/* untextured through the white texel */
+   uint8_t rebase_s, rebase_t;	/* 1: by integers (repeat), 2: even integers (mirror) */
+   uint32_t texword;		/* texture control word with address */
+   float tex_size;		/* texels of the top level */
+   float half_texel;		/* 0.5 with bilinear filters, else 0 */
+   float us, vs, uo, vo;	/* s' = s * us + uo (padding / rescale) */
+   int mip_bias;		/* whole LOD levels */
+   float depth_bias;
+   float wscale;		/* depth = rhw * wscale + z (W buffer), 0: z */
+   uint32_t fog_color;		/* 0xRRGGBB for the fog pass */
+   int sx0, sy0, sx1, sy1;	/* scissor, y down, exclusive */
+};
+
+/* An object pointer word with its tile list */
+struct pcx_bin {
+   uint32_t word;
+   uint16_t tile;
+   uint8_t list;		/* PCX_LIST_* */
+   uint8_t pad;
+   uint32_t tobj;		/* translucent object index */
+};
+
+/* Tile lists in pass order; the extras follow their objects' list */
+enum pcx_list {
+   PCX_LIST_OPAQUE,
+   PCX_LIST_OPAQUE_HL,
+   PCX_LIST_OPAQUE_FOG,
+   PCX_LIST_OTRANS,
+   PCX_LIST_OTRANS_HL,
+   PCX_LIST_OTRANS_FOG,
+   PCX_LIST_TRANS,
+   PCX_LIST_COUNT,
+};
+
+/* Translucent object: screen box, sort key, its extra pass words */
+struct pcx_tobj {
+   int16_t x0, y0, x1, y1;	/* inclusive pixels */
+   float key;			/* depth, smaller is farther */
+   uint32_t hl_word, fog_word;	/* 0: none */
+   bool sortable;
+};
+
+struct pcx_render_info {
+   const uint32_t *region;	/* host endian region stream */
+   uint32_t region_dwords;
+   uint32_t isp_used;		/* DWORDs of planes */
+   uint32_t tsp_used;		/* DWORDs */
+   uint32_t fogamount;		/* 0: off */
+   uint32_t fogcol;
+   uint32_t clip_x1;		/* columns drawn, exclusive */
+   uint32_t camera;
+   unsigned width, height;
+   unsigned tiles;		/* tile headers emitted */
+   unsigned objects;		/* object pointers emitted */
+   unsigned passes;		/* translucent passes */
+};
+
+struct pcx_stats {
+   unsigned tris, polys, culled, flat_planes, smooth_flat, splits;
+   unsigned renders, partial;
+};
+
+struct pcx_scene {
+   const struct pcx_caps *caps;
+   struct pcx_support_tex tex;
+   struct pcx_buffers buf;
+   unsigned width, height;
+   unsigned xtiles, ytiles;
+
+   uint32_t isp_pos;		/* DWORDs */
+   uint32_t tsp_pos;
+   uint32_t bg_clear, bg_keep;	/* background object pointers */
+   uint32_t flush_ptr, tflush_ptr, trans_ptr, dummy_ptr, dummy_large_ptr;
+   uint32_t clear_tag, trans_tag;
+   bool clear;			/* background paints clear_color */
+   uint32_t clear_color;
+   bool has_geometry;
+
+   /* region stream estimate and per tile plane counts */
+   uint32_t region_est;
+   uint32_t *tile_planes;
+   uint32_t tiles_used;
+
+   struct pcx_bin *bins;
+   uint32_t nbins, bins_cap;
+   struct pcx_tobj *tobjs;
+   uint32_t ntobjs, tobjs_cap;
+
+   /* depth of the nearest geometry so far (painter's order) */
+   float bogus;
+
+   /* fog of the scene */
+   bool fog;
+   uint32_t fogamount, fogcol;
+
+   /* region stream (host endian) and its generation scratch */
+   uint32_t *region;
+   uint32_t region_cap;
+   uint32_t *tile_start, *tile_count;
+   struct pcx_bin *sorted;
+   uint32_t sorted_cap;
+   uint32_t *pass_of, pass_cap;
+   int16_t (*pass_box)[4];
+   uint32_t pass_box_cap;
+   uint32_t *order, *order_tmp;
+   uint32_t order_cap, order_tmp_cap;
+
+   /* polygon scratch */
+   float (*edges)[3];
+   uint32_t edges_cap;
+
+   struct pcx_stats stats;
+};
+
+bool pcx_scene_init(struct pcx_scene *s, const struct pcx_caps *caps,
+                    const struct pcx_support_tex *tex);
+void pcx_scene_fini(struct pcx_scene *s);
+
+/* Start a render into buf at w x h (<= 1024 x 1024) */
+bool pcx_scene_begin(struct pcx_scene *s, const struct pcx_buffers *buf,
+                     unsigned w, unsigned h);
+/* Discard the geometry so far (full clears) */
+void pcx_scene_reset(struct pcx_scene *s);
+void pcx_scene_set_clear(struct pcx_scene *s, bool clear, uint32_t rgb);
+void pcx_scene_set_fog(struct pcx_scene *s, uint32_t fogamount, uint32_t rgb);
+
+static inline bool
+pcx_scene_empty(const struct pcx_scene *s)
+{
+   return !s->has_geometry;
+}
+
+/*
+ * Geometry: false when a parameter memory or a tile's plane budget is
+ * full, the caller renders the scene so far and retries in a new one
+ */
+bool pcx_tri(struct pcx_scene *s, const struct pcx_state *st,
+             const struct pcx_vert *v0, const struct pcx_vert *v1,
+             const struct pcx_vert *v2);
+bool pcx_poly(struct pcx_scene *s, const struct pcx_state *st,
+              const struct pcx_vert **v, unsigned n,
+              const struct pcx_vert *pv);
+/* Opaque flat rectangle at depth z (scissored clears), y down, exclusive */
+bool pcx_rect(struct pcx_scene *s, int x0, int y0, int x1, int y1,
+              float z, uint32_t rgb);
+
+/* Region stream into the ISP memory, the render's register values */
+bool pcx_scene_finish(struct pcx_scene *s, struct pcx_render_info *info);
+
+/* Depth just above the background (clears) */
+#define PCX_DEPTH_FLOOR	(1.0f / (1u << 26))
+
+/* Triangle setup shared by the plane and TSP packers, det > 0 */
+struct pcx_setup {
+   const struct pcx_vert *v[3];
+   float x[3], y[3];		/* offset by -0.5: planes are sampled at integers */
+   float adj[3][3];		/* adjoint of the screen xy matrix */
+   float inv_det;
+   uint32_t color, spec;	/* flat colours (provoking vertex) */
+};
+
+/* TSP block packing (pcx_tsp.c) */
+unsigned pcx_tsp_dwords(const struct pcx_state *st);
+void pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
+                  uint32_t *out);
+void pcx_tsp_pack_extra(const struct pcx_state *st, const struct pcx_setup *t,
+                        uint32_t texword, uint32_t rgb, const float k[3],
+                        uint32_t *out);
+uint32_t pcx_smooth_get_i(uint32_t c0, uint32_t c1, uint32_t c2,
+                          float inv_det, float inten[3]);
+bool pcx_hue_differs(uint32_t c0, uint32_t c1, uint32_t c2);
+uint32_t pcx_avg_555_top(uint32_t c0, uint32_t c1, uint32_t c2);
+
+/* PCX1 20 bit plane float (Source/pto20b.h) */
+int32_t pcx_pack_20bit(float v);
+
+static inline uint32_t
+pcx_fui(float f)
+{
+   union { float f; uint32_t u; } x = { .f = f };
+   return x.u;
+}
+
+static inline float
+pcx_uif(uint32_t u)
+{
+   union { float f; uint32_t u; } x = { .u = u };
+   return x.f;
+}
+
+#endif

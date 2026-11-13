@@ -1,0 +1,213 @@
+/*
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * SPDX-License-Identifier: MIT
+ */
+
+/**
+ * \file pcx_context.h
+ * PowerVR PCX1 / PCX2 DRI2 driver: context, render buffers, textures.
+ */
+
+#ifndef PCX_CONTEXT_H
+#define PCX_CONTEXT_H
+
+#include <stdint.h>
+#include "dri_util.h"
+#include "main/mtypes.h"
+#include "main/macros.h"
+#include "math/m_matrix.h"
+#include "tnl/t_vertex.h"
+#include "swrast/s_context.h"
+#include "util/list.h"
+#include "util/xmlconfig.h"
+
+#include "pcx_hw.h"
+#include "pcx_scene.h"
+#include "pcx_screen.h"
+#include "pcx_bo.h"
+#include "pcx_texfmt.h"
+
+/* Rasterization fallbacks (swrast) */
+#define PCX_FALLBACK_DRAW_BUFFER	0x0001
+#define PCX_FALLBACK_RENDERMODE		0x0002
+#define PCX_FALLBACK_STENCIL		0x0004
+#define PCX_FALLBACK_LOGICOP		0x0008
+#define PCX_FALLBACK_COLORMASK		0x0010
+#define PCX_FALLBACK_TEXTURE		0x0020
+#define PCX_FALLBACK_DISABLE		0x0040
+
+#define PCX_MAX_TEXTURE_SIZE		(1 << PCX_MAX_TEX_LOG2)
+
+/* PARAM bo layout: the verified 1 MB planes + 1 MB region area (GUIDE 3) */
+#define PCX_PARAM_PLANE_BYTES		(1024 * 1024)
+#define PCX_PARAM_REGION_BYTES		(1024 * 1024)
+#define PCX_TSP_BYTES			(512 * 1024)
+
+/* Depth plane scale (INVZ_DEFAULT_SCALE_VALUE) */
+#define PCX_DEPTH_SCALE			0.01f
+
+/* tnl vertex: struct pcx_vert */
+#define PCX_V_COLOR			4
+#define PCX_V_SPEC			5
+#define PCX_VERTEX_DWORDS		9
+
+typedef union {
+   struct pcx_vert v;
+   float f[PCX_VERTEX_DWORDS];
+   uint32_t ui[PCX_VERTEX_DWORDS];
+} pcxVertex;
+
+/* One texture image set as one map in local memory */
+struct pcx_tex_variant {
+   struct pcx_bo *bo;
+   uint32_t key;		/* VKEY of pcx_tex.c */
+   uint32_t border;		/* border colour of PCX_PLACE_BORDER */
+   uint32_t texword;		/* control word with address */
+   unsigned log2;
+   float us, vs, uo, vo;
+   uint8_t rebase_s, rebase_t;
+   uint32_t flip;		/* PCX_TSP_FLIP_* */
+   bool mipmap;
+   uint64_t scene_gen;		/* referenced by the open scene */
+};
+
+struct pcx_tex_obj {
+   struct gl_texture_object base;
+   struct pcx_tex_variant *var;
+   unsigned nvar, var_cap;
+   bool dirty;			/* images changed since the variants were built */
+   uint64_t stamp;		/* last use (LRU eviction) */
+   struct list_head link;	/* screen->textures */
+};
+
+static inline struct pcx_tex_obj *
+pcx_tex_obj(struct gl_texture_object *obj)
+{
+   return (struct pcx_tex_obj *) obj;
+}
+
+struct pcx_renderbuffer {
+   struct swrast_renderbuffer base;
+   struct pcx_bo *bo;
+   unsigned cpp;
+   unsigned pitch;		/* bytes */
+   __DRIdrawable *dPriv;
+   uint64_t seqno;		/* last render into it */
+
+   GLbitfield map_mode;
+
+   /* Big-endian hosts: byte swapped copy of the mapped rows */
+   void *swap;
+   unsigned swap_row, swap_rows;
+   GLbitfield swap_mode;
+};
+
+static inline struct pcx_renderbuffer *
+pcx_renderbuffer(struct gl_renderbuffer *rb)
+{
+   return (struct pcx_renderbuffer *) rb;
+}
+
+struct pcx_framebuffer {
+   struct gl_framebuffer base;
+   struct pcx_renderbuffer *color_rb[2];
+};
+
+/* PARAM / TSP bo set, rotated per render (vendor buffers A / B) */
+struct pcx_param_set {
+   struct pcx_bo *param, *tsp;
+   uint32_t *isp, *tspmap;
+   uint64_t seqno;
+};
+
+struct pcx_context;
+
+typedef void (*pcx_tri_func)(struct pcx_context *, pcxVertex *, pcxVertex *,
+                             pcxVertex *);
+typedef void (*pcx_line_func)(struct pcx_context *, pcxVertex *, pcxVertex *);
+typedef void (*pcx_point_func)(struct pcx_context *, pcxVertex *);
+
+struct pcx_context {
+   struct gl_context glCtx;
+   __DRIcontext *driContext;
+   struct pcx_screen *screen;
+   const struct pcx_caps *caps;
+
+   /* tnl vertex */
+   unsigned vertex_size;	/* dwords */
+   struct tnl_attr_map vertex_attrs[VERT_ATTRIB_MAX];
+   unsigned vertex_attr_count;
+   GLubyte *verts;
+   GLmatrix ViewportMatrix;
+   bool depth_reverse;		/* D = s (1 - z): GL offsets move to smaller D */
+   int polarity;		/* 1: nearest is smallest window Z, 2: largest */
+
+   /* The open render */
+   struct pcx_scene scene;
+   bool scene_open;
+   uint64_t scene_gen;
+   int scene_polarity;		/* 0: nothing drawn yet */
+   int scene_filter;		/* -1: no textured draw yet */
+   struct pcx_param_set *sets;
+   unsigned nsets, cur;
+   struct pcx_bo **scene_bos;	/* LOCAL bos the render reads */
+   unsigned nscene_bos, scene_bos_cap;
+   bool clear_pending;
+   uint32_t clear_rgb;
+
+   /* Per pixel fog of the render */
+   bool fog_on;
+   bool fog_custom;
+   uint32_t fog_amount, fog_rgb;
+   uint32_t fog_table[PCX_FOG_ENTRIES];
+
+   /* Per primitive state */
+   struct pcx_state st;
+   bool skip;			/* exactly invisible (GL_NEVER, no colour writes) */
+   struct pcx_tex_obj *tex;
+   struct pcx_tex_variant *texvar;
+   int tex_filter;		/* PCX_FILTER_* the texture asks for */
+   bool flat;
+   bool polygons;		/* merge planar quads */
+   float line_width, point_size;
+
+   GLenum render_primitive;
+   GLenum reduced_primitive;
+   GLuint NewGLState;
+   GLuint Fallback;
+   GLuint RenderIndex;
+   void (*sw_render_start)(struct gl_context *ctx);
+   pcx_point_func draw_point;
+   pcx_line_func draw_line;
+   pcx_tri_func draw_tri;
+
+   struct pcx_renderbuffer *draw_rb;
+   bool front_buffer_dirty;
+   bool soft_depth_used;	/* swrast drew since its depth buffer was cleared */
+
+   uint64_t last_seqno;
+   bool lost;			/* a SUBMIT failed: further renders dropped */
+
+   driOptionCache optionCache;
+};
+
+#define PCX_CONTEXT(ctx)	((struct pcx_context *)(ctx))
+
+GLboolean pcxCreateContext(gl_api api, const struct gl_config *visual,
+                           __DRIcontext *driContextPriv,
+                           const struct __DriverContextConfig *ctx_config,
+                           unsigned *error, void *sharedContextPrivate);
+void pcxDestroyContext(__DRIcontext *driContextPriv);
+GLboolean pcxMakeCurrent(__DRIcontext *driContextPriv,
+                         __DRIdrawable *driDrawPriv,
+                         __DRIdrawable *driReadPriv);
+GLboolean pcxUnbindContext(__DRIcontext *driContextPriv);
+
+extern int PCX_DEBUG;
+
+#define DEBUG_FALLBACKS		0x01
+#define DEBUG_IOCTL		0x02
+#define DEBUG_DRI		0x04
+#define DEBUG_STATS		0x08
+
+#endif

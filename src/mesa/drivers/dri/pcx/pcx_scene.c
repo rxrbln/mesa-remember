@@ -1,0 +1,1324 @@
+/*
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * SPDX-License-Identifier: MIT
+ *
+ * Plane setup, support objects and the per tile pass order follow
+ * Source/disp.c, Source/pkisp.c and Source/dregion.c:
+ * Copyright 1995-2022 Imagination Technologies, MIT license.
+ */
+
+/**
+ * \file pcx_scene.c
+ * Triangles and convex polygons as ISP objects (a depth plane, one
+ * perpendicular plane per edge, scissor planes, duplicated depth planes
+ * for extra passes), binned per 32 x 32 tile, and the region stream with
+ * the background, padding and flush objects and the translucent passes.
+ */
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include "pcx_scene.h"
+
+/* Per tile plane budget kept free for padding, flushes and pass starts */
+#define PCX_TILE_RESERVE	64
+/* Region stream words reserved per tile (header, padding, flushes) */
+#define PCX_REGION_TILE_WORDS	48
+
+/* Fixed TSP blocks at the start of every scene, DWORD offsets */
+#define TSP_CLEAR	(PCX_TSP_FIRST_DWORD)
+#define TSP_FLUSH	(TSP_CLEAR + 2)
+#define TSP_TRANS	(TSP_FLUSH + 2)
+#define TSP_RECT	(TSP_TRANS + 8)
+#define TSP_FIXED_END	(TSP_RECT)
+
+static inline uint32_t
+le(uint32_t v)
+{
+   return pcx_le32(v);
+}
+
+/* PackTo20Bit (Source/pto20b.h): 4 bit exponent, sign magnitude 15 bit mantissa */
+int32_t
+pcx_pack_20bit(float v)
+{
+   const uint32_t iv = pcx_fui(v);
+   const int exp = (int) ((iv >> 23) & 0xff) - 102;
+   int32_t m = (int32_t) ((iv & 0x7fffff) | 0x800000);
+
+   if (exp >= 0) {
+      if (exp > 14)
+         return (14 << 16) | 0x7fff | ((iv >> 16) & 0x8000);
+      m >>= 9;
+      m |= (iv >> 16) & 0x8000;
+      return (exp << 16) | m;
+   }
+   if (exp < -15)
+      return 0;
+   m >>= -exp;
+   m += 1 << 8;
+   m >>= 9;
+   m |= (iv >> 16) & 0x8000;
+   return m;
+}
+
+static inline bool
+is_perp(uint32_t instr)
+{
+   return instr == PCX_ISP_FORW_PERP;
+}
+
+/* One plane in the chip's format, little-endian */
+static inline void
+wplane(const struct pcx_scene *s, uint32_t *p, float a, float b, float c,
+       uint32_t instr, uint32_t tag)
+{
+   if (s->caps->ieee) {
+      p[0] = le(pcx_fui(a));
+      p[1] = le(pcx_fui(b));
+      p[2] = (s->caps->float_fix && fabsf(c) <= PCX_MAGIC_FLOAT_FIX) ?
+             0 : le(pcx_fui(c));
+      p[3] = le(instr | (tag << 4));
+      return;
+   }
+
+   /* PCX1: the driver normalises perpendicular planes (hwsabren.c) */
+   if (is_perp(instr) && s->caps->sw_edge_scale) {
+      const float sc = 1.0f / (fabsf(c) + 2.0f * PCX_MAX_CENTRE *
+                               (fabsf(a) + fabsf(b)));
+
+      a *= sc;
+      b *= sc;
+      c *= sc;
+   }
+   p[0] = le((instr << PCX1_ISP_INSTR_SHIFT) | ((tag & PCX1_TAG_UPPER6) << 8) |
+             ((uint32_t) pcx_pack_20bit(a) & 0xfffff));
+   p[1] = le((tag << 20) | ((uint32_t) pcx_pack_20bit(b) & 0xfffff));
+   p[2] = le((uint32_t) (int32_t) (c * 2147483648.0f));
+}
+
+static inline uint32_t *
+isp_at(struct pcx_scene *s, uint32_t pos)
+{
+   return s->buf.isp + pos;
+}
+
+/* A flat plane: background, flush and dummy objects (PackBackgroundPlane) */
+static void
+wflat(struct pcx_scene *s, uint32_t pos, float c, uint32_t instr, uint32_t tag)
+{
+   wplane(s, isp_at(s, pos), 0.0f, 0.0f, c, instr, tag);
+}
+
+static inline uint32_t
+tag_of(const struct pcx_scene *s, uint32_t tsp_dword)
+{
+   return s->buf.tsp_tag_base + (tsp_dword >> 1);
+}
+
+/* Objects must not cross a TLB slot (GetStartOfObject, Source/parmbuff.h) */
+static uint32_t
+isp_alloc(struct pcx_scene *s, unsigned planes)
+{
+   const uint32_t n = planes * s->caps->words_per_plane;
+   uint32_t pos = s->isp_pos;
+
+   if (s->buf.slot_dwords && pos / s->buf.slot_dwords !=
+                             (pos + n - 1) / s->buf.slot_dwords)
+      pos = (pos / s->buf.slot_dwords + 1) * s->buf.slot_dwords;
+   if (pos + n > PCX_ISP_MAX_DWORDS || pos + n > s->buf.isp_dwords ||
+       s->region_est > s->buf.region_dwords)
+      return ~0u;
+   s->isp_pos = pos + n;
+   return pos;
+}
+
+/* TSP blocks start at even DWORDs */
+static uint32_t
+tsp_alloc(struct pcx_scene *s, unsigned dwords)
+{
+   const uint32_t pos = s->tsp_pos;
+
+   dwords = (dwords + 1) & ~1u;
+   if (pos + dwords > s->buf.tsp_dwords ||
+       tag_of(s, pos + dwords) >= (1u << 18))
+      return ~0u;
+   s->tsp_pos = pos + dwords;
+   return pos;
+}
+
+static void
+tsp_flat(struct pcx_scene *s, uint32_t pos, uint32_t ctrl, uint32_t rgb)
+{
+   s->buf.tsp[pos] = le(ctrl | ((rgb >> 16) & 0xff));
+   s->buf.tsp[pos + 1] = le(rgb << 16);
+}
+
+/* The 2 x 2 white texel at global translucency 15 (PackTexasTransparent) */
+static void
+tsp_transparent(struct pcx_scene *s, uint32_t pos)
+{
+   uint32_t *t = s->buf.tsp + pos;
+
+   t[0] = le(PCX_TSP_TEXTURE | PCX_TSP_TRANS | PCX_TSP_DISABLE_FOG |
+             (0xfu << PCX_TSP_GTRANS_SHIFT));
+   t[1] = 0;
+   t[2] = le(1);
+   t[3] = 0;
+   t[4] = le(s->tex.white << 16);
+   t[5] = 0;
+   t[6] = le(s->tex.white & 0xffff0000u);
+   t[7] = 0;
+}
+
+static bool
+grow(void **p, uint32_t *cap, uint32_t need, size_t elem)
+{
+   uint32_t n = *cap ? *cap : 256;
+   void *q;
+
+   if (need <= *cap)
+      return true;
+   while (n < need)
+      n *= 2;
+   q = realloc(*p, (size_t) n * elem);
+   if (!q)
+      return false;
+   *p = q;
+   *cap = n;
+   return true;
+}
+
+bool
+pcx_scene_init(struct pcx_scene *s, const struct pcx_caps *caps,
+               const struct pcx_support_tex *tex)
+{
+   memset(s, 0, sizeof(*s));
+   s->caps = caps;
+   s->tex = *tex;
+   s->tile_planes = calloc(PCX_MAX_X_TILES * PCX_MAX_X_TILES, sizeof(uint32_t));
+   s->tile_start = calloc(PCX_MAX_X_TILES * PCX_MAX_X_TILES + 1, sizeof(uint32_t));
+   s->tile_count = calloc(PCX_MAX_X_TILES * PCX_MAX_X_TILES, sizeof(uint32_t));
+   return s->tile_planes && s->tile_start && s->tile_count;
+}
+
+void
+pcx_scene_fini(struct pcx_scene *s)
+{
+   free(s->tile_planes);
+   free(s->tile_start);
+   free(s->tile_count);
+   free(s->bins);
+   free(s->tobjs);
+   free(s->sorted);
+   free(s->region);
+   free(s->pass_of);
+   free(s->pass_box);
+   free(s->order);
+   free(s->order_tmp);
+   free(s->edges);
+   memset(s, 0, sizeof(*s));
+}
+
+/*
+ * Support objects (AddDummyPlanesL, Source/pkisp.c; pcx2-validate.c):
+ * background C = 0, flush C = -1, translucent flush, begin translucent
+ * (begin_trans + rev_invis), the 8 and 32 plane padding dummies
+ */
+static void
+support_objects(struct pcx_scene *s)
+{
+   const unsigned wpp = s->caps->words_per_plane;
+   const uint32_t clear = tag_of(s, TSP_CLEAR), flush = tag_of(s, TSP_FLUSH);
+   const uint32_t trans = tag_of(s, TSP_TRANS);
+   uint32_t pos = 0, i;
+
+   s->bg_clear = (1u << PCX_OBJ_PCOUNT_SHIFT) | pos;
+   wflat(s, pos, 0.0f, PCX_ISP_FORW_VISIB_FP, clear);
+   pos += wpp;
+   s->bg_keep = (1u << PCX_OBJ_PCOUNT_SHIFT) | pos;
+   wflat(s, pos, 0.0f, PCX_ISP_FORW_VISIB_FP, trans);
+   pos += wpp;
+   s->flush_ptr = (1u << PCX_OBJ_PCOUNT_SHIFT) | pos;
+   wflat(s, pos, -1.0f, PCX_ISP_FORW_VISIB_FP, flush);
+   pos += wpp;
+   s->tflush_ptr = (1u << PCX_OBJ_PCOUNT_SHIFT) | pos;
+   wflat(s, pos, -1.0f, PCX_ISP_FORW_VISIB_FP, trans);
+   pos += wpp;
+   s->trans_ptr = ((uint32_t) PCX_TRANS_START_PLANES << PCX_OBJ_PCOUNT_SHIFT) | pos;
+   wflat(s, pos, -1.0f, PCX_ISP_BEGIN_TRANS, trans);
+   wflat(s, pos + wpp, -1.0f, PCX_ISP_REV_INVIS, trans);
+   pos += PCX_TRANS_START_PLANES * wpp;
+   s->dummy_ptr = ((uint32_t) PCX_DUMMY_PLANES << PCX_OBJ_PCOUNT_SHIFT) | pos;
+   wflat(s, pos, -1.0f, PCX_ISP_FORW_VISIB_FP, flush);
+   for (i = 1; i < PCX_DUMMY_PLANES; i++)
+      wflat(s, pos + i * wpp, -1.0f, PCX_ISP_REV_INVIS, flush);
+   pos += PCX_DUMMY_PLANES * wpp;
+   s->dummy_large_ptr = ((uint32_t) PCX_DUMMY_PLANES_LARGE << PCX_OBJ_PCOUNT_SHIFT) | pos;
+   wflat(s, pos, -1.0f, PCX_ISP_FORW_VISIB_FP, flush);
+   for (i = 1; i < PCX_DUMMY_PLANES_LARGE; i++)
+      wflat(s, pos + i * wpp, -1.0f, PCX_ISP_REV_INVIS, flush);
+   pos += PCX_DUMMY_PLANES_LARGE * wpp;
+   s->isp_pos = pos;
+
+   memset(s->buf.tsp, 0, TSP_FIXED_END * sizeof(uint32_t));
+   tsp_flat(s, TSP_CLEAR, PCX_TSP_DISABLE_FOG, s->clear_color);
+   tsp_flat(s, TSP_FLUSH, PCX_TSP_DISABLE_FOG, 0);
+   tsp_transparent(s, TSP_TRANS);
+   s->tsp_pos = TSP_FIXED_END;
+}
+
+void
+pcx_scene_reset(struct pcx_scene *s)
+{
+   s->nbins = 0;
+   s->ntobjs = 0;
+   s->has_geometry = false;
+   s->bogus = 0.0f;
+   s->tiles_used = 0;
+   s->region_est = s->xtiles * s->ytiles * PCX_REGION_TILE_WORDS + 4;
+   memset(s->tile_planes, 0, s->xtiles * s->ytiles * sizeof(uint32_t));
+   support_objects(s);
+}
+
+bool
+pcx_scene_begin(struct pcx_scene *s, const struct pcx_buffers *buf,
+                unsigned w, unsigned h)
+{
+   if (!w || !h || w > PCX_MAX_DIM || h > PCX_MAX_DIM)
+      return false;
+   s->buf = *buf;
+   if (s->buf.tsp_dwords < TSP_FIXED_END + 64 || s->buf.isp_dwords < 4096 ||
+       s->buf.region_dwords < 4096)
+      return false;
+   s->width = w;
+   s->height = h;
+   s->xtiles = (w + PCX_TILE - 1) >> PCX_TILE_SHIFT;
+   s->ytiles = (h + PCX_TILE - 1) >> PCX_TILE_SHIFT;
+   s->clear = false;
+   s->fog = false;
+   pcx_scene_reset(s);
+   return true;
+}
+
+void
+pcx_scene_set_clear(struct pcx_scene *s, bool clear, uint32_t rgb)
+{
+   s->clear = clear;
+   s->clear_color = rgb & 0xffffff;
+   tsp_flat(s, TSP_CLEAR, PCX_TSP_DISABLE_FOG, s->clear_color);
+}
+
+void
+pcx_scene_set_fog(struct pcx_scene *s, uint32_t fogamount, uint32_t rgb)
+{
+   s->fog = true;
+   s->fogamount = fogamount;
+   s->fogcol = PCX_FOGCOL_BIT24 | (rgb & 0xffffff);
+}
+
+/* Pixel box of the planes' integer sample points, clipped; false: empty */
+struct pcx_box {
+   int x0, y0, x1, y1;		/* inclusive */
+};
+
+static bool
+clip_box(const struct pcx_scene *s, const struct pcx_state *st,
+         float minx, float miny, float maxx, float maxy, struct pcx_box *b,
+         unsigned *sc_planes, uint8_t *sc_mask)
+{
+   int x0 = (int) ceilf(minx), y0 = (int) ceilf(miny);
+   int x1 = (int) floorf(maxx), y1 = (int) floorf(maxy);
+   int cx0 = 0, cy0 = 0, cx1 = s->width - 1, cy1 = s->height - 1;
+   uint8_t m = 0;
+
+   if (st->scissor) {
+      if (x0 < st->sx0 && (st->sx0 & (PCX_TILE - 1)))
+         m |= 1;
+      if (x1 >= st->sx1 && (st->sx1 & (PCX_TILE - 1)) && st->sx1 < (int) s->width)
+         m |= 2;
+      if (y0 < st->sy0 && (st->sy0 & (PCX_TILE - 1)))
+         m |= 4;
+      if (y1 >= st->sy1 && (st->sy1 & (PCX_TILE - 1)) && st->sy1 < (int) s->height)
+         m |= 8;
+      cx0 = st->sx0 > cx0 ? st->sx0 : cx0;
+      cy0 = st->sy0 > cy0 ? st->sy0 : cy0;
+      cx1 = st->sx1 - 1 < cx1 ? st->sx1 - 1 : cx1;
+      cy1 = st->sy1 - 1 < cy1 ? st->sy1 - 1 : cy1;
+   }
+   b->x0 = x0 > cx0 ? x0 : cx0;
+   b->y0 = y0 > cy0 ? y0 : cy0;
+   b->x1 = x1 < cx1 ? x1 : cx1;
+   b->y1 = y1 < cy1 ? y1 : cy1;
+   if (b->x0 > b->x1 || b->y0 > b->y1)
+      return false;
+   *sc_mask = m;
+   *sc_planes = __builtin_popcount(m);
+   return true;
+}
+
+/* Scissor edges as perpendicular planes, inside >= 0 at integer samples */
+static uint32_t
+scissor_planes(struct pcx_scene *s, const struct pcx_state *st,
+               uint32_t pos, uint8_t m)
+{
+   const unsigned wpp = s->caps->words_per_plane;
+
+   if (m & 1) {
+      wplane(s, isp_at(s, pos), 1.0f, 0.0f, 0.5f - st->sx0, PCX_ISP_FORW_PERP, 0);
+      pos += wpp;
+   }
+   if (m & 2) {
+      wplane(s, isp_at(s, pos), -1.0f, 0.0f, st->sx1 - 0.5f, PCX_ISP_FORW_PERP, 0);
+      pos += wpp;
+   }
+   if (m & 4) {
+      wplane(s, isp_at(s, pos), 0.0f, 1.0f, 0.5f - st->sy0, PCX_ISP_FORW_PERP, 0);
+      pos += wpp;
+   }
+   if (m & 8) {
+      wplane(s, isp_at(s, pos), 0.0f, -1.0f, st->sy1 - 0.5f, PCX_ISP_FORW_PERP, 0);
+      pos += wpp;
+   }
+   return pos;
+}
+
+/* Tiles of the box the edge planes do not exclude */
+struct pcx_edges {
+   unsigned n;
+   const float (*e)[3];		/* a, b, c: inside >= 0 */
+};
+
+static inline bool
+tile_outside(const struct pcx_edges *ed, int tx0, int ty0, int tx1, int ty1)
+{
+   unsigned i;
+
+   for (i = 0; i < ed->n; i++) {
+      const float a = ed->e[i][0], b = ed->e[i][1];
+      const float x = a > 0.0f ? tx1 : tx0, y = b > 0.0f ? ty1 : ty0;
+
+      if (a * x + b * y + ed->e[i][2] < 0.0f)
+         return true;
+   }
+   return false;
+}
+
+static bool
+budget(struct pcx_scene *s, const struct pcx_box *b, unsigned planes)
+{
+   const uint32_t lim = s->caps->plane_lim - PCX_TILE_RESERVE -
+                        (s->caps->vignette_fix ? PCX_PLANE_CACHE : 0);
+   const int tx0 = b->x0 >> PCX_TILE_SHIFT, tx1 = b->x1 >> PCX_TILE_SHIFT;
+   const int ty0 = b->y0 >> PCX_TILE_SHIFT, ty1 = b->y1 >> PCX_TILE_SHIFT;
+   int tx, ty;
+
+   for (ty = ty0; ty <= ty1; ty++)
+      for (tx = tx0; tx <= tx1; tx++)
+         if (s->tile_planes[ty * s->xtiles + tx] + planes > lim)
+            return false;
+   return true;
+}
+
+static bool
+add_bin(struct pcx_scene *s, unsigned tile, unsigned list, uint32_t word,
+        uint32_t tobj)
+{
+   struct pcx_bin *bn;
+
+   if (!grow((void **) &s->bins, &s->bins_cap, s->nbins + 1, sizeof(*s->bins)))
+      return false;
+   bn = &s->bins[s->nbins++];
+   bn->word = word;
+   bn->tile = tile;
+   bn->list = list;
+   bn->pad = 0;
+   bn->tobj = tobj;
+   return true;
+}
+
+/*
+ * One object into the tiles of its box; extras of opaque objects into the
+ * highlight and fog lists; tile plane counts and the stream estimate
+ */
+static bool
+bin_object(struct pcx_scene *s, const struct pcx_state *st,
+           const struct pcx_box *b, const struct pcx_edges *ed,
+           uint32_t word, unsigned planes, uint32_t hl_word, uint32_t fog_word,
+           uint32_t tobj)
+{
+   const int tx0 = b->x0 >> PCX_TILE_SHIFT, tx1 = b->x1 >> PCX_TILE_SHIFT;
+   const int ty0 = b->y0 >> PCX_TILE_SHIFT, ty1 = b->y1 >> PCX_TILE_SHIFT;
+   const bool test = ed && (tx1 - tx0 > 1 || ty1 - ty0 > 1);
+   const unsigned list = st->pass == PCX_PASS_OPAQUE ? PCX_LIST_OPAQUE :
+                         st->pass == PCX_PASS_OTRANS ? PCX_LIST_OTRANS :
+                         PCX_LIST_TRANS;
+   const unsigned cost = planes + (list == PCX_LIST_TRANS ?
+                                   PCX_TRANS_START_PLANES + 1 : 0);
+   unsigned words = list == PCX_LIST_TRANS ? 3 : 1;
+   int tx, ty;
+
+   if (list != PCX_LIST_TRANS)
+      words += !!hl_word + !!fog_word;
+   for (ty = ty0; ty <= ty1; ty++) {
+      for (tx = tx0; tx <= tx1; tx++) {
+         const unsigned tile = ty * s->xtiles + tx;
+
+         if (test && tile_outside(ed, tx << PCX_TILE_SHIFT, ty << PCX_TILE_SHIFT,
+                                  (tx << PCX_TILE_SHIFT) + PCX_TILE - 1,
+                                  (ty << PCX_TILE_SHIFT) + PCX_TILE - 1))
+            continue;
+         if (!add_bin(s, tile, list, word, tobj))
+            return false;
+         if (list != PCX_LIST_TRANS) {
+            if (hl_word && !add_bin(s, tile, list + 1, hl_word, 0))
+               return false;
+            if (fog_word && !add_bin(s, tile, list + 2, fog_word, 0))
+               return false;
+         }
+         s->tile_planes[tile] += cost + (hl_word ? 4 : 0) + (fog_word ? 4 : 0);
+         s->region_est += words;
+      }
+   }
+   s->has_geometry = true;
+   return true;
+}
+
+static inline float
+depth_of(struct pcx_scene *s, const struct pcx_state *st,
+         const struct pcx_vert *v)
+{
+   if (st->depth == PCX_DEPTH_PAINTER)
+      return s->bogus;
+   return st->wscale != 0.0f ? v->rhw * st->wscale + v->z : v->z;
+}
+
+/* Z_BUFFER_SIM (Source/d3dcore.h): painter objects in front of all before */
+static inline void
+track_depth(struct pcx_scene *s, const struct pcx_state *st,
+            const float *z, unsigned n)
+{
+   unsigned i;
+
+   if (st->depth == PCX_DEPTH_PAINTER) {
+      const float f = s->bogus + (1.0f / 2147483648.0f);
+
+      s->bogus = f > s->bogus ? f : nextafterf(s->bogus, 1.0f);
+      return;
+   }
+   for (i = 0; i < n; i++)
+      if (z[i] + st->depth_bias > s->bogus)
+         s->bogus = z[i] + st->depth_bias;
+}
+
+/* Depth plane over a setup (PackISPCore), flat when the 20 bit A / B overflow */
+static void
+depth_plane(const struct pcx_setup *t, const float z[3], float bias,
+            float *pa, float *pb, float *pc, struct pcx_stats *stats)
+{
+   const float z0 = (z[0] - z[2]) * t->inv_det, z1 = (z[1] - z[2]) * t->inv_det;
+   const float a = z0 * t->adj[0][0] + z1 * t->adj[0][1];
+   const float b = z0 * t->adj[1][0] + z1 * t->adj[1][1];
+   const float c = z0 * t->adj[2][0] + z1 * t->adj[2][1] + z[2] + bias;
+
+   if (fabsf(a + b + c * (1.0f / PCX_PLANE_MAGIC)) + fabsf(a) + fabsf(b) >
+       1.0f / PCX_PLANE_MAGIC) {
+      *pa = *pb = 0.0f;
+      *pc = z[2] + bias;
+      stats->flat_planes++;
+      return;
+   }
+   *pa = a;
+   *pb = b;
+   *pc = c;
+}
+
+static void
+fog_factors(const struct pcx_setup *t, float k[3])
+{
+   unsigned i;
+
+   for (i = 0; i < 3; i++)
+      k[i] = 1.0f - (t->v[i]->spec >> 24) * (1.0f / 255.0f);
+}
+
+static uint32_t
+highlight_color(const struct pcx_setup *t, float k[3])
+{
+   unsigned r = 0, g = 0, b = 0, m, i;
+
+   for (i = 0; i < 3; i++) {
+      const uint32_t c = t->v[i]->spec;
+      const unsigned cr = (c >> 16) & 0xff, cg = (c >> 8) & 0xff, cb = c & 0xff;
+      const unsigned cm = cr > cg ? (cr > cb ? cr : cb) : (cg > cb ? cg : cb);
+
+      r += cr;
+      g += cg;
+      b += cb;
+      k[i] = cm * (1.0f / 255.0f);
+   }
+   m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+   if (!m)
+      return 0;
+   return ((r * 255 / m) << 16) | ((g * 255 / m) << 8) | (b * 255 / m);
+}
+
+/*
+ * The object behind a setup: planes [depth, edges.., scissor.., highlight
+ * extra, fog extra], the TSP block and its extras, the bins
+ */
+static bool
+emit_object(struct pcx_scene *s, const struct pcx_state *st,
+            const struct pcx_setup *t, const float z[3],
+            const float (*edges)[3], unsigned nedges, const struct pcx_box *b,
+            unsigned nsc, uint8_t sc_mask)
+{
+   const unsigned wpp = s->caps->words_per_plane;
+   const unsigned base = 1 + nedges + nsc;
+   const bool hl = st->hl_pass, fg = st->fog_pass;
+   const unsigned planes = base + hl + fg;
+   const unsigned tdw = (pcx_tsp_dwords(st) + 1) & ~1u;
+   const uint32_t isp_save = s->isp_pos, tsp_save = s->tsp_pos;
+   const uint32_t nbins_save = s->nbins, est_save = s->region_est;
+   struct pcx_edges ed = { nedges, edges };
+   uint32_t pos, tpos, tag, word, hl_word = 0, fog_word = 0, tobj = 0, p;
+   float a, bb, c;
+   unsigned i;
+
+   if (!budget(s, b, planes + 8))
+      return false;
+   pos = isp_alloc(s, planes);
+   if (pos == ~0u)
+      return false;
+   tpos = tsp_alloc(s, tdw + (hl ? 8 : 0) + (fg ? 8 : 0));
+   if (tpos == ~0u) {
+      s->isp_pos = isp_save;
+      return false;
+   }
+   tag = tag_of(s, tpos);
+
+   depth_plane(t, z, st->depth_bias, &a, &bb, &c, &s->stats);
+   wplane(s, isp_at(s, pos), a, bb, c, PCX_ISP_FORW_VISIB_FP, tag);
+   p = pos + wpp;
+   for (i = 0; i < nedges; i++, p += wpp)
+      wplane(s, isp_at(s, p), edges[i][0], edges[i][1], edges[i][2],
+             PCX_ISP_FORW_PERP, 0);
+   p = scissor_planes(s, st, p, sc_mask);
+
+   pcx_tsp_pack(st, t, s->buf.tsp + tpos);
+   tpos += tdw;
+   if (hl) {
+      float k[3];
+      const uint32_t rgb = highlight_color(t, k);
+
+      pcx_tsp_pack_extra(st, t, s->tex.ramp, rgb, k, s->buf.tsp + tpos);
+      wplane(s, isp_at(s, p), a, bb, c, PCX_ISP_FORW_VISIB, tag_of(s, tpos));
+      p += wpp;
+      tpos += 8;
+      hl_word = ((uint32_t) (base + 1) << PCX_OBJ_PCOUNT_SHIFT) | pos;
+   }
+   if (fg) {
+      float k[3];
+
+      fog_factors(t, k);
+      pcx_tsp_pack_extra(st, t, s->tex.ramp, st->fog_color, k, s->buf.tsp + tpos);
+      wplane(s, isp_at(s, p), a, bb, c, PCX_ISP_FORW_VISIB, tag_of(s, tpos));
+      fog_word = ((uint32_t) (planes) << PCX_OBJ_PCOUNT_SHIFT) | pos;
+   }
+   word = ((uint32_t) base << PCX_OBJ_PCOUNT_SHIFT) | pos;
+
+   if (st->pass == PCX_PASS_TRANS) {
+      struct pcx_tobj *o;
+
+      if (!grow((void **) &s->tobjs, &s->tobjs_cap, s->ntobjs + 1,
+                sizeof(*s->tobjs)))
+         goto fail;
+      tobj = s->ntobjs++;
+      o = &s->tobjs[tobj];
+      o->x0 = b->x0;
+      o->y0 = b->y0;
+      o->x1 = b->x1;
+      o->y1 = b->y1;
+      o->key = (z[0] + z[1] + z[2]) * (1.0f / 3.0f);
+      o->hl_word = hl_word;
+      o->fog_word = fog_word;
+      o->sortable = st->sortable;
+   }
+   if (!bin_object(s, st, b, &ed, word, planes, hl_word, fog_word, tobj))
+      goto fail;
+   track_depth(s, st, z, 3);
+   return true;
+
+fail:
+   s->isp_pos = isp_save;
+   s->tsp_pos = tsp_save;
+   s->nbins = nbins_save;
+   s->region_est = est_save;
+   return false;
+}
+
+/* Scene positions an object restores when it does not fit */
+struct pcx_mark {
+   uint32_t isp_pos, tsp_pos, nbins, ntobjs, region_est;
+   float bogus;
+   bool has_geometry;
+};
+
+static inline void
+mark(const struct pcx_scene *s, struct pcx_mark *m)
+{
+   m->isp_pos = s->isp_pos;
+   m->tsp_pos = s->tsp_pos;
+   m->nbins = s->nbins;
+   m->ntobjs = s->ntobjs;
+   m->region_est = s->region_est;
+   m->bogus = s->bogus;
+   m->has_geometry = s->has_geometry;
+}
+
+static inline void
+restore(struct pcx_scene *s, const struct pcx_mark *m)
+{
+   s->isp_pos = m->isp_pos;
+   s->tsp_pos = m->tsp_pos;
+   s->nbins = m->nbins;
+   s->ntobjs = m->ntobjs;
+   s->region_est = m->region_est;
+   s->bogus = m->bogus;
+   s->has_geometry = m->has_geometry;
+}
+
+/* Smallest triangle (2 x area in pixels) worth splitting for its hues */
+#define PCX_SPLIT_MIN_DET	64.0f
+#define PCX_SPLIT_DEPTH		2
+
+static bool
+tri_core(struct pcx_scene *s, const struct pcx_state *st,
+         const struct pcx_vert *v0, const struct pcx_vert *v1,
+         const struct pcx_vert *v2, const struct pcx_vert *pv)
+{
+   struct pcx_setup t;
+   float x0 = v0->x - 0.5f, y0 = v0->y - 0.5f;
+   float x1 = v1->x - 0.5f, y1 = v1->y - 0.5f;
+   float x2 = v2->x - 0.5f, y2 = v2->y - 0.5f;
+   float a20 = x1 * y2 - x2 * y1, a21 = x2 * y0 - x0 * y2, a22 = x0 * y1 - x1 * y0;
+   float det = a20 + a21 + a22, e[3][3], z[3];
+   struct pcx_box b;
+   unsigned nsc;
+   uint8_t sc;
+
+   if ((det > 0.0f ? st->cull & PCX_CULL_POS : st->cull & PCX_CULL_NEG) ||
+       fabsf(det) < 0.0625f || !(det == det)) {
+      s->stats.culled++;
+      return true;
+   }
+   if (det < 0.0f) {
+      const struct pcx_vert *v = v0;
+      float f;
+
+      v0 = v2;
+      v2 = v;
+      f = x0; x0 = x2; x2 = f;
+      f = y0; y0 = y2; y2 = f;
+      a20 = x1 * y2 - x2 * y1;
+      a21 = x2 * y0 - x0 * y2;
+      a22 = x0 * y1 - x1 * y0;
+      det = a20 + a21 + a22;
+   }
+
+   if (!clip_box(s, st, fminf(x0, fminf(x1, x2)), fminf(y0, fminf(y1, y2)),
+                 fmaxf(x0, fmaxf(x1, x2)), fmaxf(y0, fmaxf(y1, y2)), &b, &nsc, &sc)) {
+      s->stats.culled++;
+      return true;
+   }
+
+   t.v[0] = v0;
+   t.v[1] = v1;
+   t.v[2] = v2;
+   t.x[0] = x0; t.x[1] = x1; t.x[2] = x2;
+   t.y[0] = y0; t.y[1] = y1; t.y[2] = y2;
+   t.adj[0][0] = y1 - y2;
+   t.adj[0][1] = y2 - y0;
+   t.adj[0][2] = y0 - y1;
+   t.adj[1][0] = x2 - x1;
+   t.adj[1][1] = x0 - x2;
+   t.adj[1][2] = x1 - x0;
+   t.adj[2][0] = a20;
+   t.adj[2][1] = a21;
+   t.adj[2][2] = a22;
+   t.inv_det = 1.0f / det;
+   t.color = pv->color;
+   t.spec = pv->spec;
+
+   /* edge planes in the order of PackISPCore: columns 2, 0, 1 */
+   e[0][0] = t.adj[0][2]; e[0][1] = t.adj[1][2]; e[0][2] = t.adj[2][2];
+   e[1][0] = t.adj[0][0]; e[1][1] = t.adj[1][0]; e[1][2] = t.adj[2][0];
+   e[2][0] = t.adj[0][1]; e[2][1] = t.adj[1][1]; e[2][2] = t.adj[2][1];
+   z[0] = depth_of(s, st, v0);
+   z[1] = depth_of(s, st, v1);
+   z[2] = depth_of(s, st, v2);
+
+   s->stats.tris++;
+   return emit_object(s, st, &t, z, (const float (*)[3]) e, 3, &b, nsc, sc);
+}
+
+static inline uint32_t
+avg_color(uint32_t a, uint32_t b)
+{
+   return ((a >> 1) & 0x7f7f7f7fu) + ((b >> 1) & 0x7f7f7f7fu) + (a & b & 0x01010101u);
+}
+
+/* Screen space midpoint, texture coordinates perspective correct */
+static void
+midpoint(struct pcx_vert *m, const struct pcx_vert *a, const struct pcx_vert *b)
+{
+   const float wa = a->rhw, wb = b->rhw, iw = 1.0f / (wa + wb);
+
+   m->x = 0.5f * (a->x + b->x);
+   m->y = 0.5f * (a->y + b->y);
+   m->z = 0.5f * (a->z + b->z);
+   m->rhw = 0.5f * (wa + wb);
+   m->color = avg_color(a->color, b->color);
+   m->spec = avg_color(a->spec, b->spec);
+   m->s = (a->s * wa + b->s * wb) * iw;
+   m->t = (a->t * wa + b->t * wb) * iw;
+   m->q = (a->q * wa + b->q * wb) * iw;
+}
+
+static bool
+tri_split(struct pcx_scene *s, const struct pcx_state *st,
+          const struct pcx_vert *v0, const struct pcx_vert *v1,
+          const struct pcx_vert *v2, unsigned level)
+{
+   const float det = (v1->x - v0->x) * (v2->y - v0->y) -
+                     (v2->x - v0->x) * (v1->y - v0->y);
+   struct pcx_vert m[3];
+
+   if (!level || fabsf(det) < PCX_SPLIT_MIN_DET ||
+       !pcx_hue_differs(v0->color, v1->color, v2->color))
+      return tri_core(s, st, v0, v1, v2, v2);
+
+   s->stats.splits++;
+   midpoint(&m[0], v0, v1);
+   midpoint(&m[1], v1, v2);
+   midpoint(&m[2], v2, v0);
+   return tri_split(s, st, v0, &m[0], &m[2], level - 1) &&
+          tri_split(s, st, &m[0], v1, &m[1], level - 1) &&
+          tri_split(s, st, &m[2], &m[1], v2, level - 1) &&
+          tri_split(s, st, &m[0], &m[1], &m[2], level - 1);
+}
+
+bool
+pcx_tri(struct pcx_scene *s, const struct pcx_state *st,
+        const struct pcx_vert *v0, const struct pcx_vert *v1,
+        const struct pcx_vert *v2)
+{
+   struct pcx_mark m;
+
+   if (st->smooth != PCX_SMOOTH_SPLIT ||
+       (st->kind != PCX_K_SMOOTH && st->kind != PCX_K_TEX_SMOOTH))
+      return tri_core(s, st, v0, v1, v2, v2);
+
+   mark(s, &m);
+   if (tri_split(s, st, v0, v1, v2, PCX_SPLIT_DEPTH))
+      return true;
+   restore(s, &m);
+   return false;
+}
+
+/*
+ * Convex polygon as one object (PackISPPolygon): a depth plane and TSP
+ * block from its largest fan triangle, one edge plane per edge
+ */
+bool
+pcx_poly(struct pcx_scene *s, const struct pcx_state *st,
+         const struct pcx_vert **v, unsigned n, const struct pcx_vert *pv)
+{
+   float area = 0.0f, best = 0.0f, minx, miny, maxx, maxy, z[3];
+   unsigned i, k, ne = 0, bk = 1;
+   struct pcx_setup t;
+   struct pcx_box b;
+   bool rev;
+   unsigned nsc;
+   uint8_t sc;
+
+   if (n < 3)
+      return true;
+   if (n == 3)
+      return tri_core(s, st, v[0], v[1], v[2], pv);
+   if (n > PCX_OBJ_PCOUNT_MAX - 8)
+      return false;
+
+   for (i = 0; i < n; i++) {
+      const struct pcx_vert *p = v[i], *q = v[(i + 1) % n];
+
+      area += p->x * q->y - q->x * p->y;
+   }
+   if ((area > 0.0f ? st->cull & PCX_CULL_POS : st->cull & PCX_CULL_NEG) ||
+       fabsf(area) < 0.0625f || !(area == area)) {
+      s->stats.culled++;
+      return true;
+   }
+   rev = area < 0.0f;
+   if (!grow((void **) &s->edges, &s->edges_cap, n, sizeof(*s->edges)))
+      return false;
+
+   minx = miny = HUGE_VALF;
+   maxx = maxy = -HUGE_VALF;
+   for (i = 0; i < n; i++) {
+      const struct pcx_vert *p = v[rev ? n - 1 - i : i];
+      const struct pcx_vert *q = v[rev ? (2 * n - 2 - i) % n : (i + 1) % n];
+      const float px = p->x - 0.5f, py = p->y - 0.5f;
+      const float qx = q->x - 0.5f, qy = q->y - 0.5f;
+      const float ea = py - qy, eb = qx - px;
+
+      minx = fminf(minx, px);
+      miny = fminf(miny, py);
+      maxx = fmaxf(maxx, px);
+      maxy = fmaxf(maxy, py);
+      if (fabsf(ea) + fabsf(eb) < 1.0e-6f)
+         continue;
+      s->edges[ne][0] = ea;
+      s->edges[ne][1] = eb;
+      s->edges[ne][2] = px * qy - qx * py;
+      ne++;
+   }
+   if (ne < 3 || !clip_box(s, st, minx, miny, maxx, maxy, &b, &nsc, &sc)) {
+      s->stats.culled++;
+      return true;
+   }
+
+   /* largest fan triangle 0, k, k + 1 for the depth plane and the TSP forms */
+   for (k = 1; k + 1 < n; k++) {
+      const struct pcx_vert *a = v[0], *p = v[k], *q = v[k + 1];
+      const float d = fabsf((p->x - a->x) * (q->y - a->y) -
+                            (q->x - a->x) * (p->y - a->y));
+
+      if (d > best) {
+         best = d;
+         bk = k;
+      }
+   }
+   {
+      const struct pcx_vert *v0 = v[0], *v1 = v[bk], *v2 = v[bk + 1];
+      float x0, y0, x1, y1, x2, y2;
+
+      if (rev) {
+         const struct pcx_vert *tv = v0;
+
+         v0 = v2;
+         v2 = tv;
+      }
+      x0 = v0->x - 0.5f; y0 = v0->y - 0.5f;
+      x1 = v1->x - 0.5f; y1 = v1->y - 0.5f;
+      x2 = v2->x - 0.5f; y2 = v2->y - 0.5f;
+      t.v[0] = v0;
+      t.v[1] = v1;
+      t.v[2] = v2;
+      t.x[0] = x0; t.x[1] = x1; t.x[2] = x2;
+      t.y[0] = y0; t.y[1] = y1; t.y[2] = y2;
+      t.adj[0][0] = y1 - y2;
+      t.adj[0][1] = y2 - y0;
+      t.adj[0][2] = y0 - y1;
+      t.adj[1][0] = x2 - x1;
+      t.adj[1][1] = x0 - x2;
+      t.adj[1][2] = x1 - x0;
+      t.adj[2][0] = x1 * y2 - x2 * y1;
+      t.adj[2][1] = x2 * y0 - x0 * y2;
+      t.adj[2][2] = x0 * y1 - x1 * y0;
+      t.inv_det = t.adj[2][0] + t.adj[2][1] + t.adj[2][2];
+      if (!(t.inv_det > 1.0e-6f)) {
+         s->stats.culled++;
+         return true;
+      }
+      t.inv_det = 1.0f / t.inv_det;
+      t.color = pv->color;
+      t.spec = pv->spec;
+      z[0] = depth_of(s, st, v0);
+      z[1] = depth_of(s, st, v1);
+      z[2] = depth_of(s, st, v2);
+   }
+
+   s->stats.polys++;
+   return emit_object(s, st, &t, z, (const float (*)[3]) s->edges, ne, &b, nsc, sc);
+}
+
+bool
+pcx_rect(struct pcx_scene *s, int x0, int y0, int x1, int y1, float z,
+         uint32_t rgb)
+{
+   const unsigned wpp = s->caps->words_per_plane;
+   struct pcx_state st;
+   struct pcx_box b;
+   uint32_t pos, tpos, tag;
+
+   x0 = x0 < 0 ? 0 : x0;
+   y0 = y0 < 0 ? 0 : y0;
+   x1 = x1 > (int) s->width ? (int) s->width : x1;
+   y1 = y1 > (int) s->height ? (int) s->height : y1;
+   if (x0 >= x1 || y0 >= y1)
+      return true;
+   b.x0 = x0;
+   b.y0 = y0;
+   b.x1 = x1 - 1;
+   b.y1 = y1 - 1;
+   memset(&st, 0, sizeof(st));
+   st.kind = PCX_K_FLAT;
+   st.pass = PCX_PASS_OPAQUE;
+   st.depth = PCX_DEPTH_TEST;
+   st.sx0 = x0;
+   st.sy0 = y0;
+   st.sx1 = x1;
+   st.sy1 = y1;
+
+   if (!budget(s, &b, 5 + 8))
+      return false;
+   pos = isp_alloc(s, 5);
+   if (pos == ~0u)
+      return false;
+   tpos = tsp_alloc(s, 2);
+   if (tpos == ~0u) {
+      s->isp_pos = pos;
+      return false;
+   }
+   tag = tag_of(s, tpos);
+   tsp_flat(s, tpos, PCX_TSP_DISABLE_FOG, rgb);
+   wflat(s, pos, z, PCX_ISP_FORW_VISIB_FP, tag);
+   scissor_planes(s, &st, pos + wpp, 0xf);
+   return bin_object(s, &st, &b, NULL,
+                     (5u << PCX_OBJ_PCOUNT_SHIFT) | pos, 5, 0, 0, 0);
+}
+
+/* Region stream writer with a bound */
+struct pcx_rs {
+   uint32_t *p;
+   uint32_t n, cap;
+   uint32_t planes;
+   bool overflow;
+};
+
+static inline void
+rs_put(struct pcx_rs *r, uint32_t w)
+{
+   if (r->n >= r->cap) {
+      r->overflow = true;
+      return;
+   }
+   r->p[r->n++] = w;
+}
+
+static inline unsigned
+pcount(uint32_t w)
+{
+   return (w >> PCX_OBJ_PCOUNT_SHIFT) & PCX_OBJ_PCOUNT_MAX;
+}
+
+static inline void
+rs_obj(struct pcx_rs *r, uint32_t w)
+{
+   rs_put(r, w);
+   r->planes += pcount(w);
+}
+
+/* OutputFlushingPlanes: a flush at 512 / 513 planes is lost, flush thrice */
+static void
+rs_flush(struct pcx_rs *r, uint32_t w)
+{
+   rs_obj(r, w);
+   if (r->planes == 0x200 || r->planes == 0x201) {
+      rs_obj(r, w);
+      rs_obj(r, w);
+   }
+}
+
+static inline bool
+key_less(const struct pcx_scene *s, uint32_t a, uint32_t b)
+{
+   return s->tobjs[s->sorted[a].tobj].key < s->tobjs[s->sorted[b].tobj].key;
+}
+
+/* Stable sort of n bin indices by depth key, farthest first */
+static void
+sort_run(struct pcx_scene *s, uint32_t *o, unsigned n)
+{
+   uint32_t *src = o, *dst;
+   unsigned i, j, w;
+
+   if (n < 2)
+      return;
+   if (n <= 16) {
+      for (i = 1; i < n; i++) {
+         const uint32_t x = o[i];
+
+         for (j = i; j > 0 && key_less(s, x, o[j - 1]); j--)
+            o[j] = o[j - 1];
+         o[j] = x;
+      }
+      return;
+   }
+   if (!grow((void **) &s->order_tmp, &s->order_tmp_cap, n, sizeof(*o)))
+      return;
+   dst = s->order_tmp;
+   for (w = 1; w < n; w *= 2) {
+      for (i = 0; i < n; i += 2 * w) {
+         unsigned a = i, am = i + w < n ? i + w : n, b = am;
+         const unsigned bm = i + 2 * w < n ? i + 2 * w : n;
+         unsigned k = i;
+
+         while (a < am && b < bm)
+            dst[k++] = key_less(s, src[b], src[a]) ? src[b++] : src[a++];
+         while (a < am)
+            dst[k++] = src[a++];
+         while (b < bm)
+            dst[k++] = src[b++];
+      }
+      uint32_t *t = src;
+      src = dst;
+      dst = t;
+   }
+   if (src != o)
+      memcpy(o, src, n * sizeof(*o));
+}
+
+static inline bool
+box_overlap(const int16_t *a, const int16_t *b)
+{
+   return a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+}
+
+/*
+ * Translucent passes of one tile: objects in submission order, runs of
+ * objects without depth writes back to front; each object one pass above
+ * the highest pass it overlaps, so overlapping objects keep their order
+ * and objects of one pass never overlap; returns the pass count
+ */
+static unsigned
+assign_passes(struct pcx_scene *s, uint32_t first, uint32_t count,
+              int tx0, int ty0, unsigned *nobj)
+{
+   unsigned i, j, n = 0, npass = 0;
+
+   for (i = 0; i < count; i++)
+      if (s->sorted[first + i].list == PCX_LIST_TRANS)
+         n++;
+   *nobj = n;
+   if (!n)
+      return 0;
+   if (!grow((void **) &s->order, &s->order_cap, n, sizeof(*s->order)) ||
+       !grow((void **) &s->pass_of, &s->pass_cap, n, sizeof(*s->pass_of)) ||
+       !grow((void **) &s->pass_box, &s->pass_box_cap, n, sizeof(*s->pass_box)))
+      return 0;
+   for (i = 0, j = 0; i < count; i++)
+      if (s->sorted[first + i].list == PCX_LIST_TRANS)
+         s->order[j++] = first + i;
+
+   for (i = 0; i < n;) {
+      if (!s->tobjs[s->sorted[s->order[i]].tobj].sortable) {
+         i++;
+         continue;
+      }
+      for (j = i; j < n && s->tobjs[s->sorted[s->order[j]].tobj].sortable; j++)
+         ;
+      sort_run(s, s->order + i, j - i);
+      i = j;
+   }
+
+   for (i = 0; i < n; i++) {
+      const struct pcx_tobj *o = &s->tobjs[s->sorted[s->order[i]].tobj];
+      int16_t bx[4];
+      int p;
+
+      bx[0] = o->x0 > tx0 ? o->x0 : tx0;
+      bx[1] = o->y0 > ty0 ? o->y0 : ty0;
+      bx[2] = o->x1 < tx0 + PCX_TILE - 1 ? o->x1 : tx0 + PCX_TILE - 1;
+      bx[3] = o->y1 < ty0 + PCX_TILE - 1 ? o->y1 : ty0 + PCX_TILE - 1;
+      for (p = (int) npass - 1; p >= 0; p--)
+         if (box_overlap(bx, s->pass_box[p]))
+            break;
+      p++;
+      if (p == (int) npass) {
+         memcpy(s->pass_box[npass], bx, sizeof(bx));
+         npass++;
+      } else {
+         int16_t *u = s->pass_box[p];
+
+         u[0] = bx[0] < u[0] ? bx[0] : u[0];
+         u[1] = bx[1] < u[1] ? bx[1] : u[1];
+         u[2] = bx[2] > u[2] ? bx[2] : u[2];
+         u[3] = bx[3] > u[3] ? bx[3] : u[3];
+      }
+      s->pass_of[i] = p;
+   }
+   return npass;
+}
+
+/* One extra or opaque translucent list of a tile as a translucent pass */
+static void
+rs_list_pass(struct pcx_scene *s, struct pcx_rs *r, uint32_t first,
+             uint32_t count, unsigned list)
+{
+   bool open = false;
+   uint32_t i;
+
+   for (i = 0; i < count; i++) {
+      const struct pcx_bin *bn = &s->sorted[first + i];
+
+      if (bn->list != list)
+         continue;
+      if (!open) {
+         rs_obj(r, s->trans_ptr);
+         open = true;
+      }
+      rs_obj(r, bn->word);
+   }
+   if (open)
+      rs_flush(r, s->tflush_ptr);
+}
+
+static unsigned
+list_planes(const struct pcx_scene *s, uint32_t first, uint32_t count,
+            unsigned list)
+{
+   unsigned i, p = 0;
+
+   for (i = 0; i < count; i++)
+      if (s->sorted[first + i].list == list)
+         p += pcount(s->sorted[first + i].word);
+   return p ? p + PCX_TRANS_START_PLANES + 1 : 0;
+}
+
+/* Per tile (GenerateObjectPtrLite, Source/dregion.c) */
+static void
+emit_tile(struct pcx_scene *s, struct pcx_rs *r, unsigned tx, unsigned ty,
+          uint32_t first, uint32_t count, struct pcx_render_info *info)
+{
+   const unsigned y = ty << PCX_TILE_SHIFT;
+   const unsigned h = s->height - y < PCX_TILE ? s->height - y : PCX_TILE;
+   unsigned i, p, nobj, npass, trans_planes = 0;
+
+   if (!count && !s->clear)
+      return;
+
+   rs_put(r, PCX_REG_COMPULSARY | (y << PCX_REG_YPOS_SHIFT) |
+             (tx << PCX_REG_XPOS_SHIFT) | ((h - 1) << PCX_REG_YSIZE_SHIFT));
+   r->planes = 0;
+   rs_obj(r, s->clear ? s->bg_clear : s->bg_keep);
+   for (i = 0; i < count; i++)
+      if (s->sorted[first + i].list == PCX_LIST_OPAQUE)
+         rs_obj(r, s->sorted[first + i].word);
+   while (r->planes < s->caps->plane_min)
+      rs_obj(r, s->dummy_ptr);
+
+   npass = assign_passes(s, first, count, tx << PCX_TILE_SHIFT, y, &nobj);
+   if (s->caps->vignette_fix && r->planes < PCX_PLANE_CACHE) {
+      for (i = PCX_LIST_OPAQUE_HL; i <= PCX_LIST_OTRANS_FOG; i++)
+         trans_planes += list_planes(s, first, count, i);
+      for (i = 0; i < nobj; i++) {
+         const struct pcx_bin *bn = &s->sorted[s->order[i]];
+         const struct pcx_tobj *o = &s->tobjs[bn->tobj];
+
+         trans_planes += pcount(bn->word) + (o->hl_word ? pcount(o->hl_word) : 0) +
+                         (o->fog_word ? pcount(o->fog_word) : 0);
+      }
+      trans_planes += npass * 3 * (PCX_TRANS_START_PLANES + 1);
+      /* a translucent pass crossing the plane cache boundary vignettes */
+      if (r->planes + trans_planes > PCX_PLANE_CACHE)
+         while (r->planes < PCX_PLANE_CACHE)
+            rs_obj(r, s->dummy_large_ptr);
+   }
+   rs_flush(r, s->flush_ptr);
+
+   for (i = PCX_LIST_OPAQUE_HL; i <= PCX_LIST_OTRANS_FOG; i++)
+      rs_list_pass(s, r, first, count, i);
+
+   for (p = 0; p < npass; p++) {
+      bool hl = false, fog = false;
+
+      rs_obj(r, s->trans_ptr);
+      for (i = 0; i < nobj; i++) {
+         if (s->pass_of[i] != p)
+            continue;
+         const struct pcx_bin *bn = &s->sorted[s->order[i]];
+         const struct pcx_tobj *o = &s->tobjs[bn->tobj];
+
+         rs_obj(r, bn->word);
+         hl |= o->hl_word != 0;
+         fog |= o->fog_word != 0;
+      }
+      rs_flush(r, s->tflush_ptr);
+      /* the pass's highlight and fog extras right after it */
+      for (unsigned e = 0; e < 2; e++) {
+         if (!(e ? fog : hl))
+            continue;
+         rs_obj(r, s->trans_ptr);
+         for (i = 0; i < nobj; i++) {
+            const struct pcx_tobj *o = &s->tobjs[s->sorted[s->order[i]].tobj];
+            const uint32_t w = e ? o->fog_word : o->hl_word;
+
+            if (s->pass_of[i] == p && w)
+               rs_obj(r, w);
+         }
+         rs_flush(r, s->tflush_ptr);
+      }
+   }
+   info->passes += npass;
+   info->tiles++;
+   info->objects += count;
+}
+
+bool
+pcx_scene_finish(struct pcx_scene *s, struct pcx_render_info *info)
+{
+   const unsigned ntiles = s->xtiles * s->ytiles;
+   struct pcx_rs r;
+   uint32_t i, pos;
+   unsigned tx, ty;
+
+
+   memset(info, 0, sizeof(*info));
+   if (!grow((void **) &s->sorted, &s->sorted_cap, s->nbins + 1, sizeof(*s->sorted)))
+      return false;
+
+   /* stable counting sort of the bins by tile */
+   memset(s->tile_count, 0, ntiles * sizeof(uint32_t));
+   for (i = 0; i < s->nbins; i++)
+      s->tile_count[s->bins[i].tile]++;
+   for (i = 0, pos = 0; i < ntiles; i++) {
+      s->tile_start[i] = pos;
+      pos += s->tile_count[i];
+   }
+   for (i = 0; i < s->nbins; i++)
+      s->sorted[s->tile_start[s->bins[i].tile]++] = s->bins[i];
+   for (i = 0; i < ntiles; i++)
+      s->tile_start[i] -= s->tile_count[i];
+
+   if (!grow((void **) &s->region, &s->region_cap, s->buf.region_dwords,
+             sizeof(*s->region)))
+      return false;
+   r.p = s->region;
+   r.n = 0;
+   r.cap = s->buf.region_dwords;
+   r.overflow = false;
+   for (ty = 0; ty < s->ytiles; ty++)
+      for (tx = 0; tx < s->xtiles; tx++) {
+         const unsigned t = ty * s->xtiles + tx;
+
+         emit_tile(s, &r, tx, ty, s->tile_start[t], s->tile_count[t], info);
+      }
+   if (r.overflow || !r.n)
+      return false;
+   r.p[r.n - 1] |= PCX_OBJ_VERY_LAST;
+
+   info->region = s->region;
+   info->region_dwords = r.n;
+   info->isp_used = s->isp_pos;
+   info->tsp_used = s->tsp_pos;
+   info->fogamount = s->fog ? s->fogamount : 0;
+   info->fogcol = s->fog ? s->fogcol : PCX_FOGCOL_BIT24;
+   info->clip_x1 = s->width;
+   info->camera = PCX_CAMERA_SCALE;
+   info->width = s->width;
+   info->height = s->height;
+   s->stats.renders++;
+   return true;
+}

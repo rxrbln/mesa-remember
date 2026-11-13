@@ -159,6 +159,11 @@ if with_dri_lynx3d
   _dri_drivers += liblynx3d
   _dri_link += 'lynx3d_dri.so'
 endif
+if with_dri_pcx
+  subdir('pcx')
+  _dri_drivers += libpcx
+  _dri_link += 'pcx_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

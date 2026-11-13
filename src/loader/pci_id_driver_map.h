@@ -90,6 +90,11 @@ static const int mystique_chip_ids[] = {
    0x051f, /* MGA-2164W Millennium II AGP */
 };
 
+static const int pcx_chip_ids[] = {
+   0x002a, /* PowerVR PCX1 */
+   0x0046, /* PowerVR PCX2 */
+};
+
 static const int i810_chip_ids[] = {
    0x7121, /* i810 */
    0x7123, /* i810 DC-100 */
@@ -148,6 +153,7 @@ static const struct {
    { 0x1039, "sis", NULL, -1, is_kernel_sis },
    { 0x1039, "sis315", NULL, -1, is_kernel_sis315 },
    { 0x126f, "lynx3d", NULL, -1, is_kernel_lynx3d },
+   { 0x1033, "pcx", pcx_chip_ids, ARRAY_SIZE(pcx_chip_ids) },
    { 0x1106, "unichrome", NULL, -1, is_kernel_via },
    { 0x5333, "savage", NULL, -1, is_kernel_savage },
    { 0x121a, "tdfx", NULL, -1, is_kernel_tdfx },

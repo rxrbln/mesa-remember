@@ -1,0 +1,17 @@
+/*
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef PCX_TRIS_H
+#define PCX_TRIS_H
+
+#include "main/mtypes.h"
+
+void pcxInitTriFuncs(struct gl_context *ctx);
+void pcxChooseRenderState(struct gl_context *ctx);
+void pcxFallback(struct gl_context *ctx, GLuint bit, GLboolean mode);
+
+#define FALLBACK(pmesa, bit, mode) pcxFallback(&(pmesa)->glCtx, bit, mode)
+
+#endif
