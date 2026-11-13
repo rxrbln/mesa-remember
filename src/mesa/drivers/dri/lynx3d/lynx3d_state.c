@@ -457,29 +457,36 @@ lynx3dEmitState(struct lynx3d_context *lmesa)
          lynx3d_reg(cb, LYNX3D_REG_ALPHA_REF, lmesa->alpha_ref);
          lynx3d_regs(cb, LYNX3D_REG_CKEY_MASK, 3);
          lynx3d_out(cb, lmesa->ckey_mask);
-      } else {
-         lynx3d_regs(cb, LYNX3D_REG_CLIP0, 2);
-      }
-      lynx3d_out(cb, 0);
-      lynx3d_out(cb, (h - 1) << 16 | (w - 1));
-      if (c0720) {
+         lynx3d_out(cb, 0);
+         lynx3d_out(cb, (h - 1) << 16 | (w - 1));
          lynx3d_regs(cb, LYNX3D_REG_TEX1_BLEND, 10);
          lynx3d_out(cb, lmesa->tex_blend);
-      } else {
-         lynx3d_regs(cb, LYNX3D_REG_TEX1_BASE, 6);
-      }
-      lynx3d_cmdbuf_reloc(cb, tex, 0, LYNX3D_TEX_FLUSH);
-      lynx3d_cmdbuf_reloc(cb, z, 0, 0);
-      lynx3d_cmdbuf_reloc(cb, fb, 0, 0);
-      lynx3d_out(cb, strides);
-      lynx3d_out(cb, lmesa->cmd0);
-      lynx3d_out(cb, lmesa->cmd1);
-      if (c0720)
+         lynx3d_cmdbuf_reloc(cb, tex, 0, LYNX3D_TEX_FLUSH);
+         lynx3d_cmdbuf_reloc(cb, z, 0, 0);
+         lynx3d_cmdbuf_reloc(cb, fb, 0, 0);
+         lynx3d_out(cb, strides);
+         lynx3d_out(cb, lmesa->cmd0);
+         lynx3d_out(cb, lmesa->cmd1);
          lynx3d_out(cb, lmesa->cmd2);
-      else
-         lynx3d_regs(cb, LYNX3D_REG_CMD0 + 0xc, 2);
-      lynx3d_out(cb, 0);
-      lynx3d_out(cb, lmesa->fog_color);
+         lynx3d_out(cb, 0);
+         lynx3d_out(cb, lmesa->fog_color);
+      } else {
+         /* 0820 (sub_baa0bdd0): DC, E0, CC, EC, E8, D0, D4, D8, AC, B0 */
+         lynx3d_regs(cb, LYNX3D_REG_CMD0, 2);
+         lynx3d_out(cb, lmesa->cmd0);
+         lynx3d_out(cb, lmesa->cmd1);
+         lynx3d_regs(cb, LYNX3D_REG_TEX1_BASE, 1);
+         lynx3d_cmdbuf_reloc(cb, tex, 0, LYNX3D_TEX_FLUSH);
+         lynx3d_reg(cb, LYNX3D_REG_FOG_COLOR, lmesa->fog_color);
+         lynx3d_reg(cb, LYNX3D_REG_CMD0 + 0xc, 0);
+         lynx3d_regs(cb, LYNX3D_REG_Z_BASE, 3);
+         lynx3d_cmdbuf_reloc(cb, z, 0, 0);
+         lynx3d_cmdbuf_reloc(cb, fb, 0, 0);
+         lynx3d_out(cb, strides);
+         lynx3d_regs(cb, LYNX3D_REG_CLIP0, 2);
+         lynx3d_out(cb, 0);
+         lynx3d_out(cb, (h - 1) << 16 | (w - 1));
+      }
    }
    if ((lmesa->dirty & LYNX3D_UPLOAD_PALETTE) && lmesa->palette_on) {
       if (!lynx3d_cmdbuf_reserve(cb, 1 + LYNX3D_PALETTE_DWORDS))

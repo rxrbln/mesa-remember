@@ -276,16 +276,53 @@ lynx3d_emit_all(struct lynx3d_context *lmesa, uint32_t *p,
    return p;
 }
 
-/* Three vertex sets and a draw, provoking vertex in set 2 */
+/*
+ * Triangle with the provoking vertex v2: one vertex packet where the sets
+ * hold the other two (strips and fans through tnl's clip path, indexed
+ * lists), else all three sets
+ */
 static void
 lynx3d_emit_tri(struct lynx3d_context *lmesa, const lynx3dVertex *v0,
                 const lynx3dVertex *v1, const lynx3dVertex *v2)
 {
+   const lynx3dVertex *const v[3] = { v0, v1, v2 };
    struct lynx3d_tp tp;
    uint32_t *p = lynx3dReserve(lmesa, 1 + 3 * lmesa->hw_vsize);
+   unsigned hit = 0, miss = 0, nmiss = 0, i, j, pv = 2;
 
    if (!p)
       return;
+   /* The dd templates change vertices in place (two-sided colours, offset) */
+   if (lmesa->hwset_gen == lmesa->gen && lmesa->RenderIndex == 0) {
+      for (i = 0; i < 3; i++) {
+         for (j = 0; j < 3; j++)
+            if (lmesa->hwset[j] == v[i])
+               break;
+         if (j < 3) {
+            hit |= 1u << j;
+            if (i == 2)
+               pv = j;
+         } else {
+            miss = i;
+            nmiss++;
+         }
+      }
+   }
+   if (nmiss == 1 && (hit == 3 || hit == 5 || hit == 6)) {
+      const unsigned s = hit == 3 ? 2 : hit == 5 ? 1 : 0;
+      const lynx3dVertex *old = lmesa->hwset[s];
+
+      lmesa->hwset[s] = v[miss];
+      TRI_PARAMS(lmesa, lmesa->hwset[0], lmesa->hwset[1], lmesa->hwset[2], &tp);
+      if (lynx3d_tp_equal(lmesa, &tp)) {
+         *p++ = LYNX3D_VERTS(s, lmesa->fvf, lynx3d_go(lmesa, &tp, miss == 2 ? s : pv));
+         p = lynx3d_emit_xyz(lmesa, p, v[miss]);
+         p = EMIT_ATTR_V(lmesa, p, v[miss], &tp);
+         lynx3dCommit(lmesa, p);
+         return;
+      }
+      lmesa->hwset[s] = old;
+   }
    lmesa->hwset[0] = v0;
    lmesa->hwset[1] = v1;
    lmesa->hwset[2] = v2;
@@ -1106,6 +1143,8 @@ lynx3dRenderClippedPoly(struct gl_context *ctx, const GLuint *elts, GLuint n)
    } else {
       _tnl_RenderClippedPolygon(ctx, elts, n);
    }
+   /* The next clipped polygon reuses the new vertices' slots */
+   lmesa->hwset_gen = 0;
    if (prim != GL_POLYGON)
       tnl->Driver.Render.PrimitiveNotify(ctx, prim);
 }
