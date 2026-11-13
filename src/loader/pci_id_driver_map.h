@@ -107,6 +107,7 @@ bool is_kernel_laguna(int fd);
 bool is_kernel_i810(int fd);
 bool is_kernel_sis(int fd);
 bool is_kernel_sis315(int fd);
+bool is_kernel_lynx3d(int fd);
 bool is_kernel_via(int fd);
 bool is_kernel_savage(int fd);
 bool is_kernel_tdfx(int fd);
@@ -146,6 +147,7 @@ static const struct {
    { 0x1013, "laguna", NULL, -1, is_kernel_laguna },
    { 0x1039, "sis", NULL, -1, is_kernel_sis },
    { 0x1039, "sis315", NULL, -1, is_kernel_sis315 },
+   { 0x126f, "lynx3d", NULL, -1, is_kernel_lynx3d },
    { 0x1106, "unichrome", NULL, -1, is_kernel_via },
    { 0x5333, "savage", NULL, -1, is_kernel_savage },
    { 0x121a, "tdfx", NULL, -1, is_kernel_tdfx },

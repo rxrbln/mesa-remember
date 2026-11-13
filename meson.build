@@ -228,6 +228,7 @@ with_dri_trident = dri_drivers.contains('trident')
 with_dri_wildcat2 = dri_drivers.contains('wildcat2')
 with_dri_impact = dri_drivers.contains('impact')
 with_dri_odyssey = dri_drivers.contains('odyssey')
+with_dri_lynx3d = dri_drivers.contains('lynx3d')
 
 with_dri = dri_drivers.length() != 0
 

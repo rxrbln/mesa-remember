@@ -154,6 +154,11 @@ if with_dri_odyssey
   _dri_drivers += libodyssey
   _dri_link += 'odyssey_dri.so'
 endif
+if with_dri_lynx3d
+  subdir('lynx3d')
+  _dri_drivers += liblynx3d
+  _dri_link += 'lynx3d_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

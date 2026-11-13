@@ -220,6 +220,17 @@ is_kernel_sis315(int fd)
    return is_sis315;
 }
 
+/* The Silicon Motion Lynx3D family is driven by the lynx3d kernel driver */
+bool
+is_kernel_lynx3d(int fd)
+{
+   char *kernel_driver = loader_get_kernel_driver_name(fd);
+   bool is_lynx3d = kernel_driver && strcmp(kernel_driver, "lynx3d") == 0;
+
+   free(kernel_driver);
+   return is_lynx3d;
+}
+
 /* VIA Chrome9 and the openchrome KMS driver are not handled by unichrome */
 bool
 is_kernel_via(int fd)
