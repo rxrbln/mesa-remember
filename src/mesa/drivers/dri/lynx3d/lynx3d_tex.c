@@ -164,28 +164,30 @@ lynx3d_wrap_index(unsigned x, unsigned n, unsigned wrap)
    }
 }
 
-/* One level into the bo, tiled (or linear with Caps3D bit 9) */
+/*
+ * Block rows [y0, y1) of one level, tiled (or linear with Caps3D bit 9),
+ * to dst holding the level's bytes from base on
+ */
 static void
-lynx3d_store_level(const struct lynx3d_context *lmesa, const struct lynx3d_tex_obj *t,
-                   const struct lynx3d_img *src, unsigned level, uint8_t *map)
+lynx3d_store_blocks(const struct lynx3d_context *lmesa, const struct lynx3d_tex_obj *t,
+                    const struct lynx3d_img *src, const struct lynx3d_level_layout *l,
+                    unsigned y0, unsigned y1, uint8_t *dst, uint32_t base)
 {
-   const struct lynx3d_level_layout l =
-      lynx3d_level_layout(t->hwfmt, t->log2w, t->log2h, level);
    const bool retile = lmesa->screen->q.retile;
-   const unsigned b = l.bbytes, by = l.h / l.bw;
+   const unsigned b = l->bbytes;
    const uint32_t set = t->white ? (t->hwfmt == LYNX3D_TEXFMT_ARGB8888 ? 0x00ffffff : 0x0fff) :
                         t->opaque ? 0x8000 : 0;
    const bool swap = UTIL_ARCH_BIG_ENDIAN && b > 1 && t->hwfmt < LYNX3D_TEXFMT_CI8;
-   uint8_t *dst = map + t->offsets[level];
    unsigned x, y;
 
-   for (y = 0; y < by; y++) {
+   dst -= base;
+   for (y = y0; y < y1; y++) {
       const uint8_t *row = src->data +
          (size_t) lynx3d_wrap_index(y, src->h, t->wrap) * src->stride;
 
-      for (x = 0; x < l.bx; x++) {
+      for (x = 0; x < l->bx; x++) {
          const uint8_t *s = row + lynx3d_wrap_index(x, src->w, t->wrap) * b;
-         uint8_t *d = dst + (retile ? lynx3d_block_offset(&l, x, y) : (y * l.bx + x) * b);
+         uint8_t *d = dst + (retile ? lynx3d_block_offset(l, x, y) : (y * l->bx + x) * b);
 
          if (b > 4) {
             memcpy(d, s, b);
@@ -198,6 +200,59 @@ lynx3d_store_level(const struct lynx3d_context *lmesa, const struct lynx3d_tex_o
          }
       }
    }
+}
+
+/* Contiguous unit of a level: a tile row (tiled) or a block row (linear) */
+static inline unsigned
+lynx3d_unit_rows(const struct lynx3d_context *lmesa, const struct lynx3d_level_layout *l)
+{
+   return lmesa->screen->q.retile ? l->th : 1;
+}
+
+/*
+ * Texel rows [y0, y1) of a level by UPLOAD packets: whole tile rows tiled
+ * into staging chunks (from the GL image, no VRAM reads)
+ */
+static bool
+lynx3d_upload_rows(struct lynx3d_context *lmesa, const struct lynx3d_tex_obj *t,
+                   const struct lynx3d_img *src, unsigned level, unsigned y0,
+                   unsigned y1)
+{
+   const struct lynx3d_level_layout l =
+      lynx3d_level_layout(t->hwfmt, t->log2w, t->log2h, level);
+   const unsigned unit = lynx3d_unit_rows(lmesa, &l);
+   const uint32_t unit_bytes = l.bx * unit * l.bbytes;
+   const unsigned per_chunk = MAX2(LYNX3D_STAGING_SIZE / unit_bytes, 1);
+   const unsigned by0 = y0 / l.bw, by1 = y1 == ~0u ? l.h / l.bw : (y1 + l.bw - 1) / l.bw;
+   unsigned u = by0 / unit;
+   const unsigned u1 = MIN2((by1 + unit - 1) / unit, l.h / l.bw / unit);
+
+   while (u < u1) {
+      const unsigned n = MIN2(u1 - u, per_chunk);
+      unsigned staging;
+      uint32_t offset;
+      uint8_t *p = lynx3dStagingAlloc(lmesa, n * unit_bytes, &staging, &offset);
+
+      if (!p)
+         return false;
+      lynx3d_store_blocks(lmesa, t, src, &l, u * unit, (u + n) * unit, p, u * unit_bytes);
+      if (!lynx3dUpload(lmesa, staging, offset, t->bo, t->offsets[level] + u * unit_bytes,
+                        n * unit_bytes))
+         return false;
+      u += n;
+   }
+   return true;
+}
+
+/* One level, direct path */
+static void
+lynx3d_store_level(const struct lynx3d_context *lmesa, const struct lynx3d_tex_obj *t,
+                   const struct lynx3d_img *src, unsigned level, uint8_t *map)
+{
+   const struct lynx3d_level_layout l =
+      lynx3d_level_layout(t->hwfmt, t->log2w, t->log2h, level);
+
+   lynx3d_store_blocks(lmesa, t, src, &l, 0, l.h / l.bw, map + t->offsets[level], 0);
 }
 
 /* Grey RGB565 palette of CI8 luminance textures */
@@ -277,6 +332,8 @@ static bool
 lynx3d_upload_levels(struct lynx3d_context *lmesa, struct lynx3d_tex_obj *t,
                      uint8_t *map, int last)
 {
+   const bool dma = map == NULL;
+   bool changed = false;		/* a level above changed: the generated ones follow */
    struct gl_context *ctx = &lmesa->glCtx;
    const bool half = t->base.Image[0][t->first_level]->WidthLog2 != t->log2w;
    const bool dxt = t->hwfmt >= LYNX3D_TEXFMT_DXT1;
@@ -296,6 +353,19 @@ lynx3d_upload_levels(struct lynx3d_context *lmesa, struct lynx3d_tex_obj *t,
          image = t->base.Image[0][gl_level];
       else if (!half && !lmesa->screen->q.half_tex && gl_level <= last)
          image = t->base.Image[0][gl_level];
+      /* upload DMA: unchanged levels stay, generated ones unless a source changed */
+      bool full = !dma || t->dirty || (!image && changed) || (image && half);
+      unsigned y0 = 0, y1 = 0;
+
+      if (dma && !full && image && gl_level < LYNX3D_MAX_LEVELS) {
+         y0 = t->sub_y0[gl_level];
+         y1 = t->sub_y1[gl_level];
+      }
+      /* generated levels below unchanged ones stay */
+      if (dma && !full && y0 >= y1 && !image)
+         break;
+      if (full || y0 < y1)
+         changed = true;
 
       if (image) {
          GLubyte *src = NULL;
@@ -334,8 +404,16 @@ lynx3d_upload_levels(struct lynx3d_context *lmesa, struct lynx3d_tex_obj *t,
          ok = false;
       }
 
-      if (ok)
+      if (ok && !dma) {
          lynx3d_store_level(lmesa, t, &next, i, map);
+      } else if (ok && (full || y0 < y1)) {
+         /* levels below 8 rows are replicated: whole */
+         if (full || (1u << MAX2((int) t->log2h - (int) i, 0)) < 8) {
+            y0 = 0;
+            y1 = ~0u;
+         }
+         ok = lynx3d_upload_rows(lmesa, t, &next, i, y0, y1);
+      }
 
       if (mapped)
          ctx->Driver.UnmapTextureImage(ctx, mapped, 0);
@@ -360,10 +438,33 @@ lynx3dUploadTexImages(struct lynx3d_context *lmesa, struct lynx3d_tex_obj *t)
    const struct gl_texture_object *tObj = &t->base;
    uint8_t *map;
 
-   if (t->bo && !t->dirty)
-      return true;
-
    const uint32_t size = MAX2(t->total_size, t->min_size);
+
+   if (lmesa->screen->q.upload_dma) {
+      bool ok;
+
+      if (t->bo && !t->dirty && !t->sub_dirty)
+         return true;
+      /* the engine orders the UPLOAD packets after the draws before them */
+      if (!t->bo || t->bo->size < size) {
+         struct lynx3d_bo *bo = lynx3d_bo_create(&lmesa->screen->bom, ALIGN(size, 4096),
+                                                 LYNX3D_GEM_DOMAIN_VRAM);
+         if (!bo)
+            return false;
+         lynx3d_bo_reference(&t->bo, NULL);
+         t->bo = bo;
+         t->dirty = true;
+      }
+      ok = lynx3d_upload_levels(lmesa, t, NULL, tObj->_MaxLevel);
+      t->dirty = !ok;
+      t->sub_dirty = false;
+      memset(t->sub_y0, 0, sizeof(t->sub_y0));
+      memset(t->sub_y1, 0, sizeof(t->sub_y1));
+      return ok;
+   }
+
+   if (t->bo && !t->dirty && !t->sub_dirty)
+      return true;
 
    if (!t->bo || t->bo->size < size ||
        lynx3d_cmdbuf_references(&lmesa->cmdbuf, t->bo) ||
@@ -385,6 +486,7 @@ lynx3dUploadTexImages(struct lynx3d_context *lmesa, struct lynx3d_tex_obj *t)
       return false;
 
    t->dirty = false;
+   t->sub_dirty = false;
    return true;
 }
 
@@ -500,7 +602,22 @@ lynx3dMapTextureImage(struct gl_context *ctx, struct gl_texture_image *texImage,
                       GLbitfield mode, GLubyte **map, GLint *stride)
 {
    if (mode & GL_MAP_WRITE_BIT) {
-      lynx3d_tex_obj(texImage->TexObject)->dirty = true;
+      struct lynx3d_tex_obj *t = lynx3d_tex_obj(texImage->TexObject);
+      const unsigned l = texImage->Level;
+
+      /* upload DMA re-tiles the touched tile rows only */
+      if (!t->dirty && l < LYNX3D_MAX_LEVELS && texImage->Face == 0) {
+         if (t->sub_y0[l] >= t->sub_y1[l]) {
+            t->sub_y0[l] = y;
+            t->sub_y1[l] = y + h;
+         } else {
+            t->sub_y0[l] = MIN2(t->sub_y0[l], y);
+            t->sub_y1[l] = MAX2(t->sub_y1[l], y + h);
+         }
+         t->sub_dirty = true;
+      } else {
+         t->dirty = true;
+      }
       LYNX3D_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
    }
 
@@ -813,7 +930,8 @@ lynx3d_set_tex_images(struct lynx3d_context *lmesa, struct lynx3d_tex_obj *t,
    levels = *mip ? lynx3d_tex_levels(log2w, log2h) : 1;
 
    if (hwfmt != t->hwfmt || log2w != t->log2w || log2h != t->log2h ||
-       levels != t->levels) {
+       levels != t->levels || t->first_level != t->hw_first) {
+      t->hw_first = t->first_level;
       t->hwfmt = hwfmt;
       t->log2w = log2w;
       t->log2h = log2h;

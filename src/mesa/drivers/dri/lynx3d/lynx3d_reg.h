@@ -166,6 +166,12 @@
 #define LYNX3D_DRAW_SLACK		2048
 #define LYNX3D_Z_EXTRA_LINES		100	/* vendor Z allocation */
 
+/* Texture upload packets: staging chunk, offset / size unit (uAPI) */
+
+#define LYNX3D_STAGING_SIZE		(256 * 1024)
+#define LYNX3D_STAGING_MAX		8	/* chunks before a submission waits */
+#define LYNX3D_UPLOAD_ALIGN		16
+
 #define LYNX3D_MAX_TEXTURE_LOG2		8	/* 256 x 256 (D3DExtendedCaps) */
 #define LYNX3D_MAX_LEVELS		(LYNX3D_MAX_TEXTURE_LOG2 + 1)
 #define LYNX3D_MAX_STRIDE		0xfff	/* DPRD8 fields, pixels */

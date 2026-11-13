@@ -21,6 +21,11 @@ void lynx3dWaitRenderbuffer(struct lynx3d_context *lmesa,
 bool lynx3dFill(struct lynx3d_context *lmesa, struct lynx3d_renderbuffer *rb,
                 unsigned x, unsigned y, unsigned w, unsigned h, uint32_t value);
 void lynx3dInitIoctlFuncs(struct dd_function_table *functions);
+uint8_t *lynx3dStagingAlloc(struct lynx3d_context *lmesa, uint32_t size,
+                            unsigned *staging, uint32_t *offset);
+bool lynx3dUpload(struct lynx3d_context *lmesa, unsigned staging, uint32_t src_offset,
+                  struct lynx3d_bo *dst, uint32_t dst_offset, uint32_t size);
+void lynx3dStagingFini(struct lynx3d_context *lmesa);
 
 /*
  * Write position for ndw dwords of primitives with the current state in

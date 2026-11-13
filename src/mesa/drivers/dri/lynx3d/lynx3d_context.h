@@ -76,7 +76,11 @@ struct lynx3d_tex_obj {
    unsigned log2w, log2h;	/* GL size of first_level */
    uint32_t hwfmt;		/* LYNX3D_TEXFMT_* */
    unsigned wrap;		/* LYNX3D_WRAP_* the levels below 8 texels were padded for */
-   bool dirty;			/* system memory images changed */
+   bool dirty;			/* system memory images changed: whole chain */
+   /* Sub image writes per GL level, texel rows [sub_y0, sub_y1) (upload DMA) */
+   bool sub_dirty;
+   uint16_t sub_y0[LYNX3D_MAX_LEVELS], sub_y1[LYNX3D_MAX_LEVELS];
+   int hw_first;			/* first_level of the layout in bo */
    bool palette;		/* CI8 grey palette */
    bool opaque;			/* 1555 without alpha: bit 15 set */
    bool white;			/* GL_ALPHA: RGB stored white */
@@ -218,6 +222,19 @@ struct lynx3d_context {
    bool front_buffer_dirty;
 
    struct lynx3d_cmdbuf cmdbuf;
+
+   /*
+    * Texture upload DMA: staging bos (system domain) used round robin, each
+    * reusable once the submission that read it completed
+    */
+   struct lynx3d_staging {
+      struct lynx3d_bo *bo;
+      uint8_t *map;
+      uint32_t used;
+      uint64_t seqno;		/* of the last submission reading it */
+      bool in_batch;		/* read by the open submission */
+   } *staging;
+   unsigned nr_staging, cur_staging;
    unsigned stream_limit;	/* dwords of one submission */
    uint32_t *scratch;		/* vertices without a render target */
    unsigned scratch_size;

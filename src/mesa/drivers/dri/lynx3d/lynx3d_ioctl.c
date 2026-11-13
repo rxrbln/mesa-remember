@@ -61,6 +61,13 @@ lynx3dSubmit(struct lynx3d_context *lmesa)
 
    if (lynx3d_cmdbuf_submit(cb, lmesa->screen->driScreen->fd, &seqno) == 0)
       lmesa->last_seqno = seqno;
+   /* the staging data of this submission is free once it completed */
+   for (unsigned i = 0; i < lmesa->nr_staging; i++) {
+      if (lmesa->staging[i].in_batch) {
+         lmesa->staging[i].seqno = lmesa->last_seqno;
+         lmesa->staging[i].in_batch = false;
+      }
+   }
 
    lmesa->dirty |= LYNX3D_UPLOAD_ALL;
    lmesa->gen++;
@@ -115,6 +122,135 @@ lynx3dBegin2D(struct lynx3d_context *lmesa, unsigned ndw)
    if (lmesa->cmdbuf.used + ndw + 64 > lmesa->stream_limit)
       lynx3dSubmit(lmesa);
    return lynx3d_cmdbuf_reserve(&lmesa->cmdbuf, ndw);
+}
+
+static bool
+lynx3d_seqno_busy(struct lynx3d_context *lmesa, uint64_t seqno)
+{
+   struct drm_lynx3d_wait req;
+
+   memset(&req, 0, sizeof(req));
+   req.seqno = seqno;
+   req.flags = LYNX3D_WAIT_NOWAIT;
+   return seqno && drmIoctl(lmesa->screen->driScreen->fd, DRM_IOCTL_LYNX3D_WAIT, &req) &&
+          errno == EBUSY;
+}
+
+/* A new staging chunk at index i of the ring */
+static bool
+lynx3d_staging_add(struct lynx3d_context *lmesa)
+{
+   struct lynx3d_staging *st = realloc(lmesa->staging,
+                                       (lmesa->nr_staging + 1) * sizeof(*st));
+   struct lynx3d_bo *bo;
+
+   if (!st)
+      return false;
+   lmesa->staging = st;
+   bo = lynx3d_bo_create(&lmesa->screen->bom, LYNX3D_STAGING_SIZE,
+                         LYNX3D_GEM_DOMAIN_SYSTEM);
+   if (!bo)
+      return false;
+   st = &lmesa->staging[lmesa->nr_staging];
+   memset(st, 0, sizeof(*st));
+   st->bo = bo;
+   st->map = lynx3d_bo_map(bo);
+   if (!st->map) {
+      lynx3d_bo_unref(bo);
+      return false;
+   }
+   lmesa->nr_staging++;
+   return true;
+}
+
+/*
+ * size bytes of upload staging: the current chunk, else the next one of
+ * the ring when the GPU is done with it, else a new chunk up to
+ * LYNX3D_STAGING_MAX, else the batch is submitted and the next waited for
+ */
+uint8_t *
+lynx3dStagingAlloc(struct lynx3d_context *lmesa, uint32_t size,
+                   unsigned *staging, uint32_t *offset)
+{
+   struct lynx3d_staging *st;
+   unsigned next;
+
+   size = ALIGN(size, LYNX3D_UPLOAD_ALIGN);
+   if (size > LYNX3D_STAGING_SIZE)
+      return NULL;
+   if (!lmesa->nr_staging && !lynx3d_staging_add(lmesa))
+      return NULL;
+
+   st = &lmesa->staging[lmesa->cur_staging];
+   if (st->used + size > LYNX3D_STAGING_SIZE) {
+      next = (lmesa->cur_staging + 1) % lmesa->nr_staging;
+      st = &lmesa->staging[next];
+      if (st->in_batch || lynx3d_seqno_busy(lmesa, st->seqno)) {
+         if (lmesa->nr_staging < LYNX3D_STAGING_MAX && lynx3d_staging_add(lmesa)) {
+            /* the new chunk goes after the current one in the ring */
+            const struct lynx3d_staging n = lmesa->staging[lmesa->nr_staging - 1];
+
+            next = lmesa->cur_staging + 1;
+            memmove(&lmesa->staging[next + 1], &lmesa->staging[next],
+                    (lmesa->nr_staging - 1 - next) * sizeof(*st));
+            lmesa->staging[next] = n;
+         } else {
+            if (st->in_batch)
+               lynx3dFlushCmdBuf(lmesa);
+            lynx3dWaitSeqno(lmesa, st->seqno);
+         }
+         st = &lmesa->staging[next];
+      }
+      st->used = 0;
+      lmesa->cur_staging = next;
+   }
+
+   *staging = lmesa->cur_staging;
+   *offset = st->used;
+   st->used += size;
+   st->in_batch = true;
+   return st->map + *offset;
+}
+
+/* UPLOAD packet: size bytes from staging to dst + dst_offset, before the draws using it */
+bool
+lynx3dUpload(struct lynx3d_context *lmesa, unsigned staging, uint32_t src_offset,
+             struct lynx3d_bo *dst, uint32_t dst_offset, uint32_t size)
+{
+   struct drm_lynx3d_kpkt_upload *up;
+   int sbo, dbo;
+
+   if (!lynx3dBegin2D(lmesa, 1 + sizeof(*up) / 4))
+      return false;
+   /* a submission before the packet would have released the staging chunk */
+   lmesa->staging[staging].in_batch = true;
+   sbo = lynx3d_cmdbuf_add_bo(&lmesa->cmdbuf, lmesa->staging[staging].bo,
+                              LYNX3D_SUBMIT_BO_READ);
+   dbo = lynx3d_cmdbuf_add_bo(&lmesa->cmdbuf, dst, LYNX3D_SUBMIT_BO_WRITE);
+   if (sbo < 0 || dbo < 0)
+      return false;
+   up = lynx3d_cmdbuf_kpkt(&lmesa->cmdbuf, LYNX3D_KPKT_UPLOAD, sizeof(*up) / 4);
+   if (!up)
+      return false;
+   up->src_bo = sbo;
+   up->src_offset = src_offset;
+   up->dst_bo = dbo;
+   up->dst_offset = dst_offset;
+   up->size = ALIGN(size, LYNX3D_UPLOAD_ALIGN);
+   lmesa->dirty |= LYNX3D_UPLOAD_REGS;
+   return true;
+}
+
+void
+lynx3dStagingFini(struct lynx3d_context *lmesa)
+{
+   unsigned i;
+
+   for (i = 0; i < lmesa->nr_staging; i++)
+      lynx3d_bo_unref(lmesa->staging[i].bo);
+   free(lmesa->staging);
+   lmesa->staging = NULL;
+   lmesa->nr_staging = 0;
 }
 
 /* Limits of the kernel's 2D packets */

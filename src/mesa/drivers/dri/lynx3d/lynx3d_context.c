@@ -251,6 +251,7 @@ lynx3dDestroyContext(__DRIcontext *driContextPriv)
    _mesa_free_context_data(ctx, true);
 
    lynx3d_cmdbuf_fini(&lmesa->cmdbuf);
+   lynx3dStagingFini(lmesa);
    free(lmesa->scratch);
    free(lmesa->clip_verts);
    driDestroyOptionCache(&lmesa->optionCache);

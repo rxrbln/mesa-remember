@@ -62,6 +62,10 @@
 #define DRI_CONF_LYNX3D_FB8888(def) \
    DRI_CONF_OPT_B(lynx3d_fb8888, def, "32 bpp render targets with Z16 (untested, the vendor renders 16 bpp only)")
 
+#define DRI_CONF_LYNX3D_UPLOAD(def) \
+   DRI_CONF_OPT_I(lynx3d_upload, def, 0, 2, \
+                  "Texture uploads by UPLOAD packets from staging bos: 0 off (CPU writes VRAM), 1 on, 2 with the kernel's upload DMA")
+
 #define DRI_CONF_LYNX3D_STRIPS(def) \
    DRI_CONF_OPT_B(lynx3d_strips, def, "Strips and fans by one vertex per triangle (vertex set rotation)")
 
@@ -91,6 +95,7 @@ struct lynx3d_quirks {
    bool hwclip;			/* scissor in DPRAC / DPRB0 */
    bool tex2;			/* second texture, LYNX3D_PARAM_TEX2 */
    bool fb8888;			/* 32 bpp targets */
+   bool upload_dma;		/* textures by UPLOAD packets from staging bos */
 };
 
 struct lynx3d_screen {
@@ -102,6 +107,7 @@ struct lynx3d_screen {
    bool tested;
    bool tex2;			/* kernel accepts the second texture */
    bool dma;			/* submissions run by bus master DMA */
+   int upload;			/* LYNX3D_PARAM_UPLOAD_DMA, -1 without UPLOAD packets */
    bool flip;
    uint64_t vram_size;
    uint64_t vram_avail;

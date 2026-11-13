@@ -46,6 +46,7 @@ static const driOptionDescription lynx3d_driconf[] = {
       DRI_CONF_LYNX3D_CI8(true)
       DRI_CONF_LYNX3D_ZCLEAR(0)
       DRI_CONF_LYNX3D_STRIPS(true)
+      DRI_CONF_LYNX3D_UPLOAD(2)
    DRI_CONF_SECTION_END
    DRI_CONF_SECTION_DEBUG
       DRI_CONF_NO_RAST(false)
@@ -149,6 +150,18 @@ lynx3d_init_quirks(struct lynx3d_screen *screen, uint32_t caps3d)
    q->tex2 = screen->tex2 && screen->dma &&
              driQueryOptionb(&screen->optionCache, "lynx3d_tex2");
    q->fb8888 = driQueryOptionb(&screen->optionCache, "lynx3d_fb8888");
+   /* UPLOAD packets: by default where the kernel copies by DMA, else on request */
+   switch (driQueryOptioni(&screen->optionCache, "lynx3d_upload")) {
+   case 1:
+      q->upload_dma = screen->upload >= 0;
+      break;
+   case 2:
+      q->upload_dma = screen->upload == 1;
+      break;
+   default:
+      q->upload_dma = false;
+      break;
+   }
 
    if (getenv("LYNX3D_DEBUG"))
       fprintf(stderr, "lynx3d: %s rev 0x%02x Caps3D 0x%08x\n",
@@ -360,6 +373,7 @@ lynx3dInitScreen(__DRIscreen *sPriv)
       screen->tex2 = value;
    if (lynx3dGetParam(sPriv->fd, LYNX3D_PARAM_DMA, &value) == 0)
       screen->dma = value;
+   screen->upload = lynx3dGetParam(sPriv->fd, LYNX3D_PARAM_UPLOAD_DMA, &value) ? -1 : value;
    if (lynx3dGetParam(sPriv->fd, LYNX3D_PARAM_FLIP, &value) == 0)
       screen->flip = value;
 
