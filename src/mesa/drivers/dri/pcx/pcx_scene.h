@@ -95,6 +95,7 @@ enum pcx_alpha {
    PCX_ALPHA_LUM,		/* (ONE, ONE): opacity max(rgb), colour rgb / max */
    PCX_ALPHA_LUM_A,		/* (SRC_ALPHA, ONE): opacity a * max(rgb) */
    PCX_ALPHA_INVLUM,		/* (DST_COLOR, ZERO): black at opacity 1 - luminance */
+   PCX_ALPHA_LUM_DARK,		/* (ZERO, ONE_MINUS_SRC_COLOR): black at opacity luminance */
    PCX_ALPHA_UNPREMUL,		/* (ONE, ONE_MINUS_SRC_ALPHA): colour rgb / a */
 };
 

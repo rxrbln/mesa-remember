@@ -38,7 +38,8 @@ enum pcx_blend {
    BL_ADD,		/* ONE, ONE */
    BL_ADD_ALPHA,	/* SRC_ALPHA, ONE */
    BL_PREMUL,		/* ONE, ONE_MINUS_SRC_ALPHA */
-   BL_MODULATE,		/* DST_COLOR, ZERO */
+   BL_MODULATE,		/* DST_COLOR, ZERO / ZERO, SRC_COLOR: Q2 lightmaps */
+   BL_MODULATE_INV,	/* ZERO, ONE_MINUS_SRC_COLOR: GLQuake lightmaps */
    BL_INVISIBLE,	/* ZERO, ONE */
 };
 
@@ -66,6 +67,9 @@ blend_class(const struct gl_context *ctx)
    if ((src == GL_DST_COLOR && (dst == GL_ZERO || dst == GL_SRC_COLOR)) ||
        (src == GL_ZERO && dst == GL_SRC_COLOR))
       return BL_MODULATE;
+   if ((src == GL_ZERO && dst == GL_ONE_MINUS_SRC_COLOR) ||
+       (src == GL_ONE_MINUS_DST_COLOR && dst == GL_ZERO))
+      return BL_MODULATE_INV;
    return BL_OVER;
 }
 
@@ -325,10 +329,13 @@ pcxUpdateHWState(struct gl_context *ctx)
          }
          break;
       case BL_MODULATE:
-         if (approx || q->blend_factors) {
-            mod = PCX_TEXMOD_MODULATE;
-            st->alpha = PCX_ALPHA_INVLUM;
-         }
+         /* Dst x light: a black source at the light's transparency */
+         mod = PCX_TEXMOD_MODULATE;
+         st->alpha = PCX_ALPHA_INVLUM;
+         break;
+      case BL_MODULATE_INV:
+         mod = PCX_TEXMOD_MODULATE_INV;
+         st->alpha = PCX_ALPHA_LUM_DARK;
          break;
       default:
          break;
@@ -373,6 +380,11 @@ pcxUpdateHWState(struct gl_context *ctx)
                           base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY;
 
       st->kind = smooth ? PCX_K_TEX_SMOOTH : PCX_K_TEX;
+      if (st->alpha == PCX_ALPHA_LUM || st->alpha == PCX_ALPHA_INVLUM ||
+          st->alpha == PCX_ALPHA_LUM_DARK)
+         st->alpha = PCX_ALPHA_CONST;
+      else if (st->alpha == PCX_ALPHA_LUM_A || st->alpha == PCX_ALPHA_UNPREMUL)
+         st->alpha = PCX_ALPHA_VERTEX;
       /* REPLACE / DECAL: the texel's colour (ALPHA textures keep the fragment's) */
       if ((env == GL_REPLACE || env == GL_DECAL) && base != GL_ALPHA) {
          st->white = true;
@@ -452,6 +464,8 @@ pcxUpdateHWState(struct gl_context *ctx)
    pmesa->line_width = CLAMP(ctx->Line.Width, 1.0f, 64.0f);
    pmesa->point_size = CLAMP(ctx->Point.Size, 1.0f, 64.0f);
 
+   FALLBACK(pmesa, PCX_FALLBACK_BLEND, q->modulate_swrast &&
+            (bl == BL_MODULATE || bl == BL_MODULATE_INV));
    FALLBACK(pmesa, PCX_FALLBACK_STENCIL, ctx->Stencil.Enabled);
    FALLBACK(pmesa, PCX_FALLBACK_LOGICOP,
             ctx->Color.ColorLogicOpEnabled && ctx->Color.LogicOp != GL_COPY);

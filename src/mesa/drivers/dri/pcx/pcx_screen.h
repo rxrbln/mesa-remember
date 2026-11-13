@@ -40,6 +40,8 @@
                   "GL_CLAMP / CLAMP_TO_EDGE: 0 border padding where the map can grow, else UV shrink, 1 UV shrink only")
 #define DRI_CONF_PCX_BLEND_APPROX(def) \
    DRI_CONF_OPT_B(pcx_blend_approx, def, "Additive, modulating and premultiplied blends approximated through the source over blend (PCX2_002)")
+#define DRI_CONF_PCX_MODULATE_SWRAST(def) \
+   DRI_CONF_OPT_B(pcx_modulate_swrast, def, "Multiplying lightmap blends by swrast (exact colour) instead of the luminance approximation")
 #define DRI_CONF_PCX_POLYGONS(def) \
    DRI_CONF_OPT_B(pcx_polygons, def, "Planar quads and polygons as one object (PackISPPolygon)")
 #define DRI_CONF_PCX_HL_PASS(def) \
@@ -65,6 +67,7 @@ struct pcx_quirks {
    uint8_t alpha_test;
    bool clamp_shrink;
    bool blend_approx;
+   bool modulate_swrast;
    bool polygons;
    bool hl_pass;
    uint8_t filter;

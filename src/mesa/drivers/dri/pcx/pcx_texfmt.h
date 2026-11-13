@@ -32,6 +32,7 @@ enum pcx_texmod {
    PCX_TEXMOD_ADD,		/* (ONE, ONE): opacity max(rgb), colour rgb / max */
    PCX_TEXMOD_ADD_ALPHA,	/* (SRC_ALPHA, ONE): opacity a * max(rgb) */
    PCX_TEXMOD_MODULATE,		/* (DST_COLOR, ZERO): black at opacity 1 - luminance */
+   PCX_TEXMOD_MODULATE_INV,	/* (ZERO, ONE_MINUS_SRC_COLOR): black at opacity luminance */
    PCX_TEXMOD_UNPREMUL,		/* (ONE, ONE_MINUS_SRC_ALPHA): rgb / a */
    PCX_TEXMOD_ATEST,		/* alpha test: alpha below the reference transparent */
    PCX_TEXMOD_ATEST_OPAQUE,	/* alpha test without blending: 0 or 255 */
@@ -81,6 +82,10 @@ void pcx_tex_build_level(const struct pcx_texplace *pl, const uint8_t *rgba,
 
 /* 16 bit words to little-endian DWORDs, the even address in the high half */
 void pcx_tex_pack_dwords(const uint16_t *words, unsigned count, uint32_t *dst);
+
+/* RGBA8 image rescaled bilinearly (edges clamped) to dw x dh */
+void pcx_tex_resample(const uint8_t *src, unsigned w, unsigned h, unsigned stride,
+                      uint8_t *dst, unsigned dw, unsigned dh);
 
 /* 2 x 2 box filtered RGBA8 level */
 void pcx_tex_box(const uint8_t *src, unsigned w, unsigned h, unsigned stride,

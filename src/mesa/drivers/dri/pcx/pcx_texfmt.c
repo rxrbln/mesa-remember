@@ -8,6 +8,7 @@
  * Twiddled texture maps (Source/txmops.c, Source/texapi.c layouts).
  */
 
+#include <math.h>
 #include <string.h>
 #include "pcx_texfmt.h"
 
@@ -118,6 +119,10 @@ modify(uint8_t c[4], enum pcx_texmod mod, uint8_t ref)
       break;
    case PCX_TEXMOD_MODULATE:
       c[3] = 255 - ((c[0] * 77 + c[1] * 150 + c[2] * 29) >> 8);
+      c[0] = c[1] = c[2] = 0;
+      break;
+   case PCX_TEXMOD_MODULATE_INV:
+      c[3] = (c[0] * 77 + c[1] * 150 + c[2] * 29) >> 8;
       c[0] = c[1] = c[2] = 0;
       break;
    case PCX_TEXMOD_UNPREMUL:
@@ -234,6 +239,36 @@ pcx_tex_box(const uint8_t *src, unsigned w, unsigned h, unsigned stride,
          for (i = 0; i < 4; i++)
             dst[(y * dw + x) * 4 + i] =
                (r0[a + i] + r0[b + i] + r1[a + i] + r1[b + i] + 2) >> 2;
+      }
+   }
+}
+
+void
+pcx_tex_resample(const uint8_t *src, unsigned w, unsigned h, unsigned stride,
+                 uint8_t *dst, unsigned dw, unsigned dh)
+{
+   unsigned x, y, i;
+
+   for (y = 0; y < dh; y++) {
+      const float fy = fmaxf((y + 0.5f) * h / dh - 0.5f, 0.0f);
+      const unsigned y0 = (unsigned) fy, y1 = y0 + 1 < h ? y0 + 1 : y0;
+      const unsigned wy = (unsigned) ((fy - y0) * 256.0f);
+
+      for (x = 0; x < dw; x++) {
+         const float fx = fmaxf((x + 0.5f) * w / dw - 0.5f, 0.0f);
+         const unsigned x0 = (unsigned) fx, x1 = x0 + 1 < w ? x0 + 1 : x0;
+         const unsigned wx = (unsigned) ((fx - x0) * 256.0f);
+         const uint8_t *a = src + (size_t) y0 * stride + 4 * x0;
+         const uint8_t *b = src + (size_t) y0 * stride + 4 * x1;
+         const uint8_t *c = src + (size_t) y1 * stride + 4 * x0;
+         const uint8_t *d = src + (size_t) y1 * stride + 4 * x1;
+
+         for (i = 0; i < 4; i++) {
+            const unsigned t = a[i] * (256 - wx) + b[i] * wx;
+            const unsigned u = c[i] * (256 - wx) + d[i] * wx;
+
+            dst[((size_t) y * dw + x) * 4 + i] = (t * (256 - wy) + u * wy + 32768) >> 16;
+         }
       }
    }
 }

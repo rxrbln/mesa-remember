@@ -529,11 +529,14 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
       c2 = normalise(c2, m);
       break;
    }
-   case PCX_ALPHA_INVLUM: {
-      /* modulate: black over dst at the opacity 1 - luminance */
+   case PCX_ALPHA_INVLUM:
+   case PCX_ALPHA_LUM_DARK: {
+      /* modulate: black over dst at the opacity 1 - luminance (or luminance) */
       const uint32_t c = smooth ? c0 : col;
-      const unsigned l = (GET_R(c) * 77 + GET_G(c) * 150 + GET_B(c) * 29) >> 8;
+      unsigned l = (GET_R(c) * 77 + GET_G(c) * 150 + GET_B(c) * 29) >> 8;
 
+      if (st->alpha == PCX_ALPHA_LUM_DARK)
+         l = 255 - l;
       ctrl |= (uint32_t) ((l * 15 + 127) / 255) << PCX_TSP_GTRANS_SHIFT;
       col = c0 = c1 = c2 = 0;
       smooth = false;

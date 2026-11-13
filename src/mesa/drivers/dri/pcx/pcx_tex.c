@@ -167,50 +167,56 @@ alloc_local(struct pcx_context *pmesa, uint64_t size, uint32_t flags)
 }
 
 /*
- * RGBA8 copy of GL level base + k, or the box filter of the previous
- * level where the GL chain ends (levels below the last supplied one)
+ * RGBA8 copy of GL level base + k (gw x gh) at the power of two size
+ * tw x th (non power of two images rescaled), or the box filter of the
+ * previous level where the GL chain ends
  */
 static uint8_t *
 level_copy(struct gl_context *ctx, struct gl_texture_object *tobj, unsigned k,
-           const uint8_t *prev, unsigned pw, unsigned ph, unsigned *ow, unsigned *oh)
+           unsigned gw, unsigned gh, unsigned tw, unsigned th,
+           const uint8_t *prev, unsigned pw, unsigned ph)
 {
    const int base = tobj->Attrib.BaseLevel;
    struct gl_texture_image *img = NULL;
-   unsigned w = MAX2(pw >> 1, 1), h = MAX2(ph >> 1, 1), y;
-   uint8_t *copy;
+   uint8_t *copy, *out;
+   unsigned y;
 
    if (k == 0 || base + (int) k <= tobj->_MaxLevel)
       img = tobj->Image[0][base + k];
-   if (img && img->Width > 0 &&
-       (k == 0 || (img->Width == w && img->Height == h))) {
+   out = malloc((size_t) tw * th * 4);
+   if (!out)
+      return NULL;
+   if (img && img->Width == gw && (img->Height == gh || tobj->Target == GL_TEXTURE_1D)) {
       GLubyte *map;
       GLint stride;
 
-      w = img->Width;
-      h = img->Height;
-      copy = malloc((size_t) w * h * 4);
-      if (!copy)
-         return NULL;
-      ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, w, h, GL_MAP_READ_BIT,
+      ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, gw, img->Height, GL_MAP_READ_BIT,
                                   &map, &stride);
       if (!map) {
-         free(copy);
+         free(out);
          return NULL;
       }
-      for (y = 0; y < h; y++)
-         memcpy(copy + (size_t) y * w * 4, map + (ptrdiff_t) y * stride, w * 4);
+      if (gw == tw && gh == th) {
+         for (y = 0; y < th; y++)
+            memcpy(out + (size_t) y * tw * 4, map + (ptrdiff_t) y * stride, tw * 4);
+      } else {
+         copy = malloc((size_t) gw * gh * 4);
+         if (copy) {
+            for (y = 0; y < gh; y++)
+               memcpy(copy + (size_t) y * gw * 4, map + (ptrdiff_t) y * stride, gw * 4);
+            pcx_tex_resample(copy, gw, gh, gw * 4, out, tw, th);
+            free(copy);
+         }
+      }
       ctx->Driver.UnmapTextureImage(ctx, img, 0);
-   } else {
-      if (k == 0 || !prev)
-         return NULL;
-      copy = malloc((size_t) w * h * 4);
-      if (!copy)
-         return NULL;
-      pcx_tex_box(prev, pw, ph, pw * 4, copy);
+      return out;
    }
-   *ow = w;
-   *oh = h;
-   return copy;
+   if (k == 0 || !prev) {
+      free(out);
+      return NULL;
+   }
+   pcx_tex_box(prev, pw, ph, pw * 4, out);
+   return out;
 }
 
 struct pcx_vparams {
@@ -222,6 +228,8 @@ struct pcx_vparams {
    bool mipmap;
    bool alpha_only;
    uint32_t border;
+   unsigned gw, gh;		/* GL base image */
+   unsigned w2, h2;		/* its power of two size (rescaled) */
 };
 
 static bool
@@ -260,7 +268,10 @@ build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
       uint64_t off;
       uint8_t *cur;
 
-      cur = level_copy(ctx, tobj, k, prev, pw, ph, &cw, &ch);
+      cw = MAX2(p->w2 >> k, 1);
+      ch = MAX2(p->h2 >> k, 1);
+      cur = level_copy(ctx, tobj, k, MAX2(p->gw >> k, 1), MAX2(p->gh >> k, 1),
+                       cw, ch, prev, pw, ph);
       if (!cur) {
          ok = false;
          break;
@@ -346,9 +357,11 @@ pad_place(unsigned d)
 
 static enum pcx_texfmt
 choose_fmt(const struct pcx_context *pmesa, const struct gl_texture_image *img,
-           bool opaque, bool mip)
+           bool opaque, bool mip, enum pcx_texmod mod)
 {
-   const bool alpha = _mesa_base_format_has_channel(img->_BaseFormat,
+   const bool alpha = mod == PCX_TEXMOD_ADD || mod == PCX_TEXMOD_ADD_ALPHA ||
+                      mod == PCX_TEXMOD_MODULATE || mod == PCX_TEXMOD_MODULATE_INV ||
+                      _mesa_base_format_has_channel(img->_BaseFormat,
                                                     GL_TEXTURE_ALPHA_TYPE);
 
    if (alpha && !opaque) {
@@ -389,13 +402,18 @@ pcxUpdateTextureState(struct gl_context *ctx, enum pcx_texmod mod, uint8_t ref,
    if (!img || !img->Width)
       return false;
    samp = _mesa_get_samplerobj(ctx, 0);
-   w = img->Width;
-   h = tobj->Target == GL_TEXTURE_1D ? 1 : img->Height;
-
    memset(&p, 0, sizeof(p));
+   p.gw = img->Width;
+   p.gh = tobj->Target == GL_TEXTURE_1D ? 1 : img->Height;
+   /* non power of two images rescaled to the next power of two, 256 at most */
+   w = MIN2(util_next_power_of_two(p.gw), PCX_MAX_TEXTURE_SIZE);
+   h = MIN2(util_next_power_of_two(p.gh), PCX_MAX_TEXTURE_SIZE);
+   p.w2 = w;
+   p.h2 = h;
+
    p.mipmap = is_mipmap_filter(samp->Attrib.MinFilter) && tobj->_MaxLevel > tobj->Attrib.BaseLevel;
    p.mipmap |= is_mipmap_filter(samp->Attrib.MinFilter) && w == 1 && h == 1;
-   p.fmt = choose_fmt(pmesa, img, opaque && mod != PCX_TEXMOD_ATEST_OPAQUE, p.mipmap);
+   p.fmt = choose_fmt(pmesa, img, opaque && mod != PCX_TEXMOD_ATEST_OPAQUE, p.mipmap, mod);
    if (p.fmt == PCX_TF_332)
       p.mipmap = false;
    p.mod = mod;

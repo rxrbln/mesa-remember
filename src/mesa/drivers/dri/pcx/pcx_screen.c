@@ -46,6 +46,7 @@ static const driOptionDescription pcx_driconf[] = {
       DRI_CONF_PCX_ALPHA_TEST(0)
       DRI_CONF_PCX_CLAMP(0)
       DRI_CONF_PCX_BLEND_APPROX(true)
+      DRI_CONF_PCX_MODULATE_SWRAST(false)
       DRI_CONF_PCX_HL_PASS(true)
       DRI_CONF_PCX_FILTER(0)
       DRI_CONF_PCX_TEX1555(true)
@@ -200,6 +201,7 @@ pcx_init_caps(struct pcx_screen *screen)
    q->alpha_test = driQueryOptioni(o, "pcx_alpha_test");
    q->clamp_shrink = driQueryOptioni(o, "pcx_clamp") == 1;
    q->blend_approx = driQueryOptionb(o, "pcx_blend_approx");
+   q->modulate_swrast = driQueryOptionb(o, "pcx_modulate_swrast");
    q->polygons = driQueryOptionb(o, "pcx_polygons");
    q->hl_pass = driQueryOptionb(o, "pcx_highlight_pass");
    q->filter = driQueryOptioni(o, "pcx_filter");

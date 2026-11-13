@@ -185,6 +185,8 @@ pcxCreateContext(gl_api api, const struct gl_config *glVisual,
    _tnl_allow_vertex_fog(ctx, GL_TRUE);
 
    ctx->Extensions.ARB_texture_border_clamp = true;
+   /* non power of two images rescaled to square power of two maps */
+   ctx->Extensions.ARB_texture_non_power_of_two = true;
 
    pcxDDInitStateFuncs(ctx);
    pcxDDInitState(pmesa);
