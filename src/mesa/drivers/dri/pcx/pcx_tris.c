@@ -481,19 +481,44 @@ quad_planar(const struct pcx_context *pmesa, const struct pcx_vert *v0,
    return true;
 }
 
+/* v3 on the depth plane of v0..v2 (positions and depth only) */
+static bool
+quad_zplanar(const struct pcx_context *pmesa, const struct pcx_vert *v0,
+             const struct pcx_vert *v1, const struct pcx_vert *v2,
+             const struct pcx_vert *v3)
+{
+   const float ex = v1->x - v0->x, ey = v1->y - v0->y;
+   const float fx = v2->x - v0->x, fy = v2->y - v0->y;
+   const float gx = v3->x - v0->x, gy = v3->y - v0->y;
+   const float det = ex * fy - ey * fx;
+   float l1, l2;
+
+   if (pmesa->st.depth != PCX_DEPTH_TEST || fabsf(det) < 1.0f)
+      return false;
+   l1 = (gx * fy - gy * fx) / det;
+   l2 = (ex * gy - ey * gx) / det;
+   if (pmesa->st.wscale != 0.0f)
+      return on_plane(1.0f - l1 - l2, l1, l2, v0->rhw, v1->rhw, v2->rhw, v3->rhw);
+   return on_plane(1.0f - l1 - l2, l1, l2, v0->z, v1->z, v2->z, v3->z);
+}
+
 /* GL_QUADS: flat colour of v3; one object where planar (PackISPPolygon) */
 static void
 pcx_quad(struct pcx_context *pmesa, pcxVertex *v0, pcxVertex *v1,
          pcxVertex *v2, pcxVertex *v3)
 {
-   if (pmesa->polygons && quad_planar(pmesa, &v0->v, &v1->v, &v2->v, &v3->v)) {
-      const struct pcx_vert *p[4] = { &v0->v, &v1->v, &v2->v, &v3->v };
+   const struct pcx_vert *p[4] = { &v0->v, &v1->v, &v2->v, &v3->v };
 
+   if (pmesa->polygons && quad_planar(pmesa, &v0->v, &v1->v, &v2->v, &v3->v)) {
       pcx_emit_poly(pmesa, p, 4, &v3->v);
       return;
    }
+   /* a quad planar in depth: its two triangles on the quad's depth plane */
+   if (quad_zplanar(pmesa, &v0->v, &v1->v, &v2->v, &v3->v) && pcx_ready(pmesa))
+      pcx_scene_zplane(&pmesa->scene, &pmesa->st, p, 4);
    pcx_emit_tri(pmesa, v0, v1, v3);
    pcx_emit_tri(pmesa, v1, v2, v3);
+   pcx_scene_zplane_clear(&pmesa->scene);
 }
 
 /* Line and point quads: face culling applies to polygons only */
@@ -808,12 +833,6 @@ pcx_render_poly_verts(struct pcx_context *pmesa, const GLuint *elt, GLuint start
 
    if (n < 3)
       return;
-   if (!pmesa->polygons || (pmesa->st.kind != PCX_K_FLAT && pmesa->st.kind != PCX_K_TEX &&
-                            n > 3)) {
-      for (i = start + 2; i < count; i++)
-         pcx_emit_tri(pmesa, VERT(i - 1), VERT(i), VERT(start));
-      return;
-   }
    if (n > ARRAY_SIZE(stackv)) {
       v = malloc(n * sizeof(*v));
       if (!v)
@@ -821,7 +840,17 @@ pcx_render_poly_verts(struct pcx_context *pmesa, const GLuint *elt, GLuint start
    }
    for (i = 0; i < n; i++)
       v[i] = &VERT(start + i)->v;
-   pcx_emit_poly(pmesa, v, n, v[0]);
+   if (!pmesa->polygons || (pmesa->st.kind != PCX_K_FLAT && pmesa->st.kind != PCX_K_TEX &&
+                            n > 3)) {
+      /* the fan on the polygon's depth plane (other passes may draw one object) */
+      if (pcx_ready(pmesa))
+         pcx_scene_zplane(&pmesa->scene, &pmesa->st, v, n);
+      for (i = start + 2; i < count; i++)
+         pcx_emit_tri(pmesa, VERT(i - 1), VERT(i), VERT(start));
+      pcx_scene_zplane_clear(&pmesa->scene);
+   } else {
+      pcx_emit_poly(pmesa, v, n, v[0]);
+   }
    if (v != stackv)
       free(v);
 }

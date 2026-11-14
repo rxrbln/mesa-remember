@@ -644,6 +644,56 @@ depth_plane(const struct pcx_setup *t, const float z[3], float bias,
    *pc = c;
 }
 
+/*
+ * The depth plane of a polygon from its positions only: the largest fan
+ * triangle in submission order, z before the layer offset; false for the
+ * painter's depth or a degenerate polygon
+ */
+static bool
+poly_zplane(const struct pcx_scene *s, const struct pcx_state *st,
+            const struct pcx_vert *const *v, unsigned n, float out[3])
+{
+   struct pcx_stats stats;
+   struct pcx_setup t;
+   float best = 0.0f, det, z[3];
+   unsigned k, bk = 0, i;
+
+   if (st->depth == PCX_DEPTH_PAINTER || n < 3)
+      return false;
+   for (k = 1; k + 1 < n; k++) {
+      const float d = fabsf((v[k]->x - v[0]->x) * (v[k + 1]->y - v[0]->y) -
+                            (v[k + 1]->x - v[0]->x) * (v[k]->y - v[0]->y));
+
+      if (d > best) {
+         best = d;
+         bk = k;
+      }
+   }
+   if (!bk)
+      return false;
+   t.v[0] = v[0];
+   t.v[1] = v[bk];
+   t.v[2] = v[bk + 1];
+   for (i = 0; i < 3; i++) {
+      t.x[i] = t.v[i]->x - 0.5f;
+      t.y[i] = t.v[i]->y - 0.5f;
+      z[i] = st->wscale != 0.0f ? t.v[i]->rhw * st->wscale + t.v[i]->z : t.v[i]->z;
+   }
+   t.adj[0][0] = t.y[1] - t.y[2];
+   t.adj[0][1] = t.y[2] - t.y[0];
+   t.adj[1][0] = t.x[2] - t.x[1];
+   t.adj[1][1] = t.x[0] - t.x[2];
+   t.adj[2][0] = t.x[1] * t.y[2] - t.x[2] * t.y[1];
+   t.adj[2][1] = t.x[2] * t.y[0] - t.x[0] * t.y[2];
+   det = t.adj[2][0] + t.adj[2][1] + t.x[0] * t.y[1] - t.x[1] * t.y[0];
+   if (!(fabsf(det) > 1.0e-6f))
+      return false;
+   t.inv_det = 1.0f / det;
+   memset(&stats, 0, sizeof(stats));
+   depth_plane(&t, z, st->depth_bias, &out[0], &out[1], &out[2], &stats);
+   return true;
+}
+
 static void
 fog_factors(const struct pcx_setup *t, float k[3])
 {
@@ -757,7 +807,13 @@ emit_object_planes(struct pcx_scene *s, const struct pcx_state *st,
    }
    tag = tag_of(s, tpos);
 
-   depth_plane(t, z, st->depth_bias, &a, &bb, &c, &s->stats);
+   if (s->zp_valid) {
+      a = s->zp_a;
+      bb = s->zp_b;
+      c = s->zp_c + s->layer_off;
+   } else {
+      depth_plane(t, z, st->depth_bias, &a, &bb, &c, &s->stats);
+   }
    wplane(s, isp_at(s, pos), a, bb, c, PCX_ISP_FORW_VISIB_FP, tag);
    p = pos + wpp;
    for (i = 0; i < nedges; i++, p += wpp)
@@ -1991,9 +2047,9 @@ vert_box(const struct pcx_vert *const *v, unsigned n, float b[4])
 }
 
 static bool
-tri_dreg(struct pcx_scene *s, const struct pcx_state *st,
-         const struct pcx_vert *v0, const struct pcx_vert *v1,
-         const struct pcx_vert *v2)
+tri_regions(struct pcx_scene *s, const struct pcx_state *st,
+            const struct pcx_vert *v0, const struct pcx_vert *v1,
+            const struct pcx_vert *v2)
 {
    const struct pcx_vert *v[3] = { v0, v1, v2 };
    struct pcx_state rst;
@@ -2019,8 +2075,8 @@ tri_dreg(struct pcx_scene *s, const struct pcx_state *st,
 }
 
 static bool
-poly_dreg(struct pcx_scene *s, const struct pcx_state *st,
-          const struct pcx_vert **v, unsigned n, const struct pcx_vert *pv)
+poly_regions(struct pcx_scene *s, const struct pcx_state *st,
+             const struct pcx_vert **v, unsigned n, const struct pcx_vert *pv)
 {
    struct pcx_state rst;
    struct dreg_iter it;
@@ -2042,6 +2098,45 @@ poly_dreg(struct pcx_scene *s, const struct pcx_state *st,
       }
    }
    return true;
+}
+
+/* a primitive without an enclosing polygon's depth plane: its own for all its pieces */
+static bool
+tri_dreg(struct pcx_scene *s, const struct pcx_state *st,
+         const struct pcx_vert *v0, const struct pcx_vert *v1,
+         const struct pcx_vert *v2)
+{
+   const struct pcx_vert *v[3] = { v0, v1, v2 };
+   float p[3];
+   bool ok;
+
+   if (s->zp_valid || !poly_zplane(s, st, v, 3, p))
+      return tri_regions(s, st, v0, v1, v2);
+   s->zp_a = p[0];
+   s->zp_b = p[1];
+   s->zp_c = p[2];
+   s->zp_valid = true;
+   ok = tri_regions(s, st, v0, v1, v2);
+   s->zp_valid = false;
+   return ok;
+}
+
+static bool
+poly_dreg(struct pcx_scene *s, const struct pcx_state *st,
+          const struct pcx_vert **v, unsigned n, const struct pcx_vert *pv)
+{
+   float p[3];
+   bool ok;
+
+   if (s->zp_valid || !poly_zplane(s, st, v, n, p))
+      return poly_regions(s, st, v, n, pv);
+   s->zp_a = p[0];
+   s->zp_b = p[1];
+   s->zp_c = p[2];
+   s->zp_valid = true;
+   ok = poly_regions(s, st, v, n, pv);
+   s->zp_valid = false;
+   return ok;
 }
 
 static bool
@@ -2386,6 +2481,48 @@ pcx_scene_layer(struct pcx_scene *s, float d, bool clip)
    return layer_apply(s, d, clip);
 }
 
+static void
+zplane_apply(struct pcx_scene *s, bool valid, float a, float b, float c)
+{
+   s->zp_valid = valid;
+   s->zp_a = a;
+   s->zp_b = b;
+   s->zp_c = c;
+}
+
+static void
+zplane_record(struct pcx_scene *s, bool valid, float a, float b, float c)
+{
+   struct pcx_rec_op *op;
+
+   if (s->rec && (op = rec_op(s, PCX_REC_ZPLANE))) {
+      op->light = valid;
+      op->za = a;
+      op->zb = b;
+      op->z = c;
+   }
+   zplane_apply(s, valid, a, b, c);
+}
+
+void
+pcx_scene_zplane(struct pcx_scene *s, const struct pcx_state *st,
+                 const struct pcx_vert *const *v, unsigned n)
+{
+   float p[3];
+
+   if (poly_zplane(s, st, v, n, p))
+      zplane_record(s, true, p[0], p[1], p[2]);
+   else
+      zplane_record(s, false, 0.0f, 0.0f, 0.0f);
+}
+
+void
+pcx_scene_zplane_clear(struct pcx_scene *s)
+{
+   if (s->zp_valid)
+      zplane_record(s, false, 0.0f, 0.0f, 0.0f);
+}
+
 void
 pcx_scene_record(struct pcx_scene *s, bool on)
 {
@@ -2410,6 +2547,7 @@ pcx_scene_replay(struct pcx_scene *s, const struct pcx_buffers *buf,
    s->band_ty0 = ty0;
    s->band_ty1 = ty1;
    reset_geometry(s);
+   s->zp_valid = false;
    for (i = 0; i < s->nrec_ops; i++) {
       const struct pcx_rec_op *op = &s->rec_ops[i];
       const struct pcx_vert *v = s->rec_verts + op->first;
@@ -2438,6 +2576,9 @@ pcx_scene_replay(struct pcx_scene *s, const struct pcx_buffers *buf,
       case PCX_REC_VOLUME:
          ok = volume_dreg(s, s->rec_faces + op->first, op->n, op->x0, op->y0, op->x1, op->y1,
                           op->set);
+         break;
+      case PCX_REC_ZPLANE:
+         zplane_apply(s, op->light, op->za, op->zb, op->z);
          break;
       case PCX_REC_LAYER:
          if (op->light)

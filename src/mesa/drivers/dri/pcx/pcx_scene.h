@@ -222,6 +222,7 @@ enum pcx_rec_type {
    PCX_REC_VSET,
    PCX_REC_VOLUME,
    PCX_REC_LAYER,
+   PCX_REC_ZPLANE,
 };
 
 struct pcx_rec_op {
@@ -233,6 +234,7 @@ struct pcx_rec_op {
    uint32_t pv;			/* POLY: provoking vertex of first .. first + n */
    int32_t x0, y0, x1, y1;	/* RECT / VOLUME / LAYER */
    float z;			/* RECT; LAYER: the cleared depth */
+   float za, zb;		/* ZPLANE: a, b (c in z, valid in light) */
    uint32_t rgb;		/* RECT; LAYER: 1 clip at the cleared depth */
 };
 
@@ -317,6 +319,14 @@ struct pcx_scene {
     * on equality, no depth writes (set by the caller around the call)
     */
    bool next_anchored;
+   /*
+    * The depth plane of the polygon being drawn (before the layer offset):
+    * every piece of it (one object, fan or split triangles, sub-triangles)
+    * uses the same coefficients, so passes of one surface compare equal
+    * whatever representation their state chooses
+    */
+   bool zp_valid;
+   float zp_a, zp_b, zp_c;
    uint32_t *order, *order_tmp;
    uint32_t order_cap, order_tmp_cap;
 
@@ -392,6 +402,13 @@ void pcx_scene_set_bg_depth(struct pcx_scene *s, float d);
  * a new depth layer, recorded; false when the layers are used up
  */
 bool pcx_scene_layer(struct pcx_scene *s, float d, bool clip);
+/*
+ * The depth plane of polygon v[0..n) from its positions for the triangles
+ * drawn until pcx_scene_zplane_clear (recorded for band renders)
+ */
+void pcx_scene_zplane(struct pcx_scene *s, const struct pcx_state *st,
+                      const struct pcx_vert *const *v, unsigned n);
+void pcx_scene_zplane_clear(struct pcx_scene *s);
 /* The TSP blocks since the last render into local memory */
 void pcx_scene_flush_tsp(struct pcx_scene *s);
 /* The same for a scissored depth clear of x0, y0 .. x1, y1 (y down, exclusive) */
