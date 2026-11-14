@@ -309,6 +309,8 @@ struct pcx_scene {
    uint32_t pass_flags_cap;
    uint32_t (*omask)[32];	/* object masks of the tile */
    uint32_t omask_cap;
+   uint8_t *omask_ok;		/* omask[i] built for this tile */
+   uint32_t omask_ok_cap;
    /*
     * The next translucent objects are anchored: identical screen vertices
     * as an opaque depth writing object of the scene, depth func passing

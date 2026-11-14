@@ -232,6 +232,7 @@ pcx_scene_fini(struct pcx_scene *s)
    free(s->pass_mask);
    free(s->pass_flags);
    free(s->omask);
+   free(s->omask_ok);
    free(s->tedges);
    free(s->rec_ops);
    free(s->rec_verts);
@@ -1510,7 +1511,10 @@ pass_mask_build(struct pcx_scene *s, int p, unsigned n, int tx0, int ty0)
          continue;
       o = &s->tobjs[s->sorted[s->order[j]].tobj];
       obj_box(o, tx0, ty0, bx);
-      obj_mask(s, o, bx, tx0, ty0, s->omask[j]);
+      if (!s->omask_ok[j]) {
+         obj_mask(s, o, bx, tx0, ty0, s->omask[j]);
+         s->omask_ok[j] = 1;
+      }
       for (y = bx[1] - ty0; y <= bx[3] - ty0; y++)
          s->pass_mask[p][y] |= s->omask[j][y];
    }
@@ -1574,8 +1578,10 @@ assign_passes(struct pcx_scene *s, uint32_t first, uint32_t count,
     * members on first use
     */
    if (!grow((void **) &s->omask, &s->omask_cap, n, sizeof(*s->omask)) ||
+       !grow((void **) &s->omask_ok, &s->omask_ok_cap, n, sizeof(*s->omask_ok)) ||
        !grow((void **) &s->pass_flags, &s->pass_flags_cap, n, sizeof(*s->pass_flags)))
       return 0;
+   memset(s->omask_ok, 0, n);
    for (i = 0; i < n; i++) {
       const struct pcx_tobj *o = &s->tobjs[s->sorted[s->order[i]].tobj];
       bool have = false;
@@ -1590,6 +1596,7 @@ assign_passes(struct pcx_scene *s, uint32_t first, uint32_t count,
             continue;
          if (!have) {
             obj_mask(s, o, bx, tx0, ty0, s->omask[i]);
+            s->omask_ok[i] = 1;
             have = true;
          }
          if (!(s->pass_flags[p] & PASS_MASK_OK))
@@ -1620,8 +1627,10 @@ assign_passes(struct pcx_scene *s, uint32_t first, uint32_t count,
       }
       s->pass_of[i] = p;
       if (s->pass_flags[p] & PASS_MASK_OK) {
-         if (!have)
+         if (!have) {
             obj_mask(s, o, bx, tx0, ty0, s->omask[i]);
+            s->omask_ok[i] = 1;
+         }
          for (y = bx[1] - ty0; y <= bx[3] - ty0; y++)
             s->pass_mask[p][y] |= s->omask[i][y];
       }
