@@ -195,6 +195,8 @@ struct pcx_perf {
    unsigned bands, band_drops;
    unsigned layers;		/* depth layers instead of renders */
    unsigned keep_tiles;		/* target tiles copied as backgrounds */
+   unsigned soft_resolves;	/* deferred swrast depth / stencil clears performed */
+   uint64_t soft_pixels;
 };
 
 struct pcx_context;

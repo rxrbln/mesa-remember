@@ -122,6 +122,7 @@ soft_fill(struct gl_context *ctx, struct gl_framebuffer *fb, struct gl_renderbuf
    h = MIN2(h, (int) rb->Height - y0);
    if (w <= 0 || h <= 0)
       return;
+   PCX_CONTEXT(ctx)->perf.soft_pixels += (uint64_t) w * h;
    _swrast_map_soft_renderbuffer(ctx, rb, x0, y0, w, h,
                                  GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT,
                                  &map, &stride, fb->FlipY);
@@ -131,10 +132,22 @@ soft_fill(struct gl_context *ctx, struct gl_framebuffer *fb, struct gl_renderbuf
       row = map + (ptrdiff_t) y * stride;
       if (bpp == 1) {
          memset(row, px[0], w);
-         continue;
+      } else if (bpp == 2) {
+         uint16_t v, *d = (uint16_t *) row;
+
+         memcpy(&v, px, 2);
+         for (x = 0; x < w; x++)
+            d[x] = v;
+      } else if (bpp == 4) {
+         uint32_t v, *d = (uint32_t *) row;
+
+         memcpy(&v, px, 4);
+         for (x = 0; x < w; x++)
+            d[x] = v;
+      } else {
+         for (x = 0; x < w; x++)
+            memcpy(row + x * bpp, px, bpp);
       }
-      for (x = 0; x < w; x++)
-         memcpy(row + x * bpp, px, bpp);
    }
    _swrast_unmap_soft_renderbuffer(ctx, rb);
 }
@@ -151,6 +164,7 @@ pcx_soft_resolve(struct gl_context *ctx, struct gl_framebuffer *fb)
    if (!fb || !_mesa_is_winsys_fbo(fb) ||
        !(pfb->depth_pending || pfb->stencil_pending || pfb->nrects))
       return;
+   PCX_CONTEXT(ctx)->perf.soft_resolves++;
    zrb = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
    srb = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
    if (pfb->depth_pending && zrb) {

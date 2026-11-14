@@ -453,6 +453,9 @@ pcxPerfPrint(struct pcx_context *pmesa)
    if (n)
       fprintf(stderr, "pcx:   overflows deferred to bands:%s; %u band renders, %u dropping\n",
               buf, pf->bands, pf->band_drops);
+   if (pf->soft_resolves)
+      fprintf(stderr, "pcx:   %u deferred swrast depth / stencil clears resolved, %.0f pixels / "
+              "frame\n", pf->soft_resolves, pf->soft_pixels / f);
    if (pf->layers || pf->keep_tiles)
       fprintf(stderr, "pcx:   %u depth layers instead of renders, %u target tiles copied as "
               "backgrounds\n", pf->layers, pf->keep_tiles);
@@ -852,9 +855,22 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
       const bool smasked = (mask & BUFFER_BIT_STENCIL) &&
                            (ctx->Stencil.WriteMask[0] & smask) != smask;
 
-      /* a masked stencil clear by swrast; a whole clear over scissored ones in order */
-      if (smasked || (full && pfb->nrects) || pfb->nrects >= PCX_SOFT_RECTS_MAX)
+      /* a masked stencil clear by swrast */
+      if (smasked || pfb->nrects >= PCX_SOFT_RECTS_MAX)
          pcx_soft_resolve(ctx, fb);
+      if (full && pfb->nrects) {
+         /* a whole clear makes the scissored ones of its buffers dead */
+         const uint8_t dead = ((mask & BUFFER_BIT_DEPTH) ? 1 : 0) |
+                              ((mask & BUFFER_BIT_STENCIL) ? 2 : 0);
+         uint32_t i, k = 0;
+
+         for (i = 0; i < pfb->nrects; i++) {
+            pfb->rects[k] = pfb->rects[i];
+            pfb->rects[k].bits &= ~dead;
+            k += pfb->rects[k].bits != 0;
+         }
+         pfb->nrects = k;
+      }
       if (full && (mask & BUFFER_BIT_DEPTH)) {
          pfb->depth_pending = true;
          pfb->depth_value = ctx->Depth.Clear;
