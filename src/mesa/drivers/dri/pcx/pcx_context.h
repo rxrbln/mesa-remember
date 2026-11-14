@@ -176,6 +176,7 @@ struct pcx_perf {
    unsigned pass_hist[PCX_PASS_HIST];
    unsigned pass_max;
    unsigned tex_builds, tex_inplace, tex_renames, tex_reuse, tex_evicts, tex_enospc;
+   unsigned tex_fail;		/* draws untextured: no local memory for the variant */
    uint64_t tex_bytes;		/* texels written to local memory */
    unsigned bitmaps, bitmap_rects, bitmap_sw;
    unsigned bg_fresh;		/* scenes opened on an undefined back buffer */

@@ -301,6 +301,13 @@ alloc_local(struct pcx_context *pmesa, uint64_t size, uint32_t flags)
       pcxEvictTextures(pmesa, 0);
       bo = pcx_bo_create(&screen->bom, size, PCX_GEM_DOMAIN_LOCAL, flags, 0);
    }
+   if (!bo) {
+      /* what the renders in flight still hold, once they are done */
+      pcxTexFreeListDrain(screen);
+      pcxEvictTextures(pmesa, 0);
+      bo = pcx_bo_create(&screen->bom, size, PCX_GEM_DOMAIN_LOCAL,
+                         flags | PCX_GEM_LOCAL_WAIT_FREE, 0);
+   }
    return bo;
 }
 
@@ -404,8 +411,12 @@ build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
    bank = bank_bytes(&l);
    if (!v->bo)
       v->bo = alloc_local(pmesa, bank, l.mipmap ? PCX_GEM_LOCAL_MIRROR : 0);
-   if (!v->bo)
+   if (!v->bo) {
+      if (PCX_DEBUG & DEBUG_STATS)
+         fprintf(stderr, "pcx: no local memory for a %ux%u%s texture (%llu bytes per bank)\n",
+                 n, n, l.mipmap ? " MIP" : "", (unsigned long long) bank);
       return false;
+   }
    map = pcx_bo_map(v->bo);
    words = malloc((size_t) n * n * sizeof(*words));
    if (!map || !words) {
@@ -427,6 +438,8 @@ build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
       cur = level_copy(ctx, tobj, k, MAX2(p->gw >> k, 1), MAX2(p->gh >> k, 1),
                        cw, ch, prev, pw, ph);
       if (!cur) {
+         if (PCX_DEBUG & DEBUG_STATS)
+            fprintf(stderr, "pcx: texture level %u of %ux%u unavailable\n", k, n, n);
          ok = false;
          break;
       }
@@ -754,14 +767,17 @@ pcxUpdateTextureState(struct gl_context *ctx, enum pcx_texmod mod, uint8_t ref,
    if (v && (v->dirty_all || v->dirty_levels) && !update_variant(pmesa, tobj, &p, v)) {
       /* drawn untextured; the variant is gone */
       *v = t->var[--t->nvar];
+      pmesa->perf.tex_fail++;
       return false;
    }
    if (!v) {
       struct pcx_tex_variant nv;
 
       memset(&nv, 0, sizeof(nv));
-      if (!build_variant(pmesa, tobj, &p, &nv))
+      if (!build_variant(pmesa, tobj, &p, &nv)) {
+         pmesa->perf.tex_fail++;
          return false;
+      }
       nv.key = key;
       nv.border = p.border;
       if (t->nvar == t->var_cap) {
