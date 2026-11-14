@@ -252,10 +252,10 @@ support_objects(struct pcx_scene *s)
    uint32_t pos = 0, i;
 
    s->bg_clear = (1u << PCX_OBJ_PCOUNT_SHIFT) | pos;
-   wflat(s, pos, 0.0f, PCX_ISP_FORW_VISIB_FP, clear);
+   wflat(s, pos, s->bg_depth, PCX_ISP_FORW_VISIB_FP, clear);
    pos += wpp;
    s->bg_keep = (1u << PCX_OBJ_PCOUNT_SHIFT) | pos;
-   wflat(s, pos, 0.0f, PCX_ISP_FORW_VISIB_FP, trans);
+   wflat(s, pos, s->bg_depth, PCX_ISP_FORW_VISIB_FP, trans);
    pos += wpp;
    s->flush_ptr = (1u << PCX_OBJ_PCOUNT_SHIFT) | pos;
    wflat(s, pos, -1.0f, PCX_ISP_FORW_VISIB_FP, flush);
@@ -294,6 +294,9 @@ support_objects(struct pcx_scene *s)
 static void
 reset_geometry(struct pcx_scene *s)
 {
+   s->layer_off = s->layer_dc = 0.0f;
+   s->layer_clip = false;
+   s->layers = 0;
    s->nbins = 0;
    s->ntobjs = 0;
    s->ntedges = 0;
@@ -303,8 +306,24 @@ reset_geometry(struct pcx_scene *s)
    s->nvsets = 0;
    s->region_est = s->xtiles * s->ytiles * PCX_REGION_TILE_WORDS + 4;
    memset(s->tile_planes, 0, s->xtiles * s->ytiles * sizeof(uint32_t));
-   memset(s->tile_depth, 0, s->xtiles * s->ytiles * sizeof(float));
+   for (unsigned i = 0; i < s->xtiles * s->ytiles; i++)
+      s->tile_depth[i] = s->bg_depth;
    support_objects(s);
+}
+
+void
+pcx_scene_set_bg_depth(struct pcx_scene *s, float d)
+{
+   const unsigned wpp = s->caps->words_per_plane;
+   unsigned i;
+
+   if (d == s->bg_depth)
+      return;
+   s->bg_depth = d;
+   wflat(s, 0, d, PCX_ISP_FORW_VISIB_FP, tag_of(s, TSP_CLEAR));
+   wflat(s, wpp, d, PCX_ISP_FORW_VISIB_FP, tag_of(s, TSP_TRANS));
+   for (i = 0; i < s->xtiles * s->ytiles; i++)
+      s->tile_depth[i] = fmaxf(s->tile_depth[i], d);
 }
 
 void
@@ -330,6 +349,7 @@ pcx_scene_begin(struct pcx_scene *s, const struct pcx_buffers *buf,
    s->ytiles = (h + PCX_TILE - 1) >> PCX_TILE_SHIFT;
    s->clear = false;
    s->fog = false;
+   s->bg_depth = 0.0f;
    s->band_ty0 = 0;
    s->band_ty1 = s->ytiles;
    pcx_scene_reset(s);
@@ -548,11 +568,12 @@ painter_depth(const struct pcx_scene *s, const struct pcx_box *b)
 }
 
 static inline float
-depth_of(const struct pcx_state *st, const struct pcx_vert *v, float painter)
+depth_of(const struct pcx_scene *s, const struct pcx_state *st, const struct pcx_vert *v,
+         float painter)
 {
    if (st->depth == PCX_DEPTH_PAINTER)
       return painter;
-   return st->wscale != 0.0f ? v->rhw * st->wscale + v->z : v->z;
+   return (st->wscale != 0.0f ? v->rhw * st->wscale + v->z : v->z) + s->layer_off;
 }
 
 /* Nearest depth of the depth plane a x + b y + c per tile of the box */
@@ -642,7 +663,8 @@ emit_object(struct pcx_scene *s, const struct pcx_state *st,
             unsigned nsc, uint8_t sc_mask)
 {
    const unsigned wpp = s->caps->words_per_plane;
-   const unsigned base = 1 + nedges + nsc;
+   const bool clip = s->layer_clip && st->depth == PCX_DEPTH_TEST;
+   const unsigned base = 1 + nedges + clip + nsc;
    const bool hl = st->hl_pass, fg = st->fog_pass;
    const unsigned planes = base + hl + fg;
    const unsigned tdw = (pcx_tsp_dwords(st) + 1) & ~1u;
@@ -671,6 +693,18 @@ emit_object(struct pcx_scene *s, const struct pcx_state *st,
    for (i = 0; i < nedges; i++, p += wpp)
       wplane(s, isp_at(s, p), edges[i][0], edges[i][1], edges[i][2],
              PCX_ISP_FORW_PERP, 0);
+   if (clip) {
+      /*
+       * nearer than the layer's cleared depth: D - (off + dc) >= 0 scaled to
+       * pixel units (small perpendicular plane values are lost in the model)
+       */
+      const float c1 = c - (s->layer_off + s->layer_dc);
+      const float k = fabsf(a) + fabsf(bb) > 0.0f ? 1.0f / (fabsf(a) + fabsf(bb)) :
+                      1.0f / fmaxf(fabsf(c1), 1e-30f);
+
+      wplane(s, isp_at(s, p), a * k, bb * k, c1 * k, PCX_ISP_FORW_PERP, 0);
+      p += wpp;
+   }
    p = scissor_planes(s, st, p, sc_mask);
 
    pcx_tsp_pack(st, t, s->buf.tsp + tpos);
@@ -829,9 +863,9 @@ tri_core(struct pcx_scene *s, const struct pcx_state *st,
    e[1][0] = t.adj[0][0]; e[1][1] = t.adj[1][0]; e[1][2] = t.adj[2][0];
    e[2][0] = t.adj[0][1]; e[2][1] = t.adj[1][1]; e[2][2] = t.adj[2][1];
    pz = st->depth == PCX_DEPTH_PAINTER ? painter_depth(s, &b) : 0.0f;
-   z[0] = depth_of(st, v0, pz);
-   z[1] = depth_of(st, v1, pz);
-   z[2] = depth_of(st, v2, pz);
+   z[0] = depth_of(s, st, v0, pz);
+   z[1] = depth_of(s, st, v1, pz);
+   z[2] = depth_of(s, st, v2, pz);
 
    s->stats.tris++;
    return emit_object(s, st, &t, z, (const float (*)[3]) e, 3, &b, nsc, sc);
@@ -1029,9 +1063,9 @@ poly_emit(struct pcx_scene *s, const struct pcx_state *st,
       t.spec = pv->spec;
       const float pz = st->depth == PCX_DEPTH_PAINTER ? painter_depth(s, &b) : 0.0f;
 
-      z[0] = depth_of(st, v0, pz);
-      z[1] = depth_of(st, v1, pz);
-      z[2] = depth_of(st, v2, pz);
+      z[0] = depth_of(s, st, v0, pz);
+      z[1] = depth_of(s, st, v1, pz);
+      z[2] = depth_of(s, st, v2, pz);
    }
 
    s->stats.polys++;
@@ -1079,7 +1113,7 @@ rect_emit(struct pcx_scene *s, int x0, int y0, int x1, int y1, float z,
    }
    tag = tag_of(s, tpos);
    tsp_flat(s, tpos, PCX_TSP_DISABLE_FOG, rgb);
-   wflat(s, pos, z, PCX_ISP_FORW_VISIB_FP, tag);
+   wflat(s, pos, z + s->layer_off, PCX_ISP_FORW_VISIB_FP, tag);
    scissor_planes(s, &st, pos + wpp, 0xf);
    return bin_object(s, &st, &b, NULL,
                      (5u << PCX_OBJ_PCOUNT_SHIFT) | pos, 5, 0, 0, 0);
@@ -1150,7 +1184,7 @@ volume_emit(struct pcx_scene *s, const struct pcx_vface *f, unsigned n,
          op = nf == 1 && !np ? PCX_ISP_TEST_SHAD_FORW_FP : PCX_ISP_FORW_VISIB_FP;
       else
          op = k == nf && !np ? PCX_ISP_TEST_SHAD_FORW : PCX_ISP_FORW_VISIB;
-      wplane(s, isp_at(s, p), f[i].a, f[i].b, f[i].c, op, 0);
+      wplane(s, isp_at(s, p), f[i].a, f[i].b, f[i].c + s->layer_off, op, 0);
       p += wpp;
    }
    for (i = 0, k = 0; i < n; i++) {
@@ -1169,7 +1203,7 @@ volume_emit(struct pcx_scene *s, const struct pcx_vface *f, unsigned n,
       if (f[i].kind != PCX_VF_REV)
          continue;
       k++;
-      wplane(s, isp_at(s, p), f[i].a, f[i].b, f[i].c,
+      wplane(s, isp_at(s, p), f[i].a, f[i].b, f[i].c + s->layer_off,
              k < nr ? PCX_ISP_REV_VISIB :
              light ? PCX_ISP_TEST_LIGHT_REV : PCX_ISP_TEST_SHADOW_REV, 0);
       p += wpp;
@@ -1841,6 +1875,34 @@ pcx_volume(struct pcx_scene *s, const struct pcx_vface *f, unsigned n,
    return rec_end(s, &m, volume_emit(s, f, n, x0, y0, x1, y1, set));
 }
 
+static bool
+layer_apply(struct pcx_scene *s, float d, bool clip)
+{
+   if (s->layer_off + 2.0f * PCX_LAYER_STEP > PCX_LAYER_MAX)
+      return false;
+   s->layer_off += PCX_LAYER_STEP;
+   s->layer_dc = d;
+   s->layer_clip = clip;
+   s->layers++;
+   return true;
+}
+
+bool
+pcx_scene_layer(struct pcx_scene *s, float d, bool clip)
+{
+   struct pcx_rec_op *op;
+
+   if (s->layer_off + 2.0f * PCX_LAYER_STEP > PCX_LAYER_MAX)
+      return false;
+   if (s->rec) {
+      if (!(op = rec_op(s, PCX_REC_LAYER)))
+         return false;
+      op->z = d;
+      op->rgb = clip;
+   }
+   return layer_apply(s, d, clip);
+}
+
 void
 pcx_scene_record(struct pcx_scene *s, bool on)
 {
@@ -1852,6 +1914,19 @@ pcx_scene_rec_reset(struct pcx_scene *s)
 {
    s->nrec_ops = s->nrec_verts = s->nrec_states = s->nrec_faces = 0;
    s->deferred = false;
+}
+
+bool
+pcx_scene_continue(struct pcx_scene *s, const struct pcx_buffers *buf)
+{
+   const bool ok = pcx_scene_replay(s, buf, 0, s->ytiles, false);
+
+   s->band_ty0 = 0;
+   s->band_ty1 = s->ytiles;
+   if (!ok)
+      s->deferred = true;
+   s->has_geometry = s->nrec_ops != 0;
+   return ok;
 }
 
 bool
@@ -1892,6 +1967,9 @@ pcx_scene_replay(struct pcx_scene *s, const struct pcx_buffers *buf,
       case PCX_REC_VOLUME:
          ok = volume_emit(s, s->rec_faces + op->first, op->n, op->x0, op->y0, op->x1, op->y1,
                           op->set);
+         break;
+      case PCX_REC_LAYER:
+         layer_apply(s, op->z, op->rgb);
          break;
       }
       if (!ok && !drop)

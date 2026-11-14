@@ -176,6 +176,8 @@ struct pcx_perf {
    unsigned folds, fold_misses;	/* lit pass objects folded / not matched */
    unsigned deferred[PCX_R_COUNT];	/* frames deferred to bands, by the overflow */
    unsigned bands, band_drops;
+   unsigned layers;		/* depth layers instead of renders */
+   unsigned chained;		/* scenes repeating the frame so far */
 };
 
 struct pcx_context;
@@ -215,6 +217,10 @@ struct pcx_context {
    unsigned nscene_bos, scene_bos_cap;
    bool clear_pending;
    uint32_t clear_rgb;
+   bool chain;			/* the rendered frame's record continues in the next scene */
+   struct pcx_renderbuffer *chain_rb;
+   float clear_depth;		/* of the last depth clear */
+   bool depth_cleared;		/* in this frame */
    bool scene_fogged;		/* the open scene holds per pixel fogged geometry */
 
    /* Per pixel fog of the render */

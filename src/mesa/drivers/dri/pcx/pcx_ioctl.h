@@ -17,6 +17,20 @@ bool pcxSceneOpen(struct pcx_context *pmesa);
 void pcxRenderScene(struct pcx_context *pmesa, enum pcx_reason reason);
 /* A parameter memory ran full: true when the primitive can be retried */
 bool pcxSceneFull(struct pcx_context *pmesa);
+void pcxSceneLayer(struct pcx_context *pmesa, float d, bool clip);
+void pcxChainBreak(struct pcx_context *pmesa);
+
+/* The depth clear value as D of the current depth mapping (0: the far end) */
+static inline float
+pcx_clear_d(const struct pcx_context *pmesa)
+{
+   const float c = pmesa->clear_depth;
+
+   /* without a depth clear in the frame the depth buffer is unknown: the far end */
+   if (pmesa->st.wscale != 0.0f || !pmesa->depth_cleared)
+      return 0.0f;
+   return pmesa->polarity == 2 ? PCX_DEPTH_SCALE * c : PCX_DEPTH_SCALE * (1.0f - c);
+}
 void pcxSceneRefBo(struct pcx_context *pmesa, struct pcx_bo *bo);
 int pcxWaitBo(struct pcx_context *pmesa, struct pcx_bo *bo, uint32_t flags);
 

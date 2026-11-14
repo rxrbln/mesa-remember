@@ -32,6 +32,7 @@
 #include "pcx_context.h"
 #include "pcx_ioctl.h"
 #include "pcx_state.h"
+#include "pcx_tris.h"
 
 /* A TSP bo of bytes below the TSP limit; the old one stays when that fails */
 static bool
@@ -159,6 +160,17 @@ pcxSceneOpen(struct pcx_context *pmesa)
    if (set->tsp_bytes != pmesa->tsp_want && tsp_resize(pmesa, set, pmesa->tsp_want))
       pmesa->perf.tsp_resizes++;
    set_buffers(pmesa, set, &buf);
+   if (pmesa->chain && pmesa->chain_rb == rb && pmesa->scene.width == rb->base.Base.Width &&
+       pmesa->scene.height == rb->base.Base.Height) {
+      /* the frame so far again, then on */
+      pcx_scene_continue(&pmesa->scene, &buf);
+      pmesa->chain = false;
+      pmesa->scene_open = true;
+      pmesa->scene_gen++;
+      pmesa->perf.chained++;
+      return true;
+   }
+   pcxChainBreak(pmesa);
    if (!pcx_scene_begin(&pmesa->scene, &buf, rb->base.Base.Width,
                         rb->base.Base.Height))
       return false;
@@ -169,7 +181,7 @@ pcxSceneOpen(struct pcx_context *pmesa)
    }
    rb->undefined = false;
    pcx_scene_set_clear(&pmesa->scene, pmesa->clear_pending, pmesa->clear_rgb);
-   pcx_scene_record(&pmesa->scene, pmesa->screen->q.overflow_bands);
+   pcx_scene_record(&pmesa->scene, true);
    if (pmesa->fog_on)
       pcx_scene_set_fog(&pmesa->scene, pmesa->fog_amount, pmesa->fog_rgb);
    pmesa->scene_open = true;
@@ -186,7 +198,7 @@ target_format(const struct pcx_context *pmesa, const struct pcx_renderbuffer *rb
    uint32_t f = rb->cpp == 4 ? PCX_FMT_8888 :
                 rb->base.Base.Format == MESA_FORMAT_B5G5R5X1_UNORM ? PCX_FMT_555 : PCX_FMT_565;
 
-   if (rb->cpp == 2 && pmesa->glCtx.Color.DitherFlag)
+   if (rb->cpp == 2 && pmesa->glCtx.Color.DitherFlag && pmesa->screen->q.dither)
       f |= PCX_PACK_DITHER;
    /* the Mac build's byte order values (INFERRED / SOURCE) */
    if (UTIL_ARCH_BIG_ENDIAN)
@@ -332,6 +344,9 @@ pcxPerfPrint(struct pcx_context *pmesa)
    if (n)
       fprintf(stderr, "pcx:   overflows deferred to bands:%s; %u band renders, %u dropping\n",
               buf, pf->bands, pf->band_drops);
+   if (pf->layers || pf->chained)
+      fprintf(stderr, "pcx:   %u depth layers instead of renders, %u scenes repeat the frame "
+              "so far\n", pf->layers, pf->chained);
    if (pf->folds || pf->fold_misses)
       fprintf(stderr, "pcx:   lit passes: %u objects folded, %u not\n", pf->folds,
               pf->fold_misses);
@@ -430,7 +445,6 @@ render_bands(struct pcx_context *pmesa)
       }
    }
    free(stack);
-   pcx_scene_rec_reset(s);
 }
 
 void
@@ -441,6 +455,10 @@ pcxRenderScene(struct pcx_context *pmesa, enum pcx_reason reason)
    unsigned i;
 
    if (!pmesa->scene_open) {
+      /* the frame ends: a rendered record does not continue */
+      if (reason == PCX_R_SWAP || reason == PCX_R_DESTROY || reason == PCX_R_DRAWBUF ||
+          reason == PCX_R_MAKECURRENT)
+         pcxChainBreak(pmesa);
       if (!pmesa->clear_pending || !pcxSceneOpen(pmesa))
          return;
    }
@@ -465,9 +483,56 @@ pcxRenderScene(struct pcx_context *pmesa, enum pcx_reason reason)
    pmesa->clear_pending = false;
    pmesa->vset_shadow = pmesa->vset_light = 0;
    pmesa->cur = (pmesa->cur + 1) % pmesa->nsets;
+   /*
+    * The background object cannot keep the target (its pixels get the
+    * previous tile's buffer, board 2026-11-14): a render inside a frame
+    * keeps the frame's record, the next render repeats it
+    */
+   pmesa->chain = pmesa->scene.rec && pmesa->draw_rb &&
+                  (reason == PCX_R_FINISH || reason == PCX_R_FRONT ||
+                   reason == PCX_R_READBACK || reason == PCX_R_FALLBACK ||
+                   reason == PCX_R_CLEAR || reason == PCX_R_FOG);
+   if (pmesa->chain) {
+      pmesa->chain_rb = pmesa->draw_rb;
+      return;
+   }
+   pcx_scene_rec_reset(&pmesa->scene);
    for (i = 0; i < pmesa->nscene_bos; i++)
       pcx_bo_reference(&pmesa->scene_bos[i], NULL);
    pmesa->nscene_bos = 0;
+}
+
+/* The target changed under the recorded frame (CPU writes): the record ends */
+void
+pcxChainBreak(struct pcx_context *pmesa)
+{
+   unsigned i;
+
+   if (!pmesa->chain || pmesa->scene_open)
+      return;
+   pmesa->chain = false;
+   pcx_scene_rec_reset(&pmesa->scene);
+   for (i = 0; i < pmesa->nscene_bos; i++)
+      pcx_bo_reference(&pmesa->scene_bos[i], NULL);
+   pmesa->nscene_bos = 0;
+}
+
+/*
+ * A new depth layer of the scene (depth clear, scissored clear, depth
+ * mapping change); the scene renders when the layers are used up
+ */
+void
+pcxSceneLayer(struct pcx_context *pmesa, float d, bool clip)
+{
+   if (!pmesa->scene_open)
+      return;
+   if (!pcx_scene_layer(&pmesa->scene, d, clip)) {
+      pcxRenderScene(pmesa, PCX_R_CLEAR);
+      return;
+   }
+   pmesa->perf.layers++;
+   /* per pixel fog looks up the layer's depth: later layers fog by a pass */
+   pmesa->NewGLState |= _NEW_FOG;
 }
 
 bool
@@ -482,7 +547,8 @@ pcxSceneFull(struct pcx_context *pmesa)
    if (pmesa->screen->q.overflow_drop)
       return false;
    /* the frame goes on recorded only and renders by tile bands */
-   if (pmesa->scene.rec && pmesa->scene.full != PCX_FULL_HOST) {
+   if (pmesa->screen->q.overflow_bands && pmesa->scene.rec &&
+       pmesa->scene.full != PCX_FULL_HOST) {
       if (!pmesa->scene.deferred)
          pmesa->perf.deferred[reason[pmesa->scene.full]]++;
       pcx_scene_defer(&pmesa->scene);
@@ -566,6 +632,8 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
          if (!cmask) {
             /* nothing to write */
          } else if (full) {
+            /* nothing drawn so far survives */
+            pcxChainBreak(pmesa);
             if (pmesa->scene_open)
                pcx_scene_reset(&pmesa->scene);
             pmesa->clear_pending = true;
@@ -573,8 +641,11 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
             if (pmesa->scene_open)
                pcx_scene_set_clear(&pmesa->scene, true, rgb);
          } else {
+            /* above the geometry so far: a new depth layer (the target is not kept) */
+            if (pmesa->chain && !pmesa->scene_open)
+               pcxSceneOpen(pmesa);
             if (pmesa->scene_open && !pcx_scene_empty(&pmesa->scene))
-               pcxRenderScene(pmesa, PCX_R_CLEAR);
+               pcxSceneLayer(pmesa, 0.0f, false);
             if (pcx_scene_ready(pmesa) &&
                 !pcx_rect(&pmesa->scene, cx, cy, cx + cw, cy + ch, PCX_DEPTH_FLOOR, rgb) &&
                 pcxSceneFull(pmesa))
@@ -592,10 +663,16 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
       pmesa->vlit = false;
    }
 
-   /* depth alone: later geometry must not be hidden by the earlier */
-   if ((mask & BUFFER_BIT_DEPTH) && pmesa->scene_open &&
-       !pcx_scene_empty(&pmesa->scene))
-      pcxRenderScene(pmesa, PCX_R_CLEAR);
+   if (mask & BUFFER_BIT_DEPTH) {
+      /* a rendered frame record continues: the clear applies to its scene */
+      if (pmesa->chain && !pmesa->scene_open)
+         pcxSceneOpen(pmesa);
+      pmesa->clear_depth = CLAMP(ctx->Depth.Clear, 0.0f, 1.0f);
+      pmesa->depth_cleared = true;
+      /* after depth tested geometry: a depth layer above it, clipped at the clear depth */
+      if (pmesa->scene_open && pmesa->scene_polarity)
+         pcxSceneLayer(pmesa, pcx_clear_d(pmesa), pcx_clear_d(pmesa) != 0.0f);
+   }
    if ((mask & BUFFER_BIT_DEPTH) && !pmesa->soft_depth_used)
       mask &= ~BUFFER_BIT_DEPTH;
    if (mask & BUFFER_BIT_DEPTH)

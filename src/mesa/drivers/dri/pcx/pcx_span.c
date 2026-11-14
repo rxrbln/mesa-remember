@@ -121,8 +121,11 @@ pcxMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
       return;
 
    pcxWaitRenderbuffer(pmesa, prb, mode);
-   if (mode & GL_MAP_WRITE_BIT)
+   if (mode & GL_MAP_WRITE_BIT) {
       prb->undefined = false;
+      if (prb == pmesa->chain_rb)
+         pcxChainBreak(pmesa);
+   }
    map = pcx_bo_map(prb->bo);
    if (!map)
       return;

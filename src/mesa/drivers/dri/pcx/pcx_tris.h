@@ -16,6 +16,7 @@ struct dd_function_table;
 struct pcx_context;
 void pcxInitBitmapFuncs(struct dd_function_table *functions);
 void pcxBitmapCacheFini(struct pcx_context *pmesa);
+void pcx_scene_depth_start(struct pcx_context *pmesa);
 
 #define FALLBACK(pmesa, bit, mode) pcxFallback(&(pmesa)->glCtx, bit, mode)
 

@@ -217,6 +217,7 @@ enum pcx_rec_type {
    PCX_REC_RECT,
    PCX_REC_VSET,
    PCX_REC_VOLUME,
+   PCX_REC_LAYER,
 };
 
 struct pcx_rec_op {
@@ -227,9 +228,13 @@ struct pcx_rec_op {
    uint32_t first, n;		/* vertices or faces */
    uint32_t pv;			/* POLY: provoking vertex of first .. first + n */
    int32_t x0, y0, x1, y1;	/* RECT / VOLUME */
-   float z;
-   uint32_t rgb;
+   float z;			/* RECT; LAYER: the cleared depth */
+   uint32_t rgb;		/* RECT; LAYER: 1 clip at the cleared depth */
 };
+
+/* Depth layers: each depth clear after depth tested geometry starts one */
+#define PCX_LAYER_STEP	0.0125f		/* above the 0.01 depth range and its bias */
+#define PCX_LAYER_MAX	0.4f		/* below the volume caps (PCX_DEPTH_NEAR) */
 
 struct pcx_scene {
    const struct pcx_caps *caps;
@@ -245,6 +250,7 @@ struct pcx_scene {
    uint32_t clear_tag, trans_tag;
    bool clear;			/* background paints clear_color */
    uint32_t clear_color;
+   float bg_depth;		/* depth of the background objects (glClearDepth) */
    bool has_geometry;
    uint8_t full;		/* enum pcx_full of the last failed primitive */
 
@@ -295,6 +301,15 @@ struct pcx_scene {
    float (*edges)[3];
    uint32_t edges_cap;
 
+   /*
+    * Depth layer: depth tested geometry after a depth clear lies above all
+    * earlier geometry (layer_off added to its depth) and, when the clear
+    * value is not the far end, is clipped to be nearer than it
+    */
+   float layer_off, layer_dc;
+   bool layer_clip;
+   unsigned layers;
+
    /* tile rows of the render [band_ty0, band_ty1) */
    unsigned band_ty0, band_ty1;
 
@@ -329,6 +344,13 @@ bool pcx_scene_begin(struct pcx_scene *s, const struct pcx_buffers *buf,
 void pcx_scene_reset(struct pcx_scene *s);
 void pcx_scene_set_clear(struct pcx_scene *s, bool clear, uint32_t rgb);
 void pcx_scene_set_fog(struct pcx_scene *s, uint32_t fogamount, uint32_t rgb);
+/* The background at depth D: the depth clear value */
+void pcx_scene_set_bg_depth(struct pcx_scene *s, float d);
+/*
+ * A depth clear to D (clip: not the far end) after depth tested geometry:
+ * a new depth layer, recorded; false when the layers are used up
+ */
+bool pcx_scene_layer(struct pcx_scene *s, float d, bool clip);
 
 static inline bool
 pcx_scene_empty(const struct pcx_scene *s)
@@ -403,6 +425,11 @@ pcx_scene_defer(struct pcx_scene *s)
  */
 bool pcx_scene_replay(struct pcx_scene *s, const struct pcx_buffers *buf,
                       unsigned ty0, unsigned ty1, bool drop);
+/*
+ * The recorded frame again in a new render into buf (clear, fog and
+ * background depth kept): false when it does not fit (render by bands)
+ */
+bool pcx_scene_continue(struct pcx_scene *s, const struct pcx_buffers *buf);
 /* The deferred frame rendered: recording starts over */
 void pcx_scene_rec_reset(struct pcx_scene *s);
 

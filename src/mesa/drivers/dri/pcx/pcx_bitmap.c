@@ -296,8 +296,8 @@ pcxBitmap(struct gl_context *ctx, GLint px, GLint py, GLsizei width,
    st.smooth = PCX_SMOOTH_FLAT;
    st.us = st.vs = 1.0f;
    st.tex_size = 32.0f;
-   if (st.depth == PCX_DEPTH_TEST)
-      pmesa->scene_polarity = pmesa->polarity;
+   if (st.depth == PCX_DEPTH_TEST && pmesa->scene_polarity != pmesa->polarity)
+      pcx_scene_depth_start(pmesa);
    d = ctx->Current.RasterPos[2];
    d = pmesa->polarity == 2 ? PCX_DEPTH_SCALE * d : PCX_DEPTH_SCALE * (1.0f - d);
    for (i = 0; i < 4; i++)

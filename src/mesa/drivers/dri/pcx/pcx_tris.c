@@ -101,6 +101,23 @@ vset_ready(struct pcx_context *pmesa)
    return *set || !pmesa->vlight;
 }
 
+/*
+ * A depth tested draw with another depth mapping than the scene's: the
+ * first one sets the mapping and the background depth (the depth clear
+ * value), a later change starts a depth layer (the depths do not compare)
+ */
+void
+pcx_scene_depth_start(struct pcx_context *pmesa)
+{
+   const int old = pmesa->scene_polarity;
+
+   pmesa->scene_polarity = pmesa->polarity;
+   if (old)
+      pcxSceneLayer(pmesa, 0.0f, false);
+   else if (!pmesa->scene.layers)
+      pcx_scene_set_bg_depth(&pmesa->scene, pcx_clear_d(pmesa));
+}
+
 /* The open scene, its texture reference, depth mapping and filter */
 static inline bool
 pcx_ready(struct pcx_context *pmesa)
@@ -121,8 +138,8 @@ pcx_ready(struct pcx_context *pmesa)
       if (pmesa->scene_filter < 0)
          pmesa->scene_filter = pmesa->tex_filter;
    }
-   if (pmesa->st.depth == PCX_DEPTH_TEST)
-      pmesa->scene_polarity = pmesa->polarity;
+   if (pmesa->st.depth == PCX_DEPTH_TEST && pmesa->scene_polarity != pmesa->polarity)
+      pcx_scene_depth_start(pmesa);
    pmesa->scene_fogged |= pmesa->fog_on;
    return true;
 }
@@ -432,6 +449,18 @@ pcx_quad(struct pcx_context *pmesa, pcxVertex *v0, pcxVertex *v1,
    pcx_emit_tri(pmesa, v1, v2, v3);
 }
 
+/* Line and point quads: face culling applies to polygons only */
+static inline void
+pcx_emit_quad_nocull(struct pcx_context *pmesa, const struct pcx_vert **p,
+                     const struct pcx_vert *pv)
+{
+   const uint8_t cull = pmesa->st.cull;
+
+   pmesa->st.cull = 0;
+   pcx_emit_poly(pmesa, p, 4, pv);
+   pmesa->st.cull = cull;
+}
+
 /* Non-antialiased wide lines: offsets across the minor axis, flat colour of v1 */
 static void
 pcx_line(struct pcx_context *pmesa, pcxVertex *v0, pcxVertex *v1)
@@ -457,7 +486,7 @@ pcx_line(struct pcx_context *pmesa, pcxVertex *v0, pcxVertex *v1)
    q[2].y += dy;
    q[3].x += dx;
    q[3].y += dy;
-   pcx_emit_poly(pmesa, p, 4, &v1->v);
+   pcx_emit_quad_nocull(pmesa, p, &v1->v);
 }
 
 static void
@@ -473,7 +502,7 @@ pcx_point(struct pcx_context *pmesa, pcxVertex *v0)
       q[i].x += (i == 1 || i == 2) ? h : -h;
       q[i].y += (i >= 2) ? h : -h;
    }
-   pcx_emit_poly(pmesa, p, 4, &v0->v);
+   pcx_emit_quad_nocull(pmesa, p, &v0->v);
 }
 
 /***********************************************************************

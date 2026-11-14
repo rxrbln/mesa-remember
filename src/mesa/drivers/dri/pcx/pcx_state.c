@@ -165,20 +165,20 @@ gl_fog_amount(const struct gl_context *ctx, float z)
  * leaves the transition fewer than 12 entries, the vendor's 2^-x table
  * with the octave that puts its half point on GL's (CAPS 2.6)
  */
-static void
-pcx_update_fog(struct gl_context *ctx)
+/* The fog table / octave and colour of the GL fog state; false: unchanged */
+static bool
+fog_compute(struct gl_context *ctx, uint32_t *table, uint32_t *rgb32, uint32_t *amount,
+            bool *custom)
 {
    struct pcx_context *pmesa = PCX_CONTEXT(ctx);
    const double dmax = PCX_DEPTH_SCALE * 2147483648.0;
    const unsigned shift = (unsigned) ceil(log2(dmax / PCX_FOG_ENTRIES));
-   uint32_t table[PCX_FOG_ENTRIES], rgb32, amount;
    unsigned i, mid = 0;
    GLubyte rgb[3];
-   bool custom;
 
    for (i = 0; i < 3; i++)
       UNCLAMPED_FLOAT_TO_UBYTE(rgb[i], ctx->Fog.Color[i]);
-   rgb32 = ((uint32_t) rgb[0] << 16) | ((uint32_t) rgb[1] << 8) | rgb[2];
+   *rgb32 = ((uint32_t) rgb[0] << 16) | ((uint32_t) rgb[1] << 8) | rgb[2];
 
    for (i = 0; i < PCX_FOG_ENTRIES; i++) {
       const float d = (float) (((double) i + 0.5) * (1u << shift) / 2147483648.0);
@@ -187,9 +187,9 @@ pcx_update_fog(struct gl_context *ctx)
       table[i] = (uint32_t) lrintf(CLAMP(a, 0.0f, 1.0f) * 255.0f);
       mid += a > 0.03f && a < 0.97f;
    }
-   custom = mid >= 12 && pmesa->screen->q.fog_table;
-   if (custom) {
-      amount = shift;
+   *custom = mid >= 12 && pmesa->screen->q.fog_table;
+   if (*custom) {
+      *amount = shift;
    } else {
       float lo = 0.0f, hi = PCX_DEPTH_SCALE;
 
@@ -201,19 +201,35 @@ pcx_update_fog(struct gl_context *ctx)
          else
             hi = m;
       }
-      amount = (uint32_t) CLAMP(lrint(log2(MAX2(lo * 2147483648.0 / 128.0, 1.0))), 0, 31);
+      *amount = (uint32_t) CLAMP(lrint(log2(MAX2(lo * 2147483648.0 / 128.0, 1.0))), 0, 31);
    }
-   /* one fog per render: fogged geometry so far keeps its fog */
-   if (pmesa->scene_open && pmesa->scene_fogged &&
-       (rgb32 != pmesa->fog_rgb || amount != pmesa->fog_amount || custom != pmesa->fog_custom ||
-        (custom && memcmp(table, pmesa->fog_table, sizeof(table)))))
-      pcxRenderScene(pmesa, PCX_R_FOG);
+   return *rgb32 != pmesa->fog_rgb || *amount != pmesa->fog_amount ||
+          *custom != pmesa->fog_custom ||
+          (*custom && memcmp(table, pmesa->fog_table, PCX_FOG_ENTRIES * sizeof(*table)));
+}
+
+/*
+ * Per pixel fog has one table per render: a different fog while the scene
+ * holds fogged geometry goes to the per vertex fog pass (false)
+ */
+static bool
+pcx_update_fog(struct gl_context *ctx)
+{
+   struct pcx_context *pmesa = PCX_CONTEXT(ctx);
+   uint32_t table[PCX_FOG_ENTRIES], rgb32, amount;
+   bool custom;
+
+   if (!fog_compute(ctx, table, &rgb32, &amount, &custom))
+      return true;
+   if (pmesa->scene_open && pmesa->scene_fogged)
+      return false;
    pmesa->fog_rgb = rgb32;
    pmesa->fog_amount = amount;
    pmesa->fog_custom = custom;
    memcpy(pmesa->fog_table, table, sizeof(table));
    if (pmesa->scene_open)
       pcx_scene_set_fog(&pmesa->scene, pmesa->fog_amount, pmesa->fog_rgb);
+   return true;
 }
 
 /* Colour buffer the PCX renders into, swrast for the rest */
@@ -367,9 +383,7 @@ pcxUpdateHWState(struct gl_context *ctx)
       pcxCalcViewport(ctx);
    }
    /* one depth mapping per render */
-   if (st->depth == PCX_DEPTH_TEST && pmesa->scene_open &&
-       pmesa->scene_polarity && pmesa->scene_polarity != polarity)
-      pcxRenderScene(pmesa, PCX_R_POLARITY);
+   /* a depth mapping change starts a depth layer at the next depth tested draw */
 
    /* blending: native source over, the PCX2_003 factors, approximations */
    trans = bl != BL_OPAQUE && bl != BL_INVISIBLE;
@@ -429,11 +443,14 @@ pcxUpdateHWState(struct gl_context *ctx)
 
    /* fog: the scene's table or a per vertex fog pass */
    fog_vertex = ctx->Fog.Enabled && q->fog != 2 &&
-                (q->fog == 1 || ctx->Fog.FogCoordinateSource == GL_FOG_COORDINATE);
+                (q->fog == 1 || ctx->Fog.FogCoordinateSource == GL_FOG_COORDINATE ||
+                 (pmesa->scene_open && pmesa->scene.layers));
    pmesa->fog_on = ctx->Fog.Enabled && q->fog == 0 && !fog_vertex;
-   if (pmesa->fog_on)
-      pcx_update_fog(ctx);
-   else
+   if (pmesa->fog_on && !pcx_update_fog(ctx)) {
+      pmesa->fog_on = false;
+      fog_vertex = true;
+   }
+   if (!pmesa->fog_on)
       st->ctrl |= PCX_TSP_DISABLE_FOG;
    if (fog_vertex) {
       GLubyte rgb[3];

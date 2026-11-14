@@ -149,6 +149,7 @@ pcxCreateContext(gl_api api, const struct gl_config *glVisual,
    pmesa->perf.t_last = os_time_get_nano();
    /* swrast's depth buffer starts uncleared: the first depth clear clears it */
    pmesa->soft_depth_used = true;
+   pmesa->clear_depth = 1.0f;
 
    /* one texture per surface (CAPS 2.4) */
    ctx->Const.MaxTextureUnits = 1;
