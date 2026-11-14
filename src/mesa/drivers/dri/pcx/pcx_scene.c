@@ -386,6 +386,7 @@ pcx_scene_set_fog(struct pcx_scene *s, uint32_t fogamount, uint32_t rgb)
 /* Pixel box of the planes' integer sample points, clipped; false: empty */
 struct pcx_box {
    int x0, y0, x1, y1;		/* inclusive */
+   bool clipped;		/* smaller than the vertices' bounds */
 };
 
 static bool
@@ -420,6 +421,7 @@ clip_box(const struct pcx_scene *s, const struct pcx_state *st,
    b->y1 = y1 < cy1 ? y1 : cy1;
    if (b->x0 > b->x1 || b->y0 > b->y1)
       return false;
+   b->clipped = b->x0 != x0 || b->y0 != y0 || b->x1 != x1 || b->y1 != y1;
    *sc_mask = m;
    *sc_planes = __builtin_popcount(m);
    return true;
@@ -684,6 +686,9 @@ edges_needed(struct pcx_scene *s, const float (**edges)[3], unsigned *nedges,
    const float (*e)[3] = *edges;
    unsigned i, n = 0;
 
+   /* every edge passes through a vertex inside an unclipped box */
+   if (!b->clipped)
+      return true;
    for (i = 0; i < *nedges; i++) {
       const float a = e[i][0], bb = e[i][1], c = e[i][2];
       const float lo = c + a * (a > 0.0f ? x0 : x1) + bb * (bb > 0.0f ? y0 : y1);
