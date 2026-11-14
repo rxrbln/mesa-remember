@@ -245,6 +245,10 @@ pcxEvictTextures(struct pcx_context *pmesa, uint64_t bytes)
    list_for_each_entry(struct pcx_tex_obj, t, &screen->textures, link) {
       unsigned i, j = 0;
 
+      /* the caller holds pointers into its variant array */
+      if (t == pmesa->tex_busy)
+         continue;
+
       for (i = 0; i < t->nvar; i++) {
          struct pcx_tex_variant *v = &t->var[i];
 
@@ -270,45 +274,6 @@ void
 pcxFreeTextures(struct pcx_context *pmesa)
 {
    pcxEvictTextures(pmesa, 0);
-}
-
-/* Local memory for a variant: least recently used variants go first */
-static struct pcx_bo *
-alloc_local(struct pcx_context *pmesa, uint64_t size, uint32_t flags)
-{
-   struct pcx_screen *screen = pmesa->screen;
-   struct pcx_bo *bo;
-
-   bo = reuse_local(pmesa, size, flags);
-   if (bo)
-      return bo;
-   for (;;) {
-      bo = pcx_bo_create(&screen->bom, size, PCX_GEM_DOMAIN_LOCAL, flags, 0);
-      if (bo)
-         break;
-      /* the free list first, then the least recently used textures */
-      if (screen->nfree) {
-         pcxTexFreeListDrain(screen);
-         continue;
-      }
-      if (!pcxEvictTextures(pmesa, (flags & PCX_GEM_LOCAL_MIRROR) ? 2 * size : size))
-         break;
-   }
-   if (!bo && pmesa->scene_open && !pcx_scene_empty(&pmesa->scene)) {
-      /* the open scene's textures: render it, then they can go */
-      pcxRenderScene(pmesa, PCX_R_TEXMEM);
-      pmesa->perf.tex_enospc++;
-      pcxEvictTextures(pmesa, 0);
-      bo = pcx_bo_create(&screen->bom, size, PCX_GEM_DOMAIN_LOCAL, flags, 0);
-   }
-   if (!bo) {
-      /* what the renders in flight still hold, once they are done */
-      pcxTexFreeListDrain(screen);
-      pcxEvictTextures(pmesa, 0);
-      bo = pcx_bo_create(&screen->bom, size, PCX_GEM_DOMAIN_LOCAL,
-                         flags | PCX_GEM_LOCAL_WAIT_FREE, 0);
-   }
-   return bo;
 }
 
 /*
@@ -392,25 +357,123 @@ bank_bytes(const struct pcx_texlayout *l)
    return ALIGN((uint64_t) l->span * 2, page);
 }
 
+/* Local memory without a render: the free list, then (evict) the least recently used variants */
+static struct pcx_bo *
+alloc_try(struct pcx_context *pmesa, uint64_t size, uint32_t flags, bool evict)
+{
+   struct pcx_screen *screen = pmesa->screen;
+   struct pcx_bo *bo;
+
+   bo = reuse_local(pmesa, size, flags);
+   if (bo)
+      return bo;
+   for (;;) {
+      bo = pcx_bo_create(&screen->bom, size, PCX_GEM_DOMAIN_LOCAL, flags, 0);
+      if (bo)
+         break;
+      if (screen->nfree) {
+         pcxTexFreeListDrain(screen);
+         continue;
+      }
+      if (!evict || !pcxEvictTextures(pmesa, (flags & PCX_GEM_LOCAL_MIRROR) ? 2 * size : size))
+         break;
+   }
+   return bo;
+}
+
+/* Bank bytes and bo flags of a variant built drop levels below its full size */
+static uint64_t
+variant_bank(const struct pcx_vparams *p, unsigned drop, uint32_t *flags)
+{
+   struct pcx_texlayout l;
+
+   pcx_tex_layout(&l, p->log2 - drop, p->mipmap, p->fmt);
+   *flags = l.mipmap ? PCX_GEM_LOCAL_MIRROR : 0;
+   return bank_bytes(&l);
+}
+
+/*
+ * Local memory for a variant: after eviction and what the renders in
+ * flight hold, smaller variants (pcx_texmem_reduce, top levels dropped
+ * down to the minimum size), a render of the open scene only as the last
+ * resort (it loses the depth of the geometry so far)
+ */
+static struct pcx_bo *
+alloc_variant(struct pcx_context *pmesa, const struct pcx_vparams *p, unsigned *drop)
+{
+   struct pcx_screen *screen = pmesa->screen;
+   const unsigned maxd = screen->q.texmem_reduce && p->log2 > PCX_MIN_TEX_LOG2 ?
+                         p->log2 - PCX_MIN_TEX_LOG2 : 0;
+   uint32_t flags;
+   const uint64_t size = variant_bank(p, 0, &flags);
+   struct pcx_bo *bo;
+   unsigned d;
+
+   *drop = 0;
+   bo = alloc_try(pmesa, size, flags, true);
+   if (bo)
+      return bo;
+   /* what the renders in flight still hold, once they are done */
+   pcxTexFreeListDrain(screen);
+   bo = pcx_bo_create(&screen->bom, size, PCX_GEM_DOMAIN_LOCAL,
+                      flags | PCX_GEM_LOCAL_WAIT_FREE, 0);
+   if (bo)
+      return bo;
+   for (d = 1; d <= maxd; d++) {
+      uint32_t f;
+      const uint64_t sz = variant_bank(p, d, &f);
+
+      bo = alloc_try(pmesa, sz, f, false);
+      if (bo) {
+         if (PCX_DEBUG & DEBUG_STATS)
+            fprintf(stderr, "pcx: %ux%u texture reduced by %u levels (no local memory)\n",
+                    1u << p->log2, 1u << p->log2, d);
+         *drop = d;
+         return bo;
+      }
+   }
+   if (pmesa->scene_open && !pcx_scene_empty(&pmesa->scene)) {
+      /* the open scene's textures: render it, then they can go */
+      pcxRenderScene(pmesa, PCX_R_TEXMEM);
+      pmesa->perf.tex_enospc++;
+      pcxEvictTextures(pmesa, 0);
+      bo = alloc_try(pmesa, size, flags, true);
+      if (!bo) {
+         pcxTexFreeListDrain(screen);
+         bo = pcx_bo_create(&screen->bom, size, PCX_GEM_DOMAIN_LOCAL,
+                            flags | PCX_GEM_LOCAL_WAIT_FREE, 0);
+      }
+   }
+   return bo;
+}
+
+/*
+ * Builds the variant v->drop levels below the full size into v->bo, or
+ * into new local memory (which may set the drop)
+ */
 static bool
 build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
               const struct pcx_vparams *p, struct pcx_tex_variant *v)
 {
    struct gl_context *ctx = &pmesa->glCtx;
-   const unsigned n = 1u << p->log2;
    struct pcx_texlayout l;
    uint8_t *prev = NULL;
-   unsigned pw = 0, ph = 0;
+   unsigned pw = 0, ph = 0, d, log2, n;
    uint16_t *words;
    uint8_t *map;
    uint64_t bank;
    unsigned k, levels;
    bool ok = true;
 
-   pcx_tex_layout(&l, p->log2, p->mipmap, p->fmt);
+   if (!v->bo) {
+      v->bo = alloc_variant(pmesa, p, &d);
+      v->drop = d;
+   }
+   d = v->drop;
+   log2 = p->log2 - d;
+   n = 1u << log2;
+   pcx_tex_layout(&l, log2, p->mipmap, p->fmt);
    bank = bank_bytes(&l);
-   if (!v->bo)
-      v->bo = alloc_local(pmesa, bank, l.mipmap ? PCX_GEM_LOCAL_MIRROR : 0);
    if (!v->bo) {
       if (PCX_DEBUG & DEBUG_STATS)
          fprintf(stderr, "pcx: no local memory for a %ux%u%s texture (%llu bytes per bank)\n",
@@ -425,18 +488,21 @@ build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
       return false;
    }
 
-   levels = l.mipmap ? p->log2 + 1 : 1;
+   levels = l.mipmap ? log2 + 1 : 1;
    for (k = 0; k < levels && ok; k++) {
-      const unsigned nk = n >> k, lk = p->log2 - k;
+      const unsigned nk = n >> k, lk = log2 - k;
       struct pcx_texplace pl;
       unsigned count, cw, ch;
       uint64_t off;
       uint8_t *cur;
 
-      cw = MAX2(p->w2 >> k, 1);
-      ch = MAX2(p->h2 >> k, 1);
-      cur = level_copy(ctx, tobj, k, MAX2(p->gw >> k, 1), MAX2(p->gh >> k, 1),
+      cw = MAX2(p->w2 >> (k + d), 1);
+      ch = MAX2(p->h2 >> (k + d), 1);
+      cur = level_copy(ctx, tobj, k + d, MAX2(p->gw >> (k + d), 1), MAX2(p->gh >> (k + d), 1),
                        cw, ch, prev, pw, ph);
+      /* a reduced variant without that GL level: the base image resampled */
+      if (!cur && k == 0 && d)
+         cur = level_copy(ctx, tobj, 0, p->gw, p->gh, cw, ch, NULL, 0, 0);
       if (!cur) {
          if (PCX_DEBUG & DEBUG_STATS)
             fprintf(stderr, "pcx: texture level %u of %ux%u unavailable\n", k, n, n);
@@ -479,9 +545,10 @@ build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
       return false;
    }
    pmesa->perf.tex_builds++;
+   pmesa->perf.tex_reduced += d != 0;
    v->texword = pcx_tex_control(&l, (uint32_t) (v->bo->offset >> 1));
    v->mipmap = l.mipmap;
-   v->log2 = p->log2;
+   v->log2 = log2;
    return true;
 }
 
@@ -573,12 +640,13 @@ update_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
    const bool idle = p_atomic_read(&v->bo->refcount) == 1 && !pcx_bo_busy(v->bo);
    struct pcx_tex_variant nv;
 
-   if (!idle || !update_in_place(pmesa, tobj, p, v)) {
+   if (!idle || v->drop || !update_in_place(pmesa, tobj, p, v)) {
       nv = *v;
-      if (!idle) {
+      if (!idle || v->drop) {
          release_local(pmesa, nv.bo);
          nv.bo = NULL;
-         pmesa->perf.tex_renames++;
+         nv.drop = 0;
+         pmesa->perf.tex_renames += !idle;
       }
       if (!build_variant(pmesa, tobj, p, &nv)) {
          v->bo = NULL;
@@ -742,6 +810,7 @@ pcxUpdateTextureState(struct gl_context *ctx, enum pcx_texmod mod, uint8_t ref,
 
    const uint32_t key = VKEY(p.fmt, p.mod, p.ref, p.place_s, p.place_t,
                              flip_s | flip_t << 1, p.mipmap, p.log2);
+   pmesa->tex_busy = t;
    if (t->dirty) {
       unsigned j = 0;
 
@@ -768,7 +837,24 @@ pcxUpdateTextureState(struct gl_context *ctx, enum pcx_texmod mod, uint8_t ref,
       /* drawn untextured; the variant is gone */
       *v = t->var[--t->nvar];
       pmesa->perf.tex_fail++;
+      pmesa->tex_busy = NULL;
       return false;
+   }
+   if (v && v->drop && v->try_gen != pmesa->scene_gen) {
+      /* the full variant once local memory has room, no eviction for it */
+      uint32_t flags;
+      const uint64_t size = variant_bank(&p, 0, &flags);
+      struct pcx_tex_variant nv = *v;
+
+      v->try_gen = pmesa->scene_gen;
+      nv.bo = alloc_try(pmesa, size, flags, false);
+      nv.drop = 0;
+      if (nv.bo && build_variant(pmesa, tobj, &p, &nv)) {
+         release_local(pmesa, v->bo);
+         nv.scene_gen = 0;
+         *v = nv;
+         pmesa->perf.tex_restored++;
+      }
    }
    if (!v) {
       struct pcx_tex_variant nv;
@@ -776,6 +862,7 @@ pcxUpdateTextureState(struct gl_context *ctx, enum pcx_texmod mod, uint8_t ref,
       memset(&nv, 0, sizeof(nv));
       if (!build_variant(pmesa, tobj, &p, &nv)) {
          pmesa->perf.tex_fail++;
+         pmesa->tex_busy = NULL;
          return false;
       }
       nv.key = key;
@@ -786,6 +873,7 @@ pcxUpdateTextureState(struct gl_context *ctx, enum pcx_texmod mod, uint8_t ref,
 
          if (!nvv) {
             pcx_bo_reference(&nv.bo, NULL);
+            pmesa->tex_busy = NULL;
             return false;
          }
          t->var = nvv;
@@ -796,8 +884,10 @@ pcxUpdateTextureState(struct gl_context *ctx, enum pcx_texmod mod, uint8_t ref,
    }
 
    {
-      const float n = (float) (1u << p.log2);
+      const float n = (float) (1u << v->log2);
 
+      w = MAX2(w >> v->drop, 1);
+      h = MAX2(h >> v->drop, 1);
       v->us = shrink_s ? (w - 1.0f) / n : w / n;
       v->uo = shrink_s ? 0.5f / n : 0.0f;
       v->vs = shrink_t ? (h - 1.0f) / n : h / n;
@@ -808,6 +898,7 @@ pcxUpdateTextureState(struct gl_context *ctx, enum pcx_texmod mod, uint8_t ref,
       st->tex_size = n;
    }
 
+   pmesa->tex_busy = NULL;
    simple_mtx_lock(&pmesa->screen->tex_lock);
    t->stamp = ++pmesa->screen->tex_stamp;
    list_del(&t->link);

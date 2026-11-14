@@ -63,7 +63,8 @@ pcx_bo_create(struct pcx_bo_manager *bom, uint64_t size, uint32_t domain,
    req.flags = flags;
    req.region_size = region_size;
    if (drmIoctl(bom->fd, DRM_IOCTL_PCX_GEM_CREATE, &req)) {
-      if (errno != ENOSPC)
+      /* full local memory is the callers' business (eviction, reduced variants) */
+      if (errno != ENOSPC && !(errno == ENOMEM && domain == PCX_GEM_DOMAIN_LOCAL))
          fprintf(stderr, "pcx: GEM_CREATE of %llu bytes (domain %u) failed: %s\n",
                  (unsigned long long) size, domain, strerror(errno));
       free(bo);

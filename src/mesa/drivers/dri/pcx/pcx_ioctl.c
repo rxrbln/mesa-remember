@@ -443,9 +443,10 @@ pcxPerfPrint(struct pcx_context *pmesa)
            pf->pass_hist[5], pf->pass_hist[6], pf->pass_hist[7], pf->pass_max);
    fprintf(stderr, "pcx:   TSP bo %u KB (%u resizes)\n", pmesa->tsp_want / 1024, pf->tsp_resizes);
    fprintf(stderr, "pcx:   textures: %u builds, %u in place, %u renames (%u reused), "
-           "%u evictions, %u texmem renders, %u untextured (no memory), %.1f KB / frame "
-           "written; bitmaps %u (%u rects, %u swrast)\n", pf->tex_builds, pf->tex_inplace,
-           pf->tex_renames, pf->tex_reuse, pf->tex_evicts, pf->tex_enospc, pf->tex_fail,
+           "%u evictions, %u reduced, %u restored, %u texmem renders, %u untextured (no memory), "
+           "%.1f KB / frame written; bitmaps %u (%u rects, %u swrast)\n", pf->tex_builds,
+           pf->tex_inplace, pf->tex_renames, pf->tex_reuse, pf->tex_evicts, pf->tex_reduced,
+           pf->tex_restored, pf->tex_enospc, pf->tex_fail,
            pf->tex_bytes / 1024.0 / f, pf->bitmaps, pf->bitmap_rects, pf->bitmap_sw);
    for (i = 0, n = 0; i < PCX_R_COUNT; i++)
       if (pf->deferred[i] && n < (int) sizeof(buf))

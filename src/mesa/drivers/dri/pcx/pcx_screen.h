@@ -60,6 +60,9 @@
 #define DRI_CONF_PCX_LOD_CENTROID(def) \
    DRI_CONF_OPT_B(pcx_lod_centroid, def, \
                   "MIP level coefficient from the texture derivatives at the object's centroid (false: at the screen origin, vendor)")
+#define DRI_CONF_PCX_TEXMEM_REDUCE(def) \
+   DRI_CONF_OPT_B(pcx_texmem_reduce, def, \
+                  "Local memory full of the scene's textures: a texture gets a variant with its top MIP levels dropped (blurred) instead of a render inside the frame (which loses the depth)")
 #define DRI_CONF_PCX_PRESERVE_BACK(def) \
    DRI_CONF_OPT_B(pcx_preserve_back, def, \
                   "Keep the back buffer over SwapBuffers (else the next frame starts on the last clear colour: no target read)")
@@ -88,6 +91,7 @@ struct pcx_quirks {
    bool preserve_back;
    bool dither;
    bool lod_centroid;
+   bool texmem_reduce;
    bool tex1555;		/* 1555 / 444 (PCX2_003) */
    bool blend_factors;		/* control word 25 / 27 (PCX2_003) */
    bool surface_bilinear;	/* control word 17 (PCX2_003) */

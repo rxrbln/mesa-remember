@@ -72,7 +72,9 @@ struct pcx_tex_variant {
    uint32_t key;		/* VKEY of pcx_tex.c */
    uint32_t border;		/* border colour of PCX_PLACE_BORDER */
    uint32_t texword;		/* control word with address */
-   unsigned log2;
+   unsigned log2;		/* built size */
+   uint8_t drop;		/* levels dropped for local memory (log2 below the full one) */
+   uint64_t try_gen;		/* scene of the last attempt to restore the full variant */
    float us, vs, uo, vo;
    uint8_t rebase_s, rebase_t;
    uint32_t flip;		/* PCX_TSP_FLIP_* */
@@ -185,6 +187,7 @@ struct pcx_perf {
    unsigned pass_max;
    unsigned tex_builds, tex_inplace, tex_renames, tex_reuse, tex_evicts, tex_enospc;
    unsigned tex_fail;		/* draws untextured: no local memory for the variant */
+   unsigned tex_reduced, tex_restored;	/* variants built with levels dropped / back to full */
    uint64_t tex_bytes;		/* texels written to local memory */
    unsigned bitmaps, bitmap_rects, bitmap_sw;
    unsigned bg_fresh;		/* scenes opened on an undefined back buffer */
@@ -262,6 +265,7 @@ struct pcx_context {
    struct pcx_state st;
    bool skip;			/* exactly invisible (GL_NEVER, no colour writes) */
    struct pcx_tex_obj *tex;
+   struct pcx_tex_obj *tex_busy;	/* variants being looked up / built: not evicted */
    struct pcx_tex_variant *texvar;
    int tex_filter;		/* PCX_FILTER_* the texture asks for */
    bool flat;
