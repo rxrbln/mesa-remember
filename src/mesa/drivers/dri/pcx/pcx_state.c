@@ -164,10 +164,21 @@ gl_fog_amount(const struct gl_context *ctx, float z)
 /*
  * Per pixel fog: the ISP looks up U depth >> FOGAMOUNT, 128 entries per
  * octave, halving per octave (HWREF 8.7).  With the whole depth range in
- * the first octave the table is the GL fog curve itself; where that
- * leaves the transition fewer than 12 entries, the vendor's 2^-x table
- * with the octave that puts its half point on GL's (CAPS 2.6)
+ * the first octave the table is the GL fog curve itself; else the
+ * vendor's 2^-x table with the octave that puts its half point on GL's
+ * (CAPS 2.6), whichever is closer to GL over the depth range
  */
+
+/* fog amount 0..255 of the vendor table (fogtable.h) at U depth D */
+static unsigned
+vendor_fog(uint32_t D, unsigned amount)
+{
+   const uint32_t i = D >> amount;
+   const unsigned j = i & (PCX_FOG_ENTRIES - 1), oct = i / PCX_FOG_ENTRIES;
+   const unsigned e = j ? (unsigned) (256.0 * exp2(-(double) j / PCX_FOG_ENTRIES)) : 255;
+
+   return oct > 9 ? 0 : e >> oct;
+}
 /* The fog table / octave and colour of the GL fog state; false: unchanged */
 static bool
 fog_compute(struct gl_context *ctx, uint32_t *table, uint32_t *rgb32, uint32_t *amount,
@@ -176,7 +187,9 @@ fog_compute(struct gl_context *ctx, uint32_t *table, uint32_t *rgb32, uint32_t *
    struct pcx_context *pmesa = PCX_CONTEXT(ctx);
    const double dmax = PCX_DEPTH_SCALE * 2147483648.0;
    const unsigned shift = (unsigned) ceil(log2(dmax / PCX_FOG_ENTRIES));
-   unsigned i, mid = 0;
+   const unsigned nsamples = 256;
+   double err_table = 0.0, err_vendor = 0.0;
+   unsigned i;
    GLubyte rgb[3];
 
    for (i = 0; i < 3; i++)
@@ -188,12 +201,8 @@ fog_compute(struct gl_context *ctx, uint32_t *table, uint32_t *rgb32, uint32_t *
       const float a = gl_fog_amount(ctx, fog_distance(ctx, pmesa, d));
 
       table[i] = (uint32_t) lrintf(CLAMP(a, 0.0f, 1.0f) * 255.0f);
-      mid += a > 0.03f && a < 0.97f;
    }
-   *custom = mid >= 12 && pmesa->screen->q.fog_table;
-   if (*custom) {
-      *amount = shift;
-   } else {
+   {
       float lo = 0.0f, hi = PCX_DEPTH_SCALE;
 
       for (i = 0; i < 40; i++) {
@@ -206,6 +215,17 @@ fog_compute(struct gl_context *ctx, uint32_t *table, uint32_t *rgb32, uint32_t *
       }
       *amount = (uint32_t) CLAMP(lrint(log2(MAX2(lo * 2147483648.0 / 128.0, 1.0))), 0, 31);
    }
+   /* mean error of both lookups against GL (the blend scales by f / 256) */
+   for (i = 0; i < nsamples; i++) {
+      const uint32_t D = (uint32_t) (((double) i + 0.5) * dmax / nsamples);
+      const float a = gl_fog_amount(ctx, fog_distance(ctx, pmesa, (float) (D / 2147483648.0)));
+
+      err_table += fabs(table[MIN2(D >> shift, PCX_FOG_ENTRIES - 1)] / 256.0 - a);
+      err_vendor += fabs(vendor_fog(D, *amount) / 256.0 - a);
+   }
+   *custom = err_table <= err_vendor && pmesa->screen->q.fog_table;
+   if (*custom)
+      *amount = shift;
    return *rgb32 != pmesa->fog_rgb || *amount != pmesa->fog_amount ||
           *custom != pmesa->fog_custom ||
           (*custom && memcmp(table, pmesa->fog_table, PCX_FOG_ENTRIES * sizeof(*table)));
