@@ -77,10 +77,13 @@ wplane(const struct pcx_scene *s, uint32_t *p, float a, float b, float c,
        uint32_t instr, uint32_t tag)
 {
    if (s->caps->ieee) {
+      const uint32_t ci = pcx_fui(c);
+
       p[0] = le(pcx_fui(a));
       p[1] = le(pcx_fui(b));
-      p[2] = (s->caps->float_fix && fabsf(c) <= PCX_MAGIC_FLOAT_FIX) ?
-             0 : le(pcx_fui(c));
+      /* |c| <= 2^-29 as integers: no x87 compare (NaN stays above) */
+      p[2] = (s->caps->float_fix && (ci & 0x7fffffffu) <= PCX_MAGIC_FLOAT_FIX_BITS) ?
+             0 : le(ci);
       p[3] = le(instr | (tag << 4));
       return;
    }

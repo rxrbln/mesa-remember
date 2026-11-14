@@ -78,6 +78,7 @@
 
 /* PCX2_002 float to 20 bit converter erratum (Source/pmsabre.h) */
 #define PCX_MAGIC_FLOAT_FIX	1.862645149231e-09f
+#define PCX_MAGIC_FLOAT_FIX_BITS	0x31000000u	/* 2^-29 */
 /* depth plane overflow guard of the 20 bit A / B (Source/disp.c) */
 #define PCX_PLANE_MAGIC		1024.0f
 /* hardware edge scale bound (Source/simulat3/hwsabren.c MAX_CENTRE) */
