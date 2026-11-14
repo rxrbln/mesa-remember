@@ -130,6 +130,14 @@ struct pcx_framebuffer {
    bool depth_pending, stencil_pending;
    float depth_value;
    uint8_t stencil_value;
+   /* scissored clears after them, in order (GL coordinates) */
+   struct pcx_softrect {
+      int x, y, w, h;
+      float z;
+      uint8_t s, bits;		/* 1 depth, 2 stencil */
+   } *rects;
+   uint32_t nrects, rects_cap;
+#define PCX_SOFT_RECTS_MAX	64
 };
 
 /* PARAM / TSP bo set, rotated per render (vendor buffers A / B) */

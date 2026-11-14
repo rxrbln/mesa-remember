@@ -505,6 +505,13 @@ fail:
    return NULL;
 }
 
+static void
+pcx_delete_framebuffer(struct gl_framebuffer *fb)
+{
+   free(((struct pcx_framebuffer *) fb)->rects);
+   _mesa_destroy_framebuffer(fb);
+}
+
 static GLboolean
 pcxCreateBuffer(__DRIscreen *driScrnPriv, __DRIdrawable *driDrawPriv,
                 const struct gl_config *mesaVis, GLboolean isPixmap)
@@ -518,6 +525,7 @@ pcxCreateBuffer(__DRIscreen *driScrnPriv, __DRIdrawable *driDrawPriv,
    if (!pfb)
       return GL_FALSE;
    _mesa_initialize_window_framebuffer(&pfb->base, mesaVis);
+   pfb->base.Delete = pcx_delete_framebuffer;
    if (mesaVis->redBits == 8)
       rgbFormat = MESA_FORMAT_B8G8R8X8_UNORM;
    else

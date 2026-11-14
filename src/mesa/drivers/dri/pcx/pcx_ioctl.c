@@ -849,18 +849,48 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
       struct pcx_framebuffer *pfb = (struct pcx_framebuffer *) fb;
       const unsigned smask = (1u << fb->Visual.stencilBits) - 1;
 
-      if (!full || ((mask & BUFFER_BIT_STENCIL) &&
-                    (ctx->Stencil.WriteMask[0] & smask) != smask))
+      const bool smasked = (mask & BUFFER_BIT_STENCIL) &&
+                           (ctx->Stencil.WriteMask[0] & smask) != smask;
+
+      /* a masked stencil clear by swrast; a whole clear over scissored ones in order */
+      if (smasked || (full && pfb->nrects) || pfb->nrects >= PCX_SOFT_RECTS_MAX)
          pcx_soft_resolve(ctx, fb);
       if (full && (mask & BUFFER_BIT_DEPTH)) {
          pfb->depth_pending = true;
          pfb->depth_value = ctx->Depth.Clear;
          mask &= ~BUFFER_BIT_DEPTH;
       }
-      if (full && (mask & BUFFER_BIT_STENCIL) && (ctx->Stencil.WriteMask[0] & smask) == smask) {
+      if (full && (mask & BUFFER_BIT_STENCIL) && !smasked) {
          pfb->stencil_pending = true;
          pfb->stencil_value = ctx->Stencil.Clear & smask;
          mask &= ~BUFFER_BIT_STENCIL;
+      }
+      if (!full && !smasked) {
+         const uint8_t bits = ((mask & BUFFER_BIT_DEPTH) ? 1 : 0) |
+                              ((mask & BUFFER_BIT_STENCIL) ? 2 : 0);
+         const struct pcx_softrect r = {
+            fb->_Xmin, fb->_Ymin, fb->_Xmax - fb->_Xmin, fb->_Ymax - fb->_Ymin,
+            CLAMP(ctx->Depth.Clear, 0.0f, 1.0f), ctx->Stencil.Clear & smask, bits
+         };
+         const struct pcx_softrect *l = pfb->nrects ? &pfb->rects[pfb->nrects - 1] : NULL;
+
+         /* the same rectangle cleared again replaces the last one */
+         if (l && l->x == r.x && l->y == r.y && l->w == r.w && l->h == r.h && l->bits == r.bits)
+            pfb->nrects--;
+         if (pfb->nrects == pfb->rects_cap) {
+            const uint32_t cap = pfb->rects_cap ? 2 * pfb->rects_cap : 4;
+            struct pcx_softrect *n = realloc(pfb->rects, cap * sizeof(*n));
+
+            if (!n) {
+               pcx_soft_resolve(ctx, fb);
+               _swrast_Clear(ctx, mask);
+               return;
+            }
+            pfb->rects = n;
+            pfb->rects_cap = cap;
+         }
+         pfb->rects[pfb->nrects++] = r;
+         mask &= ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
       }
    }
    if (mask)

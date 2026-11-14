@@ -100,54 +100,83 @@ pcx_create_renderbuffer(mesa_format format, __DRIdrawable *driDrawPriv)
 }
 
 /* one value over a whole swrast renderbuffer */
+/* one value over a region of a swrast renderbuffer (GL coordinates) */
 static void
-soft_fill(struct gl_context *ctx, struct gl_renderbuffer *rb, const uint8_t *px)
+soft_fill(struct gl_context *ctx, struct gl_framebuffer *fb, struct gl_renderbuffer *rb,
+          const uint8_t *px, int x0, int y0, int w, int h)
 {
    const unsigned bpp = _mesa_get_format_bytes(rb->Format);
    GLubyte *map, *row;
    GLint stride;
-   unsigned x, y;
+   int x, y;
 
-   _swrast_map_soft_renderbuffer(ctx, rb, 0, 0, rb->Width, rb->Height,
+   if (x0 < 0) {
+      w += x0;
+      x0 = 0;
+   }
+   if (y0 < 0) {
+      h += y0;
+      y0 = 0;
+   }
+   w = MIN2(w, (int) rb->Width - x0);
+   h = MIN2(h, (int) rb->Height - y0);
+   if (w <= 0 || h <= 0)
+      return;
+   _swrast_map_soft_renderbuffer(ctx, rb, x0, y0, w, h,
                                  GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT,
-                                 &map, &stride, true);
+                                 &map, &stride, fb->FlipY);
    if (!map)
       return;
-   for (y = 0; y < rb->Height; y++) {
+   for (y = 0; y < h; y++) {
       row = map + (ptrdiff_t) y * stride;
       if (bpp == 1) {
-         memset(row, px[0], rb->Width);
+         memset(row, px[0], w);
          continue;
       }
-      for (x = 0; x < rb->Width; x++)
+      for (x = 0; x < w; x++)
          memcpy(row + x * bpp, px, bpp);
    }
    _swrast_unmap_soft_renderbuffer(ctx, rb);
 }
 
-/* performs the deferred whole depth / stencil clears of a window framebuffer */
+/* performs the deferred depth / stencil clears of a window framebuffer */
 void
 pcx_soft_resolve(struct gl_context *ctx, struct gl_framebuffer *fb)
 {
    struct pcx_framebuffer *pfb = (struct pcx_framebuffer *) fb;
-   struct gl_renderbuffer *rb;
+   struct gl_renderbuffer *zrb, *srb;
    uint8_t px[8];
+   uint32_t i;
 
-   if (!fb || !_mesa_is_winsys_fbo(fb) || !(pfb->depth_pending || pfb->stencil_pending))
+   if (!fb || !_mesa_is_winsys_fbo(fb) ||
+       !(pfb->depth_pending || pfb->stencil_pending || pfb->nrects))
       return;
-   rb = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
-   if (pfb->depth_pending && rb && rb->Width && rb->Height) {
-      assert(_mesa_get_format_bytes(rb->Format) <= sizeof(px));
-      _mesa_pack_float_z_row(rb->Format, 1, &pfb->depth_value, px);
-      soft_fill(ctx, rb, px);
+   zrb = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
+   srb = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
+   if (pfb->depth_pending && zrb) {
+      assert(_mesa_get_format_bytes(zrb->Format) <= sizeof(px));
+      _mesa_pack_float_z_row(zrb->Format, 1, &pfb->depth_value, px);
+      soft_fill(ctx, fb, zrb, px, 0, 0, zrb->Width, zrb->Height);
    }
-   rb = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
-   if (pfb->stencil_pending && rb && rb->Width && rb->Height) {
-      assert(_mesa_get_format_bytes(rb->Format) <= sizeof(px));
-      _mesa_pack_ubyte_stencil_row(rb->Format, 1, &pfb->stencil_value, px);
-      soft_fill(ctx, rb, px);
+   if (pfb->stencil_pending && srb) {
+      assert(_mesa_get_format_bytes(srb->Format) <= sizeof(px));
+      _mesa_pack_ubyte_stencil_row(srb->Format, 1, &pfb->stencil_value, px);
+      soft_fill(ctx, fb, srb, px, 0, 0, srb->Width, srb->Height);
+   }
+   for (i = 0; i < pfb->nrects; i++) {
+      const struct pcx_softrect *r = &pfb->rects[i];
+
+      if ((r->bits & 1) && zrb) {
+         _mesa_pack_float_z_row(zrb->Format, 1, &r->z, px);
+         soft_fill(ctx, fb, zrb, px, r->x, r->y, r->w, r->h);
+      }
+      if ((r->bits & 2) && srb) {
+         _mesa_pack_ubyte_stencil_row(srb->Format, 1, &r->s, px);
+         soft_fill(ctx, fb, srb, px, r->x, r->y, r->w, r->h);
+      }
    }
    pfb->depth_pending = pfb->stencil_pending = false;
+   pfb->nrects = 0;
 }
 
 static void
