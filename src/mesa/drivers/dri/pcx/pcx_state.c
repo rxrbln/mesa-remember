@@ -438,8 +438,15 @@ pcxUpdateHWState(struct gl_context *ctx)
    if (ref >= 0 && mod == PCX_TEXMOD_NONE) {
       mod = trans ? PCX_TEXMOD_ATEST : PCX_TEXMOD_ATEST_OPAQUE;
       if (!trans) {
+         /*
+          * The shared nearest-wins pass gives the object's whole area its
+          * depth (failing texels too); without depth writes (2D overlays)
+          * the ordered passes are exact
+          */
+         const bool zwrite = st->depth == PCX_DEPTH_TEST && ctx->Depth.Mask;
+
          st->ctrl |= PCX_TSP_TRANS;
-         st->pass = q->alpha_test ? PCX_PASS_TRANS : PCX_PASS_OTRANS;
+         st->pass = q->alpha_test || !zwrite ? PCX_PASS_TRANS : PCX_PASS_OTRANS;
          st->alpha = PCX_ALPHA_CONST;
       }
    }
