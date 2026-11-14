@@ -916,6 +916,8 @@ static void NAME( struct gl_context *ctx,					\
 EMIT2(insert_3f_viewport_3, insert_4ub_4f_rgba_4, emit_viewport3_rgba4)
 EMIT2(insert_3f_viewport_3, insert_4ub_4f_bgra_4, emit_viewport3_bgra4)
 EMIT2(insert_3f_3, insert_4ub_4f_rgba_4, emit_xyz3_rgba4)
+EMIT2(insert_4f_viewport_4, insert_4ub_4f_rgba_4, emit_viewport4_rgba4)
+EMIT2(insert_4f_viewport_4, insert_4ub_4f_bgra_4, emit_viewport4_bgra4)
 
 EMIT3(insert_4f_viewport_4, insert_4ub_4f_rgba_4, insert_2f_2, emit_viewport4_rgba4_st2)
 EMIT3(insert_4f_viewport_4, insert_4ub_4f_bgra_4, insert_2f_2,  emit_viewport4_bgra4_st2)
@@ -948,6 +950,12 @@ void _tnl_generate_hardwired_emit( struct gl_context *ctx )
       else if (vtx->attr[0].emit == insert_3f_3 &&
 	       vtx->attr[1].emit == insert_4ub_4f_rgba_4) {
  	 func = emit_xyz3_rgba4; 
+      }
+      else if (vtx->attr[0].emit == insert_4f_viewport_4) {
+	 if (vtx->attr[1].emit == insert_4ub_4f_bgra_4)
+	    func = emit_viewport4_bgra4;
+	 else if (vtx->attr[1].emit == insert_4ub_4f_rgba_4)
+	    func = emit_viewport4_rgba4;
       }
       break;
    case 3:
