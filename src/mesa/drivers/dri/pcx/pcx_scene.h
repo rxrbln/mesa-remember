@@ -16,6 +16,7 @@
 #ifndef PCX_SCENE_H
 #define PCX_SCENE_H
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include "pcx_hw.h"
@@ -477,6 +478,40 @@ uint32_t pcx_avg_555_top(uint32_t c0, uint32_t c1, uint32_t c2);
 
 /* PCX1 20 bit plane float (Source/pto20b.h) */
 int32_t pcx_pack_20bit(float v);
+
+/*
+ * min / max / floor / ceil inline: on i586 the libm calls and the x87
+ * rounding mode switches of floorf / ceilf cost more than the setup math
+ * around them (perf, K6)
+ */
+static inline float
+pcx_minf(float a, float b)
+{
+   return a < b ? a : b;
+}
+
+static inline float
+pcx_maxf(float a, float b)
+{
+   return a > b ? a : b;
+}
+
+/* |x| below 2^30 */
+static inline int
+pcx_floori(float x)
+{
+   const int r = (int) lrintf(x);
+
+   return r - (r > x);
+}
+
+static inline int
+pcx_ceili(float x)
+{
+   const int r = (int) lrintf(x);
+
+   return r + (r < x);
+}
 
 static inline uint32_t
 pcx_fui(float f)

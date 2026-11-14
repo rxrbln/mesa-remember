@@ -243,8 +243,8 @@ pack_smooth(const struct pcx_setup *t, uint32_t c0, uint32_t c1, uint32_t c2,
       goto flat;
 
    /* intensity at the pixel the point names, the planes are sampled at -0.5 */
-   nx = (int) floorf(t->x[0] + 0.5f);
-   ny = (int) floorf(t->y[0] + 0.5f);
+   nx = pcx_floori(pcx_maxf(pcx_minf(t->x[0] + 0.5f, 65536.0f), -65536.0f));
+   ny = pcx_floori(pcx_maxf(pcx_minf(t->y[0] + 0.5f, 65536.0f), -65536.0f));
    base = inten[2] + t2 * (nx - t->x[0]) + t1 * (ny - t->y[0]);
    if (((nx | ny) & ~1023) || fabsf(base) > 1.0f)
       smooth_clip(&nx, &ny, &base, t1, t2);
@@ -370,13 +370,13 @@ pack_tex(const struct pcx_state *st, const struct pcx_setup *t,
    r *= 1.0f / PCX_CAMERA_SCALE;
 
    lt = SMALL_FLOAT_VALUE;
-   lt = fmaxf(lt, fabsf(a));
-   lt = fmaxf(lt, fabsf(b));
-   lt = fmaxf(lt, fabsf(c));
-   lt = fmaxf(lt, fabsf(d));
-   lt = fmaxf(lt, fabsf(e));
-   lt = fmaxf(lt, fabsf(f));
-   lb = fmaxf(fabsf(p), fmaxf(fabsf(q), fabsf(r)));
+   lt = pcx_maxf(lt, fabsf(a));
+   lt = pcx_maxf(lt, fabsf(b));
+   lt = pcx_maxf(lt, fabsf(c));
+   lt = pcx_maxf(lt, fabsf(d));
+   lt = pcx_maxf(lt, fabsf(e));
+   lt = pcx_maxf(lt, fabsf(f));
+   lb = pcx_maxf(fabsf(p), pcx_maxf(fabsf(q), fabsf(r)));
 
    lt = 1.0f / lt;
    te.f = lb * lt;
@@ -453,7 +453,7 @@ rebase_of(const struct pcx_state *st, const struct pcx_vert *const *v, bool tc,
       const float c = tc ? v[i]->t : v[i]->s;
       const float x = (!st->proj || v[i]->q == 1.0f ? c : c / v[i]->q) * scale + off;
 
-      m = fminf(m, x);
+      m = pcx_minf(m, x);
    }
    k = floorf(m);
    if (mode == 2)

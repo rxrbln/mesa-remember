@@ -179,10 +179,10 @@ pcx_volumes_build(struct pcx_scene *s, const float *tri, unsigned ntri,
             c[0] += p[0];
             c[1] += p[1];
             c[2] += p[2] * zk;
-            lo[0] = fminf(lo[0], p[0]);
-            lo[1] = fminf(lo[1], p[1]);
-            hi[0] = fmaxf(hi[0], p[0]);
-            hi[1] = fmaxf(hi[1], p[1]);
+            lo[0] = pcx_minf(lo[0], p[0]);
+            lo[1] = pcx_minf(lo[1], p[1]);
+            hi[0] = pcx_maxf(hi[0], p[0]);
+            hi[1] = pcx_maxf(hi[1], p[1]);
          }
          cnt++;
       }
@@ -194,7 +194,7 @@ pcx_volumes_build(struct pcx_scene *s, const float *tri, unsigned ntri,
             const float *p = &tri[9 * j + 3 * k];
             const float d[3] = { p[0] - c[0], p[1] - c[1], p[2] * zk - c[2] };
 
-            ext = fmaxf(ext, sqrtf(dot3(d, d)));
+            ext = pcx_maxf(ext, sqrtf(dot3(d, d)));
          }
       eps = 1e-3f * ext + 1e-3f;
 

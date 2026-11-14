@@ -386,8 +386,8 @@ pcx_emit_poly(struct pcx_context *pmesa, const struct pcx_vert **v, unsigned n,
 static inline bool
 on_plane(float l0, float l1, float l2, float a0, float a1, float a2, float a3)
 {
-   const float lo = fminf(fminf(a0, a1), fminf(a2, a3));
-   const float hi = fmaxf(fmaxf(a0, a1), fmaxf(a2, a3));
+   const float lo = pcx_minf(pcx_minf(a0, a1), pcx_minf(a2, a3));
+   const float hi = pcx_maxf(pcx_maxf(a0, a1), pcx_maxf(a2, a3));
 
    return fabsf(l0 * a0 + l1 * a1 + l2 * a2 - a3) <= (hi - lo) * (1.0f / 256.0f) +
                                                     fabsf(a3) * 1e-5f + 1e-12f;

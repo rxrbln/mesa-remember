@@ -326,7 +326,7 @@ pcx_scene_set_bg_depth(struct pcx_scene *s, float d)
    wflat(s, 0, d, PCX_ISP_FORW_VISIB_FP, tag_of(s, TSP_CLEAR));
    wflat(s, wpp, d, PCX_ISP_FORW_VISIB_FP, tag_of(s, TSP_TRANS));
    for (i = 0; i < s->xtiles * s->ytiles; i++)
-      s->tile_depth[i] = fmaxf(s->tile_depth[i], d);
+      s->tile_depth[i] = pcx_maxf(s->tile_depth[i], d);
 }
 
 void
@@ -385,8 +385,9 @@ clip_box(const struct pcx_scene *s, const struct pcx_state *st,
          float minx, float miny, float maxx, float maxy, struct pcx_box *b,
          unsigned *sc_planes, uint8_t *sc_mask)
 {
-   int x0 = (int) ceilf(minx), y0 = (int) ceilf(miny);
-   int x1 = (int) floorf(maxx), y1 = (int) floorf(maxy);
+   /* clipped geometry: well inside the 2^30 range of the fast rounding */
+   int x0 = pcx_ceili(pcx_maxf(minx, -65536.0f)), y0 = pcx_ceili(pcx_maxf(miny, -65536.0f));
+   int x1 = pcx_floori(pcx_minf(maxx, 65536.0f)), y1 = pcx_floori(pcx_minf(maxy, 65536.0f));
    int cx0 = 0, cy0 = s->band_ty0 << PCX_TILE_SHIFT, cx1 = s->width - 1;
    int cy1 = MINI((int) (s->band_ty1 << PCX_TILE_SHIFT), (int) s->height) - 1;
    uint8_t m = 0;
@@ -565,7 +566,7 @@ painter_depth(const struct pcx_scene *s, const struct pcx_box *b)
 
    for (ty = ty0; ty <= ty1; ty++)
       for (tx = tx0; tx <= tx1; tx++)
-         m = fmaxf(m, s->tile_depth[ty * s->xtiles + tx]);
+         m = pcx_maxf(m, s->tile_depth[ty * s->xtiles + tx]);
    f = m + (1.0f / 2147483648.0f);
    return f > m ? f : nextafterf(m, 1.0f);
 }
@@ -590,15 +591,15 @@ track_depth(struct pcx_scene *s, const struct pcx_box *b, float a, float bb, flo
    for (ty = ty0; ty <= ty1; ty++) {
       const int ty0p = ty << PCX_TILE_SHIFT, ty1p = ty0p + PCX_TILE - 1;
       const float y0 = b->y0 > ty0p ? b->y0 : ty0p, y1 = b->y1 < ty1p ? b->y1 : ty1p;
-      const float dy = fmaxf(bb * y0, bb * y1);
+      const float dy = pcx_maxf(bb * y0, bb * y1);
 
       for (tx = tx0; tx <= tx1; tx++) {
          const int tx0p = tx << PCX_TILE_SHIFT, tx1p = tx0p + PCX_TILE - 1;
          const float x0 = b->x0 > tx0p ? b->x0 : tx0p, x1 = b->x1 < tx1p ? b->x1 : tx1p;
-         const float d = c + dy + fmaxf(a * x0, a * x1);
+         const float d = c + dy + pcx_maxf(a * x0, a * x1);
          float *td = &s->tile_depth[ty * s->xtiles + tx];
 
-         *td = fmaxf(*td, d);
+         *td = pcx_maxf(*td, d);
       }
    }
 }
@@ -703,7 +704,7 @@ emit_object(struct pcx_scene *s, const struct pcx_state *st,
        */
       const float c1 = c - (s->layer_off + s->layer_dc);
       const float k = fabsf(a) + fabsf(bb) > 0.0f ? 1.0f / (fabsf(a) + fabsf(bb)) :
-                      1.0f / fmaxf(fabsf(c1), 1e-30f);
+                      1.0f / pcx_maxf(fabsf(c1), 1e-30f);
 
       wplane(s, isp_at(s, p), a * k, bb * k, c1 * k, PCX_ISP_FORW_PERP, 0);
       p += wpp;
@@ -837,8 +838,8 @@ tri_core(struct pcx_scene *s, const struct pcx_state *st,
       det = a20 + a21 + a22;
    }
 
-   if (!clip_box(s, st, fminf(x0, fminf(x1, x2)), fminf(y0, fminf(y1, y2)),
-                 fmaxf(x0, fmaxf(x1, x2)), fmaxf(y0, fmaxf(y1, y2)), &b, &nsc, &sc)) {
+   if (!clip_box(s, st, pcx_minf(x0, pcx_minf(x1, x2)), pcx_minf(y0, pcx_minf(y1, y2)),
+                 pcx_maxf(x0, pcx_maxf(x1, x2)), pcx_maxf(y0, pcx_maxf(y1, y2)), &b, &nsc, &sc)) {
       s->stats.culled++;
       return true;
    }
@@ -1002,10 +1003,10 @@ poly_emit(struct pcx_scene *s, const struct pcx_state *st,
       const float qx = q->x - 0.5f, qy = q->y - 0.5f;
       const float ea = py - qy, eb = qx - px;
 
-      minx = fminf(minx, px);
-      miny = fminf(miny, py);
-      maxx = fmaxf(maxx, px);
-      maxy = fmaxf(maxy, py);
+      minx = pcx_minf(minx, px);
+      miny = pcx_minf(miny, py);
+      maxx = pcx_maxf(maxx, px);
+      maxy = pcx_maxf(maxy, py);
       if (fabsf(ea) + fabsf(eb) < 1.0e-6f)
          continue;
       s->edges[ne][0] = ea;
