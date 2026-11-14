@@ -268,8 +268,11 @@ pcxSceneOpen(struct pcx_context *pmesa)
       return false;
    set = &pmesa->sets[pmesa->cur];
    if (set->seqno) {
+      const uint64_t w = pmesa->perf.ns_wait;
+
       pcxWaitBo(pmesa, set->param, 0);
       pcxWaitBo(pmesa, set->tsp, 0);
+      pmesa->perf.ns_wait_set += pmesa->perf.ns_wait - w;
    }
    if (set->tsp_bytes != pmesa->tsp_want && tsp_resize(pmesa, set, pmesa->tsp_want))
       pmesa->perf.tsp_resizes++;
@@ -428,9 +431,10 @@ pcxPerfPrint(struct pcx_context *pmesa)
    fprintf(stderr, "pcx: %u frames, %.2f renders / frame (%u submits, %u empty skipped, "
            "%u fresh back buffers):%s\n", pf->frames, renders / f, pf->submits, pf->skipped,
            pf->bg_fresh, buf);
-   fprintf(stderr, "pcx:   ms / frame: wall %.2f draw %.2f finish %.2f submit %.2f wait %.2f\n",
+   fprintf(stderr, "pcx:   ms / frame: wall %.2f draw %.2f finish %.2f submit %.2f wait %.2f "
+           "(parameter set reuse %.2f)\n",
            pf->t_last && pf->frames ? (now - pf->t_last) * ms : 0.0, pf->ns_draw * ms,
-           pf->ns_finish * ms, pf->ns_submit * ms, pf->ns_wait * ms);
+           pf->ns_finish * ms, pf->ns_submit * ms, pf->ns_wait * ms, pf->ns_wait_set * ms);
    fprintf(stderr, "pcx:   per frame: %.0f tiles, %.0f objects, %.1f passes; max %u plane / "
            "%u TSP / %u region dwords; passes per tile 0:%u 1:%u 2:%u 3-4:%u 5-8:%u "
            "9-16:%u 17-32:%u more:%u (max %u)\n", pf->tiles / f, pf->objects / f,

@@ -170,7 +170,7 @@ struct pcx_perf {
    unsigned renders[PCX_R_COUNT];
    unsigned submits, skipped;	/* skipped: empty flushes that rendered nothing */
    uint64_t t_last;		/* ns of the last print */
-   uint64_t ns_draw, ns_finish, ns_submit, ns_wait;
+   uint64_t ns_draw, ns_finish, ns_submit, ns_wait, ns_wait_set;
    uint64_t tiles, objects, passes;
    uint32_t isp_max, tsp_max, region_max;
    unsigned pass_hist[PCX_PASS_HIST];
