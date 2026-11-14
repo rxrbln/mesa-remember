@@ -41,6 +41,7 @@ enum pcx_blend {
    BL_MODULATE,		/* DST_COLOR, ZERO / ZERO, SRC_COLOR: Q2 lightmaps */
    BL_MODULATE_INV,	/* ZERO, ONE_MINUS_SRC_COLOR: GLQuake lightmaps */
    BL_INVISIBLE,	/* ZERO, ONE */
+   BL_UNSUPPORTED,	/* swrast */
 };
 
 static enum pcx_blend
@@ -50,6 +51,8 @@ blend_class(const struct gl_context *ctx)
 
    if (!ctx->Color.BlendEnabled)
       return BL_OPAQUE;
+   if (ctx->Color.Blend[0].EquationRGB != GL_FUNC_ADD)
+      return BL_UNSUPPORTED;
    src = ctx->Color.Blend[0].SrcRGB;
    dst = ctx->Color.Blend[0].DstRGB;
    if (src == GL_ONE && dst == GL_ZERO)
@@ -70,7 +73,7 @@ blend_class(const struct gl_context *ctx)
    if ((src == GL_ZERO && dst == GL_ONE_MINUS_SRC_COLOR) ||
        (src == GL_ONE_MINUS_DST_COLOR && dst == GL_ZERO))
       return BL_MODULATE_INV;
-   return BL_OVER;
+   return BL_UNSUPPORTED;
 }
 
 /* Alpha test as a texel threshold: the reference alpha passing, -1 none */
@@ -555,8 +558,10 @@ pcxUpdateHWState(struct gl_context *ctx)
    pmesa->line_width = CLAMP(ctx->Line.Width, 1.0f, 64.0f);
    pmesa->point_size = CLAMP(ctx->Point.Size, 1.0f, 64.0f);
 
-   FALLBACK(pmesa, PCX_FALLBACK_BLEND, q->modulate_swrast &&
-            (bl == BL_MODULATE || bl == BL_MODULATE_INV));
+   FALLBACK(pmesa, PCX_FALLBACK_BLEND, bl == BL_UNSUPPORTED || (q->modulate_swrast &&
+            (bl == BL_MODULATE || bl == BL_MODULATE_INV)));
+   FALLBACK(pmesa, PCX_FALLBACK_RASTER, ctx->Line.StippleFlag || ctx->Line.SmoothFlag ||
+            ctx->Point.SmoothFlag || ctx->Polygon.SmoothFlag || ctx->Polygon.StippleFlag);
    {
       unsigned vmode = PCX_VMODE_NONE;
       bool inside = false;

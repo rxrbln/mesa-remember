@@ -36,6 +36,7 @@
 #define PCX_FALLBACK_TEXTURE		0x0020
 #define PCX_FALLBACK_DISABLE		0x0040
 #define PCX_FALLBACK_BLEND		0x0080
+#define PCX_FALLBACK_RASTER		0x0100	/* stipples, antialiasing */
 
 #define PCX_MAX_TEXTURE_SIZE		(1 << PCX_MAX_TEX_LOG2)
 

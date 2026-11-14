@@ -218,6 +218,22 @@ pcxTexFreeListDrain(struct pcx_screen *screen)
    simple_mtx_unlock(&screen->tex_lock);
 }
 
+/* swrast rendered into a texture image (FBO): its variants are stale */
+static void
+pcxFinishRenderTexture(struct gl_context *ctx, struct gl_renderbuffer *rb)
+{
+   _swrast_finish_render_texture(ctx, rb);
+   if (rb->TexImage) {
+      struct pcx_tex_obj *t = pcx_tex_obj(rb->TexImage->TexObject);
+      unsigned i;
+
+      for (i = 0; i < t->nvar; i++)
+         t->var[i].dirty_all = true;
+      t->dirty = true;
+      PCX_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
+   }
+}
+
 bool
 pcxEvictTextures(struct pcx_context *pmesa, uint64_t bytes)
 {
@@ -413,14 +429,21 @@ build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
       }
       pcx_tex_build_level(&pl, cur, cw * 4, p->fmt, p->mod, p->ref, words);
       count = p->fmt == PCX_TF_332 ? nk * nk / 2 : nk * nk;
-      off = (l.level_bank[lk] ? bank : 0) + (uint64_t) l.level_off[lk] * 2;
-      if (l.mipmap && (l.level_off[lk] & 1)) {
-         /* the 1 x 1 level: low half word, the chain's word 0 unused */
-         *(uint32_t *) (map + off - 2) = pcx_le32(words[0]);
-      } else {
-         pcx_tex_pack_dwords(words, count, (uint32_t *) (map + off));
+      /*
+       * MIP chains: every level in both banks at its offset (the other
+       * bank's levels leave those ranges free); on the board the odd
+       * levels were not found in bank 1 alone
+       */
+      for (unsigned b = 0; b < (l.mipmap ? 2 : 1); b++) {
+         off = (b ? bank : 0) + (uint64_t) l.level_off[lk] * 2;
+         if (l.mipmap && (l.level_off[lk] & 1)) {
+            /* the 1 x 1 level: low half word, the chain's word 0 unused */
+            *(uint32_t *) (map + off - 2) = pcx_le32(words[0]);
+         } else {
+            pcx_tex_pack_dwords(words, count, (uint32_t *) (map + off));
+         }
+         pmesa->perf.tex_bytes += MAX2(count * 2, 4);
       }
-      pmesa->perf.tex_bytes += MAX2(count * 2, 4);
       free(prev);
       prev = cur;
       pw = cw;
@@ -477,7 +500,7 @@ update_in_place(struct pcx_context *pmesa, struct gl_texture_object *tobj,
    for (k = 0; k < levels; k++) {
       struct gl_texture_image *img = tobj->Image[0][base + k];
       const unsigned nk = MAX2(n >> k, 1), lk = p->log2 - k, b = MIN2(nk, 8);
-      const uint64_t off = (l.level_bank[lk] ? bank : 0) + (uint64_t) l.level_off[lk] * 2;
+      const uint64_t off0 = (uint64_t) l.level_off[lk] * 2;
       int x0, y0, x1, y1, bx, by;
       GLubyte *src;
       GLint stride;
@@ -498,12 +521,16 @@ update_in_place(struct pcx_context *pmesa, struct gl_texture_object *tobj,
          for (bx = x0; bx < x1; bx += b) {
             pcx_tex_build_block(src + (ptrdiff_t) (by - y0) * stride + 4 * (bx - x0), stride,
                                 b, p->fmt, p->mod, p->ref, p->alpha_only, words);
-            if (l.mipmap && (l.level_off[lk] & 1))
-               *(uint32_t *) (map + off - 2) = pcx_le32(words[0]);
-            else
-               pcx_tex_pack_dwords(words, b * b,
-                                   (uint32_t *) (map + off + 2 * (uint64_t) pcx_twiddle(bx, by)));
-            pmesa->perf.tex_bytes += MAX2(b * b * 2, 4);
+            for (unsigned bk = 0; bk < (l.mipmap ? 2 : 1); bk++) {
+               const uint64_t off = off0 + (bk ? bank : 0);
+
+               if (l.mipmap && (l.level_off[lk] & 1))
+                  *(uint32_t *) (map + off - 2) = pcx_le32(words[0]);
+               else
+                  pcx_tex_pack_dwords(words, b * b,
+                                      (uint32_t *) (map + off + 2 * (uint64_t) pcx_twiddle(bx, by)));
+               pmesa->perf.tex_bytes += MAX2(b * b * 2, 4);
+            }
          }
       ctx->Driver.UnmapTextureImage(ctx, img, 0);
    }
@@ -789,5 +816,6 @@ pcxInitTextureFuncs(struct dd_function_table *functions)
    functions->DeleteTexture = pcxDeleteTexture;
    functions->MapTextureImage = pcxMapTextureImage;
    functions->AllocTextureImageBuffer = pcxAllocTextureImageBuffer;
+   functions->FinishRenderTexture = pcxFinishRenderTexture;
    functions->GenerateMipmap = _mesa_generate_mipmap;
 }

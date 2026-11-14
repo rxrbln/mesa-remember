@@ -158,7 +158,8 @@ pcxCreateContext(gl_api api, const struct gl_config *glVisual,
    ctx->Const.MaxCombinedTextureImageUnits = 1;
    ctx->Const.MaxTextureLodBias = 7.0f;
    ctx->Const.MaxTextureSize = PCX_MAX_TEXTURE_SIZE;
-   ctx->Const.Max3DTextureLevels = 1;
+   /* 3D textures, FBOs beyond the tile grid: swrast */
+   ctx->Const.Max3DTextureLevels = 9;
    ctx->Const.MaxCubeTextureLevels = 1;
    ctx->Const.StripTextureBorder = GL_TRUE;
 
@@ -176,9 +177,6 @@ pcxCreateContext(gl_api api, const struct gl_config *glVisual,
 
    ctx->Const.MaxDrawBuffers = 1;
    ctx->Const.MaxColorAttachments = 1;
-   ctx->Const.MaxRenderbufferSize = PCX_MAX_DIM;
-   ctx->Const.MaxViewportWidth = PCX_MAX_DIM;
-   ctx->Const.MaxViewportHeight = PCX_MAX_DIM;
 
    _swrast_CreateContext(ctx);
    _vbo_CreateContext(ctx, false);

@@ -1044,7 +1044,8 @@ static const char * const fallbackStrings[] = {
    "Partial colour mask",
    "Texture target or unit",
    "no_rast",
-   "Multiplying blend (pcx_modulate_swrast)",
+   "Blend function or equation",
+   "Stipple or antialiased primitives",
 };
 
 static const char *
