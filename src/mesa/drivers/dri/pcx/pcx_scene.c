@@ -1952,18 +1952,6 @@ pcx_scene_rec_reset(struct pcx_scene *s)
    s->deferred = false;
 }
 
-bool
-pcx_scene_continue(struct pcx_scene *s, const struct pcx_buffers *buf)
-{
-   const bool ok = pcx_scene_replay(s, buf, 0, s->ytiles, false);
-
-   s->band_ty0 = 0;
-   s->band_ty1 = s->ytiles;
-   if (!ok)
-      s->deferred = true;
-   s->has_geometry = s->nrec_ops != 0;
-   return ok;
-}
 
 bool
 pcx_scene_replay(struct pcx_scene *s, const struct pcx_buffers *buf,
@@ -2022,6 +2010,11 @@ pcx_scene_keep_tiles(const struct pcx_scene *s, uint8_t *listed)
    memset(listed, 0, s->xtiles * s->ytiles);
    for (i = 0; i < s->nbins; i++)
       listed[s->bins[i].tile] = 1;
+   /* tiles with a copy from an earlier render of the scene keep it */
+   if (s->keep_word)
+      for (i = 0; i < s->xtiles * s->ytiles && i < s->keep_cap; i++)
+         if (s->keep_word[i])
+            listed[i] = 0;
 }
 
 /* A flat object at the background depth textured 1:1 with the tile copy */
@@ -2091,8 +2084,10 @@ pcx_scene_set_keep(struct pcx_scene *s, const uint32_t *texword, bool bilinear)
    if (!grow((void **) &s->keep_word, &s->keep_cap, n, sizeof(*s->keep_word)))
       return false;
    for (i = 0; i < n; i++) {
-      s->keep_word[i] = texword[i] ? keep_object(s, i, texword[i], bilinear) : 0;
-      if (texword[i] && !s->keep_word[i])
+      if (!texword[i])
+         continue;
+      s->keep_word[i] = keep_object(s, i, texword[i], bilinear);
+      if (!s->keep_word[i])
          return false;
    }
    return true;

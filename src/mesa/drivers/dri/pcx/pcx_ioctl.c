@@ -265,17 +265,6 @@ pcxSceneOpen(struct pcx_context *pmesa)
    if (set->tsp_bytes != pmesa->tsp_want && tsp_resize(pmesa, set, pmesa->tsp_want))
       pmesa->perf.tsp_resizes++;
    set_buffers(pmesa, set, &buf);
-   if (pmesa->chain && pmesa->chain_rb == rb && pmesa->scene.width == rb->base.Base.Width &&
-       pmesa->scene.height == rb->base.Base.Height) {
-      /* the frame so far again, then on */
-      pcx_scene_continue(&pmesa->scene, &buf);
-      pmesa->chain = false;
-      pmesa->scene_open = true;
-      pmesa->scene_gen++;
-      pmesa->perf.chained++;
-      return true;
-   }
-   pcxChainBreak(pmesa);
    if (!pcx_scene_begin(&pmesa->scene, &buf, rb->base.Base.Width,
                         rb->base.Base.Height))
       return false;
@@ -286,7 +275,8 @@ pcxSceneOpen(struct pcx_context *pmesa)
    }
    rb->undefined = false;
    pcx_scene_set_clear(&pmesa->scene, pmesa->clear_pending, pmesa->clear_rgb);
-   pcx_scene_record(&pmesa->scene, true);
+   /* the band renders' record only after a recent overflow */
+   pcx_scene_record(&pmesa->scene, pmesa->screen->q.overflow_bands && pmesa->rec_frames);
    if (pmesa->fog_on)
       pcx_scene_set_fog(&pmesa->scene, pmesa->fog_amount, pmesa->fog_rgb);
    pmesa->scene_open = true;
@@ -449,10 +439,9 @@ pcxPerfPrint(struct pcx_context *pmesa)
    if (n)
       fprintf(stderr, "pcx:   overflows deferred to bands:%s; %u band renders, %u dropping\n",
               buf, pf->bands, pf->band_drops);
-   if (pf->layers || pf->chained || pf->keep_tiles)
-      fprintf(stderr, "pcx:   %u depth layers instead of renders, %u scenes repeat the frame "
-              "so far, %u target tiles copied as backgrounds\n", pf->layers, pf->chained,
-              pf->keep_tiles);
+   if (pf->layers || pf->keep_tiles)
+      fprintf(stderr, "pcx:   %u depth layers instead of renders, %u target tiles copied as "
+              "backgrounds\n", pf->layers, pf->keep_tiles);
    if (pf->folds || pf->fold_misses)
       fprintf(stderr, "pcx:   lit passes: %u objects folded, %u not\n", pf->folds,
               pf->fold_misses);
@@ -554,20 +543,22 @@ render_bands(struct pcx_context *pmesa)
    free(stack);
 }
 
+static void close_scene(struct pcx_context *pmesa);
+
 void
 pcxRenderScene(struct pcx_context *pmesa, enum pcx_reason reason)
 {
    struct pcx_render_info info;
    uint64_t t0 = 0;
-   unsigned i;
 
    if (!pmesa->scene_open) {
-      /* the frame ends: a rendered record does not continue */
-      if (reason == PCX_R_SWAP || reason == PCX_R_DESTROY || reason == PCX_R_DRAWBUF ||
-          reason == PCX_R_MAKECURRENT)
-         pcxChainBreak(pmesa);
       if (!pmesa->clear_pending || !pcxSceneOpen(pmesa))
          return;
+   }
+   /* a rendered scene without new objects: the target already shows it */
+   if (pmesa->chain && !pmesa->scene.deferred && pmesa->scene.nbins == pmesa->chain_nbins) {
+      pmesa->perf.skipped++;
+      goto done;
    }
    if (PCX_DEBUG & DEBUG_STATS) {
       pmesa->perf.renders[reason]++;
@@ -585,43 +576,63 @@ pcxRenderScene(struct pcx_context *pmesa, enum pcx_reason reason)
    }
    if (reason != PCX_R_SWAP)
       pmesa->scene.stats.partial++;
-
-   pmesa->scene_open = false;
+   pmesa->chain_nbins = pmesa->scene.nbins;
+done:
    pmesa->clear_pending = false;
-   pmesa->vset_shadow = pmesa->vset_light = 0;
-   pmesa->cur = (pmesa->cur + 1) % pmesa->nsets;
+
    /*
     * The background object cannot keep the target (its pixels get the
     * previous tile's buffer, board 2026-11-14): a render inside a frame
-    * keeps the frame's record, the next render repeats it
+    * leaves the scene open; later geometry is appended behind what the
+    * render reads (planes, TSP blocks) and the next render repeats all
     */
-   pmesa->chain = pmesa->scene.rec && pmesa->draw_rb && pmesa->scene.clear &&
-                  (reason == PCX_R_FINISH || reason == PCX_R_FRONT ||
-                   reason == PCX_R_READBACK || reason == PCX_R_FALLBACK ||
-                   reason == PCX_R_CLEAR || reason == PCX_R_FOG);
-   if (pmesa->chain) {
-      pmesa->chain_rb = pmesa->draw_rb;
+   if (pmesa->draw_rb && (reason == PCX_R_FINISH || reason == PCX_R_FRONT ||
+                          reason == PCX_R_READBACK || reason == PCX_R_FALLBACK ||
+                          reason == PCX_R_CLEAR || reason == PCX_R_FOG)) {
+      pmesa->chain = true;
       return;
    }
+   close_scene(pmesa);
+}
+
+/* The open scene ends: the next one in the next bo set */
+static void
+close_scene(struct pcx_context *pmesa)
+{
+   unsigned i;
+
+   pmesa->scene_open = false;
+   pmesa->chain = false;
+   pmesa->vset_shadow = pmesa->vset_light = 0;
+   pmesa->cur = (pmesa->cur + 1) % pmesa->nsets;
    pcx_scene_rec_reset(&pmesa->scene);
    for (i = 0; i < pmesa->nscene_bos; i++)
       pcx_bo_reference(&pmesa->scene_bos[i], NULL);
    pmesa->nscene_bos = 0;
 }
 
-/* The target changed under the recorded frame (CPU writes): the record ends */
+/*
+ * The target changed under a rendered scene (CPU writes): the scene ends,
+ * the next one keeps the target by tile copies
+ */
 void
 pcxChainBreak(struct pcx_context *pmesa)
 {
-   unsigned i;
+   if (pmesa->chain && pmesa->scene_open)
+      close_scene(pmesa);
+}
 
-   if (!pmesa->chain || pmesa->scene_open)
+/* A rendered scene's fixed parameter memory is rewritten: its renders first */
+void
+pcxSceneQuiesce(struct pcx_context *pmesa)
+{
+   struct pcx_param_set *set = &pmesa->sets[pmesa->cur];
+
+   if (!pmesa->chain || pmesa->scene.deferred)
       return;
+   pcxWaitBo(pmesa, set->param, 0);
+   pcxWaitBo(pmesa, set->tsp, 0);
    pmesa->chain = false;
-   pcx_scene_rec_reset(&pmesa->scene);
-   for (i = 0; i < pmesa->nscene_bos; i++)
-      pcx_bo_reference(&pmesa->scene_bos[i], NULL);
-   pmesa->nscene_bos = 0;
 }
 
 /*
@@ -661,7 +672,11 @@ pcxSceneFull(struct pcx_context *pmesa)
       pcx_scene_defer(&pmesa->scene);
       return true;
    }
+   /* no record: this frame renders in two parts, the next ones record */
+   if (pmesa->screen->q.overflow_bands)
+      pmesa->rec_frames = PCX_REC_FRAMES;
    pcxRenderScene(pmesa, reason[pmesa->scene.full]);
+   close_scene(pmesa);
    return pcxSceneOpen(pmesa);
 }
 
@@ -671,7 +686,7 @@ pcxWaitRenderbuffer(struct pcx_context *pmesa, struct pcx_renderbuffer *rb,
 {
    if (!rb->bo)
       return;
-   if ((pmesa->scene_open || pmesa->clear_pending) && pmesa->draw_rb == rb)
+   if (pcx_render_pending(pmesa) && pmesa->draw_rb == rb)
       pcxRenderScene(pmesa, PCX_R_READBACK);
    if (rb->seqno)
       pcxWaitBo(pmesa, rb->bo, (mode & GL_MAP_WRITE_BIT) ? 0 : PCX_GEM_WAIT_READ);
@@ -740,7 +755,7 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
             /* nothing to write */
          } else if (full) {
             /* nothing drawn so far survives */
-            pcxChainBreak(pmesa);
+            pcxSceneQuiesce(pmesa);
             if (pmesa->scene_open)
                pcx_scene_reset(&pmesa->scene);
             pmesa->clear_pending = true;
@@ -748,9 +763,7 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
             if (pmesa->scene_open)
                pcx_scene_set_clear(&pmesa->scene, true, rgb);
          } else {
-            /* above the geometry so far: a new depth layer (the target is not kept) */
-            if (pmesa->chain && !pmesa->scene_open)
-               pcxSceneOpen(pmesa);
+            /* above the geometry so far: a new depth layer */
             if (pmesa->scene_open && !pcx_scene_empty(&pmesa->scene))
                pcxSceneLayer(pmesa, 0.0f, false);
             if (pcx_scene_ready(pmesa) &&
@@ -771,9 +784,6 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
    }
 
    if (mask & BUFFER_BIT_DEPTH) {
-      /* a rendered frame record continues: the clear applies to its scene */
-      if (pmesa->chain && !pmesa->scene_open)
-         pcxSceneOpen(pmesa);
       pmesa->clear_depth = CLAMP(ctx->Depth.Clear, 0.0f, 1.0f);
       pmesa->depth_cleared = true;
       /* after depth tested geometry: a depth layer above it, clipped at the clear depth */
@@ -833,7 +843,7 @@ pcxFlush(struct gl_context *ctx, unsigned gallium_flush_flags)
    if (!ctx->DrawBuffer || !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
        !_mesa_is_front_buffer_drawing(ctx->DrawBuffer))
       return;
-   if (pmesa->scene_open || pmesa->clear_pending) {
+   if (pcx_render_pending(pmesa)) {
       pcxRenderScene(pmesa, PCX_R_FRONT);
       pmesa->front_buffer_dirty = true;
    }

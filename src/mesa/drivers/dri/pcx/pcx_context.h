@@ -50,6 +50,7 @@
 /* TSP bos sized by use: grown after a full render, shrunk to twice the peak */
 #define PCX_TSP_MIN_BYTES		(128 * 1024)
 #define PCX_TSP_WINDOW			64	/* renders per resize decision */
+#define PCX_REC_FRAMES			64	/* frames recorded after an overflow */
 
 /* Depth plane scale (INVZ_DEFAULT_SCALE_VALUE) */
 #define PCX_DEPTH_SCALE			0.01f
@@ -178,7 +179,6 @@ struct pcx_perf {
    unsigned deferred[PCX_R_COUNT];	/* frames deferred to bands, by the overflow */
    unsigned bands, band_drops;
    unsigned layers;		/* depth layers instead of renders */
-   unsigned chained;		/* scenes repeating the frame so far */
    unsigned keep_tiles;		/* target tiles copied as backgrounds */
 };
 
@@ -219,11 +219,12 @@ struct pcx_context {
    unsigned nscene_bos, scene_bos_cap;
    bool clear_pending;
    uint32_t clear_rgb;
-   bool chain;			/* the rendered frame's record continues in the next scene */
+   bool chain;			/* the open scene was rendered (renders in flight read it) */
+   unsigned rec_frames;		/* frames still recording for band renders */
+   uint32_t chain_nbins;		/* scene objects at its last render */
    uint8_t *keep_listed;	/* per tile scratch of keep_target() */
    uint32_t *keep_tex;
    uint32_t keep_cap;
-   struct pcx_renderbuffer *chain_rb;
    float clear_depth;		/* of the last depth clear */
    bool depth_cleared;		/* in this frame */
    bool scene_fogged;		/* the open scene holds per pixel fogged geometry */

@@ -19,6 +19,7 @@ void pcxRenderScene(struct pcx_context *pmesa, enum pcx_reason reason);
 bool pcxSceneFull(struct pcx_context *pmesa);
 void pcxSceneLayer(struct pcx_context *pmesa, float d, bool clip);
 void pcxChainBreak(struct pcx_context *pmesa);
+void pcxSceneQuiesce(struct pcx_context *pmesa);
 
 /* The depth clear value as D of the current depth mapping (0: the far end) */
 static inline float
@@ -41,6 +42,15 @@ void pcxPerfPrint(struct pcx_context *pmesa);
 void pcxWaitRenderbuffer(struct pcx_context *pmesa,
                          struct pcx_renderbuffer *rb, GLbitfield mode);
 void pcxInitIoctlFuncs(struct dd_function_table *functions);
+
+/* Something the target does not show yet: a clear, objects since the last render */
+static inline bool
+pcx_render_pending(const struct pcx_context *pmesa)
+{
+   return pmesa->clear_pending ||
+          (pmesa->scene_open && (!pmesa->chain || pmesa->scene.deferred ||
+                                 pmesa->scene.nbins != pmesa->chain_nbins));
+}
 
 static inline bool
 pcx_scene_ready(struct pcx_context *pmesa)

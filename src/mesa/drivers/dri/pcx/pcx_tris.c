@@ -112,10 +112,12 @@ pcx_scene_depth_start(struct pcx_context *pmesa)
    const int old = pmesa->scene_polarity;
 
    pmesa->scene_polarity = pmesa->polarity;
-   if (old)
+   if (old) {
       pcxSceneLayer(pmesa, 0.0f, false);
-   else if (!pmesa->scene.layers)
+   } else if (!pmesa->scene.layers && pmesa->scene.bg_depth != pcx_clear_d(pmesa)) {
+      pcxSceneQuiesce(pmesa);
       pcx_scene_set_bg_depth(&pmesa->scene, pcx_clear_d(pmesa));
+   }
 }
 
 /* The open scene, its texture reference, depth mapping and filter */
