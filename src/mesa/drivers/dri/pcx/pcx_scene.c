@@ -127,8 +127,10 @@ isp_alloc(struct pcx_scene *s, unsigned planes)
                              (pos + n - 1) / s->buf.slot_dwords)
       pos = (pos / s->buf.slot_dwords + 1) * s->buf.slot_dwords;
    if (pos + n > PCX_ISP_MAX_DWORDS || pos + n > s->buf.isp_dwords ||
-       s->region_est > s->buf.region_dwords)
+       s->region_est > s->buf.region_dwords) {
+      s->full = s->region_est > s->buf.region_dwords ? PCX_FULL_REGION : PCX_FULL_PLANES;
       return ~0u;
+   }
    s->isp_pos = pos + n;
    return pos;
 }
@@ -141,8 +143,10 @@ tsp_alloc(struct pcx_scene *s, unsigned dwords)
 
    dwords = (dwords + 1) & ~1u;
    if (pos + dwords > s->buf.tsp_dwords ||
-       tag_of(s, pos + dwords) >= (1u << 18))
+       tag_of(s, pos + dwords) >= (1u << 18)) {
+      s->full = PCX_FULL_TSP;
       return ~0u;
+   }
    s->tsp_pos = pos + dwords;
    return pos;
 }
@@ -199,7 +203,8 @@ pcx_scene_init(struct pcx_scene *s, const struct pcx_caps *caps,
    s->tile_planes = calloc(PCX_MAX_X_TILES * PCX_MAX_X_TILES, sizeof(uint32_t));
    s->tile_start = calloc(PCX_MAX_X_TILES * PCX_MAX_X_TILES + 1, sizeof(uint32_t));
    s->tile_count = calloc(PCX_MAX_X_TILES * PCX_MAX_X_TILES, sizeof(uint32_t));
-   return s->tile_planes && s->tile_start && s->tile_count;
+   s->tile_depth = calloc(PCX_MAX_X_TILES * PCX_MAX_X_TILES, sizeof(float));
+   return s->tile_planes && s->tile_start && s->tile_count && s->tile_depth;
 }
 
 void
@@ -208,12 +213,15 @@ pcx_scene_fini(struct pcx_scene *s)
    free(s->tile_planes);
    free(s->tile_start);
    free(s->tile_count);
+   free(s->tile_depth);
    free(s->bins);
    free(s->tobjs);
    free(s->sorted);
    free(s->region);
    free(s->pass_of);
    free(s->pass_box);
+   free(s->pass_mask);
+   free(s->tedges);
    free(s->order);
    free(s->order_tmp);
    free(s->vset_light);
@@ -280,12 +288,14 @@ pcx_scene_reset(struct pcx_scene *s)
 {
    s->nbins = 0;
    s->ntobjs = 0;
+   s->ntedges = 0;
    s->has_geometry = false;
-   s->bogus = 0.0f;
+   s->full = PCX_FULL_NONE;
    s->tiles_used = 0;
    s->nvsets = 0;
    s->region_est = s->xtiles * s->ytiles * PCX_REGION_TILE_WORDS + 4;
    memset(s->tile_planes, 0, s->xtiles * s->ytiles * sizeof(uint32_t));
+   memset(s->tile_depth, 0, s->xtiles * s->ytiles * sizeof(float));
    support_objects(s);
 }
 
@@ -423,8 +433,10 @@ budget(struct pcx_scene *s, const struct pcx_box *b, unsigned planes)
 
    for (ty = ty0; ty <= ty1; ty++)
       for (tx = tx0; tx <= tx1; tx++)
-         if (s->tile_planes[ty * s->xtiles + tx] + planes > lim)
+         if (s->tile_planes[ty * s->xtiles + tx] + planes > lim) {
+            s->full = PCX_FULL_TILE;
             return false;
+         }
    return true;
 }
 
@@ -434,8 +446,10 @@ add_bin(struct pcx_scene *s, unsigned tile, unsigned list, uint32_t word,
 {
    struct pcx_bin *bn;
 
-   if (!grow((void **) &s->bins, &s->bins_cap, s->nbins + 1, sizeof(*s->bins)))
+   if (!grow((void **) &s->bins, &s->bins_cap, s->nbins + 1, sizeof(*s->bins))) {
+      s->full = PCX_FULL_HOST;
       return false;
+   }
    bn = &s->bins[s->nbins++];
    bn->word = word;
    bn->tile = tile;
@@ -494,31 +508,57 @@ bin_object(struct pcx_scene *s, const struct pcx_state *st,
    return true;
 }
 
+/*
+ * Z_BUFFER_SIM (Source/d3dcore.h): painter objects in front of all
+ * before in their tiles (nearest depth so far per tile), so later depth
+ * tested geometry nearer than the earlier geometry of those tiles still
+ * covers them, as GL writes no depth without the test
+ */
+static float
+painter_depth(const struct pcx_scene *s, const struct pcx_box *b)
+{
+   const int tx0 = b->x0 >> PCX_TILE_SHIFT, tx1 = b->x1 >> PCX_TILE_SHIFT;
+   const int ty0 = b->y0 >> PCX_TILE_SHIFT, ty1 = b->y1 >> PCX_TILE_SHIFT;
+   float m = 0.0f, f;
+   int tx, ty;
+
+   for (ty = ty0; ty <= ty1; ty++)
+      for (tx = tx0; tx <= tx1; tx++)
+         m = fmaxf(m, s->tile_depth[ty * s->xtiles + tx]);
+   f = m + (1.0f / 2147483648.0f);
+   return f > m ? f : nextafterf(m, 1.0f);
+}
+
 static inline float
-depth_of(struct pcx_scene *s, const struct pcx_state *st,
-         const struct pcx_vert *v)
+depth_of(const struct pcx_state *st, const struct pcx_vert *v, float painter)
 {
    if (st->depth == PCX_DEPTH_PAINTER)
-      return s->bogus;
+      return painter;
    return st->wscale != 0.0f ? v->rhw * st->wscale + v->z : v->z;
 }
 
-/* Z_BUFFER_SIM (Source/d3dcore.h): painter objects in front of all before */
-static inline void
-track_depth(struct pcx_scene *s, const struct pcx_state *st,
-            const float *z, unsigned n)
+/* Nearest depth of the depth plane a x + b y + c per tile of the box */
+static void
+track_depth(struct pcx_scene *s, const struct pcx_box *b, float a, float bb, float c)
 {
-   unsigned i;
+   const int tx0 = b->x0 >> PCX_TILE_SHIFT, tx1 = b->x1 >> PCX_TILE_SHIFT;
+   const int ty0 = b->y0 >> PCX_TILE_SHIFT, ty1 = b->y1 >> PCX_TILE_SHIFT;
+   int tx, ty;
 
-   if (st->depth == PCX_DEPTH_PAINTER) {
-      const float f = s->bogus + (1.0f / 2147483648.0f);
+   for (ty = ty0; ty <= ty1; ty++) {
+      const int ty0p = ty << PCX_TILE_SHIFT, ty1p = ty0p + PCX_TILE - 1;
+      const float y0 = b->y0 > ty0p ? b->y0 : ty0p, y1 = b->y1 < ty1p ? b->y1 : ty1p;
+      const float dy = fmaxf(bb * y0, bb * y1);
 
-      s->bogus = f > s->bogus ? f : nextafterf(s->bogus, 1.0f);
-      return;
+      for (tx = tx0; tx <= tx1; tx++) {
+         const int tx0p = tx << PCX_TILE_SHIFT, tx1p = tx0p + PCX_TILE - 1;
+         const float x0 = b->x0 > tx0p ? b->x0 : tx0p, x1 = b->x1 < tx1p ? b->x1 : tx1p;
+         const float d = c + dy + fmaxf(a * x0, a * x1);
+         float *td = &s->tile_depth[ty * s->xtiles + tx];
+
+         *td = fmaxf(*td, d);
+      }
    }
-   for (i = 0; i < n; i++)
-      if (z[i] + st->depth_bias > s->bogus)
-         s->bogus = z[i] + st->depth_bias;
 }
 
 /* Depth plane over a setup (PackISPCore), flat when the 20 bit A / B overflow */
@@ -641,10 +681,16 @@ emit_object(struct pcx_scene *s, const struct pcx_state *st,
       struct pcx_tobj *o;
 
       if (!grow((void **) &s->tobjs, &s->tobjs_cap, s->ntobjs + 1,
-                sizeof(*s->tobjs)))
+                sizeof(*s->tobjs)) ||
+          !grow((void **) &s->tedges, &s->tedges_cap, s->ntedges + nedges,
+                sizeof(*s->tedges)))
          goto fail;
       tobj = s->ntobjs++;
       o = &s->tobjs[tobj];
+      o->edge0 = s->ntedges;
+      o->nedge = nedges;
+      memcpy(s->tedges + s->ntedges, edges, nedges * sizeof(*edges));
+      s->ntedges += nedges;
       o->x0 = b->x0;
       o->y0 = b->y0;
       o->x1 = b->x1;
@@ -657,7 +703,7 @@ emit_object(struct pcx_scene *s, const struct pcx_state *st,
    }
    if (!bin_object(s, st, b, &ed, word, planes, hl_word, fog_word, tobj))
       goto fail;
-   track_depth(s, st, z, 3);
+   track_depth(s, b, a, bb, c);
    return true;
 
 fail:
@@ -670,8 +716,7 @@ fail:
 
 /* Scene positions an object restores when it does not fit */
 struct pcx_mark {
-   uint32_t isp_pos, tsp_pos, nbins, ntobjs, region_est;
-   float bogus;
+   uint32_t isp_pos, tsp_pos, nbins, ntobjs, ntedges, region_est;
    bool has_geometry;
 };
 
@@ -682,8 +727,8 @@ mark(const struct pcx_scene *s, struct pcx_mark *m)
    m->tsp_pos = s->tsp_pos;
    m->nbins = s->nbins;
    m->ntobjs = s->ntobjs;
+   m->ntedges = s->ntedges;
    m->region_est = s->region_est;
-   m->bogus = s->bogus;
    m->has_geometry = s->has_geometry;
 }
 
@@ -694,8 +739,8 @@ restore(struct pcx_scene *s, const struct pcx_mark *m)
    s->tsp_pos = m->tsp_pos;
    s->nbins = m->nbins;
    s->ntobjs = m->ntobjs;
+   s->ntedges = m->ntedges;
    s->region_est = m->region_est;
-   s->bogus = m->bogus;
    s->has_geometry = m->has_geometry;
 }
 
@@ -713,7 +758,7 @@ tri_core(struct pcx_scene *s, const struct pcx_state *st,
    float x1 = v1->x - 0.5f, y1 = v1->y - 0.5f;
    float x2 = v2->x - 0.5f, y2 = v2->y - 0.5f;
    float a20 = x1 * y2 - x2 * y1, a21 = x2 * y0 - x0 * y2, a22 = x0 * y1 - x1 * y0;
-   float det = a20 + a21 + a22, e[3][3], z[3];
+   float det = a20 + a21 + a22, e[3][3], z[3], pz;
    struct pcx_box b;
    unsigned nsc;
    uint8_t sc;
@@ -765,9 +810,10 @@ tri_core(struct pcx_scene *s, const struct pcx_state *st,
    e[0][0] = t.adj[0][2]; e[0][1] = t.adj[1][2]; e[0][2] = t.adj[2][2];
    e[1][0] = t.adj[0][0]; e[1][1] = t.adj[1][0]; e[1][2] = t.adj[2][0];
    e[2][0] = t.adj[0][1]; e[2][1] = t.adj[1][1]; e[2][2] = t.adj[2][1];
-   z[0] = depth_of(s, st, v0);
-   z[1] = depth_of(s, st, v1);
-   z[2] = depth_of(s, st, v2);
+   pz = st->depth == PCX_DEPTH_PAINTER ? painter_depth(s, &b) : 0.0f;
+   z[0] = depth_of(st, v0, pz);
+   z[1] = depth_of(st, v1, pz);
+   z[2] = depth_of(st, v2, pz);
 
    s->stats.tris++;
    return emit_object(s, st, &t, z, (const float (*)[3]) e, 3, &b, nsc, sc);
@@ -963,9 +1009,11 @@ pcx_poly(struct pcx_scene *s, const struct pcx_state *st,
       t.inv_det = 1.0f / t.inv_det;
       t.color = pv->color;
       t.spec = pv->spec;
-      z[0] = depth_of(s, st, v0);
-      z[1] = depth_of(s, st, v1);
-      z[2] = depth_of(s, st, v2);
+      const float pz = st->depth == PCX_DEPTH_PAINTER ? painter_depth(s, &b) : 0.0f;
+
+      z[0] = depth_of(st, v0, pz);
+      z[1] = depth_of(st, v1, pz);
+      z[2] = depth_of(st, v2, pz);
    }
 
    s->stats.polys++;
@@ -1137,6 +1185,7 @@ struct pcx_rs {
    uint32_t *p;
    uint32_t n, cap;
    uint32_t planes;
+   unsigned passes;		/* translucent passes of the tile */
    bool overflow;
 };
 
@@ -1230,6 +1279,53 @@ box_overlap(const int16_t *a, const int16_t *b)
 }
 
 /*
+ * Pixels of a translucent object in its tile box bx (rows by - bx[1]):
+ * centres inside every edge plane, edges widened by 1/64 pixel so pixels
+ * on a shared edge count for both objects
+ */
+static void
+obj_mask(const struct pcx_scene *s, const struct pcx_tobj *o, const int16_t *bx,
+         int tx0, int ty0, uint32_t m[32])
+{
+   const float (*e)[3] = (const float (*)[3]) s->tedges + o->edge0;
+   int y;
+
+   memset(m, 0, 32 * sizeof(*m));
+   for (y = bx[1]; y <= bx[3]; y++) {
+      float xl = bx[0], xr = bx[2];
+      unsigned i;
+
+      for (i = 0; i < o->nedge && xl <= xr; i++) {
+         const float a = e[i][0], b = e[i][1];
+         const float v = b * y + e[i][2] + (1.0f / 64.0f) * (fabsf(a) + fabsf(b));
+
+         if (a > 0.0f)
+            xl = fmaxf(xl, ceilf(-v / a));
+         else if (a < 0.0f)
+            xr = fminf(xr, floorf(-v / a));
+         else if (v < 0.0f)
+            xr = xl - 1.0f;
+      }
+      if (xl <= xr) {
+         const int l = (int) xl - tx0, r = (int) xr - tx0;
+
+         m[y - ty0] = (r >= 31 ? ~0u : (1u << (r + 1)) - 1) & ~((1u << l) - 1);
+      }
+   }
+}
+
+static inline bool
+mask_overlap(const uint32_t *a, const uint32_t *b, int y0, int y1)
+{
+   int y;
+
+   for (y = y0; y <= y1; y++)
+      if (a[y] & b[y])
+         return true;
+   return false;
+}
+
+/*
  * Translucent passes of one tile: objects in submission order, runs of
  * objects without depth writes back to front; each object one pass above
  * the highest pass it overlaps, so overlapping objects keep their order
@@ -1250,6 +1346,7 @@ assign_passes(struct pcx_scene *s, uint32_t first, uint32_t count,
    if (!grow((void **) &s->order, &s->order_cap, n, sizeof(*s->order)) ||
        !grow((void **) &s->pass_of, &s->pass_cap, n, sizeof(*s->pass_of)) ||
        !grow((void **) &s->pass_box, &s->pass_box_cap, n, sizeof(*s->pass_box)) ||
+       !grow((void **) &s->pass_mask, &s->pass_mask_cap, n, sizeof(*s->pass_mask)) ||
        !grow((void **) &s->pass_vset, &s->pass_vset_cap, n, sizeof(*s->pass_vset)))
       return 0;
    for (i = 0, j = 0; i < count; i++)
@@ -1269,15 +1366,19 @@ assign_passes(struct pcx_scene *s, uint32_t first, uint32_t count,
 
    for (i = 0; i < n; i++) {
       const struct pcx_tobj *o = &s->tobjs[s->sorted[s->order[i]].tobj];
+      uint32_t m[32];
       int16_t bx[4];
-      int p;
+      int p, y;
 
       bx[0] = o->x0 > tx0 ? o->x0 : tx0;
       bx[1] = o->y0 > ty0 ? o->y0 : ty0;
       bx[2] = o->x1 < tx0 + PCX_TILE - 1 ? o->x1 : tx0 + PCX_TILE - 1;
       bx[3] = o->y1 < ty0 + PCX_TILE - 1 ? o->y1 : ty0 + PCX_TILE - 1;
+      obj_mask(s, o, bx, tx0, ty0, m);
+      /* the pixels decide; boxes only skip the mask test */
       for (p = (int) npass - 1; p >= 0; p--)
-         if (box_overlap(bx, s->pass_box[p]))
+         if (box_overlap(bx, s->pass_box[p]) &&
+             mask_overlap(m, s->pass_mask[p], bx[1] - ty0, bx[3] - ty0))
             break;
       p++;
       /* one volume set per pass */
@@ -1285,6 +1386,7 @@ assign_passes(struct pcx_scene *s, uint32_t first, uint32_t count,
          p++;
       if (p == (int) npass) {
          memcpy(s->pass_box[npass], bx, sizeof(bx));
+         memset(s->pass_mask[npass], 0, sizeof(s->pass_mask[npass]));
          s->pass_vset[npass] = o->vset;
          npass++;
       } else {
@@ -1297,6 +1399,8 @@ assign_passes(struct pcx_scene *s, uint32_t first, uint32_t count,
          u[2] = bx[2] > u[2] ? bx[2] : u[2];
          u[3] = bx[3] > u[3] ? bx[3] : u[3];
       }
+      for (y = bx[1] - ty0; y <= bx[3] - ty0; y++)
+         s->pass_mask[p][y] |= m[y];
       s->pass_of[i] = p;
    }
    return npass;
@@ -1344,6 +1448,7 @@ rs_list_pass(struct pcx_scene *s, struct pcx_rs *r, uint32_t first,
          continue;
       if (!open) {
          rs_obj(r, s->trans_ptr);
+         r->passes++;
          open = true;
       }
       rs_obj(r, bn->word);
@@ -1379,6 +1484,7 @@ emit_tile(struct pcx_scene *s, struct pcx_rs *r, unsigned tx, unsigned ty,
    rs_put(r, PCX_REG_COMPULSARY | (y << PCX_REG_YPOS_SHIFT) |
              (tx << PCX_REG_XPOS_SHIFT) | ((h - 1) << PCX_REG_YSIZE_SHIFT));
    r->planes = 0;
+   r->passes = 0;
    rs_obj(r, s->clear ? s->bg_clear : s->bg_keep);
    /* equal depths: the later object in the list wins, so GL_LESS objects go in reverse */
    for (i = count; i-- > 0;)
@@ -1424,6 +1530,7 @@ emit_tile(struct pcx_scene *s, struct pcx_rs *r, unsigned tx, unsigned ty,
       bool hl = false, fog = false;
 
       rs_obj(r, s->trans_ptr);
+      r->passes++;
       for (i = 0; i < nobj; i++) {
          if (s->pass_of[i] != p)
             continue;
@@ -1441,6 +1548,7 @@ emit_tile(struct pcx_scene *s, struct pcx_rs *r, unsigned tx, unsigned ty,
          if (!(e ? fog : hl))
             continue;
          rs_obj(r, s->trans_ptr);
+         r->passes++;
          for (i = 0; i < nobj; i++) {
             const struct pcx_tobj *o = &s->tobjs[s->sorted[s->order[i]].tobj];
             const uint32_t w = e ? o->fog_word : o->hl_word;
@@ -1454,6 +1562,16 @@ emit_tile(struct pcx_scene *s, struct pcx_rs *r, unsigned tx, unsigned ty,
    info->passes += npass;
    info->tiles++;
    info->objects += count;
+   if (count) {
+      unsigned b = 0;
+
+      if (r->passes)
+         for (b = 1; b < PCX_PASS_HIST - 1 && (1u << (b - 1)) < r->passes; b++)
+            ;
+      info->pass_hist[b]++;
+      if (r->passes > info->pass_max)
+         info->pass_max = r->passes;
+   }
 }
 
 bool

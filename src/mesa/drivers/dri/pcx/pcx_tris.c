@@ -17,6 +17,7 @@
 #include "main/colormac.h"
 #include "main/macros.h"
 #include "main/state.h"
+#include "util/os_time.h"
 #include "util/u_endian.h"
 
 #include "swrast/swrast.h"
@@ -122,6 +123,7 @@ pcx_ready(struct pcx_context *pmesa)
    }
    if (pmesa->st.depth == PCX_DEPTH_TEST)
       pmesa->scene_polarity = pmesa->polarity;
+   pmesa->scene_fogged |= pmesa->fog_on;
    return true;
 }
 
@@ -785,12 +787,20 @@ pcxSetVertexFormat(struct gl_context *ctx)
 static void
 pcxRenderStart(struct gl_context *ctx)
 {
+   if (PCX_DEBUG & DEBUG_STATS)
+      PCX_CONTEXT(ctx)->t_draw = os_time_get_nano();
    pcxSetVertexFormat(ctx);
 }
 
 static void
 pcxRenderFinish(struct gl_context *ctx)
 {
+   struct pcx_context *pmesa = PCX_CONTEXT(ctx);
+
+   if ((PCX_DEBUG & DEBUG_STATS) && pmesa->t_draw) {
+      pmesa->perf.ns_draw += os_time_get_nano() - pmesa->t_draw;
+      pmesa->t_draw = 0;
+   }
 }
 
 /**********************************************************************/
@@ -826,7 +836,7 @@ pcxSwRenderStart(struct gl_context *ctx)
 {
    struct pcx_context *pmesa = PCX_CONTEXT(ctx);
 
-   pcxRenderScene(pmesa, true);
+   pcxRenderScene(pmesa, PCX_R_FALLBACK);
    pmesa->sw_render_start(ctx);
 }
 

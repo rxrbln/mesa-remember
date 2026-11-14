@@ -54,6 +54,9 @@
 #define DRI_CONF_PCX_OVERFLOW(def) \
    DRI_CONF_OPT_I(pcx_overflow, def, 0, 1, \
                   "Full parameter memory: 0 render the scene so far and continue (later geometry in front), 1 drop (vendor)")
+#define DRI_CONF_PCX_PRESERVE_BACK(def) \
+   DRI_CONF_OPT_B(pcx_preserve_back, def, \
+                  "Keep the back buffer over SwapBuffers (else the next frame starts on the last clear colour: no target read)")
 #define DRI_CONF_PCX_TEX1555(def) \
    DRI_CONF_OPT_B(pcx_tex1555, def, "1555 and 444 textures (PCX2_003, transparency bit polarity inferred)")
 #define DRI_CONF_PCX_BLEND_FACTORS(def) \
@@ -75,6 +78,7 @@ struct pcx_quirks {
    bool hl_pass;
    uint8_t filter;
    bool overflow_drop;
+   bool preserve_back;
    bool tex1555;		/* 1555 / 444 (PCX2_003) */
    bool blend_factors;		/* control word 25 / 27 (PCX2_003) */
    bool surface_bilinear;	/* control word 17 (PCX2_003) */
@@ -93,11 +97,16 @@ struct pcx_screen {
    bool tested;
    uint64_t lmem_size;
    uint32_t max_param, max_w, max_h, banks, tsp_limit;
+   uint32_t plane_bytes;		/* PARAM plane area */
 
    /* textures in local memory, least recently used first (pcx_tex.c) */
    simple_mtx_t tex_lock;
    struct list_head textures;
    uint64_t tex_stamp;
+   /* local bos of renamed textures, reused once idle (oldest first) */
+   struct pcx_bo **free_bos;
+   unsigned nfree, free_cap;
+   uint64_t free_bytes;
 
    driOptionCache optionCache;
 };

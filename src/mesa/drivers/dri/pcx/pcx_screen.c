@@ -56,6 +56,7 @@ static const driOptionDescription pcx_driconf[] = {
    DRI_CONF_SECTION_PERFORMANCE
       DRI_CONF_PCX_POLYGONS(true)
       DRI_CONF_PCX_OVERFLOW(0)
+      DRI_CONF_PCX_PRESERVE_BACK(false)
    DRI_CONF_SECTION_END
    DRI_CONF_SECTION_DEBUG
       DRI_CONF_NO_RAST(false)
@@ -208,6 +209,7 @@ pcx_init_caps(struct pcx_screen *screen)
    q->hl_pass = driQueryOptionb(o, "pcx_highlight_pass");
    q->filter = driQueryOptioni(o, "pcx_filter");
    q->overflow_drop = driQueryOptioni(o, "pcx_overflow") == 1;
+   q->preserve_back = driQueryOptionb(o, "pcx_preserve_back");
    q->tex1555 = c->tex_1555_444 && driQueryOptionb(o, "pcx_tex1555");
    q->blend_factors = c->blend_factors && driQueryOptionb(o, "pcx_blend_factors");
    q->surface_bilinear = c->surface_bilinear;
@@ -260,24 +262,48 @@ pcxFillInModes(void)
    return (const __DRIconfig **) configs;
 }
 
-/* SwapBuffers and the loader's flushes: the frame's render */
+/*
+ * The loader's flushes render the frame; at SwapBuffers the back buffer
+ * becomes undefined (GLX), so the next frame need not read the target
+ */
 static void
-pcxDRI2Flush(__DRIdrawable *drawable)
+pcxDRI2FlushWithFlags(__DRIcontext *cPriv, __DRIdrawable *drawable,
+                      unsigned flags, enum __DRI2throttleReason reason)
 {
-   struct pcx_context *pmesa;
+   __DRIcontext *c = cPriv ? cPriv : drawable->driContextPriv;
+   struct pcx_context *pmesa = c ? c->driverPrivate : NULL;
+   const bool swap = reason == __DRI2_THROTTLE_SWAPBUFFER;
 
-   if (!drawable->driContextPriv || !drawable->driContextPriv->driverPrivate)
+   GET_CURRENT_CONTEXT(cur);
+
+   if (!pmesa)
       return;
-   pmesa = drawable->driContextPriv->driverPrivate;
-   pcxRenderScene(pmesa, false);
+   /* immediate mode vertices still queued belong to the frame */
+   if (cur == &pmesa->glCtx)
+      FLUSH_VERTICES(cur, 0, 0);
+   pcxRenderScene(pmesa, swap ? PCX_R_SWAP : PCX_R_FRONT);
+   if (swap) {
+      struct pcx_framebuffer *pfb = drawable->driverPrivate;
+
+      if (pfb && pfb->color_rb[1] && !pmesa->screen->q.preserve_back)
+         pfb->color_rb[1]->undefined = true;
+      pcxPerfFrame(pmesa);
+   }
    pmesa->glCtx.Driver.Flush(&pmesa->glCtx, 0);
 }
 
+static void
+pcxDRI2Flush(__DRIdrawable *drawable)
+{
+   pcxDRI2FlushWithFlags(NULL, drawable, __DRI2_FLUSH_DRAWABLE, __DRI2_THROTTLE_FLUSHFRONT);
+}
+
 static const struct __DRI2flushExtensionRec pcxFlushExtension = {
-   .base = { __DRI2_FLUSH, 3 },
+   .base = { __DRI2_FLUSH, 4 },
 
    .flush               = pcxDRI2Flush,
    .invalidate          = dri2InvalidateDrawable,
+   .flush_with_flags    = pcxDRI2FlushWithFlags,
 };
 
 static int
@@ -345,6 +371,8 @@ pcxDestroyScreen(__DRIscreen *sPriv)
 
    if (screen == NULL)
       return;
+   pcxTexFreeListDrain(screen);
+   free(screen->free_bos);
    pcx_bo_manager_fini(&screen->bom);
    simple_mtx_destroy(&screen->tex_lock);
    driDestroyOptionInfo(&screen->optionCache);
@@ -406,9 +434,14 @@ pcxInitScreen(__DRIscreen *sPriv)
    if (pcx_get_param(screen->fd, PCX_PARAM_FOG_RAMP, &v))
       goto fail;
    screen->tex.ramp = v;
-   if (screen->max_param < PCX_PARAM_PLANE_BYTES + PCX_PARAM_REGION_BYTES) {
+   /* planes up to the object pointer's reach (PCX_OBJ_ADDR_MASK) */
+   screen->plane_bytes = MIN2(screen->max_param, 4u * PCX_ISP_MAX_DWORDS);
+   screen->plane_bytes = (screen->plane_bytes - MIN2(screen->plane_bytes,
+                                                     PCX_PARAM_REGION_BYTES)) &
+                         ~(PCX_PARAM_PAGE - 1u);
+   if (screen->plane_bytes < PCX_PARAM_MIN_PLANE_BYTES) {
       fprintf(stderr, "pcx: PARAM bos of %u bytes, %u needed\n", screen->max_param,
-              PCX_PARAM_PLANE_BYTES + PCX_PARAM_REGION_BYTES);
+              PCX_PARAM_MIN_PLANE_BYTES + PCX_PARAM_REGION_BYTES);
       goto fail;
    }
 
@@ -507,9 +540,6 @@ pcx_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
        !screen->dri2.loader->getBuffersWithFormat)
       return;
 
-   /* the open render targets the old buffers */
-   if (pmesa->scene_open)
-      pcxRenderScene(pmesa, true);
    if (pmesa->front_buffer_dirty)
       pmesa->glCtx.Driver.Flush(&pmesa->glCtx, 0);
 
@@ -557,6 +587,9 @@ pcx_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
       rb->cpp = buffers[i].cpp;
       if (rb->bo && rb->bo->name == buffers[i].name)
          continue;
+      /* the open render targets the old buffer */
+      if (rb == pmesa->draw_rb && (pmesa->scene_open || pmesa->clear_pending))
+         pcxRenderScene(pmesa, PCX_R_DRAWBUF);
       if (PCX_DEBUG & DEBUG_DRI)
          fprintf(stderr, "pcx: buffer %d at %d, cpp %d, pitch %d\n",
                  buffers[i].name, buffers[i].attachment,

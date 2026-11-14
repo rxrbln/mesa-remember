@@ -80,6 +80,14 @@ void pcx_tex_build_level(const struct pcx_texplace *pl, const uint8_t *rgba,
                          unsigned stride, enum pcx_texfmt fmt,
                          enum pcx_texmod mod, uint8_t ref, uint16_t *out);
 
+/*
+ * An aligned b x b block of a 16 bit format map level (b a power of two):
+ * the b * b words from the block's twiddled address on, contiguous
+ */
+void pcx_tex_build_block(const uint8_t *rgba, unsigned stride, unsigned b,
+                         enum pcx_texfmt fmt, enum pcx_texmod mod, uint8_t ref,
+                         bool white, uint16_t *out);
+
 /* 16 bit words to little-endian DWORDs, the even address in the high half */
 void pcx_tex_pack_dwords(const uint16_t *words, unsigned count, uint32_t *dst);
 

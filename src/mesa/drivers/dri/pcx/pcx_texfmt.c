@@ -211,6 +211,25 @@ pcx_tex_build_level(const struct pcx_texplace *pl, const uint8_t *rgba,
 }
 
 void
+pcx_tex_build_block(const uint8_t *rgba, unsigned stride, unsigned b,
+                    enum pcx_texfmt fmt, enum pcx_texmod mod, uint8_t ref,
+                    bool white, uint16_t *out)
+{
+   unsigned x, y;
+
+   for (y = 0; y < b; y++)
+      for (x = 0; x < b; x++) {
+         uint8_t c[4];
+
+         memcpy(c, rgba + (size_t) y * stride + 4 * x, 4);
+         if (white)
+            c[0] = c[1] = c[2] = 255;
+         modify(c, mod, ref);
+         out[pcx_twiddle(x, y)] = texel(c, fmt);
+      }
+}
+
+void
 pcx_tex_pack_dwords(const uint16_t *words, unsigned count, uint32_t *dst)
 {
    unsigned i;

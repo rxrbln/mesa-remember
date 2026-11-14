@@ -24,4 +24,8 @@ bool pcxUpdateTextureState(struct gl_context *ctx, enum pcx_texmod mod,
 bool pcxEvictTextures(struct pcx_context *pmesa, uint64_t bytes);
 void pcxFreeTextures(struct pcx_context *pmesa);
 
+struct pcx_screen;
+/* Unreference the renamed local bos kept for reuse */
+void pcxTexFreeListDrain(struct pcx_screen *screen);
+
 #endif

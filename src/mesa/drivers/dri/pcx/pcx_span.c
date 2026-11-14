@@ -121,6 +121,8 @@ pcxMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
       return;
 
    pcxWaitRenderbuffer(pmesa, prb, mode);
+   if (mode & GL_MAP_WRITE_BIT)
+      prb->undefined = false;
    map = pcx_bo_map(prb->bo);
    if (!map)
       return;
@@ -188,7 +190,7 @@ pcxSpanRenderStart(struct gl_context *ctx)
 {
    struct pcx_context *pmesa = PCX_CONTEXT(ctx);
 
-   pcxRenderScene(pmesa, true);
+   pcxRenderScene(pmesa, PCX_R_FALLBACK);
    pmesa->soft_depth_used = true;
    _swrast_span_render_start(ctx);
 }

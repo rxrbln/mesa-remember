@@ -171,23 +171,25 @@ pcx_update_fog(struct gl_context *ctx)
    struct pcx_context *pmesa = PCX_CONTEXT(ctx);
    const double dmax = PCX_DEPTH_SCALE * 2147483648.0;
    const unsigned shift = (unsigned) ceil(log2(dmax / PCX_FOG_ENTRIES));
+   uint32_t table[PCX_FOG_ENTRIES], rgb32, amount;
    unsigned i, mid = 0;
    GLubyte rgb[3];
+   bool custom;
 
    for (i = 0; i < 3; i++)
       UNCLAMPED_FLOAT_TO_UBYTE(rgb[i], ctx->Fog.Color[i]);
-   pmesa->fog_rgb = ((uint32_t) rgb[0] << 16) | ((uint32_t) rgb[1] << 8) | rgb[2];
+   rgb32 = ((uint32_t) rgb[0] << 16) | ((uint32_t) rgb[1] << 8) | rgb[2];
 
    for (i = 0; i < PCX_FOG_ENTRIES; i++) {
       const float d = (float) (((double) i + 0.5) * (1u << shift) / 2147483648.0);
       const float a = gl_fog_amount(ctx, fog_distance(ctx, pmesa, d));
 
-      pmesa->fog_table[i] = (uint32_t) lrintf(CLAMP(a, 0.0f, 1.0f) * 255.0f);
+      table[i] = (uint32_t) lrintf(CLAMP(a, 0.0f, 1.0f) * 255.0f);
       mid += a > 0.03f && a < 0.97f;
    }
-   if (mid >= 12 && pmesa->screen->q.fog_table) {
-      pmesa->fog_custom = true;
-      pmesa->fog_amount = shift;
+   custom = mid >= 12 && pmesa->screen->q.fog_table;
+   if (custom) {
+      amount = shift;
    } else {
       float lo = 0.0f, hi = PCX_DEPTH_SCALE;
 
@@ -199,9 +201,17 @@ pcx_update_fog(struct gl_context *ctx)
          else
             hi = m;
       }
-      pmesa->fog_custom = false;
-      pmesa->fog_amount = (uint32_t) CLAMP(lrint(log2(MAX2(lo * 2147483648.0 / 128.0, 1.0))), 0, 31);
+      amount = (uint32_t) CLAMP(lrint(log2(MAX2(lo * 2147483648.0 / 128.0, 1.0))), 0, 31);
    }
+   /* one fog per render: fogged geometry so far keeps its fog */
+   if (pmesa->scene_open && pmesa->scene_fogged &&
+       (rgb32 != pmesa->fog_rgb || amount != pmesa->fog_amount || custom != pmesa->fog_custom ||
+        (custom && memcmp(table, pmesa->fog_table, sizeof(table)))))
+      pcxRenderScene(pmesa, PCX_R_FOG);
+   pmesa->fog_rgb = rgb32;
+   pmesa->fog_amount = amount;
+   pmesa->fog_custom = custom;
+   memcpy(pmesa->fog_table, table, sizeof(table));
    if (pmesa->scene_open)
       pcx_scene_set_fog(&pmesa->scene, pmesa->fog_amount, pmesa->fog_rgb);
 }
@@ -238,7 +248,7 @@ pcxUpdateDrawBuffer(struct gl_context *ctx)
       rb = NULL;
 
    if (rb != pmesa->draw_rb && pmesa->scene_open)
-      pcxRenderScene(pmesa, true);
+      pcxRenderScene(pmesa, PCX_R_DRAWBUF);
    pmesa->draw_rb = rb;
    pmesa->NewGLState |= _NEW_VIEWPORT | _NEW_SCISSOR;
    pcxCalcViewport(ctx);
@@ -359,7 +369,7 @@ pcxUpdateHWState(struct gl_context *ctx)
    /* one depth mapping per render */
    if (st->depth == PCX_DEPTH_TEST && pmesa->scene_open &&
        pmesa->scene_polarity && pmesa->scene_polarity != polarity)
-      pcxRenderScene(pmesa, true);
+      pcxRenderScene(pmesa, PCX_R_POLARITY);
 
    /* blending: native source over, the PCX2_003 factors, approximations */
    trans = bl != BL_OPAQUE && bl != BL_INVISIBLE;

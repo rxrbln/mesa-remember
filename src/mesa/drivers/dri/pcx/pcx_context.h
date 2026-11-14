@@ -39,10 +39,16 @@
 
 #define PCX_MAX_TEXTURE_SIZE		(1 << PCX_MAX_TEX_LOG2)
 
-/* PARAM bo layout: the verified 1 MB planes + 1 MB region area (GUIDE 3) */
-#define PCX_PARAM_PLANE_BYTES		(1024 * 1024)
-#define PCX_PARAM_REGION_BYTES		(1024 * 1024)
-#define PCX_TSP_BYTES			(512 * 1024)
+/*
+ * PARAM bo layout: the region area holds tiles x support words plus a
+ * word per binned object (well below 512 KB at 1024 x 768), the planes
+ * get the rest of the 2 MB TLB space (GUIDE 3)
+ */
+#define PCX_PARAM_REGION_BYTES		(512 * 1024)
+#define PCX_PARAM_MIN_PLANE_BYTES	(512 * 1024)
+/* TSP bos sized by use: grown after a full render, shrunk to twice the peak */
+#define PCX_TSP_MIN_BYTES		(128 * 1024)
+#define PCX_TSP_WINDOW			64	/* renders per resize decision */
 
 /* Depth plane scale (INVZ_DEFAULT_SCALE_VALUE) */
 #define PCX_DEPTH_SCALE			0.01f
@@ -70,13 +76,18 @@ struct pcx_tex_variant {
    uint32_t flip;		/* PCX_TSP_FLIP_* */
    bool mipmap;
    uint64_t scene_gen;		/* referenced by the open scene */
+
+   /* GL image changes since the build: whole images or boxes per level */
+   bool dirty_all;
+   uint16_t dirty_levels;
+   int16_t box[PCX_MAX_TEX_LOG2 + 1][4];	/* x0, y0, x1, y1 (exclusive) */
 };
 
 struct pcx_tex_obj {
    struct gl_texture_object base;
    struct pcx_tex_variant *var;
    unsigned nvar, var_cap;
-   bool dirty;			/* images changed since the variants were built */
+   bool dirty;			/* a variant has image changes to apply */
    uint64_t stamp;		/* last use (LRU eviction) */
    struct list_head link;	/* screen->textures */
 };
@@ -94,6 +105,7 @@ struct pcx_renderbuffer {
    unsigned pitch;		/* bytes */
    __DRIdrawable *dPriv;
    uint64_t seqno;		/* last render into it */
+   bool undefined;		/* back buffer after a swap: the next scene paints the background */
 
    GLbitfield map_mode;
 
@@ -118,7 +130,49 @@ struct pcx_framebuffer {
 struct pcx_param_set {
    struct pcx_bo *param, *tsp;
    uint32_t *isp, *tspmap;
+   uint32_t tsp_bytes;
    uint64_t seqno;
+};
+
+/* Why a scene was rendered (PCX_DEBUG=stats) */
+enum pcx_reason {
+   PCX_R_SWAP,
+   PCX_R_FINISH,
+   PCX_R_FRONT,			/* front buffer flush */
+   PCX_R_MAKECURRENT,
+   PCX_R_READBACK,		/* CPU access to the target */
+   PCX_R_FALLBACK,		/* swrast draws */
+   PCX_R_CLEAR,			/* scissored / depth clear after geometry */
+   PCX_R_POLARITY,		/* depth mapping change */
+   PCX_R_PLANES,		/* plane memory full */
+   PCX_R_REGION,		/* region area full */
+   PCX_R_TSP,			/* TSP memory full */
+   PCX_R_TILE,			/* per tile plane budget */
+   PCX_R_HOST,			/* host memory */
+   PCX_R_TEXMEM,		/* local memory for textures */
+   PCX_R_FOG,			/* fog change mid scene */
+   PCX_R_PAINTER,		/* depth tested geometry behind a painter object */
+   PCX_R_DRAWBUF,		/* draw buffer change */
+   PCX_R_DESTROY,
+   PCX_R_COUNT,
+};
+
+/* Counters and times of the frames since the last print */
+struct pcx_perf {
+   unsigned frames;
+   unsigned renders[PCX_R_COUNT];
+   unsigned submits, skipped;	/* skipped: empty flushes that rendered nothing */
+   uint64_t t_last;		/* ns of the last print */
+   uint64_t ns_draw, ns_finish, ns_submit, ns_wait;
+   uint64_t tiles, objects, passes;
+   uint32_t isp_max, tsp_max, region_max;
+   unsigned pass_hist[PCX_PASS_HIST];
+   unsigned pass_max;
+   unsigned tex_builds, tex_inplace, tex_renames, tex_reuse, tex_evicts, tex_enospc;
+   uint64_t tex_bytes;		/* texels written to local memory */
+   unsigned bitmaps, bitmap_rects, bitmap_sw;
+   unsigned bg_fresh;		/* scenes opened on an undefined back buffer */
+   unsigned tsp_resizes;
 };
 
 struct pcx_context;
@@ -151,10 +205,14 @@ struct pcx_context {
    int scene_filter;		/* -1: no textured draw yet */
    struct pcx_param_set *sets;
    unsigned nsets, cur;
+   uint32_t tsp_want;		/* TSP bo size for the next scenes */
+   uint32_t tsp_peak;		/* TSP bytes used, the window's maximum */
+   unsigned tsp_renders;
    struct pcx_bo **scene_bos;	/* LOCAL bos the render reads */
    unsigned nscene_bos, scene_bos_cap;
    bool clear_pending;
    uint32_t clear_rgb;
+   bool scene_fogged;		/* the open scene holds per pixel fogged geometry */
 
    /* Per pixel fog of the render */
    bool fog_on;
@@ -183,6 +241,7 @@ struct pcx_context {
    pcx_tri_func draw_tri;
 
    struct pcx_renderbuffer *draw_rb;
+   __DRIdrawable *bound_draw, *bound_read;	/* of the last MakeCurrent */
    bool front_buffer_dirty;
    bool soft_depth_used;	/* swrast drew since its depth buffer was cleared */
 
@@ -201,6 +260,11 @@ struct pcx_context {
 
    uint64_t last_seqno;
    bool lost;			/* a SUBMIT failed: further renders dropped */
+
+   struct hash_table *bitmaps;	/* glBitmap rectangle lists (pcx_bitmap.c) */
+
+   struct pcx_perf perf;
+   uint64_t t_draw;		/* RenderStart of the running draw */
 
    driOptionCache optionCache;
 };

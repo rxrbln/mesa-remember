@@ -31,6 +31,7 @@ struct pcx_bo {
    uint32_t handle;		/* on the pcx device */
    uint32_t name;		/* DRI2 name of an imported target, 0 else */
    uint32_t domain;		/* PCX_GEM_DOMAIN_* */
+   uint32_t flags;		/* PCX_GEM_LOCAL_* of the creation */
    uint64_t size;
    uint64_t offset;		/* LOCAL: byte offset in local memory */
    int dmabuf;			/* imported target: CPU mapping, -1 else */

@@ -22,6 +22,7 @@
 #include "main/formats.h"
 #include "main/glformats.h"
 #include "swrast/swrast.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
 
@@ -88,13 +89,38 @@ pcxDeleteTexture(struct gl_context *ctx, struct gl_texture_object *texObj)
    _mesa_delete_texture_object(ctx, texObj);
 }
 
+/* Writes: the box of the level joins every variant's dirty boxes */
 static void
 pcxMapTextureImage(struct gl_context *ctx, struct gl_texture_image *texImage,
                    GLuint slice, GLuint x, GLuint y, GLuint w, GLuint h,
                    GLbitfield mode, GLubyte **map, GLint *stride)
 {
    if (mode & GL_MAP_WRITE_BIT) {
-      pcx_tex_obj(texImage->TexObject)->dirty = true;
+      struct pcx_tex_obj *t = pcx_tex_obj(texImage->TexObject);
+      const int k = (int) texImage->Level - t->base.Attrib.BaseLevel;
+      unsigned i;
+
+      for (i = 0; i < t->nvar; i++) {
+         struct pcx_tex_variant *v = &t->var[i];
+
+         if (k < 0 || k > PCX_MAX_TEX_LOG2 || slice) {
+            v->dirty_all |= k >= 0;
+            continue;
+         }
+         if (!(v->dirty_levels & (1u << k))) {
+            v->box[k][0] = x;
+            v->box[k][1] = y;
+            v->box[k][2] = x + w;
+            v->box[k][3] = y + h;
+            v->dirty_levels |= 1u << k;
+         } else {
+            v->box[k][0] = MIN2(v->box[k][0], (int) x);
+            v->box[k][1] = MIN2(v->box[k][1], (int) y);
+            v->box[k][2] = MAX2(v->box[k][2], (int) (x + w));
+            v->box[k][3] = MAX2(v->box[k][3], (int) (y + h));
+         }
+      }
+      t->dirty = true;
       PCX_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
    }
    _swrast_map_teximage(ctx, texImage, slice, x, y, w, h, mode, map, stride);
@@ -104,9 +130,92 @@ static GLboolean
 pcxAllocTextureImageBuffer(struct gl_context *ctx,
                            struct gl_texture_image *texImage)
 {
-   pcx_tex_obj(texImage->TexObject)->dirty = true;
+   struct pcx_tex_obj *t = pcx_tex_obj(texImage->TexObject);
+   unsigned i;
+
+   for (i = 0; i < t->nvar; i++)
+      t->var[i].dirty_all = true;
+   t->dirty = true;
    PCX_CONTEXT(ctx)->NewGLState |= _NEW_TEXTURE;
    return _swrast_alloc_texture_image_buffer(ctx, texImage);
+}
+
+/*
+ * Renamed bos wait in the screen's free list until no scene and no
+ * render uses them; the oldest go beyond 1 / 8 of local memory
+ */
+static void
+release_local(struct pcx_context *pmesa, struct pcx_bo *bo)
+{
+   struct pcx_screen *screen = pmesa->screen;
+   struct pcx_bo *drop = NULL;
+
+   if (!bo)
+      return;
+   simple_mtx_lock(&screen->tex_lock);
+   if (screen->nfree == screen->free_cap) {
+      const unsigned cap = screen->free_cap ? 2 * screen->free_cap : 16;
+      struct pcx_bo **n = realloc(screen->free_bos, cap * sizeof(*n));
+
+      if (!n) {
+         simple_mtx_unlock(&screen->tex_lock);
+         pcx_bo_unref(bo);
+         return;
+      }
+      screen->free_bos = n;
+      screen->free_cap = cap;
+   }
+   screen->free_bos[screen->nfree++] = bo;
+   screen->free_bytes += bo->size;
+   while (screen->free_bytes > screen->lmem_size / 8 && screen->nfree > 1) {
+      drop = screen->free_bos[0];
+      screen->free_bytes -= drop->size;
+      memmove(screen->free_bos, screen->free_bos + 1,
+              --screen->nfree * sizeof(*screen->free_bos));
+      pcx_bo_unref(drop);
+   }
+   simple_mtx_unlock(&screen->tex_lock);
+}
+
+/* An idle free list bo of this size: no GEM_CREATE, no kernel clear */
+static struct pcx_bo *
+reuse_local(struct pcx_context *pmesa, uint64_t size, uint32_t flags)
+{
+   struct pcx_screen *screen = pmesa->screen;
+   const uint64_t bytes = (flags & PCX_GEM_LOCAL_MIRROR) ? 2 * size : size;
+   struct pcx_bo *bo = NULL;
+   unsigned i;
+
+   simple_mtx_lock(&screen->tex_lock);
+   for (i = 0; i < screen->nfree; i++) {
+      struct pcx_bo *b = screen->free_bos[i];
+
+      if (b->size != bytes || b->flags != flags || p_atomic_read(&b->refcount) != 1 ||
+          pcx_bo_busy(b))
+         continue;
+      bo = b;
+      screen->free_bytes -= b->size;
+      memmove(screen->free_bos + i, screen->free_bos + i + 1,
+              (--screen->nfree - i) * sizeof(*screen->free_bos));
+      break;
+   }
+   simple_mtx_unlock(&screen->tex_lock);
+   if (bo)
+      pmesa->perf.tex_reuse++;
+   return bo;
+}
+
+void
+pcxTexFreeListDrain(struct pcx_screen *screen)
+{
+   unsigned i;
+
+   simple_mtx_lock(&screen->tex_lock);
+   for (i = 0; i < screen->nfree; i++)
+      pcx_bo_unref(screen->free_bos[i]);
+   screen->nfree = 0;
+   screen->free_bytes = 0;
+   simple_mtx_unlock(&screen->tex_lock);
 }
 
 bool
@@ -127,6 +236,7 @@ pcxEvictTextures(struct pcx_context *pmesa, uint64_t bytes)
             continue;
          }
          freed += v->bo ? v->bo->size : 0;
+         pmesa->perf.tex_evicts += v->bo != NULL;
          pcx_bo_reference(&v->bo, NULL);
       }
       t->nvar = j;
@@ -152,14 +262,25 @@ alloc_local(struct pcx_context *pmesa, uint64_t size, uint32_t flags)
    struct pcx_screen *screen = pmesa->screen;
    struct pcx_bo *bo;
 
+   bo = reuse_local(pmesa, size, flags);
+   if (bo)
+      return bo;
    for (;;) {
       bo = pcx_bo_create(&screen->bom, size, PCX_GEM_DOMAIN_LOCAL, flags, 0);
-      if (bo || !pcxEvictTextures(pmesa, (flags & PCX_GEM_LOCAL_MIRROR) ? 2 * size : size))
+      if (bo)
+         break;
+      /* the free list first, then the least recently used textures */
+      if (screen->nfree) {
+         pcxTexFreeListDrain(screen);
+         continue;
+      }
+      if (!pcxEvictTextures(pmesa, (flags & PCX_GEM_LOCAL_MIRROR) ? 2 * size : size))
          break;
    }
    if (!bo && pmesa->scene_open && !pcx_scene_empty(&pmesa->scene)) {
       /* the open scene's textures: render it, then they can go */
-      pcxRenderScene(pmesa, true);
+      pcxRenderScene(pmesa, PCX_R_TEXMEM);
+      pmesa->perf.tex_enospc++;
       pcxEvictTextures(pmesa, 0);
       bo = pcx_bo_create(&screen->bom, size, PCX_GEM_DOMAIN_LOCAL, flags, 0);
    }
@@ -249,7 +370,8 @@ build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
 
    pcx_tex_layout(&l, p->log2, p->mipmap, p->fmt);
    bank = ALIGN((uint64_t) l.span * 2, 64);
-   v->bo = alloc_local(pmesa, bank, l.mipmap ? PCX_GEM_LOCAL_MIRROR : 0);
+   if (!v->bo)
+      v->bo = alloc_local(pmesa, bank, l.mipmap ? PCX_GEM_LOCAL_MIRROR : 0);
    if (!v->bo)
       return false;
    map = pcx_bo_map(v->bo);
@@ -298,6 +420,7 @@ build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
       } else {
          pcx_tex_pack_dwords(words, count, (uint32_t *) (map + off));
       }
+      pmesa->perf.tex_bytes += MAX2(count * 2, 4);
       free(prev);
       prev = cur;
       pw = cw;
@@ -309,9 +432,113 @@ build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
       pcx_bo_reference(&v->bo, NULL);
       return false;
    }
+   pmesa->perf.tex_builds++;
    v->texword = pcx_tex_control(&l, (uint32_t) (v->bo->offset >> 1));
    v->mipmap = l.mipmap;
    v->log2 = p->log2;
+   return true;
+}
+
+/*
+ * The dirty boxes of an idle variant converted in place: aligned blocks
+ * of up to 8 x 8 texels, each a contiguous twiddled range; only maps the
+ * GL images fill exactly (square power of two, repeat, every level a GL
+ * image, 16 bit texels)
+ */
+static bool
+update_in_place(struct pcx_context *pmesa, struct gl_texture_object *tobj,
+                const struct pcx_vparams *p, struct pcx_tex_variant *v)
+{
+   struct gl_context *ctx = &pmesa->glCtx;
+   const int base = tobj->Attrib.BaseLevel;
+   const unsigned n = 1u << p->log2, levels = v->mipmap ? p->log2 + 1 : 1;
+   struct pcx_texlayout l;
+   uint16_t words[64];
+   uint8_t *map;
+   uint64_t bank;
+   unsigned k;
+
+   if (v->dirty_all || p->fmt == PCX_TF_332 || p->place_s != PCX_PLACE_REPEAT ||
+       p->place_t != PCX_PLACE_REPEAT || p->gw != n || p->gh != n ||
+       tobj->Target != GL_TEXTURE_2D || (v->mipmap && base + (int) p->log2 > tobj->_MaxLevel))
+      return false;
+   for (k = 0; k < levels; k++) {
+      const struct gl_texture_image *img = tobj->Image[0][base + k];
+
+      if (!img || img->Width != MAX2(n >> k, 1) || img->Height != MAX2(n >> k, 1))
+         return false;
+   }
+   map = pcx_bo_map(v->bo);
+   if (!map)
+      return false;
+   pcx_tex_layout(&l, p->log2, v->mipmap, p->fmt);
+   bank = ALIGN((uint64_t) l.span * 2, 64);
+
+   for (k = 0; k < levels; k++) {
+      struct gl_texture_image *img = tobj->Image[0][base + k];
+      const unsigned nk = MAX2(n >> k, 1), lk = p->log2 - k, b = MIN2(nk, 8);
+      const uint64_t off = (l.level_bank[lk] ? bank : 0) + (uint64_t) l.level_off[lk] * 2;
+      int x0, y0, x1, y1, bx, by;
+      GLubyte *src;
+      GLint stride;
+
+      if (!(v->dirty_levels & (1u << k)))
+         continue;
+      x0 = CLAMP(v->box[k][0], 0, (int) nk) & ~(int) (b - 1);
+      y0 = CLAMP(v->box[k][1], 0, (int) nk) & ~(int) (b - 1);
+      x1 = ALIGN(CLAMP(v->box[k][2], 0, (int) nk), b);
+      y1 = ALIGN(CLAMP(v->box[k][3], 0, (int) nk), b);
+      if (x0 >= x1 || y0 >= y1)
+         continue;
+      ctx->Driver.MapTextureImage(ctx, img, 0, x0, y0, x1 - x0, y1 - y0, GL_MAP_READ_BIT,
+                                  &src, &stride);
+      if (!src)
+         return false;
+      for (by = y0; by < y1; by += b)
+         for (bx = x0; bx < x1; bx += b) {
+            pcx_tex_build_block(src + (ptrdiff_t) (by - y0) * stride + 4 * (bx - x0), stride,
+                                b, p->fmt, p->mod, p->ref, p->alpha_only, words);
+            if (l.mipmap && (l.level_off[lk] & 1))
+               *(uint32_t *) (map + off - 2) = pcx_le32(words[0]);
+            else
+               pcx_tex_pack_dwords(words, b * b,
+                                   (uint32_t *) (map + off + 2 * (uint64_t) pcx_twiddle(bx, by)));
+            pmesa->perf.tex_bytes += MAX2(b * b * 2, 4);
+         }
+      ctx->Driver.UnmapTextureImage(ctx, img, 0);
+   }
+   pmesa->perf.tex_inplace++;
+   return true;
+}
+
+/*
+ * A variant with image changes: in place when no scene and no render
+ * uses its bo, else rebuilt into another bo (the old one waits in the
+ * free list until idle)
+ */
+static bool
+update_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
+               const struct pcx_vparams *p, struct pcx_tex_variant *v)
+{
+   const bool idle = p_atomic_read(&v->bo->refcount) == 1 && !pcx_bo_busy(v->bo);
+   struct pcx_tex_variant nv;
+
+   if (!idle || !update_in_place(pmesa, tobj, p, v)) {
+      nv = *v;
+      if (!idle) {
+         release_local(pmesa, nv.bo);
+         nv.bo = NULL;
+         pmesa->perf.tex_renames++;
+      }
+      if (!build_variant(pmesa, tobj, p, &nv)) {
+         v->bo = NULL;
+         return false;
+      }
+      *v = nv;
+   }
+   v->dirty_all = false;
+   v->dirty_levels = 0;
+   v->scene_gen = 0;
    return true;
 }
 
@@ -463,17 +690,35 @@ pcxUpdateTextureState(struct gl_context *ctx, enum pcx_texmod mod, uint8_t ref,
       UNCLAMPED_FLOAT_TO_UBYTE(bc[i], samp->Attrib.state.border_color.f[i]);
    memcpy(&p.border, bc, 4);
 
-   if (t->dirty) {
-      free_variants(t);
-      t->dirty = false;
-   }
    const uint32_t key = VKEY(p.fmt, p.mod, p.ref, p.place_s, p.place_t,
                              flip_s | flip_t << 1, p.mipmap, p.log2);
+   if (t->dirty) {
+      unsigned j = 0;
+
+      /* changed variants other than this one go: rebuilt when used again */
+      for (i = 0; i < t->nvar; i++) {
+         struct pcx_tex_variant *u = &t->var[i];
+
+         if ((u->dirty_all || u->dirty_levels) &&
+             (u->key != key || u->border != p.border)) {
+            release_local(pmesa, u->bo);
+            continue;
+         }
+         t->var[j++] = *u;
+      }
+      t->nvar = j;
+      t->dirty = false;
+   }
    for (i = 0; i < t->nvar; i++)
       if (t->var[i].key == key && t->var[i].border == p.border) {
          v = &t->var[i];
          break;
       }
+   if (v && (v->dirty_all || v->dirty_levels) && !update_variant(pmesa, tobj, &p, v)) {
+      /* drawn untextured; the variant is gone */
+      *v = t->var[--t->nvar];
+      return false;
+   }
    if (!v) {
       struct pcx_tex_variant nv;
 

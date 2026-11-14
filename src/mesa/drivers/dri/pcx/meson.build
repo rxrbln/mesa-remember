@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 files_pcx = files(
+  'pcx_bitmap.c',
   'pcx_bo.c',
   'pcx_bo.h',
   'pcx_context.c',

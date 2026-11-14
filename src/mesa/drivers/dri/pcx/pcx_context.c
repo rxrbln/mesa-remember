@@ -27,6 +27,7 @@
 #include "main/state.h"
 #include "main/version.h"
 #include "main/vtxfmt.h"
+#include "util/os_time.h"
 #include "util/u_memory.h"
 #include "util/debug.h"
 
@@ -125,6 +126,7 @@ pcxCreateContext(gl_api api, const struct gl_config *glVisual,
    pcxInitTextureFuncs(&functions);
    pcxInitIoctlFuncs(&functions);
    pcxInitRenderbufferFuncs(&functions);
+   pcxInitBitmapFuncs(&functions);
 
    shareCtx = sharedContextPrivate ?
               &((struct pcx_context *) sharedContextPrivate)->glCtx : NULL;
@@ -144,6 +146,7 @@ pcxCreateContext(gl_api api, const struct gl_config *glVisual,
    _mesa_meta_init(ctx);
 
    PCX_DEBUG = parse_debug_string(getenv("PCX_DEBUG"), debug_control);
+   pmesa->perf.t_last = os_time_get_nano();
 
    /* one texture per surface (CAPS 2.4) */
    ctx->Const.MaxTextureUnits = 1;
@@ -238,9 +241,11 @@ pcxDestroyContext(__DRIcontext *driContextPriv)
    if (!pmesa)
       return;
    ctx = &pmesa->glCtx;
-   pcxRenderScene(pmesa, true);
-   if (PCX_DEBUG & DEBUG_STATS)
+   pcxRenderScene(pmesa, PCX_R_DESTROY);
+   if (PCX_DEBUG & DEBUG_STATS) {
+      pcxPerfPrint(pmesa);
       pcx_print_stats(pmesa);
+   }
 
    _mesa_meta_free(ctx);
    if (cur == ctx)
@@ -254,6 +259,7 @@ pcxDestroyContext(__DRIcontext *driContextPriv)
    pcxFiniParamSets(pmesa);
    pcx_scene_fini(&pmesa->scene);
    free(pmesa->vtris);
+   pcxBitmapCacheFini(pmesa);
    driDestroyOptionCache(&pmesa->optionCache);
    align_free(pmesa);
    driContextPriv->driverPrivate = NULL;
@@ -269,14 +275,19 @@ pcxMakeCurrent(__DRIcontext *driContextPriv, __DRIdrawable *driDrawPriv,
 
    pmesa = driContextPriv ? driContextPriv->driverPrivate : NULL;
    if (curCtx && (struct pcx_context *) curCtx != pmesa) {
-      pcxRenderScene(PCX_CONTEXT(curCtx), true);
+      pcxRenderScene(PCX_CONTEXT(curCtx), PCX_R_MAKECURRENT);
       _mesa_flush(curCtx);
    }
    if (!pmesa) {
       _mesa_make_current(NULL, NULL, NULL);
       return GL_TRUE;
    }
-   pcxRenderScene(pmesa, true);
+   /* rebinding the current context to its drawables renders nothing */
+   if ((struct pcx_context *) curCtx != pmesa || pmesa->bound_draw != driDrawPriv ||
+       pmesa->bound_read != driReadPriv)
+      pcxRenderScene(pmesa, PCX_R_MAKECURRENT);
+   pmesa->bound_draw = driDrawPriv;
+   pmesa->bound_read = driReadPriv;
 
    if (driDrawPriv == NULL && driReadPriv == NULL) {
       drfb = _mesa_get_incomplete_framebuffer();
@@ -305,8 +316,10 @@ pcxUnbindContext(__DRIcontext *driContextPriv)
 {
    struct pcx_context *pmesa = driContextPriv->driverPrivate;
 
-   if (pmesa)
-      pcxRenderScene(pmesa, true);
+   if (pmesa) {
+      pcxRenderScene(pmesa, PCX_R_MAKECURRENT);
+      pmesa->bound_draw = pmesa->bound_read = NULL;
+   }
    _mesa_make_current(NULL, NULL, NULL);
    return GL_TRUE;
 }

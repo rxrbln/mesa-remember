@@ -171,6 +171,20 @@ struct pcx_tobj {
    uint32_t hl_word, fog_word;	/* 0: none */
    uint16_t vset;		/* volume set of a shadow flagged object */
    bool sortable;
+   uint16_t nedge;		/* edge planes at tedges[edge0] (pass coverage) */
+   uint32_t edge0;
+};
+
+#define PCX_PASS_HIST	8	/* passes per tile: 0, 1, 2, 3-4, 5-8, 9-16, 17-32, more */
+
+/* Why a primitive did not fit */
+enum pcx_full {
+   PCX_FULL_NONE,
+   PCX_FULL_PLANES,
+   PCX_FULL_REGION,
+   PCX_FULL_TSP,
+   PCX_FULL_TILE,
+   PCX_FULL_HOST,
 };
 
 struct pcx_render_info {
@@ -186,6 +200,8 @@ struct pcx_render_info {
    unsigned tiles;		/* tile headers emitted */
    unsigned objects;		/* object pointers emitted */
    unsigned passes;		/* translucent passes */
+   unsigned pass_hist[PCX_PASS_HIST];	/* tiles with geometry by passes incl. extras */
+   unsigned pass_max;
 };
 
 struct pcx_stats {
@@ -208,6 +224,7 @@ struct pcx_scene {
    bool clear;			/* background paints clear_color */
    uint32_t clear_color;
    bool has_geometry;
+   uint8_t full;		/* enum pcx_full of the last failed primitive */
 
    /* region stream estimate and per tile plane counts */
    uint32_t region_est;
@@ -218,6 +235,8 @@ struct pcx_scene {
    uint32_t nbins, bins_cap;
    struct pcx_tobj *tobjs;
    uint32_t ntobjs, tobjs_cap;
+   float (*tedges)[3];
+   uint32_t ntedges, tedges_cap;
 
    uint8_t bin_tie;		/* tie order flag of the object being binned */
    uint16_t bin_vset;		/* volume set of the opaque object being binned */
@@ -229,8 +248,8 @@ struct pcx_scene {
    uint16_t *pass_vset;
    uint32_t pass_vset_cap;
 
-   /* depth of the nearest geometry so far (painter's order) */
-   float bogus;
+   /* per tile depth of the nearest geometry so far (painter's order) */
+   float *tile_depth;
 
    /* fog of the scene */
    bool fog;
@@ -245,6 +264,8 @@ struct pcx_scene {
    uint32_t *pass_of, pass_cap;
    int16_t (*pass_box)[4];
    uint32_t pass_box_cap;
+   uint32_t (*pass_mask)[32];	/* pixels of each pass in the tile */
+   uint32_t pass_mask_cap;
    uint32_t *order, *order_tmp;
    uint32_t order_cap, order_tmp_cap;
 

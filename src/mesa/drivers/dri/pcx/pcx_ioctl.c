@@ -24,12 +24,37 @@
 #include "main/macros.h"
 #include "main/state.h"
 #include "swrast/swrast.h"
+#include "util/os_time.h"
 #include "util/u_endian.h"
+#include "util/u_math.h"
 
 #include "drm-uapi/pcx_drm.h"
 #include "pcx_context.h"
 #include "pcx_ioctl.h"
 #include "pcx_state.h"
+
+/* A TSP bo of bytes below the TSP limit; the old one stays when that fails */
+static bool
+tsp_resize(struct pcx_context *pmesa, struct pcx_param_set *set, uint32_t bytes)
+{
+   struct pcx_screen *screen = pmesa->screen;
+   struct pcx_bo *bo;
+   uint32_t *map;
+
+   bo = pcx_bo_create(&screen->bom, bytes, PCX_GEM_DOMAIN_LOCAL, PCX_GEM_LOCAL_TSP, 0);
+   if (!bo)
+      return false;
+   map = pcx_bo_map(bo);
+   if (!map || bo->offset + bytes > screen->tsp_limit) {
+      pcx_bo_unref(bo);
+      return false;
+   }
+   pcx_bo_reference(&set->tsp, NULL);
+   set->tsp = bo;
+   set->tspmap = map;
+   set->tsp_bytes = bytes;
+   return true;
+}
 
 bool
 pcxInitParamSets(struct pcx_context *pmesa)
@@ -41,18 +66,14 @@ pcxInitParamSets(struct pcx_context *pmesa)
    pmesa->sets = calloc(pmesa->nsets, sizeof(*pmesa->sets));
    if (!pmesa->sets)
       return false;
+   pmesa->tsp_want = PCX_TSP_MIN_BYTES;
    for (i = 0; i < pmesa->nsets; i++) {
       struct pcx_param_set *set = &pmesa->sets[i];
 
-      set->param = pcx_bo_create(&screen->bom, PCX_PARAM_PLANE_BYTES,
+      set->param = pcx_bo_create(&screen->bom, screen->plane_bytes,
                                  PCX_GEM_DOMAIN_PARAM, 0, PCX_PARAM_REGION_BYTES);
-      set->tsp = pcx_bo_create(&screen->bom, PCX_TSP_BYTES, PCX_GEM_DOMAIN_LOCAL,
-                               PCX_GEM_LOCAL_TSP, 0);
-      if (!set->param || !set->tsp)
-         return false;
-      set->isp = pcx_bo_map(set->param);
-      set->tspmap = pcx_bo_map(set->tsp);
-      if (!set->isp || !set->tspmap || set->tsp->offset + PCX_TSP_BYTES > screen->tsp_limit)
+      if (!set->param || !(set->isp = pcx_bo_map(set->param)) ||
+          !tsp_resize(pmesa, set, pmesa->tsp_want))
          return false;
    }
    return true;
@@ -92,6 +113,21 @@ pcxSceneRefBo(struct pcx_context *pmesa, struct pcx_bo *bo)
    pcx_bo_reference(&pmesa->scene_bos[pmesa->nscene_bos++], bo);
 }
 
+/* GEM_WAIT, timed under PCX_DEBUG=stats */
+int
+pcxWaitBo(struct pcx_context *pmesa, struct pcx_bo *bo, uint32_t flags)
+{
+   uint64_t t0;
+   int ret;
+
+   if (!(PCX_DEBUG & DEBUG_STATS))
+      return pcx_bo_wait(bo, flags);
+   t0 = os_time_get_nano();
+   ret = pcx_bo_wait(bo, flags);
+   pmesa->perf.ns_wait += os_time_get_nano() - t0;
+   return ret;
+}
+
 bool
 pcxSceneOpen(struct pcx_context *pmesa)
 {
@@ -105,19 +141,27 @@ pcxSceneOpen(struct pcx_context *pmesa)
       return false;
    set = &pmesa->sets[pmesa->cur];
    if (set->seqno) {
-      pcx_bo_wait(set->param, 0);
-      pcx_bo_wait(set->tsp, 0);
+      pcxWaitBo(pmesa, set->param, 0);
+      pcxWaitBo(pmesa, set->tsp, 0);
    }
+   if (set->tsp_bytes != pmesa->tsp_want && tsp_resize(pmesa, set, pmesa->tsp_want))
+      pmesa->perf.tsp_resizes++;
    buf.isp = set->isp;
-   buf.isp_dwords = PCX_PARAM_PLANE_BYTES / 4;
+   buf.isp_dwords = pmesa->screen->plane_bytes / 4;
    buf.region_dwords = PCX_PARAM_REGION_BYTES / 4;
    buf.slot_dwords = 0;
    buf.tsp = set->tspmap;
-   buf.tsp_dwords = PCX_TSP_BYTES / 4;
+   buf.tsp_dwords = set->tsp_bytes / 4;
    buf.tsp_tag_base = set->tsp->offset >> 3;
    if (!pcx_scene_begin(&pmesa->scene, &buf, rb->base.Base.Width,
                         rb->base.Base.Height))
       return false;
+   /* a fresh back buffer: background in the last clear colour, nothing read */
+   if (rb->undefined && !pmesa->clear_pending) {
+      pmesa->clear_pending = true;
+      pmesa->perf.bg_fresh++;
+   }
+   rb->undefined = false;
    pcx_scene_set_clear(&pmesa->scene, pmesa->clear_pending, pmesa->clear_rgb);
    if (pmesa->fog_on)
       pcx_scene_set_fog(&pmesa->scene, pmesa->fog_amount, pmesa->fog_rgb);
@@ -125,6 +169,7 @@ pcxSceneOpen(struct pcx_context *pmesa)
    pmesa->scene_gen++;
    pmesa->scene_polarity = 0;
    pmesa->scene_filter = -1;
+   pmesa->scene_fogged = false;
    return true;
 }
 
@@ -150,6 +195,7 @@ submit(struct pcx_context *pmesa, const struct pcx_render_info *info)
    struct pcx_renderbuffer *rb = pmesa->draw_rb;
    struct drm_pcx_submit_bo *bos;
    struct drm_pcx_submit sub;
+   uint64_t t0 = 0;
    unsigned i;
 
    bos = malloc((pmesa->nscene_bos + 1) * sizeof(*bos));
@@ -185,6 +231,14 @@ submit(struct pcx_context *pmesa, const struct pcx_render_info *info)
    if (info->fogamount && pmesa->fog_custom)
       sub.state.fog_table = (uintptr_t) pmesa->fog_table;
 
+   if (PCX_DEBUG & DEBUG_STATS)
+      t0 = os_time_get_nano();
+   /*
+    * planes, TSP blocks and texels went through write-combining mappings:
+    * drained before the kernel starts the render (a locked operation on
+    * i586, which has no sfence)
+    */
+   __sync_synchronize();
    if (drmIoctl(screen->fd, DRM_IOCTL_PCX_SUBMIT, &sub)) {
       fprintf(stderr, "pcx: SUBMIT of %u region words failed: %s\n",
               info->region_dwords, strerror(errno));
@@ -194,29 +248,140 @@ submit(struct pcx_context *pmesa, const struct pcx_render_info *info)
       set->seqno = sub.seqno;
       rb->seqno = sub.seqno;
       pmesa->last_seqno = sub.seqno;
+      pmesa->perf.submits++;
    }
    free(bos);
 
-   if (PCX_DEBUG & DEBUG_STATS)
-      fprintf(stderr, "pcx: render %ux%u: %u tiles, %u objects, %u passes, "
-              "%u region / %u plane / %u TSP dwords\n", info->width, info->height,
-              info->tiles, info->objects, info->passes, info->region_dwords,
-              info->isp_used, info->tsp_used);
+   if (PCX_DEBUG & DEBUG_STATS) {
+      struct pcx_perf *pf = &pmesa->perf;
+
+      pf->ns_submit += os_time_get_nano() - t0;
+      pf->tiles += info->tiles;
+      pf->objects += info->objects;
+      pf->passes += info->passes;
+      pf->isp_max = MAX2(pf->isp_max, info->isp_used);
+      pf->tsp_max = MAX2(pf->tsp_max, info->tsp_used);
+      pf->region_max = MAX2(pf->region_max, info->region_dwords);
+      pf->pass_max = MAX2(pf->pass_max, info->pass_max);
+      for (i = 0; i < PCX_PASS_HIST; i++)
+         pf->pass_hist[i] += info->pass_hist[i];
+      if (PCX_DEBUG & DEBUG_IOCTL)
+         fprintf(stderr, "pcx: render %ux%u: %u tiles, %u objects, %u passes (max %u per tile), "
+                 "%u region / %u plane / %u TSP dwords\n", info->width, info->height,
+                 info->tiles, info->objects, info->passes, info->pass_max,
+                 info->region_dwords, info->isp_used, info->tsp_used);
+   }
+}
+
+static const char *const reason_names[PCX_R_COUNT] = {
+   [PCX_R_SWAP] = "swap", [PCX_R_FINISH] = "finish", [PCX_R_FRONT] = "front",
+   [PCX_R_MAKECURRENT] = "makecurrent", [PCX_R_READBACK] = "readback",
+   [PCX_R_FALLBACK] = "fallback", [PCX_R_CLEAR] = "clear", [PCX_R_POLARITY] = "polarity",
+   [PCX_R_PLANES] = "planes", [PCX_R_REGION] = "region", [PCX_R_TSP] = "tsp",
+   [PCX_R_TILE] = "tile", [PCX_R_HOST] = "host", [PCX_R_TEXMEM] = "texmem",
+   [PCX_R_FOG] = "fog", [PCX_R_PAINTER] = "painter", [PCX_R_DRAWBUF] = "drawbuf",
+   [PCX_R_DESTROY] = "destroy",
+};
+
+void
+pcxPerfPrint(struct pcx_context *pmesa)
+{
+   struct pcx_perf *pf = &pmesa->perf;
+   const uint64_t now = os_time_get_nano();
+   const double f = pf->frames ? pf->frames : 1, ms = 1e-6 / f;
+   unsigned i, renders = 0;
+   char buf[512];
+   int n = 0;
+
+   for (i = 0; i < PCX_R_COUNT; i++) {
+      renders += pf->renders[i];
+      if (pf->renders[i] && n < (int) sizeof(buf))
+         n += snprintf(buf + n, sizeof(buf) - n, " %s %u", reason_names[i], pf->renders[i]);
+   }
+   if (!renders && !pf->frames)
+      return;
+   buf[n < (int) sizeof(buf) ? n : (int) sizeof(buf) - 1] = 0;
+   fprintf(stderr, "pcx: %u frames, %.2f renders / frame (%u submits, %u empty skipped, "
+           "%u fresh back buffers):%s\n", pf->frames, renders / f, pf->submits, pf->skipped,
+           pf->bg_fresh, buf);
+   fprintf(stderr, "pcx:   ms / frame: wall %.2f draw %.2f finish %.2f submit %.2f wait %.2f\n",
+           pf->t_last && pf->frames ? (now - pf->t_last) * ms : 0.0, pf->ns_draw * ms,
+           pf->ns_finish * ms, pf->ns_submit * ms, pf->ns_wait * ms);
+   fprintf(stderr, "pcx:   per frame: %.0f tiles, %.0f objects, %.1f passes; max %u plane / "
+           "%u TSP / %u region dwords; passes per tile 0:%u 1:%u 2:%u 3-4:%u 5-8:%u "
+           "9-16:%u 17-32:%u more:%u (max %u)\n", pf->tiles / f, pf->objects / f,
+           pf->passes / f, pf->isp_max, pf->tsp_max, pf->region_max, pf->pass_hist[0],
+           pf->pass_hist[1], pf->pass_hist[2], pf->pass_hist[3], pf->pass_hist[4],
+           pf->pass_hist[5], pf->pass_hist[6], pf->pass_hist[7], pf->pass_max);
+   fprintf(stderr, "pcx:   TSP bo %u KB (%u resizes)\n", pmesa->tsp_want / 1024, pf->tsp_resizes);
+   fprintf(stderr, "pcx:   textures: %u builds, %u in place, %u renames (%u reused), "
+           "%u evictions, %u texmem renders, %.1f KB / frame written; bitmaps %u "
+           "(%u rects, %u swrast)\n", pf->tex_builds, pf->tex_inplace, pf->tex_renames,
+           pf->tex_reuse, pf->tex_evicts, pf->tex_enospc, pf->tex_bytes / 1024.0 / f,
+           pf->bitmaps, pf->bitmap_rects, pf->bitmap_sw);
+   memset(pf, 0, sizeof(*pf));
+   pf->t_last = now;
+}
+
+/* SwapBuffers: a frame ends */
+void
+pcxPerfFrame(struct pcx_context *pmesa)
+{
+   if (!(PCX_DEBUG & DEBUG_STATS))
+      return;
+   if (++pmesa->perf.frames >= PCX_PERF_FRAMES)
+      pcxPerfPrint(pmesa);
+}
+
+/*
+ * TSP bo sizes from use: double after a render that ran out, else the
+ * window's peak times two (at least PCX_TSP_MIN_BYTES), so textures get
+ * the rest of local memory
+ */
+static void
+tsp_track(struct pcx_context *pmesa, uint32_t used, bool full)
+{
+   const uint32_t max = MIN2(pmesa->screen->tsp_limit, (uint32_t) (pmesa->screen->lmem_size / 4));
+
+   pmesa->tsp_peak = MAX2(pmesa->tsp_peak, used);
+   if (full) {
+      pmesa->tsp_want = MIN2(2 * pmesa->tsp_want, max);
+      pmesa->tsp_peak = 0;
+      pmesa->tsp_renders = 0;
+   } else if (++pmesa->tsp_renders >= PCX_TSP_WINDOW) {
+      const uint32_t want = MAX2(util_next_power_of_two(2 * pmesa->tsp_peak), PCX_TSP_MIN_BYTES);
+
+      if (want < pmesa->tsp_want)
+         pmesa->tsp_want = MIN2(want, max);
+      pmesa->tsp_peak = 0;
+      pmesa->tsp_renders = 0;
+   }
 }
 
 void
-pcxRenderScene(struct pcx_context *pmesa, bool partial)
+pcxRenderScene(struct pcx_context *pmesa, enum pcx_reason reason)
 {
    struct pcx_render_info info;
+   uint64_t t0 = 0;
    unsigned i;
 
    if (!pmesa->scene_open) {
       if (!pmesa->clear_pending || !pcxSceneOpen(pmesa))
          return;
    }
-   if (pcx_scene_finish(&pmesa->scene, &info))
+   if (PCX_DEBUG & DEBUG_STATS) {
+      pmesa->perf.renders[reason]++;
+      t0 = os_time_get_nano();
+      if (PCX_DEBUG & DEBUG_IOCTL)
+         fprintf(stderr, "pcx: render (%s)\n", reason_names[reason]);
+   }
+   if (pcx_scene_finish(&pmesa->scene, &info)) {
+      if (PCX_DEBUG & DEBUG_STATS)
+         pmesa->perf.ns_finish += os_time_get_nano() - t0;
       submit(pmesa, &info);
-   if (partial)
+      tsp_track(pmesa, info.tsp_used * 4, reason == PCX_R_TSP);
+   }
+   if (reason != PCX_R_SWAP)
       pmesa->scene.stats.partial++;
 
    pmesa->scene_open = false;
@@ -231,9 +396,15 @@ pcxRenderScene(struct pcx_context *pmesa, bool partial)
 bool
 pcxSceneFull(struct pcx_context *pmesa)
 {
+   static const uint8_t reason[] = {
+      [PCX_FULL_NONE] = PCX_R_PLANES, [PCX_FULL_PLANES] = PCX_R_PLANES,
+      [PCX_FULL_REGION] = PCX_R_REGION, [PCX_FULL_TSP] = PCX_R_TSP,
+      [PCX_FULL_TILE] = PCX_R_TILE, [PCX_FULL_HOST] = PCX_R_HOST,
+   };
+
    if (pmesa->screen->q.overflow_drop)
       return false;
-   pcxRenderScene(pmesa, true);
+   pcxRenderScene(pmesa, reason[pmesa->scene.full]);
    return pcxSceneOpen(pmesa);
 }
 
@@ -244,9 +415,9 @@ pcxWaitRenderbuffer(struct pcx_context *pmesa, struct pcx_renderbuffer *rb,
    if (!rb->bo)
       return;
    if ((pmesa->scene_open || pmesa->clear_pending) && pmesa->draw_rb == rb)
-      pcxRenderScene(pmesa, true);
+      pcxRenderScene(pmesa, PCX_R_READBACK);
    if (rb->seqno)
-      pcx_bo_wait(rb->bo, (mode & GL_MAP_WRITE_BIT) ? 0 : PCX_GEM_WAIT_READ);
+      pcxWaitBo(pmesa, rb->bo, (mode & GL_MAP_WRITE_BIT) ? 0 : PCX_GEM_WAIT_READ);
 }
 
 /*
@@ -319,7 +490,7 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
                pcx_scene_set_clear(&pmesa->scene, true, rgb);
          } else {
             if (pmesa->scene_open && !pcx_scene_empty(&pmesa->scene))
-               pcxRenderScene(pmesa, true);
+               pcxRenderScene(pmesa, PCX_R_CLEAR);
             if (pcx_scene_ready(pmesa) &&
                 !pcx_rect(&pmesa->scene, cx, cy, cx + cw, cy + ch, PCX_DEPTH_FLOOR, rgb) &&
                 pcxSceneFull(pmesa))
@@ -340,7 +511,7 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
    /* depth alone: later geometry must not be hidden by the earlier */
    if ((mask & BUFFER_BIT_DEPTH) && pmesa->scene_open &&
        !pcx_scene_empty(&pmesa->scene))
-      pcxRenderScene(pmesa, true);
+      pcxRenderScene(pmesa, PCX_R_CLEAR);
    if ((mask & BUFFER_BIT_DEPTH) && !pmesa->soft_depth_used)
       mask &= ~BUFFER_BIT_DEPTH;
    if (mask & BUFFER_BIT_DEPTH)
@@ -349,19 +520,35 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
       _swrast_Clear(ctx, mask);
 }
 
+/*
+ * glFinish: back buffer contents are not visible before the swap, so a
+ * scene without geometry (a clear) stays pending; the renders so far are
+ * waited for
+ */
 static void
 pcxFinish(struct gl_context *ctx)
 {
    struct pcx_context *pmesa = PCX_CONTEXT(ctx);
    struct drm_pcx_wait w;
+   uint64_t t0;
 
-   pcxRenderScene(pmesa, true);
+   if ((!pmesa->scene_open || pcx_scene_empty(&pmesa->scene)) && pmesa->draw_rb &&
+       ctx->DrawBuffer && _mesa_is_winsys_fbo(ctx->DrawBuffer) &&
+       !_mesa_is_front_buffer_drawing(ctx->DrawBuffer)) {
+      if (pmesa->scene_open || pmesa->clear_pending)
+         pmesa->perf.skipped++;
+   } else {
+      pcxRenderScene(pmesa, PCX_R_FINISH);
+   }
    ctx->Driver.Flush(ctx, 0);
    if (!pmesa->last_seqno)
       return;
    memset(&w, 0, sizeof(w));
    w.seqno = pmesa->last_seqno;
+   t0 = (PCX_DEBUG & DEBUG_STATS) ? os_time_get_nano() : 0;
    drmIoctl(pmesa->screen->fd, DRM_IOCTL_PCX_WAIT, &w);
+   if (PCX_DEBUG & DEBUG_STATS)
+      pmesa->perf.ns_wait += os_time_get_nano() - t0;
 }
 
 /*
@@ -379,7 +566,7 @@ pcxFlush(struct gl_context *ctx, unsigned gallium_flush_flags)
        !_mesa_is_front_buffer_drawing(ctx->DrawBuffer))
       return;
    if (pmesa->scene_open || pmesa->clear_pending) {
-      pcxRenderScene(pmesa, true);
+      pcxRenderScene(pmesa, PCX_R_FRONT);
       pmesa->front_buffer_dirty = true;
    }
    if (pmesa->front_buffer_dirty) {

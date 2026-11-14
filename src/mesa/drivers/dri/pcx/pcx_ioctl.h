@@ -13,11 +13,16 @@ void pcxFiniParamSets(struct pcx_context *pmesa);
 
 /* A scene for the current draw buffer */
 bool pcxSceneOpen(struct pcx_context *pmesa);
-/* Render the open scene (partial: the frame goes on in a new scene) */
-void pcxRenderScene(struct pcx_context *pmesa, bool partial);
+/* Render the open scene; every reason but the swap is a partial render */
+void pcxRenderScene(struct pcx_context *pmesa, enum pcx_reason reason);
 /* A parameter memory ran full: true when the primitive can be retried */
 bool pcxSceneFull(struct pcx_context *pmesa);
 void pcxSceneRefBo(struct pcx_context *pmesa, struct pcx_bo *bo);
+int pcxWaitBo(struct pcx_context *pmesa, struct pcx_bo *bo, uint32_t flags);
+
+#define PCX_PERF_FRAMES		64	/* PCX_DEBUG=stats prints per this many swaps */
+void pcxPerfFrame(struct pcx_context *pmesa);
+void pcxPerfPrint(struct pcx_context *pmesa);
 
 void pcxWaitRenderbuffer(struct pcx_context *pmesa,
                          struct pcx_renderbuffer *rb, GLbitfield mode);

@@ -73,6 +73,7 @@ pcx_bo_create(struct pcx_bo_manager *bom, uint64_t size, uint32_t domain,
    bo->refcount = 1;
    bo->handle = req.handle;
    bo->domain = domain;
+   bo->flags = flags;
    bo->size = (flags & PCX_GEM_LOCAL_MIRROR) ? 2 * size : size;
    bo->offset = req.offset;
    bo->dmabuf = -1;
