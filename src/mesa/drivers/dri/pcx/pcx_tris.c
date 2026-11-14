@@ -127,6 +127,192 @@ pcx_ready(struct pcx_context *pmesa)
    return true;
 }
 
+/*
+ * Lit pass folding (PCX2_002, stencil shadow / light volumes): the
+ * ambient pass's opaque objects are recorded by their screen vertices; a
+ * lit pass object (additive, stencil EQUAL / NOTEQUAL 0) over the same
+ * vertices becomes an opaque shadow flagged object at the same depth with
+ * the ambient colours as base and its own as the colour added outside the
+ * shadow, the later object winning the depth tie: ambient + light, exact,
+ * where the additive approximation would darken.  One light per object.
+ */
+static uint64_t
+fold_key(const struct pcx_vert **v, unsigned n)
+{
+   uint64_t h = 1469598103934665603ull ^ n;
+   unsigned i;
+
+   for (i = 0; i < n; i++) {
+      h = (h ^ pcx_fui(v[i]->x)) * 1099511628211ull;
+      h = (h ^ pcx_fui(v[i]->y)) * 1099511628211ull;
+      h = (h ^ pcx_fui(v[i]->z)) * 1099511628211ull;
+   }
+   return h;
+}
+
+static bool
+fold_scene(struct pcx_context *pmesa)
+{
+   if (pmesa->fold_gen != pmesa->scene_gen) {
+      if (pmesa->fold_ht)
+         _mesa_hash_table_u64_clear(pmesa->fold_ht);
+      pmesa->nfold = pmesa->nfold_v = 0;
+      pmesa->fold_gen = pmesa->scene_gen;
+   }
+   if (!pmesa->fold_ht)
+      pmesa->fold_ht = _mesa_hash_table_u64_create(NULL);
+   return pmesa->fold_ht != NULL;
+}
+
+static void
+fold_record(struct pcx_context *pmesa, const struct pcx_vert **v, unsigned n,
+            const struct pcx_vert *pv)
+{
+   struct pcx_fold_rec *r;
+   unsigned i;
+
+   if (!fold_scene(pmesa))
+      return;
+   if (pmesa->nfold == pmesa->fold_cap) {
+      const uint32_t cap = pmesa->fold_cap ? 2 * pmesa->fold_cap : 256;
+      struct pcx_fold_rec *nr = realloc(pmesa->fold_recs, cap * sizeof(*nr));
+
+      if (!nr)
+         return;
+      pmesa->fold_recs = nr;
+      pmesa->fold_cap = cap;
+   }
+   if (pmesa->nfold_v + n > pmesa->fold_v_cap) {
+      uint32_t cap = pmesa->fold_v_cap ? 2 * pmesa->fold_v_cap : 1024;
+      float *np;
+      uint32_t *nc;
+
+      while (cap < pmesa->nfold_v + n)
+         cap *= 2;
+      np = realloc(pmesa->fold_pos, (size_t) cap * 3 * sizeof(*np));
+      if (!np)
+         return;
+      pmesa->fold_pos = np;
+      nc = realloc(pmesa->fold_col, (size_t) cap * sizeof(*nc));
+      if (!nc)
+         return;
+      pmesa->fold_col = nc;
+      pmesa->fold_v_cap = cap;
+   }
+   r = &pmesa->fold_recs[pmesa->nfold];
+   r->pos0 = pmesa->nfold_v;
+   r->n = n;
+   r->pv_color = pv->color;
+   r->tex = pmesa->st.kind >= PCX_K_TEX && !pmesa->st.const_uv ? pmesa->tex : NULL;
+   r->texword = r->tex ? pmesa->st.texword : 0;
+   r->kind = pmesa->st.kind;
+   r->folded = false;
+   for (i = 0; i < n; i++) {
+      float *p = pmesa->fold_pos + 3 * (size_t) (r->pos0 + i);
+
+      p[0] = v[i]->x;
+      p[1] = v[i]->y;
+      p[2] = v[i]->z;
+      pmesa->fold_col[r->pos0 + i] = r->kind == PCX_K_SMOOTH || r->kind == PCX_K_TEX_SMOOTH ?
+                                     v[i]->color : pv->color;
+   }
+   pmesa->nfold_v += n;
+   _mesa_hash_table_u64_insert(pmesa->fold_ht, fold_key(v, n),
+                               (void *) (uintptr_t) ++pmesa->nfold);
+}
+
+static bool
+fold_lit(struct pcx_context *pmesa, const struct pcx_vert **v, unsigned n,
+         const struct pcx_vert *pv)
+{
+   const struct pcx_state *lst = &pmesa->st;
+   const struct pcx_tex_obj *tex = lst->kind >= PCX_K_TEX && !lst->const_uv ? pmesa->tex : NULL;
+   struct pcx_vert stackc[8], *c = stackc;
+   const struct pcx_vert *stackp[8], **p = stackp;
+   struct pcx_fold_rec *r;
+   struct pcx_state st;
+   uintptr_t idx;
+   unsigned i;
+   bool ok;
+
+   if (!pmesa->st.vset || !fold_scene(pmesa))
+      return false;
+   idx = (uintptr_t) _mesa_hash_table_u64_search(pmesa->fold_ht, fold_key(v, n));
+   if (!idx || idx > pmesa->nfold)
+      goto miss;
+   r = &pmesa->fold_recs[idx - 1];
+   if (r->folded || r->n != n || r->tex != tex)
+      goto miss;
+   for (i = 0; i < n; i++) {
+      const float *q = pmesa->fold_pos + 3 * (size_t) (r->pos0 + i);
+
+      if (q[0] != v[i]->x || q[1] != v[i]->y || q[2] != v[i]->z)
+         goto miss;
+   }
+   if (n > ARRAY_SIZE(stackc)) {
+      c = malloc(n * (sizeof(*c) + sizeof(*p)));
+      if (!c)
+         return false;
+      p = (const struct pcx_vert **) (c + n);
+   }
+   /* the ambient colours as the base, in the specular RGB */
+   for (i = 0; i < n; i++) {
+      c[i] = *v[i];
+      c[i].spec = (c[i].spec & 0xff000000u) | (pmesa->fold_col[r->pos0 + i] & 0xffffffu);
+      /* (SRC_ALPHA, ONE): the light scaled by its alpha */
+      if (pmesa->fold_alpha) {
+         const uint32_t a = c[i].color >> 24, x = c[i].color;
+
+         c[i].color = 0xff000000u | (((x >> 16 & 0xff) * a + 127) / 255) << 16 |
+                      (((x >> 8 & 0xff) * a + 127) / 255) << 8 | ((x & 0xff) * a + 127) / 255;
+      }
+      p[i] = &c[i];
+   }
+   /* opaque: the white texel of the translucent untextured kinds goes */
+   st = *lst;
+   {
+      const bool smooth = lst->kind == PCX_K_SMOOTH || lst->kind == PCX_K_TEX_SMOOTH ||
+                          r->kind == PCX_K_SMOOTH || r->kind == PCX_K_TEX_SMOOTH;
+
+      /* the ambient's texture variant: the lit pass's may carry the additive rewrite */
+      st.kind = tex ? (smooth ? PCX_K_TEX_SMOOTH : PCX_K_TEX) :
+                smooth ? PCX_K_SMOOTH : PCX_K_FLAT;
+      st.const_uv = false;
+      st.texword = r->texword;
+      st.ctrl &= ~(PCX_TSP_BLEND_ONE_SRC | PCX_TSP_BLEND_ONE_DST);
+   }
+   st.pass = PCX_PASS_OPAQUE;
+   st.ctrl &= ~PCX_TSP_TRANS;
+   st.alpha = PCX_ALPHA_CONST;
+   st.gtrans = 0;
+   st.sortable = false;
+   st.tie_first = false;
+   st.fold = true;
+   {
+      const struct pcx_vert *fpv = &c[n - 1];
+
+      for (i = 0; i < n; i++)
+         if (pv == v[i])
+            fpv = &c[i];
+      ok = n == 3 && !pv ? pcx_tri(&pmesa->scene, &st, p[0], p[1], p[2]) :
+           pcx_poly(&pmesa->scene, &st, p, n, fpv);
+   }
+   if (c != stackc)
+      free(c);
+   /* full: a new scene holds no ambient object to fold into */
+   if (!ok) {
+      pcxSceneFull(pmesa);
+      return false;
+   }
+   r->folded = ok;
+   pmesa->perf.folds += ok;
+   return ok;
+
+miss:
+   pmesa->perf.fold_misses++;
+   return false;
+}
+
 static void
 pcx_emit_tri(struct pcx_context *pmesa, pcxVertex *v0, pcxVertex *v1,
              pcxVertex *v2)
@@ -138,6 +324,14 @@ pcx_emit_tri(struct pcx_context *pmesa, pcxVertex *v0, pcxVertex *v1,
    }
    if (pmesa->skip || !pcx_ready(pmesa))
       return;
+   if (unlikely(pmesa->fold_mode)) {
+      const struct pcx_vert *v[3] = { &v0->v, &v1->v, &v2->v };
+
+      if (pmesa->fold_mode == PCX_FOLD_RECORD)
+         fold_record(pmesa, v, 3, v[2]);
+      else if (fold_lit(pmesa, v, 3, NULL))
+         return;
+   }
    if (likely(pcx_tri(&pmesa->scene, &pmesa->st, &v0->v, &v1->v, &v2->v)))
       return;
    if (pcxSceneFull(pmesa) && pcx_ready(pmesa))
@@ -159,6 +353,12 @@ pcx_emit_poly(struct pcx_context *pmesa, const struct pcx_vert **v, unsigned n,
    }
    if (pmesa->skip || !pcx_ready(pmesa))
       return;
+   if (unlikely(pmesa->fold_mode)) {
+      if (pmesa->fold_mode == PCX_FOLD_RECORD)
+         fold_record(pmesa, v, n, pv);
+      else if (fold_lit(pmesa, v, n, pv))
+         return;
+   }
    if (likely(pcx_poly(&pmesa->scene, &pmesa->st, v, n, pv)))
       return;
    if (pcxSceneFull(pmesa) && pcx_ready(pmesa))

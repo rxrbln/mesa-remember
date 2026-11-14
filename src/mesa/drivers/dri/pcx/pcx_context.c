@@ -147,6 +147,8 @@ pcxCreateContext(gl_api api, const struct gl_config *glVisual,
 
    PCX_DEBUG = parse_debug_string(getenv("PCX_DEBUG"), debug_control);
    pmesa->perf.t_last = os_time_get_nano();
+   /* swrast's depth buffer starts uncleared: the first depth clear clears it */
+   pmesa->soft_depth_used = true;
 
    /* one texture per surface (CAPS 2.4) */
    ctx->Const.MaxTextureUnits = 1;
@@ -259,6 +261,11 @@ pcxDestroyContext(__DRIcontext *driContextPriv)
    pcxFiniParamSets(pmesa);
    pcx_scene_fini(&pmesa->scene);
    free(pmesa->vtris);
+   if (pmesa->fold_ht)
+      _mesa_hash_table_u64_destroy(pmesa->fold_ht);
+   free(pmesa->fold_recs);
+   free(pmesa->fold_pos);
+   free(pmesa->fold_col);
    pcxBitmapCacheFini(pmesa);
    driDestroyOptionCache(&pmesa->optionCache);
    align_free(pmesa);

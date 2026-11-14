@@ -319,6 +319,9 @@ pcxPerfPrint(struct pcx_context *pmesa)
            "(%u rects, %u swrast)\n", pf->tex_builds, pf->tex_inplace, pf->tex_renames,
            pf->tex_reuse, pf->tex_evicts, pf->tex_enospc, pf->tex_bytes / 1024.0 / f,
            pf->bitmaps, pf->bitmap_rects, pf->bitmap_sw);
+   if (pf->folds || pf->fold_misses)
+      fprintf(stderr, "pcx:   lit passes: %u objects folded, %u not\n", pf->folds,
+              pf->fold_misses);
    memset(pf, 0, sizeof(*pf));
    pf->t_last = now;
 }

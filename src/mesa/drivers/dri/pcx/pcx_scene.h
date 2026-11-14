@@ -124,6 +124,7 @@ struct pcx_state {
    bool sortable;		/* translucent without depth writes: back to front */
    bool tie_first;		/* GL_LESS / GREATER: the earlier object wins equal depths */
    uint16_t vset;		/* MASK_SHADOW_FLAG: lit outside the shadow / inside the light volumes of this set */
+   bool fold;			/* with vset: base colour in the specular RGB (a folded ambient object) */
    bool white;			/* base colour white (GL_REPLACE) */
    bool add_spec;		/* untextured smooth: colour sum into the vertex colours */
    bool mipmap;

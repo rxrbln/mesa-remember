@@ -173,6 +173,7 @@ struct pcx_perf {
    unsigned bitmaps, bitmap_rects, bitmap_sw;
    unsigned bg_fresh;		/* scenes opened on an undefined back buffer */
    unsigned tsp_resizes;
+   unsigned folds, fold_misses;	/* lit pass objects folded / not matched */
 };
 
 struct pcx_context;
@@ -258,6 +259,16 @@ struct pcx_context {
    uint16_t vset_shadow, vset_light;	/* sets of the capture in the open scene */
    struct pcx_volstats vstats;
 
+   uint8_t fold_mode;		/* PCX_FOLD_* */
+   bool fold_alpha;		/* (SRC_ALPHA, ONE) lit pass */
+   uint64_t fold_gen;		/* scene of the records */
+   struct hash_table_u64 *fold_ht;	/* position hash -> record index + 1 */
+   struct pcx_fold_rec *fold_recs;
+   uint32_t nfold, fold_cap;
+   float *fold_pos;		/* x, y, z per vertex */
+   uint32_t *fold_col;
+   uint32_t nfold_v, fold_v_cap;
+
    uint64_t last_seqno;
    bool lost;			/* a SUBMIT failed: further renders dropped */
 
@@ -275,6 +286,20 @@ struct pcx_context {
 #define PCX_VMODE_CAPTURE	1	/* volume pass: triangles are volume faces */
 #define PCX_VMODE_IGNORE	2	/* the second half of a single sided volume pair */
 #define PCX_VMODE_LIT		3	/* stencil test against the volumes' count 0 */
+
+#define PCX_FOLD_NONE		0
+#define PCX_FOLD_RECORD		1	/* opaque depth writing objects are recorded */
+#define PCX_FOLD_LIT		2	/* additive lit pass: folded into a recorded object */
+
+/* A recorded opaque object: screen vertices at fold_pos, colours at fold_col */
+struct pcx_fold_rec {
+   uint32_t pos0, n;
+   uint32_t pv_color;
+   const struct pcx_tex_obj *tex;	/* NULL: untextured */
+   uint32_t texword;
+   uint8_t kind;
+   bool folded;
+};
 
 GLboolean pcxCreateContext(gl_api api, const struct gl_config *visual,
                            __DRIcontext *driContextPriv,

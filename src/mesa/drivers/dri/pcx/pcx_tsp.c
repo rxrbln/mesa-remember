@@ -490,7 +490,7 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
    uint32_t c0 = t->v[0]->color, c1 = t->v[1]->color, c2 = t->v[2]->color;
    bool smooth = st->kind == PCX_K_SMOOTH || st->kind == PCX_K_TEX_SMOOTH;
    unsigned kind = st->kind;
-   uint32_t rep = 0, s1 = 0, s2 = 0, shadow555 = 0;
+   uint32_t rep = 0, s1 = 0, s2 = 0, shadow555 = 0, b1 = 0, b2 = 0;
 
    if (st->white) {
       c0 = (c0 & 0xff000000u) | 0xffffffu;
@@ -503,7 +503,9 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
       c2 = sat_add(c2, t->v[2]->spec);
    }
    /* one colour: the flat block keeps 8 bits per channel */
-   if (smooth && c0 == c1 && c1 == c2) {
+   if (smooth && c0 == c1 && c1 == c2 &&
+       (!st->fold || (!((t->v[0]->spec ^ t->v[1]->spec) & 0xffffff) &&
+                      !((t->v[0]->spec ^ t->v[2]->spec) & 0xffffff)))) {
       smooth = false;
       kind = kind == PCX_K_SMOOTH ? PCX_K_FLAT : PCX_K_TEX;
       col = c0;
@@ -562,13 +564,23 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
    /*
     * Shadow / light volumes (MASK_SHADOW_FLAG): black base, the colour
     * added where the pixel is not in shadow (the 555 half of word 1, the
-    * second smooth set)
+    * second smooth set); a folded lit pass keeps its ambient object's
+    * colour (specular RGB) as the base: ambient + light outside, exact
     */
    if (st->vset) {
       ctrl |= PCX_TSP_SHADOW;
       if (!smooth) {
          shadow555 = ((GET_R(col) >> 3) << 10) | ((GET_G(col) >> 3) << 5) | (GET_B(col) >> 3);
-         col &= 0xff000000u;
+         col = st->fold ? (col & 0xff000000u) | (t->spec & 0xffffffu) : col & 0xff000000u;
+      } else if (st->fold) {
+         uint32_t brep;
+
+         pack_smooth(t, t->v[0]->spec, t->v[1]->spec, t->v[2]->spec, &brep, &b1, &b2);
+         /* both sets share the reference pixel; else the base set is flat */
+         if (brep != rep) {
+            b1 = 0x4000 | pcx_avg_555_top(t->v[0]->spec, t->v[1]->spec, t->v[2]->spec);
+            b2 = 0;
+         }
       }
    }
 
@@ -586,8 +598,8 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
       out[0] = pcx_le32(ctrl | PCX_TSP_SMOOTH);
       out[1] = pcx_le32(rep);
       if (st->vset) {
-         out[2] = 0;
-         out[3] = 0;
+         out[2] = pcx_le32(b1);
+         out[3] = pcx_le32(b2);
          out[4] = pcx_le32(s1);
          out[5] = pcx_le32(s2);
          return;
@@ -620,8 +632,8 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
                         (exp << PCX_TSP_EXP_SHIFT));
       out[1] = pcx_le32(rep);
       if (st->vset) {
-         out[8] = 0;
-         out[9] = 0;
+         out[8] = pcx_le32(b1);
+         out[9] = pcx_le32(b2);
          out[10] = pcx_le32(s1);
          out[11] = pcx_le32(s2);
          return;

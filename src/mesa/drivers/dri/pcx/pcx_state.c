@@ -557,6 +557,22 @@ pcxUpdateHWState(struct gl_context *ctx)
       if (vmode == PCX_VMODE_CAPTURE || vmode == PCX_VMODE_IGNORE)
          pmesa->skip = false;
       FALLBACK(pmesa, PCX_FALLBACK_STENCIL, ctx->Stencil.Enabled && vmode == PCX_VMODE_NONE);
+
+      /*
+       * Additive lit passes: the opaque depth writing objects are recorded,
+       * a lit pass object over one of them is folded into it (pcx_tris.c)
+       */
+      pmesa->fold_mode = PCX_FOLD_NONE;
+      if (q->shadow_volumes && !st->white && !st->add_spec &&
+          !st->highlight && !st->hl_pass && !st->fog_pass) {
+         if (vmode == PCX_VMODE_NONE && st->pass == PCX_PASS_OPAQUE &&
+             st->depth == PCX_DEPTH_TEST && ctx->Depth.Mask && fb->Visual.stencilBits)
+            pmesa->fold_mode = PCX_FOLD_RECORD;
+         else if (vmode == PCX_VMODE_LIT && st->pass == PCX_PASS_TRANS &&
+                  (bl == BL_ADD || bl == BL_ADD_ALPHA) && st->depth == PCX_DEPTH_TEST)
+            pmesa->fold_mode = PCX_FOLD_LIT;
+         pmesa->fold_alpha = bl == BL_ADD_ALPHA;
+      }
    }
    FALLBACK(pmesa, PCX_FALLBACK_LOGICOP,
             ctx->Color.ColorLogicOpEnabled && ctx->Color.LogicOp != GL_COPY);
