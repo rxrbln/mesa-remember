@@ -1343,28 +1343,58 @@ obj_mask(const struct pcx_scene *s, const struct pcx_tobj *o, const int16_t *bx,
          int tx0, int ty0, uint32_t m[32])
 {
    const float (*e)[3] = (const float (*)[3]) s->tedges + o->edge0;
+   const float lo = bx[0], hi = bx[2];
+   float v[PCX_OBJ_PCOUNT_MAX], dv[PCX_OBJ_PCOUNT_MAX];
+   uint16_t zi[PCX_OBJ_PCOUNT_MAX];
+   uint8_t left[PCX_OBJ_PCOUNT_MAX];
+   unsigned i, n = 0, nz = 0;
    int y;
 
    memset(m, 0, 32 * sizeof(*m));
-   for (y = bx[1]; y <= bx[3]; y++) {
-      float xl = bx[0], xr = bx[2];
-      unsigned i;
+   /*
+    * x crossing of each edge per row by a multiply-add (no division and
+    * no rounding mode switch per row); edges with a == 0 test rows
+    */
+   for (i = 0; i < o->nedge; i++) {
+      const float a = e[i][0], b = e[i][1];
+      const float c = e[i][2] + (1.0f / 64.0f) * (fabsf(a) + fabsf(b));
 
-      for (i = 0; i < o->nedge && xl <= xr; i++) {
-         const float a = e[i][0], b = e[i][1];
-         const float v = b * y + e[i][2] + (1.0f / 64.0f) * (fabsf(a) + fabsf(b));
-
-         if (a > 0.0f)
-            xl = fmaxf(xl, ceilf(-v / a));
-         else if (a < 0.0f)
-            xr = fminf(xr, floorf(-v / a));
-         else if (v < 0.0f)
-            xr = xl - 1.0f;
+      if (a == 0.0f) {
+         zi[nz++] = i;
+         continue;
       }
-      if (xl <= xr) {
-         const int l = (int) xl - tx0, r = (int) xr - tx0;
+      /* x = -(b y + c) / a = v + dv y */
+      v[n] = -c / a;
+      dv[n] = -b / a;
+      left[n++] = a > 0.0f;
+   }
+   for (y = bx[1]; y <= bx[3]; y++) {
+      float xl = lo, xr = hi;
+      unsigned k;
+      bool in = true;
 
-         m[y - ty0] = (r >= 31 ? ~0u : (1u << (r + 1)) - 1) & ~((1u << l) - 1);
+      for (k = 0; k < nz && in; k++)
+         in = e[zi[k]][1] * y + e[zi[k]][2] +
+              (1.0f / 64.0f) * fabsf(e[zi[k]][1]) >= 0.0f;
+      for (k = 0; k < n; k++) {
+         const float x = v[k] + dv[k] * y;
+
+         if (left[k])
+            xl = x > xl ? x : xl;
+         else
+            xr = x < xr ? x : xr;
+      }
+      if (in && xl <= xr) {
+         /* the pixel centres in [xl, xr], round to nearest then adjusted */
+         int l = (int) lrintf(xl), r = (int) lrintf(xr);
+
+         l += l < xl;
+         r -= r > xr;
+         if (l <= r) {
+            l -= tx0;
+            r -= tx0;
+            m[y - ty0] = (r >= 31 ? ~0u : (1u << (r + 1)) - 1) & ~((1u << l) - 1);
+         }
       }
    }
 }

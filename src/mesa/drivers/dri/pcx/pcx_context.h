@@ -132,7 +132,6 @@ struct pcx_param_set {
    struct pcx_bo *param, *tsp;
    uint32_t *isp, *tspmap;
    uint32_t tsp_bytes;
-   struct pcx_bo *keep;		/* target tile copies of a render keeping the target */
    uint64_t seqno;
 };
 

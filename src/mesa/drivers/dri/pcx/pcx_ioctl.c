@@ -32,6 +32,7 @@
 #include "pcx_context.h"
 #include "pcx_ioctl.h"
 #include "pcx_state.h"
+#include "pcx_tex.h"
 #include "pcx_tris.h"
 
 /* A TSP bo of bytes below the TSP limit; the old one stays when that fails */
@@ -88,7 +89,6 @@ pcxFiniParamSets(struct pcx_context *pmesa)
    for (i = 0; i < pmesa->nsets; i++) {
       pcx_bo_reference(&pmesa->sets[i].param, NULL);
       pcx_bo_reference(&pmesa->sets[i].tsp, NULL);
-      pcx_bo_reference(&pmesa->sets[i].keep, NULL);
    }
    free(pmesa->keep_listed);
    free(pmesa->keep_tex);
@@ -161,9 +161,9 @@ keep_target(struct pcx_context *pmesa)
 {
    struct pcx_scene *s = &pmesa->scene;
    struct pcx_renderbuffer *rb = pmesa->draw_rb;
-   struct pcx_param_set *set = &pmesa->sets[pmesa->cur];
    const unsigned ntiles = s->xtiles * s->ytiles;
    const bool x555 = rb->base.Base.Format == MESA_FORMAT_B5G5R5X1_UNORM;
+   struct pcx_bo *keep;
    uint16_t words[PCX_TILE * PCX_TILE];
    unsigned i, n = 0, slot = 0;
    uint8_t *src, *dst;
@@ -189,20 +189,21 @@ keep_target(struct pcx_context *pmesa)
       n += pmesa->keep_listed[i];
    if (!n)
       return;
+   /* local memory only while the render uses it (the scene's reference) */
    bytes = (uint64_t) n * PCX_TILE * PCX_TILE * 2;
-   if (!set->keep || set->keep->size < bytes) {
-      pcx_bo_reference(&set->keep, NULL);
-      set->keep = pcx_bo_create(&pmesa->screen->bom, util_next_power_of_two64(bytes),
-                                PCX_GEM_DOMAIN_LOCAL, 0, 0);
-      if (!set->keep)
-         return;
-   }
-   dst = pcx_bo_map(set->keep);
+   keep = pcx_bo_create(&pmesa->screen->bom, bytes, PCX_GEM_DOMAIN_LOCAL, 0, 0);
+   if (!keep && pcxEvictTextures(pmesa, bytes))
+      keep = pcx_bo_create(&pmesa->screen->bom, bytes, PCX_GEM_DOMAIN_LOCAL, 0, 0);
+   if (!keep)
+      return;
+   dst = pcx_bo_map(keep);
    if (rb->seqno)
       pcxWaitBo(pmesa, rb->bo, PCX_GEM_WAIT_READ);
    src = pcx_bo_map(rb->bo);
-   if (!dst || !src)
+   if (!dst || !src) {
+      pcx_bo_unref(keep);
       return;
+   }
    pcx_bo_cpu_sync(rb->bo, true, false);
    for (i = 0; i < ntiles; i++) {
       const unsigned x0 = (i % s->xtiles) << PCX_TILE_SHIFT, y0 = (i / s->xtiles) << PCX_TILE_SHIFT;
@@ -222,13 +223,14 @@ keep_target(struct pcx_context *pmesa)
       pcx_tex_pack_dwords(words, PCX_TILE * PCX_TILE,
                           (uint32_t *) (dst + (size_t) slot * PCX_TILE * PCX_TILE * 2));
       pmesa->keep_tex[i] = PCX_TEX_16BIT |
-                           (((uint32_t) ((set->keep->offset + (uint64_t) slot * PCX_TILE *
+                           (((uint32_t) ((keep->offset + (uint64_t) slot * PCX_TILE *
                                           PCX_TILE * 2) >> 1)) & PCX_TEX_ADDR_MASK);
       slot++;
    }
    pcx_bo_cpu_sync(rb->bo, false, false);
    pmesa->perf.keep_tiles += n;
-   pcxSceneRefBo(pmesa, set->keep);
+   pcxSceneRefBo(pmesa, keep);
+   pcx_bo_unref(keep);
    pcx_scene_set_keep(s, pmesa->keep_tex, pmesa->scene_filter != PCX_FILTER_POINT);
 }
 
