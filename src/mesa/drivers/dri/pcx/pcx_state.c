@@ -596,6 +596,20 @@ pcxUpdateHWState(struct gl_context *ctx)
          pmesa->fold_alpha = bl == BL_ADD_ALPHA;
       }
    }
+   /*
+    * Translucent objects that can only pass the depth test where their own
+    * opaque surface is visible (identical screen vertices, func passing on
+    * equality, no depth writes) share translucent passes (pcx_tris.c)
+    */
+   pmesa->anchor_mode = PCX_ANCHOR_NONE;
+   if (pmesa->vmode == PCX_VMODE_NONE && st->depth == PCX_DEPTH_TEST && !st->vset) {
+      if (st->pass == PCX_PASS_OPAQUE && ctx->Depth.Mask && pmesa->anchor_wanted)
+         pmesa->anchor_mode = PCX_ANCHOR_RECORD;
+      else if (st->pass == PCX_PASS_TRANS && !ctx->Depth.Mask && !st->hl_pass &&
+               !st->fog_pass && (ctx->Depth.Func == GL_EQUAL || ctx->Depth.Func == GL_LEQUAL ||
+                                 ctx->Depth.Func == GL_GEQUAL))
+         pmesa->anchor_mode = PCX_ANCHOR_LOOKUP;
+   }
    FALLBACK(pmesa, PCX_FALLBACK_LOGICOP,
             ctx->Color.ColorLogicOpEnabled && ctx->Color.LogicOp != GL_COPY);
    FALLBACK(pmesa, PCX_FALLBACK_COLORMASK, (cmask & 0x7) && (cmask & 0x7) != 0x7);

@@ -442,6 +442,9 @@ pcxPerfPrint(struct pcx_context *pmesa)
    if (pf->layers || pf->keep_tiles)
       fprintf(stderr, "pcx:   %u depth layers instead of renders, %u target tiles copied as "
               "backgrounds\n", pf->layers, pf->keep_tiles);
+   if (pf->anchors || pf->anchor_misses)
+      fprintf(stderr, "pcx:   translucent objects anchored to their opaque surface %u, not %u\n",
+              pf->anchors, pf->anchor_misses);
    if (pf->folds || pf->fold_misses)
       fprintf(stderr, "pcx:   lit passes: %u objects folded, %u not\n", pf->folds,
               pf->fold_misses);

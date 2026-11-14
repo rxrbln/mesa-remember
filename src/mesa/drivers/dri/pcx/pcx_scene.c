@@ -224,6 +224,8 @@ pcx_scene_fini(struct pcx_scene *s)
    free(s->pass_of);
    free(s->pass_box);
    free(s->pass_mask);
+   free(s->pass_flags);
+   free(s->omask);
    free(s->tedges);
    free(s->rec_ops);
    free(s->rec_verts);
@@ -756,6 +758,7 @@ emit_object(struct pcx_scene *s, const struct pcx_state *st,
       o->fog_word = fog_word;
       o->vset = st->vset;
       o->sortable = st->sortable;
+      o->anchored = s->next_anchored;
    }
    if (!bin_object(s, st, b, &ed, word, planes, hl_word, fog_word, tobj))
       goto fail;
@@ -1400,6 +1403,41 @@ obj_mask(const struct pcx_scene *s, const struct pcx_tobj *o, const int16_t *bx,
    }
 }
 
+#define PASS_ANCHORED	0x1	/* every member anchored */
+#define PASS_MASK_OK	0x2	/* pass_mask built */
+
+static inline void
+obj_box(const struct pcx_tobj *o, int tx0, int ty0, int16_t *bx)
+{
+   bx[0] = o->x0 > tx0 ? o->x0 : tx0;
+   bx[1] = o->y0 > ty0 ? o->y0 : ty0;
+   bx[2] = o->x1 < tx0 + PCX_TILE - 1 ? o->x1 : tx0 + PCX_TILE - 1;
+   bx[3] = o->y1 < ty0 + PCX_TILE - 1 ? o->y1 : ty0 + PCX_TILE - 1;
+}
+
+/* Pass p's mask from its members among the first n objects */
+static void
+pass_mask_build(struct pcx_scene *s, int p, unsigned n, int tx0, int ty0)
+{
+   unsigned j;
+   int y;
+
+   memset(s->pass_mask[p], 0, sizeof(s->pass_mask[p]));
+   for (j = 0; j < n; j++) {
+      const struct pcx_tobj *o;
+      int16_t bx[4];
+
+      if (s->pass_of[j] != (uint32_t) p)
+         continue;
+      o = &s->tobjs[s->sorted[s->order[j]].tobj];
+      obj_box(o, tx0, ty0, bx);
+      obj_mask(s, o, bx, tx0, ty0, s->omask[j]);
+      for (y = bx[1] - ty0; y <= bx[3] - ty0; y++)
+         s->pass_mask[p][y] |= s->omask[j][y];
+   }
+   s->pass_flags[p] |= PASS_MASK_OK;
+}
+
 static inline bool
 mask_overlap(const uint32_t *a, const uint32_t *b, int y0, int y1)
 {
@@ -1450,34 +1488,50 @@ assign_passes(struct pcx_scene *s, uint32_t first, uint32_t count,
       i = j;
    }
 
+   /*
+    * Objects anchored to a coplanar opaque surface (only one of them can
+    * pass the depth test per pixel) share passes regardless of overlap;
+    * masks only where a test needs them, a pass's mask built from its
+    * members on first use
+    */
+   if (!grow((void **) &s->omask, &s->omask_cap, n, sizeof(*s->omask)) ||
+       !grow((void **) &s->pass_flags, &s->pass_flags_cap, n, sizeof(*s->pass_flags)))
+      return 0;
    for (i = 0; i < n; i++) {
       const struct pcx_tobj *o = &s->tobjs[s->sorted[s->order[i]].tobj];
-      uint32_t m[32];
+      bool have = false;
       int16_t bx[4];
       int p, y;
 
-      bx[0] = o->x0 > tx0 ? o->x0 : tx0;
-      bx[1] = o->y0 > ty0 ? o->y0 : ty0;
-      bx[2] = o->x1 < tx0 + PCX_TILE - 1 ? o->x1 : tx0 + PCX_TILE - 1;
-      bx[3] = o->y1 < ty0 + PCX_TILE - 1 ? o->y1 : ty0 + PCX_TILE - 1;
-      obj_mask(s, o, bx, tx0, ty0, m);
-      /* the pixels decide; boxes only skip the mask test */
-      for (p = (int) npass - 1; p >= 0; p--)
-         if (box_overlap(bx, s->pass_box[p]) &&
-             mask_overlap(m, s->pass_mask[p], bx[1] - ty0, bx[3] - ty0))
+      obj_box(o, tx0, ty0, bx);
+      for (p = (int) npass - 1; p >= 0; p--) {
+         if (!box_overlap(bx, s->pass_box[p]))
+            continue;
+         if (o->anchored && (s->pass_flags[p] & PASS_ANCHORED))
+            continue;
+         if (!have) {
+            obj_mask(s, o, bx, tx0, ty0, s->omask[i]);
+            have = true;
+         }
+         if (!(s->pass_flags[p] & PASS_MASK_OK))
+            pass_mask_build(s, p, i, tx0, ty0);
+         if (mask_overlap(s->omask[i], s->pass_mask[p], bx[1] - ty0, bx[3] - ty0))
             break;
+      }
       p++;
       /* one volume set per pass */
       while (o->vset && p < (int) npass && s->pass_vset[p] && s->pass_vset[p] != o->vset)
          p++;
       if (p == (int) npass) {
          memcpy(s->pass_box[npass], bx, sizeof(bx));
-         memset(s->pass_mask[npass], 0, sizeof(s->pass_mask[npass]));
+         s->pass_flags[npass] = o->anchored ? PASS_ANCHORED : 0;
          s->pass_vset[npass] = o->vset;
          npass++;
       } else {
          if (o->vset)
             s->pass_vset[p] = o->vset;
+         if (!o->anchored)
+            s->pass_flags[p] &= ~PASS_ANCHORED;
          int16_t *u = s->pass_box[p];
 
          u[0] = bx[0] < u[0] ? bx[0] : u[0];
@@ -1485,9 +1539,13 @@ assign_passes(struct pcx_scene *s, uint32_t first, uint32_t count,
          u[2] = bx[2] > u[2] ? bx[2] : u[2];
          u[3] = bx[3] > u[3] ? bx[3] : u[3];
       }
-      for (y = bx[1] - ty0; y <= bx[3] - ty0; y++)
-         s->pass_mask[p][y] |= m[y];
       s->pass_of[i] = p;
+      if (s->pass_flags[p] & PASS_MASK_OK) {
+         if (!have)
+            obj_mask(s, o, bx, tx0, ty0, s->omask[i]);
+         for (y = bx[1] - ty0; y <= bx[3] - ty0; y++)
+            s->pass_mask[p][y] |= s->omask[i][y];
+      }
    }
    return npass;
 }

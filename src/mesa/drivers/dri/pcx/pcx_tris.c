@@ -222,6 +222,9 @@ fold_record(struct pcx_context *pmesa, const struct pcx_vert **v, unsigned n,
    r->pos0 = pmesa->nfold_v;
    r->n = n;
    r->pv_color = pv->color;
+   r->depth_bias = pmesa->st.depth_bias;
+   r->layer = pmesa->scene.layers;
+   r->anchored = false;
    r->tex = pmesa->st.kind >= PCX_K_TEX && !pmesa->st.const_uv ? pmesa->tex : NULL;
    r->texword = r->tex ? pmesa->st.texword : 0;
    r->kind = pmesa->st.kind;
@@ -332,6 +335,38 @@ miss:
    return false;
 }
 
+/* A recorded opaque object with these screen vertices and depth plane, unused */
+static bool
+anchor_lookup(struct pcx_context *pmesa, const struct pcx_vert **v, unsigned n)
+{
+   struct pcx_fold_rec *r;
+   uintptr_t idx;
+   unsigned i;
+
+   pmesa->anchor_seen = true;
+   if (!fold_scene(pmesa))
+      return false;
+   idx = (uintptr_t) _mesa_hash_table_u64_search(pmesa->fold_ht, fold_key(v, n));
+   if (!idx || idx > pmesa->nfold)
+      goto miss;
+   r = &pmesa->fold_recs[idx - 1];
+   if (r->anchored || r->n != n || r->depth_bias != pmesa->st.depth_bias ||
+       r->layer != pmesa->scene.layers)
+      goto miss;
+   for (i = 0; i < n; i++) {
+      const float *q = pmesa->fold_pos + 3 * (size_t) (r->pos0 + i);
+
+      if (q[0] != v[i]->x || q[1] != v[i]->y || q[2] != v[i]->z)
+         goto miss;
+   }
+   r->anchored = true;
+   pmesa->perf.anchors++;
+   return true;
+miss:
+   pmesa->perf.anchor_misses++;
+   return false;
+}
+
 static void
 pcx_emit_tri(struct pcx_context *pmesa, pcxVertex *v0, pcxVertex *v1,
              pcxVertex *v2)
@@ -343,18 +378,20 @@ pcx_emit_tri(struct pcx_context *pmesa, pcxVertex *v0, pcxVertex *v1,
    }
    if (pmesa->skip || !pcx_ready(pmesa))
       return;
-   if (unlikely(pmesa->fold_mode)) {
+   if (unlikely(pmesa->fold_mode || pmesa->anchor_mode)) {
       const struct pcx_vert *v[3] = { &v0->v, &v1->v, &v2->v };
 
-      if (pmesa->fold_mode == PCX_FOLD_RECORD)
+      if (pmesa->fold_mode == PCX_FOLD_RECORD || pmesa->anchor_mode == PCX_ANCHOR_RECORD)
          fold_record(pmesa, v, 3, v[2]);
-      else if (fold_lit(pmesa, v, 3, NULL))
+      else if (pmesa->fold_mode == PCX_FOLD_LIT && fold_lit(pmesa, v, 3, NULL))
          return;
+      if (pmesa->anchor_mode == PCX_ANCHOR_LOOKUP)
+         pmesa->scene.next_anchored = anchor_lookup(pmesa, v, 3);
    }
-   if (likely(pcx_tri(&pmesa->scene, &pmesa->st, &v0->v, &v1->v, &v2->v)))
-      return;
-   if (pcxSceneFull(pmesa) && pcx_ready(pmesa))
+   if (!pcx_tri(&pmesa->scene, &pmesa->st, &v0->v, &v1->v, &v2->v) &&
+       pcxSceneFull(pmesa) && pcx_ready(pmesa))
       pcx_tri(&pmesa->scene, &pmesa->st, &v0->v, &v1->v, &v2->v);
+   pmesa->scene.next_anchored = false;
 }
 
 static void
@@ -372,16 +409,18 @@ pcx_emit_poly(struct pcx_context *pmesa, const struct pcx_vert **v, unsigned n,
    }
    if (pmesa->skip || !pcx_ready(pmesa))
       return;
-   if (unlikely(pmesa->fold_mode)) {
-      if (pmesa->fold_mode == PCX_FOLD_RECORD)
+   if (unlikely(pmesa->fold_mode || pmesa->anchor_mode)) {
+      if (pmesa->fold_mode == PCX_FOLD_RECORD || pmesa->anchor_mode == PCX_ANCHOR_RECORD)
          fold_record(pmesa, v, n, pv);
-      else if (fold_lit(pmesa, v, n, pv))
+      else if (pmesa->fold_mode == PCX_FOLD_LIT && fold_lit(pmesa, v, n, pv))
          return;
+      if (pmesa->anchor_mode == PCX_ANCHOR_LOOKUP)
+         pmesa->scene.next_anchored = anchor_lookup(pmesa, v, n);
    }
-   if (likely(pcx_poly(&pmesa->scene, &pmesa->st, v, n, pv)))
-      return;
-   if (pcxSceneFull(pmesa) && pcx_ready(pmesa))
+   if (!pcx_poly(&pmesa->scene, &pmesa->st, v, n, pv) &&
+       pcxSceneFull(pmesa) && pcx_ready(pmesa))
       pcx_poly(&pmesa->scene, &pmesa->st, v, n, pv);
+   pmesa->scene.next_anchored = false;
 }
 
 /* v3 on the plane of v0..v2 for an attribute, 1/256 of its range */

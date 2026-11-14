@@ -289,6 +289,10 @@ pcxDRI2FlushWithFlags(__DRIcontext *cPriv, __DRIdrawable *drawable,
       struct pcx_framebuffer *pfb = drawable->driverPrivate;
 
       pmesa->depth_cleared = false;
+      if (pmesa->anchor_wanted != pmesa->anchor_seen)
+         pmesa->NewGLState |= _NEW_DEPTH;
+      pmesa->anchor_wanted = pmesa->anchor_seen;
+      pmesa->anchor_seen = false;
       if (pmesa->rec_frames)
          pmesa->rec_frames--;
       if (pfb && pfb->color_rb[1] && !pmesa->screen->q.preserve_back)

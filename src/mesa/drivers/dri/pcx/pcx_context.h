@@ -176,6 +176,7 @@ struct pcx_perf {
    unsigned bg_fresh;		/* scenes opened on an undefined back buffer */
    unsigned tsp_resizes;
    unsigned folds, fold_misses;	/* lit pass objects folded / not matched */
+   unsigned anchors, anchor_misses;
    unsigned deferred[PCX_R_COUNT];	/* frames deferred to bands, by the overflow */
    unsigned bands, band_drops;
    unsigned layers;		/* depth layers instead of renders */
@@ -274,6 +275,8 @@ struct pcx_context {
    struct pcx_volstats vstats;
 
    uint8_t fold_mode;		/* PCX_FOLD_* */
+   uint8_t anchor_mode;		/* PCX_ANCHOR_* */
+   bool anchor_seen, anchor_wanted;	/* this / the last frame had anchor candidates */
    bool fold_alpha;		/* (SRC_ALPHA, ONE) lit pass */
    uint64_t fold_gen;		/* scene of the records */
    struct hash_table_u64 *fold_ht;	/* position hash -> record index + 1 */
@@ -311,9 +314,16 @@ struct pcx_fold_rec {
    uint32_t pv_color;
    const struct pcx_tex_obj *tex;	/* NULL: untextured */
    uint32_t texword;
+   float depth_bias;
+   uint16_t layer;
    uint8_t kind;
    bool folded;
+   bool anchored;		/* a translucent object anchored to it */
 };
+
+#define PCX_ANCHOR_NONE		0
+#define PCX_ANCHOR_RECORD	1	/* opaque depth writing objects recorded */
+#define PCX_ANCHOR_LOOKUP	2	/* translucent objects over a recorded one share passes */
 
 GLboolean pcxCreateContext(gl_api api, const struct gl_config *visual,
                            __DRIcontext *driContextPriv,

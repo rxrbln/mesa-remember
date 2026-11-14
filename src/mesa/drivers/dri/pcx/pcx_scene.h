@@ -173,6 +173,7 @@ struct pcx_tobj {
    uint32_t hl_word, fog_word;	/* 0: none */
    uint16_t vset;		/* volume set of a shadow flagged object */
    bool sortable;
+   bool anchored;		/* coplanar with an opaque depth writing object of its own */
    uint16_t nedge;		/* edge planes at tedges[edge0] (pass coverage) */
    uint32_t edge0;
 };
@@ -295,6 +296,16 @@ struct pcx_scene {
    uint32_t pass_box_cap;
    uint32_t (*pass_mask)[32];	/* pixels of each pass in the tile */
    uint32_t pass_mask_cap;
+   uint8_t *pass_flags;
+   uint32_t pass_flags_cap;
+   uint32_t (*omask)[32];	/* object masks of the tile */
+   uint32_t omask_cap;
+   /*
+    * The next translucent objects are anchored: identical screen vertices
+    * as an opaque depth writing object of the scene, depth func passing
+    * on equality, no depth writes (set by the caller around the call)
+    */
+   bool next_anchored;
    uint32_t *order, *order_tmp;
    uint32_t order_cap, order_tmp_cap;
 
