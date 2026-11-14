@@ -499,9 +499,9 @@ pcxUpdateHWState(struct gl_context *ctx)
       if (q->surface_bilinear && pmesa->tex_filter == PCX_FILTER_BILINEAR)
          st->ctrl |= PCX_TSP_BILINEAR;
       if (spec) {
-         if (st->kind == PCX_K_TEX)
-            st->highlight = true;
-         else
+         /* smooth: the flat word where the object's specular is one colour */
+         st->highlight = true;
+         if (st->kind == PCX_K_TEX_SMOOTH)
             st->hl_pass = q->hl_pass;
       }
    } else {

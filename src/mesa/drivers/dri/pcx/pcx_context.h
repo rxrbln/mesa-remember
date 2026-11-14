@@ -126,6 +126,9 @@ pcx_renderbuffer(struct gl_renderbuffer *rb)
 struct pcx_framebuffer {
    struct gl_framebuffer base;
    struct pcx_renderbuffer *color_rb[2];
+   /* whole swrast depth buffer clear deferred to its next CPU access */
+   bool depth_pending;
+   float depth_value;
 };
 
 /* PARAM / TSP bo set, rotated per render (vendor buffers A / B) */
@@ -226,8 +229,14 @@ struct pcx_context {
    uint8_t *keep_listed;	/* per tile scratch of keep_target() */
    uint32_t *keep_tex;
    uint32_t keep_cap;
-   float clear_depth;		/* of the last depth clear */
+   float clear_depth;		/* of the last whole depth clear */
    bool depth_cleared;		/* in this frame */
+   /* scissored depth clears since then (y down, exclusive), as depth regions */
+   struct pcx_zclear {
+      int x0, y0, x1, y1;
+      float c;
+   } *zclears;
+   uint32_t nzclears, zclears_cap;
    bool scene_fogged;		/* the open scene holds per pixel fogged geometry */
 
    /* Per pixel fog of the render */
@@ -259,7 +268,6 @@ struct pcx_context {
    struct pcx_renderbuffer *draw_rb;
    __DRIdrawable *bound_draw, *bound_read;	/* of the last MakeCurrent */
    bool front_buffer_dirty;
-   bool soft_depth_used;	/* swrast drew since its depth buffer was cleared */
 
    /*
     * Stencil shadow / light volume idiom (pcx_shadow_volumes): volume

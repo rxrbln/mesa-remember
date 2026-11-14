@@ -39,8 +39,15 @@ pcx_tsp_dwords(const struct pcx_state *st)
    case PCX_K_TEX:
       return st->highlight ? 10 : 8;
    default:
-      return st->vset ? 12 : 10;
+      return (st->vset ? 12 : 10) + (st->highlight ? 2 : 0);
    }
+}
+
+/* The flat highlight word serves a textured object with one specular colour */
+bool
+pcx_spec_const(const struct pcx_setup *t)
+{
+   return !(((t->v[0]->spec ^ t->v[1]->spec) | (t->v[0]->spec ^ t->v[2]->spec)) & 0xffffff);
 }
 
 /* AVERAGE_RBG_TO_555_TOP (Source/sglmacro.h) */
@@ -491,6 +498,9 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
    bool smooth = st->kind == PCX_K_SMOOTH || st->kind == PCX_K_TEX_SMOOTH;
    unsigned kind = st->kind;
    uint32_t rep = 0, s1 = 0, s2 = 0, shadow555 = 0, b1 = 0, b2 = 0;
+   /* smooth textured specular: the flat word unless the highlight pass takes it */
+   const bool hlw = st->highlight && (!st->hl_pass || st->kind != PCX_K_TEX_SMOOTH ||
+                                      pcx_spec_const(t));
 
    if (st->white) {
       c0 = (c0 & 0xff000000u) | 0xffffffu;
@@ -628,25 +638,31 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
    }
 
    if (kind == PCX_K_TEX_SMOOTH) {
+      unsigned h = 10;
+
       out[0] = pcx_le32(ctrl | PCX_TSP_TEXTURE | PCX_TSP_SMOOTH |
-                        (exp << PCX_TSP_EXP_SHIFT));
+                        (exp << PCX_TSP_EXP_SHIFT) | (hlw ? PCX_TSP_FLAT_HIGHLIGHT : 0));
       out[1] = pcx_le32(rep);
       if (st->vset) {
          out[8] = pcx_le32(b1);
          out[9] = pcx_le32(b2);
          out[10] = pcx_le32(s1);
          out[11] = pcx_le32(s2);
-         return;
+         h = 12;
+      } else {
+         out[8] = pcx_le32(s1);
+         out[9] = pcx_le32(s2);
       }
-      out[8] = pcx_le32(s1);
-      out[9] = pcx_le32(s2);
+      if (hlw) {
+         out[h] = pcx_le32(highlight_word(t->spec));
+         out[h + 1] = 0;
+      }
       return;
    }
    out[0] = pcx_le32(ctrl | PCX_TSP_TEXTURE | (exp << PCX_TSP_EXP_SHIFT) |
-                     ((col >> 16) & 0xff) |
-                     (st->highlight ? PCX_TSP_FLAT_HIGHLIGHT : 0));
+                     ((col >> 16) & 0xff) | (hlw ? PCX_TSP_FLAT_HIGHLIGHT : 0));
    out[1] = pcx_le32((col << 16) | shadow555);
-   if (st->highlight) {
+   if (hlw) {
       out[8] = pcx_le32(highlight_word(t->spec));
       out[9] = 0;
    }

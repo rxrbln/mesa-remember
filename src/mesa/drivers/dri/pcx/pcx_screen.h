@@ -56,7 +56,7 @@
                   "Full parameter memory: 0 the frame renders by tile bands (depth kept), 1 drop (vendor)")
 #define DRI_CONF_PCX_DITHER(def) \
    DRI_CONF_OPT_B(pcx_dither, def, \
-                  "PACKMODE dither of 16 bit targets with GL_DITHER (moves exactly representable colours by one step)")
+                  "PACKMODE dither of 16 bit targets with GL_DITHER (off: it moves exactly representable colours by one step, against GL's dithering rule)")
 #define DRI_CONF_PCX_PRESERVE_BACK(def) \
    DRI_CONF_OPT_B(pcx_preserve_back, def, \
                   "Keep the back buffer over SwapBuffers (else the next frame starts on the last clear colour: no target read)")

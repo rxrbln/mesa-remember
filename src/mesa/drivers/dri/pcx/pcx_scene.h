@@ -224,17 +224,23 @@ enum pcx_rec_type {
 
 struct pcx_rec_op {
    uint8_t type;		/* enum pcx_rec_type */
-   uint8_t light;		/* VSET */
+   uint8_t light;		/* VSET; LAYER: 1 the rectangle x0 .. y1 */
    uint16_t set;		/* VOLUME */
    uint32_t state;		/* TRI / POLY: index into rec_states */
    uint32_t first, n;		/* vertices or faces */
    uint32_t pv;			/* POLY: provoking vertex of first .. first + n */
-   int32_t x0, y0, x1, y1;	/* RECT / VOLUME */
+   int32_t x0, y0, x1, y1;	/* RECT / VOLUME / LAYER */
    float z;			/* RECT; LAYER: the cleared depth */
    uint32_t rgb;		/* RECT; LAYER: 1 clip at the cleared depth */
 };
 
 /* Depth layers: each depth clear after depth tested geometry starts one */
+struct pcx_dreg {
+   int x0, y0, x1, y1;		/* y down, exclusive */
+   float off, dc;
+   bool clip;
+};
+
 #define PCX_LAYER_STEP	0.0125f		/* above the 0.01 depth range and its bias */
 #define PCX_LAYER_MAX	0.4f		/* below the volume caps (PCX_DEPTH_NEAR) */
 
@@ -309,9 +315,9 @@ struct pcx_scene {
    uint32_t *order, *order_tmp;
    uint32_t order_cap, order_tmp_cap;
 
-   /* polygon scratch */
-   float (*edges)[3];
-   uint32_t edges_cap;
+   /* polygon scratch, the edges an object keeps */
+   float (*edges)[3], (*kedges)[3];
+   uint32_t edges_cap, kedges_cap;
 
    /*
     * Depth layer: depth tested geometry after a depth clear lies above all
@@ -321,6 +327,16 @@ struct pcx_scene {
    float layer_off, layer_dc;
    bool layer_clip;
    unsigned layers;
+   float layer_top;		/* highest layer offset used */
+   /*
+    * After a scissored depth clear: the screen as rectangles of their own
+    * layer (none: the whole screen in layer_off); each primitive is
+    * emitted per region it reaches, scissored to it
+    */
+   struct pcx_dreg *dreg, *dreg_tmp;
+   uint32_t ndreg, dreg_cap, dreg_tmp_cap;
+   struct pcx_vface *vf_tmp;
+   uint32_t vf_tmp_cap;
 
    /*
     * Tiles drawn over a target that must be kept: the background of a
@@ -371,6 +387,9 @@ void pcx_scene_set_bg_depth(struct pcx_scene *s, float d);
  * a new depth layer, recorded; false when the layers are used up
  */
 bool pcx_scene_layer(struct pcx_scene *s, float d, bool clip);
+/* The same for a scissored depth clear of x0, y0 .. x1, y1 (y down, exclusive) */
+bool pcx_scene_layer_rect(struct pcx_scene *s, int x0, int y0, int x1, int y1,
+                          float d, bool clip);
 
 static inline bool
 pcx_scene_empty(const struct pcx_scene *s)
@@ -481,6 +500,7 @@ void pcx_tsp_pack_extra(const struct pcx_state *st, const struct pcx_setup *t,
 uint32_t pcx_smooth_get_i(uint32_t c0, uint32_t c1, uint32_t c2,
                           float inv_det, float inten[3]);
 bool pcx_hue_differs(uint32_t c0, uint32_t c1, uint32_t c2);
+bool pcx_spec_const(const struct pcx_setup *t);
 uint32_t pcx_avg_555_top(uint32_t c0, uint32_t c1, uint32_t c2);
 
 /* PCX1 20 bit plane float (Source/pto20b.h) */

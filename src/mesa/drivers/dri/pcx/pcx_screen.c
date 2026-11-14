@@ -57,7 +57,7 @@ static const driOptionDescription pcx_driconf[] = {
       DRI_CONF_PCX_POLYGONS(true)
       DRI_CONF_PCX_OVERFLOW(0)
       DRI_CONF_PCX_PRESERVE_BACK(false)
-      DRI_CONF_PCX_DITHER(true)
+      DRI_CONF_PCX_DITHER(false)
    DRI_CONF_SECTION_END
    DRI_CONF_SECTION_DEBUG
       DRI_CONF_NO_RAST(false)
@@ -242,8 +242,9 @@ pcxFillInModes(void)
    static const GLenum back_buffer_modes[] = {
       __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
    };
-   static const uint8_t depth_bits[] = { 0, 16, 24, 24 };
-   static const uint8_t stencil_bits[] = { 0, 0, 0, 8 };
+   /* 16 + 8: the storm family's AIGLX configs */
+   static const uint8_t depth_bits[] = { 0, 16, 16, 24, 24 };
+   static const uint8_t stencil_bits[] = { 0, 0, 8, 0, 8 };
    uint8_t msaa_samples_array[1] = { 0 };
    __DRIconfig **configs = NULL;
    unsigned i;
@@ -289,6 +290,7 @@ pcxDRI2FlushWithFlags(__DRIcontext *cPriv, __DRIdrawable *drawable,
       struct pcx_framebuffer *pfb = drawable->driverPrivate;
 
       pmesa->depth_cleared = false;
+      pmesa->nzclears = 0;
       if (pmesa->anchor_wanted != pmesa->anchor_seen)
          pmesa->NewGLState |= _NEW_DEPTH;
       pmesa->anchor_wanted = pmesa->anchor_seen;

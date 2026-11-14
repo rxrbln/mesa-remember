@@ -31,6 +31,7 @@
 #include "drm-uapi/pcx_drm.h"
 #include "pcx_context.h"
 #include "pcx_ioctl.h"
+#include "pcx_span.h"
 #include "pcx_state.h"
 #include "pcx_tex.h"
 #include "pcx_tris.h"
@@ -656,6 +657,22 @@ pcxSceneLayer(struct pcx_context *pmesa, float d, bool clip)
    pmesa->NewGLState |= _NEW_FOG;
 }
 
+/* A scissored depth clear: the depth region of its rectangle */
+void
+pcxSceneZClear(struct pcx_context *pmesa, const struct pcx_zclear *z, int polarity)
+{
+   const float d = pcx_depth_d(pmesa, z->c, polarity);
+
+   if (!pmesa->scene_open)
+      return;
+   if (!pcx_scene_layer_rect(&pmesa->scene, z->x0, z->y0, z->x1, z->y1, d, d != 0.0f)) {
+      pcxRenderScene(pmesa, PCX_R_CLEAR);
+      return;
+   }
+   pmesa->perf.layers++;
+   pmesa->NewGLState |= _NEW_FOG;
+}
+
 bool
 pcxSceneFull(struct pcx_context *pmesa)
 {
@@ -717,6 +734,8 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
    if (!_mesa_is_winsys_fbo(fb) || (pmesa->Fallback & (PCX_FALLBACK_DISABLE |
                                                        PCX_FALLBACK_DRAW_BUFFER)) ||
        !pmesa->draw_rb || !pmesa->draw_rb->bo) {
+      if (mask & BUFFER_BIT_DEPTH)
+         pcx_soft_depth_resolve(ctx, fb);
       _swrast_Clear(ctx, mask);
       return;
    }
@@ -786,17 +805,44 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
       pmesa->vlit = false;
    }
 
-   if (mask & BUFFER_BIT_DEPTH) {
+   if ((mask & BUFFER_BIT_DEPTH) && full) {
       pmesa->clear_depth = CLAMP(ctx->Depth.Clear, 0.0f, 1.0f);
       pmesa->depth_cleared = true;
+      pmesa->nzclears = 0;
       /* after depth tested geometry: a depth layer above it, clipped at the clear depth */
       if (pmesa->scene_open && pmesa->scene_polarity)
          pcxSceneLayer(pmesa, pcx_clear_d(pmesa), pcx_clear_d(pmesa) != 0.0f);
+   } else if (mask & BUFFER_BIT_DEPTH) {
+      struct pcx_zclear *z;
+
+      if (pmesa->nzclears == pmesa->zclears_cap) {
+         const uint32_t cap = pmesa->zclears_cap ? 2 * pmesa->zclears_cap : 16;
+         struct pcx_zclear *n = realloc(pmesa->zclears, cap * sizeof(*n));
+
+         if (!n) {
+            _mesa_error(ctx, GL_OUT_OF_MEMORY, "glClear");
+            return;
+         }
+         pmesa->zclears = n;
+         pmesa->zclears_cap = cap;
+      }
+      z = &pmesa->zclears[pmesa->nzclears++];
+      *z = (struct pcx_zclear) { cx, cy, cx + cw, cy + ch, CLAMP(ctx->Depth.Clear, 0.0f, 1.0f) };
+      /* without depth tested geometry yet the first depth tested draw applies it */
+      if (pmesa->scene_open && pmesa->scene_polarity)
+         pcxSceneZClear(pmesa, z, pmesa->scene_polarity);
    }
-   if ((mask & BUFFER_BIT_DEPTH) && !pmesa->soft_depth_used)
-      mask &= ~BUFFER_BIT_DEPTH;
-   if (mask & BUFFER_BIT_DEPTH)
-      pmesa->soft_depth_used = false;
+   if (mask & BUFFER_BIT_DEPTH) {
+      struct pcx_framebuffer *pfb = (struct pcx_framebuffer *) fb;
+
+      if (full) {
+         pfb->depth_pending = true;
+         pfb->depth_value = ctx->Depth.Clear;
+         mask &= ~BUFFER_BIT_DEPTH;
+      } else {
+         pcx_soft_depth_resolve(ctx, fb);
+      }
+   }
    if (mask)
       _swrast_Clear(ctx, mask);
 }

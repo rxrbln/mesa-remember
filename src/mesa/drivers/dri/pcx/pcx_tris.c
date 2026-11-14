@@ -114,9 +114,15 @@ pcx_scene_depth_start(struct pcx_context *pmesa)
    pmesa->scene_polarity = pmesa->polarity;
    if (old) {
       pcxSceneLayer(pmesa, 0.0f, false);
-   } else if (!pmesa->scene.layers && pmesa->scene.bg_depth != pcx_clear_d(pmesa)) {
-      pcxSceneQuiesce(pmesa);
-      pcx_scene_set_bg_depth(&pmesa->scene, pcx_clear_d(pmesa));
+   } else {
+      uint32_t i;
+
+      if (!pmesa->scene.layers && pmesa->scene.bg_depth != pcx_clear_d(pmesa)) {
+         pcxSceneQuiesce(pmesa);
+         pcx_scene_set_bg_depth(&pmesa->scene, pcx_clear_d(pmesa));
+      }
+      for (i = 0; i < pmesa->nzclears && pmesa->scene_polarity; i++)
+         pcxSceneZClear(pmesa, &pmesa->zclears[i], pmesa->polarity);
    }
 }
 
