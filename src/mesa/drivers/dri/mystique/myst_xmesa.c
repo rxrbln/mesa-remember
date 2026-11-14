@@ -56,6 +56,7 @@
 #include "drivers/common/driverfuncs.h"
 #include "drivers/common/meta.h"
 
+#include "myst_bitmap.h"
 #include "myst_context.h"
 #include "myst_dd.h"
 #include "myst_fog.h"
@@ -110,6 +111,7 @@ static const struct debug_control debug_control[] =
     { "ioctl", DEBUG_VERBOSE_IOCTL },
     { "tex",   DEBUG_VERBOSE_TEXTURE },
     { "dri",   DEBUG_VERBOSE_DRI },
+    { "swbitmap", DEBUG_SW_BITMAP },
     { NULL,    0 }
 };
 
@@ -361,6 +363,7 @@ mystCreateContext( gl_api api,
    _mesa_init_driver_functions( &functions );
    _tnl_init_driver_draw_function( &functions );
    mystInitDriverFuncs( &functions );
+   mystInitBitmapFuncs( &functions );
    mystInitTextureFuncs( &functions );
    mystInitIoctlFuncs( &functions );
    mystInitRenderbufferFuncs( &functions );

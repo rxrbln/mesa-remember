@@ -478,7 +478,8 @@ static void mystDDInvalidateState( struct gl_context *ctx )
    MYST_CONTEXT(ctx)->NewGLState |= new_state;
 }
 
-static void mystRunPipeline( struct gl_context *ctx )
+/* Engine state of drawing, inside the TNL pipeline or not (glBitmap) */
+void mystValidateState( struct gl_context *ctx )
 {
    mystContextPtr mmesa = MYST_CONTEXT(ctx);
 
@@ -486,7 +487,11 @@ static void mystRunPipeline( struct gl_context *ctx )
 
    if (mmesa->NewGLState)
       mystDDValidateState( ctx );
+}
 
+static void mystRunPipeline( struct gl_context *ctx )
+{
+   mystValidateState( ctx );
    _tnl_run_pipeline( ctx );
 }
 

@@ -19,6 +19,8 @@
 # SOFTWARE.
 
 files_mystique = files(
+  'myst_bitmap.c',
+  'myst_bitmap.h',
   'myst_bo.c',
   'myst_bo.h',
   'myst_cmdbuf.c',

@@ -31,5 +31,6 @@ void mystInitState( mystContextPtr mmesa );
 void mystInitStateFuncs( struct gl_context *ctx );
 void mystUpdateDrawBuffer( struct gl_context *ctx );
 void mystCalcViewport( struct gl_context *ctx );
+void mystValidateState( struct gl_context *ctx );
 
 #endif

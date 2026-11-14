@@ -36,6 +36,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 
 #include "main/glheader.h"
@@ -214,13 +215,6 @@ myst_clamp_start( double v, double max )
 {
    return myst_fixed( CLAMP( v, 0.0, max ) );
 }
-
-/* What the alpha test, blending and logic op leave of a primitive */
-enum myst_alpha_result {
-   MYST_DRAW,
-   MYST_SKIP,
-   MYST_SOFTWARE,
-};
 
 static GLboolean
 myst_alpha_passes( GLenum func, GLubyte a, GLubyte ref )
@@ -561,6 +555,17 @@ edges:
 	 myst_trapezoid( mmesa, &e12, &e02, y[2] - y[1] );
       }
    }
+}
+
+/* myst_alpha_check of a constant color, for glBitmap */
+enum myst_alpha_result
+mystAlphaCheckColor( mystContextPtr mmesa, const GLubyte color[4] )
+{
+   mystVertex v, *pv = &v;
+
+   memset( &v, 0, sizeof(v) );
+   memcpy( v.v.color, color, 4 );
+   return myst_alpha_check( mmesa, &pv, 1 );
 }
 
 static void myst_fallback_tri( mystContextPtr mmesa, mystVertex *v0,

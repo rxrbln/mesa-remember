@@ -48,6 +48,8 @@
 #	define MYST_ZMODE_ZGT			(6 << 8)
 #	define MYST_ZMODE_ZGTE			(7 << 8)
 #	define MYST_SOLID			(1 << 11)
+#	define MYST_ARZERO			(1 << 12)	/* RECT: no edge slopes */
+#	define MYST_SGNZERO			(1 << 13)
 #	define MYST_SHFTZERO			(1 << 14)
 #	define MYST_BOP_COPY			(0xc << 16)
 #	define MYST_TRANS_SHIFT			20	/* 4x4 pattern, 0 opaque */
@@ -64,6 +66,8 @@
 #	define MYST_SGN_SDXL			(1 << 1)	/* left edge x decreases */
 #	define MYST_SGN_SDXR			(1 << 5)	/* right edge x decreases */
 #define MYST_LEN		0x1c5c
+#define MYST_FXBNDRY		0x1c84	/* fxright << 16 | fxleft */
+#define MYST_YDSTLEN		0x1c88	/* ydst << 16 | len */
 #define MYST_AR0		0x1c60	/* left edge dY */
 #define MYST_AR1		0x1c64	/* left edge error term */
 #define MYST_AR2		0x1c68	/* left edge -|dX| */

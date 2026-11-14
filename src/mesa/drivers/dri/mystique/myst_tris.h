@@ -27,8 +27,17 @@
 
 #include "myst_context.h"
 
+/* What the alpha test, blending and logic op leave of a primitive */
+enum myst_alpha_result {
+   MYST_DRAW,
+   MYST_SKIP,
+   MYST_SOFTWARE,
+};
+
 void mystInitTriFuncs( struct gl_context *ctx );
 void mystChooseRenderState( struct gl_context *ctx );
 void mystRasterPrimitive( struct gl_context *ctx, GLenum prim );
+enum myst_alpha_result mystAlphaCheckColor( mystContextPtr mmesa,
+					    const GLubyte color[4] );
 
 #endif
