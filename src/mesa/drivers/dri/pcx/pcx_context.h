@@ -132,6 +132,7 @@ struct pcx_param_set {
    struct pcx_bo *param, *tsp;
    uint32_t *isp, *tspmap;
    uint32_t tsp_bytes;
+   struct pcx_bo *keep;		/* target tile copies of a render keeping the target */
    uint64_t seqno;
 };
 
@@ -179,6 +180,7 @@ struct pcx_perf {
    unsigned bands, band_drops;
    unsigned layers;		/* depth layers instead of renders */
    unsigned chained;		/* scenes repeating the frame so far */
+   unsigned keep_tiles;		/* target tiles copied as backgrounds */
 };
 
 struct pcx_context;
@@ -219,6 +221,9 @@ struct pcx_context {
    bool clear_pending;
    uint32_t clear_rgb;
    bool chain;			/* the rendered frame's record continues in the next scene */
+   uint8_t *keep_listed;	/* per tile scratch of keep_target() */
+   uint32_t *keep_tex;
+   uint32_t keep_cap;
    struct pcx_renderbuffer *chain_rb;
    float clear_depth;		/* of the last depth clear */
    bool depth_cleared;		/* in this frame */

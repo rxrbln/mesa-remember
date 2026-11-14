@@ -230,6 +230,7 @@ pcx_scene_fini(struct pcx_scene *s)
    free(s->rec_states);
    free(s->rec_faces);
    free(s->rec_ptrs);
+   free(s->keep_word);
    free(s->order);
    free(s->order_tmp);
    free(s->vset_light);
@@ -294,6 +295,8 @@ support_objects(struct pcx_scene *s)
 static void
 reset_geometry(struct pcx_scene *s)
 {
+   if (s->keep_word)
+      memset(s->keep_word, 0, s->keep_cap * sizeof(*s->keep_word));
    s->layer_off = s->layer_dc = 0.0f;
    s->layer_clip = false;
    s->layers = 0;
@@ -1537,7 +1540,9 @@ emit_tile(struct pcx_scene *s, struct pcx_rs *r, unsigned tx, unsigned ty,
              (tx << PCX_REG_XPOS_SHIFT) | ((h - 1) << PCX_REG_YSIZE_SHIFT));
    r->planes = 0;
    r->passes = 0;
-   rs_obj(r, s->clear ? s->bg_clear : s->bg_keep);
+   rs_obj(r, s->clear ? s->bg_clear :
+             s->keep_word && s->keep_word[ty * s->xtiles + tx] ? s->keep_word[ty * s->xtiles + tx] :
+             s->bg_keep);
    /* equal depths: the later object in the list wins, so GL_LESS objects go in reverse */
    for (i = count; i-- > 0;)
       if (s->sorted[first + i].list == PCX_LIST_OPAQUE && s->sorted[first + i].pad)
@@ -1973,6 +1978,90 @@ pcx_scene_replay(struct pcx_scene *s, const struct pcx_buffers *buf,
          break;
       }
       if (!ok && !drop)
+         return false;
+   }
+   return true;
+}
+
+void
+pcx_scene_keep_tiles(const struct pcx_scene *s, uint8_t *listed)
+{
+   uint32_t i;
+
+   memset(listed, 0, s->xtiles * s->ytiles);
+   for (i = 0; i < s->nbins; i++)
+      listed[s->bins[i].tile] = 1;
+}
+
+/* A flat object at the background depth textured 1:1 with the tile copy */
+static uint32_t
+keep_object(struct pcx_scene *s, unsigned tile, uint32_t texword, bool bilinear)
+{
+   const float x0 = (float) ((tile % s->xtiles) << PCX_TILE_SHIFT);
+   const float y0 = (float) ((tile / s->xtiles) << PCX_TILE_SHIFT);
+   struct pcx_vert v[3];
+   struct pcx_setup t;
+   struct pcx_state st;
+   uint32_t pos, tpos;
+   unsigned i;
+
+   memset(&st, 0, sizeof(st));
+   st.kind = PCX_K_TEX;
+   st.pass = PCX_PASS_OPAQUE;
+   st.ctrl = PCX_TSP_DISABLE_FOG;
+   st.white = true;
+   st.texword = texword;
+   st.tex_size = (float) PCX_TILE;
+   st.us = st.vs = 1.0f;
+   st.half_texel = bilinear ? 0.5f : 0.0f;
+   pos = isp_alloc(s, 1);
+   if (pos == ~0u)
+      return 0;
+   tpos = tsp_alloc(s, (pcx_tsp_dwords(&st) + 1) & ~1u);
+   if (tpos == ~0u)
+      return 0;
+   memset(v, 0, sizeof(v));
+   for (i = 0; i < 3; i++) {
+      v[i].x = x0 + (i == 1 ? PCX_TILE : 0);
+      v[i].y = y0 + (i == 2 ? PCX_TILE : 0);
+      v[i].rhw = 1.0f;
+      v[i].q = 1.0f;
+      v[i].s = i == 1 ? 1.0f : 0.0f;
+      v[i].t = i == 2 ? 1.0f : 0.0f;
+      v[i].color = 0xffffffffu;
+      v[i].spec = 0xff000000u;
+      t.v[i] = &v[i];
+      t.x[i] = v[i].x - 0.5f;
+      t.y[i] = v[i].y - 0.5f;
+   }
+   t.adj[0][0] = t.y[1] - t.y[2];
+   t.adj[0][1] = t.y[2] - t.y[0];
+   t.adj[0][2] = t.y[0] - t.y[1];
+   t.adj[1][0] = t.x[2] - t.x[1];
+   t.adj[1][1] = t.x[0] - t.x[2];
+   t.adj[1][2] = t.x[1] - t.x[0];
+   t.adj[2][0] = t.x[1] * t.y[2] - t.x[2] * t.y[1];
+   t.adj[2][1] = t.x[2] * t.y[0] - t.x[0] * t.y[2];
+   t.adj[2][2] = t.x[0] * t.y[1] - t.x[1] * t.y[0];
+   t.inv_det = 1.0f / (t.adj[2][0] + t.adj[2][1] + t.adj[2][2]);
+   t.color = 0xffffffffu;
+   t.spec = 0xff000000u;
+   pcx_tsp_pack(&st, &t, s->buf.tsp + tpos);
+   wflat(s, pos, s->bg_depth, PCX_ISP_FORW_VISIB_FP, tag_of(s, tpos));
+   return (1u << PCX_OBJ_PCOUNT_SHIFT) | pos;
+}
+
+bool
+pcx_scene_set_keep(struct pcx_scene *s, const uint32_t *texword, bool bilinear)
+{
+   const uint32_t n = s->xtiles * s->ytiles;
+   uint32_t i;
+
+   if (!grow((void **) &s->keep_word, &s->keep_cap, n, sizeof(*s->keep_word)))
+      return false;
+   for (i = 0; i < n; i++) {
+      s->keep_word[i] = texword[i] ? keep_object(s, i, texword[i], bilinear) : 0;
+      if (texword[i] && !s->keep_word[i])
          return false;
    }
    return true;

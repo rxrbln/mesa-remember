@@ -88,7 +88,13 @@ pcxFiniParamSets(struct pcx_context *pmesa)
    for (i = 0; i < pmesa->nsets; i++) {
       pcx_bo_reference(&pmesa->sets[i].param, NULL);
       pcx_bo_reference(&pmesa->sets[i].tsp, NULL);
+      pcx_bo_reference(&pmesa->sets[i].keep, NULL);
    }
+   free(pmesa->keep_listed);
+   free(pmesa->keep_tex);
+   pmesa->keep_listed = NULL;
+   pmesa->keep_tex = NULL;
+   pmesa->keep_cap = 0;
    free(pmesa->sets);
    pmesa->sets = NULL;
    for (i = 0; i < pmesa->nscene_bos; i++)
@@ -127,6 +133,103 @@ pcxWaitBo(struct pcx_context *pmesa, struct pcx_bo *bo, uint32_t flags)
    ret = pcx_bo_wait(bo, flags);
    pmesa->perf.ns_wait += os_time_get_nano() - t0;
    return ret;
+}
+
+/* 16 bit target pixel or 32 bit xRGB as 555 */
+static inline uint16_t
+pixel555(const uint8_t *p, unsigned cpp, bool x555)
+{
+   if (cpp == 4) {
+      const uint32_t c = p[0] | (p[1] << 8) | (p[2] << 16);
+
+      return ((c >> 9) & 0x7c00) | ((c >> 6) & 0x3e0) | ((c >> 3) & 0x1f);
+   } else {
+      const uint16_t c = p[0] | (p[1] << 8);
+
+      return x555 ? c & 0x7fff : ((c >> 1) & 0x7fe0) | (c & 0x1f);
+   }
+}
+
+/*
+ * The background object cannot keep the target (board 2026-11-14): a
+ * render over a target whose content is not in the scene gets, for every
+ * tile it lists, a 555 texture copy of that tile as the background
+ * (565 loses the green LSB, 32 bit targets their low bits)
+ */
+static void
+keep_target(struct pcx_context *pmesa)
+{
+   struct pcx_scene *s = &pmesa->scene;
+   struct pcx_renderbuffer *rb = pmesa->draw_rb;
+   struct pcx_param_set *set = &pmesa->sets[pmesa->cur];
+   const unsigned ntiles = s->xtiles * s->ytiles;
+   const bool x555 = rb->base.Base.Format == MESA_FORMAT_B5G5R5X1_UNORM;
+   uint16_t words[PCX_TILE * PCX_TILE];
+   unsigned i, n = 0, slot = 0;
+   uint8_t *src, *dst;
+   uint64_t bytes;
+
+   if (s->clear || !rb || !rb->bo || UTIL_ARCH_BIG_ENDIAN)
+      return;
+   if (ntiles > pmesa->keep_cap) {
+      uint8_t *l = realloc(pmesa->keep_listed, ntiles);
+      uint32_t *t;
+
+      if (!l)
+         return;
+      pmesa->keep_listed = l;
+      t = realloc(pmesa->keep_tex, ntiles * sizeof(*t));
+      if (!t)
+         return;
+      pmesa->keep_tex = t;
+      pmesa->keep_cap = ntiles;
+   }
+   pcx_scene_keep_tiles(s, pmesa->keep_listed);
+   for (i = 0; i < ntiles; i++)
+      n += pmesa->keep_listed[i];
+   if (!n)
+      return;
+   bytes = (uint64_t) n * PCX_TILE * PCX_TILE * 2;
+   if (!set->keep || set->keep->size < bytes) {
+      pcx_bo_reference(&set->keep, NULL);
+      set->keep = pcx_bo_create(&pmesa->screen->bom, util_next_power_of_two64(bytes),
+                                PCX_GEM_DOMAIN_LOCAL, 0, 0);
+      if (!set->keep)
+         return;
+   }
+   dst = pcx_bo_map(set->keep);
+   if (rb->seqno)
+      pcxWaitBo(pmesa, rb->bo, PCX_GEM_WAIT_READ);
+   src = pcx_bo_map(rb->bo);
+   if (!dst || !src)
+      return;
+   pcx_bo_cpu_sync(rb->bo, true, false);
+   for (i = 0; i < ntiles; i++) {
+      const unsigned x0 = (i % s->xtiles) << PCX_TILE_SHIFT, y0 = (i / s->xtiles) << PCX_TILE_SHIFT;
+      unsigned x, y;
+
+      pmesa->keep_tex[i] = 0;
+      if (!pmesa->keep_listed[i])
+         continue;
+      for (y = 0; y < PCX_TILE; y++)
+         for (x = 0; x < PCX_TILE; x++) {
+            const unsigned px = MIN2(x0 + x, rb->base.Base.Width - 1);
+            const unsigned py = MIN2(y0 + y, rb->base.Base.Height - 1);
+
+            words[pcx_twiddle(x, y)] = pixel555(src + (size_t) py * rb->pitch + px * rb->cpp,
+                                                rb->cpp, x555);
+         }
+      pcx_tex_pack_dwords(words, PCX_TILE * PCX_TILE,
+                          (uint32_t *) (dst + (size_t) slot * PCX_TILE * PCX_TILE * 2));
+      pmesa->keep_tex[i] = PCX_TEX_16BIT |
+                           (((uint32_t) ((set->keep->offset + (uint64_t) slot * PCX_TILE *
+                                          PCX_TILE * 2) >> 1)) & PCX_TEX_ADDR_MASK);
+      slot++;
+   }
+   pcx_bo_cpu_sync(rb->bo, false, false);
+   pmesa->perf.keep_tiles += n;
+   pcxSceneRefBo(pmesa, set->keep);
+   pcx_scene_set_keep(s, pmesa->keep_tex, pmesa->scene_filter != PCX_FILTER_POINT);
 }
 
 static void
@@ -344,9 +447,10 @@ pcxPerfPrint(struct pcx_context *pmesa)
    if (n)
       fprintf(stderr, "pcx:   overflows deferred to bands:%s; %u band renders, %u dropping\n",
               buf, pf->bands, pf->band_drops);
-   if (pf->layers || pf->chained)
+   if (pf->layers || pf->chained || pf->keep_tiles)
       fprintf(stderr, "pcx:   %u depth layers instead of renders, %u scenes repeat the frame "
-              "so far\n", pf->layers, pf->chained);
+              "so far, %u target tiles copied as backgrounds\n", pf->layers, pf->chained,
+              pf->keep_tiles);
    if (pf->folds || pf->fold_misses)
       fprintf(stderr, "pcx:   lit passes: %u objects folded, %u not\n", pf->folds,
               pf->fold_misses);
@@ -439,6 +543,7 @@ render_bands(struct pcx_context *pmesa)
       }
       first = false;
       pmesa->perf.bands++;
+      keep_target(pmesa);
       if (pcx_scene_finish(s, &info)) {
          submit(pmesa, &info);
          tsp_track(pmesa, info.tsp_used * 4, s->full == PCX_FULL_TSP);
@@ -470,7 +575,7 @@ pcxRenderScene(struct pcx_context *pmesa, enum pcx_reason reason)
    }
    if (pmesa->scene.deferred) {
       render_bands(pmesa);
-   } else if (pcx_scene_finish(&pmesa->scene, &info)) {
+   } else if (keep_target(pmesa), pcx_scene_finish(&pmesa->scene, &info)) {
       if (PCX_DEBUG & DEBUG_STATS)
          pmesa->perf.ns_finish += os_time_get_nano() - t0;
       submit(pmesa, &info);
@@ -488,7 +593,7 @@ pcxRenderScene(struct pcx_context *pmesa, enum pcx_reason reason)
     * previous tile's buffer, board 2026-11-14): a render inside a frame
     * keeps the frame's record, the next render repeats it
     */
-   pmesa->chain = pmesa->scene.rec && pmesa->draw_rb &&
+   pmesa->chain = pmesa->scene.rec && pmesa->draw_rb && pmesa->scene.clear &&
                   (reason == PCX_R_FINISH || reason == PCX_R_FRONT ||
                    reason == PCX_R_READBACK || reason == PCX_R_FALLBACK ||
                    reason == PCX_R_CLEAR || reason == PCX_R_FOG);

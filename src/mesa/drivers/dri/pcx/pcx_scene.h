@@ -310,6 +310,14 @@ struct pcx_scene {
    bool layer_clip;
    unsigned layers;
 
+   /*
+    * Tiles drawn over a target that must be kept: the background of a
+    * listed tile is a copy of the target's tile as a texture (object
+    * pointer words per tile, 0: the transparent background)
+    */
+   uint32_t *keep_word;
+   uint32_t keep_cap;
+
    /* tile rows of the render [band_ty0, band_ty1) */
    unsigned band_ty0, band_ty1;
 
@@ -430,6 +438,13 @@ bool pcx_scene_replay(struct pcx_scene *s, const struct pcx_buffers *buf,
  * background depth kept): false when it does not fit (render by bands)
  */
 bool pcx_scene_continue(struct pcx_scene *s, const struct pcx_buffers *buf);
+/*
+ * Keeping the target: listed[tile] = 1 for the tiles the render will list
+ * (the scene's bins); then per tile the texture control word of a 32 x 32
+ * 16 bit copy of the target tile (0: none) becomes its background object
+ */
+void pcx_scene_keep_tiles(const struct pcx_scene *s, uint8_t *listed);
+bool pcx_scene_set_keep(struct pcx_scene *s, const uint32_t *texword, bool bilinear);
 /* The deferred frame rendered: recording starts over */
 void pcx_scene_rec_reset(struct pcx_scene *s);
 
