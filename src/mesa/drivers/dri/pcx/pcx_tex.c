@@ -814,6 +814,7 @@ pcxUpdateTextureState(struct gl_context *ctx, enum pcx_texmod mod, uint8_t ref,
    st->rebase_t = v->rebase_t;
    st->mipmap = v->mipmap;
    st->mip_bias = (int) lrintf(ctx->Texture.Unit[0].LodBias + samp->Attrib.LodBias);
+   st->lod_centroid = pmesa->screen->q.lod_centroid;
    st->ctrl |= v->flip;
    return true;
 }

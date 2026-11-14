@@ -58,6 +58,7 @@ static const driOptionDescription pcx_driconf[] = {
       DRI_CONF_PCX_OVERFLOW(0)
       DRI_CONF_PCX_PRESERVE_BACK(false)
       DRI_CONF_PCX_DITHER(true)
+      DRI_CONF_PCX_LOD_CENTROID(true)
    DRI_CONF_SECTION_END
    DRI_CONF_SECTION_DEBUG
       DRI_CONF_NO_RAST(false)
@@ -213,6 +214,7 @@ pcx_init_caps(struct pcx_screen *screen)
    q->overflow_bands = driQueryOptioni(o, "pcx_overflow") == 0;
    q->preserve_back = driQueryOptionb(o, "pcx_preserve_back");
    q->dither = driQueryOptionb(o, "pcx_dither");
+   q->lod_centroid = driQueryOptionb(o, "pcx_lod_centroid");
    q->tex1555 = c->tex_1555_444 && driQueryOptionb(o, "pcx_tex1555");
    q->blend_factors = c->blend_factors && driQueryOptionb(o, "pcx_blend_factors");
    q->surface_bilinear = c->surface_bilinear;

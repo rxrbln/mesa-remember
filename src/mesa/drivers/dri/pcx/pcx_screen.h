@@ -57,6 +57,9 @@
 #define DRI_CONF_PCX_DITHER(def) \
    DRI_CONF_OPT_B(pcx_dither, def, \
                   "PACKMODE dither of 16 bit targets with GL_DITHER (off: it moves exactly representable colours by one step, against GL's dithering rule)")
+#define DRI_CONF_PCX_LOD_CENTROID(def) \
+   DRI_CONF_OPT_B(pcx_lod_centroid, def, \
+                  "MIP level coefficient from the texture derivatives at the object's centroid (false: at the screen origin, vendor)")
 #define DRI_CONF_PCX_PRESERVE_BACK(def) \
    DRI_CONF_OPT_B(pcx_preserve_back, def, \
                   "Keep the back buffer over SwapBuffers (else the next frame starts on the last clear colour: no target read)")
@@ -84,6 +87,7 @@ struct pcx_quirks {
    bool overflow_bands;
    bool preserve_back;
    bool dither;
+   bool lod_centroid;
    bool tex1555;		/* 1555 / 444 (PCX2_003) */
    bool blend_factors;		/* control word 25 / 27 (PCX2_003) */
    bool surface_bilinear;	/* control word 17 (PCX2_003) */

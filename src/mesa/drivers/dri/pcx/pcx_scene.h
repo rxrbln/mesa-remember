@@ -138,6 +138,7 @@ struct pcx_state {
    float half_texel;		/* 0.5 with bilinear filters, else 0 */
    float us, vs, uo, vo;	/* s' = s * us + uo (padding / rescale) */
    int mip_bias;		/* whole LOD levels */
+   bool lod_centroid;		/* MIP coefficient at the centroid */
    float depth_bias;
    float wscale;		/* depth = rhw * wscale + z (W buffer), 0: z */
    uint32_t fog_color;		/* 0xRRGGBB for the fog pass */

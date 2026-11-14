@@ -361,8 +361,17 @@ pack_tex(const struct pcx_state *st, const struct pcx_setup *t,
    r = adj[2][0] * W[0] + adj[2][1] * W[1] + adj[2][2] * W[2];
 
    if (mipmap) {
-      float dudx = fabsf(a * r - p * c), dvdx = fabsf(d * r - p * f);
-      float dudy = fabsf(b * r - q * c), dvdy = fabsf(e * r - q * f);
+      /*
+       * The hardware divides a per object constant by W^2: GL's derivative
+       * numerators at the centroid (the vendor's: at the screen origin)
+       */
+      const float k = st->lod_centroid ? 1.0f / 3.0f : 0.0f;
+      const float xc = (t->x[0] + t->x[1] + t->x[2]) * k;
+      const float yc = (t->y[0] + t->y[1] + t->y[2]) * k;
+      float dudx = fabsf(a * r - p * c + (a * q - p * b) * yc);
+      float dvdx = fabsf(d * r - p * f + (d * q - p * e) * yc);
+      float dudy = fabsf(b * r - q * c + (b * p - q * a) * xc);
+      float dvdy = fabsf(e * r - q * f + (e * p - q * d) * xc);
       float ax, ay;
 
       ax = dudx < dvdx ? (1.0f - 0.585786f) * dudx + dvdx :
