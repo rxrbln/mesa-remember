@@ -734,8 +734,8 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
    if (!_mesa_is_winsys_fbo(fb) || (pmesa->Fallback & (PCX_FALLBACK_DISABLE |
                                                        PCX_FALLBACK_DRAW_BUFFER)) ||
        !pmesa->draw_rb || !pmesa->draw_rb->bo) {
-      if (mask & BUFFER_BIT_DEPTH)
-         pcx_soft_depth_resolve(ctx, fb);
+      if (mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL))
+         pcx_soft_resolve(ctx, fb);
       _swrast_Clear(ctx, mask);
       return;
    }
@@ -832,15 +832,22 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
       if (pmesa->scene_open && pmesa->scene_polarity)
          pcxSceneZClear(pmesa, z, pmesa->scene_polarity);
    }
-   if (mask & BUFFER_BIT_DEPTH) {
+   if (mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL)) {
       struct pcx_framebuffer *pfb = (struct pcx_framebuffer *) fb;
+      const unsigned smask = (1u << fb->Visual.stencilBits) - 1;
 
-      if (full) {
+      if (!full || ((mask & BUFFER_BIT_STENCIL) &&
+                    (ctx->Stencil.WriteMask[0] & smask) != smask))
+         pcx_soft_resolve(ctx, fb);
+      if (full && (mask & BUFFER_BIT_DEPTH)) {
          pfb->depth_pending = true;
          pfb->depth_value = ctx->Depth.Clear;
          mask &= ~BUFFER_BIT_DEPTH;
-      } else {
-         pcx_soft_depth_resolve(ctx, fb);
+      }
+      if (full && (mask & BUFFER_BIT_STENCIL) && (ctx->Stencil.WriteMask[0] & smask) == smask) {
+         pfb->stencil_pending = true;
+         pfb->stencil_value = ctx->Stencil.Clear & smask;
+         mask &= ~BUFFER_BIT_STENCIL;
       }
    }
    if (mask)

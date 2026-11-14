@@ -99,26 +99,15 @@ pcx_create_renderbuffer(mesa_format format, __DRIdrawable *driDrawPriv)
    return prb;
 }
 
-/* performs a deferred whole depth buffer clear of a window framebuffer */
-void
-pcx_soft_depth_resolve(struct gl_context *ctx, struct gl_framebuffer *fb)
+/* one value over a whole swrast renderbuffer */
+static void
+soft_fill(struct gl_context *ctx, struct gl_renderbuffer *rb, const uint8_t *px)
 {
-   struct pcx_framebuffer *pfb = (struct pcx_framebuffer *) fb;
-   struct gl_renderbuffer *rb;
+   const unsigned bpp = _mesa_get_format_bytes(rb->Format);
    GLubyte *map, *row;
    GLint stride;
-   unsigned bpp, x, y;
-   uint8_t px[8];
+   unsigned x, y;
 
-   if (!fb || !_mesa_is_winsys_fbo(fb) || !pfb->depth_pending)
-      return;
-   pfb->depth_pending = false;
-   rb = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
-   if (!rb || !rb->Width || !rb->Height)
-      return;
-   bpp = _mesa_get_format_bytes(rb->Format);
-   assert(bpp <= sizeof(px));
-   _mesa_pack_float_z_row(rb->Format, 1, &pfb->depth_value, px);
    _swrast_map_soft_renderbuffer(ctx, rb, 0, 0, rb->Width, rb->Height,
                                  GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT,
                                  &map, &stride, true);
@@ -126,10 +115,39 @@ pcx_soft_depth_resolve(struct gl_context *ctx, struct gl_framebuffer *fb)
       return;
    for (y = 0; y < rb->Height; y++) {
       row = map + (ptrdiff_t) y * stride;
+      if (bpp == 1) {
+         memset(row, px[0], rb->Width);
+         continue;
+      }
       for (x = 0; x < rb->Width; x++)
          memcpy(row + x * bpp, px, bpp);
    }
    _swrast_unmap_soft_renderbuffer(ctx, rb);
+}
+
+/* performs the deferred whole depth / stencil clears of a window framebuffer */
+void
+pcx_soft_resolve(struct gl_context *ctx, struct gl_framebuffer *fb)
+{
+   struct pcx_framebuffer *pfb = (struct pcx_framebuffer *) fb;
+   struct gl_renderbuffer *rb;
+   uint8_t px[8];
+
+   if (!fb || !_mesa_is_winsys_fbo(fb) || !(pfb->depth_pending || pfb->stencil_pending))
+      return;
+   rb = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
+   if (pfb->depth_pending && rb && rb->Width && rb->Height) {
+      assert(_mesa_get_format_bytes(rb->Format) <= sizeof(px));
+      _mesa_pack_float_z_row(rb->Format, 1, &pfb->depth_value, px);
+      soft_fill(ctx, rb, px);
+   }
+   rb = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
+   if (pfb->stencil_pending && rb && rb->Width && rb->Height) {
+      assert(_mesa_get_format_bytes(rb->Format) <= sizeof(px));
+      _mesa_pack_ubyte_stencil_row(rb->Format, 1, &pfb->stencil_value, px);
+      soft_fill(ctx, rb, px);
+   }
+   pfb->depth_pending = pfb->stencil_pending = false;
 }
 
 static void
@@ -144,10 +162,13 @@ pcxMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
    GLint stride;
 
    if (rb->ClassID != PCX_RB_CLASS) {
-      if (ctx->DrawBuffer && rb == ctx->DrawBuffer->Attachment[BUFFER_DEPTH].Renderbuffer)
-         pcx_soft_depth_resolve(ctx, ctx->DrawBuffer);
-      if (ctx->ReadBuffer && rb == ctx->ReadBuffer->Attachment[BUFFER_DEPTH].Renderbuffer)
-         pcx_soft_depth_resolve(ctx, ctx->ReadBuffer);
+      for (unsigned i = 0; i < 2; i++) {
+         struct gl_framebuffer *f = i ? ctx->ReadBuffer : ctx->DrawBuffer;
+
+         if (f && (rb == f->Attachment[BUFFER_DEPTH].Renderbuffer ||
+                   rb == f->Attachment[BUFFER_STENCIL].Renderbuffer))
+            pcx_soft_resolve(ctx, f);
+      }
       _swrast_map_soft_renderbuffer(ctx, rb, x, y, w, h, mode,
                                     out_map, out_stride, flip_y);
       return;
@@ -233,8 +254,8 @@ pcxSpanRenderStart(struct gl_context *ctx)
    struct pcx_context *pmesa = PCX_CONTEXT(ctx);
 
    pcxRenderScene(pmesa, PCX_R_FALLBACK);
-   pcx_soft_depth_resolve(ctx, ctx->DrawBuffer);
-   pcx_soft_depth_resolve(ctx, ctx->ReadBuffer);
+   pcx_soft_resolve(ctx, ctx->DrawBuffer);
+   pcx_soft_resolve(ctx, ctx->ReadBuffer);
    _swrast_span_render_start(ctx);
 }
 

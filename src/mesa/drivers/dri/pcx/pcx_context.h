@@ -126,9 +126,10 @@ pcx_renderbuffer(struct gl_renderbuffer *rb)
 struct pcx_framebuffer {
    struct gl_framebuffer base;
    struct pcx_renderbuffer *color_rb[2];
-   /* whole swrast depth buffer clear deferred to its next CPU access */
-   bool depth_pending;
+   /* whole swrast depth / stencil buffer clears deferred to their next CPU access */
+   bool depth_pending, stencil_pending;
    float depth_value;
+   uint8_t stencil_value;
 };
 
 /* PARAM / TSP bo set, rotated per render (vendor buffers A / B) */
