@@ -52,6 +52,7 @@
 #include "tnl/t_vertex.h"
 
 #include "myst_context.h"
+#include "myst_fog.h"
 #include "myst_ioctl.h"
 #include "myst_tex.h"
 #include "myst_tris.h"
@@ -732,6 +733,8 @@ myst_fallback_tri( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1,
    _swsetup_Translate( ctx, v0, &v[0] );
    _swsetup_Translate( ctx, v1, &v[1] );
    _swsetup_Translate( ctx, v2, &v[2] );
+   if (ctx->Fog.Enabled)
+      mystFogClearCoord( ctx, v, 3 );
    _swrast_render_start( ctx );
    _swrast_Triangle( ctx, &v[0], &v[1], &v[2] );
    _swrast_render_finish( ctx );
@@ -746,6 +749,8 @@ myst_fallback_line( mystContextPtr mmesa, mystVertex *v0, mystVertex *v1 )
    FLUSH_BATCH( mmesa );
    _swsetup_Translate( ctx, v0, &v[0] );
    _swsetup_Translate( ctx, v1, &v[1] );
+   if (ctx->Fog.Enabled)
+      mystFogClearCoord( ctx, v, 2 );
    _swrast_render_start( ctx );
    _swrast_Line( ctx, &v[0], &v[1] );
    _swrast_render_finish( ctx );
@@ -759,6 +764,8 @@ myst_fallback_point( mystContextPtr mmesa, mystVertex *v0 )
 
    FLUSH_BATCH( mmesa );
    _swsetup_Translate( ctx, v0, &v[0] );
+   if (ctx->Fog.Enabled)
+      mystFogClearCoord( ctx, v, 1 );
    _swrast_render_start( ctx );
    _swrast_Point( ctx, &v[0] );
    _swrast_render_finish( ctx );

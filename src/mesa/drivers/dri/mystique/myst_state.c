@@ -27,8 +27,8 @@
  * GL state to drawing engine state of the Mystique driver.  The engine has
  * Gouraud shading, a 16 bit depth buffer with all compare functions, a
  * plane mask, dithering and one nearest sampled texture, modulated or not;
- * blending, alpha test, fog, logic ops with shading and stencil are done by
- * swrast.
+ * fog goes into the vertex colors (myst_fog.c); blending, alpha test, logic
+ * ops with shading and stencil are done by swrast.
  */
 
 #include "main/glheader.h"
@@ -47,6 +47,7 @@
 #include "tnl/t_pipeline.h"
 
 #include "myst_context.h"
+#include "myst_fog.h"
 #include "myst_ioctl.h"
 #include "myst_state.h"
 #include "myst_tex.h"
@@ -393,10 +394,7 @@ static void mystUpdateHwState( struct gl_context *ctx )
 
    FALLBACK( ctx, MYST_FALLBACK_BLEND, !alpha_ok );
    FALLBACK( ctx, MYST_FALLBACK_LOGICOP, logic && !mmesa->logic_dwgctl );
-   /* Vertex fog is folded into the Gouraud color in hardware; only textured
-    * fog must fall back (fog has to apply after the texture modulate). */
-   FALLBACK( ctx, MYST_FALLBACK_FOG, ctx->Fog.Enabled &&
-	     (mmesa->tex_enabled || ctx->Texture._EnabledCoordUnits) );
+   FALLBACK( ctx, MYST_FALLBACK_FOG, !mystUpdateFog( ctx ) );
    FALLBACK( ctx, MYST_FALLBACK_STENCIL, _mesa_stencil_is_enabled( ctx ) );
    FALLBACK( ctx, MYST_FALLBACK_SPECULAR, _mesa_need_secondary_color( ctx ) &&
 	     !mmesa->spec_add );

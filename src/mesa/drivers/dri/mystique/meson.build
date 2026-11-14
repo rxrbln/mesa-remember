@@ -26,6 +26,8 @@ files_mystique = files(
   'myst_context.h',
   'myst_dd.c',
   'myst_dd.h',
+  'myst_fog.c',
+  'myst_fog.h',
   'myst_ioctl.c',
   'myst_ioctl.h',
   'myst_regs.h',

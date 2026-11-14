@@ -58,6 +58,7 @@
 
 #include "myst_context.h"
 #include "myst_dd.h"
+#include "myst_fog.h"
 #include "myst_ioctl.h"
 #include "myst_span.h"
 #include "myst_state.h"
@@ -82,6 +83,7 @@ static const driOptionDescription myst_driconf[] = {
          * for exact (slow) software blending.
          * Copyright 2026 René Rebe <rene@exactco.de> */
         DRI_CONF_BLEND_STIPPLE(true)
+        DRI_CONF_FOG_VERTEX_SCALE(true)
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_DEBUG
         DRI_CONF_NO_RAST(false)
@@ -426,15 +428,15 @@ mystCreateContext( gl_api api,
    _tnl_CreateContext( ctx );
    _swsetup_CreateContext( ctx );
 
-   /* The 2164W has no fog unit.  Fog on untextured primitives is folded into
-    * the Gouraud vertex color by the TNL vertex-fog stage and rasterized in
-    * hardware; only textured fog (which must apply after the texture modulate)
-    * falls back to swrast, see MYST_FALLBACK_FOG.
-    * Copyright 2026 René Rebe <rene@exactco.de> */
+   /* Fog coordinates per vertex: swrast fogs per fragment, the hardware
+    * path takes the factors into the vertex colors (myst_fog.c)
+    */
    _swrast_allow_pixel_fog( ctx, GL_TRUE );
-   _swrast_allow_vertex_fog( ctx, GL_TRUE );
-   _tnl_allow_pixel_fog( ctx, GL_FALSE );
-   _tnl_allow_vertex_fog( ctx, GL_TRUE );
+   _swrast_allow_vertex_fog( ctx, GL_FALSE );
+   _tnl_allow_pixel_fog( ctx, GL_TRUE );
+   _tnl_allow_vertex_fog( ctx, GL_FALSE );
+   _tnl_destroy_pipeline( ctx );
+   _tnl_install_pipeline( ctx, myst_pipeline );
 
    ctx->Extensions.NV_texture_rectangle = true;
 
