@@ -573,6 +573,36 @@ pcx_ceili(float x)
    return r + (r < x);
 }
 
+/* floorf for any float: from 2^23 up floats are integers (also inf, NaN) */
+static inline float
+pcx_floorf(float x)
+{
+   return fabsf(x) < 8388608.0f ? (float) pcx_floori(x) : x;
+}
+
+/* 64 bit floor / ceil / truncation of doubles, |x| below 2^53 */
+static inline int64_t
+pcx_floorll(double x)
+{
+   const int64_t r = llrint(x);
+
+   return r - (r > x);
+}
+
+static inline int64_t
+pcx_ceilll(double x)
+{
+   const int64_t r = llrint(x);
+
+   return r + (r < x);
+}
+
+static inline int64_t
+pcx_truncll(double x)
+{
+   return x >= 0.0 ? pcx_floorll(x) : pcx_ceilll(x);
+}
+
 static inline uint32_t
 pcx_fui(float f)
 {

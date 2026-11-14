@@ -459,7 +459,7 @@ rebase_of(const struct pcx_state *st, const struct pcx_vert *const *v, bool tc,
           float scale, float off)
 {
    const unsigned mode = tc ? st->rebase_t : st->rebase_s;
-   float m, k;
+   float m;
    unsigned i;
 
    if (!mode)
@@ -471,10 +471,7 @@ rebase_of(const struct pcx_state *st, const struct pcx_vert *const *v, bool tc,
 
       m = pcx_minf(m, x);
    }
-   k = floorf(m);
-   if (mode == 2)
-      k = 2.0f * floorf(0.5f * m);
-   return k;
+   return mode == 2 ? 2.0f * pcx_floorf(0.5f * m) : pcx_floorf(m);
 }
 
 /* Per vertex u / w, v / w, q / w in texels of the map size (dtex.c) */

@@ -1566,8 +1566,8 @@ obj_mask(const struct pcx_scene *s, const struct pcx_tobj *o, const int16_t *bx,
          const double x0 = -((double) b * bx[1] + c) / a, d = -(double) b / a;
 
          left[n] = a > 0.0f;
-         x[n] = (int64_t) (left[n] ? floor(x0 * 65536.0) : ceil(x0 * 65536.0));
-         dx[n] = (int64_t) (d * 65536.0);
+         x[n] = left[n] ? pcx_floorll(x0 * 65536.0) : pcx_ceilll(x0 * 65536.0);
+         dx[n] = pcx_truncll(d * 65536.0);
          n++;
       }
    }
