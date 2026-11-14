@@ -112,7 +112,7 @@ pcx_smooth_get_i(uint32_t c0, uint32_t c1, uint32_t c2, float inv_det,
    }
 
    total = rt + gt + bt;
-   scale = (int) ((256.0f * 255.0f) / largest);
+   scale = pcx_trunci((256.0f * 255.0f) / largest);
    iscale = largest * (1.0f / 255.0f) / (float) total;
 
    rt = (scale * rt) >> 1;
@@ -191,7 +191,7 @@ smooth_clip(int *px, int *py, float *pbase, float t1, float t2)
             y = 1023;
          } else {
             *px = x;
-            *py = (int) end;
+            *py = pcx_trunci(end);
             *pbase = target;
             return;
          }
@@ -205,7 +205,7 @@ smooth_clip(int *px, int *py, float *pbase, float t1, float t2)
             base += (1023 - x) * t2;
             x = 1023;
          } else {
-            *px = (int) end;
+            *px = pcx_trunci(end);
             *py = y;
             *pbase = target;
             return;
@@ -414,9 +414,9 @@ pack_tex(const struct pcx_state *st, const struct pcx_setup *t,
    q *= lt;
    r *= lt;
 
-   int32_t ia = (int32_t) a, ib = (int32_t) b, ic = (int32_t) c;
-   int32_t id = (int32_t) d, ie = (int32_t) e, iff = (int32_t) f;
-   int32_t ip = (int32_t) p, iq = (int32_t) q, ir = (int32_t) r;
+   int32_t ia = pcx_trunci(a), ib = pcx_trunci(b), ic = pcx_trunci(c);
+   int32_t id = pcx_trunci(d), ie = pcx_trunci(e), iff = pcx_trunci(f);
+   int32_t ip = pcx_trunci(p), iq = pcx_trunci(q), ir = pcx_trunci(r);
    uint32_t pmip = 0;
 
    if (mipmap) {

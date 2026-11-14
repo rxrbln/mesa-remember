@@ -556,6 +556,15 @@ pcx_floori(float x)
    return r - (r > x);
 }
 
+/* C's truncating conversion without the x87 rounding mode switch, |x| below 2^30 */
+static inline int
+pcx_trunci(float x)
+{
+   const int r = (int) lrintf(x);
+
+   return x >= 0.0f ? r - (r > x) : r + (r < x);
+}
+
 static inline int
 pcx_ceili(float x)
 {
