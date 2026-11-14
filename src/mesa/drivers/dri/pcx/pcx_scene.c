@@ -1423,17 +1423,18 @@ obj_mask(const struct pcx_scene *s, const struct pcx_tobj *o, const int16_t *bx,
          int tx0, int ty0, uint32_t m[32])
 {
    const float (*e)[3] = (const float (*)[3]) s->tedges + o->edge0;
-   const float lo = bx[0], hi = bx[2];
-   float v[PCX_OBJ_PCOUNT_MAX], dv[PCX_OBJ_PCOUNT_MAX];
+   int64_t x[PCX_OBJ_PCOUNT_MAX], dx[PCX_OBJ_PCOUNT_MAX];
    uint16_t zi[PCX_OBJ_PCOUNT_MAX];
    uint8_t left[PCX_OBJ_PCOUNT_MAX];
+   const int64_t lo = (int64_t) bx[0] << 16, hi = (int64_t) bx[2] << 16;
    unsigned i, n = 0, nz = 0;
    int y;
 
    memset(m, 0, 32 * sizeof(*m));
    /*
-    * x crossing of each edge per row by a multiply-add (no division and
-    * no rounding mode switch per row); edges with a == 0 test rows
+    * x crossing of each edge per row in 16.16 fixed point, stepped by an
+    * add per row (no float compare, division or rounding per row); edges
+    * with a == 0 test rows
     */
    for (i = 0; i < o->nedge; i++) {
       const float a = e[i][0], b = e[i][1];
@@ -1443,13 +1444,18 @@ obj_mask(const struct pcx_scene *s, const struct pcx_tobj *o, const int16_t *bx,
          zi[nz++] = i;
          continue;
       }
-      /* x = -(b y + c) / a = v + dv y */
-      v[n] = -c / a;
-      dv[n] = -b / a;
-      left[n++] = a > 0.0f;
+      /* x = -(b y + c) / a, outward rounded at the first row */
+      {
+         const double x0 = -((double) b * bx[1] + c) / a, d = -(double) b / a;
+
+         left[n] = a > 0.0f;
+         x[n] = (int64_t) (left[n] ? floor(x0 * 65536.0) : ceil(x0 * 65536.0));
+         dx[n] = (int64_t) (d * 65536.0);
+         n++;
+      }
    }
    for (y = bx[1]; y <= bx[3]; y++) {
-      float xl = lo, xr = hi;
+      int64_t xl = lo, xr = hi;
       unsigned k;
       bool in = true;
 
@@ -1457,19 +1463,16 @@ obj_mask(const struct pcx_scene *s, const struct pcx_tobj *o, const int16_t *bx,
          in = e[zi[k]][1] * y + e[zi[k]][2] +
               (1.0f / 64.0f) * fabsf(e[zi[k]][1]) >= 0.0f;
       for (k = 0; k < n; k++) {
-         const float x = v[k] + dv[k] * y;
-
          if (left[k])
-            xl = x > xl ? x : xl;
+            xl = x[k] > xl ? x[k] : xl;
          else
-            xr = x < xr ? x : xr;
+            xr = x[k] < xr ? x[k] : xr;
+         x[k] += dx[k];
       }
       if (in && xl <= xr) {
-         /* the pixel centres in [xl, xr], round to nearest then adjusted */
-         int l = (int) lrintf(xl), r = (int) lrintf(xr);
+         /* the pixel centres in [xl, xr] */
+         int l = (int) ((xl + 0xffff) >> 16), r = (int) (xr >> 16);
 
-         l += l < xl;
-         r -= r > xr;
          if (l <= r) {
             l -= tx0;
             r -= tx0;
