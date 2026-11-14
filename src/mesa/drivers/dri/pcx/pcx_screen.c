@@ -297,6 +297,9 @@ pcxDRI2FlushWithFlags(__DRIcontext *cPriv, __DRIdrawable *drawable,
       pmesa->anchor_seen = false;
       if (pmesa->rec_frames)
          pmesa->rec_frames--;
+      pmesa->swaps++;
+      if (unlikely(pmesa->dump) && pfb && pfb->color_rb[1])
+         pcx_dump_frame(pmesa, pfb->color_rb[1]);
       if (pfb && pfb->color_rb[1] && !pmesa->screen->q.preserve_back)
          pfb->color_rb[1]->undefined = true;
       pcxPerfFrame(pmesa);

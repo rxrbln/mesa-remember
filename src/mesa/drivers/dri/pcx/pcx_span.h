@@ -13,5 +13,6 @@ struct pcx_renderbuffer *pcx_create_renderbuffer(mesa_format format,
 void pcxInitRenderbufferFuncs(struct dd_function_table *functions);
 void pcxDDInitSpanFuncs(struct gl_context *ctx);
 void pcx_soft_depth_resolve(struct gl_context *ctx, struct gl_framebuffer *fb);
+void pcx_dump_frame(struct pcx_context *pmesa, struct pcx_renderbuffer *prb);
 
 #endif

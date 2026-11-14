@@ -300,6 +300,8 @@ struct pcx_context {
    struct hash_table *bitmaps;	/* glBitmap rectangle lists (pcx_bitmap.c) */
 
    struct pcx_perf perf;
+   unsigned long swaps;		/* SwapBuffers of the context so far */
+   bool dump;			/* PCX_DUMP set */
    uint64_t t_draw;		/* RenderStart of the running draw */
 
    driOptionCache optionCache;

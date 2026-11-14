@@ -146,6 +146,7 @@ pcxCreateContext(gl_api api, const struct gl_config *glVisual,
    _mesa_meta_init(ctx);
 
    PCX_DEBUG = parse_debug_string(getenv("PCX_DEBUG"), debug_control);
+   pmesa->dump = getenv("PCX_DUMP") != NULL;
    pmesa->perf.t_last = os_time_get_nano();
    pmesa->clear_depth = 1.0f;
 

@@ -266,3 +266,73 @@ pcxDDInitSpanFuncs(struct gl_context *ctx)
    swdd->SpanRenderStart = pcxSpanRenderStart;
    swdd->SpanRenderFinish = pcxSpanRenderFinish;
 }
+
+/*
+ * PCX_DUMP=<dir>:<first>[:<step>[:<count>]]: the back buffer at those
+ * SwapBuffers (counted from 1) as <dir>/frame-<swap>.ppm (with
+ * no_rast=true: swrast's frames of the same driver)
+ */
+void
+pcx_dump_frame(struct pcx_context *pmesa, struct pcx_renderbuffer *prb)
+{
+   struct gl_context *ctx = &pmesa->glCtx;
+   struct gl_renderbuffer *rb = &prb->base.Base;
+   const char *env = getenv("PCX_DUMP"), *c;
+   unsigned long first, step = 1, count = 1, n = pmesa->swaps;
+   char path[4096], *end;
+   GLubyte *map, *line;
+   GLint stride;
+   unsigned x, y;
+   FILE *f;
+
+   if (!env || !(c = strrchr(env, '/')) || !(c = strchr(c, ':')))
+      return;
+   first = strtoul(c + 1, &end, 10);
+   if (*end == ':')
+      step = strtoul(end + 1, &end, 10);
+   if (*end == ':')
+      count = strtoul(end + 1, &end, 10);
+   if (!step || n < first || (n - first) % step || (n - first) / step >= count)
+      return;
+   snprintf(path, sizeof(path), "%.*s/frame-%05lu.ppm", (int) (c - env), env, n);
+   pcxMapRenderbuffer(ctx, rb, 0, 0, rb->Width, rb->Height, GL_MAP_READ_BIT,
+                      &map, &stride, true);
+   if (!map)
+      return;
+   line = malloc(rb->Width * 3);
+   f = line ? fopen(path, "wb") : NULL;
+   if (f) {
+      fprintf(f, "P6\n%u %u\n255\n", rb->Width, rb->Height);
+      for (y = rb->Height; y-- > 0;) {
+         const GLubyte *row = map + (ptrdiff_t) y * stride;
+
+         for (x = 0; x < rb->Width; x++) {
+            GLubyte *o = line + 3 * x;
+
+            if (prb->cpp == 4) {
+               const uint32_t p = ((const uint32_t *) row)[x];
+
+               o[0] = p >> 16;
+               o[1] = p >> 8;
+               o[2] = p;
+            } else if (rb->Format == MESA_FORMAT_B5G6R5_UNORM) {
+               const unsigned p = ((const uint16_t *) row)[x];
+
+               o[0] = ((p >> 11) << 3) | (p >> 13);
+               o[1] = (((p >> 5) & 63) << 2) | ((p >> 9) & 3);
+               o[2] = ((p & 31) << 3) | ((p >> 2) & 7);
+            } else {
+               const unsigned p = ((const uint16_t *) row)[x];
+
+               o[0] = (((p >> 10) & 31) << 3) | ((p >> 12) & 7);
+               o[1] = (((p >> 5) & 31) << 3) | ((p >> 7) & 7);
+               o[2] = ((p & 31) << 3) | ((p >> 2) & 7);
+            }
+         }
+         fwrite(line, 3, rb->Width, f);
+      }
+      fclose(f);
+   }
+   free(line);
+   pcxUnmapRenderbuffer(ctx, rb);
+}
