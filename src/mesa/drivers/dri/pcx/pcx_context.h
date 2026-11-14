@@ -288,6 +288,8 @@ struct pcx_context {
    uint8_t fold_mode;		/* PCX_FOLD_* */
    uint8_t anchor_mode;		/* PCX_ANCHOR_* */
    bool anchor_seen, anchor_wanted;	/* this / the last frame had anchor candidates */
+   bool anchor_hit;		/* a candidate of this frame found its surface */
+   unsigned anchor_backoff;	/* frames without recording after a frame without hits */
    bool fold_alpha;		/* (SRC_ALPHA, ONE) lit pass */
    uint64_t fold_gen;		/* scene of the records */
    struct hash_table_u64 *fold_ht;	/* position hash -> record index + 1 */

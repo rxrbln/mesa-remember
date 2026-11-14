@@ -366,6 +366,7 @@ anchor_lookup(struct pcx_context *pmesa, const struct pcx_vert **v, unsigned n)
          goto miss;
    }
    r->anchored = true;
+   pmesa->anchor_hit = true;
    pmesa->perf.anchors++;
    return true;
 miss:

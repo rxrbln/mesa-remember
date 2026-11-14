@@ -595,7 +595,7 @@ depth_of(const struct pcx_scene *s, const struct pcx_state *st, const struct pcx
 {
    if (st->depth == PCX_DEPTH_PAINTER)
       return painter;
-   return (st->wscale != 0.0f ? v->rhw * st->wscale + v->z : v->z) + s->layer_off;
+   return st->wscale != 0.0f ? v->rhw * st->wscale + v->z : v->z;
 }
 
 /* Nearest depth of the depth plane a x + b y + c per tile of the box */
@@ -813,6 +813,8 @@ emit_object_planes(struct pcx_scene *s, const struct pcx_state *st,
       c = s->zp_c + s->layer_off;
    } else {
       depth_plane(t, z, st->depth_bias, &a, &bb, &c, &s->stats);
+      if (st->depth != PCX_DEPTH_PAINTER)
+         c += s->layer_off;
    }
    wplane(s, isp_at(s, pos), a, bb, c, PCX_ISP_FORW_VISIB_FP, tag);
    p = pos + wpp;
@@ -939,6 +941,48 @@ restore(struct pcx_scene *s, const struct pcx_mark *m)
 /* Smallest triangle (2 x area in pixels) worth splitting for its hues */
 #define PCX_SPLIT_MIN_DET	64.0f
 #define PCX_SPLIT_DEPTH		2
+
+/* The depth plane tri_core() gives this triangle (same setup arithmetic) */
+static bool
+tri_plane(const struct pcx_state *st, const struct pcx_vert *v0,
+          const struct pcx_vert *v1, const struct pcx_vert *v2, float *out,
+          struct pcx_stats *stats)
+{
+   struct pcx_setup t;
+   float x0 = v0->x - 0.5f, y0 = v0->y - 0.5f;
+   float x1 = v1->x - 0.5f, y1 = v1->y - 0.5f;
+   float x2 = v2->x - 0.5f, y2 = v2->y - 0.5f;
+   float a20 = x1 * y2 - x2 * y1, a21 = x2 * y0 - x0 * y2, a22 = x0 * y1 - x1 * y0;
+   float det = a20 + a21 + a22, z[3];
+
+   if (fabsf(det) < 0.0625f || !(det == det))
+      return false;
+   if (det < 0.0f) {
+      const struct pcx_vert *v = v0;
+      float f;
+
+      v0 = v2;
+      v2 = v;
+      f = x0; x0 = x2; x2 = f;
+      f = y0; y0 = y2; y2 = f;
+      a20 = x1 * y2 - x2 * y1;
+      a21 = x2 * y0 - x0 * y2;
+      a22 = x0 * y1 - x1 * y0;
+      det = a20 + a21 + a22;
+   }
+   t.adj[0][0] = y1 - y2;
+   t.adj[0][1] = y2 - y0;
+   t.adj[1][0] = x2 - x1;
+   t.adj[1][1] = x0 - x2;
+   t.adj[2][0] = a20;
+   t.adj[2][1] = a21;
+   t.inv_det = 1.0f / det;
+   z[0] = st->wscale != 0.0f ? v0->rhw * st->wscale + v0->z : v0->z;
+   z[1] = st->wscale != 0.0f ? v1->rhw * st->wscale + v1->z : v1->z;
+   z[2] = st->wscale != 0.0f ? v2->rhw * st->wscale + v2->z : v2->z;
+   depth_plane(&t, z, st->depth_bias, &out[0], &out[1], &out[2], stats);
+   return true;
+}
 
 static bool
 tri_core(struct pcx_scene *s, const struct pcx_state *st,
@@ -1068,11 +1112,27 @@ tri_emit(struct pcx_scene *s, const struct pcx_state *st,
        (st->kind != PCX_K_SMOOTH && st->kind != PCX_K_TEX_SMOOTH))
       return tri_core(s, st, v0, v1, v2, v2);
 
-   mark(s, &m);
-   if (tri_split(s, st, v0, v1, v2, PCX_SPLIT_DEPTH))
-      return true;
-   restore(s, &m);
-   return false;
+   {
+      /* the sub-triangles on the plane tri_core gives the whole triangle */
+      float p[3];
+      const bool own = !s->zp_valid && st->depth != PCX_DEPTH_PAINTER &&
+                       tri_plane(st, v0, v1, v2, p, &s->stats);
+      bool ok;
+
+      if (own) {
+         s->zp_a = p[0];
+         s->zp_b = p[1];
+         s->zp_c = p[2];
+         s->zp_valid = true;
+      }
+      mark(s, &m);
+      ok = tri_split(s, st, v0, v1, v2, PCX_SPLIT_DEPTH);
+      if (!ok)
+         restore(s, &m);
+      if (own)
+         s->zp_valid = false;
+      return ok;
+   }
 }
 
 /*
@@ -2100,25 +2160,13 @@ poly_regions(struct pcx_scene *s, const struct pcx_state *st,
    return true;
 }
 
-/* a primitive without an enclosing polygon's depth plane: its own for all its pieces */
+/* a polygon without an enclosing depth plane: its own for all its pieces */
 static bool
 tri_dreg(struct pcx_scene *s, const struct pcx_state *st,
          const struct pcx_vert *v0, const struct pcx_vert *v1,
          const struct pcx_vert *v2)
 {
-   const struct pcx_vert *v[3] = { v0, v1, v2 };
-   float p[3];
-   bool ok;
-
-   if (s->zp_valid || !poly_zplane(s, st, v, 3, p))
-      return tri_regions(s, st, v0, v1, v2);
-   s->zp_a = p[0];
-   s->zp_b = p[1];
-   s->zp_c = p[2];
-   s->zp_valid = true;
-   ok = tri_regions(s, st, v0, v1, v2);
-   s->zp_valid = false;
-   return ok;
+   return tri_regions(s, st, v0, v1, v2);
 }
 
 static bool

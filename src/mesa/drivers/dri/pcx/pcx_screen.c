@@ -293,10 +293,25 @@ pcxDRI2FlushWithFlags(__DRIcontext *cPriv, __DRIdrawable *drawable,
 
       pmesa->depth_cleared = false;
       pmesa->nzclears = 0;
-      if (pmesa->anchor_wanted != pmesa->anchor_seen)
-         pmesa->NewGLState |= _NEW_DEPTH;
-      pmesa->anchor_wanted = pmesa->anchor_seen;
+      {
+         /*
+          * Record opaque objects only while candidates find them: a frame
+          * of misses while recording pauses it for 64 frames
+          */
+         bool want = pmesa->anchor_seen;
+
+         if (pmesa->anchor_wanted && pmesa->anchor_seen && !pmesa->anchor_hit)
+            pmesa->anchor_backoff = 64;
+         if (pmesa->anchor_backoff) {
+            pmesa->anchor_backoff--;
+            want = false;
+         }
+         if (pmesa->anchor_wanted != want)
+            pmesa->NewGLState |= _NEW_DEPTH;
+         pmesa->anchor_wanted = want;
+      }
       pmesa->anchor_seen = false;
+      pmesa->anchor_hit = false;
       if (pmesa->rec_frames)
          pmesa->rec_frames--;
       pmesa->swaps++;
