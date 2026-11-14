@@ -20,6 +20,9 @@
 #include <string.h>
 #include "pcx_scene.h"
 
+#define MINI(a, b)	((a) < (b) ? (a) : (b))
+#define MAXI(a, b)	((a) > (b) ? (a) : (b))
+
 /* Per tile plane budget kept free for padding, flushes and pass starts */
 #define PCX_TILE_RESERVE	64
 /* Region stream words reserved per tile (header, padding, flushes) */
@@ -222,6 +225,11 @@ pcx_scene_fini(struct pcx_scene *s)
    free(s->pass_box);
    free(s->pass_mask);
    free(s->tedges);
+   free(s->rec_ops);
+   free(s->rec_verts);
+   free(s->rec_states);
+   free(s->rec_faces);
+   free(s->rec_ptrs);
    free(s->order);
    free(s->order_tmp);
    free(s->vset_light);
@@ -283,8 +291,8 @@ support_objects(struct pcx_scene *s)
    s->tsp_pos = TSP_FIXED_END;
 }
 
-void
-pcx_scene_reset(struct pcx_scene *s)
+static void
+reset_geometry(struct pcx_scene *s)
 {
    s->nbins = 0;
    s->ntobjs = 0;
@@ -297,6 +305,13 @@ pcx_scene_reset(struct pcx_scene *s)
    memset(s->tile_planes, 0, s->xtiles * s->ytiles * sizeof(uint32_t));
    memset(s->tile_depth, 0, s->xtiles * s->ytiles * sizeof(float));
    support_objects(s);
+}
+
+void
+pcx_scene_reset(struct pcx_scene *s)
+{
+   reset_geometry(s);
+   pcx_scene_rec_reset(s);
 }
 
 bool
@@ -315,6 +330,8 @@ pcx_scene_begin(struct pcx_scene *s, const struct pcx_buffers *buf,
    s->ytiles = (h + PCX_TILE - 1) >> PCX_TILE_SHIFT;
    s->clear = false;
    s->fog = false;
+   s->band_ty0 = 0;
+   s->band_ty1 = s->ytiles;
    pcx_scene_reset(s);
    return true;
 }
@@ -347,7 +364,8 @@ clip_box(const struct pcx_scene *s, const struct pcx_state *st,
 {
    int x0 = (int) ceilf(minx), y0 = (int) ceilf(miny);
    int x1 = (int) floorf(maxx), y1 = (int) floorf(maxy);
-   int cx0 = 0, cy0 = 0, cx1 = s->width - 1, cy1 = s->height - 1;
+   int cx0 = 0, cy0 = s->band_ty0 << PCX_TILE_SHIFT, cx1 = s->width - 1;
+   int cy1 = MINI((int) (s->band_ty1 << PCX_TILE_SHIFT), (int) s->height) - 1;
    uint8_t m = 0;
 
    if (st->scissor) {
@@ -865,8 +883,8 @@ tri_split(struct pcx_scene *s, const struct pcx_state *st,
           tri_split(s, st, &m[0], &m[1], &m[2], level - 1);
 }
 
-bool
-pcx_tri(struct pcx_scene *s, const struct pcx_state *st,
+static bool
+tri_emit(struct pcx_scene *s, const struct pcx_state *st,
         const struct pcx_vert *v0, const struct pcx_vert *v1,
         const struct pcx_vert *v2)
 {
@@ -887,8 +905,8 @@ pcx_tri(struct pcx_scene *s, const struct pcx_state *st,
  * Convex polygon as one object (PackISPPolygon): a depth plane and TSP
  * block from its largest fan triangle, one edge plane per edge
  */
-bool
-pcx_poly(struct pcx_scene *s, const struct pcx_state *st,
+static bool
+poly_emit(struct pcx_scene *s, const struct pcx_state *st,
          const struct pcx_vert **v, unsigned n, const struct pcx_vert *pv)
 {
    float area = 0.0f, best = 0.0f, minx, miny, maxx, maxy, z[3];
@@ -903,7 +921,7 @@ pcx_poly(struct pcx_scene *s, const struct pcx_state *st,
       return true;
    if (n == 3)
       return st->kind == PCX_K_SMOOTH || st->kind == PCX_K_TEX_SMOOTH ?
-             pcx_tri(s, st, v[0], v[1], v[2]) : tri_core(s, st, v[0], v[1], v[2], pv);
+             tri_emit(s, st, v[0], v[1], v[2]) : tri_core(s, st, v[0], v[1], v[2], pv);
    if (st->smooth == PCX_SMOOTH_SPLIT &&
        (st->kind == PCX_K_SMOOTH || st->kind == PCX_K_TEX_SMOOTH)) {
       struct pcx_mark m;
@@ -914,7 +932,7 @@ pcx_poly(struct pcx_scene *s, const struct pcx_state *st,
       if (i < n) {
          mark(s, &m);
          for (i = 2; i < n; i++)
-            if (!pcx_tri(s, st, v[i - 1], v[i], v[0])) {
+            if (!tri_emit(s, st, v[i - 1], v[i], v[0])) {
                restore(s, &m);
                return false;
             }
@@ -1020,8 +1038,8 @@ pcx_poly(struct pcx_scene *s, const struct pcx_state *st,
    return emit_object(s, st, &t, z, (const float (*)[3]) s->edges, ne, &b, nsc, sc);
 }
 
-bool
-pcx_rect(struct pcx_scene *s, int x0, int y0, int x1, int y1, float z,
+static bool
+rect_emit(struct pcx_scene *s, int x0, int y0, int x1, int y1, float z,
          uint32_t rgb)
 {
    const unsigned wpp = s->caps->words_per_plane;
@@ -1030,9 +1048,9 @@ pcx_rect(struct pcx_scene *s, int x0, int y0, int x1, int y1, float z,
    uint32_t pos, tpos, tag;
 
    x0 = x0 < 0 ? 0 : x0;
-   y0 = y0 < 0 ? 0 : y0;
+   y0 = MAXI(y0, (int) (s->band_ty0 << PCX_TILE_SHIFT));
    x1 = x1 > (int) s->width ? (int) s->width : x1;
-   y1 = y1 > (int) s->height ? (int) s->height : y1;
+   y1 = MINI(y1, MINI((int) s->height, (int) (s->band_ty1 << PCX_TILE_SHIFT)));
    if (x0 >= x1 || y0 >= y1)
       return true;
    b.x0 = x0;
@@ -1067,8 +1085,8 @@ pcx_rect(struct pcx_scene *s, int x0, int y0, int x1, int y1, float z,
                      (5u << PCX_OBJ_PCOUNT_SHIFT) | pos, 5, 0, 0, 0);
 }
 
-uint16_t
-pcx_scene_new_vset(struct pcx_scene *s, bool light)
+static uint16_t
+vset_new(struct pcx_scene *s, bool light)
 {
    if (s->nvsets + 1 >= 0xffff ||
        !grow((void **) &s->vset_light, &s->vsets_cap, s->nvsets + 2, 1))
@@ -1085,8 +1103,8 @@ pcx_scene_new_vset(struct pcx_scene *s, bool light)
  * test_light_rev); a dummy forward plane at the near end and a dummy
  * reverse plane at the far end where a side has none
  */
-bool
-pcx_volume(struct pcx_scene *s, const struct pcx_vface *f, unsigned n,
+static bool
+volume_emit(struct pcx_scene *s, const struct pcx_vface *f, unsigned n,
            int x0, int y0, int x1, int y1, uint16_t set)
 {
    const unsigned wpp = s->caps->words_per_plane;
@@ -1105,9 +1123,9 @@ pcx_volume(struct pcx_scene *s, const struct pcx_vface *f, unsigned n,
    if (planes > PCX_OBJ_PCOUNT_MAX)
       return true;
    b.x0 = x0 > 0 ? x0 : 0;
-   b.y0 = y0 > 0 ? y0 : 0;
+   b.y0 = MAXI(y0, (int) (s->band_ty0 << PCX_TILE_SHIFT));
    b.x1 = x1 < (int) s->width - 1 ? x1 : (int) s->width - 1;
-   b.y1 = y1 < (int) s->height - 1 ? y1 : (int) s->height - 1;
+   b.y1 = MINI(y1, MINI((int) s->height, (int) (s->band_ty1 << PCX_TILE_SHIFT)) - 1);
    if (b.x0 > b.x1 || b.y0 > b.y1)
       return true;
    /* counted twice: the opaque pass and a translucent pass */
@@ -1607,7 +1625,7 @@ pcx_scene_finish(struct pcx_scene *s, struct pcx_render_info *info)
    r.n = 0;
    r.cap = s->buf.region_dwords;
    r.overflow = false;
-   for (ty = 0; ty < s->ytiles; ty++)
+   for (ty = s->band_ty0; ty < s->band_ty1; ty++)
       for (tx = 0; tx < s->xtiles; tx++) {
          const unsigned t = ty * s->xtiles + tx;
 
@@ -1628,5 +1646,256 @@ pcx_scene_finish(struct pcx_scene *s, struct pcx_render_info *info)
    info->width = s->width;
    info->height = s->height;
    s->stats.renders++;
+   return true;
+}
+
+/*
+ * Recording: every primitive of the frame (states deduplicated), so an
+ * overflowing frame renders by tile bands with all its geometry and depth
+ * stays right; a primitive that does not fit is taken back, the caller
+ * renders or defers and records it again
+ */
+struct rec_mark {
+   uint32_t ops, verts, states, faces;
+};
+
+static inline void
+rec_mark(const struct pcx_scene *s, struct rec_mark *m)
+{
+   m->ops = s->nrec_ops;
+   m->verts = s->nrec_verts;
+   m->states = s->nrec_states;
+   m->faces = s->nrec_faces;
+}
+
+static inline void
+rec_undo(struct pcx_scene *s, const struct rec_mark *m)
+{
+   s->nrec_ops = m->ops;
+   s->nrec_verts = m->verts;
+   s->nrec_states = m->states;
+   s->nrec_faces = m->faces;
+}
+
+static struct pcx_rec_op *
+rec_op(struct pcx_scene *s, uint8_t type)
+{
+   struct pcx_rec_op *op;
+
+   if (!grow((void **) &s->rec_ops, &s->rec_ops_cap, s->nrec_ops + 1, sizeof(*s->rec_ops)))
+      return NULL;
+   op = &s->rec_ops[s->nrec_ops++];
+   memset(op, 0, sizeof(*op));
+   op->type = type;
+   return op;
+}
+
+static bool
+rec_prim(struct pcx_scene *s, uint8_t type, const struct pcx_state *st,
+         const struct pcx_vert **v, unsigned n, const struct pcx_vert *pv)
+{
+   struct pcx_rec_op *op;
+   unsigned i;
+
+   if (!s->nrec_states || memcmp(&s->rec_states[s->nrec_states - 1], st, sizeof(*st))) {
+      if (!grow((void **) &s->rec_states, &s->rec_states_cap, s->nrec_states + 1,
+                sizeof(*s->rec_states)))
+         return false;
+      s->rec_states[s->nrec_states++] = *st;
+   }
+   if (!grow((void **) &s->rec_verts, &s->rec_verts_cap, s->nrec_verts + n,
+             sizeof(*s->rec_verts)) || !(op = rec_op(s, type)))
+      return false;
+   op->state = s->nrec_states - 1;
+   op->first = s->nrec_verts;
+   op->n = n;
+   op->pv = n - 1;
+   for (i = 0; i < n; i++) {
+      s->rec_verts[s->nrec_verts + i] = *v[i];
+      if (v[i] == pv)
+         op->pv = i;
+   }
+   s->nrec_verts += n;
+   return true;
+}
+
+/* Host memory for the record ran out */
+static inline bool
+rec_fail(struct pcx_scene *s, const struct rec_mark *m)
+{
+   rec_undo(s, m);
+   s->full = PCX_FULL_HOST;
+   return false;
+}
+
+static inline bool
+rec_end(struct pcx_scene *s, const struct rec_mark *m, bool emitted)
+{
+   if (!emitted)
+      rec_undo(s, m);
+   return emitted;
+}
+
+bool
+pcx_tri(struct pcx_scene *s, const struct pcx_state *st,
+        const struct pcx_vert *v0, const struct pcx_vert *v1,
+        const struct pcx_vert *v2)
+{
+   const struct pcx_vert *v[3] = { v0, v1, v2 };
+   struct rec_mark m;
+
+   rec_mark(s, &m);
+   if (s->rec && !rec_prim(s, PCX_REC_TRI, st, v, 3, v2))
+      return rec_fail(s, &m);
+   if (s->deferred) {
+      s->has_geometry = true;
+      return true;
+   }
+   return rec_end(s, &m, tri_emit(s, st, v0, v1, v2));
+}
+
+bool
+pcx_poly(struct pcx_scene *s, const struct pcx_state *st,
+         const struct pcx_vert **v, unsigned n, const struct pcx_vert *pv)
+{
+   struct rec_mark m;
+
+   rec_mark(s, &m);
+   if (s->rec && !rec_prim(s, PCX_REC_POLY, st, v, n, pv))
+      return rec_fail(s, &m);
+   if (s->deferred) {
+      s->has_geometry = true;
+      return true;
+   }
+   return rec_end(s, &m, poly_emit(s, st, v, n, pv));
+}
+
+bool
+pcx_rect(struct pcx_scene *s, int x0, int y0, int x1, int y1, float z,
+         uint32_t rgb)
+{
+   struct pcx_rec_op *op;
+   struct rec_mark m;
+
+   rec_mark(s, &m);
+   if (s->rec) {
+      if (!(op = rec_op(s, PCX_REC_RECT)))
+         return rec_fail(s, &m);
+      op->x0 = x0;
+      op->y0 = y0;
+      op->x1 = x1;
+      op->y1 = y1;
+      op->z = z;
+      op->rgb = rgb;
+   }
+   if (s->deferred) {
+      s->has_geometry = true;
+      return true;
+   }
+   return rec_end(s, &m, rect_emit(s, x0, y0, x1, y1, z, rgb));
+}
+
+uint16_t
+pcx_scene_new_vset(struct pcx_scene *s, bool light)
+{
+   struct pcx_rec_op *op;
+   uint16_t set;
+
+   if (s->rec) {
+      if (!(op = rec_op(s, PCX_REC_VSET)))
+         return 0;
+      op->light = light;
+   }
+   set = vset_new(s, light);
+   if (!set && s->rec)
+      s->nrec_ops--;
+   return set;
+}
+
+bool
+pcx_volume(struct pcx_scene *s, const struct pcx_vface *f, unsigned n,
+           int x0, int y0, int x1, int y1, uint16_t set)
+{
+   struct pcx_rec_op *op;
+   struct rec_mark m;
+
+   rec_mark(s, &m);
+   if (s->rec) {
+      if (!grow((void **) &s->rec_faces, &s->rec_faces_cap, s->nrec_faces + n,
+                sizeof(*s->rec_faces)) || !(op = rec_op(s, PCX_REC_VOLUME)))
+         return rec_fail(s, &m);
+      op->first = s->nrec_faces;
+      op->n = n;
+      op->set = set;
+      op->x0 = x0;
+      op->y0 = y0;
+      op->x1 = x1;
+      op->y1 = y1;
+      memcpy(s->rec_faces + s->nrec_faces, f, n * sizeof(*f));
+      s->nrec_faces += n;
+   }
+   if (s->deferred) {
+      s->has_geometry = true;
+      return true;
+   }
+   return rec_end(s, &m, volume_emit(s, f, n, x0, y0, x1, y1, set));
+}
+
+void
+pcx_scene_record(struct pcx_scene *s, bool on)
+{
+   s->rec = on;
+}
+
+void
+pcx_scene_rec_reset(struct pcx_scene *s)
+{
+   s->nrec_ops = s->nrec_verts = s->nrec_states = s->nrec_faces = 0;
+   s->deferred = false;
+}
+
+bool
+pcx_scene_replay(struct pcx_scene *s, const struct pcx_buffers *buf,
+                 unsigned ty0, unsigned ty1, bool drop)
+{
+   uint32_t i;
+
+   s->buf = *buf;
+   s->band_ty0 = ty0;
+   s->band_ty1 = ty1;
+   reset_geometry(s);
+   for (i = 0; i < s->nrec_ops; i++) {
+      const struct pcx_rec_op *op = &s->rec_ops[i];
+      const struct pcx_vert *v = s->rec_verts + op->first;
+      bool ok = true;
+
+      switch (op->type) {
+      case PCX_REC_TRI:
+         ok = tri_emit(s, &s->rec_states[op->state], &v[0], &v[1], &v[2]);
+         break;
+      case PCX_REC_POLY: {
+         unsigned k;
+
+         if (!grow((void **) &s->rec_ptrs, &s->rec_ptrs_cap, op->n, sizeof(*s->rec_ptrs)))
+            return false;
+         for (k = 0; k < op->n; k++)
+            s->rec_ptrs[k] = &v[k];
+         ok = poly_emit(s, &s->rec_states[op->state], s->rec_ptrs, op->n, &v[op->pv]);
+         break;
+      }
+      case PCX_REC_RECT:
+         ok = rect_emit(s, op->x0, op->y0, op->x1, op->y1, op->z, op->rgb);
+         break;
+      case PCX_REC_VSET:
+         vset_new(s, op->light);
+         break;
+      case PCX_REC_VOLUME:
+         ok = volume_emit(s, s->rec_faces + op->first, op->n, op->x0, op->y0, op->x1, op->y1,
+                          op->set);
+         break;
+      }
+      if (!ok && !drop)
+         return false;
+   }
    return true;
 }

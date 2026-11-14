@@ -52,8 +52,8 @@
    DRI_CONF_OPT_I(pcx_filter, def, 0, 2, \
                   "PCX2_002 global texture filter: 0 the first textured draw of a render decides, 1 bilinear, 2 point")
 #define DRI_CONF_PCX_OVERFLOW(def) \
-   DRI_CONF_OPT_I(pcx_overflow, def, 0, 1, \
-                  "Full parameter memory: 0 render the scene so far and continue (later geometry in front), 1 drop (vendor)")
+   DRI_CONF_OPT_I(pcx_overflow, def, 0, 2, \
+                  "Full parameter memory: 0 the frame renders by tile bands (depth kept), 1 drop (vendor), 2 render the scene so far and continue (later geometry in front)")
 #define DRI_CONF_PCX_PRESERVE_BACK(def) \
    DRI_CONF_OPT_B(pcx_preserve_back, def, \
                   "Keep the back buffer over SwapBuffers (else the next frame starts on the last clear colour: no target read)")
@@ -78,6 +78,7 @@ struct pcx_quirks {
    bool hl_pass;
    uint8_t filter;
    bool overflow_drop;
+   bool overflow_bands;
    bool preserve_back;
    bool tex1555;		/* 1555 / 444 (PCX2_003) */
    bool blend_factors;		/* control word 25 / 27 (PCX2_003) */

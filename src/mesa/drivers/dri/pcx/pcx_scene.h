@@ -210,6 +210,27 @@ struct pcx_stats {
    unsigned renders, partial;
 };
 
+/* A recorded primitive of the frame (band re-renders) */
+enum pcx_rec_type {
+   PCX_REC_TRI,
+   PCX_REC_POLY,
+   PCX_REC_RECT,
+   PCX_REC_VSET,
+   PCX_REC_VOLUME,
+};
+
+struct pcx_rec_op {
+   uint8_t type;		/* enum pcx_rec_type */
+   uint8_t light;		/* VSET */
+   uint16_t set;		/* VOLUME */
+   uint32_t state;		/* TRI / POLY: index into rec_states */
+   uint32_t first, n;		/* vertices or faces */
+   uint32_t pv;			/* POLY: provoking vertex of first .. first + n */
+   int32_t x0, y0, x1, y1;	/* RECT / VOLUME */
+   float z;
+   uint32_t rgb;
+};
+
 struct pcx_scene {
    const struct pcx_caps *caps;
    struct pcx_support_tex tex;
@@ -273,6 +294,26 @@ struct pcx_scene {
    /* polygon scratch */
    float (*edges)[3];
    uint32_t edges_cap;
+
+   /* tile rows of the render [band_ty0, band_ty1) */
+   unsigned band_ty0, band_ty1;
+
+   /*
+    * The frame's primitives since the scene began (when rec): after an
+    * overflow (deferred) they are only recorded and render by tile bands,
+    * each band with all of the frame's geometry
+    */
+   bool rec, deferred;
+   struct pcx_rec_op *rec_ops;
+   uint32_t nrec_ops, rec_ops_cap;
+   struct pcx_vert *rec_verts;
+   uint32_t nrec_verts, rec_verts_cap;
+   struct pcx_state *rec_states;
+   uint32_t nrec_states, rec_states_cap;
+   struct pcx_vface *rec_faces;
+   uint32_t nrec_faces, rec_faces_cap;
+   const struct pcx_vert **rec_ptrs;	/* replay scratch */
+   uint32_t rec_ptrs_cap;
 
    struct pcx_stats stats;
 };
@@ -346,6 +387,24 @@ bool pcx_rect(struct pcx_scene *s, int x0, int y0, int x1, int y1,
 
 /* Region stream into the ISP memory, the render's register values */
 bool pcx_scene_finish(struct pcx_scene *s, struct pcx_render_info *info);
+
+/* Record the frame's primitives from now on (band re-renders) */
+void pcx_scene_record(struct pcx_scene *s, bool on);
+/* Overflowed: later primitives are recorded only */
+static inline void
+pcx_scene_defer(struct pcx_scene *s)
+{
+   s->deferred = true;
+}
+/*
+ * The recorded frame for tile rows [ty0, ty1) into buf (clear and fog
+ * kept): false when the band overflows; drop: what does not fit is left
+ * out (a single tile row)
+ */
+bool pcx_scene_replay(struct pcx_scene *s, const struct pcx_buffers *buf,
+                      unsigned ty0, unsigned ty1, bool drop);
+/* The deferred frame rendered: recording starts over */
+void pcx_scene_rec_reset(struct pcx_scene *s);
 
 /* Volume caps at the near end: C stays below 1.0 (ISP fixed point) */
 #define PCX_DEPTH_NEAR	0.5f

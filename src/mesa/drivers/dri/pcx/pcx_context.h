@@ -174,6 +174,8 @@ struct pcx_perf {
    unsigned bg_fresh;		/* scenes opened on an undefined back buffer */
    unsigned tsp_resizes;
    unsigned folds, fold_misses;	/* lit pass objects folded / not matched */
+   unsigned deferred[PCX_R_COUNT];	/* frames deferred to bands, by the overflow */
+   unsigned bands, band_drops;
 };
 
 struct pcx_context;

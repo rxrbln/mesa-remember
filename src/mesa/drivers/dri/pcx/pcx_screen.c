@@ -209,6 +209,7 @@ pcx_init_caps(struct pcx_screen *screen)
    q->hl_pass = driQueryOptionb(o, "pcx_highlight_pass");
    q->filter = driQueryOptioni(o, "pcx_filter");
    q->overflow_drop = driQueryOptioni(o, "pcx_overflow") == 1;
+   q->overflow_bands = driQueryOptioni(o, "pcx_overflow") == 0;
    q->preserve_back = driQueryOptionb(o, "pcx_preserve_back");
    q->tex1555 = c->tex_1555_444 && driQueryOptionb(o, "pcx_tex1555");
    q->blend_factors = c->blend_factors && driQueryOptionb(o, "pcx_blend_factors");

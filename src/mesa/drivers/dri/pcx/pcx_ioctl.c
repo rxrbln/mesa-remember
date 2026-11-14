@@ -128,6 +128,18 @@ pcxWaitBo(struct pcx_context *pmesa, struct pcx_bo *bo, uint32_t flags)
    return ret;
 }
 
+static void
+set_buffers(struct pcx_context *pmesa, struct pcx_param_set *set, struct pcx_buffers *buf)
+{
+   buf->isp = set->isp;
+   buf->isp_dwords = pmesa->screen->plane_bytes / 4;
+   buf->region_dwords = PCX_PARAM_REGION_BYTES / 4;
+   buf->slot_dwords = 0;
+   buf->tsp = set->tspmap;
+   buf->tsp_dwords = set->tsp_bytes / 4;
+   buf->tsp_tag_base = set->tsp->offset >> 3;
+}
+
 bool
 pcxSceneOpen(struct pcx_context *pmesa)
 {
@@ -146,13 +158,7 @@ pcxSceneOpen(struct pcx_context *pmesa)
    }
    if (set->tsp_bytes != pmesa->tsp_want && tsp_resize(pmesa, set, pmesa->tsp_want))
       pmesa->perf.tsp_resizes++;
-   buf.isp = set->isp;
-   buf.isp_dwords = pmesa->screen->plane_bytes / 4;
-   buf.region_dwords = PCX_PARAM_REGION_BYTES / 4;
-   buf.slot_dwords = 0;
-   buf.tsp = set->tspmap;
-   buf.tsp_dwords = set->tsp_bytes / 4;
-   buf.tsp_tag_base = set->tsp->offset >> 3;
+   set_buffers(pmesa, set, &buf);
    if (!pcx_scene_begin(&pmesa->scene, &buf, rb->base.Base.Width,
                         rb->base.Base.Height))
       return false;
@@ -163,6 +169,7 @@ pcxSceneOpen(struct pcx_context *pmesa)
    }
    rb->undefined = false;
    pcx_scene_set_clear(&pmesa->scene, pmesa->clear_pending, pmesa->clear_rgb);
+   pcx_scene_record(&pmesa->scene, pmesa->screen->q.overflow_bands);
    if (pmesa->fog_on)
       pcx_scene_set_fog(&pmesa->scene, pmesa->fog_amount, pmesa->fog_rgb);
    pmesa->scene_open = true;
@@ -319,6 +326,12 @@ pcxPerfPrint(struct pcx_context *pmesa)
            "(%u rects, %u swrast)\n", pf->tex_builds, pf->tex_inplace, pf->tex_renames,
            pf->tex_reuse, pf->tex_evicts, pf->tex_enospc, pf->tex_bytes / 1024.0 / f,
            pf->bitmaps, pf->bitmap_rects, pf->bitmap_sw);
+   for (i = 0, n = 0; i < PCX_R_COUNT; i++)
+      if (pf->deferred[i] && n < (int) sizeof(buf))
+         n += snprintf(buf + n, sizeof(buf) - n, " %s %u", reason_names[i], pf->deferred[i]);
+   if (n)
+      fprintf(stderr, "pcx:   overflows deferred to bands:%s; %u band renders, %u dropping\n",
+              buf, pf->bands, pf->band_drops);
    if (pf->folds || pf->fold_misses)
       fprintf(stderr, "pcx:   lit passes: %u objects folded, %u not\n", pf->folds,
               pf->fold_misses);
@@ -361,6 +374,65 @@ tsp_track(struct pcx_context *pmesa, uint32_t used, bool full)
    }
 }
 
+/*
+ * A deferred frame: halves of the tile rows, halved again while a band
+ * overflows, each band with all the recorded geometry in the next bo set;
+ * a single tile row that still overflows leaves out what does not fit
+ */
+static void
+render_bands(struct pcx_context *pmesa)
+{
+   struct pcx_scene *s = &pmesa->scene;
+   unsigned (*stack)[2], n = 0, cap = 2 * s->ytiles + 2;
+   struct pcx_render_info info;
+   bool first = true;
+
+   stack = malloc(cap * sizeof(*stack));
+   if (!stack)
+      return;
+   stack[n][0] = (s->ytiles + 1) / 2;
+   stack[n++][1] = s->ytiles;
+   stack[n][0] = 0;
+   stack[n++][1] = (s->ytiles + 1) / 2;
+   while (n) {
+      const unsigned ty0 = stack[n - 1][0], ty1 = stack[--n][1];
+      struct pcx_param_set *set;
+      struct pcx_buffers buf;
+
+      if (ty0 >= ty1)
+         continue;
+      if (!first) {
+         pmesa->cur = (pmesa->cur + 1) % pmesa->nsets;
+         set = &pmesa->sets[pmesa->cur];
+         if (set->seqno) {
+            pcxWaitBo(pmesa, set->param, 0);
+            pcxWaitBo(pmesa, set->tsp, 0);
+         }
+      }
+      set = &pmesa->sets[pmesa->cur];
+      set_buffers(pmesa, set, &buf);
+      if (!pcx_scene_replay(s, &buf, ty0, ty1, false)) {
+         if (ty1 - ty0 > 1 && n + 2 <= cap) {
+            stack[n][0] = (ty0 + ty1 + 1) / 2;
+            stack[n++][1] = ty1;
+            stack[n][0] = ty0;
+            stack[n++][1] = (ty0 + ty1 + 1) / 2;
+            continue;
+         }
+         pcx_scene_replay(s, &buf, ty0, ty1, true);
+         pmesa->perf.band_drops++;
+      }
+      first = false;
+      pmesa->perf.bands++;
+      if (pcx_scene_finish(s, &info)) {
+         submit(pmesa, &info);
+         tsp_track(pmesa, info.tsp_used * 4, s->full == PCX_FULL_TSP);
+      }
+   }
+   free(stack);
+   pcx_scene_rec_reset(s);
+}
+
 void
 pcxRenderScene(struct pcx_context *pmesa, enum pcx_reason reason)
 {
@@ -378,7 +450,9 @@ pcxRenderScene(struct pcx_context *pmesa, enum pcx_reason reason)
       if (PCX_DEBUG & DEBUG_IOCTL)
          fprintf(stderr, "pcx: render (%s)\n", reason_names[reason]);
    }
-   if (pcx_scene_finish(&pmesa->scene, &info)) {
+   if (pmesa->scene.deferred) {
+      render_bands(pmesa);
+   } else if (pcx_scene_finish(&pmesa->scene, &info)) {
       if (PCX_DEBUG & DEBUG_STATS)
          pmesa->perf.ns_finish += os_time_get_nano() - t0;
       submit(pmesa, &info);
@@ -407,6 +481,13 @@ pcxSceneFull(struct pcx_context *pmesa)
 
    if (pmesa->screen->q.overflow_drop)
       return false;
+   /* the frame goes on recorded only and renders by tile bands */
+   if (pmesa->scene.rec && pmesa->scene.full != PCX_FULL_HOST) {
+      if (!pmesa->scene.deferred)
+         pmesa->perf.deferred[reason[pmesa->scene.full]]++;
+      pcx_scene_defer(&pmesa->scene);
+      return true;
+   }
    pcxRenderScene(pmesa, reason[pmesa->scene.full]);
    return pcxSceneOpen(pmesa);
 }
