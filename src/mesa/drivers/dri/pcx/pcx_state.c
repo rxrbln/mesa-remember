@@ -565,8 +565,11 @@ pcxUpdateHWState(struct gl_context *ctx)
    pmesa->line_width = CLAMP(ctx->Line.Width, 1.0f, 64.0f);
    pmesa->point_size = CLAMP(ctx->Point.Size, 1.0f, 64.0f);
 
+   /* pcx_blend_approx=false: the blends without a hardware path exact by swrast */
    FALLBACK(pmesa, PCX_FALLBACK_BLEND, bl == BL_UNSUPPORTED || (q->modulate_swrast &&
-            (bl == BL_MODULATE || bl == BL_MODULATE_INV)));
+            (bl == BL_MODULATE || bl == BL_MODULATE_INV)) ||
+            (!q->blend_factors && !q->blend_approx &&
+             (bl == BL_ADD || bl == BL_ADD_ALPHA || bl == BL_PREMUL)));
    FALLBACK(pmesa, PCX_FALLBACK_RASTER, ctx->Line.StippleFlag || ctx->Line.SmoothFlag ||
             ctx->Point.SmoothFlag || ctx->Polygon.SmoothFlag || ctx->Polygon.StippleFlag);
    {

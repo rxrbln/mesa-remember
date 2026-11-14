@@ -39,7 +39,7 @@
    DRI_CONF_OPT_I(pcx_clamp, def, 0, 1, \
                   "GL_CLAMP / CLAMP_TO_EDGE: 0 border padding where the map can grow, else UV shrink, 1 UV shrink only")
 #define DRI_CONF_PCX_BLEND_APPROX(def) \
-   DRI_CONF_OPT_B(pcx_blend_approx, def, "Additive, modulating and premultiplied blends approximated through the source over blend (PCX2_002)")
+   DRI_CONF_OPT_B(pcx_blend_approx, def, "Additive and premultiplied blends approximated through the source over blend (PCX2_002); false: exact by swrast")
 #define DRI_CONF_PCX_MODULATE_SWRAST(def) \
    DRI_CONF_OPT_B(pcx_modulate_swrast, def, "Multiplying lightmap blends by swrast (exact colour) instead of the luminance approximation")
 #define DRI_CONF_PCX_SHADOW_VOLUMES(def) \
