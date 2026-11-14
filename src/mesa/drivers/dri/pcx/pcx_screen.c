@@ -57,7 +57,7 @@ static const driOptionDescription pcx_driconf[] = {
       DRI_CONF_PCX_POLYGONS(true)
       DRI_CONF_PCX_OVERFLOW(0)
       DRI_CONF_PCX_PRESERVE_BACK(false)
-      DRI_CONF_PCX_DITHER(false)
+      DRI_CONF_PCX_DITHER(true)
    DRI_CONF_SECTION_END
    DRI_CONF_SECTION_DEBUG
       DRI_CONF_NO_RAST(false)
