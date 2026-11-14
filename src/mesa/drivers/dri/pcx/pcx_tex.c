@@ -25,6 +25,7 @@
 #include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
+#include "util/os_misc.h"
 
 #include "drm-uapi/pcx_drm.h"
 #include "pcx_context.h"
@@ -369,6 +370,21 @@ struct pcx_vparams {
    unsigned w2, h2;		/* its power of two size (rescaled) */
 };
 
+/*
+ * Bytes per bank of a variant: a mirrored (MIP chain) bo maps bank 0 in
+ * its first whole pages, the bank 1 twin after them
+ */
+static uint64_t
+bank_bytes(const struct pcx_texlayout *l)
+{
+   uint64_t page = 4096;
+
+   if (!l->mipmap)
+      return ALIGN((uint64_t) l->span * 2, 64);
+   os_get_page_size(&page);
+   return ALIGN((uint64_t) l->span * 2, page);
+}
+
 static bool
 build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
               const struct pcx_vparams *p, struct pcx_tex_variant *v)
@@ -385,7 +401,7 @@ build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
    bool ok = true;
 
    pcx_tex_layout(&l, p->log2, p->mipmap, p->fmt);
-   bank = ALIGN((uint64_t) l.span * 2, 64);
+   bank = bank_bytes(&l);
    if (!v->bo)
       v->bo = alloc_local(pmesa, bank, l.mipmap ? PCX_GEM_LOCAL_MIRROR : 0);
    if (!v->bo)
@@ -429,21 +445,15 @@ build_variant(struct pcx_context *pmesa, struct gl_texture_object *tobj,
       }
       pcx_tex_build_level(&pl, cur, cw * 4, p->fmt, p->mod, p->ref, words);
       count = p->fmt == PCX_TF_332 ? nk * nk / 2 : nk * nk;
-      /*
-       * MIP chains: every level in both banks at its offset (the other
-       * bank's levels leave those ranges free); on the board the odd
-       * levels were not found in bank 1 alone
-       */
-      for (unsigned b = 0; b < (l.mipmap ? 2 : 1); b++) {
-         off = (b ? bank : 0) + (uint64_t) l.level_off[lk] * 2;
-         if (l.mipmap && (l.level_off[lk] & 1)) {
-            /* the 1 x 1 level: low half word, the chain's word 0 unused */
-            *(uint32_t *) (map + off - 2) = pcx_le32(words[0]);
-         } else {
-            pcx_tex_pack_dwords(words, count, (uint32_t *) (map + off));
-         }
-         pmesa->perf.tex_bytes += MAX2(count * 2, 4);
+      /* MIP chains: odd levels in bank 1 at the same offset */
+      off = (l.mipmap && l.level_bank[lk] ? bank : 0) + (uint64_t) l.level_off[lk] * 2;
+      if (l.mipmap && (l.level_off[lk] & 1)) {
+         /* the 1 x 1 level: low half word, the chain's word 0 unused */
+         *(uint32_t *) (map + off - 2) = pcx_le32(words[0]);
+      } else {
+         pcx_tex_pack_dwords(words, count, (uint32_t *) (map + off));
       }
+      pmesa->perf.tex_bytes += MAX2(count * 2, 4);
       free(prev);
       prev = cur;
       pw = cw;
@@ -495,7 +505,7 @@ update_in_place(struct pcx_context *pmesa, struct gl_texture_object *tobj,
    if (!map)
       return false;
    pcx_tex_layout(&l, p->log2, v->mipmap, p->fmt);
-   bank = ALIGN((uint64_t) l.span * 2, 64);
+   bank = bank_bytes(&l);
 
    for (k = 0; k < levels; k++) {
       struct gl_texture_image *img = tobj->Image[0][base + k];
@@ -521,8 +531,8 @@ update_in_place(struct pcx_context *pmesa, struct gl_texture_object *tobj,
          for (bx = x0; bx < x1; bx += b) {
             pcx_tex_build_block(src + (ptrdiff_t) (by - y0) * stride + 4 * (bx - x0), stride,
                                 b, p->fmt, p->mod, p->ref, p->alpha_only, words);
-            for (unsigned bk = 0; bk < (l.mipmap ? 2 : 1); bk++) {
-               const uint64_t off = off0 + (bk ? bank : 0);
+            {
+               const uint64_t off = off0 + (l.mipmap && l.level_bank[lk] ? bank : 0);
 
                if (l.mipmap && (l.level_off[lk] & 1))
                   *(uint32_t *) (map + off - 2) = pcx_le32(words[0]);
