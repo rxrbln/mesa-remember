@@ -42,7 +42,7 @@ tsp_resize(struct pcx_context *pmesa, struct pcx_param_set *set, uint32_t bytes)
 {
    struct pcx_screen *screen = pmesa->screen;
    struct pcx_bo *bo;
-   uint32_t *map;
+   uint32_t *map, *host;
 
    bo = pcx_bo_create(&screen->bom, bytes, PCX_GEM_DOMAIN_LOCAL, PCX_GEM_LOCAL_TSP, 0);
    if (!bo)
@@ -52,6 +52,12 @@ tsp_resize(struct pcx_context *pmesa, struct pcx_param_set *set, uint32_t bytes)
       pcx_bo_unref(bo);
       return false;
    }
+   host = realloc(set->tsp_host, bytes);
+   if (!host) {
+      pcx_bo_unref(bo);
+      return false;
+   }
+   set->tsp_host = host;
    pcx_bo_reference(&set->tsp, NULL);
    set->tsp = bo;
    set->tspmap = map;
@@ -90,6 +96,7 @@ pcxFiniParamSets(struct pcx_context *pmesa)
    for (i = 0; i < pmesa->nsets; i++) {
       pcx_bo_reference(&pmesa->sets[i].param, NULL);
       pcx_bo_reference(&pmesa->sets[i].tsp, NULL);
+      free(pmesa->sets[i].tsp_host);
    }
    free(pmesa->keep_listed);
    free(pmesa->keep_tex);
@@ -242,7 +249,8 @@ set_buffers(struct pcx_context *pmesa, struct pcx_param_set *set, struct pcx_buf
    buf->isp_dwords = pmesa->screen->plane_bytes / 4;
    buf->region_dwords = PCX_PARAM_REGION_BYTES / 4;
    buf->slot_dwords = 0;
-   buf->tsp = set->tspmap;
+   buf->tsp = set->tsp_host;
+   buf->tsp_dev = set->tspmap;
    buf->tsp_dwords = set->tsp_bytes / 4;
    buf->tsp_tag_base = set->tsp->offset >> 3;
 }
@@ -313,6 +321,7 @@ submit(struct pcx_context *pmesa, const struct pcx_render_info *info)
    uint64_t t0 = 0;
    unsigned i;
 
+   pcx_scene_flush_tsp(&pmesa->scene);
    bos = malloc((pmesa->nscene_bos + 1) * sizeof(*bos));
    if (!bos)
       return;

@@ -136,6 +136,7 @@ struct pcx_framebuffer {
 struct pcx_param_set {
    struct pcx_bo *param, *tsp;
    uint32_t *isp, *tspmap;
+   uint32_t *tsp_host;		/* written by the scene, copied to tspmap per render */
    uint32_t tsp_bytes;
    uint64_t seqno;
 };

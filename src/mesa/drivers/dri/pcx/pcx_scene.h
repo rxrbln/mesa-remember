@@ -49,7 +49,8 @@ struct pcx_buffers {
    uint32_t isp_dwords;
    uint32_t region_dwords;	/* region area of the PARAM bo */
    uint32_t slot_dwords;	/* objects never cross these boundaries, 0: contiguous */
-   uint32_t *tsp;		/* TSP parameter blocks */
+   uint32_t *tsp;		/* TSP parameter blocks: host copy */
+   uint32_t *tsp_dev;		/* the local memory they are copied to at a render */
    uint32_t tsp_dwords;
    uint32_t tsp_tag_base;	/* tag (DWORD pair index) of tsp[0] */
 };
@@ -254,6 +255,7 @@ struct pcx_scene {
 
    uint32_t isp_pos;		/* DWORDs */
    uint32_t tsp_pos;
+   uint32_t tsp_flushed;	/* TSP dwords below this are in local memory */
    uint32_t bg_clear, bg_keep;	/* background object pointers */
    uint32_t flush_ptr, tflush_ptr, trans_ptr, dummy_ptr, dummy_large_ptr;
    uint32_t clear_tag, trans_tag;
@@ -388,6 +390,8 @@ void pcx_scene_set_bg_depth(struct pcx_scene *s, float d);
  * a new depth layer, recorded; false when the layers are used up
  */
 bool pcx_scene_layer(struct pcx_scene *s, float d, bool clip);
+/* The TSP blocks since the last render into local memory */
+void pcx_scene_flush_tsp(struct pcx_scene *s);
 /* The same for a scissored depth clear of x0, y0 .. x1, y1 (y down, exclusive) */
 bool pcx_scene_layer_rect(struct pcx_scene *s, int x0, int y0, int x1, int y1,
                           float d, bool clip);

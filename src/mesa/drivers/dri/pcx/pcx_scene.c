@@ -157,6 +157,7 @@ tsp_alloc(struct pcx_scene *s, unsigned dwords)
 static void
 tsp_flat(struct pcx_scene *s, uint32_t pos, uint32_t ctrl, uint32_t rgb)
 {
+   s->tsp_flushed = MINI(s->tsp_flushed, pos);
    s->buf.tsp[pos] = le(ctrl | ((rgb >> 16) & 0xff));
    s->buf.tsp[pos + 1] = le(rgb << 16);
 }
@@ -166,6 +167,8 @@ static void
 tsp_transparent(struct pcx_scene *s, uint32_t pos)
 {
    uint32_t *t = s->buf.tsp + pos;
+
+   s->tsp_flushed = MINI(s->tsp_flushed, pos);
 
    t[0] = le(PCX_TSP_TEXTURE | PCX_TSP_TRANS | PCX_TSP_DISABLE_FOG |
              (0xfu << PCX_TSP_GTRANS_SHIFT));
@@ -292,6 +295,7 @@ support_objects(struct pcx_scene *s)
    s->isp_pos = pos;
 
    memset(s->buf.tsp, 0, TSP_FIXED_END * sizeof(uint32_t));
+   s->tsp_flushed = 0;
    tsp_flat(s, TSP_CLEAR, PCX_TSP_DISABLE_FOG, s->clear_color);
    tsp_flat(s, TSP_FLUSH, PCX_TSP_DISABLE_FOG, 0);
    tsp_transparent(s, TSP_TRANS);
@@ -2522,4 +2526,28 @@ pcx_scene_set_keep(struct pcx_scene *s, const uint32_t *texword, bool bilinear)
          return false;
    }
    return true;
+}
+
+/*
+ * The TSP blocks written since the last render into local memory: one
+ * streaming copy over PCI instead of a stalled partial write per object
+ */
+void
+pcx_scene_flush_tsp(struct pcx_scene *s)
+{
+   uint32_t *dst, *src, n;
+
+   if (s->tsp_flushed > s->tsp_pos)
+      s->tsp_flushed = 0;
+   if (!s->buf.tsp_dev || s->tsp_flushed >= s->tsp_pos)
+      return;
+   dst = s->buf.tsp_dev + s->tsp_flushed;
+   src = s->buf.tsp + s->tsp_flushed;
+   n = s->tsp_pos - s->tsp_flushed;
+#if defined(__i386__) || defined(__x86_64__)
+   __asm__ volatile("rep movsl" : "+D"(dst), "+S"(src), "+c"(n) : : "memory");
+#else
+   memcpy(dst, src, (size_t) n * 4);
+#endif
+   s->tsp_flushed = s->tsp_pos;
 }
