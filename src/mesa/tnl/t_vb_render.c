@@ -319,8 +319,15 @@ static GLboolean run_render( struct gl_context *ctx,
 			_mesa_enum_to_string(prim & PRIM_MODE_MASK),
 			start, start+length);
 
-	 if (length)
+	 if (length) {
+	    const bool notify = VB->ClipOrMask && tnl->Driver.Render.ClippedPrim;
+
+	    if (notify)
+	       tnl->Driver.Render.ClippedPrim(ctx, start, start + length, prim, GL_TRUE);
 	    tab[prim & PRIM_MODE_MASK]( ctx, start, start + length, prim );
+	    if (notify)
+	       tnl->Driver.Render.ClippedPrim(ctx, start, start + length, prim, GL_FALSE);
+	 }
       }
    } while (tnl->Driver.Render.Multipass &&
 	    tnl->Driver.Render.Multipass( ctx, ++pass ));

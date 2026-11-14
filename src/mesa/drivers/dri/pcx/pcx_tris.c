@@ -925,6 +925,43 @@ RENDER_TABLE(pcx_verts, NULL)
 RENDER_TABLE(pcx_elts, TNL_CONTEXT(ctx)->vb.Elts)
 
 /* Clipped polygons are planar and convex: one object of the clipped vertices */
+/*
+ * A polygon in a vertex buffer that needs clipping: tnl draws it as fan
+ * triangles and clipped pieces, which get the depth plane of the
+ * polygon's unclipped vertices, the plane its other passes use (the whole
+ * polygon when it is unclipped itself: Quake 2's lightmap pass over a
+ * floor drawn as triangles next to a clipped one)
+ */
+static void
+pcxClippedPrim(struct gl_context *ctx, GLuint start, GLuint end, GLuint prim, GLboolean begin)
+{
+   struct pcx_context *pmesa = PCX_CONTEXT(ctx);
+   const struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+   const GLubyte *vertptr = pmesa->verts;
+   const size_t vertsize = pmesa->vertex_size * sizeof(GLuint);
+   const struct pcx_vert *stackv[16], **v = stackv;
+   GLuint i, n = 0;
+
+   if ((prim & PRIM_MODE_MASK) != GL_POLYGON || pmesa->Fallback)
+      return;
+   if (!begin) {
+      pcx_scene_zplane_clear(&pmesa->scene);
+      return;
+   }
+   if (end - start > ARRAY_SIZE(stackv) && !(v = malloc((end - start) * sizeof(*v))))
+      return;
+   for (i = start; i < end; i++) {
+      const GLuint e = VB->Elts ? VB->Elts[i] : i;
+
+      if (!VB->ClipMask[e])
+         v[n++] = &((const pcxVertex *) (vertptr + (size_t) e * vertsize))->v;
+   }
+   if (n >= 3 && pcx_ready(pmesa))
+      pcx_scene_zplane(&pmesa->scene, &pmesa->st, v, n);
+   if (v != stackv)
+      free(v);
+}
+
 static void
 pcxRenderClippedPoly(struct gl_context *ctx, const GLuint *elts, GLuint n)
 {
@@ -1211,6 +1248,7 @@ pcxInitTriFuncs(struct gl_context *ctx)
    tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
    tnl->Driver.Render.CopyPV = _tnl_copy_pv;
    tnl->Driver.Render.Interp = _tnl_interp;
+   tnl->Driver.Render.ClippedPrim = pcxClippedPrim;
 
    _tnl_init_vertices(ctx, ctx->Const.MaxArrayLockSize + 12,
                       PCX_VERTEX_DWORDS * sizeof(GLfloat));

@@ -485,6 +485,13 @@ struct tnl_device_driver
        */
 
 
+      void (*ClippedPrim)(struct gl_context *ctx, GLuint start, GLuint end,
+                          GLuint prim, GLboolean begin);
+      /* Optional: called around each primitive of a vertex buffer that
+       * needs clipping (begin true before, false after), where the clip
+       * render functions split polygons into triangles and clipped pieces.
+       */
+
       GLboolean (*Multipass)( struct gl_context *ctx, GLuint passno );
       /* Driver may request additional render passes by returning GL_TRUE
        * when this function is called.  This function will be called
