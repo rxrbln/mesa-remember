@@ -186,6 +186,19 @@ struct pcx_context {
    bool front_buffer_dirty;
    bool soft_depth_used;	/* swrast drew since its depth buffer was cleared */
 
+   /*
+    * Stencil shadow / light volume idiom (pcx_shadow_volumes): volume
+    * pass triangles captured, packed as volumes of a set at the first lit
+    * pass of the scene that uses them
+    */
+   uint8_t vmode;		/* PCX_VMODE_* */
+   bool vlight;			/* the lit pass draws inside the volumes (NOTEQUAL) */
+   bool vlit;			/* a lit pass used the capture: the next volume pass starts anew */
+   float *vtris;		/* 9 floats per triangle: x, y, D */
+   uint32_t nvtris, vtris_cap;
+   uint16_t vset_shadow, vset_light;	/* sets of the capture in the open scene */
+   struct pcx_volstats vstats;
+
    uint64_t last_seqno;
    bool lost;			/* a SUBMIT failed: further renders dropped */
 
@@ -193,6 +206,11 @@ struct pcx_context {
 };
 
 #define PCX_CONTEXT(ctx)	((struct pcx_context *)(ctx))
+
+#define PCX_VMODE_NONE		0
+#define PCX_VMODE_CAPTURE	1	/* volume pass: triangles are volume faces */
+#define PCX_VMODE_IGNORE	2	/* the second half of a single sided volume pair */
+#define PCX_VMODE_LIT		3	/* stencil test against the volumes' count 0 */
 
 GLboolean pcxCreateContext(gl_api api, const struct gl_config *visual,
                            __DRIcontext *driContextPriv,

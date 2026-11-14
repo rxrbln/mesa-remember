@@ -221,6 +221,7 @@ pcxRenderScene(struct pcx_context *pmesa, bool partial)
 
    pmesa->scene_open = false;
    pmesa->clear_pending = false;
+   pmesa->vset_shadow = pmesa->vset_light = 0;
    pmesa->cur = (pmesa->cur + 1) % pmesa->nsets;
    for (i = 0; i < pmesa->nscene_bos; i++)
       pcx_bo_reference(&pmesa->scene_bos[i], NULL);
@@ -327,6 +328,13 @@ pcxClear(struct gl_context *ctx, GLbitfield mask)
          if (idx == BUFFER_FRONT_LEFT)
             pmesa->front_buffer_dirty = true;
       }
+   }
+
+   /* stencil: the volume count restarts */
+   if (mask & BUFFER_BIT_STENCIL) {
+      pmesa->nvtris = 0;
+      pmesa->vset_shadow = pmesa->vset_light = 0;
+      pmesa->vlit = false;
    }
 
    /* depth alone: later geometry must not be hidden by the earlier */

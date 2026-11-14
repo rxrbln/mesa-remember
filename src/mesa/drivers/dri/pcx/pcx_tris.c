@@ -47,6 +47,59 @@ static const GLenum reduced_prim[GL_POLYGON + 1] = {
    GL_TRIANGLES
 };
 
+/* Volume pass triangle into the capture (x, y, D) */
+static void
+vcapture(struct pcx_context *pmesa, const struct pcx_vert *a, const struct pcx_vert *b,
+         const struct pcx_vert *c)
+{
+   const struct pcx_vert *v[3] = { a, b, c };
+   const float ws = pmesa->st.wscale;
+   unsigned i;
+   float *t;
+
+   if (pmesa->nvtris == pmesa->vtris_cap) {
+      const uint32_t cap = pmesa->vtris_cap ? 2 * pmesa->vtris_cap : 256;
+      float *n = realloc(pmesa->vtris, (size_t) cap * 9 * sizeof(float));
+
+      if (!n)
+         return;
+      pmesa->vtris = n;
+      pmesa->vtris_cap = cap;
+   }
+   t = pmesa->vtris + 9 * pmesa->nvtris++;
+   for (i = 0; i < 3; i++) {
+      t[3 * i] = v[i]->x;
+      t[3 * i + 1] = v[i]->y;
+      t[3 * i + 2] = ws != 0.0f ? v[i]->rhw * ws + v[i]->z : v[i]->z;
+   }
+}
+
+/* The volumes of the capture in the open scene, packed at their first use */
+static bool
+vset_ready(struct pcx_context *pmesa)
+{
+   uint16_t *set = pmesa->vlight ? &pmesa->vset_light : &pmesa->vset_shadow;
+
+   pmesa->vlit = true;
+   if (!*set && pmesa->nvtris) {
+      struct pcx_scene *s = &pmesa->scene;
+
+      *set = pcx_scene_new_vset(s, pmesa->vlight);
+      if (*set && !pcx_volumes_build(s, pmesa->vtris, pmesa->nvtris, *set, &pmesa->vstats)) {
+         *set = 0;
+         if (pcxSceneFull(pmesa)) {
+            *set = pcx_scene_new_vset(s, pmesa->vlight);
+            if (*set && !pcx_volumes_build(s, pmesa->vtris, pmesa->nvtris, *set,
+                                           &pmesa->vstats))
+               *set = 0;
+         }
+      }
+   }
+   pmesa->st.vset = *set;
+   /* inside no volume: nothing to draw */
+   return *set || !pmesa->vlight;
+}
+
 /* The open scene, its texture reference, depth mapping and filter */
 static inline bool
 pcx_ready(struct pcx_context *pmesa)
@@ -55,6 +108,12 @@ pcx_ready(struct pcx_context *pmesa)
 
    if (unlikely(!pmesa->scene_open) && !pcxSceneOpen(pmesa))
       return false;
+   if (unlikely(pmesa->vmode == PCX_VMODE_LIT)) {
+      if (!vset_ready(pmesa))
+         return false;
+   } else {
+      pmesa->st.vset = 0;
+   }
    if (v && unlikely(v->scene_gen != pmesa->scene_gen)) {
       pcxSceneRefBo(pmesa, v->bo);
       v->scene_gen = pmesa->scene_gen;
@@ -70,6 +129,11 @@ static void
 pcx_emit_tri(struct pcx_context *pmesa, pcxVertex *v0, pcxVertex *v1,
              pcxVertex *v2)
 {
+   if (unlikely(pmesa->vmode == PCX_VMODE_CAPTURE || pmesa->vmode == PCX_VMODE_IGNORE)) {
+      if (pmesa->vmode == PCX_VMODE_CAPTURE)
+         vcapture(pmesa, &v0->v, &v1->v, &v2->v);
+      return;
+   }
    if (pmesa->skip || !pcx_ready(pmesa))
       return;
    if (likely(pcx_tri(&pmesa->scene, &pmesa->st, &v0->v, &v1->v, &v2->v)))
@@ -82,6 +146,15 @@ static void
 pcx_emit_poly(struct pcx_context *pmesa, const struct pcx_vert **v, unsigned n,
               const struct pcx_vert *pv)
 {
+   if (unlikely(pmesa->vmode == PCX_VMODE_CAPTURE || pmesa->vmode == PCX_VMODE_IGNORE)) {
+      unsigned i;
+
+      /* volume faces; lines and points (quads too) have no volume */
+      for (i = 2; pmesa->vmode == PCX_VMODE_CAPTURE && i < n &&
+                  pmesa->reduced_primitive == GL_TRIANGLES; i++)
+         vcapture(pmesa, v[0], v[i - 1], v[i]);
+      return;
+   }
    if (pmesa->skip || !pcx_ready(pmesa))
       return;
    if (likely(pcx_poly(&pmesa->scene, &pmesa->st, v, n, pv)))

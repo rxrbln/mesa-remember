@@ -61,9 +61,15 @@
 #define PCX_ISP_FORW_VISIB	0x0
 #define PCX_ISP_FORW_INVIS	0x1
 #define PCX_ISP_FORW_PERP	0x2
+#define PCX_ISP_TEST_SHAD_FORW	0x3
+#define PCX_ISP_TEST_SHAD_PERP	0x4
+#define PCX_ISP_REV_VISIB	0x5
 #define PCX_ISP_REV_INVIS	0x6
 #define PCX_ISP_FORW_VISIB_FP	0x8
 #define PCX_ISP_FORW_INVIS_FP	0x9
+#define PCX_ISP_TEST_SHAD_FORW_FP 0xb
+#define PCX_ISP_TEST_SHADOW_REV	0xd
+#define PCX_ISP_TEST_LIGHT_REV	0xe
 #define PCX_ISP_BEGIN_TRANS	0xf
 
 /* PCX1 (and PCX2 with IEEEFP.0 = 0) plane: opcode in word 0 [29:26] */

@@ -245,6 +245,70 @@ pcxUpdateDrawBuffer(struct gl_context *ctx)
    FALLBACK(pmesa, PCX_FALLBACK_DRAW_BUFFER, fallback);
 }
 
+static inline bool
+is_incr(GLenum op)
+{
+   return op == GL_INCR || op == GL_INCR_WRAP;
+}
+
+static inline bool
+is_decr(GLenum op)
+{
+   return op == GL_DECR || op == GL_DECR_WRAP;
+}
+
+/*
+ * The stencil shadow volume idiom: volume passes (colour and depth writes
+ * off, stencil ALWAYS, z-pass INCR / DECR on depth pass or z-fail on depth
+ * fail, two sided or as a single sided pair: the INCR half is captured),
+ * then lit passes testing the count against 0 (EQUAL: outside the
+ * volumes, NOTEQUAL: inside); anything else is no idiom (swrast)
+ */
+static unsigned
+stencil_idiom(const struct gl_context *ctx, bool *inside)
+{
+   const struct gl_stencil_attrib *s = &ctx->Stencil;
+   const unsigned bf = s->_BackFace;
+   const unsigned cmask = GET_COLORMASK(ctx->Color.ColorMask, 0);
+   const bool two = s->Function[0] != s->Function[bf] || s->ZPassFunc[0] != s->ZPassFunc[bf] ||
+                    s->ZFailFunc[0] != s->ZFailFunc[bf] || s->TestTwoSide;
+
+   *inside = false;
+   if (!cmask) {
+      const GLenum zp = s->ZPassFunc[0], zf = s->ZFailFunc[0];
+
+      if (s->Function[0] != GL_ALWAYS || (two && s->Function[bf] != GL_ALWAYS) ||
+          ctx->Depth.Mask || !ctx->Depth.Test)
+         return PCX_VMODE_NONE;
+      if (two) {
+         const GLenum bzp = s->ZPassFunc[bf], bzf = s->ZFailFunc[bf];
+
+         if (((is_incr(zp) && is_decr(bzp)) || (is_decr(zp) && is_incr(bzp))) &&
+             zf == GL_KEEP && bzf == GL_KEEP)
+            return PCX_VMODE_CAPTURE;
+         if (((is_incr(zf) && is_decr(bzf)) || (is_decr(zf) && is_incr(bzf))) &&
+             zp == GL_KEEP && bzp == GL_KEEP)
+            return PCX_VMODE_CAPTURE;
+         return PCX_VMODE_NONE;
+      }
+      if (zf == GL_KEEP && (is_incr(zp) || is_decr(zp)))
+         return is_incr(zp) ? PCX_VMODE_CAPTURE : PCX_VMODE_IGNORE;
+      if (zp == GL_KEEP && (is_incr(zf) || is_decr(zf)))
+         return is_incr(zf) ? PCX_VMODE_CAPTURE : PCX_VMODE_IGNORE;
+      return PCX_VMODE_NONE;
+   }
+   if ((s->Function[0] != GL_EQUAL && s->Function[0] != GL_NOTEQUAL) ||
+       (s->Ref[0] & s->ValueMask[0]) != 0 ||
+       s->FailFunc[0] != GL_KEEP || s->ZFailFunc[0] != GL_KEEP || s->ZPassFunc[0] != GL_KEEP)
+      return PCX_VMODE_NONE;
+   if (two && (s->Function[bf] != s->Function[0] || (s->Ref[bf] & s->ValueMask[bf]) != 0 ||
+               s->FailFunc[bf] != GL_KEEP || s->ZFailFunc[bf] != GL_KEEP ||
+               s->ZPassFunc[bf] != GL_KEEP))
+      return PCX_VMODE_NONE;
+   *inside = s->Function[0] == GL_NOTEQUAL;
+   return PCX_VMODE_LIT;
+}
+
 static void
 pcxUpdateHWState(struct gl_context *ctx)
 {
@@ -466,7 +530,24 @@ pcxUpdateHWState(struct gl_context *ctx)
 
    FALLBACK(pmesa, PCX_FALLBACK_BLEND, q->modulate_swrast &&
             (bl == BL_MODULATE || bl == BL_MODULATE_INV));
-   FALLBACK(pmesa, PCX_FALLBACK_STENCIL, ctx->Stencil.Enabled);
+   {
+      unsigned vmode = PCX_VMODE_NONE;
+      bool inside = false;
+
+      if (ctx->Stencil.Enabled && q->shadow_volumes)
+         vmode = stencil_idiom(ctx, &inside);
+      /* a volume pass after a lit pass starts a new set of volumes */
+      if (vmode == PCX_VMODE_CAPTURE && pmesa->vlit) {
+         pmesa->nvtris = 0;
+         pmesa->vset_shadow = pmesa->vset_light = 0;
+         pmesa->vlit = false;
+      }
+      pmesa->vmode = vmode;
+      pmesa->vlight = inside;
+      if (vmode == PCX_VMODE_CAPTURE || vmode == PCX_VMODE_IGNORE)
+         pmesa->skip = false;
+      FALLBACK(pmesa, PCX_FALLBACK_STENCIL, ctx->Stencil.Enabled && vmode == PCX_VMODE_NONE);
+   }
    FALLBACK(pmesa, PCX_FALLBACK_LOGICOP,
             ctx->Color.ColorLogicOpEnabled && ctx->Color.LogicOp != GL_COPY);
    FALLBACK(pmesa, PCX_FALLBACK_COLORMASK, (cmask & 0x7) && (cmask & 0x7) != 0x7);

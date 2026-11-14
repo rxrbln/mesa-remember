@@ -35,11 +35,11 @@ pcx_tsp_dwords(const struct pcx_state *st)
    case PCX_K_FLAT:
       return st->highlight ? 4 : 2;
    case PCX_K_SMOOTH:
-      return 4;
+      return st->vset ? 6 : 4;
    case PCX_K_TEX:
       return st->highlight ? 10 : 8;
    default:
-      return 10;
+      return st->vset ? 12 : 10;
    }
 }
 
@@ -490,7 +490,7 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
    uint32_t c0 = t->v[0]->color, c1 = t->v[1]->color, c2 = t->v[2]->color;
    bool smooth = st->kind == PCX_K_SMOOTH || st->kind == PCX_K_TEX_SMOOTH;
    unsigned kind = st->kind;
-   uint32_t rep = 0, s1 = 0, s2 = 0;
+   uint32_t rep = 0, s1 = 0, s2 = 0, shadow555 = 0;
 
    if (st->white) {
       c0 = (c0 & 0xff000000u) | 0xffffffu;
@@ -559,12 +559,24 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
    }
    if (smooth)
       pack_smooth(t, c0, c1, c2, &rep, &s1, &s2);
+   /*
+    * Shadow / light volumes (MASK_SHADOW_FLAG): black base, the colour
+    * added where the pixel is not in shadow (the 555 half of word 1, the
+    * second smooth set)
+    */
+   if (st->vset) {
+      ctrl |= PCX_TSP_SHADOW;
+      if (!smooth) {
+         shadow555 = ((GET_R(col) >> 3) << 10) | ((GET_G(col) >> 3) << 5) | (GET_B(col) >> 3);
+         col &= 0xff000000u;
+      }
+   }
 
    switch (kind) {
    case PCX_K_FLAT:
       out[0] = pcx_le32(ctrl | ((col >> 16) & 0xff) |
                         (st->highlight ? PCX_TSP_FLAT_HIGHLIGHT : 0));
-      out[1] = pcx_le32(col << 16);
+      out[1] = pcx_le32((col << 16) | shadow555);
       if (st->highlight) {
          out[2] = pcx_le32(highlight_word(t->spec));
          out[3] = 0;
@@ -573,6 +585,13 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
    case PCX_K_SMOOTH:
       out[0] = pcx_le32(ctrl | PCX_TSP_SMOOTH);
       out[1] = pcx_le32(rep);
+      if (st->vset) {
+         out[2] = 0;
+         out[3] = 0;
+         out[4] = pcx_le32(s1);
+         out[5] = pcx_le32(s2);
+         return;
+      }
       out[2] = pcx_le32(s1);
       out[3] = pcx_le32(s2);
       return;
@@ -600,6 +619,13 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
       out[0] = pcx_le32(ctrl | PCX_TSP_TEXTURE | PCX_TSP_SMOOTH |
                         (exp << PCX_TSP_EXP_SHIFT));
       out[1] = pcx_le32(rep);
+      if (st->vset) {
+         out[8] = 0;
+         out[9] = 0;
+         out[10] = pcx_le32(s1);
+         out[11] = pcx_le32(s2);
+         return;
+      }
       out[8] = pcx_le32(s1);
       out[9] = pcx_le32(s2);
       return;
@@ -607,7 +633,7 @@ pcx_tsp_pack(const struct pcx_state *st, const struct pcx_setup *t,
    out[0] = pcx_le32(ctrl | PCX_TSP_TEXTURE | (exp << PCX_TSP_EXP_SHIFT) |
                      ((col >> 16) & 0xff) |
                      (st->highlight ? PCX_TSP_FLAT_HIGHLIGHT : 0));
-   out[1] = pcx_le32(col << 16);
+   out[1] = pcx_le32((col << 16) | shadow555);
    if (st->highlight) {
       out[8] = pcx_le32(highlight_word(t->spec));
       out[9] = 0;

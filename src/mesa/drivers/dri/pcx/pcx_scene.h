@@ -123,6 +123,7 @@ struct pcx_state {
    bool fog_pass;		/* vertex fog by an extra pass */
    bool sortable;		/* translucent without depth writes: back to front */
    bool tie_first;		/* GL_LESS / GREATER: the earlier object wins equal depths */
+   uint16_t vset;		/* MASK_SHADOW_FLAG: lit outside the shadow / inside the light volumes of this set */
    bool white;			/* base colour white (GL_REPLACE) */
    bool add_spec;		/* untextured smooth: colour sum into the vertex colours */
    bool mipmap;
@@ -159,6 +160,7 @@ enum pcx_list {
    PCX_LIST_OTRANS_HL,
    PCX_LIST_OTRANS_FOG,
    PCX_LIST_TRANS,
+   PCX_LIST_VOLUME,		/* shadow / light volumes, tobj: the set */
    PCX_LIST_COUNT,
 };
 
@@ -167,6 +169,7 @@ struct pcx_tobj {
    int16_t x0, y0, x1, y1;	/* inclusive pixels */
    float key;			/* depth, smaller is farther */
    uint32_t hl_word, fog_word;	/* 0: none */
+   uint16_t vset;		/* volume set of a shadow flagged object */
    bool sortable;
 };
 
@@ -217,6 +220,14 @@ struct pcx_scene {
    uint32_t ntobjs, tobjs_cap;
 
    uint8_t bin_tie;		/* tie order flag of the object being binned */
+   uint16_t bin_vset;		/* volume set of the opaque object being binned */
+
+   /* volume sets: light volumes (after the complete shadow) or shadow volumes */
+   uint8_t *vset_light;
+   uint32_t nvsets, vsets_cap;
+   uint32_t cshadow_ptr;	/* complete shadow object */
+   uint16_t *pass_vset;
+   uint32_t pass_vset_cap;
 
    /* depth of the nearest geometry so far (painter's order) */
    float bogus;
@@ -272,12 +283,50 @@ bool pcx_tri(struct pcx_scene *s, const struct pcx_state *st,
 bool pcx_poly(struct pcx_scene *s, const struct pcx_state *st,
               const struct pcx_vert **v, unsigned n,
               const struct pcx_vert *pv);
+/*
+ * Convex volume face in screen space: depth plane D = a x + b y + c over
+ * the -0.5 offset pixel grid (forward / reverse faces), or an edge-on
+ * face as a perpendicular plane a x + b y + c >= 0 inside
+ */
+enum pcx_vface_kind {
+   PCX_VF_FWD,
+   PCX_VF_REV,
+   PCX_VF_PERP,
+};
+
+struct pcx_vface {
+   float a, b, c;
+   uint8_t kind;
+};
+
+/* A new volume set of the scene; 0 when out of memory */
+uint16_t pcx_scene_new_vset(struct pcx_scene *s, bool light);
+/* One convex volume (PackLightShadVolParams) over the pixel box x0..x1, y0..y1 */
+bool pcx_volume(struct pcx_scene *s, const struct pcx_vface *f, unsigned n,
+                int x0, int y0, int x1, int y1, uint16_t set);
+
+struct pcx_volstats {
+   unsigned volumes, nonconvex, faces;
+};
+
+/*
+ * Closed volumes from triangles (x, y, D per vertex, 9 floats each):
+ * connected pieces, coplanar faces merged, open boundaries (near / far
+ * clipping, missing caps) closed by their loop's plane, each convex
+ * piece one volume of the set; non convex pieces are counted and dropped
+ */
+bool pcx_volumes_build(struct pcx_scene *s, const float *tri, unsigned ntri,
+                       uint16_t set, struct pcx_volstats *vs);
+
 /* Opaque flat rectangle at depth z (scissored clears), y down, exclusive */
 bool pcx_rect(struct pcx_scene *s, int x0, int y0, int x1, int y1,
               float z, uint32_t rgb);
 
 /* Region stream into the ISP memory, the render's register values */
 bool pcx_scene_finish(struct pcx_scene *s, struct pcx_render_info *info);
+
+/* Volume caps at the near end: C stays below 1.0 (ISP fixed point) */
+#define PCX_DEPTH_NEAR	0.5f
 
 /* Depth just above the background (clears) */
 #define PCX_DEPTH_FLOOR	(1.0f / (1u << 26))

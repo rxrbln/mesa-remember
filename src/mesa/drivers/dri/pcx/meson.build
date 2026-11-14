@@ -24,6 +24,7 @@ files_pcx = files(
   'pcx_tris.c',
   'pcx_tris.h',
   'pcx_tsp.c',
+  'pcx_volume.c',
 )
 
 libpcx = static_library(

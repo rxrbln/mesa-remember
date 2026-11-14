@@ -42,6 +42,8 @@
    DRI_CONF_OPT_B(pcx_blend_approx, def, "Additive, modulating and premultiplied blends approximated through the source over blend (PCX2_002)")
 #define DRI_CONF_PCX_MODULATE_SWRAST(def) \
    DRI_CONF_OPT_B(pcx_modulate_swrast, def, "Multiplying lightmap blends by swrast (exact colour) instead of the luminance approximation")
+#define DRI_CONF_PCX_SHADOW_VOLUMES(def) \
+   DRI_CONF_OPT_B(pcx_shadow_volumes, def, "Stencil shadow / light volume passes as ISP shadow and light volumes (convex closed volumes; else stencil by swrast)")
 #define DRI_CONF_PCX_POLYGONS(def) \
    DRI_CONF_OPT_B(pcx_polygons, def, "Planar quads and polygons as one object (PackISPPolygon)")
 #define DRI_CONF_PCX_HL_PASS(def) \
@@ -68,6 +70,7 @@ struct pcx_quirks {
    bool clamp_shrink;
    bool blend_approx;
    bool modulate_swrast;
+   bool shadow_volumes;
    bool polygons;
    bool hl_pass;
    uint8_t filter;

@@ -71,8 +71,9 @@ pcx_print_stats(const struct pcx_context *pmesa)
    const struct pcx_stats *st = &pmesa->scene.stats;
 
    fprintf(stderr, "pcx: %u triangles, %u polygons, %u culled, %u flat depth planes, "
-           "%u hue splits, %u renders (%u partial)\n", st->tris, st->polys,
-           st->culled, st->flat_planes, st->splits, st->renders, st->partial);
+           "%u hue splits, %u renders (%u partial), %u volumes (%u faces), %u non convex\n",
+           st->tris, st->polys, st->culled, st->flat_planes, st->splits, st->renders,
+           st->partial, pmesa->vstats.volumes, pmesa->vstats.faces, pmesa->vstats.nonconvex);
 }
 
 GLboolean
@@ -252,6 +253,7 @@ pcxDestroyContext(__DRIcontext *driContextPriv)
 
    pcxFiniParamSets(pmesa);
    pcx_scene_fini(&pmesa->scene);
+   free(pmesa->vtris);
    driDestroyOptionCache(&pmesa->optionCache);
    align_free(pmesa);
    driContextPriv->driverPrivate = NULL;

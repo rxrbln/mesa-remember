@@ -216,6 +216,8 @@ pcx_scene_fini(struct pcx_scene *s)
    free(s->pass_box);
    free(s->order);
    free(s->order_tmp);
+   free(s->vset_light);
+   free(s->pass_vset);
    free(s->edges);
    memset(s, 0, sizeof(*s));
 }
@@ -259,6 +261,11 @@ support_objects(struct pcx_scene *s)
    for (i = 1; i < PCX_DUMMY_PLANES_LARGE; i++)
       wflat(s, pos + i * wpp, -1.0f, PCX_ISP_REV_INVIS, flush);
    pos += PCX_DUMMY_PLANES_LARGE * wpp;
+   /* complete shadow (PackCompleteShadow): everything in shadow before light volumes */
+   s->cshadow_ptr = (2u << PCX_OBJ_PCOUNT_SHIFT) | pos;
+   wflat(s, pos, PCX_DEPTH_NEAR, PCX_ISP_TEST_SHAD_FORW_FP, 0);
+   wflat(s, pos + wpp, 0.0f, PCX_ISP_TEST_SHADOW_REV, 0);
+   pos += 2 * wpp;
    s->isp_pos = pos;
 
    memset(s->buf.tsp, 0, TSP_FIXED_END * sizeof(uint32_t));
@@ -276,6 +283,7 @@ pcx_scene_reset(struct pcx_scene *s)
    s->has_geometry = false;
    s->bogus = 0.0f;
    s->tiles_used = 0;
+   s->nvsets = 0;
    s->region_est = s->xtiles * s->ytiles * PCX_REGION_TILE_WORDS + 4;
    memset(s->tile_planes, 0, s->xtiles * s->ytiles * sizeof(uint32_t));
    support_objects(s);
@@ -433,7 +441,7 @@ add_bin(struct pcx_scene *s, unsigned tile, unsigned list, uint32_t word,
    bn->tile = tile;
    bn->list = list;
    bn->pad = s->bin_tie;
-   bn->tobj = tobj;
+   bn->tobj = list == PCX_LIST_OPAQUE ? s->bin_vset : tobj;
    return true;
 }
 
@@ -461,6 +469,7 @@ bin_object(struct pcx_scene *s, const struct pcx_state *st,
    if (list != PCX_LIST_TRANS)
       words += !!hl_word + !!fog_word;
    s->bin_tie = st->tie_first;
+   s->bin_vset = st->vset;
    for (ty = ty0; ty <= ty1; ty++) {
       for (tx = tx0; tx <= tx1; tx++) {
          const unsigned tile = ty * s->xtiles + tx;
@@ -643,6 +652,7 @@ emit_object(struct pcx_scene *s, const struct pcx_state *st,
       o->key = (z[0] + z[1] + z[2]) * (1.0f / 3.0f);
       o->hl_word = hl_word;
       o->fog_word = fog_word;
+      o->vset = st->vset;
       o->sortable = st->sortable;
    }
    if (!bin_object(s, st, b, &ed, word, planes, hl_word, fog_word, tobj))
@@ -982,6 +992,7 @@ pcx_rect(struct pcx_scene *s, int x0, int y0, int x1, int y1, float z,
    b.x1 = x1 - 1;
    b.y1 = y1 - 1;
    memset(&st, 0, sizeof(st));
+   st.vset = 0;
    st.kind = PCX_K_FLAT;
    st.pass = PCX_PASS_OPAQUE;
    st.depth = PCX_DEPTH_TEST;
@@ -1006,6 +1017,119 @@ pcx_rect(struct pcx_scene *s, int x0, int y0, int x1, int y1, float z,
    scissor_planes(s, &st, pos + wpp, 0xf);
    return bin_object(s, &st, &b, NULL,
                      (5u << PCX_OBJ_PCOUNT_SHIFT) | pos, 5, 0, 0, 0);
+}
+
+uint16_t
+pcx_scene_new_vset(struct pcx_scene *s, bool light)
+{
+   if (s->nvsets + 1 >= 0xffff ||
+       !grow((void **) &s->vset_light, &s->vsets_cap, s->nvsets + 2, 1))
+      return 0;
+   s->nvsets++;
+   s->vset_light[s->nvsets] = light;
+   return s->nvsets;
+}
+
+/*
+ * PackLightShadVolParams (Source/pkisp.c): forward planes (first _fp, the
+ * last the shadow test when there are no perpendiculars), perpendicular
+ * planes (the last the test), reverse planes (the last test_shadow_rev /
+ * test_light_rev); a dummy forward plane at the near end and a dummy
+ * reverse plane at the far end where a side has none
+ */
+bool
+pcx_volume(struct pcx_scene *s, const struct pcx_vface *f, unsigned n,
+           int x0, int y0, int x1, int y1, uint16_t set)
+{
+   const unsigned wpp = s->caps->words_per_plane;
+   const bool light = set && s->vset_light[set];
+   unsigned nf = 0, np = 0, nr = 0, i, k, planes;
+   struct pcx_box b;
+   struct pcx_state st;
+   uint32_t pos, p;
+
+   for (i = 0; i < n; i++) {
+      nf += f[i].kind == PCX_VF_FWD;
+      np += f[i].kind == PCX_VF_PERP;
+      nr += f[i].kind == PCX_VF_REV;
+   }
+   planes = (nf ? nf : 1) + np + (nr ? nr : 1);
+   if (planes > PCX_OBJ_PCOUNT_MAX)
+      return true;
+   b.x0 = x0 > 0 ? x0 : 0;
+   b.y0 = y0 > 0 ? y0 : 0;
+   b.x1 = x1 < (int) s->width - 1 ? x1 : (int) s->width - 1;
+   b.y1 = y1 < (int) s->height - 1 ? y1 : (int) s->height - 1;
+   if (b.x0 > b.x1 || b.y0 > b.y1)
+      return true;
+   /* counted twice: the opaque pass and a translucent pass */
+   if (!budget(s, &b, 2 * planes + 8))
+      return false;
+   pos = isp_alloc(s, planes);
+   if (pos == ~0u)
+      return false;
+
+   p = pos;
+   if (!nf) {
+      wflat(s, p, PCX_DEPTH_NEAR, np ? PCX_ISP_FORW_VISIB_FP : PCX_ISP_TEST_SHAD_FORW_FP, 0);
+      p += wpp;
+   }
+   for (i = 0, k = 0; i < n; i++) {
+      uint32_t op;
+
+      if (f[i].kind != PCX_VF_FWD)
+         continue;
+      k++;
+      if (k == 1)
+         op = nf == 1 && !np ? PCX_ISP_TEST_SHAD_FORW_FP : PCX_ISP_FORW_VISIB_FP;
+      else
+         op = k == nf && !np ? PCX_ISP_TEST_SHAD_FORW : PCX_ISP_FORW_VISIB;
+      wplane(s, isp_at(s, p), f[i].a, f[i].b, f[i].c, op, 0);
+      p += wpp;
+   }
+   for (i = 0, k = 0; i < n; i++) {
+      if (f[i].kind != PCX_VF_PERP)
+         continue;
+      k++;
+      wplane(s, isp_at(s, p), f[i].a, f[i].b, f[i].c,
+             k == np ? PCX_ISP_TEST_SHAD_PERP : PCX_ISP_FORW_PERP, 0);
+      p += wpp;
+   }
+   if (!nr) {
+      wflat(s, p, 0.0f, light ? PCX_ISP_TEST_LIGHT_REV : PCX_ISP_TEST_SHADOW_REV, 0);
+      p += wpp;
+   }
+   for (i = 0, k = 0; i < n; i++) {
+      if (f[i].kind != PCX_VF_REV)
+         continue;
+      k++;
+      wplane(s, isp_at(s, p), f[i].a, f[i].b, f[i].c,
+             k < nr ? PCX_ISP_REV_VISIB :
+             light ? PCX_ISP_TEST_LIGHT_REV : PCX_ISP_TEST_SHADOW_REV, 0);
+      p += wpp;
+   }
+
+   memset(&st, 0, sizeof(st));
+   s->bin_tie = 0;
+   s->bin_vset = 0;
+   {
+      const int tx0 = b.x0 >> PCX_TILE_SHIFT, tx1 = b.x1 >> PCX_TILE_SHIFT;
+      const int ty0 = b.y0 >> PCX_TILE_SHIFT, ty1 = b.y1 >> PCX_TILE_SHIFT;
+      int tx, ty;
+
+      for (ty = ty0; ty <= ty1; ty++)
+         for (tx = tx0; tx <= tx1; tx++) {
+            const unsigned tile = ty * s->xtiles + tx;
+
+            if (!add_bin(s, tile, PCX_LIST_VOLUME,
+                         ((uint32_t) planes << PCX_OBJ_PCOUNT_SHIFT) | pos, set))
+               return false;
+            s->tile_planes[tile] += 2 * planes;
+            s->region_est += 2;
+         }
+   }
+   s->has_geometry = true;
+   return true;
 }
 
 /* Region stream writer with a bound */
@@ -1125,7 +1249,8 @@ assign_passes(struct pcx_scene *s, uint32_t first, uint32_t count,
       return 0;
    if (!grow((void **) &s->order, &s->order_cap, n, sizeof(*s->order)) ||
        !grow((void **) &s->pass_of, &s->pass_cap, n, sizeof(*s->pass_of)) ||
-       !grow((void **) &s->pass_box, &s->pass_box_cap, n, sizeof(*s->pass_box)))
+       !grow((void **) &s->pass_box, &s->pass_box_cap, n, sizeof(*s->pass_box)) ||
+       !grow((void **) &s->pass_vset, &s->pass_vset_cap, n, sizeof(*s->pass_vset)))
       return 0;
    for (i = 0, j = 0; i < count; i++)
       if (s->sorted[first + i].list == PCX_LIST_TRANS)
@@ -1155,10 +1280,16 @@ assign_passes(struct pcx_scene *s, uint32_t first, uint32_t count,
          if (box_overlap(bx, s->pass_box[p]))
             break;
       p++;
+      /* one volume set per pass */
+      while (o->vset && p < (int) npass && s->pass_vset[p] && s->pass_vset[p] != o->vset)
+         p++;
       if (p == (int) npass) {
          memcpy(s->pass_box[npass], bx, sizeof(bx));
+         s->pass_vset[npass] = o->vset;
          npass++;
       } else {
+         if (o->vset)
+            s->pass_vset[p] = o->vset;
          int16_t *u = s->pass_box[p];
 
          u[0] = bx[0] < u[0] ? bx[0] : u[0];
@@ -1169,6 +1300,33 @@ assign_passes(struct pcx_scene *s, uint32_t first, uint32_t count,
       s->pass_of[i] = p;
    }
    return npass;
+}
+
+/*
+ * The tile's volumes of a set after a pass's objects (GenerateOpaquePtr /
+ * GenerateTransPtr: light volumes after the complete shadow), skipped where
+ * they would pass the tile's plane limit; the next plane (padding, flush)
+ * accumulates the last volume's test
+ */
+static void
+rs_volumes(struct pcx_scene *s, struct pcx_rs *r, uint32_t first, uint32_t count,
+           uint16_t set)
+{
+   const uint32_t lim = s->caps->plane_lim - PCX_TILE_RESERVE;
+   unsigned i, planes = 2;
+
+   if (!set)
+      return;
+   for (i = 0; i < count; i++)
+      if (s->sorted[first + i].list == PCX_LIST_VOLUME && s->sorted[first + i].tobj == set)
+         planes += pcount(s->sorted[first + i].word);
+   if (r->planes + planes > lim)
+      return;
+   if (s->vset_light[set])
+      rs_obj(r, s->cshadow_ptr);
+   for (i = 0; i < count; i++)
+      if (s->sorted[first + i].list == PCX_LIST_VOLUME && s->sorted[first + i].tobj == set)
+         rs_obj(r, s->sorted[first + i].word);
 }
 
 /* One extra or opaque translucent list of a tile as a translucent pass */
@@ -1229,6 +1387,14 @@ emit_tile(struct pcx_scene *s, struct pcx_rs *r, unsigned tx, unsigned ty,
    for (i = 0; i < count; i++)
       if (s->sorted[first + i].list == PCX_LIST_OPAQUE && !s->sorted[first + i].pad)
          rs_obj(r, s->sorted[first + i].word);
+   {
+      uint16_t set = 0;
+
+      for (i = 0; i < count; i++)
+         if (s->sorted[first + i].list == PCX_LIST_OPAQUE && s->sorted[first + i].tobj)
+            set = s->sorted[first + i].tobj;
+      rs_volumes(s, r, first, count, set);
+   }
    while (r->planes < s->caps->plane_min)
       rs_obj(r, s->dummy_ptr);
 
@@ -1268,6 +1434,7 @@ emit_tile(struct pcx_scene *s, struct pcx_rs *r, unsigned tx, unsigned ty,
          hl |= o->hl_word != 0;
          fog |= o->fog_word != 0;
       }
+      rs_volumes(s, r, first, count, s->pass_vset[p]);
       rs_flush(r, s->tflush_ptr);
       /* the pass's highlight and fog extras right after it */
       for (unsigned e = 0; e < 2; e++) {
