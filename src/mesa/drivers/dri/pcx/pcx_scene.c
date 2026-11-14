@@ -1057,7 +1057,7 @@ poly_emit(struct pcx_scene *s, const struct pcx_state *st,
       return false;
 
    for (i = 0; i < n; i++) {
-      const struct pcx_vert *p = v[i], *q = v[(i + 1) % n];
+      const struct pcx_vert *p = v[i], *q = v[i + 1 < n ? i + 1 : 0];
 
       area += p->x * q->y - q->x * p->y;
    }
@@ -1074,7 +1074,7 @@ poly_emit(struct pcx_scene *s, const struct pcx_state *st,
    maxx = maxy = -HUGE_VALF;
    for (i = 0; i < n; i++) {
       const struct pcx_vert *p = v[rev ? n - 1 - i : i];
-      const struct pcx_vert *q = v[rev ? (2 * n - 2 - i) % n : (i + 1) % n];
+      const struct pcx_vert *q = v[rev ? (i + 1 < n ? n - 2 - i : n - 1) : (i + 1 < n ? i + 1 : 0)];
       const float px = p->x - 0.5f, py = p->y - 0.5f;
       const float qx = q->x - 0.5f, qy = q->y - 0.5f;
       const float ea = py - qy, eb = qx - px;
