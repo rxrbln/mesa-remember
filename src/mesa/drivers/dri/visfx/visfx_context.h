@@ -6,6 +6,7 @@
 #ifndef VISFX_CONTEXT_H
 #define VISFX_CONTEXT_H
 
+#include <time.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -197,6 +198,7 @@ struct visfx_context {
 	unsigned stats;			/* report period in frames, 0 off */
 	unsigned st_frames, st_tnl, st_win, st_sw, st_submits;
 	uint64_t st_dw, st_up_dw;
+	uint64_t st_draw_ns, st_submit_ns, st_t0;
 	unsigned st_uploads;
 	const char *st_tnl_why, *st_win_why;
 	const char *draw_why;		/* why visfx_hw_draw refused */
@@ -225,6 +227,14 @@ struct visfx_context {
 	GLboolean (*soft_storage)(struct gl_context *ctx, struct gl_renderbuffer *rb,
 				  GLenum internalFormat, GLuint width, GLuint height);
 };
+
+static inline uint64_t visfx_ns(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000u + t.tv_nsec;
+}
 
 static inline struct visfx_context *visfx_context(struct gl_context *ctx)
 {

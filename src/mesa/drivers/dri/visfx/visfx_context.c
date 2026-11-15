@@ -98,7 +98,16 @@ void visfx_flush_drawable(struct visfx_context *vctx, __DRIdrawable *drawable)
 		_swrast_flush(ctx);
 	visfx_sync_framebuffer(vctx, drawable->driverPrivate);
 	visfx_cmd_flush(vctx, VISFX_SUBMIT_FLUSH);
+	if (vctx->stats && !vctx->st_t0)
+		vctx->st_t0 = visfx_ns();
 	if (vctx->stats && ++vctx->st_frames == vctx->stats) {
+		const uint64_t now = visfx_ns();
+
+		fprintf(stderr, "visfx: %u frames in %.1f ms: draw emission %.1f ms (submit ioctl inside it "
+			"and at flushes %.1f ms)\n", vctx->stats, (now - vctx->st_t0) / 1e6,
+			vctx->st_draw_ns / 1e6, vctx->st_submit_ns / 1e6);
+		vctx->st_t0 = now;
+		vctx->st_draw_ns = vctx->st_submit_ns = 0;
 		fprintf(stderr, "visfx: %u frames: %u submissions, %llu words, %u level uploads of %llu "
 			"texels; %u card object space, %u card window space, %u software (object space: "
 			"%s, window space: %s)\n", vctx->stats, vctx->st_submits,

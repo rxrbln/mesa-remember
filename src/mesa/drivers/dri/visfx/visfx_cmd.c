@@ -290,8 +290,13 @@ void visfx_cmd_flush(struct visfx_context *vctx, uint32_t flags)
 	/* the kernel restores per file: contexts sharing the fd replay their state themselves */
 	if (vs->last_ctx && vs->last_ctx != vctx && vctx->rst_count)
 		ret = visfx_submit(vctx, vctx->rst, vctx->rst_count, NULL, 0, 0);
-	if (!ret)
+	if (!ret) {
+		const uint64_t t0 = vctx->stats ? visfx_ns() : 0;
+
 		ret = visfx_submit(vctx, vctx->cmd, vctx->cmd_count, vctx->rst, vctx->rst_count, flags);
+		if (vctx->stats)
+			vctx->st_submit_ns += visfx_ns() - t0;
+	}
 	vctx->st_submits++;
 	memset(vctx->att_hdr, 0, sizeof(vctx->att_hdr));
 	vctx->st_dw += vctx->cmd_count;

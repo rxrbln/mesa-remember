@@ -48,7 +48,7 @@ struct visfx_rt_format {
  * The fewest words per vertex (packed 4ub colours, 8 bit channels as the frame buffer);
  * lit: the lighting result replaces the vertex colour (no colour material), any colour layout
  */
-static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *ctx, bool tex,
+static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *ctx, unsigned tex,
 						      unsigned pos, bool normal, bool lit)
 {
 	const unsigned color = tex || ctx->Color.AlphaEnabled || (ctx->Color.BlendEnabled & 1) ? 4 : 3;
@@ -56,11 +56,16 @@ static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *c
 	const struct visfx_rt_format *best = NULL;
 	unsigned i;
 
+	/*
+	 * tex / pos: components the vertices carry; fill formats default the rest (texture r 0,
+	 * q 1, legoInitRetargeter), so 2 component texcoords and xyz positions take the short ones
+	 */
 	for (i = 0; i < ARRAY_SIZE(visfx_rt_formats); i++) {
 		const struct visfx_rt_format *f = &visfx_rt_formats[i];
 
-		if ((!lit && f->color != color) || (normal && !f->normal) ||
-		    f->tex != (tex ? 4 : 0) || f->pos != (tex ? 4 : pos) || (f->packed && !packed))
+		if ((!lit && f->color != color) || (normal && !f->normal) || (f->packed && !packed) ||
+		    (tex ? f->tex < tex || (f->tex < 4 && !f->fill) : f->tex) ||
+		    f->pos < pos || (f->pos < 4 && pos == 4) || f->pos < 3)
 			continue;
 		if (!best || f->wpv < best->wpv)
 			best = f;
@@ -363,6 +368,13 @@ static unsigned visfx_verts_dw(const struct visfx_rt_format *f, bool rt, GLuint 
  */
 static void visfx_draw_resume(struct visfx_prim_out *o)
 {
+	struct visfx_context *vctx = o->vctx;
+
+	/* the batch end turned the 3D fragment state off for X: the draw's words again */
+	visfx_state_emit(vctx);
+	visfx_state1(vctx, VISFX_FRAG_SRC, vctx->frag_src);
+	vctx->need_2d_reset = true;
+	vctx->reset_tex |= o->tex;
 	if (o->ds) {
 		visfx_reg(o->vctx, VISFX_REG_9211E8, 0);
 		visfx_reg(o->vctx, VISFX_ZBIND, o->ds->bo->bmap);
@@ -374,7 +386,7 @@ static void visfx_draw_resume(struct visfx_prim_out *o)
 	}
 }
 
-#define VISFX_RESUME_DW		8
+#define VISFX_RESUME_DW		(visfx_state_emit_dw() + 2 + 8)
 #define VISFX_PRIM_FRAME_DW	(2 * 2 + 4 * 2)	/* begin, end, interlock words */
 
 /* restart of a split primitive: vertices repeated, the split step and the first new vertex */
@@ -499,6 +511,9 @@ static void visfx_emit_tris_as_fans(struct visfx_prim_out *o, const struct _mesa
 	const GLuint *e = o->VB->Elts;
 	const GLuint end = prim->start + prim->count - prim->count % 3;
 	struct _mesa_prim sub = *prim;
+	const struct gl_context *ctx = &vctx->ctx;
+	const bool quads = ctx->Light.ShadeModel == GL_SMOOTH && ctx->Polygon.FrontMode == GL_FILL &&
+			   ctx->Polygon.BackMode == GL_FILL;
 	GLuint t, k, n, nt;
 
 	if (prim->mode != GL_TRIANGLES || !e || prim->count < 6) {
@@ -548,6 +563,33 @@ static void visfx_emit_tris_as_fans(struct visfx_prim_out *o, const struct _mesa
 				nt = 1;
 			else
 				continue;
+		}
+		/*
+		 * two triangle fans in a row: one GL_QUADS primitive; the card splits a quad along
+		 * the a-c diagonal as GL (C3700: pixel exact against swrast), the provoking vertex
+		 * differs, so smooth shading and filled polygons only
+		 */
+		if (nt == 2 && quads) {
+			while (t < end && n + 4 <= vctx->fan_size) {
+				const GLuint q = t + 3;
+
+				if (q + 3 > end || e[q] != e[t] || e[q + 1] != e[t + 2])
+					break;
+				vctx->fan_list[n++] = t;
+				vctx->fan_list[n++] = t + 1;
+				vctx->fan_list[n++] = t + 2;
+				vctx->fan_list[n++] = q + 2;
+				t += 6;
+				/* the next pair must be a quad too, not the start of a longer fan */
+				if (t + 9 <= end && e[t + 6] == e[t] && e[t + 7] == e[t + 5])
+					break;
+			}
+			sub.mode = GL_QUADS;
+			sub.start = 0;
+			sub.count = n;
+			visfx_emit_prim(o, &sub);
+			nt = 0;
+			continue;
 		}
 		vctx->fan_list[n++] = t;
 		vctx->fan_list[n++] = t + 1;
@@ -745,7 +787,9 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	vctx->texgen_hw = !win && tex ? ctx->Texture.FixedFuncUnit[0].TexGenEnabled : 0;
 	sphere = visfx_tex_sphere_bits(ctx) != 0;
 	if (rt)
-		f = visfx_fmt_select(ctx, tex, win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4,
+		f = visfx_fmt_select(ctx, !tex ? 0 : win || vctx->texgen_hw ||
+				     VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 2 ? 4 : 2,
+				     win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4,
 				     lit || sphere, lit && !ctx->Light.ColorMaterialEnabled);
 	else
 		f = visfx_fmt_immediate(vctx, &imm, tex, win ? (tex ? 4 : 3) :
@@ -1081,9 +1125,13 @@ static GLboolean visfx_tnl_stage_run(struct gl_context *ctx, struct tnl_pipeline
 	else if (ctx->Light.Enabled && visfx_vb_materials(ctx))
 		why = "per vertex materials";
 	else {
+		const uint64_t t0 = vctx->stats ? visfx_ns() : 0;
+
 		visfx_eye_normals_setup(vctx);
 		if (!visfx_hw_draw(ctx, false))
 			why = vctx->draw_why;
+		if (vctx->stats)
+			vctx->st_draw_ns += visfx_ns() - t0;
 	}
 	if (!why) {
 		vctx->st_tnl++;
