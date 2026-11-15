@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "main/mtypes.h"
+#include "main/enums.h"
 #include "main/macros.h"
 #include "main/samplerobj.h"
 #include "main/texformat.h"
@@ -344,8 +345,11 @@ static const char *visfx_tex_hw_reason(struct gl_context *ctx)
 		return "LOD clamp";
 	if (samp->Attrib.LodBias != 0.0f || ctx->Texture.Unit[0].LodBias != 0.0f)
 		return "LOD bias";
-	if (!visfx_env(ctx->Texture.FixedFuncUnit[0].EnvMode, code))
-		return "env mode for the format";
+	if (!visfx_env(ctx->Texture.FixedFuncUnit[0].EnvMode, code)) {
+		snprintf(vctx->tex_why_buf, sizeof(vctx->tex_why_buf), "env mode %s for format code %u",
+			 _mesa_enum_to_string(ctx->Texture.FixedFuncUnit[0].EnvMode), code);
+		return vctx->tex_why_buf;
+	}
 	return NULL;
 }
 
@@ -354,7 +358,7 @@ bool visfx_tex_hw_ok(struct gl_context *ctx)
 	const char *why = visfx_tex_hw_reason(ctx);
 	struct visfx_context *vctx = visfx_context(ctx);
 
-	if (why && vctx->debug && why != vctx->tex_why) {
+	if (why && vctx->debug && (why != vctx->tex_why || why == vctx->tex_why_buf)) {
 		fprintf(stderr, "visfx: texture software path: %s\n", why);
 		vctx->tex_why = why;
 	}

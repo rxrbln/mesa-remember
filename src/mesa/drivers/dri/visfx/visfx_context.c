@@ -387,6 +387,9 @@ GLboolean visfx_create_context(gl_api api, const struct gl_config *visual, __DRI
 	ctx->Const.MaxCombinedTextureImageUnits = 1;
 	ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 1;
 	ctx->Const.MaxDrawBuffers = 1;
+	/* HP's texture stage: REPLACE, MODULATE, BLEND, DECAL only (updateMTB, gl-left.md 6) */
+	ctx->Extensions.EXT_texture_env_add = GL_FALSE;
+	ctx->Extensions.EXT_texture_env_combine = GL_FALSE;
 	_mesa_meta_init(ctx);
 
 	_swrast_CreateContext(ctx);
