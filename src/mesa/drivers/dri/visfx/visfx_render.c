@@ -236,24 +236,173 @@ static unsigned visfx_rt_unit(struct visfx_context *vctx, const struct visfx_rt_
 }
 
 /* rt: vertex packets to the input of retargeter unit rt_unit, else attribute packets */
-static void visfx_emit_prim(struct visfx_context *vctx, const struct vertex_buffer *VB,
-			    const struct visfx_rt_format *f, const struct _mesa_prim *prim, bool win,
-			    bool rt, unsigned rt_unit, const GLfloat scale[3], const GLfloat translate[3])
+/* one primitive's emitter state across submissions */
+struct visfx_prim_out {
+	struct visfx_context *vctx;
+	const struct vertex_buffer *VB;
+	const struct visfx_rt_format *f;
+	bool win, rt;
+	unsigned rt_unit;
+	const GLfloat *scale, *translate;
+	struct visfx_renderbuffer *ds;	/* rebound after each submission */
+	bool tex;
+};
+
+/* n vertices: idx[] when given, else first .. first + n - 1 */
+static void visfx_out_verts(struct visfx_prim_out *o, const GLuint *idx, GLuint first, GLuint n)
 {
 	GLuint i, j;
 
-	visfx_prim_state(vctx, prim->mode);
-	visfx_reg(vctx, VISFX_GA_PRIM, prim->mode);
-	for (i = prim->start; i < prim->start + prim->count; i += rt ? f->vpp : 1) {
-		const GLuint nv = rt ? MIN2(f->vpp, prim->start + prim->count - i) : 1;
+	for (i = 0; i < n; i += o->rt ? o->f->vpp : 1) {
+		const GLuint nv = o->rt ? MIN2(o->f->vpp, n - i) : 1;
 
-		if (rt)
-			visfx_out(vctx, VISFX_PKT(nv * f->wpv, VISFX_RT_INPUT(rt_unit)));
-		for (j = i; j < i + nv; j++)
-			visfx_emit_vertex(vctx, VB, f, win, rt, scale, translate,
-					  VB->Elts ? VB->Elts[j] : j);
+		if (o->rt)
+			visfx_out(o->vctx, VISFX_PKT(nv * o->f->wpv, VISFX_RT_INPUT(o->rt_unit)));
+		for (j = i; j < i + nv; j++) {
+			const GLuint v = idx ? idx[j] : first + j;
+
+			visfx_emit_vertex(o->vctx, o->VB, o->f, o->win, o->rt, o->scale, o->translate,
+					  o->VB->Elts ? o->VB->Elts[v] : v);
+		}
+	}
+}
+
+/* words of n vertices in one run */
+static unsigned visfx_verts_dw(const struct visfx_rt_format *f, bool rt, GLuint n)
+{
+	return rt ? DIV_ROUND_UP(n, f->vpp) + n * f->wpv
+		  : n * (f->wpv + !!f->tex + !!f->color + !!f->normal + 1);
+}
+
+/*
+ * After a submission in the middle of a draw: the card keeps the state, the batch end gave
+ * 0x92113c back to fbm 2, another client may have used the texture unit
+ */
+static void visfx_draw_resume(struct visfx_prim_out *o)
+{
+	if (o->ds) {
+		visfx_reg(o->vctx, VISFX_REG_9211E8, 0);
+		visfx_reg(o->vctx, VISFX_ZBIND, o->ds->bo->bmap);
+		o->vctx->z_bound = true;
+	}
+	if (o->tex) {
+		visfx_reg(o->vctx, VISFX_TEX_COMMIT0, 0);
+		visfx_reg(o->vctx, VISFX_TEX_COMMIT1, 1);
+	}
+}
+
+#define VISFX_RESUME_DW		8
+#define VISFX_PRIM_FRAME_DW	(2 * 2 + 4 * 2)	/* begin, end, interlock words */
+
+/* restart of a split primitive: vertices repeated, the split step and the first new vertex */
+static void visfx_prim_restart(GLenum mode, GLuint start, GLuint i, GLuint *rep, GLuint *nrep,
+			       GLuint *step)
+{
+	*nrep = 0;
+	*step = 1;
+	switch (mode) {
+	case GL_LINES: *step = 2; break;
+	case GL_TRIANGLES: *step = 3; break;
+	case GL_QUADS: *step = 4; break;
+	case GL_LINE_STRIP:
+	case GL_LINE_LOOP:
+		rep[(*nrep)++] = i - 1;
+		break;
+	case GL_TRIANGLE_STRIP:
+	case GL_QUAD_STRIP:
+		/* even offsets keep the winding */
+		*step = 2;
+		rep[(*nrep)++] = i - 2;
+		rep[(*nrep)++] = i - 1;
+		break;
+	case GL_TRIANGLE_FAN:
+	case GL_POLYGON:
+		rep[(*nrep)++] = start;
+		rep[(*nrep)++] = i - 1;
+		break;
+	}
+}
+
+/* the most vertices from the current command count that fit with the primitive end */
+static GLuint visfx_verts_fit(const struct visfx_prim_out *o)
+{
+	const unsigned used = o->vctx->cmd_count + 2;
+	const unsigned per = o->rt ? o->f->wpv + 1 : visfx_verts_dw(o->f, false, 1);
+
+	return used >= o->vctx->max_dw ? 0 : (o->vctx->max_dw - used) / per;
+}
+
+/* a new submission inside a draw: resume words and the primitive begun again */
+static bool visfx_prim_resubmit(struct visfx_prim_out *o, GLenum mode)
+{
+	visfx_cmd_flush(o->vctx, 0);
+	if (!visfx_cmd_space(o->vctx, MIN2(o->vctx->max_dw, VISFX_RESUME_DW + VISFX_PRIM_FRAME_DW)))
+		return false;
+	visfx_draw_resume(o);
+	visfx_prim_state(o->vctx, mode);
+	visfx_reg(o->vctx, VISFX_GA_PRIM, mode);
+	return true;
+}
+
+/*
+ * One primitive, split over submissions where it does not fit: the open primitive is ended,
+ * the batch submitted, and the primitive restarted with the vertices it continues from
+ */
+static void visfx_emit_prim(struct visfx_prim_out *o, const struct _mesa_prim *prim)
+{
+	struct visfx_context *vctx = o->vctx;
+	const GLuint end = prim->start + prim->count;
+	GLenum mode = prim->mode;
+	GLuint rep[2], nrep, step, i, n;
+
+	/* GL_LINE_LOOP over several submissions: strips and the closing segment */
+	if (mode == GL_LINE_LOOP && visfx_verts_fit(o) < prim->count)
+		mode = GL_LINE_STRIP;
+	/* no primitive opened without room for its first step */
+	if (visfx_verts_fit(o) < MIN2(prim->count, 4)) {
+		if (!visfx_prim_resubmit(o, mode))
+			return;
+	} else {
+		visfx_prim_state(vctx, mode);
+		visfx_reg(vctx, VISFX_GA_PRIM, mode);
+	}
+	for (i = prim->start; i < end; i += n) {
+		visfx_prim_restart(mode, prim->start, i, rep, &nrep, &step);
+		n = MIN2(visfx_verts_fit(o), end - i);
+		/* a split only at a step boundary, after at least the restart vertices */
+		if (n < end - i) {
+			n -= (i + n - prim->start) % step;
+			if (i + n - prim->start < 2 && step < 3)
+				n = 0;
+		}
+		if (n && !visfx_cmd_space(vctx, visfx_verts_dw(o->f, o->rt, n) + 2))
+			return;
+		visfx_out_verts(o, NULL, i, n);
+		if (i + n == end)
+			break;
+		visfx_reg(vctx, VISFX_GA_END, VISFX_GA_END_WORD);
+		visfx_prim_restart(mode, prim->start, i + n, rep, &nrep, &step);
+		if (!visfx_prim_resubmit(o, mode))
+			return;
+		if (i + n > prim->start && nrep && visfx_cmd_space(vctx, visfx_verts_dw(o->f, o->rt, nrep)))
+			visfx_out_verts(o, rep, 0, nrep);
 	}
 	visfx_reg(vctx, VISFX_GA_END, VISFX_GA_END_WORD);
+	/* the closing segment of a split loop */
+	if (mode != prim->mode && prim->count > 1) {
+		const GLuint seg[2] = { end - 1, prim->start };
+
+		if (vctx->cmd_count + VISFX_PRIM_FRAME_DW + visfx_verts_dw(o->f, o->rt, 2) > vctx->max_dw) {
+			if (!visfx_prim_resubmit(o, GL_LINE_STRIP))
+				return;
+		} else {
+			visfx_reg(vctx, VISFX_GA_PRIM, GL_LINE_STRIP);
+		}
+		if (!visfx_cmd_space(vctx, visfx_verts_dw(o->f, o->rt, 2) + 2))
+			return;
+		visfx_out_verts(o, seg, 0, 2);
+		visfx_reg(vctx, VISFX_GA_END, VISFX_GA_END_WORD);
+	}
 }
 
 /* column major m = a * b */
@@ -395,32 +544,50 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	const struct visfx_rt_format *f;
 	bool sphere;
 	GLfloat scale[3] = { 0 }, translate[3] = { 0 }, m[16], V[16];
-	uint64_t total;
+	uint64_t total, setup;
 	unsigned p, unit, nt, k;
 
 	vctx->texgen_hw = !win && tex ? ctx->Texture.FixedFuncUnit[0].TexGenEnabled : 0;
 	sphere = visfx_tex_sphere_bits(ctx) != 0;
 	f = visfx_fmt_select(ctx, tex, win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4,
 			     lit || sphere, lit && !ctx->Light.ColorMaterialEnabled);
-	if (!f)
+	if (!f) {
+		vctx->draw_why = "no vertex format";
 		return false;
-	total = visfx_state_emit_dw() + VISFX_XFORM_DW + visfx_tex_emit_dw(ctx) + 1 + f->nprog +
+	}
+	setup = visfx_state_emit_dw() + VISFX_XFORM_DW + visfx_tex_emit_dw(ctx) + 1 + f->nprog +
 		VISFX_RT_DEFAULTS_DW + (win ? 0 : visfx_light_dw());
+	if (setup + VISFX_RESUME_DW + VISFX_PRIM_FRAME_DW + visfx_prim_dw(f, rt, 4) > vctx->max_dw) {
+		vctx->draw_why = "state larger than one submission";
+		return false;
+	}
+	total = setup;
 	for (p = 0; p < VB->PrimitiveCount; p++) {
 		const struct _mesa_prim *prim = &VB->Primitive[p];
+		const bool lines = prim->mode >= GL_LINES && prim->mode <= GL_LINE_STRIP;
 
 		/* loops continued across vertex buffers close in software */
 		if (prim->mode > GL_POLYGON ||
-		    (prim->mode == GL_LINE_LOOP && (!prim->begin || !prim->end)))
+		    (prim->mode == GL_LINE_LOOP && (!prim->begin || !prim->end))) {
+			vctx->draw_why = "primitive mode";
 			return false;
+		}
+		/* restarts would reset the line stipple and add interior edges to unfilled polygons */
+		if (setup + VISFX_PRIM_FRAME_DW + visfx_prim_dw(f, rt, prim->count) > vctx->max_dw &&
+		    ((lines && ctx->Line.StippleFlag) ||
+		     (prim->mode == GL_POLYGON && (ctx->Polygon.FrontMode != GL_FILL ||
+						   ctx->Polygon.BackMode != GL_FILL)))) {
+			vctx->draw_why = "stippled line or unfilled polygon larger than one submission";
+			return false;
+		}
 		total += visfx_prim_dw(f, rt, prim->count);
 	}
-	if (total > vctx->max_dw)
-		return false;
 	nt = visfx_fb_card_targets(vctx, fb, t);
 	ds = visfx_fb_card_ds(vctx, fb);
-	if (!nt)
+	if (!nt) {
+		vctx->draw_why = "no card target";
 		return false;
+	}
 	target = t[0];
 	for (k = 0; k < nt; k++) {
 		visfx_rb_make_real(vctx, t[k]);
@@ -429,10 +596,14 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	visfx_rb_make_real(vctx, ds);
 	visfx_rb_z_paint(vctx, ds);
 	visfx_rb_push(vctx, ds);
-	if (tex && !visfx_tex_prepare(vctx))
+	if (tex && !visfx_tex_prepare(vctx)) {
+		vctx->draw_why = "texture upload";
 		return false;
-	if (!visfx_cmd_space(vctx, total))
+	}
+	if (!visfx_cmd_space(vctx, MIN2(total, (uint64_t)vctx->max_dw))) {
+		vctx->draw_why = "command space";
 		return false;
+	}
 
 	visfx_state_compute(ctx, &vctx->hw, !win && ctx->Fog.Enabled, ds != NULL, tex);
 	vctx->frag_src = tex ? visfx_tex_frag_word(ctx) : VISFX_FRAG_SRC_DEFAULT;
@@ -461,9 +632,22 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	if (rt)
 		visfx_rt_defaults(vctx);
 	unit = rt ? visfx_rt_unit(vctx, f) : 0;
-	for (p = 0; p < VB->PrimitiveCount; p++)
-		if (VB->Primitive[p].count)
-			visfx_emit_prim(vctx, VB, f, &VB->Primitive[p], win, rt, unit, scale, translate);
+	{
+		struct visfx_prim_out o = { vctx, VB, f, win, rt, unit, scale, translate, ds, tex };
+
+		for (p = 0; p < VB->PrimitiveCount; p++)
+			if (VB->Primitive[p].count)
+				visfx_emit_prim(&o, &VB->Primitive[p]);
+	}
+	/*
+	 * 2D (ours and X's) runs with X's 0xa00858 = 0 (HP's context switch restores it) and the
+	 * texture enable 0xce5800 bit 0 off (HP's pixel paths clear it): fills take it too
+	 */
+	if (visfx_cmd_space(vctx, 4)) {
+		visfx_state1(vctx, VISFX_FRAG_SRC, 0);
+		if (tex)
+			visfx_state1(vctx, VISFX_TEX_CTRL, VISFX_TEXC_FOG(vctx->hw.fog_code));
+	}
 	for (k = 0; k < nt; k++) {
 		const gl_buffer_index b = fb->_ColorDrawBufferIndexes[k];
 
@@ -668,12 +852,30 @@ static GLboolean visfx_tnl_stage_run(struct gl_context *ctx, struct tnl_pipeline
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 
+	const char *why = NULL;
+
 	(void)stage;
-	if (!visfx_has(vctx, VISFX_F_TNL) || vctx->fallback || !visfx_texgen_hw_ok(ctx) ||
-	    visfx_normals_sw(ctx) ||
-	    (ctx->Light.Enabled && (!visfx_light_hw_ok(ctx) || visfx_vb_materials(ctx))))
-		return GL_TRUE;
-	return !visfx_hw_draw(ctx, false);
+	if (!visfx_has(vctx, VISFX_F_TNL))
+		why = "feature tnl off";
+	else if (vctx->fallback)
+		why = "state fallback";
+	else if (!visfx_texgen_hw_ok(ctx))
+		why = "texgen";
+	else if (visfx_normals_sw(ctx))
+		why = "normalize";
+	else if (ctx->Light.Enabled && !visfx_light_hw_ok(ctx))
+		why = "lighting state";
+	else if (ctx->Light.Enabled && visfx_vb_materials(ctx))
+		why = "per vertex materials";
+	else if (!visfx_hw_draw(ctx, false))
+		why = vctx->draw_why;
+	if (!why) {
+		vctx->st_tnl++;
+		return GL_FALSE;
+	}
+	if (!vctx->st_tnl_why)
+		vctx->st_tnl_why = why;
+	return GL_TRUE;
 }
 
 /* window space after Mesa's transform; clipped buffers go through tnl's clipper, fog needs eye distance */
@@ -682,11 +884,29 @@ static GLboolean visfx_win_stage_run(struct gl_context *ctx, struct tnl_pipeline
 	struct visfx_context *vctx = visfx_context(ctx);
 	const struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
 
+	const char *why = NULL;
+
 	(void)stage;
-	if (!visfx_has(vctx, VISFX_F_DRAW) || vctx->fallback || ctx->Fog.Enabled ||
-	    (ctx->Light.Enabled && ctx->Light.Model.TwoSide) || !VB->NdcPtr || VB->ClipOrMask)
-		return GL_TRUE;
-	return !visfx_hw_draw(ctx, true);
+	if (!visfx_has(vctx, VISFX_F_DRAW))
+		why = "feature draw off";
+	else if (vctx->fallback)
+		why = "state fallback";
+	else if (ctx->Fog.Enabled)
+		why = "fog";
+	else if (ctx->Light.Enabled && ctx->Light.Model.TwoSide)
+		why = "two sided lighting";
+	else if (!VB->NdcPtr || VB->ClipOrMask)
+		why = "clipped";
+	else if (!visfx_hw_draw(ctx, true))
+		why = vctx->draw_why;
+	if (!why) {
+		vctx->st_win++;
+		return GL_FALSE;
+	}
+	if (!vctx->st_win_why)
+		vctx->st_win_why = why;
+	vctx->st_sw++;
+	return GL_TRUE;
 }
 
 static const struct tnl_pipeline_stage visfx_tnl_stage = {

@@ -304,7 +304,8 @@ static unsigned visfx_tex_obj_code(const struct gl_texture_object *t)
  * The card's texture path for the current state (VISFX_HWTEX=1): unit 0,
  * 2D, RGB / RGBA, no border; GL_CLAMP needs the border colour packing (open).
  */
-bool visfx_tex_hw_ok(struct gl_context *ctx)
+/* why the current texture state needs the software path, NULL: the card can sample it */
+static const char *visfx_tex_hw_reason(struct gl_context *ctx)
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 	struct gl_texture_object *t = visfx_tex_current(ctx);
@@ -312,25 +313,52 @@ bool visfx_tex_hw_ok(struct gl_context *ctx)
 	const struct gl_texture_image *img;
 	unsigned code;
 
+	if (!visfx_has(vctx, VISFX_F_TEX))
+		return "feature tex off";
+	if (ctx->Texture._MaxEnabledTexImageUnit > 0)
+		return "texture unit above 0 enabled";
+	if (!t)
+		return "unit 0 without a current texture";
 	/* 1D as 2D levels of height 1 */
-	if (!visfx_has(vctx, VISFX_F_TEX) || !t ||
-	    (t->Target != GL_TEXTURE_2D && t->Target != GL_TEXTURE_1D &&
-	     (t->Target != GL_TEXTURE_3D || !visfx_has(vctx, VISFX_F_TEX3D))))
-		return false;
+	if (t->Target != GL_TEXTURE_2D && t->Target != GL_TEXTURE_1D &&
+	    (t->Target != GL_TEXTURE_3D || !visfx_has(vctx, VISFX_F_TEX3D)))
+		return "target";
 	img = t->Image[0][t->Attrib.BaseLevel];
 	code = visfx_tex_obj_code(t);
-	if (!img || img->Border || !visfx_tex_fmt(code) || img->TexFormat != visfx_tex_fmt(code)->format)
-		return false;
+	if (!img)
+		return "no base image";
+	if (img->Border)
+		return "border";
+	if (!visfx_tex_fmt(code))
+		return "internal format";
+	if (img->TexFormat != visfx_tex_fmt(code)->format)
+		return "storage format";
 	samp = _mesa_get_samplerobj(ctx, 0);
-	/* no LOD bias on the card (gl-tex3.md); MIN / MAX_LOD only by the levels sent */
 	if (visfx_wrap_code(samp->Attrib.WrapS) < 0 ||
 	    (t->Target != GL_TEXTURE_1D && visfx_wrap_code(samp->Attrib.WrapT) < 0) ||
-	    (t->Target == GL_TEXTURE_3D && visfx_wrap_code(samp->Attrib.WrapR) < 0) ||
-	    (!visfx_has(vctx, VISFX_F_LODCLAMP) &&
-	     (samp->Attrib.MinLod != -1000.0f || samp->Attrib.MaxLod != 1000.0f)) ||
-	    samp->Attrib.LodBias != 0.0f || ctx->Texture.Unit[0].LodBias != 0.0f)
-		return false;
-	return visfx_env(ctx->Texture.FixedFuncUnit[0].EnvMode, code) != NULL;
+	    (t->Target == GL_TEXTURE_3D && visfx_wrap_code(samp->Attrib.WrapR) < 0))
+		return "wrap mode";
+	/* no LOD bias on the card (gl-tex3.md); MIN / MAX_LOD only by the levels sent */
+	if (!visfx_has(vctx, VISFX_F_LODCLAMP) &&
+	    (samp->Attrib.MinLod != -1000.0f || samp->Attrib.MaxLod != 1000.0f))
+		return "LOD clamp";
+	if (samp->Attrib.LodBias != 0.0f || ctx->Texture.Unit[0].LodBias != 0.0f)
+		return "LOD bias";
+	if (!visfx_env(ctx->Texture.FixedFuncUnit[0].EnvMode, code))
+		return "env mode for the format";
+	return NULL;
+}
+
+bool visfx_tex_hw_ok(struct gl_context *ctx)
+{
+	const char *why = visfx_tex_hw_reason(ctx);
+	struct visfx_context *vctx = visfx_context(ctx);
+
+	if (why && vctx->debug && why != vctx->tex_why) {
+		fprintf(stderr, "visfx: texture software path: %s\n", why);
+		vctx->tex_why = why;
+	}
+	return !why;
 }
 
 /* texgen on the card: planes on object coordinates, eye or object linear */

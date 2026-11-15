@@ -98,6 +98,13 @@ void visfx_flush_drawable(struct visfx_context *vctx, __DRIdrawable *drawable)
 		_swrast_flush(ctx);
 	visfx_sync_framebuffer(vctx, drawable->driverPrivate);
 	visfx_cmd_flush(vctx, VISFX_SUBMIT_FLUSH);
+	if (vctx->stats && ++vctx->st_frames == vctx->stats) {
+		fprintf(stderr, "visfx: %u frames: %u card object space, %u card window space, %u software"
+			" (object space: %s, window space: %s)\n", vctx->stats, vctx->st_tnl, vctx->st_win, vctx->st_sw,
+			vctx->st_tnl_why ? vctx->st_tnl_why : "-", vctx->st_win_why ? vctx->st_win_why : "-");
+		vctx->st_frames = vctx->st_tnl = vctx->st_win = vctx->st_sw = 0;
+		vctx->st_tnl_why = vctx->st_win_why = NULL;
+	}
 }
 
 /* a front buffer of one eye drawn or read */
@@ -400,6 +407,7 @@ GLboolean visfx_create_context(gl_api api, const struct gl_config *visual, __DRI
 	vctx->debug = visfx_env("VISFX_DEBUG");
 	vctx->dump = visfx_env("VISFX_DUMP");
 	vctx->sync = visfx_env("VISFX_SYNC");
+	vctx->stats = getenv("VISFX_STATS") ? MAX2(atoi(getenv("VISFX_STATS")), 1) : 0;
 	if (!vctx->soft_storage || !visfx_cmd_init(vctx)) {
 		visfx_destroy_context(dri);
 		*error = __DRI_CTX_ERROR_NO_MEMORY;

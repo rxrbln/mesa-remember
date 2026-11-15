@@ -172,6 +172,20 @@ static struct visfx_bo *visfx_rb_stage(struct visfx_context *vctx, struct visfx_
 }
 
 /* storage rows [y0, y0 + h) of a CARD buffer into its stage (GL rows of the map) */
+/* host Z words: depth << 8 | 4 stencil bits; on the card bit 7 is the clip plane gate (1) */
+static void visfx_ds_gate(struct visfx_renderbuffer *vrb, GLuint y, GLuint h, bool set)
+{
+	const GLuint w = vrb->base.Base.Width;
+	GLuint i, j;
+
+	for (j = y; j < y + h; j++) {
+		uint32_t *p = (uint32_t *)((uint8_t *)vrb->stage->map + (uint64_t)j * vrb->pitch);
+
+		for (i = 0; i < w; i++)
+			p[i] = set ? p[i] | VISFX_Z_GATE : p[i] & ~0xf0u;
+	}
+}
+
 static void visfx_rb_fetch(struct visfx_context *vctx, struct visfx_renderbuffer *vrb, GLuint y,
 			   GLuint h, bool whole)
 {
@@ -195,8 +209,12 @@ static void visfx_rb_fetch(struct visfx_context *vctx, struct visfx_renderbuffer
 			 (uint64_t)cy * vrb->pitch, vrb->pitch, 0, cy, rb->Width, h);
 	if (ret)
 		visfx_xfer_failed(vctx, vrb, "from the card", ret);
-	else if (whole)
-		vrb->host_valid = true;
+	else {
+		if (vrb->ds)
+			visfx_ds_gate(vrb, cy, h, false);
+		if (whole)
+			vrb->host_valid = true;
+	}
 }
 
 /* CPU writes of a CARD buffer to the card before the card or X uses it */
@@ -209,9 +227,13 @@ void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb)
 		return;
 	rb = &vrb->base.Base;
 	visfx_cmd_flush(vctx, 0);
+	if (vrb->ds)
+		visfx_ds_gate(vrb, 0, rb->Height, true);
 	ret = visfx_xfer(vctx->screen->fd, VISFX_XFER_TO_CARD | (vrb->ds ? VISFX_XFER_RAW : 0),
 			 vrb->bo, vrb->stage, 0, vrb->pitch,
 			 0, 0, rb->Width, rb->Height);
+	if (vrb->ds)
+		visfx_ds_gate(vrb, 0, rb->Height, false);
 	if (ret)
 		visfx_xfer_failed(vctx, vrb, "to the card", ret);
 	vrb->host_dirty = false;
