@@ -104,8 +104,9 @@ void visfx_flush_drawable(struct visfx_context *vctx, __DRIdrawable *drawable)
 		const uint64_t now = visfx_ns();
 
 		fprintf(stderr, "visfx: %u frames in %.1f ms: draw emission %.1f ms (submit ioctl inside it "
-			"and at flushes %.1f ms)\n", vctx->stats, (now - vctx->st_t0) / 1e6,
-			vctx->st_draw_ns / 1e6, vctx->st_submit_ns / 1e6);
+			"and at flushes %.1f ms), restore stream %u words of %u registers\n", vctx->stats,
+			(now - vctx->st_t0) / 1e6, vctx->st_draw_ns / 1e6, vctx->st_submit_ns / 1e6,
+			vctx->rst_count, vctx->nsh);
 		vctx->st_t0 = now;
 		vctx->st_draw_ns = vctx->st_submit_ns = 0;
 		fprintf(stderr, "visfx: %u frames: %u submissions, %llu words, %u level uploads of %llu "
