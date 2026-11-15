@@ -4,9 +4,8 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * DRI2 / CARD buffers: SYSTEM ones drawn by swrast in place, CARD ones (colour, depth with
- * the depth feature) through a SYSTEM stage; card rows run top first as the 2D engine's.
+ * the depth feature, raw XFER) through a SYSTEM stage; card rows run top first.
  */
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -132,59 +131,14 @@ static void visfx_rb_fetch(struct visfx_context *vctx, struct visfx_renderbuffer
 	cy = visfx_rb_flipped(vrb) ? rb->Height - (y + h) : y;
 	/* the kernel drains the FIFO before a transfer: our packets go first */
 	visfx_cmd_flush(vctx, 0);
-	ret = visfx_xfer(vctx->screen->fd, VISFX_XFER_TO_HOST, vrb->bo, vrb->stage,
+	/* Z words unmasked: raw transfers */
+	ret = visfx_xfer(vctx->screen->fd, VISFX_XFER_TO_HOST | (vrb->ds ? VISFX_XFER_RAW : 0),
+			 vrb->bo, vrb->stage,
 			 (uint64_t)cy * vrb->pitch, vrb->pitch, 0, cy, rb->Width, h);
 	if (ret)
 		visfx_xfer_failed(vctx, vrb, "from the card", ret);
 	else if (whole)
 		vrb->host_valid = true;
-}
-
-/*
- * Raw 32 bit words through the host data port (legoVmToFb_FullDepthBlt, the texel writer's
- * 30 word bursts): XFER keeps only 24 bits of a pixel, Z words need all 32
- */
-static bool visfx_upload_words(struct visfx_context *vctx, const struct visfx_bo *bo,
-			       const GLubyte *src, unsigned pitch, unsigned w, unsigned h)
-{
-	const unsigned row_dw = w + DIV_ROUND_UP(w, VISFX_TEX_BURST) + 2;
-	const unsigned setup_dw = 8 * 2 + 3, end_dw = 2;
-	unsigned rows, y0, y, x;
-
-	if (setup_dw + end_dw + row_dw > vctx->max_dw)
-		return false;
-	rows = (vctx->max_dw - setup_dw - end_dw) / row_dw;
-	for (y0 = 0; y0 < h; y0 += rows) {
-		const unsigned n = MIN2(rows, h - y0);
-
-		if (!visfx_cmd_space(vctx, setup_dw + end_dw + n * row_dw))
-			return false;
-		visfx_2d_begin(vctx);
-		visfx_reg(vctx, VISFX_OP_MARK, VISFX_OP_BEGIN);
-		visfx_reg(vctx, VISFX_CMD, bo->fmt << 24);
-		visfx_reg(vctx, VISFX_PMASK, 0xffffffff);
-		visfx_reg(vctx, VISFX_PIX_OFFSET, 0);
-		visfx_out(vctx, VISFX_PKT(2, VISFX_CLIP_MIN));
-		visfx_out(vctx, 0);
-		visfx_out(vctx, VISFX_XY(w, h));
-		visfx_reg(vctx, VISFX_CLIP_REC, 0);
-		visfx_reg(vctx, VISFX_ROP, 0);
-		visfx_reg(vctx, VISFX_REG_9211E8, 0);
-		visfx_reg(vctx, VISFX_DST_BMAP, bo->bmap);
-		for (y = y0; y < y0 + n; y++) {
-			const uint32_t *s = (const uint32_t *)(const void *)(src + (size_t)y * pitch);
-
-			visfx_reg(vctx, VISFX_HOST_START, y << 16);
-			for (x = 0; x < w; x++) {
-				if (!(x % VISFX_TEX_BURST))
-					visfx_out(vctx, VISFX_PKT(MIN2(VISFX_TEX_BURST, w - x),
-								  VISFX_HOST_DATA));
-				visfx_out(vctx, s[x]);
-			}
-		}
-		visfx_reg(vctx, VISFX_OP_MARK, VISFX_OP_END);
-	}
-	return true;
 }
 
 /* CPU writes of a CARD buffer to the card before the card or X uses it */
@@ -196,16 +150,9 @@ void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb)
 	if (!visfx_rb_on_card(vrb) || !vrb->host_dirty || !vrb->stage || vrb->noxfer)
 		return;
 	rb = &vrb->base.Base;
-	if (vrb->ds) {
-		/* inferred: the Z surface takes host data words as a 32 bpp destination */
-		if (!visfx_upload_words(vctx, vrb->bo, vrb->stage->map, vrb->pitch, rb->Width,
-					rb->Height))
-			visfx_xfer_failed(vctx, vrb, "to the card", -EINVAL);
-		vrb->host_dirty = false;
-		return;
-	}
 	visfx_cmd_flush(vctx, 0);
-	ret = visfx_xfer(vctx->screen->fd, VISFX_XFER_TO_CARD, vrb->bo, vrb->stage, 0, vrb->pitch,
+	ret = visfx_xfer(vctx->screen->fd, VISFX_XFER_TO_CARD | (vrb->ds ? VISFX_XFER_RAW : 0),
+			 vrb->bo, vrb->stage, 0, vrb->pitch,
 			 0, 0, rb->Width, rb->Height);
 	if (ret)
 		visfx_xfer_failed(vctx, vrb, "to the card", ret);
