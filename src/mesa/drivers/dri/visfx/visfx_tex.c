@@ -425,7 +425,7 @@ static bool visfx_tex_upload_slice(struct visfx_context *vctx, struct gl_texture
 	const struct visfx_tex_fmt *tf = visfx_tex_fmt(visfx_tex_code(img->InternalFormat));
 	const unsigned w = img->Width, h = img->Height, words = DIV_ROUND_UP(w * tf->cpp, 4);
 	const unsigned row_dw = words + DIV_ROUND_UP(words, VISFX_TEX_BURST) + 2;
-	const unsigned setup_dw = 5 * 2 + 3, end_dw = 2;
+	const unsigned setup_dw = 10 * 2 + 3, end_dw = 2;
 	unsigned rows, y, y0, x, b;
 	GLubyte *map;
 	GLint stride;
@@ -445,13 +445,23 @@ static bool visfx_tex_upload_slice(struct visfx_context *vctx, struct gl_texture
 		}
 		visfx_2d_begin(vctx);
 		visfx_reg(vctx, VISFX_ROP, 0);
+		/* all planes: the previous operation's mask stays otherwise */
+		visfx_reg(vctx, VISFX_PMASK, 0xffffffff);
+		/*
+		 * legoSetupHardwareAccess(0x200000): host data positions are relative to the origin,
+		 * which a 3D draw leaves at the window's bottom row (gl-min-draw.md)
+		 */
+		visfx_reg(vctx, VISFX_PIX_OFFSET, 0);
+		visfx_reg(vctx, VISFX_ORIGIN3D, 0);
+		visfx_reg(vctx, VISFX_CLIP_REC, 0);
+		visfx_reg(vctx, VISFX_OP_MARK, 0);
 		visfx_reg(vctx, VISFX_CMD, tf->cmd);
 		visfx_reg(vctx, VISFX_BYTE_LANE_W, tf->lane);
 		/* the level as 2D destination (inferred) */
 		visfx_reg(vctx, VISFX_DST_BMAP, bo->bmap);
 		visfx_out(vctx, VISFX_PKT(2, VISFX_CLIP_MIN));
 		visfx_out(vctx, 0);
-		visfx_out(vctx, VISFX_CLIP_OPEN_MAX);
+		visfx_out(vctx, VISFX_CLIP_TEXEL_MAX);
 		visfx_reg(vctx, VISFX_HOST_START, (uint32_t)(ybase + y0) << 16 | x0);
 		for (y = y0; y < y0 + n; y++) {
 			const GLubyte *s = map + (GLint)y * stride;

@@ -241,6 +241,8 @@
 
 /* 2D clip extents fully open, legoWindowSetup (gl-3d-state.md, verified) */
 #define VISFX_CLIP_OPEN_MAX		0x7fff7fff
+/* downloadTexels2D's second clip corner */
+#define VISFX_CLIP_TEXEL_MAX		0x7ffe7ffe
 
 /* texturing, legoUpdateTextureState / changeTextureMap (gl-texture.md) */
 #define VISFX_TEX_CTRL			0xce5800	/* ctx+0x1ec, big endian word (gl-min-draw.md section 7) */
