@@ -573,8 +573,11 @@ bool visfx_tex_prepare(struct visfx_context *vctx)
 			lv->dirty = false;
 			visfx_lv_dirty(lv, 0, 0, img->Width, img->Height);
 		}
-		if (lv->dirty && !visfx_tex_upload(vctx, img, lv->bo, lv))
-			return false;
+		if (lv->dirty) {
+			if (!visfx_tex_upload(vctx, img, lv->bo, lv))
+				return false;
+			vctx->tex_commit_needed = true;
+		}
 		lv->dirty = false;
 	}
 	return true;
@@ -642,20 +645,6 @@ uint32_t visfx_tex_frag_word(struct gl_context *ctx)
 	if (w >= 1024)
 		v |= VISFX_TEXF_WIDE;
 	return v;
-}
-
-/* HP sends the whole texture block on every update: the next textured draw resends it */
-void visfx_tex_forget(struct visfx_context *vctx)
-{
-	static const uint32_t regs[] = { VISFX_TEX_PARAM, VISFX_TEX_ENV, VISFX_TEX_ENV_COLOR,
-					 VISFX_TEX_BORDER, VISFX_TEX_LEVELS, VISFX_GA_POLYMODE,
-					 VISFX_GA_TEX_SCALE, VISFX_GA_TEX_SCALE + 4, VISFX_GA_TEX_SCALE + 8 };
-	unsigned i;
-
-	for (i = 0; i < ARRAY_SIZE(regs); i++)
-		visfx_shadow_forget(vctx, regs[i]);
-	for (i = 0; i < 16; i++)
-		visfx_shadow_forget(vctx, VISFX_TEX_LEVEL(i));
 }
 
 /* eye planes (Mesa stores them times the inverse modelview of glTexGen) times the current one */
@@ -758,8 +747,15 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	visfx_state1(vctx, VISFX_TEX_LEVELS, vctx->tex_levels);
 	for (i = 0; i < n; i++)
 		visfx_state1(vctx, VISFX_TEX_LEVEL(k0 - i), vt->lv[first + i].bo->bmap);
-	visfx_reg(vctx, VISFX_TEX_COMMIT0, 0);
-	visfx_reg(vctx, VISFX_TEX_COMMIT1, 1);
+	/* the commit after a change of the texture, its levels or texels, or its enables */
+	if (vctx->tex_commit_needed || vctx->tex_bound != t ||
+	    vctx->tex_bound_bmap != vt->lv[first].bo->bmap) {
+		visfx_reg(vctx, VISFX_TEX_COMMIT0, 0);
+		visfx_reg(vctx, VISFX_TEX_COMMIT1, 1);
+		vctx->tex_commit_needed = false;
+		vctx->tex_bound = t;
+		vctx->tex_bound_bmap = vt->lv[first].bo->bmap;
+	}
 }
 
 /*

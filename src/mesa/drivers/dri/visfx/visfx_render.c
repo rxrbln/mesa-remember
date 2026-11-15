@@ -325,6 +325,7 @@ struct visfx_prim_out {
 	const GLfloat *scale, *translate;
 	struct visfx_renderbuffer *ds;	/* rebound after each submission */
 	bool tex;
+	const GLuint *list;		/* vertex positions of a rearranged primitive, NULL: VB order */
 };
 
 /* n vertices: idx[] when given, else first .. first + n - 1 */
@@ -338,7 +339,10 @@ static void visfx_out_verts(struct visfx_prim_out *o, const GLuint *idx, GLuint 
 		if (o->rt)
 			visfx_out(o->vctx, VISFX_PKT(nv * o->f->wpv, VISFX_RT_INPUT(o->rt_unit)));
 		for (j = i; j < i + nv; j++) {
-			const GLuint v = idx ? idx[j] : first + j;
+			GLuint v = idx ? idx[j] : first + j;
+
+			if (o->list)
+				v = o->list[v];
 
 			visfx_emit_vertex(o->vctx, o->VB, o->f, o->win, o->rt, o->scale, o->translate,
 					  o->VB->Elts ? o->VB->Elts[v] : v);
@@ -482,6 +486,104 @@ static void visfx_emit_prim(struct visfx_prim_out *o, const struct _mesa_prim *p
 		visfx_out_verts(o, seg, 0, 2);
 		visfx_reg(vctx, VISFX_GA_END, VISFX_GA_END_WORD);
 	}
+}
+
+/*
+ * Indexed GL_TRIANGLES built from polygons, (a, b, c) (a, c, d) (a, d, e) ..., as triangle
+ * fans: the same triangles in the same order, winding and provoking vertex, a third of the
+ * vertices of a quad list
+ */
+static void visfx_emit_tris_as_fans(struct visfx_prim_out *o, const struct _mesa_prim *prim)
+{
+	struct visfx_context *vctx = o->vctx;
+	const GLuint *e = o->VB->Elts;
+	const GLuint end = prim->start + prim->count - prim->count % 3;
+	struct _mesa_prim sub = *prim;
+	GLuint t, k, n, nt;
+
+	if (prim->mode != GL_TRIANGLES || !e || prim->count < 6) {
+		visfx_emit_prim(o, prim);
+		return;
+	}
+	if (vctx->fan_size < prim->count + 2) {
+		GLuint *p = realloc(vctx->fan_list, (prim->count + 2) * sizeof(*p));
+
+		if (!p) {
+			visfx_emit_prim(o, prim);
+			return;
+		}
+		vctx->fan_list = p;
+		vctx->fan_size = prim->count + 2;
+	}
+	o->list = vctx->fan_list;
+	for (t = prim->start; t < end; t += 3 * nt) {
+		/* the run of triangles sharing the first index and chaining the last edge */
+		for (nt = 1; t + 3 * (nt + 1) <= end; nt++) {
+			const GLuint q = t + 3 * nt;
+
+			if (e[q] != e[t] || e[q + 1] != e[q - 1])
+				break;
+		}
+		n = 0;
+		if (nt == 1) {
+			/* single triangles gathered until the next fan */
+			GLuint s0 = t;
+
+			while (t < end) {
+				const GLuint q = t + 3;
+
+				if (q + 3 <= end && e[q] == e[t] && e[q + 1] == e[t + 2])
+					break;
+				for (k = 0; k < 3; k++)
+					vctx->fan_list[n++] = t + k;
+				t += 3;
+			}
+			sub.mode = GL_TRIANGLES;
+			sub.start = 0;
+			sub.count = n;
+			if (n)
+				visfx_emit_prim(o, &sub);
+			nt = 0;
+			if (t == s0)
+				nt = 1;
+			else
+				continue;
+		}
+		vctx->fan_list[n++] = t;
+		vctx->fan_list[n++] = t + 1;
+		for (k = 0; k < nt; k++)
+			vctx->fan_list[n++] = t + 3 * k + 2;
+		sub.mode = GL_TRIANGLE_FAN;
+		sub.start = 0;
+		sub.count = n;
+		visfx_emit_prim(o, &sub);
+	}
+	o->list = NULL;
+	/* an incomplete last triangle draws nothing */
+}
+
+/*
+ * 2D (ours and X's) runs with X's 0xa00858 = 0 (HP's context switch restores it), the 2D
+ * aliases of X's setupHardware and the texture enables off (HP's pixel paths): fills and
+ * texel uploads take them otherwise.  Lazily before 2D work and at the batch end, not per draw.
+ */
+void visfx_3d_end(struct visfx_context *vctx)
+{
+	if (!vctx->need_2d_reset || !visfx_cmd_room(vctx, VISFX_3D_END_DW))
+		return;
+	visfx_state1(vctx, VISFX_FRAG_SRC, 0);
+	visfx_state1(vctx, VISFX_2D_TEX_CTRL, 0);
+	visfx_state1(vctx, VISFX_2D_RAST_ENABLE, 1);
+	if (vctx->reset_tex) {
+		const uint32_t rctl = vctx->hw.rast_ctrl & ~VISFX_RCTL_TEX;
+
+		visfx_state1(vctx, VISFX_TEX_CTRL, VISFX_TEXC_FOG(vctx->hw.fog_code));
+		visfx_state1(vctx, VISFX_GL_RAST_ENABLE, vctx->hw.rast_enable & ~VISFX_RENA_TEX);
+		visfx_state1(vctx, VISFX_RAST_CTRL, rctl);
+		visfx_reg(vctx, VISFX_RAST_CTRL_LATCH, 2);
+		vctx->tex_commit_needed = true;
+	}
+	vctx->need_2d_reset = vctx->reset_tex = false;
 }
 
 /* column major m = a * b */
@@ -739,26 +841,10 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 
 		for (p = 0; p < VB->PrimitiveCount; p++)
 			if (VB->Primitive[p].count)
-				visfx_emit_prim(&o, &VB->Primitive[p]);
+				visfx_emit_tris_as_fans(&o, &VB->Primitive[p]);
 	}
-	/*
-	 * 2D (ours and X's) runs with X's 0xa00858 = 0 (HP's context switch restores it) and the
-	 * texture enable 0xce5800 bit 0 off (HP's pixel paths clear it): fills take it too
-	 */
-	if (visfx_cmd_space(vctx, 14)) {
-		visfx_state1(vctx, VISFX_FRAG_SRC, 0);
-		visfx_state1(vctx, VISFX_2D_TEX_CTRL, 0);
-		visfx_state1(vctx, VISFX_2D_RAST_ENABLE, 1);
-		if (tex) {
-			const uint32_t rctl = vctx->hw.rast_ctrl & ~VISFX_RCTL_TEX;
-
-			visfx_state1(vctx, VISFX_TEX_CTRL, VISFX_TEXC_FOG(vctx->hw.fog_code));
-			visfx_state1(vctx, VISFX_GL_RAST_ENABLE, vctx->hw.rast_enable & ~VISFX_RENA_TEX);
-			visfx_state1(vctx, VISFX_RAST_CTRL, rctl);
-			visfx_reg(vctx, VISFX_RAST_CTRL_LATCH, 2);
-			visfx_tex_forget(vctx);
-		}
-	}
+	vctx->need_2d_reset = true;
+	vctx->reset_tex |= tex;
 	for (k = 0; k < nt; k++) {
 		const gl_buffer_index b = fb->_ColorDrawBufferIndexes[k];
 

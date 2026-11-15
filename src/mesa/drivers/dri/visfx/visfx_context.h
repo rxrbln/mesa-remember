@@ -204,6 +204,14 @@ struct visfx_context {
 	GLfloat eye_nrm[9], eye_scale;
 	/* immediate mode: the card keeps the last attribute values, packets only on change */
 	uint32_t att_hdr[3], att_w[3][4];
+	/* 3D state X's 2D must not see, restored lazily before 2D work and at the batch end */
+	bool need_2d_reset, reset_tex;
+	/* texture commit (0xce5860 / 0xe00850) only after a change of the sampled texture */
+	bool tex_commit_needed;
+	const void *tex_bound;
+	uint32_t tex_bound_bmap;
+	GLuint *fan_list;		/* vertex positions of triangles sent as fans */
+	GLuint fan_size;
 	bool z_bound;			/* 0x92113c holds a private Z: fbm 2 back at the batch end */
 	bool depth_bits_valid;		/* hw.depth bits 9/8 computed once */
 	uint32_t tex_param, tex_env;	/* shadows of 0xce5810 / 0xd20420 */
@@ -258,6 +266,10 @@ static inline void visfx_state1(struct visfx_context *vctx, uint32_t reg, uint32
 }
 
 /* 2D sequences write registers the 3D state shares: re-sent by the next draw */
+#define VISFX_3D_END_DW		16
+void visfx_3d_end(struct visfx_context *vctx);
+bool visfx_cmd_room(struct visfx_context *vctx, unsigned ndw);
+
 static inline void visfx_2d_begin(struct visfx_context *vctx)
 {
 	/*
@@ -270,6 +282,7 @@ static inline void visfx_2d_begin(struct visfx_context *vctx)
 					 VISFX_GL_BLEND, VISFX_GL_DEPTH, VISFX_GL_STENCIL };
 	unsigned i;
 
+	visfx_3d_end(vctx);
 	for (i = 0; i < sizeof(regs) / sizeof(regs[0]); i++)
 		visfx_shadow_forget(vctx, regs[i]);
 }
@@ -362,7 +375,6 @@ bool visfx_tex_prepare(struct visfx_context *vctx);
 uint32_t visfx_tex_poly_bits(struct gl_context *ctx);
 unsigned visfx_tex_emit_dw(struct gl_context *ctx);
 uint32_t visfx_tex_frag_word(struct gl_context *ctx);
-void visfx_tex_forget(struct visfx_context *vctx);
 void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm);
 
 #endif

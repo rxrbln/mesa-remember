@@ -18,8 +18,8 @@
 
 #define VISFX_CMD_INITIAL	1024
 #define VISFX_CMD_DEFAULT_MAX	(64 * 1024)
-/* room kept for the batch end: 0x9211e8, 0x92113c = fbm 2 */
-#define VISFX_CMD_TAIL_DW	4
+/* room kept beyond max_dw: the 2D restore of visfx_3d_end, 0x9211e8, 0x92113c = fbm 2 */
+#define VISFX_CMD_TAIL_DW	(VISFX_3D_END_DW + 4)
 
 struct visfx_shadow_ent {
 	uint32_t hdr;		/* count, flags, register; 0: forgotten */
@@ -76,6 +76,9 @@ void visfx_cmd_fini(struct visfx_context *vctx)
 	free(vctx->sh);
 	free(vctx->sh_w);
 	free(vctx->rst);
+	free(vctx->fan_list);
+	vctx->fan_list = NULL;
+	vctx->fan_size = 0;
 	vctx->cmd = vctx->sh_w = vctx->rst = NULL;
 	vctx->sh = NULL;
 	vctx->cmd_size = vctx->cmd_count = vctx->nsh = vctx->sh_size = 0;
@@ -167,6 +170,14 @@ static bool visfx_shadow_compact(struct visfx_context *vctx, unsigned extra_word
 	return true;
 }
 
+/* words in the tail room beyond the reserved command space */
+bool visfx_cmd_room(struct visfx_context *vctx, unsigned ndw)
+{
+	return vctx->cmd_count + ndw <= vctx->cmd_size ||
+	       visfx_grow(&vctx->cmd, &vctx->cmd_size, vctx->max_dw + VISFX_CMD_TAIL_DW,
+			  vctx->max_dw + VISFX_CMD_TAIL_DW);
+}
+
 /* the state packet differs from the card's (shadowed) registers */
 bool visfx_state_changed(struct visfx_context *vctx, uint32_t hdr, const uint32_t *w)
 {
@@ -254,11 +265,9 @@ void visfx_cmd_flush(struct visfx_context *vctx, uint32_t flags)
 
 	if (!vctx->cmd_count)
 		return;
-	/* X's clip gated 2D reads 0x92113c: fbm 2 back after a private Z */
-	if (vctx->z_bound &&
-	    (vctx->cmd_count + VISFX_CMD_TAIL_DW <= vctx->cmd_size ||
-	     visfx_grow(&vctx->cmd, &vctx->cmd_size, vctx->cmd_count + VISFX_CMD_TAIL_DW,
-			vctx->max_dw + VISFX_CMD_TAIL_DW))) {
+	/* X's 2D: the 3D state off, fbm 2 back in 0x92113c after a private Z */
+	visfx_3d_end(vctx);
+	if (vctx->z_bound && visfx_cmd_room(vctx, 4)) {
 		visfx_reg(vctx, VISFX_REG_9211E8, 0);
 		visfx_reg(vctx, VISFX_ZBIND, (uint32_t)vs->clip_bmap);
 		vctx->z_bound = false;
