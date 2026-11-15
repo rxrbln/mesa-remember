@@ -144,7 +144,6 @@ struct visfx_hw_state {
 	uint32_t blend, depth, stencil, alpha, cmask;
 	uint32_t polymode, rast, rast_ctrl, lstipple, light_fog, rast_enable;
 	uint32_t line_width, point_size, pofs_factor, pofs_units;
-	uint32_t cull_face;
 	uint32_t scissor[2];
 	bool fog;
 	uint32_t fog_code, fog_color, fog_params[5];
@@ -228,6 +227,8 @@ void visfx_cmd_flush(struct visfx_context *vctx, uint32_t flags);
 void visfx_state(struct visfx_context *vctx, uint32_t hdr, const uint32_t *w, bool always);
 bool visfx_state_changed(struct visfx_context *vctx, uint32_t hdr, const uint32_t *w);
 void visfx_shadow_forget(struct visfx_context *vctx, uint32_t reg);
+void visfx_hw_init_emit(struct visfx_context *vctx);
+void visfx_prim_state(struct visfx_context *vctx, GLenum mode);
 
 /* one shadowed state register */
 static inline void visfx_state1(struct visfx_context *vctx, uint32_t reg, uint32_t v)

@@ -182,8 +182,11 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 	uint32_t v;
 
 	v = zbuf && ctx->Depth.Test ? VISFX_BLEND_DEPTH_TEST : 0;
+	/* the logic op field is applied without the enable: GL_COPY by default (card test) */
 	if (ctx->Color.ColorLogicOpEnabled)
 		v |= VISFX_BLEND_ENABLE | VISFX_BLEND_MODE_LOGIC | (ctx->Color.LogicOp & 0xf);
+	else if (!(ctx->Color.BlendEnabled & 1))
+		v |= GL_COPY & 0xf;
 	else if (ctx->Color.BlendEnabled & 1)
 		v |= VISFX_BLEND_ENABLE | VISFX_BLEND_MODE_BLEND |
 		     VISFX_BLEND_SRC(visfx_blend_factor(ctx->Color.Blend[0].SrcRGB, da)) |
@@ -235,7 +238,7 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 	hw->polymode = VISFX_POLY_FRONT(visfx_poly_mode(ctx->Polygon.FrontMode)) |
 		       VISFX_POLY_BACK(visfx_poly_mode(ctx->Polygon.BackMode)) |
 		       ((ctx->Polygon.FrontFace == GL_CW) != visfx_has(vctx, VISFX_F_FACEFLIP) ?
-			VISFX_POLY_CW : 0) | visfx_tex_poly_bits(ctx);
+			VISFX_POLY_CW : 0) | visfx_tex_poly_bits(ctx) | VISFX_POLY_BASE;
 	if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode != GL_BACK)
 		hw->polymode |= VISFX_POLY_CULL_FRONT;
 	if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode != GL_FRONT)
@@ -243,8 +246,9 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 	hw->rast = (ctx->Light.ShadeModel == GL_FLAT ? VISFX_RAST_FLAT : 0) |
 		   (ctx->Polygon.OffsetPoint ? VISFX_RAST_OFS_POINT : 0) |
 		   (ctx->Polygon.OffsetLine ? VISFX_RAST_OFS_LINE : 0) |
-		   (ctx->Polygon.OffsetFill ? VISFX_RAST_OFS_FILL : 0) | visfx_tex_rast_bits(ctx);
-	hw->rast_ctrl = (ctx->Polygon.OffsetPoint || ctx->Polygon.OffsetLine || ctx->Polygon.OffsetFill ?
+		   (ctx->Polygon.OffsetFill ? VISFX_RAST_OFS_FILL : 0) | visfx_tex_rast_bits(ctx) |
+		   VISFX_RAST_BASE;
+	hw->rast_ctrl = VISFX_RCTL_BASE | (ctx->Polygon.OffsetPoint || ctx->Polygon.OffsetLine || ctx->Polygon.OffsetFill ?
 			 VISFX_RCTL_POFS : 0) |
 			(ctx->Line.SmoothFlag ? VISFX_RCTL_LINE_SMOOTH : 0) |
 			(ctx->Point.SmoothFlag ? VISFX_RCTL_POINT_SMOOTH : 0);
@@ -257,12 +261,11 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 	hw->point_size = visfx_fui(CLAMP(ctx->Point.Size, VISFX_SIZE_MIN, VISFX_SIZE_MAX));
 	hw->pofs_factor = visfx_fui(ctx->Polygon.OffsetFactor);
 	hw->pofs_units = visfx_fui(ctx->Polygon.OffsetUnits);
-	hw->cull_face = ctx->Polygon.CullFaceMode;
 	/* the draw bounds (scissor included) in card rows, top first */
 	hw->scissor[0] = VISFX_XY(fb->_Xmin, (int)fb->Height - fb->_Ymax);
 	hw->scissor[1] = VISFX_XY(fb->_Xmax, (int)fb->Height - fb->_Ymin);
 	hw->fog = fog;
-	hw->light_fog = 0;
+	hw->light_fog = VISFX_LF_BASE;
 	if (fog) {
 		visfx_fog_words(ctx, hw);
 		hw->light_fog |= ctx->Fog.Mode == GL_LINEAR ? VISFX_FOG_LINEAR :
@@ -274,7 +277,7 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 
 unsigned visfx_state_emit_dw(void)
 {
-	return 17 * 2 + 3 + 4 + 6 + 4 * 9;
+	return 17 * 2 + 2 + 3 + 4 + 6 + 4 * 9;
 }
 
 /* the colour mask 0xe0084c goes with the transform setup (visfx_render.c) */
@@ -283,7 +286,6 @@ void visfx_state_emit(struct visfx_context *vctx)
 	const struct visfx_hw_state *hw = &vctx->hw;
 
 	const uint32_t ps[2] = { hw->point_size, hw->point_size };
-	static const uint32_t interlock[3];
 
 	visfx_state1(vctx, VISFX_GL_BLEND, hw->blend);
 	visfx_state1(vctx, VISFX_GL_DEPTH, hw->depth);
@@ -291,7 +293,10 @@ void visfx_state_emit(struct visfx_context *vctx)
 	visfx_state1(vctx, VISFX_GL_ALPHA, hw->alpha);
 	visfx_state1(vctx, VISFX_GA_POLYMODE, hw->polymode);
 	visfx_state1(vctx, VISFX_GA_RAST, hw->rast);
-	visfx_state1(vctx, VISFX_RAST_CTRL, hw->rast_ctrl);
+	if (visfx_state_changed(vctx, VISFX_PKT(1, VISFX_RAST_CTRL), &hw->rast_ctrl)) {
+		visfx_state1(vctx, VISFX_RAST_CTRL, hw->rast_ctrl);
+		visfx_reg(vctx, VISFX_RAST_CTRL_LATCH, 2);
+	}
 	visfx_state1(vctx, VISFX_GA_POFS_FACTOR, hw->pofs_factor);
 	visfx_state1(vctx, VISFX_GA_POFS_UNITS, hw->pofs_units);
 	visfx_state(vctx, VISFX_PKT(2, VISFX_GA_POINT_SIZE), ps, false);
@@ -313,11 +318,85 @@ void visfx_state_emit(struct visfx_context *vctx)
 		visfx_state1(vctx, VISFX_GL_FOG_COLOR, hw->fog_color);
 		visfx_state(vctx, VISFX_PKT(5, VISFX_GA_FOG_PARAMS), hw->fog_params, false);
 	}
-	/* the interlock precedes every cull face write (legoUpdateRastState) */
-	if (visfx_state_changed(vctx, VISFX_PKT(1, VISFX_RAST_CULL), &hw->cull_face)) {
-		visfx_state(vctx, VISFX_PKT_REPEAT(3, VISFX_RAST_CULL_PRE), interlock, true);
-		visfx_state1(vctx, VISFX_RAST_CULL, hw->cull_face);
+}
+
+/* legoHandleInterlocks before each 0xcb0020: the primitive dependent words */
+void visfx_prim_state(struct visfx_context *vctx, GLenum mode)
+{
+	static const uint32_t interlock[3];
+	const uint32_t rctl = vctx->hw.rast_ctrl | (mode == GL_LINES ? VISFX_RCTL_LINES : 0);
+	const uint32_t cull = mode != GL_POLYGON ? VISFX_RCULL_NOT_POLYGON : 0;
+
+	if (visfx_state_changed(vctx, VISFX_PKT(1, VISFX_RAST_CTRL), &rctl)) {
+		visfx_state1(vctx, VISFX_RAST_CTRL, rctl);
+		visfx_reg(vctx, VISFX_RAST_CTRL_LATCH, 2);
 	}
+	if (visfx_state_changed(vctx, VISFX_PKT(1, VISFX_RAST_CULL), &cull)) {
+		visfx_state(vctx, VISFX_PKT_REPEAT(3, VISFX_RAST_CULL_PRE), interlock, true);
+		visfx_state1(vctx, VISFX_RAST_CULL, cull);
+	}
+}
+
+/*
+ * HP's one-time GL init in send order (docs/gl-min-draw.md section 1). Constant words go
+ * through the shadow for context restores; words other paths own go as plain registers.
+ * Not replayed: FIFO restart (kernel), 0xcb0038 read modify write (the ROM's 3N - 1 stays),
+ * MMIO 0x643c00 (0 from reset).
+ */
+void visfx_hw_init_emit(struct visfx_context *vctx)
+{
+	static const uint32_t zero3[3], rast_params[3] = { 0x08080608, 0x04040806, 0x00000406 };
+	const uint32_t zword = vctx->ctx.Visual.depthBits ? 0xffffff00 : 0x100;
+	const uint32_t tex[4] = { 0, 0, 0, visfx_fui(1.0f) };
+	unsigned i;
+
+	if (!visfx_cmd_space(vctx, 46 * 2 + 4 + 5))
+		return;
+	/* legoInitMiscHardware */
+	visfx_reg(vctx, VISFX_BYTE_LANE_W, VISFX_LANE_DEFAULT);
+	visfx_state1(vctx, VISFX_INIT_AA0408, VISFX_LANE_DEFAULT);
+	visfx_state1(vctx, VISFX_INIT_CC1000, VISFX_INIT_CC1000_VAL);
+	visfx_state1(vctx, VISFX_INIT_D0013C, 0);
+	visfx_reg(vctx, VISFX_OP_MARK, VISFX_OP_END);
+	visfx_reg(vctx, VISFX_CLIP_REC, 0);
+	visfx_state1(vctx, VISFX_INIT_D01208, 0);
+	visfx_state1(vctx, VISFX_INIT_ZMAX, zword);
+	visfx_state1(vctx, VISFX_INIT_E00408, VISFX_INIT_E00408_VAL);
+	visfx_reg(vctx, VISFX_ENGINE_CTRL, 0);
+	visfx_reg(vctx, VISFX_FC_MODE, 0);
+	for (i = 1; i <= 4; i++)
+		visfx_reg(vctx, VISFX_ZBUF(i), 0);
+	visfx_reg(vctx, VISFX_ZCLEAR, zword);
+	visfx_state1(vctx, VISFX_INIT_8E5290, 0x20);
+	visfx_state1(vctx, VISFX_INIT_8E52E0, 0);
+	visfx_state1(vctx, VISFX_INIT_8E5070, 0);
+
+	/* legoInitGaState from the interlock on */
+	visfx_out(vctx, VISFX_PKT_REPEAT(3, VISFX_RAST_CULL_PRE));
+	for (i = 0; i < 3; i++)
+		visfx_out(vctx, zero3[i]);
+	visfx_reg(vctx, VISFX_RAST_CULL, VISFX_RCULL_NOT_POLYGON);
+	for (i = 0; i < 3; i++)
+		visfx_state1(vctx, VISFX_RAST_PARAMS + 4 * i, rast_params[i]);
+	visfx_reg(vctx, VISFX_GA_POLYMODE, VISFX_POLY_BASE);
+	visfx_reg(vctx, VISFX_GA_LIGHT_FOG, VISFX_LF_BASE);
+	visfx_reg(vctx, VISFX_RAST_CULL_PRE, 0);
+	visfx_reg(vctx, VISFX_GA_RAST, VISFX_RAST_BASE);
+	visfx_state1(vctx, VISFX_INIT_CB4000, 0);
+	visfx_reg(vctx, VISFX_GA_DEPTH_RANGE, 0);
+	visfx_reg(vctx, VISFX_GA_DEPTH_RANGE + 4, visfx_fui(VISFX_ZMAX));
+	visfx_state1(vctx, VISFX_GA_SNAP_NEG, 0xcbc00000);
+	visfx_state1(vctx, VISFX_GA_SNAP_POS, 0x4bc00000);
+	visfx_state1(vctx, VISFX_GA_SUBPIX, visfx_fui(16.0f));
+	visfx_state1(vctx, VISFX_GA_SUBPIX_INV, visfx_fui(0.125f));
+	visfx_state1(vctx, VISFX_INIT_C80774, 0x00330401);
+	visfx_state1(vctx, VISFX_INIT_C80778, 1);
+	visfx_state1(vctx, VISFX_INIT_C80E7C, 0x34000000);
+	for (i = 0; i < 8; i++)
+		visfx_state1(vctx, VISFX_INIT_ONES + 4 * i, visfx_fui(1.0f));
+	visfx_out(vctx, VISFX_PKT(4, VISFX_GA_TEX4));
+	for (i = 0; i < 4; i++)
+		visfx_out(vctx, tex[i]);
 }
 
 void visfx_update_fallbacks(struct gl_context *ctx)

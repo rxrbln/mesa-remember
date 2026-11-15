@@ -119,10 +119,12 @@
 #define  VISFX_POLY_CULL_BACK		(1u << 26)	/* gl-raster2.md, no separate enable */
 #define  VISFX_POLY_CULL_FRONT		(1u << 25)
 #define  VISFX_POLY_LIGHTING		(1u << 5)	/* GL_LIGHTING (gl-light2.md) */
+#define  VISFX_POLY_BASE		(1u << 11)	/* set in every HP state (legoInitGaState) */
 /* fog mode bits 30..28, light model bits 7 / 3 / 25, bit 0 lighting active (inferred) */
 #define VISFX_GA_LIGHT_FOG		0xcb0010
 #define  VISFX_LF_SPOT(m)		((uint32_t)(m) << 16)	/* bit i: GL_LIGHTi spot light */
 #define  VISFX_LF_POSITIONAL(m)		((uint32_t)(m) << 8)	/* bit i: GL_LIGHTi positional */
+#define  VISFX_LF_BASE			(1u << 4)	/* set in every HP state */
 #define VISFX_GA_RAST			0xcb0018
 /* enabled clip planes: depw count,26,3 into byte ctx+0x1bc (0xb7598), bits 31..29 of the word */
 #define  VISFX_RAST_CLIP_COUNT(n)	((uint32_t)(n) << 29)
@@ -135,6 +137,7 @@
 #define  VISFX_RAST_ATTEN(m)		((uint32_t)(m) << 8)	/* bit i: GL_LIGHTi attenuated */
 #define  VISFX_RAST_LIGHTS(m)		((uint32_t)(m))		/* bit i: GL_LIGHTi enabled */
 #define  VISFX_RAST_FLAT		(1u << 20)
+#define  VISFX_RAST_BASE		(1u << 19)	/* set in every HP state */
 #define  VISFX_RAST_OFS_LINE		(1u << 17)
 #define  VISFX_RAST_OFS_FILL		(1u << 16)
 /* point offset as bit 18 of the 18..16 group 0xe0040c tests (inferred) */
@@ -163,9 +166,36 @@
 #define  VISFX_RCTL_POFS		(1u << 27)
 #define  VISFX_RCTL_POINT_SMOOTH	(1u << 16)
 #define  VISFX_RCTL_LINE_SMOOTH		(1u << 8)
-/* three repeated zero words to 0xee2338, then the glCullFace enum whatever the enable (role inferred) */
+#define  VISFX_RCTL_LINES		(1u << 13)	/* GL_LINES (legoHandleInterlocks) */
+#define  VISFX_RCTL_BASE		0x00300006	/* legoInitMiscHardware shadow */
+#define VISFX_RAST_CTRL_LATCH		0xe00120	/* 2 after every 0xe0040c write */
+/* three repeated zero words to 0xee2338, then 0xee231c: bit 2 = mode != GL_POLYGON (gl-min-draw.md) */
 #define VISFX_RAST_CULL_PRE		0xee2338
 #define VISFX_RAST_CULL			0xee231c
+#define  VISFX_RCULL_NOT_POLYGON	(1u << 2)
+
+/* one-time init words of legoInitMiscHardware / legoInitGaState (gl-min-draw.md, roles open) */
+#define VISFX_INIT_AA0408		0xaa0408
+#define VISFX_INIT_CC1000		0xcc1000
+#define  VISFX_INIT_CC1000_VAL		0x00000e74
+#define VISFX_INIT_D0013C		0xd0013c
+#define VISFX_INIT_D01208		0xd01208
+#define VISFX_INIT_ZMAX			0xd0120c	/* zmax << 8 */
+#define VISFX_INIT_E00408		0xe00408
+#define  VISFX_INIT_E00408_VAL		0x02100000
+#define VISFX_INIT_8E5290		0x8e5290
+#define VISFX_INIT_8E52E0		0x8e52e0
+#define VISFX_INIT_8E5070		0x8e5070
+#define VISFX_RAST_PARAMS		0xee23c0	/* 3 words, env defaults 8,8,6,8 / 4,4,8,6 / 0,0,4,6 */
+#define VISFX_INIT_CB4000		0xcb4000
+#define VISFX_GA_SNAP_NEG		0xc80e30	/* -1.5 * 2^24 (snap bias, inferred) */
+#define VISFX_GA_SNAP_POS		0xc80e2c	/* +1.5 * 2^24 */
+#define VISFX_GA_SUBPIX		0xc80e34	/* 16.0 (sub-pixel scale, inferred) */
+#define VISFX_GA_SUBPIX_INV		0xc80f0c	/* 0.125 */
+#define VISFX_INIT_C80774		0xc80774
+#define VISFX_INIT_C80778		0xc80778
+#define VISFX_INIT_C80E7C		0xc80e7c
+#define VISFX_INIT_ONES			0xc901e0	/* 8 registers of 1.0 */
 
 /* transform, legoValidateXformLights (gl-xform.md, gl-left.md) */
 #define VISFX_GA_MATRIX_A		0xc80340	/* 16 floats, object to window V * P * MV */

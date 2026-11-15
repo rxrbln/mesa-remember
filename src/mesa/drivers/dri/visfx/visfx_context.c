@@ -409,6 +409,8 @@ GLboolean visfx_create_context(gl_api api, const struct gl_config *visual, __DRI
 		fprintf(stderr, "visfx: hardware paths disabled, software rendering\n");
 	else
 		vctx->features = vs->features;
+	if (vctx->features)
+		visfx_hw_init_emit(vctx);
 	visfx_update_fallbacks(ctx);
 	/* query2 needs ARB_occlusion_query: sample counts from swrast plus the card's passed bit */
 	if (visfx_has(vctx, VISFX_F_OCCLUSION)) {

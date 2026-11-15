@@ -79,8 +79,8 @@ static bool visfx_vb_materials(struct gl_context *ctx)
 static uint64_t visfx_prim_dw(const struct visfx_rt_format *f, bool rt, unsigned count)
 {
 	if (rt)
-		return 4 + DIV_ROUND_UP(count, f->vpp) + (uint64_t)count * f->wpv;
-	return 4 + (uint64_t)count * (f->wpv + !!f->tex + !!f->color + !!f->normal + 1);
+		return 4 + 10 + DIV_ROUND_UP(count, f->vpp) + (uint64_t)count * f->wpv;
+	return 4 + 10 + (uint64_t)count * (f->wpv + !!f->tex + !!f->color + !!f->normal + 1);
 }
 
 static const GLfloat *visfx_attr(const GLvector4f *v, GLuint i)
@@ -238,6 +238,7 @@ static void visfx_emit_prim(struct visfx_context *vctx, const struct vertex_buff
 {
 	GLuint i, j;
 
+	visfx_prim_state(vctx, prim->mode);
 	visfx_reg(vctx, VISFX_GA_PRIM, prim->mode);
 	for (i = prim->start; i < prim->start + prim->count; i += rt ? f->vpp : 1) {
 		const GLuint nv = rt ? MIN2(f->vpp, prim->start + prim->count - i) : 1;
