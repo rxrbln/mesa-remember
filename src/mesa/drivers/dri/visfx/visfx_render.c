@@ -3,11 +3,15 @@
  * HP VISUALIZE-FX5/FX10 primitives on the card
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
- * Experimental tnl stages: unlit object space with the 0xc80340 matrix (VISFX_HWTNL=1), Mesa's
- * window space (VISFX_HWDRAW=1); fixed vertex formats as attribute packets or retargeter slots.
+ * tnl stages: object space with the 0xc80340 matrix (tnl), Mesa's window space (draw); fixed
+ * vertex formats as attribute packets or retargeter slots; the depth DrawPixels stream.
  */
+#include <stdlib.h>
+
 #include "main/framebuffer.h"
+#include "main/image.h"
 #include "main/macros.h"
+#include "main/pack.h"
 #include "main/stencil.h"
 #include "main/viewport.h"
 #include "math/m_matrix.h"
@@ -192,6 +196,8 @@ static const struct visfx_rt_format *visfx_rt_by_idx(int idx)
 {
 	unsigned i;
 
+	if (idx == visfx_rt_pixel_format.idx)
+		return &visfx_rt_pixel_format;
 	for (i = 0; i < ARRAY_SIZE(visfx_rt_formats); i++)
 		if (visfx_rt_formats[i].idx == idx)
 			return &visfx_rt_formats[i];
@@ -435,6 +441,174 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	if (target->winsys && fb->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)
 		vctx->front_dirty = true;
 	return true;
+}
+
+/* GL_DEPTH_COMPONENT pixels: frame of a chunk (state, binding, program, colour) and words per pixel */
+#define VISFX_DEPTHPIX_TAIL_DW	4
+#define VISFX_DEPTHPIX_DW	5
+
+static unsigned visfx_depthpix_setup_dw(void)
+{
+	return visfx_state_emit_dw() + VISFX_XFORM_DW + VISFX_RT_DEFAULTS_DW + 1 +
+	       visfx_rt_pixel_format.nprog + 5 + 2;
+}
+
+/* output rows [r0, r1) of source row j as swrast's compute_zoomed_bounds, clipped; 0: none */
+static unsigned visfx_zoom_rows(const struct gl_context *ctx, GLint y, GLint j, GLint *r0, GLint *r1)
+{
+	const struct gl_framebuffer *fb = ctx->DrawBuffer;
+	GLint a = y + (GLint)(j * ctx->Pixel.ZoomY), b = y + (GLint)((j + 1) * ctx->Pixel.ZoomY);
+
+	if (b < a) {
+		const GLint t = a;
+
+		a = b;
+		b = t;
+	}
+	*r0 = CLAMP(a, fb->_Ymin, fb->_Ymax);
+	*r1 = CLAMP(b, fb->_Ymin, fb->_Ymax);
+	return *r1 - *r0;
+}
+
+static void visfx_depthpix_setup(struct visfx_context *vctx, struct visfx_renderbuffer *target,
+				 struct visfx_renderbuffer *ds, unsigned *unit)
+{
+	static const uint32_t clip_open[2] = { 0, VISFX_CLIP_OPEN_MAX };
+	struct gl_context *ctx = &vctx->ctx;
+	unsigned k;
+
+	visfx_state_compute(ctx, &vctx->hw, false);
+	visfx_state_emit(vctx);
+	visfx_emit_binding(vctx, target, ds);
+	visfx_state(vctx, VISFX_PKT(2, VISFX_CLIP_MIN), clip_open, false);
+	visfx_state1(vctx, VISFX_GL_CMASK, vctx->hw.cmask);
+	visfx_rt_defaults(vctx);
+	*unit = visfx_rt_unit(vctx, &visfx_rt_pixel_format);
+	/* the current raster colour (inferred source) for the RGBA fragments */
+	visfx_out(vctx, VISFX_PKT(4, VISFX_PIX_FRAG_COLOR));
+	for (k = 0; k < 4; k++)
+		visfx_out(vctx, visfx_fui(ctx->Current.RasterColor[k]));
+	visfx_reg(vctx, VISFX_PIX_RAST_CTRL, 0);
+}
+
+static void visfx_depthpix_tail(struct visfx_context *vctx, struct visfx_renderbuffer *target)
+{
+	const uint32_t d = target->bo->bmap;
+
+	visfx_reg(vctx, VISFX_PIX_RAST_CTRL, vctx->hw.rast_ctrl);
+	visfx_reg(vctx, VISFX_DST_BMAP, (d >> 2) & 7 ? d : d & ~3u);
+}
+
+/*
+ * glDrawPixels(GL_DEPTH_COMPONENT) as legoDrawPixelsPipe / dsmPixelDrawZoomDepthColor: through
+ * the index 0 program one 4 word packet per window pixel, row << 16, column << 16, the depth
+ * word Z24 << 8 of dsmPixelDrawTransferDepth shifted right by 2, and 6; zoom as swrast
+ */
+bool visfx_draw_depth_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei width,
+			     GLsizei height, GLenum type, const struct gl_pixelstore_attrib *unpack,
+			     const GLvoid *pixels)
+{
+	struct visfx_context *vctx = visfx_context(ctx);
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	/* primitive only state; the scissor is in the host clip to the draw bounds */
+	const unsigned prim_only = VISFX_FB_TWOSIDE | VISFX_FB_CULL | VISFX_FB_UNFILLED |
+				   VISFX_FB_STIPPLE | VISFX_FB_SPECULAR | VISFX_FB_POFS_POINT |
+				   VISFX_FB_SCISSOR;
+	const GLfloat zx = ctx->Pixel.ZoomX;
+	struct visfx_renderbuffer *target, *ds;
+	unsigned row_dw, per, left = 0, unit = 0;
+	uint64_t total = 0;
+	GLint c0, c1, c, j, r, r0, r1;
+	uint32_t *zrow, hdr = 0;
+	GLint *col;
+	bool open = false;
+
+	if (!visfx_has(vctx, VISFX_F_DRAWDEPTH) || (vctx->fallback & ~prim_only) ||
+	    ctx->Texture._MaxEnabledTexImageUnit >= 0 || ctx->Fog.Enabled || unpack->BufferObj ||
+	    !visfx_has(vctx, VISFX_F_DEPTH) || !visfx_rb_on_card(visfx_fb_ds(fb)))
+		return false;
+	c0 = x;
+	c1 = x + (GLint)(width * zx);
+	if (c1 < c0) {
+		c = c0;
+		c0 = c1;
+		c1 = c;
+	}
+	c0 = CLAMP(c0, fb->_Xmin, fb->_Xmax);
+	c1 = CLAMP(c1, fb->_Xmin, fb->_Xmax);
+	if (c0 == c1 || width <= 0 || height <= 0)
+		return true;
+	row_dw = VISFX_DEPTHPIX_DW * (unsigned)(c1 - c0);
+	if (visfx_depthpix_setup_dw() + row_dw + VISFX_DEPTHPIX_TAIL_DW > vctx->max_dw)
+		return false;
+	per = (vctx->max_dw - visfx_depthpix_setup_dw() - VISFX_DEPTHPIX_TAIL_DW) / row_dw;
+	for (j = 0; j < height; j++)
+		total += visfx_zoom_rows(ctx, y, j, &r0, &r1);
+	if (!total)
+		return true;
+	zrow = malloc(sizeof(*zrow) * width);
+	col = malloc(sizeof(*col) * (c1 - c0));
+	if (!zrow || !col) {
+		free(zrow);
+		free(col);
+		return false;
+	}
+	/* source column of each window column, unzoom_x of s_zoom.c */
+	for (c = c0; c < c1; c++)
+		col[c - c0] = CLAMP(x + (GLint)((c + (zx < 0.0f) - x) / zx), x, x + width - 1) - x;
+
+	target = visfx_renderbuffer(fb->_ColorDrawBuffers[0]);
+	ds = visfx_fb_ds(fb);
+	visfx_rb_make_real(vctx, target);
+	visfx_rb_make_real(vctx, ds);
+	visfx_rb_push(vctx, target);
+	visfx_rb_push(vctx, ds);
+	for (j = 0; j < height; j++) {
+		if (!visfx_zoom_rows(ctx, y, j, &r0, &r1))
+			continue;
+		_mesa_unpack_depth_span(ctx, width, GL_UNSIGNED_INT, zrow, 0xffffff, type,
+					_mesa_image_address2d(unpack, pixels, width, height,
+							      GL_DEPTH_COMPONENT, type, j, 0),
+					unpack);
+		for (r = r0; r < r1; r++) {
+			const uint32_t row = (uint32_t)(target->base.Base.Height - 1 - r) << 16;
+
+			if (!left) {
+				const unsigned n = (unsigned)MIN2((uint64_t)per, total);
+
+				if (open)
+					visfx_depthpix_tail(vctx, target);
+				if (!visfx_cmd_space(vctx, visfx_depthpix_setup_dw() + n * row_dw +
+							       VISFX_DEPTHPIX_TAIL_DW))
+					goto done;
+				visfx_depthpix_setup(vctx, target, ds, &unit);
+				hdr = VISFX_PKT(4, VISFX_RT_INPUT(unit));
+				left = n;
+				open = true;
+			}
+			for (c = c0; c < c1; c++) {
+				visfx_out(vctx, hdr);
+				visfx_out(vctx, row);
+				visfx_out(vctx, (uint32_t)c << 16);
+				visfx_out(vctx, zrow[col[c - c0]] << 6);
+				visfx_out(vctx, VISFX_PIX_DEPTH_CMD);
+			}
+			left--;
+			total--;
+		}
+	}
+done:
+	if (open) {
+		visfx_depthpix_tail(vctx, target);
+		visfx_rb_card_drawn(target);
+		if ((ctx->Depth.Test && ctx->Depth.Mask) || _mesa_stencil_is_enabled(ctx))
+			visfx_rb_card_drawn(ds);
+		if (target->winsys && fb->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)
+			vctx->front_dirty = true;
+	}
+	free(zrow);
+	free(col);
+	return open;
 }
 
 /* object space: lighting, clip planes and texgen on the card where it can do them */

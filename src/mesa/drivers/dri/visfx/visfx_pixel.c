@@ -202,6 +202,9 @@ static void visfx_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei 
 
 	visfx_prepare_render(vctx);
 	_mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
+	if (format == GL_DEPTH_COMPONENT &&
+	    visfx_draw_depth_pixels(ctx, x, y, w, h, type, unpack, pixels))
+		return;
 	if (visfx_has(vctx, VISFX_F_DRAWPIX) && !ctx->_ImageTransferState &&
 	    visfx_pixel_frag_ok(ctx, false) &&
 	    visfx_draw_pixels_hw(ctx, x, y, w, h, format, type, unpack, pixels))

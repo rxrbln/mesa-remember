@@ -228,4 +228,9 @@
 #define VISFX_RT_DEFAULT_DST(k)		(0xdc4000 + 4 * (k))
 #define VISFX_RT_DEFAULT_VAL(k)		(0xdc4020 + 4 * (k))
 
+/* glDrawPixels(GL_DEPTH_COMPONENT), legoDrawPixelsPipe / dsmPixelDrawZoomDepthColor (gl-drawpixels.md) */
+#define VISFX_PIX_FRAG_COLOR		0x900140	/* RGBA floats of the fragments */
+#define VISFX_PIX_RAST_CTRL		0xa0040c	/* 0 during the stream, then the 0xe0040c shadow */
+#define VISFX_PIX_DEPTH_CMD		6		/* last word of a pixel packet */
+
 #endif

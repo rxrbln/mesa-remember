@@ -25,6 +25,7 @@ const struct visfx_feature_desc visfx_feature_desc[VISFX_F_COUNT] = {
 	[VISFX_F_CLEAR] = { "clear", true, true, NULL },
 	[VISFX_F_COPYPIX] = { "copypix", true, true, NULL },
 	[VISFX_F_DRAWPIX] = { "drawpix", true, true, NULL },
+	[VISFX_F_DRAWDEPTH] = { "drawdepth", false, false, "pixel stream register roles, retargeter unit ring" },
 	[VISFX_F_BITMAP] = { "bitmap", false, true, "1 bpp expansion command for 32 bpp targets" },
 	[VISFX_F_DRAW] = { "draw", false, true, "3D colour binding, window space y direction, plane mask" },
 	[VISFX_F_TNL] = { "tnl", false, true, "window space y direction in the 0xc80340 matrix" },

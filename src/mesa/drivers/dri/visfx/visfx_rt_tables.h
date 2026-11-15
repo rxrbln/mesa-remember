@@ -140,6 +140,12 @@ static const uint32_t visfx_rt_prog_11[30] = {
 	0x00028880, 0x00028881, 0x00028882, 0x00028200, 0x000b88ce, 0x0002c008,
 };
 
+static const uint32_t visfx_rt_prog_00[16] = {
+	0x00040038, 0x00040030, 0x00040070, 0x00040048, 0x00040030, 0x00040070,
+	0x00040048, 0x00040030, 0x00040070, 0x00040048, 0x00040030, 0x00040070,
+	0x00040048, 0x00040030, 0x00040070, 0x00040048,
+};
+
 /* id 0x40000000 | idx; words / vertices per packet, alloc cost, words and components per vertex */
 static const struct visfx_rt_format visfx_rt_formats[] = {
 	{ 0x01, 26, 13, 3, 2, 0, 0, false, 0, 2, true, 29, visfx_rt_prog_01, "Vertex2f" },
@@ -160,5 +166,9 @@ static const struct visfx_rt_format visfx_rt_formats[] = {
 	{ 0x10, 24, 6, 2, 4, 0, 3, true, 0, 3, false, 27, visfx_rt_prog_10, "Color3ubVertex3f" },
 	{ 0x11, 27, 3, 3, 9, 0, 3, false, 3, 3, false, 30, visfx_rt_prog_11, "Color3fNormal3fVertex3f" },
 };
+
+/* index 00, legoDrawPixelsPipe: one word per element to 0xd000e0, then 0xd000c0 / 0xd001c0 / 0xd00120 */
+static const struct visfx_rt_format visfx_rt_pixel_format =
+	{ 0x00, 13, 13, 2, 1, 0, 0, false, 0, 0, false, 16, visfx_rt_prog_00, "DrawPixels" };
 
 #endif

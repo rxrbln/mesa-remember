@@ -83,6 +83,7 @@ enum visfx_feature {
 	VISFX_F_CLEAR,		/* colour clears by the 2D solid fill */
 	VISFX_F_COPYPIX,	/* glCopyPixels by the 2D screen to screen copy */
 	VISFX_F_DRAWPIX,	/* glDrawPixels by XFER of the rectangle */
+	VISFX_F_DRAWDEPTH,	/* glDrawPixels(GL_DEPTH_COMPONENT) through the pixel stream */
 	VISFX_F_BITMAP,		/* glBitmap by 1 bpp expansion */
 	VISFX_F_DRAW,		/* primitives in window space after Mesa's transform */
 	VISFX_F_TNL,		/* transform on the card */
@@ -265,6 +266,9 @@ bool visfx_scratch(struct visfx_context *vctx, uint64_t size);
 
 /* visfx_pixel.c */
 void visfx_init_pixel_funcs(struct dd_function_table *functions);
+bool visfx_draw_depth_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei width,
+			     GLsizei height, GLenum type, const struct gl_pixelstore_attrib *unpack,
+			     const GLvoid *pixels);
 
 /* visfx_clear.c */
 void visfx_clear(struct gl_context *ctx, GLbitfield mask);
