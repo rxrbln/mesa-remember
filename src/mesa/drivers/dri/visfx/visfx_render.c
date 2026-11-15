@@ -397,6 +397,8 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 		return false;
 	target = visfx_renderbuffer(fb->_ColorDrawBuffers[0]);
 	ds = visfx_fb_card_ds(vctx, fb);
+	if (!visfx_rb_card(target))
+		return false;
 	visfx_rb_make_real(vctx, target);
 	visfx_rb_make_real(vctx, ds);
 	visfx_rb_push(vctx, target);
@@ -510,12 +512,13 @@ bool visfx_draw_depth_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	struct visfx_renderbuffer *target = visfx_renderbuffer(fb->_ColorDrawBuffers[0]);
+	struct visfx_renderbuffer *ds = visfx_fb_card_ds(vctx, fb);
 	/* primitive only state; the scissor is in the host clip to the draw bounds */
 	const unsigned prim_only = VISFX_FB_TWOSIDE | VISFX_FB_CULL | VISFX_FB_UNFILLED |
 				   VISFX_FB_STIPPLE | VISFX_FB_SPECULAR | VISFX_FB_POFS_POINT |
 				   VISFX_FB_SCISSOR;
 	const GLfloat zx = ctx->Pixel.ZoomX;
-	struct visfx_renderbuffer *target, *ds;
 	unsigned row_dw, per, left = 0, unit = 0;
 	uint64_t total = 0;
 	GLint c0, c1, c, j, r, r0, r1;
@@ -525,7 +528,7 @@ bool visfx_draw_depth_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w
 
 	if (!visfx_has(vctx, VISFX_F_DRAWDEPTH) || (vctx->fallback & ~prim_only) ||
 	    ctx->Texture._MaxEnabledTexImageUnit >= 0 || ctx->Fog.Enabled || unpack->BufferObj ||
-	    !visfx_fb_card_ds(vctx, fb))
+	    !ds || !visfx_rb_card(target))
 		return false;
 	c0 = x;
 	c1 = x + (GLint)(width * zx);
@@ -557,8 +560,6 @@ bool visfx_draw_depth_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w
 	for (c = c0; c < c1; c++)
 		col[c - c0] = CLAMP(x + (GLint)((c + (zx < 0.0f) - x) / zx), x, x + width - 1) - x;
 
-	target = visfx_renderbuffer(fb->_ColorDrawBuffers[0]);
-	ds = visfx_fb_card_ds(vctx, fb);
 	visfx_rb_make_real(vctx, target);
 	visfx_rb_make_real(vctx, ds);
 	visfx_rb_push(vctx, target);

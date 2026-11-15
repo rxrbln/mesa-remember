@@ -87,8 +87,14 @@ bool visfx_rb_set_dri2(struct visfx_context *vctx, struct visfx_renderbuffer *vr
 	visfx_rb_release(vrb);
 	free(vrb->base.Buffer);
 	vrb->base.Buffer = NULL;
-	if (!buf->name)
-		return false;
+	/* no shareable object (a host pixmap of the X server): host storage, invisible to X */
+	if (!buf->name) {
+		if (!vctx->warned_noname)
+			fprintf(stderr, "visfx: DRI2 buffer without a GEM name (host pixmap): "
+					"rendering not shared with X\n");
+		vctx->warned_noname = true;
+		return true;
+	}
 	bo = visfx_bo_open_name(vctx->screen->fd, buf->name);
 	if (!bo)
 		return false;

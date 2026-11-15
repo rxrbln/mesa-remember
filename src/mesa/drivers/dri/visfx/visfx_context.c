@@ -170,19 +170,28 @@ static bool visfx_update_buffers(struct visfx_context *vctx, __DRIdrawable *draw
 /* new buffers after a swap or resize (dri2InvalidateDrawable) */
 void visfx_prepare_render(struct visfx_context *vctx)
 {
+	struct gl_context *ctx = &vctx->ctx;
 	__DRIcontext *dri = vctx->dri;
 	__DRIdrawable *drawable = dri->driDrawablePriv;
+	bool changed = false;
 
 	if (drawable && drawable->dri2.stamp != dri->dri2.draw_stamp) {
+		changed = true;
 		if (drawable->lastStamp == drawable->dri2.stamp ||
 		    visfx_update_buffers(vctx, drawable))
 			dri->dri2.draw_stamp = drawable->dri2.stamp;
 	}
 	drawable = dri->driReadablePriv;
 	if (drawable && drawable->dri2.stamp != dri->dri2.read_stamp) {
+		changed = true;
 		if (drawable->lastStamp == drawable->dri2.stamp ||
 		    visfx_update_buffers(vctx, drawable))
 			dri->dri2.read_stamp = drawable->dri2.stamp;
+	}
+	/* new objects and sizes: bounds and card paths of the draw already in progress */
+	if (changed && ctx->DrawBuffer) {
+		_mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
+		visfx_update_fallbacks(ctx);
 	}
 }
 

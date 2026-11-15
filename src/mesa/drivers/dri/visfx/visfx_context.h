@@ -170,6 +170,7 @@ struct visfx_context {
 	bool dump;			/* VISFX_DUMP: packets to stderr */
 	bool sync;			/* VISFX_SYNC: idle wait after every batch */
 	bool warned_xfer;
+	bool warned_noname;
 	struct visfx_bo *scratch;	/* SYSTEM staging of pixel rectangles */
 	bool front_dirty;		/* front buffer drawn since the last flushFrontBuffer */
 
