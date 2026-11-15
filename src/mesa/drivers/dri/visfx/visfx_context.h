@@ -109,6 +109,7 @@ enum visfx_feature {
 	VISFX_F_RETARGET,	/* fixed formats through a retargeter slot */
 	VISFX_F_OCCLUSION,	/* occlusion queries by the occlusion test */
 	VISFX_F_MULTIBUF,	/* several draw buffers (both eyes, front and back) in one pass */
+	VISFX_F_PACKED,		/* vertex colours as one packed word 0xee235c, else floats */
 	VISFX_F_COUNT
 };
 
@@ -184,6 +185,7 @@ struct visfx_context {
 	bool front_dirty;		/* front buffer drawn since the last flushFrontBuffer */
 
 	struct visfx_hw_state hw;	/* words of the next hardware draw */
+	GLfloat zmax;			/* depth buffer maximum of the bound Z buffer, 1 without */
 	bool depth_bits_valid;		/* hw.depth bits 9/8 computed once */
 	uint32_t tex_param, tex_env;	/* shadows of 0xce5810 / 0xd20420 */
 	uint32_t tex_levels;		/* shadow of 0xce5060 */

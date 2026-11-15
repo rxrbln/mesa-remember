@@ -350,6 +350,8 @@ void visfx_hw_init_emit(struct visfx_context *vctx)
 	const uint32_t tex[4] = { 0, 0, 0, visfx_fui(1.0f) };
 	unsigned i;
 
+	vctx->zmax = vctx->ctx.Visual.depthBits ? VISFX_ZMAX : 1.0f;
+
 	if (!visfx_cmd_space(vctx, 46 * 2 + 4 + 5))
 		return;
 	/* legoInitMiscHardware */
@@ -384,7 +386,7 @@ void visfx_hw_init_emit(struct visfx_context *vctx)
 	visfx_reg(vctx, VISFX_GA_RAST, VISFX_RAST_BASE);
 	visfx_state1(vctx, VISFX_INIT_CB4000, 0);
 	visfx_reg(vctx, VISFX_GA_DEPTH_RANGE, 0);
-	visfx_reg(vctx, VISFX_GA_DEPTH_RANGE + 4, visfx_fui(VISFX_ZMAX));
+	visfx_reg(vctx, VISFX_GA_DEPTH_RANGE + 4, visfx_fui(vctx->zmax));
 	visfx_state1(vctx, VISFX_GA_SNAP_NEG, 0xcbc00000);
 	visfx_state1(vctx, VISFX_GA_SNAP_POS, 0x4bc00000);
 	visfx_state1(vctx, VISFX_GA_SUBPIX, visfx_fui(16.0f));

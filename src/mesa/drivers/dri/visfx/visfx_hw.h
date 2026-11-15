@@ -55,6 +55,9 @@
 #define VISFX_DST_BMAP			0xa008a4
 #define VISFX_SRC_BMAP			0xa008a8
 #define VISFX_SRC_FMT			0xa0080c	/* source format << 24 */
+/* ctx+0x158 of legoSetupHardwareAccess: 0x94 untextured (legoInitMiscHardware), role inferred */
+#define VISFX_FRAG_SRC			0xa00858
+#define  VISFX_FRAG_SRC_DEFAULT		0x00000094
 #define VISFX_ORIGIN3D			0x920818	/* 0xa00818 with x negated (legoSetupHardwareAccess) */
 #define VISFX_ZBUF(k)			(0x9211c4 + 4 * (k))	/* Z descriptor per buffer record */
 #define VISFX_FC_MODE			0x9211d8	/* 0 normal, 0x20000 fast clear write, 0x60000 resolve */

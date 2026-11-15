@@ -45,6 +45,7 @@ const struct visfx_feature_desc visfx_feature_desc[VISFX_F_COUNT] = {
 	[VISFX_F_RETARGET] = { "retarget", false, false, "unit ring allocation of the programs" },
 	[VISFX_F_MULTIBUF] = { "multibuf", false, true, "3D multi buffer nibble 0xa00808 bits 15..12, distances 0x921194.." },
 	[VISFX_F_OCCLUSION] = { "occlusion", false, false, "0xd21184 mode 1, any nonzero result word as passed" },
+	[VISFX_F_PACKED] = { "packed", false, true, "packed colour word 0xee235c channel scale" },
 };
 
 /* comma separated feature names, "all" for every one but the faceflip test switch */

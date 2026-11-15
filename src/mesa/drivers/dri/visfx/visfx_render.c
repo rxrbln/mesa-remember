@@ -48,6 +48,7 @@ static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *c
 						      unsigned pos, bool normal, bool lit)
 {
 	const unsigned color = tex || ctx->Color.AlphaEnabled || (ctx->Color.BlendEnabled & 1) ? 4 : 3;
+	const bool packed = visfx_has(visfx_context((struct gl_context *)ctx), VISFX_F_PACKED);
 	const struct visfx_rt_format *best = NULL;
 	unsigned i;
 
@@ -55,7 +56,7 @@ static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *c
 		const struct visfx_rt_format *f = &visfx_rt_formats[i];
 
 		if ((!lit && f->color != color) || (normal && !f->normal) ||
-		    f->tex != (tex ? 4 : 0) || f->pos != (tex ? 4 : pos))
+		    f->tex != (tex ? 4 : 0) || f->pos != (tex ? 4 : pos) || (f->packed && !packed))
 			continue;
 		if (!best || f->wpv < best->wpv)
 			best = f;
@@ -271,6 +272,7 @@ static void visfx_matmul(GLfloat m[16], const GLfloat a[16], const GLfloat b[16]
 static void visfx_viewport_matrix(struct gl_context *ctx, GLfloat V[16])
 {
 	const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
+	const GLfloat zmax = visfx_context(ctx)->zmax;
 	unsigned i;
 
 	for (i = 0; i < 16; i++)
@@ -279,22 +281,22 @@ static void visfx_viewport_matrix(struct gl_context *ctx, GLfloat V[16])
 	V[12] = vp->X + 0.5f * vp->Width;
 	V[5] = VISFX_YDIR * 0.5f * vp->Height;
 	V[13] = VISFX_YDIR * (vp->Y + 0.5f * vp->Height);
-	V[10] = 0.5f * VISFX_ZMAX * (vp->Far - vp->Near);
-	V[14] = 0.5f * VISFX_ZMAX * (vp->Far + vp->Near);
+	V[10] = 0.5f * zmax * (vp->Far - vp->Near);
+	V[14] = 0.5f * zmax * (vp->Far + vp->Near);
 }
 
 /* GL window coordinates (z in [0, 1]) into card window space */
-static void visfx_window_matrix(GLfloat W[16])
+static void visfx_window_matrix(GLfloat W[16], GLfloat zmax)
 {
 	unsigned i;
 
 	for (i = 0; i < 16; i++)
 		W[i] = i % 5 ? 0.0f : 1.0f;
 	W[5] = VISFX_YDIR;
-	W[10] = VISFX_ZMAX;
+	W[10] = zmax;
 }
 
-#define VISFX_XFORM_DW	(11 * 2 + 6 + 3 + 2 * 17 + 3 + 5 + 2 + 2)
+#define VISFX_XFORM_DW	(14 * 2 + 6 + 3 + 2 * 17 + 3 + 5 + 2 + 2)
 
 /*
  * legoSetupHardwareAccess (gl-buffers.md): colour descriptor D as the 2D destination
@@ -322,8 +324,14 @@ static void visfx_emit_binding(struct visfx_context *vctx, struct visfx_renderbu
 		visfx_state1(vctx, VISFX_DST_BMAP, d);
 		visfx_state1(vctx, VISFX_SRC_BMAP, d);
 	}
+	visfx_state1(vctx, VISFX_FRAG_SRC, VISFX_FRAG_SRC_DEFAULT);
 	visfx_state1(vctx, VISFX_PIX_OFFSET, origin);
 	visfx_state1(vctx, VISFX_ORIGIN3D, origin);
+	/* HP derives the Z words, depth range and matrix z from one zmax (gl-min-draw.md) */
+	vctx->zmax = ds ? VISFX_ZMAX : 1.0f;
+	visfx_state1(vctx, VISFX_INIT_ZMAX, ds ? 0xffffff00 : 0x100);
+	if (!ds)
+		visfx_state1(vctx, VISFX_ZCLEAR, 0x100);
 	/* record word 1 as the Z descriptor of all five records, 0x921108 the clear word */
 	if (ds) {
 		for (k = 0; k < 5; k++)
@@ -349,7 +357,7 @@ static void visfx_emit_xform(struct visfx_context *vctx, struct visfx_renderbuff
 	const GLfloat x1 = CLAMP(vp->X + vp->Width, 0.0f, bw), y1 = CLAMP(vp->Y + vp->Height, 0.0f, bh);
 	/* the viewport clamped to the buffer as x min / max, y min / max negated, pixel centres */
 	const GLfloat box[4] = { x0 - 0.5f, x1 - 0.5f, 0.5f - y1, 0.5f - y0 };
-	const GLfloat zr[2] = { VISFX_ZMAX * vp->Near, VISFX_ZMAX * vp->Far };
+	const GLfloat zr[2] = { vctx->zmax * vp->Near, vctx->zmax * vp->Far };
 
 	static const uint32_t clip_open[2] = { 0, VISFX_CLIP_OPEN_MAX };
 
@@ -425,7 +433,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	visfx_emit_binding(vctx, t, nt, ds);
 	if (win) {
 		_mesa_get_viewport_xform(ctx, 0, scale, translate);
-		visfx_window_matrix(m);
+		visfx_window_matrix(m, vctx->zmax);
 		visfx_emit_xform(vctx, target, m, ident);
 		visfx_tex_emit(vctx, ident);
 	} else {
