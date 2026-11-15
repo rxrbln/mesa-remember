@@ -643,10 +643,16 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	 * 2D (ours and X's) runs with X's 0xa00858 = 0 (HP's context switch restores it) and the
 	 * texture enable 0xce5800 bit 0 off (HP's pixel paths clear it): fills take it too
 	 */
-	if (visfx_cmd_space(vctx, 4)) {
+	if (visfx_cmd_space(vctx, 10)) {
 		visfx_state1(vctx, VISFX_FRAG_SRC, 0);
-		if (tex)
+		if (tex) {
+			const uint32_t rctl = vctx->hw.rast_ctrl & ~VISFX_RCTL_TEX;
+
 			visfx_state1(vctx, VISFX_TEX_CTRL, VISFX_TEXC_FOG(vctx->hw.fog_code));
+			visfx_state1(vctx, VISFX_GL_RAST_ENABLE, vctx->hw.rast_enable & ~VISFX_RENA_TEX);
+			visfx_state1(vctx, VISFX_RAST_CTRL, rctl);
+			visfx_reg(vctx, VISFX_RAST_CTRL_LATCH, 2);
+		}
 	}
 	for (k = 0; k < nt; k++) {
 		const gl_buffer_index b = fb->_ColorDrawBufferIndexes[k];
