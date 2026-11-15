@@ -4410,6 +4410,8 @@ struct gl_extensions
    GLboolean ARB_texture_cube_map;
    GLboolean ARB_texture_cube_map_array;
    GLboolean ARB_texture_env_combine;
+   GLboolean EXT_texture_env_add;     /* also ARB_texture_env_add; on unless a driver clears it */
+   GLboolean EXT_texture_env_combine; /* on unless a driver clears it */
    GLboolean ARB_texture_env_crossbar;
    GLboolean ARB_texture_env_dot3;
    GLboolean ARB_texture_filter_anisotropic;

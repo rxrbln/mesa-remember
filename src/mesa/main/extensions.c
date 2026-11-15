@@ -328,6 +328,10 @@ _mesa_init_extensions(struct gl_extensions *extensions)
 
    /* Then, selectively turn default extensions on. */
    extensions->dummy_true = GL_TRUE;
+
+   /* legacy env modes every driver had: a driver whose texture stage lacks them clears them */
+   extensions->EXT_texture_env_add = GL_TRUE;
+   extensions->EXT_texture_env_combine = GL_TRUE;
 }
 
 

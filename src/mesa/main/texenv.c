@@ -61,9 +61,15 @@ set_env_mode(struct gl_context *ctx,
    case GL_BLEND:
    case GL_DECAL:
    case GL_REPLACE:
-   case GL_ADD:
-   case GL_COMBINE:
       legal = GL_TRUE;
+      break;
+   case GL_ADD:
+      legal = ctx->API != API_OPENGL_COMPAT || ctx->Version >= 13 ||
+              ctx->Extensions.EXT_texture_env_add;
+      break;
+   case GL_COMBINE:
+      legal = ctx->API != API_OPENGL_COMPAT || ctx->Version >= 13 ||
+              ctx->Extensions.EXT_texture_env_combine || ctx->Extensions.ARB_texture_env_combine;
       break;
    case GL_REPLACE_EXT:
       mode = GL_REPLACE; /* GL_REPLACE_EXT != GL_REPLACE */
