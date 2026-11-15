@@ -516,8 +516,40 @@ unsigned visfx_tex_emit_dw(struct gl_context *ctx)
 	struct gl_texture_object *t = visfx_tex_current(ctx);
 	unsigned k0, first;
 
-	return t ? 17 + 5 * 2 + 2 * visfx_tex_levels(ctx, t, &first, &k0) +
+	return t ? 17 + 12 * 2 + 2 * visfx_tex_levels(ctx, t, &first, &k0) +
 		   2 * 4 * util_bitcount(visfx_context(ctx)->texgen_hw) : 2;
+}
+
+/* the base level's dimensions, depth 0 for 1D / 2D as HP's texture object */
+static void visfx_tex_dims(const struct gl_texture_object *t, unsigned *w, unsigned *h, unsigned *d)
+{
+	const struct gl_texture_image *img = t->Image[0][t->Attrib.BaseLevel];
+
+	*w = img->Width;
+	*h = img->Height;
+	*d = t->Target == GL_TEXTURE_3D ? img->Depth : 0;
+}
+
+/* ctx+0x158 of legoUpdateTextureState for the current texture (gl-min-draw.md section 7) */
+uint32_t visfx_tex_frag_word(struct gl_context *ctx)
+{
+	static const uint8_t cpp_code[8] = { 3, 0, 1, 0, 2, 0, 0, 0 };
+	struct gl_texture_object *t = visfx_tex_current(ctx);
+	const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, 0);
+	const struct visfx_tex_fmt *tf;
+	unsigned w, h, d;
+	uint32_t v;
+
+	if (!t || !(tf = visfx_tex_fmt(visfx_tex_obj_code(t))))
+		return VISFX_FRAG_SRC_DEFAULT;
+	visfx_tex_dims(t, &w, &h, &d);
+	v = VISFX_TEXF_CPP(cpp_code[tf->cpp & 7]) |
+	    VISFX_TEXF_LOG2(util_logbase2(w), util_logbase2(h), d ? util_logbase2(d) : 0);
+	if (samp->Attrib.MinFilter == samp->Attrib.MagFilter)
+		v |= VISFX_TEXF_LOG2MAX(util_logbase2(MAX3(w, h, MAX2(d, 1))));
+	if (w >= 1024)
+		v |= VISFX_TEXF_WIDE;
+	return v;
 }
 
 /* eye planes (Mesa stores them times the inverse modelview of glTexGen) times the current one */
@@ -601,7 +633,20 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	visfx_state1(vctx, VISFX_TEX_ENV_COLOR, c[3] << 24 | c[0] << 16 | c[1] << 8 | c[2]);
 	visfx_state1(vctx, VISFX_TEX_BORDER, visfx_border_word(code, samp->Attrib.state.border_color.f));
 
-	/* the control word 0xce5800 carries only the fog code (visfx_state.c), its texture fields are open */
+	/* texture coordinate scale: dimensions over the largest (legoUpdateTextureState) */
+	{
+		unsigned w, h, d, k;
+		GLfloat mx;
+
+		visfx_tex_dims(t, &w, &h, &d);
+		mx = MAX3(w, h, d);
+		visfx_state1(vctx, VISFX_GA_TEX_SCALE, visfx_fui(w / mx));
+		visfx_state1(vctx, VISFX_GA_TEX_SCALE + 4, visfx_fui(h / mx));
+		visfx_state1(vctx, VISFX_GA_TEX_SCALE + 8, visfx_fui(d / mx));
+		for (k = 0; k < 3; k++)
+			visfx_state1(vctx, VISFX_GA_TEX_OFFSET + 4 * k, 0);
+	}
+	visfx_state1(vctx, VISFX_TEX_FRAG, vctx->frag_src);
 	n = visfx_tex_levels(ctx, t, &first, &k0);
 	vctx->tex_levels = (vctx->tex_levels & ~VISFX_TEXL_COUNT_MASK) | VISFX_TEXL_COUNT(n);
 	visfx_state1(vctx, VISFX_TEX_LEVELS, vctx->tex_levels);

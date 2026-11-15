@@ -168,10 +168,12 @@
 /* polygon stipple (gl-raster2.md): enable in 0xe00404 (other fields 0 as legoInitMiscHardware) */
 #define VISFX_GL_RAST_ENABLE		0xe00404
 #define  VISFX_RENA_PSTIPPLE		(1u << 10)
+#define  VISFX_RENA_TEX			(1u << 28)	/* set with texturing (legoUpdateTextureState) */
 /* pattern rows from the window bottom, MSB the leftmost pixel (both inferred), 8 per packet */
 #define VISFX_GL_PSTIPPLE(k)		(0xd20480 + 0x20 * (k))
 #define VISFX_RAST_CTRL			0xe0040c
 #define  VISFX_RCTL_POFS		(1u << 27)
+#define  VISFX_RCTL_TEX			(1u << 23)	/* set with texturing, bits 26..24 clear */
 #define  VISFX_RCTL_POINT_SMOOTH	(1u << 16)
 #define  VISFX_RCTL_LINE_SMOOTH		(1u << 8)
 #define  VISFX_RCTL_LINES		(1u << 13)	/* GL_LINES (legoHandleInterlocks) */
@@ -232,7 +234,16 @@
 #define VISFX_CLIP_OPEN_MAX		0x7fff7fff
 
 /* texturing, legoUpdateTextureState / changeTextureMap (gl-texture.md) */
-#define VISFX_TEX_CTRL			0xce5800	/* texture control word, fields open */
+#define VISFX_TEX_CTRL			0xce5800	/* ctx+0x1ec, big endian word (gl-min-draw.md section 7) */
+#define  VISFX_TEXC_ENABLE		(1u << 0)	/* texture enable (inferred role), bits 9..8 clear */
+#define  VISFX_TEXC_FOG(c)		((uint32_t)(c) << 24)	/* fog code: 1 linear, 2 exp, 3 exp2 */
+#define VISFX_TEX_FRAG			0xce5850	/* ctx+0x158, also 0xa00858 (legoUpdateTextureState) */
+#define  VISFX_TEXF_WIDE		(1u << 30)	/* width >= 1024 */
+#define  VISFX_TEXF_CPP(v)		((uint32_t)(v) << 28)	/* table 3,0,1,0,2 by bytes per texel */
+#define  VISFX_TEXF_LOG2MAX(k)		((uint32_t)(k) << 24)	/* log2 largest dimension, min == mag */
+#define  VISFX_TEXF_LOG2(w, h, d)	((uint32_t)(w) << 8 | (uint32_t)(h) << 4 | (uint32_t)(d))
+#define VISFX_GA_TEX_SCALE		0xc803b4	/* w, h, d / largest dimension (inferred role) */
+#define VISFX_GA_TEX_OFFSET		0xc803a8	/* 3 words, 0 */
 #define VISFX_TEX_PARAM			0xce5810
 #define  VISFX_TEXP_TARGET(t)		((uint32_t)(t) << 23)	/* 0 1D, 1 2D, 2 3D */
 #define  VISFX_TEXP_BIT22		(1u << 22)		/* set on every update: enable (inferred) */

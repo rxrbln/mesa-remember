@@ -24,6 +24,9 @@
 
 /* [drawable+0x178] y direction (inferred -1); own surfaces have the origin 0 */
 #define VISFX_YDIR		-1.0f
+/* HP's drawable +0x170 / +0x174 sub-pixel offsets of the window translation (gl-min-draw.md 6) */
+#define VISFX_BIAS_X		-0.5f
+#define VISFX_BIAS_Y		0.5f
 
 /* fixed vertex formats: retargeter tables of lib35acda30.2 (gl-left.md, verified) */
 struct visfx_rt_format {
@@ -278,9 +281,9 @@ static void visfx_viewport_matrix(struct gl_context *ctx, GLfloat V[16])
 	for (i = 0; i < 16; i++)
 		V[i] = i % 5 ? 0.0f : 1.0f;
 	V[0] = 0.5f * vp->Width;
-	V[12] = vp->X + 0.5f * vp->Width;
+	V[12] = vp->X + 0.5f * vp->Width + VISFX_BIAS_X;
 	V[5] = VISFX_YDIR * 0.5f * vp->Height;
-	V[13] = VISFX_YDIR * (vp->Y + 0.5f * vp->Height);
+	V[13] = VISFX_YDIR * (vp->Y + 0.5f * vp->Height) + VISFX_BIAS_Y;
 	V[10] = 0.5f * zmax * (vp->Far - vp->Near);
 	V[14] = 0.5f * zmax * (vp->Far + vp->Near);
 }
@@ -293,6 +296,8 @@ static void visfx_window_matrix(GLfloat W[16], GLfloat zmax)
 	for (i = 0; i < 16; i++)
 		W[i] = i % 5 ? 0.0f : 1.0f;
 	W[5] = VISFX_YDIR;
+	W[12] = VISFX_BIAS_X;
+	W[13] = VISFX_BIAS_Y;
 	W[10] = zmax;
 }
 
@@ -324,7 +329,7 @@ static void visfx_emit_binding(struct visfx_context *vctx, struct visfx_renderbu
 		visfx_state1(vctx, VISFX_DST_BMAP, d);
 		visfx_state1(vctx, VISFX_SRC_BMAP, d);
 	}
-	visfx_state1(vctx, VISFX_FRAG_SRC, VISFX_FRAG_SRC_DEFAULT);
+	visfx_state1(vctx, VISFX_FRAG_SRC, vctx->frag_src);
 	visfx_state1(vctx, VISFX_PIX_OFFSET, origin);
 	visfx_state1(vctx, VISFX_ORIGIN3D, origin);
 	/* HP derives the Z words, depth range and matrix z from one zmax (gl-min-draw.md) */
@@ -424,7 +429,8 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	if (!visfx_cmd_space(vctx, total))
 		return false;
 
-	visfx_state_compute(ctx, &vctx->hw, !win && ctx->Fog.Enabled, ds != NULL);
+	visfx_state_compute(ctx, &vctx->hw, !win && ctx->Fog.Enabled, ds != NULL, tex);
+	vctx->frag_src = tex ? visfx_tex_frag_word(ctx) : VISFX_FRAG_SRC_DEFAULT;
 	if (lit)
 		visfx_light_bits(ctx, &vctx->hw);
 	if (!win)
@@ -499,7 +505,8 @@ static void visfx_depthpix_setup(struct visfx_context *vctx, struct visfx_render
 	struct gl_context *ctx = &vctx->ctx;
 	unsigned k;
 
-	visfx_state_compute(ctx, &vctx->hw, false, ds != NULL);
+	visfx_state_compute(ctx, &vctx->hw, false, ds != NULL, false);
+	vctx->frag_src = VISFX_FRAG_SRC_DEFAULT;
 	visfx_state_emit(vctx);
 	visfx_emit_binding(vctx, &target, 1, ds);
 	visfx_state(vctx, VISFX_PKT(2, VISFX_CLIP_MIN), clip_open, false);

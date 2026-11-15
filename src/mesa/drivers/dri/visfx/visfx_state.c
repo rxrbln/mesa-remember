@@ -171,7 +171,8 @@ static void visfx_fog_words(const struct gl_context *ctx, struct visfx_hw_state 
 }
 
 /* zbuf: a card Z surface is bound, else no depth test and no depth / stencil writes */
-void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool fog, bool zbuf)
+void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool fog, bool zbuf,
+			 bool tex)
 {
 	const struct gl_framebuffer *fb = ctx->DrawBuffer;
 	struct visfx_context *vctx = visfx_context(ctx);
@@ -256,7 +257,7 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 		       ((uint32_t)(ctx->Line.StippleFactor - 1) << 16) | ctx->Line.StipplePattern :
 		       0xffff;
 	/* GL_POLYGON_SMOOTH has no register: accepted without effect as HP does (gl-raster2.md) */
-	hw->rast_enable = ctx->Polygon.StippleFlag ? VISFX_RENA_PSTIPPLE : 0;
+	hw->rast_enable = (ctx->Polygon.StippleFlag ? VISFX_RENA_PSTIPPLE : 0) | (tex ? VISFX_RENA_TEX : 0);
 	hw->line_width = visfx_fui(CLAMP(ctx->Line.Width, VISFX_SIZE_MIN, VISFX_SIZE_MAX));
 	hw->point_size = visfx_fui(CLAMP(ctx->Point.Size, VISFX_SIZE_MIN, VISFX_SIZE_MAX));
 	hw->pofs_factor = visfx_fui(ctx->Polygon.OffsetFactor);
@@ -265,6 +266,7 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 	hw->scissor[0] = VISFX_XY(fb->_Xmin, (int)fb->Height - fb->_Ymax);
 	hw->scissor[1] = VISFX_XY(fb->_Xmax, (int)fb->Height - fb->_Ymin);
 	hw->fog = fog;
+	hw->tex = tex;
 	hw->light_fog = VISFX_LF_BASE;
 	if (fog) {
 		visfx_fog_words(ctx, hw);
@@ -312,8 +314,7 @@ void visfx_state_emit(struct visfx_context *vctx)
 	}
 	visfx_state1(vctx, VISFX_SCISSOR_MIN, hw->scissor[0]);
 	visfx_state1(vctx, VISFX_SCISSOR_MAX, hw->scissor[1]);
-	/* inferred: the fog code alone in the texture control word, its other fields open */
-	visfx_state1(vctx, VISFX_TEX_CTRL, hw->fog_code);
+	visfx_state1(vctx, VISFX_TEX_CTRL, VISFX_TEXC_FOG(hw->fog_code) | (hw->tex ? VISFX_TEXC_ENABLE : 0));
 	if (hw->fog) {
 		visfx_state1(vctx, VISFX_GL_FOG_COLOR, hw->fog_color);
 		visfx_state(vctx, VISFX_PKT(5, VISFX_GA_FOG_PARAMS), hw->fog_params, false);
@@ -351,6 +352,7 @@ void visfx_hw_init_emit(struct visfx_context *vctx)
 	unsigned i;
 
 	vctx->zmax = vctx->ctx.Visual.depthBits ? VISFX_ZMAX : 1.0f;
+	vctx->frag_src = VISFX_FRAG_SRC_DEFAULT;
 
 	if (!visfx_cmd_space(vctx, 46 * 2 + 4 + 5))
 		return;

@@ -147,6 +147,7 @@ struct visfx_hw_state {
 	uint32_t line_width, point_size, pofs_factor, pofs_units;
 	uint32_t scissor[2];
 	bool fog;
+	bool tex;
 	uint32_t fog_code, fog_color, fog_params[5];
 };
 
@@ -186,6 +187,7 @@ struct visfx_context {
 
 	struct visfx_hw_state hw;	/* words of the next hardware draw */
 	GLfloat zmax;			/* depth buffer maximum of the bound Z buffer, 1 without */
+	uint32_t frag_src;		/* 0xa00858 of the next draw (texture word or 0x94) */
 	bool depth_bits_valid;		/* hw.depth bits 9/8 computed once */
 	uint32_t tex_param, tex_env;	/* shadows of 0xce5810 / 0xd20420 */
 	uint32_t tex_levels;		/* shadow of 0xce5060 */
@@ -303,7 +305,8 @@ void visfx_clear(struct gl_context *ctx, GLbitfield mask);
 /* visfx_state.c */
 void visfx_init_state_funcs(struct dd_function_table *functions);
 void visfx_update_fallbacks(struct gl_context *ctx);
-void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool fog, bool zbuf);
+void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool fog, bool zbuf,
+			 bool tex);
 unsigned visfx_state_emit_dw(void);
 void visfx_state_emit(struct visfx_context *vctx);
 
@@ -340,6 +343,7 @@ uint32_t visfx_tex_rast_bits(struct gl_context *ctx);
 bool visfx_tex_prepare(struct visfx_context *vctx);
 uint32_t visfx_tex_poly_bits(struct gl_context *ctx);
 unsigned visfx_tex_emit_dw(struct gl_context *ctx);
+uint32_t visfx_tex_frag_word(struct gl_context *ctx);
 void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm);
 
 #endif

@@ -26,7 +26,8 @@
 #define VISFX_L_ATTEN			0xc90220
 #define VISFX_L_SPOT_EXP_INT		0xc90280
 #define VISFX_L_HALF			0xc90ea0
-#define VISFX_LM_AMBIENT		0xc80e00
+#define VISFX_LM_VIEWER			0xc80e00	/* viewer direction, (0, 0, 1) for identity modelview (inferred) */
+#define VISFX_LM_AMBIENT		0xc80e0c	/* GL_LIGHT_MODEL_AMBIENT (gl-min-light.md) */
 #define VISFX_MAT(face)			(0xc80c00 + 0x100 * (face))
 #define VISFX_NORMAL_MATRIX		0xc80380
 #define VISFX_CLIP_PLANE(k)		(0xc80b90 + 0x10 * (k))
@@ -39,7 +40,7 @@
 
 unsigned visfx_light_dw(void)
 {
-	return VISFX_LIGHTS * 32 + 4 + 2 * 22 + 10 + 6 * 5;
+	return VISFX_LIGHTS * 32 + 4 + 4 + 2 * 22 + 10 + 6 * 5;
 }
 
 /* separate specular colour has no hardware path (gl-light2.md): software */
@@ -169,8 +170,10 @@ uint32_t visfx_clip_rast_bits(const struct gl_context *ctx)
 void visfx_light_emit(struct visfx_context *vctx)
 {
 	struct gl_context *ctx = &vctx->ctx;
+	static const GLfloat viewer[3] = { 0.0f, 0.0f, 1.0f };
 	unsigned f, i;
 
+	visfx_floats(vctx, VISFX_LM_VIEWER, viewer, 3);
 	visfx_floats(vctx, VISFX_LM_AMBIENT, ctx->Light.Model.Ambient, 3);
 	for (f = 0; f < 2; f++) {
 		const GLfloat *n = ctx->Light.Material.Attrib[MAT_ATTRIB_SHININESS(f)];
