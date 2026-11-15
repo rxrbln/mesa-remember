@@ -18,8 +18,8 @@
 
 #define VISFX_CMD_INITIAL	1024
 #define VISFX_CMD_DEFAULT_MAX	(64 * 1024)
-/* room kept beyond max_dw: the 2D restore of visfx_3d_end, 0x9211e8, 0x92113c = fbm 2 */
-#define VISFX_CMD_TAIL_DW	(VISFX_3D_END_DW + 4)
+/* room kept beyond max_dw: the 2D restore of visfx_3d_end, 0x9211d8, 0x9211e8, 0x92113c */
+#define VISFX_CMD_TAIL_DW	(VISFX_3D_END_DW + 6)
 
 struct visfx_shadow_ent {
 	uint32_t hdr;		/* count, flags, register; 0: forgotten */
@@ -267,6 +267,11 @@ void visfx_cmd_flush(struct visfx_context *vctx, uint32_t flags)
 		return;
 	/* X's 2D: the 3D state off, fbm 2 back in 0x92113c after a private Z */
 	visfx_3d_end(vctx);
+	if (vctx->fc_tags_on && visfx_cmd_room(vctx, 2)) {
+		visfx_reg(vctx, VISFX_FC_MODE, 0);
+		visfx_shadow_forget(vctx, VISFX_FC_MODE);
+		vctx->fc_tags_on = false;
+	}
 	if (vctx->z_bound && visfx_cmd_room(vctx, 4)) {
 		visfx_reg(vctx, VISFX_REG_9211E8, 0);
 		visfx_reg(vctx, VISFX_ZBIND, (uint32_t)vs->clip_bmap);

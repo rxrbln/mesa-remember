@@ -676,9 +676,10 @@ static void visfx_emit_binding(struct visfx_context *vctx, struct visfx_renderbu
 		visfx_reg(vctx, VISFX_REG_9211E8, 0);
 		visfx_reg(vctx, VISFX_ZBIND, ds->bo->bmap);
 		vctx->z_bound = true;
-		visfx_state1(vctx, VISFX_ZCLEAR,
-			     VISFX_ZWORD((uint32_t)(vctx->ctx.Depth.Clear * 16777215.0 + 0.5),
-					 vctx->ctx.Stencil.Clear & 0xf));
+		/* the surface's clear word and the tag compare (initFastClears) */
+		visfx_state1(vctx, VISFX_ZCLEAR, ds->z_cw | VISFX_Z_TAG(ds->z_tag));
+		visfx_state1(vctx, VISFX_FC_MODE, VISFX_FC_TAGS);
+		vctx->fc_tags_on = true;
 	}
 }
 

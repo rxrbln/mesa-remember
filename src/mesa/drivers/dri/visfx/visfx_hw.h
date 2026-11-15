@@ -73,6 +73,10 @@
 #define VISFX_ZBIND			0x92113c
 /* Z word bit 7: the clip plane write gate, 1 = writable */
 #define  VISFX_Z_GATE			0x80
+/* Z word bits 6..4: fast clear tag; 0x9211d8 0xff0a0000 = tag compare on (initFastClears) */
+#define  VISFX_Z_TAG(t)			((uint32_t)(t) << 4)
+#define  VISFX_Z_TAG_MASK		0x70
+#define  VISFX_FC_TAGS			0xff0a0000
 /* rectangle engine self copy of makeZPixelsReal: size, origin, source + start */
 #define VISFX_RECT_SIZE2		0xb24000
 #define VISFX_RECT_ORIGIN2		0xb20000

@@ -172,17 +172,24 @@ static struct visfx_bo *visfx_rb_stage(struct visfx_context *vctx, struct visfx_
 }
 
 /* storage rows [y0, y0 + h) of a CARD buffer into its stage (GL rows of the map) */
-/* host Z words: depth << 8 | 4 stencil bits; on the card bit 7 is the clip plane gate (1) */
+/*
+ * host Z words: depth << 8 | 4 stencil bits; on the card bit 7 is the clip plane gate (1) and
+ * bits 6..4 the fast clear tag: words of an older tag read as the current clear word
+ */
 static void visfx_ds_gate(struct visfx_renderbuffer *vrb, GLuint y, GLuint h, bool set)
 {
 	const GLuint w = vrb->base.Base.Width;
+	const uint32_t tag = VISFX_Z_TAG(vrb->z_tag), cw = vrb->z_cw & ~0xf0u;
 	GLuint i, j;
 
 	for (j = y; j < y + h; j++) {
 		uint32_t *p = (uint32_t *)((uint8_t *)vrb->stage->map + (uint64_t)j * vrb->pitch);
 
 		for (i = 0; i < w; i++)
-			p[i] = set ? p[i] | VISFX_Z_GATE : p[i] & ~0xf0u;
+			if (set)
+				p[i] = (p[i] & ~0xf0u) | VISFX_Z_GATE | tag;
+			else
+				p[i] = (p[i] & VISFX_Z_TAG_MASK) == tag ? p[i] & ~0xf0u : cw;
 	}
 }
 

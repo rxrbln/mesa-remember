@@ -97,67 +97,26 @@ void visfx_rb_z_paint(struct visfx_context *vctx, struct visfx_renderbuffer *vrb
 {
 	if (!vrb || vrb->z_painted)
 		return;
+	vrb->z_tag = 0;
+	vrb->z_cw = VISFX_ZWORD(0xffffff, 0) | VISFX_Z_GATE;
 	vrb->z_painted = visfx_fill(vctx, vrb, 0, 0, vrb->base.Base.Width, vrb->base.Base.Height,
-				    VISFX_ZWORD(0xffffff, 0) | VISFX_Z_GATE, 0xffffffff);
-}
-
-/* doFastZClear: 0x9211c4 / 0x9211c8 / 0x921108 take the clear word, made real before the next use */
-static bool visfx_fast_z_clear(struct visfx_context *vctx, struct visfx_renderbuffer *vrb, int x,
-			       int y, int w, int h, uint32_t word)
-{
-	const int cy = (int)vrb->base.Base.Height - (y + h);
-
-	if (vrb->fast_cleared && (vrb->fc_x != x || vrb->fc_y != cy || vrb->fc_w != w || vrb->fc_h != h))
-		visfx_rb_make_real(vctx, vrb);
-	if (!visfx_cmd_space(vctx, 3 + 2 + VISFX_FILL_DW))
-		return false;
-	visfx_2d_begin(vctx);
-	/* inferred: the clear word replacing the Z descriptor tags the cleared buffer */
-	visfx_out(vctx, VISFX_PKT(2, VISFX_ZBUF(0)));
-	visfx_out(vctx, word);
-	visfx_out(vctx, word);
-	visfx_reg(vctx, VISFX_ZCLEAR, word);
-	visfx_shadow_forget(vctx, VISFX_ZCLEAR);
-	if (!visfx_fill(vctx, vrb, x, y, w, h, word, 0xffffffff))
-		return false;
-	vrb->fast_cleared = true;
-	vrb->fc_x = x;
-	vrb->fc_y = cy;
-	vrb->fc_w = w;
-	vrb->fc_h = h;
-	vrb->fc_word = word;
-	return true;
+				    vrb->z_cw, 0xffffffff);
 }
 
 /*
- * doFastImageClear (gl-buffers.md round 2): colour descriptor in 0xa008a0 / 0xa008a8, the
- * clear value in 0x9211c4 / 0x9211c8 (inferred, branch choice open), then the fill
+ * doFastZClear (gl-min-depth.md): the tag advances and the clear word follows it in 0xa0083c and
+ * 0x921108; Z words with an older tag read as the clear word under the tag compare, no Z writes
  */
-static bool visfx_fast_image_clear(struct visfx_context *vctx, struct visfx_renderbuffer *vrb,
-				   int x, int y, int w, int h, uint32_t pixel)
+static bool visfx_fast_z_clear(struct visfx_context *vctx, struct visfx_renderbuffer *ds,
+			       uint32_t word)
 {
-	const int cy = (int)vrb->base.Base.Height - (y + h);
-
-	if (vrb->fast_cleared && (vrb->fc_x != x || vrb->fc_y != cy || vrb->fc_w != w || vrb->fc_h != h))
-		visfx_rb_make_real(vctx, vrb);
-	if (!visfx_cmd_space(vctx, 3 + 3 * 2 + VISFX_FILL_DW))
+	if (!visfx_cmd_space(vctx, 2 * 2))
 		return false;
-	visfx_2d_begin(vctx);
-	visfx_out(vctx, VISFX_PKT(2, VISFX_ZBUF(0)));
-	visfx_out(vctx, pixel);
-	visfx_out(vctx, pixel);
-	visfx_reg(vctx, VISFX_DST_DESC, vrb->bo->bmap);
-	visfx_reg(vctx, VISFX_SRC_BMAP, vrb->bo->bmap);
-	/* the 0x0082ff82 template ORed into 0xa0083c is not applied: its fields are open */
-	visfx_reg(vctx, VISFX_FG, pixel);
-	if (!visfx_fill(vctx, vrb, x, y, w, h, pixel, 0xffffffff))
-		return false;
-	vrb->fast_cleared = true;
-	vrb->fc_x = x;
-	vrb->fc_y = cy;
-	vrb->fc_w = w;
-	vrb->fc_h = h;
-	vrb->fc_word = pixel;
+	ds->z_tag = (ds->z_tag + 1) % 8;
+	ds->z_cw = word | VISFX_Z_TAG(ds->z_tag);
+	visfx_reg(vctx, VISFX_FG, ds->z_cw);
+	visfx_state1(vctx, VISFX_ZCLEAR, ds->z_cw);
+	visfx_rb_card_drawn(ds);
 	return true;
 }
 
@@ -181,10 +140,22 @@ static GLbitfield visfx_clear_ds_hw(struct gl_context *ctx, GLbitfield mask)
 		pmask |= ctx->Stencil.WriteMask[0] & 0xf;
 	if (w <= 0 || h <= 0 || pmask == VISFX_Z_GATE)
 		ok = true;
-	else if (visfx_has(vctx, VISFX_F_FASTCLEAR) && (pmask & ~VISFX_Z_GATE) == (fb->Visual.stencilBits ? 0xffffff0f : 0xffffff00))
-		ok = visfx_fast_z_clear(vctx, ds, x, y, w, h, word);
-	else
-		ok = visfx_fill(vctx, ds, x, y, w, h, word, pmask);
+	/* a whole surface clear of depth and all stencil bits: the next tag, no Z writes */
+	else if (visfx_has(vctx, VISFX_F_FASTCLEAR) && !x && !y && w == (int)ds->base.Base.Width &&
+		 h == (int)ds->base.Base.Height &&
+		 (pmask & ~VISFX_Z_GATE) == (fb->Visual.stencilBits ? 0xffffff0f : 0xffffff00) &&
+		 (ds->z_tag + 1) % 8)
+		ok = visfx_fast_z_clear(vctx, ds, word);
+	else {
+		/* filled words are current: the tag goes with them */
+		if (pmask == (fb->Visual.stencilBits ? 0xffffff8f : 0xffffff80) && !x && !y &&
+		    w == (int)ds->base.Base.Width && h == (int)ds->base.Base.Height) {
+			ds->z_tag = 0;
+			ds->z_cw = word;
+		}
+		ok = visfx_fill(vctx, ds, x, y, w, h, word | VISFX_Z_TAG(ds->z_tag),
+				pmask | VISFX_Z_TAG_MASK);
+	}
 	return ok ? mask & ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL) : mask;
 }
 
@@ -212,10 +183,7 @@ static GLbitfield visfx_clear_color_hw(struct gl_context *ctx, GLbitfield mask)
 			continue;
 		pmask |= (cm & 1 ? 0x00ff0000 : 0) | (cm & 2 ? 0x0000ff00 : 0) | (cm & 4 ? 0x000000ff : 0);
 		/* nothing to write, or nothing inside the scissor */
-		if (!(cm & 7) || w <= 0 || h <= 0 ||
-		    (visfx_has(vctx, VISFX_F_FASTCLEAR) && (cm & 7) == 7 ?
-		     visfx_fast_image_clear(vctx, vrb, x, y, w, h, pixel) :
-		     visfx_fill(vctx, vrb, x, y, w, h, pixel, pmask))) {
+		if (!(cm & 7) || w <= 0 || h <= 0 || visfx_fill(vctx, vrb, x, y, w, h, pixel, pmask)) {
 			mask &= ~BITFIELD_BIT(b);
 			if (vrb->winsys && visfx_is_front(b))
 				vctx->front_dirty = true;

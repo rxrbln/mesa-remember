@@ -57,6 +57,9 @@ struct visfx_renderbuffer {
 	int fc_x, fc_y, fc_w, fc_h;	/* its card rectangle */
 	uint32_t fc_word;
 	bool z_painted;		/* gate bit 7 set over the whole Z surface */
+	/* fast Z clears: current tag, its clear word (words with an older tag read as this) */
+	unsigned z_tag;
+	uint32_t z_cw;
 };
 
 #define VISFX_RB_CLASS		0x7f5a0001
@@ -212,7 +215,8 @@ struct visfx_context {
 	uint32_t tex_bound_bmap;
 	GLuint *fan_list;		/* vertex positions of triangles sent as fans */
 	GLuint fan_size;
-	bool z_bound;			/* 0x92113c holds a private Z: fbm 2 back at the batch end */
+	bool z_bound;
+	bool fc_tags_on;		/* 0x9211d8 tag compare on: 0 again for X at the batch end */			/* 0x92113c holds a private Z: fbm 2 back at the batch end */
 	bool depth_bits_valid;		/* hw.depth bits 9/8 computed once */
 	uint32_t tex_param, tex_env;	/* shadows of 0xce5810 / 0xd20420 */
 	uint32_t tex_levels;		/* shadow of 0xce5060 */
