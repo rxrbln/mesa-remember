@@ -249,7 +249,7 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 		   (ctx->Polygon.OffsetLine ? VISFX_RAST_OFS_LINE : 0) |
 		   (ctx->Polygon.OffsetFill ? VISFX_RAST_OFS_FILL : 0) | visfx_tex_rast_bits(ctx) |
 		   VISFX_RAST_BASE;
-	hw->rast_ctrl = VISFX_RCTL_BASE | (ctx->Polygon.OffsetPoint || ctx->Polygon.OffsetLine || ctx->Polygon.OffsetFill ?
+	hw->rast_ctrl = VISFX_RCTL_BASE | (tex ? VISFX_RCTL_TEX : 0) | (ctx->Polygon.OffsetPoint || ctx->Polygon.OffsetLine || ctx->Polygon.OffsetFill ?
 			 VISFX_RCTL_POFS : 0) |
 			(ctx->Line.SmoothFlag ? VISFX_RCTL_LINE_SMOOTH : 0) |
 			(ctx->Point.SmoothFlag ? VISFX_RCTL_POINT_SMOOTH : 0);
