@@ -81,11 +81,12 @@ struct dri2_drawable
 {
    __GLXDRIdrawable base;
    __DRIdrawable *driDrawable;
-   __DRIbuffer buffers[5];
+   __DRIbuffer buffers[__DRI_BUFFER_COUNT];
    int bufferCount;
    int width, height;
    int have_back;
    int have_fake_front;
+   int have_fake_front_right;
    int swap_interval;
 
    uint64_t previous_time;
@@ -620,10 +621,14 @@ dri2_wait_x(struct glx_context *gc)
    struct dri2_drawable *priv = (struct dri2_drawable *)
       GetGLXDRIDrawable(gc->currentDpy, gc->currentDrawable);
 
-   if (priv == NULL || !priv->have_fake_front)
+   if (priv == NULL)
       return;
 
-   dri2_copy_drawable(priv, DRI2BufferFakeFrontLeft, DRI2BufferFrontLeft);
+   if (priv->have_fake_front)
+      dri2_copy_drawable(priv, DRI2BufferFakeFrontLeft, DRI2BufferFrontLeft);
+   /* quad buffered stereo: the right eye's fake front as well */
+   if (priv->have_fake_front_right)
+      dri2_copy_drawable(priv, DRI2BufferFakeFrontRight, DRI2BufferFrontRight);
 }
 
 static void
@@ -632,10 +637,13 @@ dri2_wait_gl(struct glx_context *gc)
    struct dri2_drawable *priv = (struct dri2_drawable *)
       GetGLXDRIDrawable(gc->currentDpy, gc->currentDrawable);
 
-   if (priv == NULL || !priv->have_fake_front)
+   if (priv == NULL)
       return;
 
-   dri2_copy_drawable(priv, DRI2BufferFrontLeft, DRI2BufferFakeFrontLeft);
+   if (priv->have_fake_front)
+      dri2_copy_drawable(priv, DRI2BufferFrontLeft, DRI2BufferFakeFrontLeft);
+   if (priv->have_fake_front_right)
+      dri2_copy_drawable(priv, DRI2BufferFrontRight, DRI2BufferFakeFrontRight);
 }
 
 /**
@@ -702,8 +710,12 @@ process_buffers(struct dri2_drawable * pdraw, DRI2Buffer * buffers,
 {
    int i;
 
+   /* one entry per attachment token: both stereo eyes fit */
+   if (count > ARRAY_SIZE(pdraw->buffers))
+      count = ARRAY_SIZE(pdraw->buffers);
    pdraw->bufferCount = count;
    pdraw->have_fake_front = 0;
+   pdraw->have_fake_front_right = 0;
    pdraw->have_back = 0;
 
    /* This assumes the DRI2 buffer attachment tokens matches the
@@ -716,6 +728,8 @@ process_buffers(struct dri2_drawable * pdraw, DRI2Buffer * buffers,
       pdraw->buffers[i].flags = buffers[i].flags;
       if (pdraw->buffers[i].attachment == __DRI_BUFFER_FAKE_FRONT_LEFT)
          pdraw->have_fake_front = 1;
+      if (pdraw->buffers[i].attachment == __DRI_BUFFER_FAKE_FRONT_RIGHT)
+         pdraw->have_fake_front_right = 1;
       if (pdraw->buffers[i].attachment == __DRI_BUFFER_BACK_LEFT)
          pdraw->have_back = 1;
    }
