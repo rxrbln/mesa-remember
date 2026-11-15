@@ -44,7 +44,7 @@ const struct visfx_feature_desc visfx_feature_desc[VISFX_F_COUNT] = {
 	[VISFX_F_RETARGET] = { "retarget", false, false, "unit ring allocation of the programs" },
 };
 
-/* comma separated feature names, "all" for every one */
+/* comma separated feature names, "all" for every one but the faceflip test switch */
 static unsigned visfx_feature_list(const char *env)
 {
 	const char *s = getenv(env);
@@ -54,7 +54,7 @@ static unsigned visfx_feature_list(const char *env)
 		const size_t len = strcspn(s, ",");
 
 		if (len == 3 && !strncmp(s, "all", 3))
-			mask = (1u << VISFX_F_COUNT) - 1;
+			mask = ((1u << VISFX_F_COUNT) - 1) & ~(1u << VISFX_F_FACEFLIP);
 		for (f = 0; f < VISFX_F_COUNT; f++)
 			if (strlen(visfx_feature_desc[f].name) == len &&
 			    !strncmp(s, visfx_feature_desc[f].name, len))
