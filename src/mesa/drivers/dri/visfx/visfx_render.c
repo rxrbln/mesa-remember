@@ -406,7 +406,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	if (!visfx_cmd_space(vctx, total))
 		return false;
 
-	visfx_state_compute(ctx, &vctx->hw, !win && ctx->Fog.Enabled);
+	visfx_state_compute(ctx, &vctx->hw, !win && ctx->Fog.Enabled, ds != NULL);
 	if (lit)
 		visfx_light_bits(ctx, &vctx->hw);
 	if (!win)
@@ -477,7 +477,7 @@ static void visfx_depthpix_setup(struct visfx_context *vctx, struct visfx_render
 	struct gl_context *ctx = &vctx->ctx;
 	unsigned k;
 
-	visfx_state_compute(ctx, &vctx->hw, false);
+	visfx_state_compute(ctx, &vctx->hw, false, ds != NULL);
 	visfx_state_emit(vctx);
 	visfx_emit_binding(vctx, target, ds);
 	visfx_state(vctx, VISFX_PKT(2, VISFX_CLIP_MIN), clip_open, false);

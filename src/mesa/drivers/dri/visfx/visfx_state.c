@@ -157,16 +157,18 @@ static void visfx_fog_words(const struct gl_context *ctx, struct visfx_hw_state 
 			(uint32_t)(CLAMP(ctx->Fog.Color[2], 0.0f, 1.0f) * 255.0f + 0.5f);
 }
 
-void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool fog)
+/* zbuf: a card Z surface is bound, else no depth test and no depth / stencil writes */
+void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool fog, bool zbuf)
 {
 	const struct gl_framebuffer *fb = ctx->DrawBuffer;
 	struct visfx_context *vctx = visfx_context(ctx);
 	const bool stencil = _mesa_stencil_is_enabled(ctx);
 	const bool da = visfx_dst_alpha(ctx);
 	const uint32_t f = visfx_func(ctx->Depth.Func);
+	const bool dwrite = zbuf && ctx->Depth.Mask;
 	uint32_t v;
 
-	v = ctx->Depth.Test ? VISFX_BLEND_DEPTH_TEST : 0;
+	v = zbuf && ctx->Depth.Test ? VISFX_BLEND_DEPTH_TEST : 0;
 	if (ctx->Color.ColorLogicOpEnabled)
 		v |= VISFX_BLEND_ENABLE | VISFX_BLEND_MODE_LOGIC | (ctx->Color.LogicOp & 0xf);
 	else if (ctx->Color.BlendEnabled & 1)
@@ -175,11 +177,11 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 		     VISFX_BLEND_DST(visfx_blend_factor(ctx->Color.Blend[0].DstRGB, da));
 	hw->blend = v;
 
-	v = VISFX_DEPTH_FUNC(f) | (ctx->Depth.Mask ? VISFX_DEPTH_WRITE : 0) |
-	    VISFX_DEPTH_STENCIL_WMASK(ctx->Stencil.WriteMask[0]);
+	v = VISFX_DEPTH_FUNC(f) | (dwrite ? VISFX_DEPTH_WRITE : 0) |
+	    (zbuf ? VISFX_DEPTH_STENCIL_WMASK(ctx->Stencil.WriteMask[0]) : 0);
 	/* bits 9/8 from the depth function, kept while stencil (or HP cap 0x8378) is on */
 	if (!stencil || !vctx->depth_bits_valid) {
-		if (ctx->Depth.Mask ? f != 2 : (f == 0 || f == 7))
+		if (dwrite ? f != 2 : (f == 0 || f == 7))
 			v |= VISFX_DEPTH_BIT9;
 		if (f != 5)
 			v |= VISFX_DEPTH_BIT8;

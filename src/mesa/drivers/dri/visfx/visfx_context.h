@@ -281,7 +281,7 @@ void visfx_clear(struct gl_context *ctx, GLbitfield mask);
 /* visfx_state.c */
 void visfx_init_state_funcs(struct dd_function_table *functions);
 void visfx_update_fallbacks(struct gl_context *ctx);
-void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool fog);
+void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool fog, bool zbuf);
 unsigned visfx_state_emit_dw(void);
 void visfx_state_emit(struct visfx_context *vctx);
 
