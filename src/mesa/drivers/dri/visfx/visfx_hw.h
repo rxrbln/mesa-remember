@@ -39,6 +39,10 @@
 #define  VISFX_OP_END			0x00000000
 #define VISFX_REG_9211E8		0x9211e8
 #define VISFX_CMD			0xa00808
+/* bits 15..12: extra destination buffers at the 0x921194.. page distances (stereo.md) */
+#define  VISFX_CMD_EXTRA_BUFFERS(n)	((uint32_t)(n) << 12)
+#define VISFX_BUF_DISTANCE(k)		(0x921194 + 4 * ((k) - 1))	/* buffer k = 1..3 */
+#define VISFX_MAX_TARGETS		4
 #define  VISFX_CMD_SOLID		0x05000880
 #define VISFX_PIX_OFFSET		0xa00818
 #define VISFX_COPY_MASK			0xa0082c

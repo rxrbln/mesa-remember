@@ -43,6 +43,7 @@ const struct visfx_feature_desc visfx_feature_desc[VISFX_F_COUNT] = {
 	[VISFX_F_FACEFLIP] = { "faceflip", false, false, "test switch: 0xcb0008 bit 27 inverted" },
 	[VISFX_F_FOG] = { "fog", false, true, "fog parameter placement in 0xc80e18..28" },
 	[VISFX_F_RETARGET] = { "retarget", false, false, "unit ring allocation of the programs" },
+	[VISFX_F_MULTIBUF] = { "multibuf", false, true, "3D multi buffer nibble 0xa00808 bits 15..12, distances 0x921194.." },
 	[VISFX_F_OCCLUSION] = { "occlusion", false, false, "0xd21184 mode 1, any nonzero result word as passed" },
 };
 
@@ -197,7 +198,7 @@ static const __DRIextension *visfx_screen_extensions[] = {
  * stencil as the 0xd21124 / 0xd21120 fields (8 bit host storage); each also with a 16 bit
  * per channel accumulation buffer in host memory, as the HP driver (gl-accum.md)
  */
-static const __DRIconfig **visfx_fill_in_modes(void)
+static const __DRIconfig **visfx_fill_in_modes(bool stereo)
 {
 	static const GLenum back_buffer_modes[] = { __DRI_ATTRIB_SWAP_UNDEFINED,
 						    __DRI_ATTRIB_SWAP_NONE };
@@ -210,6 +211,21 @@ static const __DRIconfig **visfx_fill_in_modes(void)
 				   ARRAY_SIZE(depth_bits), back_buffer_modes,
 				   ARRAY_SIZE(back_buffer_modes), msaa_samples,
 				   ARRAY_SIZE(msaa_samples), GL_TRUE, GL_FALSE);
+	/* quad buffered stereo: the double buffered depth 24 configs with right eye buffers */
+	if (configs && stereo) {
+		static const uint8_t st_depth[] = { 24, 24 };
+		static const uint8_t st_stencil[] = { 0, VISFX_STENCIL_BITS };
+		static const GLenum st_db[] = { __DRI_ATTRIB_SWAP_UNDEFINED };
+		__DRIconfig **st = driCreateConfigs(VISFX_FORMAT_XRGB, st_depth, st_stencil,
+						    ARRAY_SIZE(st_depth), st_db, ARRAY_SIZE(st_db),
+						    msaa_samples, ARRAY_SIZE(msaa_samples), GL_TRUE,
+						    GL_FALSE);
+		unsigned i;
+
+		for (i = 0; st && st[i]; i++)
+			st[i]->modes.stereoMode = GL_TRUE;
+		configs = driConcatConfigs(configs, st);
+	}
 	if (!configs)
 		fprintf(stderr, "visfx: error creating FBConfigs\n");
 	return (const __DRIconfig **)configs;
@@ -219,6 +235,7 @@ static const __DRIconfig **visfx_init_screen(__DRIscreen *driScreen)
 {
 	struct visfx_screen *vs;
 	drmVersionPtr version;
+	uint64_t v;
 
 	version = drmGetVersion(driScreen->fd);
 	if (!version || strcmp(version->name, "visfx")) {
@@ -247,6 +264,7 @@ static const __DRIconfig **visfx_init_screen(__DRIscreen *driScreen)
 			(unsigned long long)vs->sti_id);
 	if (visfx_getparam(vs->fd, VISFX_PARAM_CARD_MEM, &vs->card_mem))
 		vs->card_mem = 0;
+	vs->stereo = !visfx_getparam(vs->fd, VISFX_PARAM_STEREO_BUFFERS, &v) && v;
 	if (visfx_getparam(vs->fd, VISFX_PARAM_SCREEN_BMAP, &vs->screen_bmap) ||
 	    visfx_getparam(vs->fd, VISFX_PARAM_SCREEN_FMT, &vs->screen_fmt))
 		vs->screen_bmap = vs->screen_fmt = 0;
@@ -259,7 +277,7 @@ static const __DRIconfig **visfx_init_screen(__DRIscreen *driScreen)
 	driScreen->extensions = visfx_screen_extensions;
 	/* OpenGL 1.1 of the HP driver, Mesa's base level 1.2 */
 	driScreen->max_gl_compat_version = 12;
-	return visfx_fill_in_modes();
+	return visfx_fill_in_modes(vs->stereo);
 }
 
 static void visfx_destroy_screen(__DRIscreen *driScreen)
@@ -297,6 +315,19 @@ static GLboolean visfx_create_buffer(__DRIscreen *driScreen, __DRIdrawable *draw
 		if (!vrb)
 			goto fail;
 		_mesa_attach_and_own_rb(fb, BUFFER_BACK_LEFT, &vrb->base.Base);
+	}
+	/* right eye: DRI2 FrontRight / BackRight like the left ones */
+	if (visual->stereoMode) {
+		vrb = visfx_create_winsys_renderbuffer(VISFX_FORMAT_XRGB);
+		if (!vrb)
+			goto fail;
+		_mesa_attach_and_own_rb(fb, BUFFER_FRONT_RIGHT, &vrb->base.Base);
+		if (visual->doubleBufferMode) {
+			vrb = visfx_create_winsys_renderbuffer(VISFX_FORMAT_XRGB);
+			if (!vrb)
+				goto fail;
+			_mesa_attach_and_own_rb(fb, BUFFER_BACK_RIGHT, &vrb->base.Base);
+		}
 	}
 	if (visual->depthBits) {
 		vrb = visfx_create_ds_renderbuffer(visual->stencilBits ? GL_DEPTH24_STENCIL8_EXT

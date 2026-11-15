@@ -207,7 +207,7 @@ static GLbitfield visfx_clear_color_hw(struct gl_context *ctx, GLbitfield mask)
 		     visfx_fast_image_clear(vctx, vrb, x, y, w, h, pixel) :
 		     visfx_fill(vctx, vrb, x, y, w, h, pixel, pmask))) {
 			mask &= ~BITFIELD_BIT(b);
-			if (vrb->winsys && b == BUFFER_FRONT_LEFT)
+			if (vrb->winsys && visfx_is_front(b))
 				vctx->front_dirty = true;
 		}
 	}

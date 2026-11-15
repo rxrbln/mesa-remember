@@ -33,6 +33,7 @@ struct visfx_screen {
 	struct visfx_context *last_ctx;	/* whose state the card holds for this fd */
 	uint64_t sti_id, width, height, card_mem, max_submit_dw;
 	uint64_t screen_bmap, screen_fmt;
+	bool stereo;			/* right eye screen objects (VISFX_PARAM_STEREO_BUFFERS) */
 	unsigned features;		/* 1 << VISFX_F_* switched on */
 	char renderer[64];
 	driOptionCache optionCache;
@@ -61,6 +62,12 @@ struct visfx_renderbuffer {
 static inline struct visfx_renderbuffer *visfx_renderbuffer(struct gl_renderbuffer *rb)
 {
 	return rb && rb->ClassID == VISFX_RB_CLASS ? (struct visfx_renderbuffer *)rb : NULL;
+}
+
+/* the window front of either eye: drawing it needs the front flush */
+static inline bool visfx_is_front(gl_buffer_index b)
+{
+	return b == BUFFER_FRONT_LEFT || b == BUFFER_FRONT_RIGHT;
 }
 
 /* a buffer in card memory */
@@ -101,6 +108,7 @@ enum visfx_feature {
 	VISFX_F_FOG,		/* fog */
 	VISFX_F_RETARGET,	/* fixed formats through a retargeter slot */
 	VISFX_F_OCCLUSION,	/* occlusion queries by the occlusion test */
+	VISFX_F_MULTIBUF,	/* several draw buffers (both eyes, front and back) in one pass */
 	VISFX_F_COUNT
 };
 
@@ -268,6 +276,10 @@ void visfx_rb_card_drawn(struct visfx_renderbuffer *vrb);
 void visfx_rb_make_real(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
 struct visfx_renderbuffer *visfx_fb_ds(struct gl_framebuffer *fb);
 struct visfx_renderbuffer *visfx_fb_card_ds(struct visfx_context *vctx, struct gl_framebuffer *fb);
+unsigned visfx_fb_card_targets(struct visfx_context *vctx, struct gl_framebuffer *fb,
+			       struct visfx_renderbuffer *t[VISFX_MAX_TARGETS]);
+uint32_t visfx_buf_distance(const struct visfx_renderbuffer *vrb,
+			    const struct visfx_renderbuffer *first);
 void visfx_sync_framebuffer(struct visfx_context *vctx, struct gl_framebuffer *fb);
 void visfx_init_buffer_funcs(struct dd_function_table *functions);
 void visfx_span_render_start(struct gl_context *ctx);

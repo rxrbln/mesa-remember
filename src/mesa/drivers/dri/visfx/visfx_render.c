@@ -293,21 +293,25 @@ static void visfx_window_matrix(GLfloat W[16])
 	W[10] = VISFX_ZMAX;
 }
 
-#define VISFX_XFORM_DW	(8 * 2 + 6 + 3 + 2 * 17 + 3 + 5 + 2 + 2)
+#define VISFX_XFORM_DW	(11 * 2 + 6 + 3 + 2 * 17 + 3 + 5 + 2 + 2)
 
 /*
  * legoSetupHardwareAccess (gl-buffers.md): colour descriptor D as the 2D destination
  * (format 0: D & ~3 plus 0xa008a0), origin at the bottom row; Z words per buffer record
  */
-static void visfx_emit_binding(struct visfx_context *vctx, struct visfx_renderbuffer *target,
-			       struct visfx_renderbuffer *ds)
+static void visfx_emit_binding(struct visfx_context *vctx, struct visfx_renderbuffer *const *t,
+			       unsigned n, struct visfx_renderbuffer *ds)
 {
+	const struct visfx_renderbuffer *target = t[0];
 	const uint32_t d = target->bo->bmap, origin = (target->base.Base.Height - 1) << 16;
 	uint32_t z[5];
 	unsigned k;
 
 	/* inferred: the 3D command and source words of ctx+0x170 as the destination format */
-	visfx_state1(vctx, VISFX_CMD, target->bo->fmt << 24);
+	visfx_state1(vctx, VISFX_CMD, target->bo->fmt << 24 | VISFX_CMD_EXTRA_BUFFERS(n - 1));
+	/* legoUpdateBufferDrawBuffer: further buffers at page distances to the first (inferred for 3D) */
+	for (k = 1; k < n; k++)
+		visfx_state1(vctx, VISFX_BUF_DISTANCE(k), visfx_buf_distance(t[k], target));
 	visfx_state1(vctx, VISFX_SRC_FMT, target->bo->fmt << 24);
 	visfx_state1(vctx, VISFX_REG_9211E8, 0);
 	if (!((d >> 2) & 7)) {
@@ -369,12 +373,12 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	const bool tex = ctx->Texture._MaxEnabledTexImageUnit >= 0;
 	const bool rt = visfx_has(vctx, VISFX_F_RETARGET);
 	const bool lit = !win && ctx->Light.Enabled;
-	struct visfx_renderbuffer *target, *ds;
+	struct visfx_renderbuffer *t[VISFX_MAX_TARGETS], *target, *ds;
 	const struct visfx_rt_format *f;
 	bool sphere;
 	GLfloat scale[3] = { 0 }, translate[3] = { 0 }, m[16], V[16];
 	uint64_t total;
-	unsigned p, unit;
+	unsigned p, unit, nt, k;
 
 	vctx->texgen_hw = !win && tex ? ctx->Texture.FixedFuncUnit[0].TexGenEnabled : 0;
 	sphere = visfx_tex_sphere_bits(ctx) != 0;
@@ -395,13 +399,16 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	}
 	if (total > vctx->max_dw)
 		return false;
-	target = visfx_renderbuffer(fb->_ColorDrawBuffers[0]);
+	nt = visfx_fb_card_targets(vctx, fb, t);
 	ds = visfx_fb_card_ds(vctx, fb);
-	if (!visfx_rb_card(target))
+	if (!nt)
 		return false;
-	visfx_rb_make_real(vctx, target);
+	target = t[0];
+	for (k = 0; k < nt; k++) {
+		visfx_rb_make_real(vctx, t[k]);
+		visfx_rb_push(vctx, t[k]);
+	}
 	visfx_rb_make_real(vctx, ds);
-	visfx_rb_push(vctx, target);
 	visfx_rb_push(vctx, ds);
 	if (tex && !visfx_tex_prepare(vctx))
 		return false;
@@ -414,7 +421,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	if (!win)
 		vctx->hw.rast |= visfx_clip_rast_bits(ctx);
 	visfx_state_emit(vctx);
-	visfx_emit_binding(vctx, target, ds);
+	visfx_emit_binding(vctx, t, nt, ds);
 	if (win) {
 		_mesa_get_viewport_xform(ctx, 0, scale, translate);
 		visfx_window_matrix(m);
@@ -437,11 +444,15 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	for (p = 0; p < VB->PrimitiveCount; p++)
 		if (VB->Primitive[p].count)
 			visfx_emit_prim(vctx, VB, f, &VB->Primitive[p], win, rt, unit, scale, translate);
-	visfx_rb_card_drawn(target);
+	for (k = 0; k < nt; k++) {
+		const gl_buffer_index b = fb->_ColorDrawBufferIndexes[k];
+
+		visfx_rb_card_drawn(t[k]);
+		if (t[k]->winsys && visfx_is_front(b))
+			vctx->front_dirty = true;
+	}
 	if (ds && ((ctx->Depth.Test && ctx->Depth.Mask) || _mesa_stencil_is_enabled(ctx)))
 		visfx_rb_card_drawn(ds);
-	if (target->winsys && fb->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)
-		vctx->front_dirty = true;
 	return true;
 }
 
@@ -481,7 +492,7 @@ static void visfx_depthpix_setup(struct visfx_context *vctx, struct visfx_render
 
 	visfx_state_compute(ctx, &vctx->hw, false, ds != NULL);
 	visfx_state_emit(vctx);
-	visfx_emit_binding(vctx, target, ds);
+	visfx_emit_binding(vctx, &target, 1, ds);
 	visfx_state(vctx, VISFX_PKT(2, VISFX_CLIP_MIN), clip_open, false);
 	visfx_state1(vctx, VISFX_GL_CMASK, vctx->hw.cmask);
 	visfx_rt_defaults(vctx);
@@ -528,7 +539,7 @@ bool visfx_draw_depth_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w
 
 	if (!visfx_has(vctx, VISFX_F_DRAWDEPTH) || (vctx->fallback & ~prim_only) ||
 	    ctx->Texture._MaxEnabledTexImageUnit >= 0 || ctx->Fog.Enabled || unpack->BufferObj ||
-	    !ds || !visfx_rb_card(target))
+	    !ds || fb->_NumColorDrawBuffers != 1 || !visfx_rb_card(target))
 		return false;
 	c0 = x;
 	c1 = x + (GLint)(width * zx);
@@ -604,7 +615,7 @@ done:
 		visfx_rb_card_drawn(target);
 		if ((ctx->Depth.Test && ctx->Depth.Mask) || _mesa_stencil_is_enabled(ctx))
 			visfx_rb_card_drawn(ds);
-		if (target->winsys && fb->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)
+		if (target->winsys && visfx_is_front(fb->_ColorDrawBufferIndexes[0]))
 			vctx->front_dirty = true;
 	}
 	free(zrow);

@@ -53,6 +53,41 @@ struct visfx_renderbuffer *visfx_fb_card_ds(struct visfx_context *vctx, struct g
 	return drb && srb && drb != srb ? NULL : ds;
 }
 
+/* buffer k's page distance to the first one in the high half, (desc >> 17) differences (stereo.md) */
+uint32_t visfx_buf_distance(const struct visfx_renderbuffer *vrb,
+			    const struct visfx_renderbuffer *first)
+{
+	const int d = (int)(vrb->bo->bmap >> 17) - (int)(first->bo->bmap >> 17);
+
+	return ((uint32_t)d & 0xffff) << 16;
+}
+
+/*
+ * The colour draw buffers the card draws in one pass, 0: software. Several (both eyes, front
+ * and back) through the multi buffer nibble: card surfaces of the same size and layout bits.
+ */
+unsigned visfx_fb_card_targets(struct visfx_context *vctx, struct gl_framebuffer *fb,
+			       struct visfx_renderbuffer *t[VISFX_MAX_TARGETS])
+{
+	unsigned n, k;
+
+	if (!fb || !fb->_NumColorDrawBuffers || fb->_NumColorDrawBuffers > VISFX_MAX_TARGETS ||
+	    (fb->_NumColorDrawBuffers > 1 && !visfx_has(vctx, VISFX_F_MULTIBUF)))
+		return 0;
+	n = fb->_NumColorDrawBuffers;
+	for (k = 0; k < n; k++) {
+		t[k] = visfx_renderbuffer(fb->_ColorDrawBuffers[k]);
+		if (!visfx_rb_card(t[k]))
+			return 0;
+		if (k && (t[k]->base.Base.Width != t[0]->base.Base.Width ||
+			  t[k]->base.Base.Height != t[0]->base.Base.Height ||
+			  t[k]->bo->fmt != t[0]->bo->fmt ||
+			  (t[k]->bo->bmap & 0x1ffff) != (t[0]->bo->bmap & 0x1ffff)))
+			return 0;
+	}
+	return n;
+}
+
 static void visfx_rb_release(struct visfx_renderbuffer *vrb)
 {
 	visfx_bo_reference(&vrb->bo, NULL);
@@ -272,7 +307,8 @@ static void visfx_unmap_renderbuffer(struct gl_context *ctx, struct gl_renderbuf
 		vrb->host_dirty = true;
 	/* CPU writes outside swrast (glAccum GL_RETURN) reach the real front at the next flush */
 	if ((vrb->map_mode & GL_MAP_WRITE_BIT) && vrb->winsys && ctx->DrawBuffer &&
-	    ctx->DrawBuffer->Attachment[BUFFER_FRONT_LEFT].Renderbuffer == rb)
+	    (ctx->DrawBuffer->Attachment[BUFFER_FRONT_LEFT].Renderbuffer == rb ||
+	     ctx->DrawBuffer->Attachment[BUFFER_FRONT_RIGHT].Renderbuffer == rb))
 		visfx_context(ctx)->front_dirty = true;
 	vrb->map_mode = 0;
 }
@@ -281,10 +317,12 @@ void visfx_span_render_start(struct gl_context *ctx)
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	unsigned i;
 
 	visfx_prepare_render(vctx);
-	if (fb && _mesa_is_winsys_fbo(fb) && _mesa_is_front_buffer_drawing(fb))
-		vctx->front_dirty = true;
+	for (i = 0; fb && _mesa_is_winsys_fbo(fb) && i < fb->_NumColorDrawBuffers; i++)
+		if (visfx_is_front(fb->_ColorDrawBufferIndexes[i]))
+			vctx->front_dirty = true;
 	visfx_tex_sync_sw(ctx);
 	_swrast_span_render_start(ctx);
 }

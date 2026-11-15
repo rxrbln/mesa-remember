@@ -320,24 +320,17 @@ void visfx_state_emit(struct visfx_context *vctx)
 	}
 }
 
-static bool visfx_target_card(struct gl_context *ctx)
-{
-	struct gl_framebuffer *fb = ctx->DrawBuffer;
-
-	return fb && fb->_NumColorDrawBuffers == 1 &&
-	       visfx_rb_card(visfx_renderbuffer(fb->_ColorDrawBuffers[0]));
-}
-
 void visfx_update_fallbacks(struct gl_context *ctx)
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
 	const bool ds_hw = visfx_fb_card_ds(vctx, fb) != NULL;
+	struct visfx_renderbuffer *targets[VISFX_MAX_TARGETS];
 	unsigned fb_bits = 0, i;
 
 	if (!visfx_has_draw(vctx))
 		fb_bits |= VISFX_FB_NOHW;
-	if (!visfx_target_card(ctx))
+	if (!visfx_fb_card_targets(vctx, fb, targets))
 		fb_bits |= VISFX_FB_TARGET;
 	if (ctx->RenderMode != GL_RENDER)
 		fb_bits |= VISFX_FB_RENDERMODE;

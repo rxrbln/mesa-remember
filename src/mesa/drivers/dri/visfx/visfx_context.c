@@ -100,17 +100,52 @@ void visfx_flush_drawable(struct visfx_context *vctx, __DRIdrawable *drawable)
 	visfx_cmd_flush(vctx, VISFX_SUBMIT_FLUSH);
 }
 
-/* back, and the fake front when single-buffered or front drawn / read; false: the next
- * prepare_render asks again */
+/* a front buffer of one eye drawn or read */
+static bool visfx_front_used(const struct gl_framebuffer *fb, gl_buffer_index front)
+{
+	unsigned i;
+
+	if (fb->_ColorReadBufferIndex == front)
+		return true;
+	for (i = 0; i < fb->_NumColorDrawBuffers; i++)
+		if (fb->_ColorDrawBufferIndexes[i] == front)
+			return true;
+	return false;
+}
+
+/* per eye: front request when single buffered or the front is drawn / read */
+static unsigned visfx_eye_attachments(struct gl_framebuffer *fb, gl_buffer_index front_idx,
+				      gl_buffer_index back_idx, unsigned dri_front,
+				      unsigned dri_back, unsigned *att)
+{
+	struct visfx_renderbuffer *front = visfx_fb_rb(fb, front_idx);
+	struct visfx_renderbuffer *back = visfx_fb_rb(fb, back_idx);
+	unsigned n = 0;
+
+	if (front && (!back || visfx_front_used(fb, front_idx))) {
+		att[n++] = dri_front;
+		att[n++] = 32;
+	}
+	if (back) {
+		att[n++] = dri_back;
+		att[n++] = 32;
+	}
+	return n;
+}
+
+/* back, and the fake front when single-buffered or front drawn / read, of both eyes; false:
+ * the next prepare_render asks again */
 static bool visfx_update_buffers(struct visfx_context *vctx, __DRIdrawable *drawable)
 {
 	__DRIscreen *screen = vctx->dri->driScreenPriv;
 	struct gl_framebuffer *fb = drawable->driverPrivate;
 	struct visfx_renderbuffer *front = visfx_fb_rb(fb, BUFFER_FRONT_LEFT);
 	struct visfx_renderbuffer *back = visfx_fb_rb(fb, BUFFER_BACK_LEFT);
-	unsigned attachments[4], n = 0;
+	struct visfx_renderbuffer *front_r = visfx_fb_rb(fb, BUFFER_FRONT_RIGHT);
+	struct visfx_renderbuffer *back_r = visfx_fb_rb(fb, BUFFER_BACK_RIGHT);
+	unsigned attachments[8], n;
 	__DRIbuffer *buffers;
-	bool ok = true, fake = false;
+	bool ok = true, fake = false, fake_r = false;
 	int count, k;
 
 	if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
@@ -121,15 +156,10 @@ static bool visfx_update_buffers(struct visfx_context *vctx, __DRIdrawable *draw
 	visfx_sync_framebuffer(vctx, fb);
 	visfx_cmd_flush(vctx, 0);
 
-	if (front && (!back || _mesa_is_front_buffer_drawing(fb) ||
-		      _mesa_is_front_buffer_reading(fb))) {
-		attachments[n++] = __DRI_BUFFER_FRONT_LEFT;
-		attachments[n++] = 32;
-	}
-	if (back) {
-		attachments[n++] = __DRI_BUFFER_BACK_LEFT;
-		attachments[n++] = 32;
-	}
+	n = visfx_eye_attachments(fb, BUFFER_FRONT_LEFT, BUFFER_BACK_LEFT, __DRI_BUFFER_FRONT_LEFT,
+				  __DRI_BUFFER_BACK_LEFT, attachments);
+	n += visfx_eye_attachments(fb, BUFFER_FRONT_RIGHT, BUFFER_BACK_RIGHT,
+				   __DRI_BUFFER_FRONT_RIGHT, __DRI_BUFFER_BACK_RIGHT, attachments + n);
 	if (!n) {
 		drawable->lastStamp = drawable->dri2.stamp;
 		return true;
@@ -139,8 +169,10 @@ static bool visfx_update_buffers(struct visfx_context *vctx, __DRIdrawable *draw
 							     drawable->loaderPrivate);
 	if (!buffers)
 		return false;
-	for (k = 0; k < count; k++)
+	for (k = 0; k < count; k++) {
 		fake |= buffers[k].attachment == __DRI_BUFFER_FAKE_FRONT_LEFT;
+		fake_r |= buffers[k].attachment == __DRI_BUFFER_FAKE_FRONT_RIGHT;
+	}
 	for (k = 0; k < count; k++) {
 		struct visfx_renderbuffer *vrb = NULL;
 
@@ -154,6 +186,15 @@ static bool visfx_update_buffers(struct visfx_context *vctx, __DRIdrawable *draw
 		case __DRI_BUFFER_FRONT_LEFT:
 			/* the real front of a window is the screen: drawn through the fake front */
 			vrb = fake ? NULL : front;
+			break;
+		case __DRI_BUFFER_BACK_RIGHT:
+			vrb = back_r;
+			break;
+		case __DRI_BUFFER_FAKE_FRONT_RIGHT:
+			vrb = front_r;
+			break;
+		case __DRI_BUFFER_FRONT_RIGHT:
+			vrb = fake_r ? NULL : front_r;
 			break;
 		default:
 			break;

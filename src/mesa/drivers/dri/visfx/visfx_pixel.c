@@ -71,7 +71,7 @@ static bool visfx_clip_rect(const struct gl_framebuffer *fb, int *x, int *y, int
 static void visfx_target_written(struct gl_context *ctx, struct visfx_renderbuffer *vrb)
 {
 	visfx_rb_card_drawn(vrb);
-	if (vrb->winsys && ctx->DrawBuffer->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)
+	if (vrb->winsys && visfx_is_front(ctx->DrawBuffer->_ColorDrawBufferIndexes[0]))
 		visfx_context(ctx)->front_dirty = true;
 }
 
