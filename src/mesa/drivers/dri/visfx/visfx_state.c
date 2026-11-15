@@ -26,7 +26,7 @@ static const char *const visfx_fb_names[VISFX_FB_NBITS] = {
 	"two-sided lighting (per primitive facing)",
 	"fog (linear parameter placement open)",
 	"stencil test (depth / stencil buffer not on the card)",
-	"depth test (3D Z buffer binding open)",
+	"depth test (depth buffer not on the card)",
 	"scissor (clip rectangle 0xe00900 inferred)",
 	"blend equation, separate or constant factors",
 	"face culling (cull enable register open)",
@@ -239,6 +239,7 @@ void visfx_update_fallbacks(struct gl_context *ctx)
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	const bool ds_hw = visfx_has(vctx, VISFX_F_DEPTH) && visfx_rb_on_card(visfx_fb_ds(fb));
 	unsigned fb_bits = 0, i;
 
 	if (!visfx_has_draw(vctx))
@@ -253,9 +254,9 @@ void visfx_update_fallbacks(struct gl_context *ctx)
 		fb_bits |= VISFX_FB_TWOSIDE;
 	if (ctx->Fog.Enabled)
 		fb_bits |= VISFX_FB_FOG;
-	if (_mesa_stencil_is_enabled(ctx))
+	if (_mesa_stencil_is_enabled(ctx) && !ds_hw)
 		fb_bits |= VISFX_FB_STENCIL;
-	if (ctx->Depth.Test && fb && fb->Visual.depthBits)
+	if (ctx->Depth.Test && fb && fb->Visual.depthBits && !ds_hw)
 		fb_bits |= VISFX_FB_DEPTH;
 	if (ctx->Scissor.EnableFlags)
 		fb_bits |= VISFX_FB_SCISSOR;

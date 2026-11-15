@@ -3,8 +3,8 @@
  * HP VISUALIZE-FX5/FX10 clears
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
- * Card colour buffers: the X solid fill (legoSolid_PolyFillRect) on clearBufferRects' 0xb2c800
- * port; depth / stencil by swrast (doFastZClear values and the Z layout are open).
+ * Card buffers: the X solid fill (legoSolid_PolyFillRect) on clearBufferRects' 0xb2c800 port,
+ * Z surfaces as 32 bpp pixels depth << 8 | stencil; doFastZClear behind the fastclear feature.
  */
 #include "main/framebuffer.h"
 #include "main/macros.h"
@@ -63,6 +63,87 @@ static bool visfx_fill(struct visfx_context *vctx, struct visfx_renderbuffer *vr
 	return true;
 }
 
+/*
+ * makeZPixelsReal: a rectangle engine self copy in the resolve mode (gl-buffers.md); the
+ * caller's mode, clear word and Z binding are inferred
+ */
+void visfx_rb_make_real(struct visfx_context *vctx, struct visfx_renderbuffer *vrb)
+{
+	if (!vrb || !vrb->fast_cleared)
+		return;
+	vrb->fast_cleared = false;
+	if (!visfx_cmd_space(vctx, 10 * 2))
+		return;
+	visfx_2d_begin(vctx);
+	visfx_reg(vctx, VISFX_FC_MODE, VISFX_FC_RESOLVE);
+	visfx_reg(vctx, VISFX_ZBUF(0), vrb->fc_word);
+	visfx_reg(vctx, VISFX_CMD, vrb->bo->fmt << 24);
+	visfx_reg(vctx, VISFX_SRC_FMT, vrb->bo->fmt << 24);
+	visfx_reg(vctx, VISFX_SRC_BMAP, vrb->bo->bmap);
+	visfx_reg(vctx, VISFX_DST_BMAP, vrb->bo->bmap);
+	visfx_reg(vctx, VISFX_RECT_SIZE2, VISFX_XY(vrb->fc_w, vrb->fc_h));
+	visfx_reg(vctx, VISFX_RECT_ORIGIN2, VISFX_XY(vrb->fc_x, vrb->fc_y));
+	visfx_reg(vctx, VISFX_RECT_SRC_START, VISFX_XY(vrb->fc_x, vrb->fc_y));
+	visfx_reg(vctx, VISFX_FC_MODE, 0);
+	visfx_rb_card_drawn(vrb);
+}
+
+/* doFastZClear: the fill in fast clear write mode, made real before the next use */
+static bool visfx_fast_z_clear(struct visfx_context *vctx, struct visfx_renderbuffer *vrb, int x,
+			       int y, int w, int h, uint32_t word)
+{
+	const int cy = (int)vrb->base.Base.Height - (y + h);
+
+	if (vrb->fast_cleared && (vrb->fc_x != x || vrb->fc_y != cy || vrb->fc_w != w || vrb->fc_h != h))
+		visfx_rb_make_real(vctx, vrb);
+	if (!visfx_cmd_space(vctx, 4 * 2 + 1 + VISFX_FILL_DW + 2))
+		return false;
+	visfx_2d_begin(vctx);
+	/* inferred: X's write setup mode; 0x9211c8 and 0x921108 (open) as the clear word and init mask */
+	visfx_reg(vctx, VISFX_FC_MODE, VISFX_FC_WRITE);
+	visfx_out(vctx, VISFX_PKT(2, VISFX_ZBUF(0)));
+	visfx_out(vctx, word);
+	visfx_out(vctx, word);
+	visfx_reg(vctx, VISFX_ZMASK, 0xffffff00);
+	if (!visfx_fill(vctx, vrb, x, y, w, h, word, 0xffffffff) || !visfx_cmd_space(vctx, 2))
+		return false;
+	visfx_reg(vctx, VISFX_FC_MODE, 0);
+	vrb->fast_cleared = true;
+	vrb->fc_x = x;
+	vrb->fc_y = cy;
+	vrb->fc_w = w;
+	vrb->fc_h = h;
+	vrb->fc_word = word;
+	return true;
+}
+
+/* depth / stencil of a Z surface on the card: one fill under the depth / stencil plane masks */
+static GLbitfield visfx_clear_ds_hw(struct gl_context *ctx, GLbitfield mask)
+{
+	struct visfx_context *vctx = visfx_context(ctx);
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	struct visfx_renderbuffer *ds = visfx_fb_ds(fb);
+	const int x = fb->_Xmin, y = fb->_Ymin, w = fb->_Xmax - fb->_Xmin, h = fb->_Ymax - fb->_Ymin;
+	const uint32_t word = VISFX_ZWORD((uint32_t)(ctx->Depth.Clear * 16777215.0 + 0.5),
+					  ctx->Stencil.Clear & 0xf);
+	uint32_t pmask = 0;
+	bool ok;
+
+	if (!visfx_has(vctx, VISFX_F_DEPTH) || !visfx_rb_on_card(ds) || !ds->ds)
+		return mask;
+	if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask)
+		pmask |= 0xffffff00;
+	if ((mask & BUFFER_BIT_STENCIL) && fb->Visual.stencilBits)
+		pmask |= ctx->Stencil.WriteMask[0] & 0xf;
+	if (w <= 0 || h <= 0 || !pmask)
+		ok = true;
+	else if (visfx_has(vctx, VISFX_F_FASTCLEAR) && pmask == (fb->Visual.stencilBits ? 0xffffff0f : 0xffffff00))
+		ok = visfx_fast_z_clear(vctx, ds, x, y, w, h, word);
+	else
+		ok = visfx_fill(vctx, ds, x, y, w, h, word, pmask);
+	return ok ? mask & ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL) : mask;
+}
+
 /* the colour buffers of mask cleared on the card, the rest left in the returned mask */
 static GLbitfield visfx_clear_color_hw(struct gl_context *ctx, GLbitfield mask)
 {
@@ -105,6 +186,8 @@ void visfx_clear(struct gl_context *ctx, GLbitfield mask)
 	_mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
 	if (mask & BUFFER_BITS_COLOR)
 		mask = visfx_clear_color_hw(ctx, mask);
+	if (mask & (BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL))
+		mask = visfx_clear_ds_hw(ctx, mask);
 	if (mask)
 		_swrast_Clear(ctx, mask);
 }

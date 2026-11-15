@@ -36,7 +36,22 @@
 /* 24 bit drawables: plane mask with the top byte set (legoSolid_PolyFillRect) */
 #define  VISFX_PMASK_24			0xff000000
 #define VISFX_CLIP_REC			0xa0086c
+#define VISFX_DST_DESC			0xa008a0	/* window / aperture descriptor */
 #define VISFX_DST_BMAP			0xa008a4
+#define VISFX_SRC_BMAP			0xa008a8
+#define VISFX_SRC_FMT			0xa0080c	/* source format << 24 */
+#define VISFX_ORIGIN3D			0x920818	/* 0xa00818 with x negated (legoSetupHardwareAccess) */
+#define VISFX_ZBUF(k)			(0x9211c4 + 4 * (k))	/* Z descriptor per buffer record */
+#define VISFX_FC_MODE			0x9211d8	/* 0 normal, 0x20000 fast clear write, 0x60000 resolve */
+#define  VISFX_FC_WRITE			0x20000
+#define  VISFX_FC_RESOLVE		0x60000
+#define VISFX_ZMASK			0x921108	/* 0xffffff00 at init (legoInitMiscHardware) */
+/* rectangle engine self copy of makeZPixelsReal: size, origin, source + start */
+#define VISFX_RECT_SIZE2		0xb24000
+#define VISFX_RECT_ORIGIN2		0xb20000
+#define VISFX_RECT_SRC_START		0xb3cc10
+/* Z word: depth << 8 | stencil (doFastZClear clear word, inferred layout) */
+#define VISFX_ZWORD(z24, s)		(((uint32_t)(z24) << 8) | ((uint32_t)(s) & 0xff))
 /* clip extents: 0xac1050 first corner, 0xac1054 second (x << 16 | y) */
 #define VISFX_CLIP_MIN			0xac1050
 #define VISFX_ENGINE_CTRL		0xb08000

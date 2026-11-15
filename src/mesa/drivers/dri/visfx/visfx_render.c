@@ -8,6 +8,7 @@
  */
 #include "main/framebuffer.h"
 #include "main/macros.h"
+#include "main/stencil.h"
 #include "main/viewport.h"
 #include "math/m_matrix.h"
 #include "swrast_setup/swrast_setup.h"
@@ -272,7 +273,39 @@ static void visfx_window_matrix(GLfloat W[16])
 	W[10] = VISFX_ZMAX;
 }
 
-#define VISFX_XFORM_DW	(2 + 3 + 2 * 17 + 3 + 5 + 2 + 2)
+#define VISFX_XFORM_DW	(8 * 2 + 6 + 3 + 2 * 17 + 3 + 5 + 2 + 2)
+
+/*
+ * legoSetupHardwareAccess (gl-buffers.md): colour descriptor D as the 2D destination
+ * (format 0: D & ~3 plus 0xa008a0), origin at the bottom row; Z words per buffer record
+ */
+static void visfx_emit_binding(struct visfx_context *vctx, struct visfx_renderbuffer *target,
+			       struct visfx_renderbuffer *ds)
+{
+	const uint32_t d = target->bo->bmap, origin = (target->base.Base.Height - 1) << 16;
+	uint32_t z[5];
+	unsigned k;
+
+	/* inferred: the 3D command and source words of ctx+0x170 as the destination format */
+	visfx_state1(vctx, VISFX_CMD, target->bo->fmt << 24);
+	visfx_state1(vctx, VISFX_SRC_FMT, target->bo->fmt << 24);
+	visfx_state1(vctx, VISFX_REG_9211E8, 0);
+	if (!((d >> 2) & 7)) {
+		visfx_state1(vctx, VISFX_DST_BMAP, d & ~3u);
+		visfx_state1(vctx, VISFX_DST_DESC, d);
+	} else {
+		visfx_state1(vctx, VISFX_DST_BMAP, d);
+		visfx_state1(vctx, VISFX_SRC_BMAP, d);
+	}
+	visfx_state1(vctx, VISFX_PIX_OFFSET, origin);
+	visfx_state1(vctx, VISFX_ORIGIN3D, origin);
+	/* inferred: record word 1 as the Z descriptor of all five records */
+	if (ds) {
+		for (k = 0; k < 5; k++)
+			z[k] = ds->bo->bmap;
+		visfx_state(vctx, VISFX_PKT(5, VISFX_ZBUF(0)), z, false);
+	}
+}
 
 /*
  * Window setup and transform of a batch (gl-xform.md sections 1, 2, 5):
@@ -292,8 +325,6 @@ static void visfx_emit_xform(struct visfx_context *vctx, struct visfx_renderbuff
 
 	static const uint32_t clip_open[2] = { 0, VISFX_CLIP_OPEN_MAX };
 
-	/* inferred: the 3D colour binding is the 2D destination descriptor */
-	visfx_state1(vctx, VISFX_DST_BMAP, target->bo->bmap);
 	/* 2D clip extents fully open as legoWindowSetup */
 	visfx_state(vctx, VISFX_PKT(2, VISFX_CLIP_MIN), clip_open, false);
 	visfx_state_floats(vctx, VISFX_GA_MATRIX_A, obj_to_win, 16);
@@ -314,7 +345,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
 	const bool tex = ctx->Texture._MaxEnabledTexImageUnit >= 0;
 	const bool rt = visfx_has(vctx, VISFX_F_RETARGET);
-	struct visfx_renderbuffer *target;
+	struct visfx_renderbuffer *target, *ds;
 	const struct visfx_rt_format *f;
 	GLfloat scale[3] = { 0 }, translate[3] = { 0 }, m[16], V[16];
 	uint64_t total;
@@ -338,7 +369,10 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	if (total > vctx->max_dw)
 		return false;
 	target = visfx_renderbuffer(fb->_ColorDrawBuffers[0]);
+	ds = visfx_has(vctx, VISFX_F_DEPTH) && visfx_rb_on_card(visfx_fb_ds(fb)) ? visfx_fb_ds(fb) : NULL;
 	visfx_rb_push(vctx, target);
+	visfx_rb_push(vctx, ds);
+	visfx_rb_make_real(vctx, ds);
 	if (tex && !visfx_tex_prepare(vctx))
 		return false;
 	if (!visfx_cmd_space(vctx, total))
@@ -346,6 +380,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 
 	visfx_state_compute(ctx, &vctx->hw);
 	visfx_state_emit(vctx);
+	visfx_emit_binding(vctx, target, ds);
 	if (win) {
 		_mesa_get_viewport_xform(ctx, 0, scale, translate);
 		visfx_window_matrix(m);
@@ -364,6 +399,8 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 		if (VB->Primitive[p].count)
 			visfx_emit_prim(vctx, VB, f, &VB->Primitive[p], win, rt, unit, scale, translate);
 	visfx_rb_card_drawn(target);
+	if (ds && ((ctx->Depth.Test && ctx->Depth.Mask) || _mesa_stencil_is_enabled(ctx)))
+		visfx_rb_card_drawn(ds);
 	if (target->winsys && fb->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)
 		vctx->front_dirty = true;
 	return true;

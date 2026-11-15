@@ -3,9 +3,10 @@
  * HP VISUALIZE-FX5/FX10 renderbuffers
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
- * DRI2 / CARD colour buffers: SYSTEM ones drawn by swrast in place, CARD ones through a
- * SYSTEM stage moved by XFER; depth / stencil in swrast storage.
+ * DRI2 / CARD buffers: SYSTEM ones drawn by swrast in place, CARD ones (colour, depth with
+ * the depth feature) through a SYSTEM stage; card rows run top first as the 2D engine's.
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #include "main/mtypes.h"
 #include "main/fbobject.h"
 #include "main/formats.h"
+#include "main/macros.h"
 #include "main/framebuffer.h"
 #include "main/renderbuffer.h"
 #include "swrast/swrast.h"
@@ -23,7 +25,16 @@
 /* window buffers keep X's row order (top first), FBO buffers GL's */
 bool visfx_rb_flipped(const struct visfx_renderbuffer *vrb)
 {
-	return vrb->winsys;
+	return vrb->winsys || visfx_rb_on_card(vrb);
+}
+
+/* the depth / stencil renderbuffer of fb */
+struct visfx_renderbuffer *visfx_fb_ds(struct gl_framebuffer *fb)
+{
+	struct visfx_renderbuffer *vrb = fb ? visfx_renderbuffer(fb->Attachment[BUFFER_DEPTH].Renderbuffer)
+					    : NULL;
+
+	return vrb ? vrb : fb ? visfx_renderbuffer(fb->Attachment[BUFFER_STENCIL].Renderbuffer) : NULL;
 }
 
 static void visfx_rb_release(struct visfx_renderbuffer *vrb)
@@ -113,6 +124,7 @@ static void visfx_rb_fetch(struct visfx_context *vctx, struct visfx_renderbuffer
 
 	if (vrb->host_valid || vrb->noxfer)
 		return;
+	visfx_rb_make_real(vctx, vrb);
 	if (whole) {
 		y = 0;
 		h = rb->Height;
@@ -128,15 +140,70 @@ static void visfx_rb_fetch(struct visfx_context *vctx, struct visfx_renderbuffer
 		vrb->host_valid = true;
 }
 
+/*
+ * Raw 32 bit words through the host data port (legoVmToFb_FullDepthBlt, the texel writer's
+ * 30 word bursts): XFER keeps only 24 bits of a pixel, Z words need all 32
+ */
+static bool visfx_upload_words(struct visfx_context *vctx, const struct visfx_bo *bo,
+			       const GLubyte *src, unsigned pitch, unsigned w, unsigned h)
+{
+	const unsigned row_dw = w + DIV_ROUND_UP(w, VISFX_TEX_BURST) + 2;
+	const unsigned setup_dw = 8 * 2 + 3, end_dw = 2;
+	unsigned rows, y0, y, x;
+
+	if (setup_dw + end_dw + row_dw > vctx->max_dw)
+		return false;
+	rows = (vctx->max_dw - setup_dw - end_dw) / row_dw;
+	for (y0 = 0; y0 < h; y0 += rows) {
+		const unsigned n = MIN2(rows, h - y0);
+
+		if (!visfx_cmd_space(vctx, setup_dw + end_dw + n * row_dw))
+			return false;
+		visfx_2d_begin(vctx);
+		visfx_reg(vctx, VISFX_OP_MARK, VISFX_OP_BEGIN);
+		visfx_reg(vctx, VISFX_CMD, bo->fmt << 24);
+		visfx_reg(vctx, VISFX_PMASK, 0xffffffff);
+		visfx_reg(vctx, VISFX_PIX_OFFSET, 0);
+		visfx_out(vctx, VISFX_PKT(2, VISFX_CLIP_MIN));
+		visfx_out(vctx, 0);
+		visfx_out(vctx, VISFX_XY(w, h));
+		visfx_reg(vctx, VISFX_CLIP_REC, 0);
+		visfx_reg(vctx, VISFX_ROP, 0);
+		visfx_reg(vctx, VISFX_REG_9211E8, 0);
+		visfx_reg(vctx, VISFX_DST_BMAP, bo->bmap);
+		for (y = y0; y < y0 + n; y++) {
+			const uint32_t *s = (const uint32_t *)(const void *)(src + (size_t)y * pitch);
+
+			visfx_reg(vctx, VISFX_HOST_START, y << 16);
+			for (x = 0; x < w; x++) {
+				if (!(x % VISFX_TEX_BURST))
+					visfx_out(vctx, VISFX_PKT(MIN2(VISFX_TEX_BURST, w - x),
+								  VISFX_HOST_DATA));
+				visfx_out(vctx, s[x]);
+			}
+		}
+		visfx_reg(vctx, VISFX_OP_MARK, VISFX_OP_END);
+	}
+	return true;
+}
+
 /* CPU writes of a CARD buffer to the card before the card or X uses it */
 void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb)
 {
 	struct gl_renderbuffer *rb;
 	int ret;
 
-	if (!visfx_rb_card(vrb) || !vrb->host_dirty || !vrb->stage || vrb->noxfer)
+	if (!visfx_rb_on_card(vrb) || !vrb->host_dirty || !vrb->stage || vrb->noxfer)
 		return;
 	rb = &vrb->base.Base;
+	if (vrb->ds) {
+		/* inferred: the Z surface takes host data words as a 32 bpp destination */
+		if (!visfx_upload_words(vctx, vrb->bo, vrb->stage->map, vrb->pitch, rb->Width,
+					rb->Height))
+			visfx_xfer_failed(vctx, vrb, "to the card", -EINVAL);
+		vrb->host_dirty = false;
+		return;
+	}
 	visfx_cmd_flush(vctx, 0);
 	ret = visfx_xfer(vctx->screen->fd, VISFX_XFER_TO_CARD, vrb->bo, vrb->stage, 0, vrb->pitch,
 			 0, 0, rb->Width, rb->Height);
@@ -170,8 +237,8 @@ static void visfx_map_renderbuffer(struct gl_context *ctx, struct gl_renderbuffe
 	struct visfx_renderbuffer *vrb = visfx_renderbuffer(rb);
 	GLubyte *base = NULL;
 
-	/* depth / stencil and FBO buffers in swrast storage */
-	if (!vrb || vrb->ds || (!vrb->winsys && !vrb->bo)) {
+	/* host-only depth / stencil and FBO buffers in swrast storage */
+	if (!vrb || (!vrb->winsys && !visfx_rb_on_card(vrb))) {
 		_swrast_map_soft_renderbuffer(ctx, rb, x, y, w, h, mode, out_map, out_stride, flip_y);
 		return;
 	}
@@ -185,7 +252,7 @@ static void visfx_map_renderbuffer(struct gl_context *ctx, struct gl_renderbuffe
 			visfx_bo_reference(&vrb->bo, NULL);
 			base = NULL;
 		}
-	} else if (visfx_rb_card(vrb) && visfx_rb_stage(vctx, vrb)) {
+	} else if (visfx_rb_on_card(vrb) && visfx_rb_stage(vctx, vrb)) {
 		visfx_rb_fetch(vctx, vrb, y, h, mode != GL_MAP_READ_BIT);
 		base = vrb->stage->map;
 	}
@@ -210,11 +277,11 @@ static void visfx_unmap_renderbuffer(struct gl_context *ctx, struct gl_renderbuf
 {
 	struct visfx_renderbuffer *vrb = visfx_renderbuffer(rb);
 
-	if (!vrb || vrb->ds || (!vrb->winsys && !vrb->bo)) {
+	if (!vrb || (!vrb->winsys && !visfx_rb_on_card(vrb))) {
 		_swrast_unmap_soft_renderbuffer(ctx, rb);
 		return;
 	}
-	if ((vrb->map_mode & GL_MAP_WRITE_BIT) && visfx_rb_card(vrb) && vrb->stage && !vrb->noxfer)
+	if ((vrb->map_mode & GL_MAP_WRITE_BIT) && visfx_rb_on_card(vrb) && vrb->stage && !vrb->noxfer)
 		vrb->host_dirty = true;
 	vrb->map_mode = 0;
 }
@@ -307,15 +374,23 @@ static GLboolean visfx_rb_storage(struct gl_context *ctx, struct gl_renderbuffer
 			fprintf(stderr, "visfx: no %ux%u CARD image surface, swrast storage\n",
 				width, height);
 	}
-	if (!vctx->soft_storage(ctx, rb, internalFormat, width, height))
-		return GL_FALSE;
-	if (hw && (base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL)) {
-		/* stub: Z transfers and the 3D Z buffer binding are open, host storage stays current */
+	/* Z words depth << 8 | stencil as Mesa's S8_UINT_Z24 / X8_UINT_Z24 (inferred layout) */
+	if (width && height && visfx_has(vctx, VISFX_F_DEPTH) &&
+	    (base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL)) {
 		vrb->bo = visfx_bo_create_card(vctx->screen->fd, VISFX_SURF_DEPTH, width, height, 0);
-		if (!vrb->bo && vctx->debug)
+		if (vrb->bo) {
+			rb->Format = base == GL_DEPTH_STENCIL ? MESA_FORMAT_S8_UINT_Z24_UNORM
+							      : MESA_FORMAT_X8_UINT_Z24_UNORM;
+			rb->InternalFormat = internalFormat;
+			rb->_BaseFormat = base;
+			rb->Width = width;
+			rb->Height = height;
+			return GL_TRUE;
+		}
+		if (vctx->debug)
 			fprintf(stderr, "visfx: no %ux%u CARD depth surface\n", width, height);
 	}
-	return GL_TRUE;
+	return vctx->soft_storage(ctx, rb, internalFormat, width, height);
 }
 
 static struct visfx_renderbuffer *visfx_alloc_rb(GLuint name)

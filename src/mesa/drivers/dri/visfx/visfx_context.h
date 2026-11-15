@@ -50,6 +50,9 @@ struct visfx_renderbuffer {
 	bool host_dirty;	/* the stage is newer than the card */
 	bool noxfer;		/* transfers refused: host copy only */
 	GLbitfield map_mode;
+	bool fast_cleared;	/* Z cleared by the fast clear, pixels not real yet */
+	int fc_x, fc_y, fc_w, fc_h;	/* its card rectangle */
+	uint32_t fc_word;
 };
 
 #define VISFX_RB_CLASS		0x7f5a0001
@@ -59,10 +62,16 @@ static inline struct visfx_renderbuffer *visfx_renderbuffer(struct gl_renderbuff
 	return rb && rb->ClassID == VISFX_RB_CLASS ? (struct visfx_renderbuffer *)rb : NULL;
 }
 
+/* a buffer in card memory */
+static inline bool visfx_rb_on_card(const struct visfx_renderbuffer *vrb)
+{
+	return vrb && vrb->bo && vrb->bo->domain == VISFX_GEM_CARD && vrb->bo->bmap;
+}
+
 /* a colour buffer the card draws into */
 static inline bool visfx_rb_card(const struct visfx_renderbuffer *vrb)
 {
-	return vrb && !vrb->ds && vrb->bo && vrb->bo->domain == VISFX_GEM_CARD && vrb->bo->bmap;
+	return visfx_rb_on_card(vrb) && !vrb->ds;
 }
 
 /*
@@ -205,8 +214,13 @@ static inline void visfx_state1(struct visfx_context *vctx, uint32_t reg, uint32
 /* 2D sequences write registers the 3D state shares: re-sent by the next draw */
 static inline void visfx_2d_begin(struct visfx_context *vctx)
 {
-	visfx_shadow_forget(vctx, VISFX_DST_BMAP);
-	visfx_shadow_forget(vctx, VISFX_CLIP_MIN);
+	static const uint32_t regs[] = { VISFX_DST_BMAP, VISFX_DST_DESC, VISFX_SRC_BMAP, VISFX_CMD,
+					 VISFX_SRC_FMT, VISFX_PIX_OFFSET, VISFX_CLIP_MIN,
+					 VISFX_REG_9211E8, VISFX_ZBUF(0) };
+	unsigned i;
+
+	for (i = 0; i < sizeof(regs) / sizeof(regs[0]); i++)
+		visfx_shadow_forget(vctx, regs[i]);
 }
 
 static inline void visfx_out(struct visfx_context *vctx, uint32_t w)
@@ -230,6 +244,8 @@ bool visfx_rb_set_dri2(struct visfx_context *vctx, struct visfx_renderbuffer *vr
 bool visfx_rb_flipped(const struct visfx_renderbuffer *vrb);
 void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
 void visfx_rb_card_drawn(struct visfx_renderbuffer *vrb);
+void visfx_rb_make_real(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
+struct visfx_renderbuffer *visfx_fb_ds(struct gl_framebuffer *fb);
 void visfx_sync_framebuffer(struct visfx_context *vctx, struct gl_framebuffer *fb);
 void visfx_init_buffer_funcs(struct dd_function_table *functions);
 void visfx_span_render_start(struct gl_context *ctx);
