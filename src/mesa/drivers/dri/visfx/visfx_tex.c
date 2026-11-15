@@ -293,11 +293,12 @@ bool visfx_tex_hw_ok(struct gl_context *ctx)
 	if (!img || img->Border || !visfx_tex_fmt(code) || img->TexFormat != visfx_tex_fmt(code)->format)
 		return false;
 	samp = _mesa_get_samplerobj(ctx, 0);
-	/* no LOD clamp or bias register is known */
+	/* no LOD bias on the card (gl-tex3.md); MIN / MAX_LOD only by the levels sent */
 	if (visfx_wrap_code(samp->Attrib.WrapS) < 0 ||
 	    (t->Target != GL_TEXTURE_1D && visfx_wrap_code(samp->Attrib.WrapT) < 0) ||
 	    (t->Target == GL_TEXTURE_3D && visfx_wrap_code(samp->Attrib.WrapR) < 0) ||
-	    samp->Attrib.MinLod != -1000.0f || samp->Attrib.MaxLod != 1000.0f ||
+	    (!visfx_has(vctx, VISFX_F_LODCLAMP) &&
+	     (samp->Attrib.MinLod != -1000.0f || samp->Attrib.MaxLod != 1000.0f)) ||
 	    samp->Attrib.LodBias != 0.0f || ctx->Texture.Unit[0].LodBias != 0.0f)
 		return false;
 	return visfx_env(ctx->Texture.FixedFuncUnit[0].EnvMode, code) != NULL;
@@ -336,13 +337,27 @@ uint32_t visfx_tex_rast_bits(struct gl_context *ctx)
 	return (s & S_BIT ? 1u << 28 : 0) | (s & T_BIT ? 1u << 27 : 0);
 }
 
-/* levels sent (all only for mipmap filters) and k0 = log2 of the largest base dimension */
-static unsigned visfx_tex_levels(const struct gl_texture_object *t, unsigned *k0)
+/*
+ * Levels sent from *first: [BASE, MAX_LEVEL] for mipmap filters, MIN / MAX_LOD rounded into
+ * that range; k0 = log2 of the first level's largest dimension
+ */
+static unsigned visfx_tex_levels(struct gl_context *ctx, const struct gl_texture_object *t,
+				 unsigned *first, unsigned *k0)
 {
-	const struct gl_texture_image *img = t->Image[0][t->Attrib.BaseLevel];
+	const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, 0);
+	const int base = t->Attrib.BaseLevel;
+	const struct gl_texture_image *img;
+	int lo = base, hi = base;
 
+	if (_mesa_is_mipmap_filter(samp)) {
+		hi = t->_MaxLevel;
+		lo = CLAMP(base + util_iround(CLAMP(samp->Attrib.MinLod, -32.0f, 32.0f)), base, hi);
+		hi = CLAMP(base + util_iround(CLAMP(samp->Attrib.MaxLod, -32.0f, 32.0f)), lo, hi);
+	}
+	img = t->Image[0][lo];
+	*first = lo;
 	*k0 = util_logbase2(MAX3(img->Width, img->Height, img->Depth));
-	return _mesa_is_mipmap_filter(&t->Sampler) ? t->_MaxLevel - t->Attrib.BaseLevel + 1 : 1;
+	return hi - lo + 1;
 }
 
 /* one slice of a level at card x0, rows from ybase */
@@ -425,13 +440,13 @@ bool visfx_tex_prepare(struct visfx_context *vctx)
 	struct gl_context *ctx = &vctx->ctx;
 	struct gl_texture_object *t = visfx_tex_current(ctx);
 	struct visfx_texture_object *vt = (struct visfx_texture_object *)t;
-	unsigned i, k0, n;
+	unsigned i, k0, n, first;
 
 	if (!t)
 		return true;
-	n = visfx_tex_levels(t, &k0);
+	n = visfx_tex_levels(ctx, t, &first, &k0);
 	for (i = 0; i < n; i++) {
-		const unsigned level = t->Attrib.BaseLevel + i;
+		const unsigned level = first + i;
 		struct gl_texture_image *img = t->Image[0][level];
 		struct visfx_tex_level *lv = visfx_tex_level(vt, level);
 
@@ -482,9 +497,9 @@ uint32_t visfx_tex_poly_bits(struct gl_context *ctx)
 unsigned visfx_tex_emit_dw(struct gl_context *ctx)
 {
 	struct gl_texture_object *t = visfx_tex_current(ctx);
-	unsigned k0;
+	unsigned k0, first;
 
-	return t ? 17 + 4 * 2 + 2 * visfx_tex_levels(t, &k0) +
+	return t ? 17 + 5 * 2 + 2 * visfx_tex_levels(ctx, t, &first, &k0) +
 		   2 * 4 * util_bitcount(visfx_context(ctx)->texgen_hw) : 0;
 }
 
@@ -527,7 +542,7 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	const unsigned code = t ? visfx_tex_obj_code(t) : 0;
 	const struct visfx_env_fields *env;
 	uint32_t param, c[4];
-	unsigned i, k0, n;
+	unsigned i, k0, n, first;
 	int wr;
 
 	if (!t)
@@ -564,9 +579,11 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	visfx_state1(vctx, VISFX_TEX_BORDER, visfx_border_word(code, samp->Attrib.state.border_color.f));
 
 	/* the control word 0xce5800 carries only the fog code (visfx_state.c), its texture fields are open */
-	n = visfx_tex_levels(t, &k0);
+	n = visfx_tex_levels(ctx, t, &first, &k0);
+	vctx->tex_levels = (vctx->tex_levels & ~VISFX_TEXL_COUNT_MASK) | VISFX_TEXL_COUNT(n);
+	visfx_state1(vctx, VISFX_TEX_LEVELS, vctx->tex_levels);
 	for (i = 0; i < n; i++)
-		visfx_state1(vctx, VISFX_TEX_LEVEL(k0 - i), vt->lv[t->Attrib.BaseLevel + i].bo->bmap);
+		visfx_state1(vctx, VISFX_TEX_LEVEL(k0 - i), vt->lv[first + i].bo->bmap);
 }
 
 /*

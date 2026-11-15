@@ -180,6 +180,9 @@
 #define  VISFX_TEXP_FIELDS		(VISFX_TEXP_TARGET(3) | VISFX_TEXP_BIT22 | VISFX_TEXP_MIN(7) | \
 					 VISFX_TEXP_MAG_LINEAR | VISFX_TEXP_FMT_HI_MASK | \
 					 VISFX_TEXP_WRAP_MASK)
+#define VISFX_TEX_LEVELS		0xce5060	/* bits 28..24 level count - 1, others open (gl-tex3.md) */
+#define  VISFX_TEXL_COUNT(n)		((uint32_t)((n) - 1) << 24)
+#define  VISFX_TEXL_COUNT_MASK		(0x1fu << 24)
 /* level descriptor of the mip level with largest dimension 2^k (changeTextureMap, gl-left.md) */
 #define VISFX_TEX_LEVEL(k)		(0xce5300 + 4 * (k))
 #define VISFX_TEX_ENV			0xd20420	/* per mode / format code fields, meaning open */

@@ -90,6 +90,7 @@ enum visfx_feature {
 	VISFX_F_TEX,		/* textures on the card */
 	VISFX_F_TEX3D,		/* 3D textures on the card */
 	VISFX_F_COPYTEX,	/* glCopyTexSubImage by the 2D copy into the texture level */
+	VISFX_F_LODCLAMP,	/* MIN / MAX_LOD as the range of levels sent */
 	VISFX_F_DEPTH,		/* depth / stencil buffers on the card */
 	VISFX_F_FASTCLEAR,	/* 0x9211d8 fast clears */
 	VISFX_F_SCISSOR,	/* scissor as the 0xe00900 clip rectangle */
@@ -172,6 +173,7 @@ struct visfx_context {
 	struct visfx_hw_state hw;	/* words of the next hardware draw */
 	bool depth_bits_valid;		/* hw.depth bits 9/8 computed once */
 	uint32_t tex_param, tex_env;	/* shadows of 0xce5810 / 0xd20420 */
+	uint32_t tex_levels;		/* shadow of 0xce5060 */
 	unsigned texgen_hw;		/* S_BIT / T_BIT / R_BIT generated on the card this draw */
 
 	GLboolean (*soft_storage)(struct gl_context *ctx, struct gl_renderbuffer *rb,
