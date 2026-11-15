@@ -13,11 +13,69 @@
 #include "main/formats.h"
 #include "main/framebuffer.h"
 #include "main/renderbuffer.h"
+#include "util/debug.h"
 #include "util/u_memory.h"
 #include "utils.h"
 #include "GL/internal/dri_interface.h"
 
 #include "visfx_context.h"
+
+/* off by default where a wrong inferred value could hang the card */
+const struct visfx_feature_desc visfx_feature_desc[VISFX_F_COUNT] = {
+	[VISFX_F_CLEAR] = { "clear", true, true, NULL },
+	[VISFX_F_COPYPIX] = { "copypix", true, true, NULL },
+	[VISFX_F_DRAWPIX] = { "drawpix", true, true, NULL },
+	[VISFX_F_BITMAP] = { "bitmap", false, true, "1 bpp expansion command for 32 bpp targets" },
+	[VISFX_F_DRAW] = { "draw", false, true, "3D colour binding, window space y direction, plane mask" },
+	[VISFX_F_TNL] = { "tnl", false, true, "window space y direction in the 0xc80340 matrix" },
+	[VISFX_F_LIGHT] = { "light", false, false, "strided light writes, light vector roles, enables" },
+	[VISFX_F_TEX] = { "tex", false, true, "level index base, texel byte order, 1 / 2 byte writers" },
+	[VISFX_F_DEPTH] = { "depth", false, true, "Z binding 0x9208a4, Z word layout Z24 << 8 | S" },
+	[VISFX_F_FASTCLEAR] = { "fastclear", false, false, "fast clear tile marking and resolve" },
+	[VISFX_F_SCISSOR] = { "scissor", false, true, "clip rectangle 0xe00900 / 0xe00904 layout" },
+	[VISFX_F_CULL] = { "cull", false, true, "cull off as 0 in 0xee231c" },
+	[VISFX_F_FOG] = { "fog", false, true, "fog parameter placement in 0xc80e18..28" },
+	[VISFX_F_RETARGET] = { "retarget", false, false, "unit ring allocation of the programs" },
+};
+
+/* comma separated feature names, "all" for every one */
+static unsigned visfx_feature_list(const char *env)
+{
+	const char *s = getenv(env);
+	unsigned mask = 0, f;
+
+	while (s && *s) {
+		const size_t len = strcspn(s, ",");
+
+		if (len == 3 && !strncmp(s, "all", 3))
+			mask = (1u << VISFX_F_COUNT) - 1;
+		for (f = 0; f < VISFX_F_COUNT; f++)
+			if (strlen(visfx_feature_desc[f].name) == len &&
+			    !strncmp(s, visfx_feature_desc[f].name, len))
+				mask |= 1u << f;
+		s += len + (s[len] == ',');
+	}
+	return mask;
+}
+
+static unsigned visfx_features_init(void)
+{
+	unsigned f, mask = 0;
+
+	if (env_var_as_boolean("VISFX_NOHW", false))
+		return 0;
+	for (f = 0; f < VISFX_F_COUNT; f++)
+		if (visfx_feature_desc[f].on)
+			mask |= 1u << f;
+	mask |= visfx_feature_list("VISFX_ENABLE");
+	mask &= ~visfx_feature_list("VISFX_DISABLE");
+	for (f = 0; env_var_as_boolean("VISFX_DEBUG", false) && f < VISFX_F_COUNT; f++)
+		fprintf(stderr, "visfx: %-9s %s %s%s\n", visfx_feature_desc[f].name,
+			mask & (1u << f) ? "on " : "off",
+			visfx_feature_desc[f].verified ? "verified" : "inferred: ",
+			visfx_feature_desc[f].inferred ? visfx_feature_desc[f].inferred : "");
+	return mask;
+}
 
 static const driOptionDescription visfx_driconf[] = {
 	DRI_CONF_SECTION_DEBUG
@@ -84,7 +142,7 @@ static int visfx_query_renderer_integer(__DRIscreen *psp, int param, unsigned in
 		value[0] = 0x1008;
 		return 0;
 	case __DRI2_RENDERER_ACCELERATED:
-		value[0] = visfx_draw_path_verified();
+		value[0] = !!(vs->features & ((1u << VISFX_F_DRAW) | (1u << VISFX_F_TNL)));
 		return 0;
 	case __DRI2_RENDERER_VIDEO_MEMORY:
 		value[0] = vs->card_mem >> 20;
@@ -163,11 +221,13 @@ static const __DRIconfig **visfx_init_screen(__DRIscreen *driScreen)
 		return NULL;
 	vs->dri = driScreen;
 	vs->fd = driScreen->fd;
+	simple_mtx_init(&vs->submit_lock, mtx_plain);
 	if (visfx_getparam(vs->fd, VISFX_PARAM_STI_ID, &vs->sti_id) ||
 	    visfx_getparam(vs->fd, VISFX_PARAM_WIDTH, &vs->width) ||
 	    visfx_getparam(vs->fd, VISFX_PARAM_HEIGHT, &vs->height) ||
 	    visfx_getparam(vs->fd, VISFX_PARAM_MAX_SUBMIT_DW, &vs->max_submit_dw)) {
 		fprintf(stderr, "visfx: kernel driver without parameters\n");
+		simple_mtx_destroy(&vs->submit_lock);
 		free(vs);
 		return NULL;
 	}
@@ -179,6 +239,7 @@ static const __DRIconfig **visfx_init_screen(__DRIscreen *driScreen)
 	if (visfx_getparam(vs->fd, VISFX_PARAM_SCREEN_BMAP, &vs->screen_bmap) ||
 	    visfx_getparam(vs->fd, VISFX_PARAM_SCREEN_FMT, &vs->screen_fmt))
 		vs->screen_bmap = vs->screen_fmt = 0;
+	vs->features = visfx_features_init();
 	snprintf(vs->renderer, sizeof(vs->renderer), "Mesa DRI HP VISUALIZE-FX5/FX10 (%u MiB)",
 		 (unsigned)(vs->card_mem >> 20));
 
@@ -197,6 +258,7 @@ static void visfx_destroy_screen(__DRIscreen *driScreen)
 	if (!vs)
 		return;
 	driDestroyOptionInfo(&vs->optionCache);
+	simple_mtx_destroy(&vs->submit_lock);
 	free(vs);
 	driScreen->driverPrivate = NULL;
 }

@@ -17,15 +17,6 @@
 
 #include "visfx_context.h"
 
-/* every piece of a hardware draw verified: the paths go on by default */
-bool visfx_draw_path_verified(void)
-{
-	/* open: y direction and origin of the card's window space (gl-xform.md) */
-	/* open: 3D draw buffer binding (legoUpdateBufferDrawBuffer, 0xa008a0 / 0xa008a4 run time) */
-	/* open: per buffer plane mask ctx+0x1a4 of the colour mask word 0xe0084c */
-	return false;
-}
-
 /* [drawable+0x178] y direction (inferred -1); own surfaces have the origin 0 */
 #define VISFX_YDIR		-1.0f
 
@@ -44,10 +35,7 @@ struct visfx_rt_format {
 
 #include "visfx_rt_tables.h"
 
-/*
- * Packed 4ub colours first (fewer words, 8 bit channels as the frame buffer), no extra
- * normal; slot programs with fill fields need legoInitRetargeter's run time defaults (open).
- */
+/* packed 4ub colours first (fewer words, 8 bit channels as the frame buffer), no extra normal */
 static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *ctx, bool tex,
 						      unsigned pos, bool rt)
 {
@@ -58,7 +46,7 @@ static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *c
 	for (i = 0; i < ARRAY_SIZE(visfx_rt_formats); i++) {
 		const struct visfx_rt_format *f = &visfx_rt_formats[i];
 
-		if ((rt && f->fill) || f->color != color || f->tex != (tex ? 4 : 0) ||
+		if (f->color != color || f->tex != (tex ? 4 : 0) ||
 		    f->pos != (tex ? 4 : pos))
 			continue;
 		if (!best || f->packed > best->packed ||
@@ -81,14 +69,16 @@ static const GLfloat *visfx_attr(const GLvector4f *v, GLuint i)
 	return (const GLfloat *)((uintptr_t)v->data + (uintptr_t)i * v->stride);
 }
 
-static void visfx_out_floats(struct visfx_context *vctx, uint32_t reg, const GLfloat *f,
-			     unsigned n)
+/* shadowed state of n <= 16 floats */
+static void visfx_state_floats(struct visfx_context *vctx, uint32_t reg, const GLfloat *f,
+			       unsigned n)
 {
+	uint32_t w[16];
 	unsigned i;
 
-	visfx_out(vctx, VISFX_PKT(n, reg));
 	for (i = 0; i < n; i++)
-		visfx_out(vctx, visfx_fui(f[i]));
+		w[i] = visfx_fui(f[i]);
+	visfx_state(vctx, VISFX_PKT(n, reg), w, false);
 }
 
 /* an attribute widened to 4 components with GL's defaults */
@@ -161,27 +151,69 @@ static void visfx_emit_vertex(struct visfx_context *vctx, const struct vertex_bu
 }
 
 /*
- * stub: retargeterAlloc's slot binding is open (format index 0 is HP's DrawPixels stream, not
- * a slot); one program in HP's first cache entry 1 (gl-vertex.md), inputs at pool start 0
+ * legoInitRetargeter (misc-final.md): the default program of the 9th unit and the default
+ * components (t, r, q, z; material scalars of RGBA visuals) for fill fields
  */
-#define VISFX_RT_SLOT		1
-#define VISFX_RT_POOL_START	0
+#define VISFX_RT_DEFAULTS_DW	(3 + 10 * 2)
 
-static void visfx_rt_load(struct visfx_context *vctx, const struct visfx_rt_format *f)
+static void visfx_rt_defaults(struct visfx_context *vctx)
 {
+	/* bits 31..28 of these words are stack garbage in HP's code: written as 0 */
+	static const uint32_t prog9[2] = { 0x00028c10, 0x00628c11 };
+	static const uint32_t dst[6] = { 0x00328c11, 0x00328c12, 0x00328c13, 0x00328882,
+					 0x0032030c, 0x0032034c };
+	static const float def[6] = { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f };
 	unsigned k;
 
-	if (vctx->rt_loaded == f->idx)
-		return;
-	visfx_out(vctx, VISFX_PKT(f->nprog, VISFX_RT_PROG(VISFX_RT_SLOT)));
-	for (k = 0; k < f->nprog; k++)
-		visfx_out(vctx, f->prog[k]);
-	vctx->rt_loaded = f->idx;
+	visfx_state(vctx, VISFX_PKT(2, VISFX_RT_PROG(VISFX_RT_SLOTS)), prog9, false);
+	/* pow(1/512, 1e6) for the material scalars underflows to 0.0 */
+	for (k = 0; k < 6; k++) {
+		visfx_state1(vctx, VISFX_RT_DEFAULT_DST(k), dst[k]);
+		visfx_state1(vctx, VISFX_RT_DEFAULT_VAL(k), visfx_fui(def[k]));
+	}
 }
 
+static const struct visfx_rt_format *visfx_rt_by_idx(int idx)
+{
+	unsigned i;
+
+	for (i = 0; i < ARRAY_SIZE(visfx_rt_formats); i++)
+		if (visfx_rt_formats[i].idx == idx)
+			return &visfx_rt_formats[i];
+	return NULL;
+}
+
+/*
+ * The first of the consecutive units holding f's program, loaded into a ring as HP's
+ * allocator does (wraps to unit 0, overwritten programs are gone); room reserved by the caller.
+ */
+static unsigned visfx_rt_unit(struct visfx_context *vctx, const struct visfx_rt_format *f)
+{
+	unsigned n, start;
+
+	for (n = 0; n < VISFX_RT_SLOTS; n++)
+		if (vctx->rt_owner[n] == f->idx)
+			return n;
+	start = vctx->rt_next + f->cost > VISFX_RT_SLOTS ? 0 : vctx->rt_next;
+	for (n = 0; n < VISFX_RT_SLOTS; n++) {
+		const struct visfx_rt_format *o = vctx->rt_owner[n] >= 0 ? visfx_rt_by_idx(vctx->rt_owner[n])
+									  : NULL;
+
+		if (o && n < start + f->cost && start < n + o->cost) {
+			vctx->rt_owner[n] = -1;
+			visfx_shadow_forget(vctx, VISFX_RT_PROG(n));
+		}
+	}
+	visfx_state(vctx, VISFX_PKT(f->nprog, VISFX_RT_PROG(start)), f->prog, true);
+	vctx->rt_owner[start] = f->idx;
+	vctx->rt_next = start + f->cost;
+	return start;
+}
+
+/* rt: vertex packets to the input of retargeter unit rt_unit, else attribute packets */
 static void visfx_emit_prim(struct visfx_context *vctx, const struct vertex_buffer *VB,
 			    const struct visfx_rt_format *f, const struct _mesa_prim *prim, bool win,
-			    bool rt, const GLfloat scale[3], const GLfloat translate[3])
+			    bool rt, unsigned rt_unit, const GLfloat scale[3], const GLfloat translate[3])
 {
 	GLuint i, j;
 
@@ -190,7 +222,7 @@ static void visfx_emit_prim(struct visfx_context *vctx, const struct vertex_buff
 		const GLuint nv = rt ? MIN2(f->vpp, prim->start + prim->count - i) : 1;
 
 		if (rt)
-			visfx_out(vctx, VISFX_PKT(nv * f->wpv, VISFX_RT_INPUT(VISFX_RT_POOL_START)));
+			visfx_out(vctx, VISFX_PKT(nv * f->wpv, VISFX_RT_INPUT(rt_unit)));
 		for (j = i; j < i + nv; j++)
 			visfx_emit_vertex(vctx, VB, f, win, rt, scale, translate,
 					  VB->Elts ? VB->Elts[j] : j);
@@ -258,20 +290,19 @@ static void visfx_emit_xform(struct visfx_context *vctx, struct visfx_renderbuff
 	const GLfloat box[4] = { x0 - 0.5f, x1 - 0.5f, 0.5f - y1, 0.5f - y0 };
 	const GLfloat zr[2] = { VISFX_ZMAX * vp->Near, VISFX_ZMAX * vp->Far };
 
-	/* stub: the 3D binding is open, the experiment takes the 2D destination descriptor */
-	visfx_reg(vctx, VISFX_DST_BMAP, target->bo->bmap);
+	static const uint32_t clip_open[2] = { 0, VISFX_CLIP_OPEN_MAX };
+
+	/* inferred: the 3D colour binding is the 2D destination descriptor */
+	visfx_state1(vctx, VISFX_DST_BMAP, target->bo->bmap);
 	/* 2D clip extents fully open as legoWindowSetup */
-	visfx_out(vctx, VISFX_PKT(2, VISFX_CLIP_MIN));
-	visfx_out(vctx, 0);
-	visfx_out(vctx, VISFX_CLIP_OPEN_MAX);
-	visfx_out_floats(vctx, VISFX_GA_MATRIX_A, obj_to_win, 16);
-	visfx_out_floats(vctx, VISFX_GA_MATRIX_B, mv, 16);
-	visfx_out_floats(vctx, VISFX_GA_DEPTH_RANGE, zr, 2);
-	visfx_out_floats(vctx, VISFX_GA_VIEWPORT, box, 4);
-	/* lighting and fog off on the card */
-	visfx_reg(vctx, VISFX_GA_LIGHT_FOG, 0);
-	/* stub: per buffer plane mask ctx+0x1a4 open, all planes assumed */
-	visfx_reg(vctx, VISFX_GL_CMASK, vctx->hw.cmask);
+	visfx_state(vctx, VISFX_PKT(2, VISFX_CLIP_MIN), clip_open, false);
+	visfx_state_floats(vctx, VISFX_GA_MATRIX_A, obj_to_win, 16);
+	visfx_state_floats(vctx, VISFX_GA_MATRIX_B, mv, 16);
+	visfx_state_floats(vctx, VISFX_GA_DEPTH_RANGE, zr, 2);
+	visfx_state_floats(vctx, VISFX_GA_VIEWPORT, box, 4);
+	visfx_state1(vctx, VISFX_GA_LIGHT_FOG, vctx->hw.light_fog);
+	/* inferred: per buffer plane mask ctx+0x1a4 taken as all planes */
+	visfx_state1(vctx, VISFX_GL_CMASK, vctx->hw.cmask);
 }
 
 /* the vertex buffer on the card; false: tnl / swrast draw it */
@@ -282,18 +313,19 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
 	const bool tex = ctx->Texture._MaxEnabledTexImageUnit >= 0;
-	const bool rt = vctx->hw_paths & VISFX_PATH_RETARGET;
+	const bool rt = visfx_has(vctx, VISFX_F_RETARGET);
 	struct visfx_renderbuffer *target;
 	const struct visfx_rt_format *f;
 	GLfloat scale[3] = { 0 }, translate[3] = { 0 }, m[16], V[16];
 	uint64_t total;
-	unsigned p;
+	unsigned p, unit;
 
 	f = visfx_fmt_select(ctx, tex, win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4, rt);
 	if (!f)
 		return false;
 	vctx->texgen_hw = !win && tex ? ctx->Texture.FixedFuncUnit[0].TexGenEnabled : 0;
-	total = visfx_state_emit_dw() + VISFX_XFORM_DW + visfx_tex_emit_dw(ctx) + 1 + f->nprog;
+	total = visfx_state_emit_dw() + VISFX_XFORM_DW + visfx_tex_emit_dw(ctx) + 1 + f->nprog +
+		VISFX_RT_DEFAULTS_DW;
 	for (p = 0; p < VB->PrimitiveCount; p++) {
 		const struct _mesa_prim *prim = &VB->Primitive[p];
 
@@ -326,10 +358,11 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 		visfx_tex_emit(vctx, ctx->TextureMatrixStack[0].Top->m);
 	}
 	if (rt)
-		visfx_rt_load(vctx, f);
+		visfx_rt_defaults(vctx);
+	unit = rt ? visfx_rt_unit(vctx, f) : 0;
 	for (p = 0; p < VB->PrimitiveCount; p++)
 		if (VB->Primitive[p].count)
-			visfx_emit_prim(vctx, VB, f, &VB->Primitive[p], win, rt, scale, translate);
+			visfx_emit_prim(vctx, VB, f, &VB->Primitive[p], win, rt, unit, scale, translate);
 	visfx_rb_card_drawn(target);
 	if (target->winsys && fb->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)
 		vctx->front_dirty = true;
@@ -342,7 +375,7 @@ static GLboolean visfx_tnl_stage_run(struct gl_context *ctx, struct tnl_pipeline
 	struct visfx_context *vctx = visfx_context(ctx);
 
 	(void)stage;
-	if (!(vctx->hw_paths & VISFX_PATH_TNL) || vctx->fallback || vctx->hw_dead ||
+	if (!visfx_has(vctx, VISFX_F_TNL) || vctx->fallback ||
 	    ctx->Light.Enabled || !visfx_texgen_hw_ok(ctx) || ctx->Transform.ClipPlanesEnabled)
 		return GL_TRUE;
 	return !visfx_hw_draw(ctx, false);
@@ -355,7 +388,7 @@ static GLboolean visfx_win_stage_run(struct gl_context *ctx, struct tnl_pipeline
 	const struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
 
 	(void)stage;
-	if (!(vctx->hw_paths & VISFX_PATH_DRAW) || vctx->fallback || vctx->hw_dead ||
+	if (!visfx_has(vctx, VISFX_F_DRAW) || vctx->fallback ||
 	    !VB->NdcPtr || VB->ClipOrMask)
 		return GL_TRUE;
 	return !visfx_hw_draw(ctx, true);

@@ -13,6 +13,7 @@
 #include "main/mtypes.h"
 #include "swrast/s_context.h"
 #include "util/driconf.h"
+#include "util/simple_mtx.h"
 
 #include "drm-uapi/visfx_drm.h"
 #include "visfx_bo.h"
@@ -21,11 +22,17 @@
 /* XFER host words and card image pixels: 0x00RRGGBB in host order */
 #define VISFX_FORMAT_XRGB	MESA_FORMAT_B8G8R8X8_UNORM
 
+struct visfx_context;
+struct visfx_shadow_ent;
+
 struct visfx_screen {
 	__DRIscreen *dri;
 	int fd;
+	simple_mtx_t submit_lock;
+	struct visfx_context *last_ctx;	/* whose state the card holds for this fd */
 	uint64_t sti_id, width, height, card_mem, max_submit_dw;
 	uint64_t screen_bmap, screen_fmt;
+	unsigned features;		/* 1 << VISFX_F_* switched on */
 	char renderer[64];
 	driOptionCache optionCache;
 };
@@ -58,13 +65,36 @@ static inline bool visfx_rb_card(const struct visfx_renderbuffer *vrb)
 	return vrb && !vrb->ds && vrb->bo && vrb->bo->domain == VISFX_GEM_CARD && vrb->bo->bmap;
 }
 
-/* hardware paths, all off with VISFX_NOHW=1 or driconf no_rast */
-#define VISFX_PATH_CLEAR	(1u << 0)	/* colour clears by the 2D solid fill */
-/* experimental: window space primitives (VISFX_HWDRAW=1), unlit transform on the card (VISFX_HWTNL=1) */
-#define VISFX_PATH_DRAW		(1u << 1)
-#define VISFX_PATH_TNL		(1u << 2)
-/* fixed formats through a retargeter slot instead of attribute packets (VISFX_RETARGET=1) */
-#define VISFX_PATH_RETARGET	(1u << 3)
+/*
+ * Hardware paths, switched one by one with VISFX_ENABLE / VISFX_DISABLE=name,... ("all"
+ * for every one); VISFX_NOHW=1 or driconf no_rast turn all off.
+ */
+enum visfx_feature {
+	VISFX_F_CLEAR,		/* colour clears by the 2D solid fill */
+	VISFX_F_COPYPIX,	/* glCopyPixels by the 2D screen to screen copy */
+	VISFX_F_DRAWPIX,	/* glDrawPixels by XFER of the rectangle */
+	VISFX_F_BITMAP,		/* glBitmap by 1 bpp expansion */
+	VISFX_F_DRAW,		/* primitives in window space after Mesa's transform */
+	VISFX_F_TNL,		/* transform on the card */
+	VISFX_F_LIGHT,		/* lighting on the card */
+	VISFX_F_TEX,		/* textures on the card */
+	VISFX_F_DEPTH,		/* depth / stencil buffers on the card */
+	VISFX_F_FASTCLEAR,	/* 0x9211d8 fast clears */
+	VISFX_F_SCISSOR,	/* scissor as the 0xe00900 clip rectangle */
+	VISFX_F_CULL,		/* face culling */
+	VISFX_F_FOG,		/* fog */
+	VISFX_F_RETARGET,	/* fixed formats through a retargeter slot */
+	VISFX_F_COUNT
+};
+
+struct visfx_feature_desc {
+	const char *name;
+	bool verified;		/* every value from verified RE */
+	bool on;		/* default; off where a wrong value could hang the card */
+	const char *inferred;	/* what rests on inference */
+};
+
+extern const struct visfx_feature_desc visfx_feature_desc[VISFX_F_COUNT];
 
 /* per state reasons the software path draws (VISFX_DEBUG=1 prints them) */
 #define VISFX_FB_NOHW		(1u << 0)
@@ -87,7 +117,7 @@ static inline bool visfx_rb_card(const struct visfx_renderbuffer *vrb)
 /* the register words of the fragment and raster state (visfx_state.c) */
 struct visfx_hw_state {
 	uint32_t blend, depth, stencil, alpha, cmask;
-	uint32_t polymode, rast, rast_ctrl, lstipple;
+	uint32_t polymode, rast, rast_ctrl, lstipple, light_fog;
 	uint32_t line_width, point_size, pofs_factor, pofs_units;
 	uint32_t cull_face;
 };
@@ -98,11 +128,21 @@ struct visfx_context {
 	__DRIcontext *dri;
 	driOptionCache optionCache;
 
-	/* packets of the open batch, one DRM_VISFX_SUBMIT */
+	/* packets of the open batch, one DRM_VISFX_SUBMIT, and its restore stream */
 	uint32_t *cmd;
 	unsigned cmd_count, cmd_size, max_dw;
+	uint32_t *rst;
+	unsigned rst_count, rst_size;
+	/* state packets as the card holds them (visfx_cmd.c) */
+	struct visfx_shadow_ent *sh;
+	unsigned nsh, sh_size;
+	uint32_t *sh_w;
+	unsigned nsh_w, sh_w_size;
+	/* retargeter units: format index whose program starts there, -1 none; ring position */
+	int8_t rt_owner[VISFX_RT_SLOTS];
+	unsigned rt_next;
 
-	unsigned hw_paths;		/* VISFX_PATH_* usable */
+	unsigned features;		/* 1 << VISFX_F_* usable */
 	unsigned fallback;		/* VISFX_FB_* of the current state */
 	unsigned fallback_seen;		/* reasons printed so far */
 	bool hw_dead;			/* the kernel refused the stream: software from now on */
@@ -114,9 +154,7 @@ struct visfx_context {
 
 	struct visfx_hw_state hw;	/* words of the next hardware draw */
 	bool depth_bits_valid;		/* hw.depth bits 9/8 computed once */
-	bool hw_tex;			/* VISFX_HWTEX: textures on the card */
 	uint32_t tex_param, tex_env;	/* shadows of 0xce5810 / 0xd20420 */
-	int rt_loaded;			/* format in retargeter slot 0 in this batch, -1 none */
 	unsigned texgen_hw;		/* S_BIT / T_BIT / R_BIT generated on the card this draw */
 
 	GLboolean (*soft_storage)(struct gl_context *ctx, struct gl_renderbuffer *rb,
@@ -154,6 +192,22 @@ bool visfx_cmd_init(struct visfx_context *vctx);
 void visfx_cmd_fini(struct visfx_context *vctx);
 bool visfx_cmd_space(struct visfx_context *vctx, unsigned ndw);
 void visfx_cmd_flush(struct visfx_context *vctx, uint32_t flags);
+void visfx_state(struct visfx_context *vctx, uint32_t hdr, const uint32_t *w, bool always);
+bool visfx_state_changed(struct visfx_context *vctx, uint32_t hdr, const uint32_t *w);
+void visfx_shadow_forget(struct visfx_context *vctx, uint32_t reg);
+
+/* one shadowed state register */
+static inline void visfx_state1(struct visfx_context *vctx, uint32_t reg, uint32_t v)
+{
+	visfx_state(vctx, VISFX_PKT(1, reg), &v, false);
+}
+
+/* 2D sequences write registers the 3D state shares: re-sent by the next draw */
+static inline void visfx_2d_begin(struct visfx_context *vctx)
+{
+	visfx_shadow_forget(vctx, VISFX_DST_BMAP);
+	visfx_shadow_forget(vctx, VISFX_CLIP_MIN);
+}
 
 static inline void visfx_out(struct visfx_context *vctx, uint32_t w)
 {
@@ -193,7 +247,17 @@ void visfx_state_emit(struct visfx_context *vctx);
 
 /* visfx_render.c */
 void visfx_init_render(struct gl_context *ctx);
-bool visfx_draw_path_verified(void);
+
+static inline bool visfx_has(const struct visfx_context *vctx, enum visfx_feature f)
+{
+	return !vctx->hw_dead && (vctx->features & (1u << f));
+}
+
+/* any primitive path on the card */
+static inline bool visfx_has_draw(const struct visfx_context *vctx)
+{
+	return visfx_has(vctx, VISFX_F_DRAW) || visfx_has(vctx, VISFX_F_TNL);
+}
 
 /* visfx_tex.c */
 void visfx_init_texture_funcs(struct dd_function_table *functions);

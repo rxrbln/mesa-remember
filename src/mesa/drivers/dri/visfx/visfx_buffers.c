@@ -284,7 +284,8 @@ static GLboolean visfx_rb_storage(struct gl_context *ctx, struct gl_renderbuffer
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 	struct visfx_renderbuffer *vrb = (struct visfx_renderbuffer *)rb;
-	const bool hw = vctx->hw_paths && !vctx->hw_dead && width && height;
+	const bool hw = width && height &&
+			(visfx_has(vctx, VISFX_F_CLEAR) || visfx_has_draw(vctx));
 	const GLenum base = _mesa_base_fbo_format(ctx, internalFormat);
 
 	visfx_rb_release(vrb);

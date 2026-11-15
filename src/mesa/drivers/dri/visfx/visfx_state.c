@@ -19,10 +19,10 @@
 #include "visfx_context.h"
 
 static const char *const visfx_fb_names[VISFX_FB_NBITS] = {
-	"hardware draw paths off (experimental, VISFX_HWDRAW=1 / VISFX_HWTNL=1)",
+	"hardware draw paths off (VISFX_ENABLE=draw / tnl)",
 	"draw buffer not a card surface",
 	"selection / feedback",
-	"texturing (off without VISFX_HWTEX=1, or not 2D RGB(A) / REPEAT / CLAMP_TO_EDGE)",
+	"texturing (feature tex off, or a format / wrap / LOD state the card path lacks)",
 	"two-sided lighting (per primitive facing)",
 	"fog (linear parameter placement open)",
 	"stencil test (depth / stencil buffer not on the card)",
@@ -205,25 +205,26 @@ void visfx_state_emit(struct visfx_context *vctx)
 {
 	const struct visfx_hw_state *hw = &vctx->hw;
 
-	visfx_reg(vctx, VISFX_GL_BLEND, hw->blend);
-	visfx_reg(vctx, VISFX_GL_DEPTH, hw->depth);
-	visfx_reg(vctx, VISFX_GL_STENCIL, hw->stencil);
-	visfx_reg(vctx, VISFX_GL_ALPHA, hw->alpha);
-	visfx_reg(vctx, VISFX_GA_POLYMODE, hw->polymode);
-	visfx_reg(vctx, VISFX_GA_RAST, hw->rast);
-	visfx_reg(vctx, VISFX_RAST_CTRL, hw->rast_ctrl);
-	visfx_reg(vctx, VISFX_GA_POFS_FACTOR, hw->pofs_factor);
-	visfx_reg(vctx, VISFX_GA_POFS_UNITS, hw->pofs_units);
-	visfx_out(vctx, VISFX_PKT(2, VISFX_GA_POINT_SIZE));
-	visfx_out(vctx, hw->point_size);
-	visfx_out(vctx, hw->point_size);
-	visfx_reg(vctx, VISFX_GA_LINE_WIDTH, hw->line_width);
-	visfx_reg(vctx, VISFX_GL_LSTIPPLE, hw->lstipple);
-	visfx_out(vctx, VISFX_PKT_REPEAT(3, VISFX_RAST_CULL_PRE));
-	visfx_out(vctx, 0);
-	visfx_out(vctx, 0);
-	visfx_out(vctx, 0);
-	visfx_reg(vctx, VISFX_RAST_CULL, hw->cull_face);
+	const uint32_t ps[2] = { hw->point_size, hw->point_size };
+	static const uint32_t interlock[3];
+
+	visfx_state1(vctx, VISFX_GL_BLEND, hw->blend);
+	visfx_state1(vctx, VISFX_GL_DEPTH, hw->depth);
+	visfx_state1(vctx, VISFX_GL_STENCIL, hw->stencil);
+	visfx_state1(vctx, VISFX_GL_ALPHA, hw->alpha);
+	visfx_state1(vctx, VISFX_GA_POLYMODE, hw->polymode);
+	visfx_state1(vctx, VISFX_GA_RAST, hw->rast);
+	visfx_state1(vctx, VISFX_RAST_CTRL, hw->rast_ctrl);
+	visfx_state1(vctx, VISFX_GA_POFS_FACTOR, hw->pofs_factor);
+	visfx_state1(vctx, VISFX_GA_POFS_UNITS, hw->pofs_units);
+	visfx_state(vctx, VISFX_PKT(2, VISFX_GA_POINT_SIZE), ps, false);
+	visfx_state1(vctx, VISFX_GA_LINE_WIDTH, hw->line_width);
+	visfx_state1(vctx, VISFX_GL_LSTIPPLE, hw->lstipple);
+	/* the interlock precedes every cull face write (legoUpdateRastState) */
+	if (visfx_state_changed(vctx, VISFX_PKT(1, VISFX_RAST_CULL), &hw->cull_face)) {
+		visfx_state(vctx, VISFX_PKT_REPEAT(3, VISFX_RAST_CULL_PRE), interlock, true);
+		visfx_state1(vctx, VISFX_RAST_CULL, hw->cull_face);
+	}
 }
 
 static bool visfx_target_card(struct gl_context *ctx)
@@ -240,7 +241,7 @@ void visfx_update_fallbacks(struct gl_context *ctx)
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
 	unsigned fb_bits = 0, i;
 
-	if (!(vctx->hw_paths & (VISFX_PATH_DRAW | VISFX_PATH_TNL)))
+	if (!visfx_has_draw(vctx))
 		fb_bits |= VISFX_FB_NOHW;
 	if (!visfx_target_card(ctx))
 		fb_bits |= VISFX_FB_TARGET;

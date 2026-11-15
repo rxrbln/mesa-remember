@@ -167,9 +167,12 @@
 #define  VISFX_CMD_TEX_RGBA		0x40000000
 #define VISFX_TEX_BURST			30
 
-/* retargeter: program words to 0xdc3000 + 8 * i, vertex input of pool start n (gl-vertex.md) */
+/* retargeter: 8 units of 14 words, program and vertex input per unit (misc-final.md) */
 #define VISFX_RT_SLOTS			8
-#define VISFX_RT_INPUT(slot)		(0xdc2000 + 0x38 * (slot))
-#define VISFX_RT_PROG(i)		(0xdc3000 + 8 * (i))
+#define VISFX_RT_INPUT(n)		(0xdc2000 + 0x38 * (n))
+#define VISFX_RT_PROG(n)		(0xdc3000 + 0x38 * (n))	/* 14 program words per unit */
+/* default component k: destination program word, value (legoInitRetargeter) */
+#define VISFX_RT_DEFAULT_DST(k)		(0xdc4000 + 4 * (k))
+#define VISFX_RT_DEFAULT_VAL(k)		(0xdc4020 + 4 * (k))
 
 #endif

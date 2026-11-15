@@ -190,7 +190,7 @@ bool visfx_tex_hw_ok(struct gl_context *ctx)
 	const struct gl_texture_image *img;
 	unsigned code;
 
-	if (!vctx->hw_tex || !t || t->Target != GL_TEXTURE_2D)
+	if (!visfx_has(vctx, VISFX_F_TEX) || !t || t->Target != GL_TEXTURE_2D)
 		return false;
 	img = t->Image[0][t->Attrib.BaseLevel];
 	code = visfx_tex_obj_code(t);
@@ -257,6 +257,7 @@ static bool visfx_tex_upload(struct visfx_context *vctx, struct gl_texture_image
 			ctx->Driver.UnmapTextureImage(ctx, img, 0);
 			return false;
 		}
+		visfx_2d_begin(vctx);
 		visfx_reg(vctx, VISFX_CMD, VISFX_CMD_TEX_RGBA);
 		visfx_reg(vctx, VISFX_BYTE_LANE_W, VISFX_LANE_TEX_RGBA);
 		/* the level as 2D destination (inferred) */
@@ -366,7 +367,7 @@ static void visfx_texgen_emit(struct visfx_context *vctx)
 					p[k] += u->EyePlane[j][r] * mv[4 * k + r];
 			else
 				p[k] = u->ObjectPlane[j][k];
-			visfx_reg(vctx, VISFX_GA_TEXGEN(j, k), visfx_fui(p[k]));
+			visfx_state1(vctx, VISFX_GA_TEXGEN(j, k), visfx_fui(p[k]));
 		}
 	}
 }
@@ -391,9 +392,13 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	if (!t)
 		return;
 	samp = _mesa_get_samplerobj(ctx, 0);
-	visfx_out(vctx, VISFX_PKT(16, VISFX_GA_TEX_MATRIX));
-	for (i = 0; i < 16; i++)
-		visfx_out(vctx, visfx_fui(texm[i]));
+	{
+		uint32_t m[16];
+
+		for (i = 0; i < 16; i++)
+			m[i] = visfx_fui(texm[i]);
+		visfx_state(vctx, VISFX_PKT(16, VISFX_GA_TEX_MATRIX), m, false);
+	}
 	visfx_texgen_emit(vctx);
 
 	param = VISFX_TEXP_TARGET(1) | VISFX_TEXP_BIT22 |
@@ -407,19 +412,19 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	/* code 2 also sets bits 14..12 to 4, code 1 keeps them */
 	if (code == VISFX_TEX_CODE_RGB)
 		vctx->tex_param = (vctx->tex_param & ~VISFX_TEXP_FMT_LO_MASK) | VISFX_TEXP_FMT_LO(4);
-	visfx_reg(vctx, VISFX_TEX_PARAM, vctx->tex_param);
+	visfx_state1(vctx, VISFX_TEX_PARAM, vctx->tex_param);
 
 	env = visfx_env(u->EnvMode, code);
 	vctx->tex_env = (vctx->tex_env & ~env->mask) | env->value;
-	visfx_reg(vctx, VISFX_TEX_ENV, vctx->tex_env);
+	visfx_state1(vctx, VISFX_TEX_ENV, vctx->tex_env);
 	for (i = 0; i < 4; i++)
 		c[i] = (uint32_t)(CLAMP(u->EnvColor[i], 0.0f, 1.0f) * 255.0f);
-	visfx_reg(vctx, VISFX_TEX_ENV_COLOR, c[3] << 24 | c[0] << 16 | c[1] << 8 | c[2]);
+	visfx_state1(vctx, VISFX_TEX_ENV_COLOR, c[3] << 24 | c[0] << 16 | c[1] << 8 | c[2]);
 
 	/* stub: the control word 0xce5800 is open, not sent */
 	n = visfx_tex_levels(t, &k0);
 	for (i = 0; i < n; i++)
-		visfx_reg(vctx, VISFX_TEX_LEVEL(k0 - i), vt->lv[t->Attrib.BaseLevel + i].bo->bmap);
+		visfx_state1(vctx, VISFX_TEX_LEVEL(k0 - i), vt->lv[t->Attrib.BaseLevel + i].bo->bmap);
 }
 
 void visfx_init_texture_funcs(struct dd_function_table *functions)

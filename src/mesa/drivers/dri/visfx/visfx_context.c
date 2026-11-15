@@ -43,7 +43,7 @@ void visfx_hw_failed(struct visfx_context *vctx, const char *what, int err)
 		fprintf(stderr, "visfx: %s failed (%s), software rendering from now on\n", what,
 			strerror(-err));
 	vctx->hw_dead = true;
-	vctx->hw_paths = 0;
+	vctx->features = 0;
 	visfx_update_fallbacks(&vctx->ctx);
 }
 
@@ -338,26 +338,10 @@ GLboolean visfx_create_context(gl_api api, const struct gl_config *visual, __DRI
 		*error = __DRI_CTX_ERROR_NO_MEMORY;
 		return GL_FALSE;
 	}
-	if (visfx_env("VISFX_NOHW") || driQueryOptionb(&vctx->optionCache, "no_rast")) {
+	if (driQueryOptionb(&vctx->optionCache, "no_rast"))
 		fprintf(stderr, "visfx: hardware paths disabled, software rendering\n");
-	} else {
-		vctx->hw_paths = VISFX_PATH_CLEAR;
-		/* the draw paths rest on inferred window space and binding parts: opt-in */
-		if (visfx_draw_path_verified() || visfx_env("VISFX_HWDRAW"))
-			vctx->hw_paths |= VISFX_PATH_DRAW;
-		if (visfx_draw_path_verified() || visfx_env("VISFX_HWTNL"))
-			vctx->hw_paths |= VISFX_PATH_TNL;
-		vctx->hw_tex = (vctx->hw_paths & (VISFX_PATH_DRAW | VISFX_PATH_TNL)) &&
-			       visfx_env("VISFX_HWTEX");
-		if ((vctx->hw_paths & (VISFX_PATH_DRAW | VISFX_PATH_TNL)) && visfx_env("VISFX_RETARGET"))
-			vctx->hw_paths |= VISFX_PATH_RETARGET;
-		if (!visfx_draw_path_verified() && (vctx->hw_paths & (VISFX_PATH_DRAW | VISFX_PATH_TNL)))
-			fprintf(stderr, "visfx: experimental hardware draw paths:%s%s%s%s\n",
-				vctx->hw_paths & VISFX_PATH_DRAW ? " window space" : "",
-				vctx->hw_paths & VISFX_PATH_TNL ? " transform" : "",
-				vctx->hw_tex ? " texturing" : "",
-				vctx->hw_paths & VISFX_PATH_RETARGET ? " retargeter" : "");
-	}
+	else
+		vctx->features = vs->features;
 	visfx_update_fallbacks(ctx);
 
 	_mesa_override_extensions(ctx);

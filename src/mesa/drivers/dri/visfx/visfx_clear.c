@@ -41,6 +41,7 @@ static bool visfx_fill(struct visfx_context *vctx, struct visfx_renderbuffer *vr
 		visfx_rb_push(vctx, vrb);
 	if (!visfx_cmd_space(vctx, VISFX_FILL_DW))
 		return false;
+	visfx_2d_begin(vctx);
 	visfx_reg(vctx, VISFX_OP_MARK, VISFX_OP_BEGIN);
 	visfx_reg(vctx, VISFX_PMASK, pmask);
 	visfx_reg(vctx, VISFX_FG, pixel);
@@ -71,7 +72,7 @@ static GLbitfield visfx_clear_color_hw(struct gl_context *ctx, GLbitfield mask)
 	const uint32_t pixel = visfx_clear_pixel(ctx);
 	unsigned i;
 
-	if (!(vctx->hw_paths & VISFX_PATH_CLEAR) || vctx->hw_dead)
+	if (!visfx_has(vctx, VISFX_F_CLEAR))
 		return mask;
 	for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
 		const gl_buffer_index b = fb->_ColorDrawBufferIndexes[i];
