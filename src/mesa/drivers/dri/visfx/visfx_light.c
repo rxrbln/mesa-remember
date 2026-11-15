@@ -30,7 +30,7 @@
 #define VISFX_LM_AMBIENT		0xc80e00
 #define VISFX_MAT(face)			(0xc80c00 + 0x100 * (face))
 #define VISFX_NORMAL_MATRIX		0xc80380
-#define VISFX_CLIP_PLANE(p)		(0xc80b90 + 0x10 * (p))
+#define VISFX_CLIP_PLANE(k)		(0xc80b90 + 0x10 * (k))
 /* 0xcb0010: lighting active bit 0 (inferred), local viewer bit 7, two side bits 3 and 25 */
 #define VISFX_LF_LIGHTING		(1u << 0)
 #define VISFX_LF_LOCAL_VIEWER		(1u << 7)
@@ -150,17 +150,20 @@ void visfx_normal_matrix_emit(struct visfx_context *vctx)
 	visfx_floats(vctx, VISFX_NORMAL_MATRIX, n, 9);
 }
 
-/* eye space planes (inferred); enable bits are open: a disabled plane is (0, 0, 0, 1) */
+/* the enabled planes packed into slots 0.. in plane order, eye space (gl-light2.md) */
 void visfx_clip_planes_emit(struct visfx_context *vctx)
 {
-	static const GLfloat open_plane[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 	const struct gl_context *ctx = &vctx->ctx;
-	unsigned p;
+	unsigned p, k = 0;
 
 	for (p = 0; p < 6; p++)
-		visfx_floats(vctx, VISFX_CLIP_PLANE(p),
-			     ctx->Transform.ClipPlanesEnabled & (1u << p) ?
-			     ctx->Transform.EyeUserPlane[p] : open_plane, 4);
+		if (ctx->Transform.ClipPlanesEnabled & (1u << p))
+			visfx_floats(vctx, VISFX_CLIP_PLANE(k++), ctx->Transform.EyeUserPlane[p], 4);
+}
+
+uint32_t visfx_clip_rast_bits(const struct gl_context *ctx)
+{
+	return VISFX_RAST_CLIP_COUNT(util_bitcount(ctx->Transform.ClipPlanesEnabled & 0x3f));
 }
 
 /* materials, light model and the enabled lights in HP's packets of legoValidateXformLights */

@@ -297,6 +297,7 @@ void visfx_light_bits(const struct gl_context *ctx, struct visfx_hw_state *hw);
 void visfx_light_emit(struct visfx_context *vctx);
 void visfx_normal_matrix_emit(struct visfx_context *vctx);
 void visfx_clip_planes_emit(struct visfx_context *vctx);
+uint32_t visfx_clip_rast_bits(const struct gl_context *ctx);
 
 /* visfx_tex.c */
 void visfx_init_texture_funcs(struct dd_function_table *functions);

@@ -403,6 +403,8 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	visfx_state_compute(ctx, &vctx->hw, !win && ctx->Fog.Enabled);
 	if (lit)
 		visfx_light_bits(ctx, &vctx->hw);
+	if (!win)
+		vctx->hw.rast |= visfx_clip_rast_bits(ctx);
 	visfx_state_emit(vctx);
 	visfx_emit_binding(vctx, target, ds);
 	if (win) {

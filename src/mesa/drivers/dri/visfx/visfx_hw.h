@@ -111,6 +111,8 @@
 #define  VISFX_LF_SPOT(m)		((uint32_t)(m) << 16)	/* bit i: GL_LIGHTi spot light */
 #define  VISFX_LF_POSITIONAL(m)		((uint32_t)(m) << 8)	/* bit i: GL_LIGHTi positional */
 #define VISFX_GA_RAST			0xcb0018
+/* enabled clip planes: depw count,26,3 into byte ctx+0x1bc (0xb7598), bits 31..29 of the word */
+#define  VISFX_RAST_CLIP_COUNT(n)	((uint32_t)(n) << 29)
 #define  VISFX_RAST_CM_FRONT		(1u << 26)	/* colour material faces and attributes */
 #define  VISFX_RAST_CM_BACK		(1u << 25)
 #define  VISFX_RAST_CM_AMBIENT		(1u << 24)
