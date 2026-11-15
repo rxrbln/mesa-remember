@@ -181,6 +181,7 @@
 /* level descriptor of the mip level with largest dimension 2^k (changeTextureMap, gl-left.md) */
 #define VISFX_TEX_LEVEL(k)		(0xce5300 + 4 * (k))
 #define VISFX_TEX_ENV			0xd20420	/* per mode / format code fields, meaning open */
+#define VISFX_TEX_BORDER		0xce5650	/* border colour, packed per format code */
 #define VISFX_TEX_ENV_COLOR		0xd21140	/* A << 24 | R << 16 | G << 8 | B */
 #define VISFX_GA_TEX_MATRIX		0xc80300	/* 16 floats, texture matrix (inferred) */
 /* texgen plane coefficient k of coordinate j (S, T, R, Q), single word packets (gl-xform.md) */

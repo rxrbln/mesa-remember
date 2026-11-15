@@ -3,8 +3,8 @@
  * HP VISUALIZE-FX5/FX10 textures
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
- * swrast holds every texture image; with VISFX_HWTEX=1 the levels of 2D RGB / RGBA
- * textures also go to CARD texture surfaces (experimental, gl-texture.md, gl-left.md).
+ * swrast holds every texture image; the tex feature puts the levels of 1D / 2D textures of
+ * every format code also on CARD texture surfaces (gl-texture.md, gl-left.md).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,30 +55,83 @@ static struct visfx_tex_level *visfx_tex_level(struct visfx_texture_object *vt, 
 	return &vt->lv[level];
 }
 
-/* format code of legoGetInternalFormatAndSize: 1 RGBA, 2 RGB, 0 not on the card here */
-static unsigned visfx_tex_code(GLint internal_format)
+/* format code of legoGetInternalFormatAndSize, 0 not on the card (depth: no GL 1.2 textures) */
+static unsigned visfx_tex_code(GLint f)
 {
-	if (internal_format == GL_RGBA || internal_format == 4 ||
-	    (internal_format >= GL_RGBA2 && internal_format <= GL_RGBA16))
+	if (f == GL_RGBA || f == 4 || (f >= GL_RGBA2 && f <= GL_RGBA16))
 		return VISFX_TEX_CODE_RGBA;
-	if (internal_format == GL_RGB || internal_format == 3 || internal_format == GL_R3_G3_B2 ||
-	    (internal_format >= GL_RGB4 && internal_format <= GL_RGB16))
+	if (f == GL_RGB || f == 3 || f == GL_R3_G3_B2 || (f >= GL_RGB4 && f <= GL_RGB16))
 		return VISFX_TEX_CODE_RGB;
+	if (f == GL_LUMINANCE_ALPHA || f == 2 || (f >= GL_LUMINANCE4_ALPHA4 && f <= GL_LUMINANCE16_ALPHA16))
+		return 4;
+	if (f == GL_LUMINANCE || f == 1 || (f >= GL_LUMINANCE4 && f <= GL_LUMINANCE16))
+		return 6;
+	if (f == GL_ALPHA || (f >= GL_ALPHA4 && f <= GL_ALPHA16))
+		return 8;
+	if (f == GL_INTENSITY || (f >= GL_INTENSITY4 && f <= GL_INTENSITY16))
+		return 10;
 	return 0;
 }
 
-/* texels as bytes R, G, B, A (X), the HP storage order (inferred) */
+/*
+ * kdsmTexelWritePrep per code: storage, command and byte lane (gl-texture.md, verified);
+ * RGB as padded RGBA (gl-left.md); 2 / 4 texels per word, first in the MSB (inferred)
+ */
+struct visfx_tex_fmt {
+	mesa_format format;
+	unsigned cpp;
+	uint32_t cmd, lane;
+};
+
+static const struct visfx_tex_fmt *visfx_tex_fmt(unsigned code)
+{
+	static const struct visfx_tex_fmt rgba = { MESA_FORMAT_RGBA_UNORM8, 4, 0x40000000, 0xc6c6c6c6 };
+	static const struct visfx_tex_fmt rgbx = { VISFX_TEX_FORMAT_RGBX, 4, 0x40000000, 0xc6c6c6c6 };
+	static const struct visfx_tex_fmt la = { MESA_FORMAT_LA_UNORM8, 2, 0x41000000, 0xb1b1b1b1 };
+	static const struct visfx_tex_fmt l = { MESA_FORMAT_L_UNORM8, 1, 0x42000000, 0xe4e4e4e4 };
+	static const struct visfx_tex_fmt a = { MESA_FORMAT_A_UNORM8, 1, 0x42000000, 0xe4e4e4e4 };
+	static const struct visfx_tex_fmt i = { MESA_FORMAT_I_UNORM8, 1, 0x42000000, 0xe4e4e4e4 };
+
+	switch (code) {
+	case VISFX_TEX_CODE_RGBA: return &rgba;
+	case VISFX_TEX_CODE_RGB: return &rgbx;
+	case 4: return &la;
+	case 6: return &l;
+	case 8: return &a;
+	case 10: return &i;
+	default: return NULL;
+	}
+}
+
+/* the border switch of legoUpdateTextureState: 8 bit channels x 255, truncated */
+static uint32_t visfx_border_word(unsigned code, const GLfloat *c)
+{
+	uint32_t v[4];
+	unsigned k;
+
+	for (k = 0; k < 4; k++)
+		v[k] = (uint32_t)(CLAMP(c[k], 0.0f, 1.0f) * 255.0f);
+	switch (code) {
+	case 4:
+		return v[0] << 8 | v[3];
+	case 6:
+	case 10:
+		return v[0];
+	case 8:
+		return v[3];
+	default:
+		/* inferred: case $00060116 of codes 1 / 2 is not decoded, packed as the env colour */
+		return v[3] << 24 | v[0] << 16 | v[1] << 8 | v[2];
+	}
+}
+
+/* texels as the bytes the HP writers stream (inferred storage order) */
 static mesa_format visfx_choose_tex_format(struct gl_context *ctx, GLenum target,
 					   GLint internal_format, GLenum format, GLenum type)
 {
-	switch (visfx_tex_code(internal_format)) {
-	case VISFX_TEX_CODE_RGBA:
-		return MESA_FORMAT_RGBA_UNORM8;
-	case VISFX_TEX_CODE_RGB:
-		return VISFX_TEX_FORMAT_RGBX;
-	default:
-		return _mesa_choose_tex_format(ctx, target, internal_format, format, type);
-	}
+	const struct visfx_tex_fmt *tf = visfx_tex_fmt(visfx_tex_code(internal_format));
+
+	return tf ? tf->format : _mesa_choose_tex_format(ctx, target, internal_format, format, type);
 }
 
 static struct gl_texture_object *visfx_new_texture_object(struct gl_context *ctx, GLuint name,
@@ -190,18 +243,18 @@ bool visfx_tex_hw_ok(struct gl_context *ctx)
 	const struct gl_texture_image *img;
 	unsigned code;
 
-	if (!visfx_has(vctx, VISFX_F_TEX) || !t || t->Target != GL_TEXTURE_2D)
+	/* 1D as 2D levels of height 1; 3D: the kernel has no 3D level layout (fbm type 5) */
+	if (!visfx_has(vctx, VISFX_F_TEX) || !t ||
+	    (t->Target != GL_TEXTURE_2D && t->Target != GL_TEXTURE_1D))
 		return false;
 	img = t->Image[0][t->Attrib.BaseLevel];
 	code = visfx_tex_obj_code(t);
-	if (!img || img->Border || !code ||
-	    img->TexFormat != (code == VISFX_TEX_CODE_RGBA ? MESA_FORMAT_RGBA_UNORM8
-							   : VISFX_TEX_FORMAT_RGBX))
+	if (!img || img->Border || !visfx_tex_fmt(code) || img->TexFormat != visfx_tex_fmt(code)->format)
 		return false;
 	samp = _mesa_get_samplerobj(ctx, 0);
 	/* no LOD clamp or bias register is known */
-	if ((samp->Attrib.WrapS != GL_REPEAT && samp->Attrib.WrapS != GL_CLAMP_TO_EDGE) ||
-	    (samp->Attrib.WrapT != GL_REPEAT && samp->Attrib.WrapT != GL_CLAMP_TO_EDGE) ||
+	if (visfx_wrap_code(samp->Attrib.WrapS) < 0 ||
+	    (t->Target == GL_TEXTURE_2D && visfx_wrap_code(samp->Attrib.WrapT) < 0) ||
 	    samp->Attrib.MinLod != -1000.0f || samp->Attrib.MaxLod != 1000.0f ||
 	    samp->Attrib.LodBias != 0.0f || ctx->Texture.Unit[0].LodBias != 0.0f)
 		return false;
@@ -255,10 +308,11 @@ static bool visfx_tex_upload(struct visfx_context *vctx, struct gl_texture_image
 			     const struct visfx_bo *bo)
 {
 	struct gl_context *ctx = &vctx->ctx;
-	const unsigned w = img->Width, h = img->Height;
-	const unsigned row_dw = w + DIV_ROUND_UP(w, VISFX_TEX_BURST) + 2;
+	const struct visfx_tex_fmt *tf = visfx_tex_fmt(visfx_tex_code(img->InternalFormat));
+	const unsigned w = img->Width, h = img->Height, words = DIV_ROUND_UP(w * tf->cpp, 4);
+	const unsigned row_dw = words + DIV_ROUND_UP(words, VISFX_TEX_BURST) + 2;
 	const unsigned setup_dw = 4 * 2 + 3, end_dw = 2;
-	unsigned rows, y, y0, x;
+	unsigned rows, y, y0, x, b;
 	GLubyte *map;
 	GLint stride;
 
@@ -276,8 +330,8 @@ static bool visfx_tex_upload(struct visfx_context *vctx, struct gl_texture_image
 			return false;
 		}
 		visfx_2d_begin(vctx);
-		visfx_reg(vctx, VISFX_CMD, VISFX_CMD_TEX_RGBA);
-		visfx_reg(vctx, VISFX_BYTE_LANE_W, VISFX_LANE_TEX_RGBA);
+		visfx_reg(vctx, VISFX_CMD, tf->cmd);
+		visfx_reg(vctx, VISFX_BYTE_LANE_W, tf->lane);
 		/* the level as 2D destination (inferred) */
 		visfx_reg(vctx, VISFX_DST_BMAP, bo->bmap);
 		visfx_out(vctx, VISFX_PKT(2, VISFX_CLIP_MIN));
@@ -287,12 +341,16 @@ static bool visfx_tex_upload(struct visfx_context *vctx, struct gl_texture_image
 		for (y = y0; y < y0 + n; y++) {
 			const GLubyte *s = map + (GLint)y * stride;
 
-			for (x = 0; x < w; x++) {
+			for (x = 0; x < words; x++) {
+				const unsigned nb = MIN2(4, w * tf->cpp - 4 * x);
+				uint32_t v = 0;
+
 				if (!(x % VISFX_TEX_BURST))
-					visfx_out(vctx, VISFX_PKT(MIN2(VISFX_TEX_BURST, w - x),
+					visfx_out(vctx, VISFX_PKT(MIN2(VISFX_TEX_BURST, words - x),
 								  VISFX_HOST_DATA));
-				visfx_out(vctx, (uint32_t)s[4 * x] << 24 | (uint32_t)s[4 * x + 1] << 16 |
-						(uint32_t)s[4 * x + 2] << 8 | s[4 * x + 3]);
+				for (b = 0; b < nb; b++)
+					v |= (uint32_t)s[4 * x + b] << (24 - 8 * b);
+				visfx_out(vctx, v);
 			}
 			visfx_reg(vctx, VISFX_HOST_START, (uint32_t)(y + 1) << 16);
 		}
@@ -323,7 +381,8 @@ bool visfx_tex_prepare(struct visfx_context *vctx)
 		if (!lv->bo || lv->bo->width != img->Width || lv->bo->height != img->Height) {
 			visfx_bo_reference(&lv->bo, NULL);
 			lv->bo = visfx_bo_create_card(vctx->screen->fd, VISFX_SURF_TEXTURE, img->Width,
-						      img->Height, 4);
+						      img->Height,
+						      visfx_tex_fmt(visfx_tex_code(img->InternalFormat))->cpp);
 			if (!lv->bo)
 				return false;
 			lv->dirty = true;
@@ -361,7 +420,7 @@ unsigned visfx_tex_emit_dw(struct gl_context *ctx)
 	struct gl_texture_object *t = visfx_tex_current(ctx);
 	unsigned k0;
 
-	return t ? 17 + 3 * 2 + 2 * visfx_tex_levels(t, &k0) +
+	return t ? 17 + 4 * 2 + 2 * visfx_tex_levels(t, &k0) +
 		   2 * 4 * util_bitcount(visfx_context(ctx)->texgen_hw) : 0;
 }
 
@@ -423,7 +482,7 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 		VISFX_TEXP_MIN(visfx_min_code(samp->Attrib.MinFilter)) |
 		(samp->Attrib.MagFilter == GL_LINEAR ? VISFX_TEXP_MAG_LINEAR : 0) |
 		VISFX_TEXP_FMT_HI(1) | VISFX_TEXP_WRAP_S(visfx_wrap_code(samp->Attrib.WrapS)) |
-		VISFX_TEXP_WRAP_T(visfx_wrap_code(samp->Attrib.WrapT));
+		VISFX_TEXP_WRAP_T(t->Target == GL_TEXTURE_1D ? 2 : visfx_wrap_code(samp->Attrib.WrapT));
 	wr = visfx_wrap_code(samp->Attrib.WrapR);
 	param |= wr >= 0 ? VISFX_TEXP_WRAP_R(wr) : vctx->tex_param & VISFX_TEXP_WRAP_R(7);
 	vctx->tex_param = (vctx->tex_param & ~VISFX_TEXP_FIELDS) | param;
@@ -438,6 +497,7 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	for (i = 0; i < 4; i++)
 		c[i] = (uint32_t)(CLAMP(u->EnvColor[i], 0.0f, 1.0f) * 255.0f);
 	visfx_state1(vctx, VISFX_TEX_ENV_COLOR, c[3] << 24 | c[0] << 16 | c[1] << 8 | c[2]);
+	visfx_state1(vctx, VISFX_TEX_BORDER, visfx_border_word(code, samp->Attrib.state.border_color.f));
 
 	/* the control word 0xce5800 carries only the fog code (visfx_state.c), its texture fields are open */
 	n = visfx_tex_levels(t, &k0);
