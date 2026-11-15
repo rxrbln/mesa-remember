@@ -131,10 +131,10 @@ apply_stencil_op(const struct gl_context *ctx, GLenum oper, GLuint face,
                  GLint stride)
 {
    const GLubyte ref = _mesa_get_stencil_ref(ctx, face);
-   const GLubyte wrtmask = ctx->Stencil.WriteMask[face];
-   const GLubyte invmask = (GLubyte) (~wrtmask);
-   /* buffers with fewer stencil bits saturate below 255 */
+   /* buffers with fewer stencil bits saturate below 255 and keep the bits above zero */
    const GLint stencilMax = (1 << MIN2(ctx->DrawBuffer->Visual.stencilBits, 8)) - 1;
+   const GLubyte wrtmask = ctx->Stencil.WriteMask[face] & stencilMax;
+   const GLubyte invmask = (GLubyte) (~wrtmask);
    GLuint i, j;
 
    switch (oper) {
@@ -561,7 +561,7 @@ _swrast_write_stencil_span(struct gl_context *ctx, GLint n, GLint x, GLint y,
    struct gl_framebuffer *fb = ctx->DrawBuffer;
    struct gl_renderbuffer *rb = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
    const GLuint stencilMax = (1 << fb->Visual.stencilBits) - 1;
-   const GLuint stencilMask = ctx->Stencil.WriteMask[0];
+   const GLuint stencilMask = ctx->Stencil.WriteMask[0] & stencilMax;
    GLubyte *stencilBuf;
 
    if (y < 0 || y >= (GLint) rb->Height ||
@@ -585,8 +585,8 @@ _swrast_write_stencil_span(struct gl_context *ctx, GLint n, GLint x, GLint y,
 
    stencilBuf = _swrast_pixel_address(rb, x, y);
 
-   if ((stencilMask & stencilMax) != stencilMax) {
-      /* need to apply writemask */
+   if (stencilMask != 0xff) {
+      /* need to apply writemask, or the stencil bits are fewer than the storage's */
       GLubyte *destVals = swrast->stencil_temp.buf1;
       GLubyte *newVals = swrast->stencil_temp.buf2;
       GLint i;
@@ -615,8 +615,8 @@ _swrast_clear_stencil_buffer(struct gl_context *ctx)
    struct gl_renderbuffer *rb =
       ctx->DrawBuffer->Attachment[BUFFER_STENCIL].Renderbuffer;
    const GLubyte stencilBits = ctx->DrawBuffer->Visual.stencilBits;
-   const GLuint writeMask = ctx->Stencil.WriteMask[0];
    const GLuint stencilMax = (1 << stencilBits) - 1;
+   const GLuint writeMask = ctx->Stencil.WriteMask[0] & stencilMax;
    GLint x, y, width, height;
    GLubyte *map;
    GLint rowStride, i, j;
@@ -653,7 +653,7 @@ _swrast_clear_stencil_buffer(struct gl_context *ctx)
    case MESA_FORMAT_S_UINT8:
       {
          GLubyte clear = ctx->Stencil.Clear & writeMask & 0xff;
-         GLubyte mask = (~writeMask) & 0xff;
+         GLubyte mask = (~writeMask) & stencilMax;
          if (mask != 0) {
             /* masked clear */
             for (i = 0; i < height; i++) {
@@ -680,7 +680,7 @@ _swrast_clear_stencil_buffer(struct gl_context *ctx)
    case MESA_FORMAT_Z24_UNORM_S8_UINT:
       {
          GLuint clear = (ctx->Stencil.Clear & writeMask & 0xff) << 24;
-         GLuint mask = (((~writeMask) & 0xff) << 24) | 0xffffff;
+         GLuint mask = (((~writeMask) & stencilMax) << 24) | 0xffffff;
          for (i = 0; i < height; i++) {
             GLuint *row = (GLuint *) map;
             for (j = 0; j < width; j++) {
@@ -693,7 +693,7 @@ _swrast_clear_stencil_buffer(struct gl_context *ctx)
    case MESA_FORMAT_S8_UINT_Z24_UNORM:
       {
          GLuint clear = ctx->Stencil.Clear & writeMask & 0xff;
-         GLuint mask = 0xffffff00 | ((~writeMask) & 0xff);
+         GLuint mask = 0xffffff00 | ((~writeMask) & stencilMax);
          for (i = 0; i < height; i++) {
             GLuint *row = (GLuint *) map;
             for (j = 0; j < width; j++) {

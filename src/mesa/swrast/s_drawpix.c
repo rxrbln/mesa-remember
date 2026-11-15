@@ -635,7 +635,9 @@ draw_depth_stencil_pixels(struct gl_context *ctx, GLint x, GLint y,
    const GLint imgX = x, imgY = y;
    const GLboolean scaleOrBias
       = ctx->Pixel.DepthScale != 1.0F || ctx->Pixel.DepthBias != 0.0F;
-   const GLuint stencilMask = ctx->Stencil.WriteMask[0];
+   /* the fast path copies stencil bytes: only with all 8 bits written */
+   const GLuint stencilMask = ctx->Stencil.WriteMask[0] &
+                              ((1 << ctx->DrawBuffer->Visual.stencilBits) - 1);
    const GLenum stencilType = GL_UNSIGNED_BYTE;
    const GLboolean zoom = ctx->Pixel.ZoomX != 1.0F || ctx->Pixel.ZoomY != 1.0F;
    struct gl_renderbuffer *depthRb, *stencilRb;

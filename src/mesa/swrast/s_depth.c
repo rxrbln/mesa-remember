@@ -751,8 +751,8 @@ void
 _swrast_clear_depth_stencil_buffer(struct gl_context *ctx)
 {
    const GLubyte stencilBits = ctx->DrawBuffer->Visual.stencilBits;
-   const GLuint writeMask = ctx->Stencil.WriteMask[0];
    const GLuint stencilMax = (1 << stencilBits) - 1;
+   const GLuint writeMask = ctx->Stencil.WriteMask[0] & stencilMax;
    struct gl_renderbuffer *rb =
       ctx->DrawBuffer->Attachment[BUFFER_DEPTH].Renderbuffer;
    GLint x, y, width, height;
@@ -793,11 +793,11 @@ _swrast_clear_depth_stencil_buffer(struct gl_context *ctx)
          _mesa_pack_float_z_row(rb->Format, 1, &zClear, &clear);
 
          if (rb->Format == MESA_FORMAT_Z24_UNORM_S8_UINT) {
-            mask = ((~writeMask) & 0xff) << 24;
+            mask = ((~writeMask) & stencilMax) << 24;
             clear |= (ctx->Stencil.Clear & writeMask & 0xff) << 24;
          }
          else {
-            mask = ((~writeMask) & 0xff);
+            mask = ((~writeMask) & stencilMax);
             clear |= (ctx->Stencil.Clear & writeMask & 0xff);
          }
 
@@ -822,7 +822,7 @@ _swrast_clear_depth_stencil_buffer(struct gl_context *ctx)
       {
          const GLfloat zClear = (GLfloat) ctx->Depth.Clear;
          const GLuint sClear = ctx->Stencil.Clear & writeMask;
-         const GLuint sMask = (~writeMask) & 0xff;
+         const GLuint sMask = (~writeMask) & stencilMax;
          for (i = 0; i < height; i++) {
             GLfloat *zRow = (GLfloat *) map;
             GLuint *sRow = (GLuint *) map;
