@@ -22,8 +22,7 @@
 #define VISFX_L_COLORS			0xc90000	/* ambient, diffuse, specular RGB */
 #define VISFX_L_POSITION		0xc90120
 #define VISFX_L_SPOT_DIR		0xc90180	/* negated */
-#define VISFX_L_SPOT_EXP		0xc901e0
-#define VISFX_L_SPOT_COS		0xc90200
+#define VISFX_L_SPOT_EXP		0xc901e0	/* the pair's second word: cut off 0xc90200 */
 #define VISFX_L_ATTEN			0xc90220
 #define VISFX_L_SPOT_EXP_INT		0xc90280
 #define VISFX_L_HALF			0xc90ea0
@@ -209,14 +208,13 @@ void visfx_light_emit(struct visfx_context *vctx)
 			const GLfloat ec[2] = { lu->SpotExponent, lu->_CosCutoff };
 
 			visfx_light_floats(vctx, VISFX_L_SPOT_DIR, i, spot, 3);
-			/* an integer exponent also as int for the fast power path, else exponent and cut off as a pair */
-			if (lu->SpotExponent == floorf(lu->SpotExponent)) {
-				visfx_light_floats(vctx, VISFX_L_SPOT_EXP, i, &ec[0], 1);
-				visfx_light_floats(vctx, VISFX_L_SPOT_COS, i, &ec[1], 1);
+			/*
+			 * exponent and cut off always as HP's pair packet (one shadow entry for both
+			 * registers), an integer exponent also as int for the fast power path
+			 */
+			visfx_light_floats(vctx, VISFX_L_SPOT_EXP, i, ec, 2);
+			if (lu->SpotExponent == floorf(lu->SpotExponent))
 				visfx_state1(vctx, VISFX_L_SPOT_EXP_INT + 4 * i, (uint32_t)lu->SpotExponent);
-			} else {
-				visfx_light_floats(vctx, VISFX_L_SPOT_EXP, i, ec, 2);
-			}
 		}
 		if (visfx_light_attenuated(ctx, i)) {
 			const GLfloat atten[3] = { lu->ConstantAttenuation, lu->LinearAttenuation,
