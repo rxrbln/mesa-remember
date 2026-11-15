@@ -117,6 +117,7 @@ struct visfx_context {
 	bool hw_tex;			/* VISFX_HWTEX: textures on the card */
 	uint32_t tex_param, tex_env;	/* shadows of 0xce5810 / 0xd20420 */
 	int rt_loaded;			/* format in retargeter slot 0 in this batch, -1 none */
+	unsigned texgen_hw;		/* S_BIT / T_BIT / R_BIT generated on the card this draw */
 
 	GLboolean (*soft_storage)(struct gl_context *ctx, struct gl_renderbuffer *rb,
 				  GLenum internalFormat, GLuint width, GLuint height);
@@ -197,6 +198,7 @@ bool visfx_draw_path_verified(void);
 /* visfx_tex.c */
 void visfx_init_texture_funcs(struct dd_function_table *functions);
 bool visfx_tex_hw_ok(struct gl_context *ctx);
+bool visfx_texgen_hw_ok(struct gl_context *ctx);
 bool visfx_tex_prepare(struct visfx_context *vctx);
 uint32_t visfx_tex_poly_bits(struct gl_context *ctx);
 unsigned visfx_tex_emit_dw(struct gl_context *ctx);

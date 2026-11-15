@@ -100,9 +100,9 @@
 #define VISFX_RAST_CULL_PRE		0xee2338
 #define VISFX_RAST_CULL			0xee231c
 
-/* transform, legoValidateXformLights (gl-xform.md): which matrix is modelview / projection is open */
-#define VISFX_GA_MATRIX_A		0xc80340	/* 16 floats, column major */
-#define VISFX_GA_MATRIX_B		0xc802c0	/* 16 floats, column major */
+/* transform, legoValidateXformLights (gl-xform.md, gl-left.md) */
+#define VISFX_GA_MATRIX_A		0xc80340	/* 16 floats, object to window V * P * MV */
+#define VISFX_GA_MATRIX_B		0xc802c0	/* 16 floats, modelview (gl-left.md) */
 #define VISFX_GA_DEPTH_RANGE		0xc803c0	/* near * S, far * S */
 /* S: the 24 bit Z maximum (legoInit, gl-left.md) */
 #define  VISFX_ZMAX			16777215.0f
@@ -134,6 +134,8 @@
 #define  VISFX_TEXP_MAG_LINEAR		(1u << 18)
 #define  VISFX_TEXP_FMT_HI(v)		((uint32_t)(v) << 15)	/* bits 17..15 per format code */
 #define  VISFX_TEXP_FMT_HI_MASK		(7u << 15)
+#define  VISFX_TEXP_FMT_LO(v)		((uint32_t)(v) << 12)	/* bits 14..12, code 2: 4 */
+#define  VISFX_TEXP_FMT_LO_MASK		(7u << 12)
 #define  VISFX_TEXP_WRAP_S(w)		((uint32_t)(w) << 8)
 #define  VISFX_TEXP_WRAP_T(w)		((uint32_t)(w) << 5)
 #define  VISFX_TEXP_WRAP_R(w)		((uint32_t)(w) << 2)
@@ -146,11 +148,14 @@
 #define VISFX_TEX_ENV			0xd20420	/* per mode / format code fields, meaning open */
 #define VISFX_TEX_ENV_COLOR		0xd21140	/* A << 24 | R << 16 | G << 8 | B */
 #define VISFX_GA_TEX_MATRIX		0xc80300	/* 16 floats, texture matrix (inferred) */
-/* 0xcb0008 texture fields: coordinate count, min != mag, set on the filter path */
+/* texgen plane coefficient k of coordinate j (S, T, R, Q), single word packets (gl-xform.md) */
+#define VISFX_GA_TEXGEN(j, k)		(0xc807c0 + 4 * (j) + 0x10 * (k))
+/* 0xcb0008 texture fields: coordinate count, min != mag, texgen S/T/R/Q enables (Q inferred) */
 #define  VISFX_POLY_TEX_COORDS(n)	((uint32_t)(n) << 20)
 #define  VISFX_POLY_TEX_MINMAG		((1u << 22) | (1u << 13))
-#define  VISFX_POLY_TEX_FILTER		(1u << 16)
+#define  VISFX_POLY_TEXGEN(j)		(1u << (19 - (j)))
 #define  VISFX_TEX_CODE_RGBA		1
+#define  VISFX_TEX_CODE_RGB		2
 
 /* texel upload, kdsmTexelWritePrep / kdsmTexelWriteRGBA (gl-texture.md, verified) */
 #define VISFX_HOST_DATA			0xa60000

@@ -3,8 +3,8 @@
  * HP VISUALIZE-FX5/FX10 textures
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
- * swrast holds every texture image; with VISFX_HWTEX=1 the levels of 2D
- * RGBA textures also go to CARD texture surfaces (experimental, gl-texture.md).
+ * swrast holds every texture image; with VISFX_HWTEX=1 the levels of 2D RGB / RGBA
+ * textures also go to CARD texture surfaces (experimental, gl-texture.md, gl-left.md).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,9 +16,18 @@
 #include "main/texformat.h"
 #include "main/texobj.h"
 #include "swrast/swrast.h"
+#include "util/u_endian.h"
 #include "util/u_math.h"
 
 #include "visfx_context.h"
+#include "visfx_env_tables.h"
+
+/* RGB texels padded to 4 bytes R, G, B, X in memory */
+#if UTIL_ARCH_BIG_ENDIAN
+#define VISFX_TEX_FORMAT_RGBX	MESA_FORMAT_X8B8G8R8_UNORM
+#else
+#define VISFX_TEX_FORMAT_RGBX	MESA_FORMAT_R8G8B8X8_UNORM
+#endif
 
 struct visfx_tex_level {
 	struct visfx_bo *bo;
@@ -46,20 +55,30 @@ static struct visfx_tex_level *visfx_tex_level(struct visfx_texture_object *vt, 
 	return &vt->lv[level];
 }
 
-/* format code 1 internal formats of legoGetInternalFormatAndSize */
-static bool visfx_tex_rgba_format(GLint internal_format)
+/* format code of legoGetInternalFormatAndSize: 1 RGBA, 2 RGB, 0 not on the card here */
+static unsigned visfx_tex_code(GLint internal_format)
 {
-	return internal_format == GL_RGBA || internal_format == 4 ||
-	       (internal_format >= GL_RGBA2 && internal_format <= GL_RGBA16);
+	if (internal_format == GL_RGBA || internal_format == 4 ||
+	    (internal_format >= GL_RGBA2 && internal_format <= GL_RGBA16))
+		return VISFX_TEX_CODE_RGBA;
+	if (internal_format == GL_RGB || internal_format == 3 || internal_format == GL_R3_G3_B2 ||
+	    (internal_format >= GL_RGB4 && internal_format <= GL_RGB16))
+		return VISFX_TEX_CODE_RGB;
+	return 0;
 }
 
-/* RGBA texels as bytes R, G, B, A, the HP storage order (inferred) */
+/* texels as bytes R, G, B, A (X), the HP storage order (inferred) */
 static mesa_format visfx_choose_tex_format(struct gl_context *ctx, GLenum target,
 					   GLint internal_format, GLenum format, GLenum type)
 {
-	if (visfx_tex_rgba_format(internal_format))
+	switch (visfx_tex_code(internal_format)) {
+	case VISFX_TEX_CODE_RGBA:
 		return MESA_FORMAT_RGBA_UNORM8;
-	return _mesa_choose_tex_format(ctx, target, internal_format, format, type);
+	case VISFX_TEX_CODE_RGB:
+		return VISFX_TEX_FORMAT_RGBX;
+	default:
+		return _mesa_choose_tex_format(ctx, target, internal_format, format, type);
+	}
 }
 
 static struct gl_texture_object *visfx_new_texture_object(struct gl_context *ctx, GLuint name,
@@ -135,41 +154,33 @@ static uint32_t visfx_min_code(GLenum f)
 	}
 }
 
-/* 0xd20420 fields of format code 1 per env mode (updateMTB, data/gl-tex-envmode.txt) */
-static bool visfx_env_fields(GLenum mode, uint32_t *mask, uint32_t *value)
-{
-	const uint32_t m5 = (3u << 28) | (3u << 24) | (3u << 20) | (3u << 12) | (3u << 8);
-
-	switch (mode) {
-	case GL_REPLACE:
-		*mask = (3u << 28) | (3u << 24);
-		*value = 1u << 24;
-		return true;
-	case GL_MODULATE:
-		*mask = m5;
-		*value = (1u << 28) | (3u << 24) | (1u << 20) | (1u << 12) | (3u << 8);
-		return true;
-	case GL_BLEND:
-		*mask = m5;
-		*value = (1u << 28) | (3u << 24) | (1u << 20) | (3u << 12) | (2u << 8);
-		return true;
-	case GL_DECAL:
-		*mask = (3u << 28) | (3u << 24) | (7u << 4);
-		*value = 5u << 4;
-		return true;
-	default:
-		return false;
-	}
-}
-
 static struct gl_texture_object *visfx_tex_current(struct gl_context *ctx)
 {
 	return ctx->Texture._MaxEnabledTexImageUnit == 0 ? ctx->Texture.Unit[0]._Current : NULL;
 }
 
+/* 0xd20420 fields of the env mode and format code, NULL without a case */
+static const struct visfx_env_fields *visfx_env(GLenum mode, unsigned code)
+{
+	static const GLenum modes[] = { GL_REPLACE, GL_MODULATE, GL_BLEND, GL_DECAL };
+	unsigned m;
+
+	for (m = 0; m < ARRAY_SIZE(modes); m++)
+		if (modes[m] == mode)
+			return visfx_env_table[m][code].mask ? &visfx_env_table[m][code] : NULL;
+	return NULL;
+}
+
+static unsigned visfx_tex_obj_code(const struct gl_texture_object *t)
+{
+	const struct gl_texture_image *img = t->Image[0][t->Attrib.BaseLevel];
+
+	return img ? visfx_tex_code(img->InternalFormat) : 0;
+}
+
 /*
  * The card's texture path for the current state (VISFX_HWTEX=1): unit 0,
- * 2D, RGBA, no border; GL_CLAMP needs the code 1 border packing (open).
+ * 2D, RGB / RGBA, no border; GL_CLAMP needs the border colour packing (open).
  */
 bool visfx_tex_hw_ok(struct gl_context *ctx)
 {
@@ -177,13 +188,15 @@ bool visfx_tex_hw_ok(struct gl_context *ctx)
 	struct gl_texture_object *t = visfx_tex_current(ctx);
 	const struct gl_sampler_object *samp;
 	const struct gl_texture_image *img;
-	uint32_t mask, value;
+	unsigned code;
 
 	if (!vctx->hw_tex || !t || t->Target != GL_TEXTURE_2D)
 		return false;
 	img = t->Image[0][t->Attrib.BaseLevel];
-	if (!img || img->Border || img->TexFormat != MESA_FORMAT_RGBA_UNORM8 ||
-	    !visfx_tex_rgba_format(img->InternalFormat))
+	code = visfx_tex_obj_code(t);
+	if (!img || img->Border || !code ||
+	    img->TexFormat != (code == VISFX_TEX_CODE_RGBA ? MESA_FORMAT_RGBA_UNORM8
+							   : VISFX_TEX_FORMAT_RGBX))
 		return false;
 	samp = _mesa_get_samplerobj(ctx, 0);
 	/* no LOD clamp or bias register is known */
@@ -192,7 +205,24 @@ bool visfx_tex_hw_ok(struct gl_context *ctx)
 	    samp->Attrib.MinLod != -1000.0f || samp->Attrib.MaxLod != 1000.0f ||
 	    samp->Attrib.LodBias != 0.0f || ctx->Texture.Unit[0].LodBias != 0.0f)
 		return false;
-	return visfx_env_fields(ctx->Texture.FixedFuncUnit[0].EnvMode, &mask, &value);
+	return visfx_env(ctx->Texture.FixedFuncUnit[0].EnvMode, code) != NULL;
+}
+
+/* texgen on the card: planes on object coordinates, S / T / R linear (Q enable inferred) */
+bool visfx_texgen_hw_ok(struct gl_context *ctx)
+{
+	const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
+	const struct gl_texgen *gen[3] = { &u->GenS, &u->GenT, &u->GenR };
+	unsigned j;
+
+	if (u->TexGenEnabled & Q_BIT)
+		return false;
+	/* stub: sphere map needs eye space normals, the normal matrix 0xc80380 is inferred */
+	for (j = 0; j < 3; j++)
+		if ((u->TexGenEnabled & (1u << j)) && gen[j]->Mode != GL_OBJECT_LINEAR &&
+		    gen[j]->Mode != GL_EYE_LINEAR)
+			return false;
+	return true;
 }
 
 /* levels sent (all only for mipmap filters) and k0 = log2 of the largest base dimension */
@@ -204,7 +234,7 @@ static unsigned visfx_tex_levels(const struct gl_texture_object *t, unsigned *k0
 	return _mesa_is_mipmap_filter(&t->Sampler) ? t->_MaxLevel - t->Attrib.BaseLevel + 1 : 1;
 }
 
-/* rows of a level through the host data port: 30 word bursts, then the next row's start */
+/* RGBA writer for codes 1 and 2 (RGB padded): 30 word bursts to the host port, next row start */
 static bool visfx_tex_upload(struct visfx_context *vctx, struct gl_texture_image *img,
 			     const struct visfx_bo *bo)
 {
@@ -288,12 +318,14 @@ bool visfx_tex_prepare(struct visfx_context *vctx)
 	return true;
 }
 
-/* 0xcb0008 texture fields, 0 without texturing */
+/* 0xcb0008 texture fields: coordinates, min != mag, texgen enables of the card's coordinates */
 uint32_t visfx_tex_poly_bits(struct gl_context *ctx)
 {
+	struct visfx_context *vctx = visfx_context(ctx);
 	struct gl_texture_object *t = visfx_tex_current(ctx);
 	const struct gl_sampler_object *samp;
 	uint32_t v;
+	unsigned j;
 
 	if (!t)
 		return 0;
@@ -301,8 +333,10 @@ uint32_t visfx_tex_poly_bits(struct gl_context *ctx)
 	v = VISFX_POLY_TEX_COORDS(2);
 	if (samp->Attrib.MinFilter != samp->Attrib.MagFilter)
 		v |= VISFX_POLY_TEX_MINMAG;
-	/* stub: bit 16 is set on HP's filter path, meaning open */
-	return v | VISFX_POLY_TEX_FILTER;
+	for (j = 0; j < 3; j++)
+		if (vctx->texgen_hw & (1u << j))
+			v |= VISFX_POLY_TEXGEN(j);
+	return v;
 }
 
 unsigned visfx_tex_emit_dw(struct gl_context *ctx)
@@ -310,12 +344,38 @@ unsigned visfx_tex_emit_dw(struct gl_context *ctx)
 	struct gl_texture_object *t = visfx_tex_current(ctx);
 	unsigned k0;
 
-	return t ? 17 + 3 * 2 + 2 * visfx_tex_levels(t, &k0) : 0;
+	return t ? 17 + 3 * 2 + 2 * visfx_tex_levels(t, &k0) +
+		   2 * 4 * util_bitcount(visfx_context(ctx)->texgen_hw) : 0;
+}
+
+/* eye planes (Mesa stores them times the inverse modelview of glTexGen) times the current one */
+static void visfx_texgen_emit(struct visfx_context *vctx)
+{
+	struct gl_context *ctx = &vctx->ctx;
+	const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
+	const struct gl_texgen *gen[3] = { &u->GenS, &u->GenT, &u->GenR };
+	const GLfloat *mv = ctx->ModelviewMatrixStack.Top->m;
+	unsigned j, k, r;
+
+	for (j = 0; j < 3; j++) {
+		GLfloat p[4];
+
+		if (!(vctx->texgen_hw & (1u << j)))
+			continue;
+		for (k = 0; k < 4; k++) {
+			if (gen[j]->Mode == GL_EYE_LINEAR)
+				for (p[k] = 0.0f, r = 0; r < 4; r++)
+					p[k] += u->EyePlane[j][r] * mv[4 * k + r];
+			else
+				p[k] = u->ObjectPlane[j][k];
+			visfx_reg(vctx, VISFX_GA_TEXGEN(j, k), visfx_fui(p[k]));
+		}
+	}
 }
 
 /*
- * Texture matrix (identity after Mesa's transform), parameters, env, level table;
- * fields HP keeps stay in our shadows (init values of legoInitTextureState open).
+ * Texture matrix (identity after Mesa's transform), texgen planes, parameters, env, level
+ * table; fields HP keeps stay in our shadows (init values of legoInitTextureState open).
  */
 void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 {
@@ -324,7 +384,9 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	struct visfx_texture_object *vt = (struct visfx_texture_object *)t;
 	const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
 	const struct gl_sampler_object *samp;
-	uint32_t param, mask = 0, value = 0, c[4];
+	const unsigned code = t ? visfx_tex_obj_code(t) : 0;
+	const struct visfx_env_fields *env;
+	uint32_t param, c[4];
 	unsigned i, k0, n;
 	int wr;
 
@@ -334,6 +396,7 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	visfx_out(vctx, VISFX_PKT(16, VISFX_GA_TEX_MATRIX));
 	for (i = 0; i < 16; i++)
 		visfx_out(vctx, visfx_fui(texm[i]));
+	visfx_texgen_emit(vctx);
 
 	param = VISFX_TEXP_TARGET(1) | VISFX_TEXP_BIT22 |
 		VISFX_TEXP_MIN(visfx_min_code(samp->Attrib.MinFilter)) |
@@ -343,10 +406,13 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	wr = visfx_wrap_code(samp->Attrib.WrapR);
 	param |= wr >= 0 ? VISFX_TEXP_WRAP_R(wr) : vctx->tex_param & VISFX_TEXP_WRAP_R(7);
 	vctx->tex_param = (vctx->tex_param & ~VISFX_TEXP_FIELDS) | param;
+	/* code 2 also sets bits 14..12 to 4, code 1 keeps them */
+	if (code == VISFX_TEX_CODE_RGB)
+		vctx->tex_param = (vctx->tex_param & ~VISFX_TEXP_FMT_LO_MASK) | VISFX_TEXP_FMT_LO(4);
 	visfx_reg(vctx, VISFX_TEX_PARAM, vctx->tex_param);
 
-	visfx_env_fields(u->EnvMode, &mask, &value);
-	vctx->tex_env = (vctx->tex_env & ~mask) | value;
+	env = visfx_env(u->EnvMode, code);
+	vctx->tex_env = (vctx->tex_env & ~env->mask) | env->value;
 	visfx_reg(vctx, VISFX_TEX_ENV, vctx->tex_env);
 	for (i = 0; i < 4; i++)
 		c[i] = (uint32_t)(CLAMP(u->EnvColor[i], 0.0f, 1.0f) * 255.0f);

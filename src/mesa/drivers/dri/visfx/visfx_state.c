@@ -22,7 +22,7 @@ static const char *const visfx_fb_names[VISFX_FB_NBITS] = {
 	"hardware draw paths off (experimental, VISFX_HWDRAW=1 / VISFX_HWTNL=1)",
 	"draw buffer not a card surface",
 	"selection / feedback",
-	"texturing (off without VISFX_HWTEX=1, or not 2D RGBA / REPEAT / CLAMP_TO_EDGE)",
+	"texturing (off without VISFX_HWTEX=1, or not 2D RGB(A) / REPEAT / CLAMP_TO_EDGE)",
 	"two-sided lighting (per primitive facing)",
 	"fog (linear parameter placement open)",
 	"stencil test (depth / stencil buffer not on the card)",

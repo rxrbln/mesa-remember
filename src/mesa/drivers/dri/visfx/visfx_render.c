@@ -227,7 +227,7 @@ static void visfx_window_matrix(GLfloat W[16])
 
 /*
  * Window setup and transform of a batch (gl-xform.md sections 1, 2, 5):
- * 0xc80340 object to window, 0xc802c0 modelview (inferred, unused unlit).
+ * 0xc80340 object to window, 0xc802c0 modelview (texgen eye planes are host transformed).
  */
 static void visfx_emit_xform(struct visfx_context *vctx, struct visfx_renderbuffer *target,
 			     const GLfloat *obj_to_win, const GLfloat *mv)
@@ -275,6 +275,8 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	f = visfx_fmt_select(ctx, tex, win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4, rt);
 	if (!f)
 		return false;
+	vctx->texgen_hw = !win && tex ? ctx->Texture.FixedFuncUnit[0].TexGenEnabled & (S_BIT | T_BIT | R_BIT)
+				      : 0;
 	total = visfx_state_emit_dw() + VISFX_XFORM_DW + visfx_tex_emit_dw(ctx) + 1 + f->nprog;
 	for (p = 0; p < VB->PrimitiveCount; p++) {
 		const struct _mesa_prim *prim = &VB->Primitive[p];
@@ -318,15 +320,14 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	return true;
 }
 
-/* object space: unlit, no texgen or user clip planes (their eye space inputs stay Mesa's) */
+/* object space: unlit, no user clip planes, linear texgen only (eye space inputs stay Mesa's) */
 static GLboolean visfx_tnl_stage_run(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 
 	(void)stage;
 	if (!(vctx->hw_paths & VISFX_PATH_TNL) || vctx->fallback || vctx->hw_dead ||
-	    ctx->Light.Enabled || ctx->Texture.FixedFuncUnit[0].TexGenEnabled ||
-	    ctx->Transform.ClipPlanesEnabled)
+	    ctx->Light.Enabled || !visfx_texgen_hw_ok(ctx) || ctx->Transform.ClipPlanesEnabled)
 		return GL_TRUE;
 	return !visfx_hw_draw(ctx, false);
 }

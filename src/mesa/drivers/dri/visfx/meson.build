@@ -11,6 +11,7 @@ files_visfx = files(
   'visfx_cmd.c',
   'visfx_context.c',
   'visfx_context.h',
+  'visfx_env_tables.h',
   'visfx_hw.h',
   'visfx_render.c',
   'visfx_rt_tables.h',
