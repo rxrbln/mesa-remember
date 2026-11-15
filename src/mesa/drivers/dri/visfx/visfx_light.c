@@ -12,6 +12,7 @@
 #include "main/macros.h"
 #include "math/m_matrix.h"
 
+#include "util/bitscan.h"
 #include "visfx_context.h"
 
 /*
@@ -48,8 +49,20 @@ unsigned visfx_light_dw(void)
 /* separate specular colour has no hardware path (gl-light2.md): software */
 bool visfx_light_hw_ok(struct gl_context *ctx)
 {
-	return visfx_has(visfx_context(ctx), VISFX_F_LIGHT) &&
-	       ctx->Light.Model.ColorControl == GL_SINGLE_COLOR;
+	GLbitfield on = ctx->Light._EnabledLights;
+
+	if (!visfx_has(visfx_context(ctx), VISFX_F_LIGHT) ||
+	    ctx->Light.Model.ColorControl != GL_SINGLE_COLOR)
+		return false;
+	/* the card's spot term is for positional lights; GL applies it to directional ones too */
+	while (on) {
+		const unsigned i = u_bit_scan(&on);
+
+		if (ctx->Light.LightSource[i].EyePosition[3] == 0.0f &&
+		    ctx->Light.LightSource[i].SpotCutoff != 180.0f)
+			return false;
+	}
+	return true;
 }
 
 static bool visfx_light_positional(const struct gl_context *ctx, unsigned i)
