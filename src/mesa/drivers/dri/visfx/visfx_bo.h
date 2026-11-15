@@ -16,7 +16,7 @@ struct visfx_bo {
 	uint32_t domain;	/* VISFX_GEM_SYSTEM / VISFX_GEM_CARD */
 	uint64_t size;
 	uint32_t bmap, fmt;	/* CARD: buffer map descriptor and 2D format code */
-	uint32_t width, height;	/* own CARD objects, 0 when opened by name */
+	uint32_t width, height, depth;	/* own CARD objects, 0 when opened by name */
 	void *map;
 	int refcount;
 };
@@ -24,6 +24,8 @@ struct visfx_bo {
 struct visfx_bo *visfx_bo_create_system(int fd, uint64_t size);
 struct visfx_bo *visfx_bo_create_card(int fd, uint32_t kind, uint32_t width, uint32_t height,
 				      uint32_t cpp);
+struct visfx_bo *visfx_bo_create_card3d(int fd, uint32_t width, uint32_t height, uint32_t depth,
+					uint32_t cpp);
 struct visfx_bo *visfx_bo_open_name(int fd, uint32_t name);
 void *visfx_bo_map(struct visfx_bo *bo);
 void visfx_bo_reference(struct visfx_bo **dst, struct visfx_bo *src);

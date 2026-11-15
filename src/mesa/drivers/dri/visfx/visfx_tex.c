@@ -243,9 +243,10 @@ bool visfx_tex_hw_ok(struct gl_context *ctx)
 	const struct gl_texture_image *img;
 	unsigned code;
 
-	/* 1D as 2D levels of height 1; 3D: the kernel has no 3D level layout (fbm type 5) */
+	/* 1D as 2D levels of height 1 */
 	if (!visfx_has(vctx, VISFX_F_TEX) || !t ||
-	    (t->Target != GL_TEXTURE_2D && t->Target != GL_TEXTURE_1D))
+	    (t->Target != GL_TEXTURE_2D && t->Target != GL_TEXTURE_1D &&
+	     (t->Target != GL_TEXTURE_3D || !visfx_has(vctx, VISFX_F_TEX3D))))
 		return false;
 	img = t->Image[0][t->Attrib.BaseLevel];
 	code = visfx_tex_obj_code(t);
@@ -254,7 +255,8 @@ bool visfx_tex_hw_ok(struct gl_context *ctx)
 	samp = _mesa_get_samplerobj(ctx, 0);
 	/* no LOD clamp or bias register is known */
 	if (visfx_wrap_code(samp->Attrib.WrapS) < 0 ||
-	    (t->Target == GL_TEXTURE_2D && visfx_wrap_code(samp->Attrib.WrapT) < 0) ||
+	    (t->Target != GL_TEXTURE_1D && visfx_wrap_code(samp->Attrib.WrapT) < 0) ||
+	    (t->Target == GL_TEXTURE_3D && visfx_wrap_code(samp->Attrib.WrapR) < 0) ||
 	    samp->Attrib.MinLod != -1000.0f || samp->Attrib.MaxLod != 1000.0f ||
 	    samp->Attrib.LodBias != 0.0f || ctx->Texture.Unit[0].LodBias != 0.0f)
 		return false;
@@ -299,13 +301,13 @@ static unsigned visfx_tex_levels(const struct gl_texture_object *t, unsigned *k0
 {
 	const struct gl_texture_image *img = t->Image[0][t->Attrib.BaseLevel];
 
-	*k0 = util_logbase2(MAX2(img->Width, img->Height));
+	*k0 = util_logbase2(MAX3(img->Width, img->Height, img->Depth));
 	return _mesa_is_mipmap_filter(&t->Sampler) ? t->_MaxLevel - t->Attrib.BaseLevel + 1 : 1;
 }
 
-/* RGBA writer for codes 1 and 2 (RGB padded): 30 word bursts to the host port, next row start */
-static bool visfx_tex_upload(struct visfx_context *vctx, struct gl_texture_image *img,
-			     const struct visfx_bo *bo)
+/* one slice of a level at card x0, rows from ybase */
+static bool visfx_tex_upload_slice(struct visfx_context *vctx, struct gl_texture_image *img,
+				   const struct visfx_bo *bo, unsigned z, unsigned x0, unsigned ybase)
 {
 	struct gl_context *ctx = &vctx->ctx;
 	const struct visfx_tex_fmt *tf = visfx_tex_fmt(visfx_tex_code(img->InternalFormat));
@@ -319,14 +321,14 @@ static bool visfx_tex_upload(struct visfx_context *vctx, struct gl_texture_image
 	if (setup_dw + end_dw + row_dw > vctx->max_dw)
 		return false;
 	rows = (vctx->max_dw - setup_dw - end_dw) / row_dw;
-	ctx->Driver.MapTextureImage(ctx, img, 0, 0, 0, w, h, GL_MAP_READ_BIT, &map, &stride);
+	ctx->Driver.MapTextureImage(ctx, img, z, 0, 0, w, h, GL_MAP_READ_BIT, &map, &stride);
 	if (!map)
 		return false;
 	for (y0 = 0; y0 < h; y0 += rows) {
 		const unsigned n = MIN2(rows, h - y0);
 
 		if (!visfx_cmd_space(vctx, setup_dw + end_dw + n * row_dw)) {
-			ctx->Driver.UnmapTextureImage(ctx, img, 0);
+			ctx->Driver.UnmapTextureImage(ctx, img, z);
 			return false;
 		}
 		visfx_2d_begin(vctx);
@@ -337,7 +339,7 @@ static bool visfx_tex_upload(struct visfx_context *vctx, struct gl_texture_image
 		visfx_out(vctx, VISFX_PKT(2, VISFX_CLIP_MIN));
 		visfx_out(vctx, 0);
 		visfx_out(vctx, VISFX_CLIP_OPEN_MAX);
-		visfx_reg(vctx, VISFX_HOST_START, (uint32_t)y0 << 16);
+		visfx_reg(vctx, VISFX_HOST_START, (uint32_t)(ybase + y0) << 16 | x0);
 		for (y = y0; y < y0 + n; y++) {
 			const GLubyte *s = map + (GLint)y * stride;
 
@@ -352,11 +354,28 @@ static bool visfx_tex_upload(struct visfx_context *vctx, struct gl_texture_image
 					v |= (uint32_t)s[4 * x + b] << (24 - 8 * b);
 				visfx_out(vctx, v);
 			}
-			visfx_reg(vctx, VISFX_HOST_START, (uint32_t)(y + 1) << 16);
+			visfx_reg(vctx, VISFX_HOST_START, (uint32_t)(ybase + y + 1) << 16 | x0);
 		}
 		visfx_reg(vctx, VISFX_BYTE_LANE_W, VISFX_LANE_DEFAULT);
 	}
-	ctx->Driver.UnmapTextureImage(ctx, img, 0);
+	ctx->Driver.UnmapTextureImage(ctx, img, z);
+	return true;
+}
+
+/*
+ * kdsmTexelWrite*: 30 word bursts to the host port, then the next row's start; slice z of a 3D
+ * level goes to band z / 2 at x (z & 1) * w (kernel layout, inferred)
+ */
+static bool visfx_tex_upload(struct visfx_context *vctx, struct gl_texture_image *img,
+			     const struct visfx_bo *bo)
+{
+	unsigned z;
+
+	for (z = 0; z < img->Depth; z++)
+		if (!visfx_tex_upload_slice(vctx, img, bo, z,
+					    img->Depth > 1 ? (z & 1) * img->Width : 0,
+					    img->Depth > 1 ? (z / 2) * ALIGN(img->Height, 32) : 0))
+			return false;
 	return true;
 }
 
@@ -378,11 +397,16 @@ bool visfx_tex_prepare(struct visfx_context *vctx)
 
 		if (!img || !lv)
 			return false;
-		if (!lv->bo || lv->bo->width != img->Width || lv->bo->height != img->Height) {
+		if (!lv->bo || lv->bo->width != img->Width || lv->bo->height != img->Height ||
+		    lv->bo->depth != (t->Target == GL_TEXTURE_3D ? img->Depth : 0)) {
+			const unsigned cpp = visfx_tex_fmt(visfx_tex_code(img->InternalFormat))->cpp;
+
 			visfx_bo_reference(&lv->bo, NULL);
-			lv->bo = visfx_bo_create_card(vctx->screen->fd, VISFX_SURF_TEXTURE, img->Width,
-						      img->Height,
-						      visfx_tex_fmt(visfx_tex_code(img->InternalFormat))->cpp);
+			lv->bo = t->Target == GL_TEXTURE_3D ?
+				 visfx_bo_create_card3d(vctx->screen->fd, img->Width, img->Height,
+							img->Depth, cpp) :
+				 visfx_bo_create_card(vctx->screen->fd, VISFX_SURF_TEXTURE, img->Width,
+						      img->Height, cpp);
 			if (!lv->bo)
 				return false;
 			lv->dirty = true;
@@ -406,7 +430,7 @@ uint32_t visfx_tex_poly_bits(struct gl_context *ctx)
 	if (!t)
 		return 0;
 	samp = _mesa_get_samplerobj(ctx, 0);
-	v = VISFX_POLY_TEX_COORDS(2);
+	v = VISFX_POLY_TEX_COORDS(t->Target == GL_TEXTURE_3D ? 3 : 2);
 	if (samp->Attrib.MinFilter != samp->Attrib.MagFilter)
 		v |= VISFX_POLY_TEX_MINMAG;
 	for (j = 0; j < 4; j++)
@@ -478,7 +502,7 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	}
 	visfx_texgen_emit(vctx);
 
-	param = VISFX_TEXP_TARGET(1) | VISFX_TEXP_BIT22 |
+	param = VISFX_TEXP_TARGET(t->Target == GL_TEXTURE_3D ? 2 : 1) | VISFX_TEXP_BIT22 |
 		VISFX_TEXP_MIN(visfx_min_code(samp->Attrib.MinFilter)) |
 		(samp->Attrib.MagFilter == GL_LINEAR ? VISFX_TEXP_MAG_LINEAR : 0) |
 		VISFX_TEXP_FMT_HI(1) | VISFX_TEXP_WRAP_S(visfx_wrap_code(samp->Attrib.WrapS)) |

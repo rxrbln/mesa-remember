@@ -84,6 +84,31 @@ struct visfx_bo *visfx_bo_create_card(int fd, uint32_t kind, uint32_t width, uin
 	return bo;
 }
 
+/* a 3D texture level of depth slices, two side by side per band (kernel layout, inferred) */
+struct visfx_bo *visfx_bo_create_card3d(int fd, uint32_t width, uint32_t height, uint32_t depth,
+					uint32_t cpp)
+{
+	struct drm_visfx_gem_create gc = {
+		.domain = VISFX_GEM_CARD,
+		.kind = VISFX_SURF_TEXTURE3D,
+		.width = width,
+		.height = height,
+		.cpp = cpp,
+		.depth = depth,
+	};
+	struct visfx_bo *bo;
+
+	if (drmIoctl(fd, DRM_IOCTL_VISFX_GEM_CREATE, &gc))
+		return NULL;
+	bo = visfx_bo_wrap(fd, gc.handle, 0);
+	if (bo) {
+		bo->width = width;
+		bo->height = height;
+		bo->depth = depth;
+	}
+	return bo;
+}
+
 /* DRI2 buffers of the X server */
 struct visfx_bo *visfx_bo_open_name(int fd, uint32_t name)
 {

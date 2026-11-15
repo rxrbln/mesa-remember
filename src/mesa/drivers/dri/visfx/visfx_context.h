@@ -88,6 +88,7 @@ enum visfx_feature {
 	VISFX_F_TNL,		/* transform on the card */
 	VISFX_F_LIGHT,		/* lighting on the card */
 	VISFX_F_TEX,		/* textures on the card */
+	VISFX_F_TEX3D,		/* 3D textures on the card */
 	VISFX_F_DEPTH,		/* depth / stencil buffers on the card */
 	VISFX_F_FASTCLEAR,	/* 0x9211d8 fast clears */
 	VISFX_F_SCISSOR,	/* scissor as the 0xe00900 clip rectangle */
