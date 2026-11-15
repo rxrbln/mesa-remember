@@ -500,6 +500,63 @@ static void visfx_emit_prim(struct visfx_prim_out *o, const struct _mesa_prim *p
 	}
 }
 
+#define VISFX_STRIP_MIN		3	/* quads a strip saves words from, against its primitive frame */
+
+static void visfx_emit_list(struct visfx_prim_out *o, struct _mesa_prim *sub, GLenum mode, GLuint n)
+{
+	if (!n)
+		return;
+	sub->mode = mode;
+	sub->start = 0;
+	sub->count = n;
+	visfx_emit_prim(o, sub);
+}
+
+/*
+ * nq quads (a, b, c) (a, c, d) from t: rows where the next quad's (a, b) is (d, c), as a
+ * triangle strip b b a c d c' d' ...: the same triangles and winding (the leading b b a is
+ * empty), half the vertices; the rest as GL_QUADS, all in their order
+ */
+static void visfx_emit_quad_run(struct visfx_prim_out *o, struct _mesa_prim *sub, GLuint t,
+				GLuint nq)
+{
+	const GLuint *e = o->VB->Elts;
+	GLuint *l = o->vctx->fan_list;
+	GLuint n = 0, s, k;
+
+	while (nq) {
+		for (s = 1; s < nq && e[t + 6 * s] == e[t + 6 * s - 1] &&
+			    e[t + 6 * s + 1] == e[t + 6 * s - 4]; s++)
+			;
+		if (s < VISFX_STRIP_MIN) {
+			for (k = 0; k < s; k++, t += 6) {
+				l[n++] = t;
+				l[n++] = t + 1;
+				l[n++] = t + 2;
+				l[n++] = t + 5;
+			}
+			nq -= s;
+			continue;
+		}
+		visfx_emit_list(o, sub, GL_QUADS, n);
+		n = 0;
+		l[n++] = t + 1;
+		l[n++] = t + 1;
+		l[n++] = t;
+		l[n++] = t + 2;
+		l[n++] = t + 5;
+		for (k = 1; k < s; k++) {
+			l[n++] = t + 6 * k + 2;
+			l[n++] = t + 6 * k + 5;
+		}
+		visfx_emit_list(o, sub, GL_TRIANGLE_STRIP, n);
+		n = 0;
+		t += 6 * s;
+		nq -= s;
+	}
+	visfx_emit_list(o, sub, GL_QUADS, n);
+}
+
 /*
  * Indexed GL_TRIANGLES built from polygons, (a, b, c) (a, c, d) (a, d, e) ..., as triangle
  * fans: the same triangles in the same order, winding and provoking vertex, a third of the
@@ -570,24 +627,19 @@ static void visfx_emit_tris_as_fans(struct visfx_prim_out *o, const struct _mesa
 		 * differs, so smooth shading and filled polygons only
 		 */
 		if (nt == 2 && quads) {
-			while (t < end && n + 4 <= vctx->fan_size) {
+			const GLuint q0 = t;
+
+			while (t < end) {
 				const GLuint q = t + 3;
 
 				if (q + 3 > end || e[q] != e[t] || e[q + 1] != e[t + 2])
 					break;
-				vctx->fan_list[n++] = t;
-				vctx->fan_list[n++] = t + 1;
-				vctx->fan_list[n++] = t + 2;
-				vctx->fan_list[n++] = q + 2;
 				t += 6;
 				/* the next pair must be a quad too, not the start of a longer fan */
 				if (t + 9 <= end && e[t + 6] == e[t] && e[t + 7] == e[t + 5])
 					break;
 			}
-			sub.mode = GL_QUADS;
-			sub.start = 0;
-			sub.count = n;
-			visfx_emit_prim(o, &sub);
+			visfx_emit_quad_run(o, &sub, q0, (t - q0) / 6);
 			nt = 0;
 			continue;
 		}
