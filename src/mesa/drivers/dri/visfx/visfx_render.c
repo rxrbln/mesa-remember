@@ -396,7 +396,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	if (total > vctx->max_dw)
 		return false;
 	target = visfx_renderbuffer(fb->_ColorDrawBuffers[0]);
-	ds = visfx_has(vctx, VISFX_F_DEPTH) && visfx_rb_on_card(visfx_fb_ds(fb)) ? visfx_fb_ds(fb) : NULL;
+	ds = visfx_fb_card_ds(vctx, fb);
 	visfx_rb_make_real(vctx, target);
 	visfx_rb_make_real(vctx, ds);
 	visfx_rb_push(vctx, target);
@@ -525,7 +525,7 @@ bool visfx_draw_depth_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w
 
 	if (!visfx_has(vctx, VISFX_F_DRAWDEPTH) || (vctx->fallback & ~prim_only) ||
 	    ctx->Texture._MaxEnabledTexImageUnit >= 0 || ctx->Fog.Enabled || unpack->BufferObj ||
-	    !visfx_has(vctx, VISFX_F_DEPTH) || !visfx_rb_on_card(visfx_fb_ds(fb)))
+	    !visfx_fb_card_ds(vctx, fb))
 		return false;
 	c0 = x;
 	c1 = x + (GLint)(width * zx);
@@ -558,7 +558,7 @@ bool visfx_draw_depth_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w
 		col[c - c0] = CLAMP(x + (GLint)((c + (zx < 0.0f) - x) / zx), x, x + width - 1) - x;
 
 	target = visfx_renderbuffer(fb->_ColorDrawBuffers[0]);
-	ds = visfx_fb_ds(fb);
+	ds = visfx_fb_card_ds(vctx, fb);
 	visfx_rb_make_real(vctx, target);
 	visfx_rb_make_real(vctx, ds);
 	visfx_rb_push(vctx, target);

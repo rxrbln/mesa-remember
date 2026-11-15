@@ -317,7 +317,7 @@ void visfx_update_fallbacks(struct gl_context *ctx)
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
-	const bool ds_hw = visfx_has(vctx, VISFX_F_DEPTH) && visfx_rb_on_card(visfx_fb_ds(fb));
+	const bool ds_hw = visfx_fb_card_ds(vctx, fb) != NULL;
 	unsigned fb_bits = 0, i;
 
 	if (!visfx_has_draw(vctx))

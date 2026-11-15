@@ -36,6 +36,23 @@ struct visfx_renderbuffer *visfx_fb_ds(struct gl_framebuffer *fb)
 	return vrb ? vrb : fb ? visfx_renderbuffer(fb->Attachment[BUFFER_STENCIL].Renderbuffer) : NULL;
 }
 
+/*
+ * The depth / stencil buffer the card tests against, NULL: software. Depth and stencil in one
+ * card Z surface (no separate stencil attachment), at most the card's 4 stencil bits.
+ */
+struct visfx_renderbuffer *visfx_fb_card_ds(struct visfx_context *vctx, struct gl_framebuffer *fb)
+{
+	struct visfx_renderbuffer *ds = visfx_fb_ds(fb);
+	const struct gl_renderbuffer *drb, *srb;
+
+	if (!ds || !visfx_has(vctx, VISFX_F_DEPTH) || !visfx_rb_on_card(ds) ||
+	    fb->Visual.stencilBits > VISFX_STENCIL_BITS)
+		return NULL;
+	drb = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
+	srb = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
+	return drb && srb && drb != srb ? NULL : ds;
+}
+
 static void visfx_rb_release(struct visfx_renderbuffer *vrb)
 {
 	visfx_bo_reference(&vrb->bo, NULL);

@@ -155,14 +155,14 @@ static GLbitfield visfx_clear_ds_hw(struct gl_context *ctx, GLbitfield mask)
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
-	struct visfx_renderbuffer *ds = visfx_fb_ds(fb);
+	struct visfx_renderbuffer *ds = visfx_fb_card_ds(vctx, fb);
 	const int x = fb->_Xmin, y = fb->_Ymin, w = fb->_Xmax - fb->_Xmin, h = fb->_Ymax - fb->_Ymin;
 	const uint32_t word = VISFX_ZWORD((uint32_t)(ctx->Depth.Clear * 16777215.0 + 0.5),
 					  ctx->Stencil.Clear & 0xf);
 	uint32_t pmask = 0;
 	bool ok;
 
-	if (!visfx_has(vctx, VISFX_F_DEPTH) || !visfx_rb_on_card(ds) || !ds->ds)
+	if (!ds || !ds->ds)
 		return mask;
 	if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask)
 		pmask |= 0xffffff00;

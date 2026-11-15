@@ -261,6 +261,7 @@ void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
 void visfx_rb_card_drawn(struct visfx_renderbuffer *vrb);
 void visfx_rb_make_real(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
 struct visfx_renderbuffer *visfx_fb_ds(struct gl_framebuffer *fb);
+struct visfx_renderbuffer *visfx_fb_card_ds(struct visfx_context *vctx, struct gl_framebuffer *fb);
 void visfx_sync_framebuffer(struct visfx_context *vctx, struct gl_framebuffer *fb);
 void visfx_init_buffer_funcs(struct dd_function_table *functions);
 void visfx_span_render_start(struct gl_context *ctx);
