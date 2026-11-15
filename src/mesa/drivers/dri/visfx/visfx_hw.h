@@ -133,6 +133,8 @@
 #define  VISFX_POLY_LIGHTING		(1u << 5)	/* GL_LIGHTING (gl-light2.md) */
 #define  VISFX_POLY_BASE		(1u << 11)	/* set in every HP state (legoInitGaState) */
 #define  VISFX_POLY_PROJECTIVE		(1u << 0)	/* w row of projection or modelview not (0,0,0,1) (gl-min-fog.md) */
+#define  VISFX_POLY_TEXSTATE		(1u << 1)	/* set by every texture update (legoUpdateTextureState, role open) */
+#define  VISFX_POLY_TEXMAT		(1u << 15)	/* texture matrix 0xc80300 applied */
 #define  VISFX_POLY_DSTREAD		(1u << 8)	/* blend or alpha test: destination read (gl-min-blend.md, inferred role) */
 /* fog mode bits 30..28, light model bits 7 / 3 / 25, bit 0 lighting active (inferred) */
 #define VISFX_GA_LIGHT_FOG		0xcb0010

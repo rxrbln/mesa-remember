@@ -887,10 +887,6 @@ static GLboolean visfx_tnl_stage_run(struct gl_context *ctx, struct tnl_pipeline
 		why = "texgen";
 	else if (visfx_normals_sw(ctx))
 		why = "normalize";
-	/* the card's 0xc80300 has no effect on this path (C3700): Mesa applies the matrix */
-	else if (ctx->Texture._MaxEnabledTexImageUnit >= 0 &&
-		 (ctx->Texture._TexMatEnabled & ENABLE_TEXMAT(0)))
-		why = "texture matrix";
 	else if (ctx->Light.Enabled && !visfx_light_hw_ok(ctx))
 		why = "lighting state";
 	else if (ctx->Light.Enabled && visfx_vb_materials(ctx))

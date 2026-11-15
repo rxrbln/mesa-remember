@@ -553,7 +553,9 @@ uint32_t visfx_tex_poly_bits(struct gl_context *ctx)
 	if (!t)
 		return 0;
 	samp = _mesa_get_samplerobj(ctx, 0);
-	v = VISFX_POLY_TEX_COORDS(t->Target == GL_TEXTURE_3D ? 3 : 2);
+	v = VISFX_POLY_TEX_COORDS(t->Target == GL_TEXTURE_3D ? 3 : 2) | VISFX_POLY_TEXSTATE;
+	if (ctx->Texture._TexMatEnabled & ENABLE_TEXMAT(0))
+		v |= VISFX_POLY_TEXMAT;
 	if (samp->Attrib.MinFilter != samp->Attrib.MagFilter)
 		v |= VISFX_POLY_TEX_MINMAG;
 	for (j = 0; j < 4; j++)
@@ -697,16 +699,13 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	visfx_state1(vctx, VISFX_TEX_ENV_COLOR, c[3] << 24 | c[0] << 16 | c[1] << 8 | c[2]);
 	visfx_state1(vctx, VISFX_TEX_BORDER, visfx_border_word(code, samp->Attrib.state.border_color.f));
 
-	/*
-	 * texture coordinate scale: legoUpdateTextureState's dimensions over the largest, times 2
-	 * on the card (C3700: 8x8, 4x4, 8x4 and 16x16 checkers at coordinates 0..2)
-	 */
+	/* texture coordinate scale: dimensions over the largest (legoUpdateTextureState) */
 	{
 		unsigned w, h, d, k;
 		GLfloat mx;
 
 		visfx_tex_dims(t, &w, &h, &d);
-		mx = 0.5f * MAX3(w, h, d);
+		mx = MAX3(w, h, d);
 		visfx_state1(vctx, VISFX_GA_TEX_SCALE, visfx_fui(w / mx));
 		visfx_state1(vctx, VISFX_GA_TEX_SCALE + 4, visfx_fui(h / mx));
 		visfx_state1(vctx, VISFX_GA_TEX_SCALE + 8, visfx_fui(d / mx));
