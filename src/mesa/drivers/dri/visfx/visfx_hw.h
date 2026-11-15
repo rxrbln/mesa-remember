@@ -186,7 +186,7 @@
 #define VISFX_TEX_CTRL			0xce5800	/* texture control word, fields open */
 #define VISFX_TEX_PARAM			0xce5810
 #define  VISFX_TEXP_TARGET(t)		((uint32_t)(t) << 23)	/* 0 1D, 1 2D, 2 3D */
-#define  VISFX_TEXP_BIT22		(1u << 22)		/* set on every update */
+#define  VISFX_TEXP_BIT22		(1u << 22)		/* set on every update: enable (inferred) */
 #define  VISFX_TEXP_MIN(f)		((uint32_t)(f) << 19)
 #define  VISFX_TEXP_MAG_LINEAR		(1u << 18)
 #define  VISFX_TEXP_FMT_HI(v)		((uint32_t)(v) << 15)	/* bits 17..15 per format code */

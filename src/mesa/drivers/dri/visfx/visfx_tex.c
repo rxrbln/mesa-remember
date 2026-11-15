@@ -516,7 +516,7 @@ unsigned visfx_tex_emit_dw(struct gl_context *ctx)
 	unsigned k0, first;
 
 	return t ? 17 + 5 * 2 + 2 * visfx_tex_levels(ctx, t, &first, &k0) +
-		   2 * 4 * util_bitcount(visfx_context(ctx)->texgen_hw) : 0;
+		   2 * 4 * util_bitcount(visfx_context(ctx)->texgen_hw) : 2;
 }
 
 /* eye planes (Mesa stores them times the inverse modelview of glTexGen) times the current one */
@@ -561,8 +561,14 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	unsigned i, k0, n, first;
 	int wr;
 
-	if (!t)
+	/* bit 22, set by every HP texture update, taken as the texture enable (inferred) */
+	if (!t) {
+		if (vctx->tex_param & VISFX_TEXP_BIT22) {
+			vctx->tex_param &= ~VISFX_TEXP_BIT22;
+			visfx_state1(vctx, VISFX_TEX_PARAM, vctx->tex_param);
+		}
 		return;
+	}
 	samp = _mesa_get_samplerobj(ctx, 0);
 	{
 		uint32_t m[16];
