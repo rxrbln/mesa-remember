@@ -593,6 +593,20 @@ uint32_t visfx_tex_frag_word(struct gl_context *ctx)
 	return v;
 }
 
+/* HP sends the whole texture block on every update: the next textured draw resends it */
+void visfx_tex_forget(struct visfx_context *vctx)
+{
+	static const uint32_t regs[] = { VISFX_TEX_PARAM, VISFX_TEX_ENV, VISFX_TEX_ENV_COLOR,
+					 VISFX_TEX_BORDER, VISFX_TEX_LEVELS, VISFX_GA_POLYMODE,
+					 VISFX_GA_TEX_SCALE, VISFX_GA_TEX_SCALE + 4, VISFX_GA_TEX_SCALE + 8 };
+	unsigned i;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		visfx_shadow_forget(vctx, regs[i]);
+	for (i = 0; i < 16; i++)
+		visfx_shadow_forget(vctx, VISFX_TEX_LEVEL(i));
+}
+
 /* eye planes (Mesa stores them times the inverse modelview of glTexGen) times the current one */
 static void visfx_texgen_emit(struct visfx_context *vctx)
 {

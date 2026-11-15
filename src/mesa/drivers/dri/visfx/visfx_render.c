@@ -654,6 +654,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 			visfx_state1(vctx, VISFX_GL_RAST_ENABLE, vctx->hw.rast_enable & ~VISFX_RENA_TEX);
 			visfx_state1(vctx, VISFX_RAST_CTRL, rctl);
 			visfx_reg(vctx, VISFX_RAST_CTRL_LATCH, 2);
+			visfx_tex_forget(vctx);
 		}
 	}
 	for (k = 0; k < nt; k++) {

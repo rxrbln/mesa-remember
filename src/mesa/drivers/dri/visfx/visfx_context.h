@@ -354,6 +354,7 @@ bool visfx_tex_prepare(struct visfx_context *vctx);
 uint32_t visfx_tex_poly_bits(struct gl_context *ctx);
 unsigned visfx_tex_emit_dw(struct gl_context *ctx);
 uint32_t visfx_tex_frag_word(struct gl_context *ctx);
+void visfx_tex_forget(struct visfx_context *vctx);
 void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm);
 
 #endif
