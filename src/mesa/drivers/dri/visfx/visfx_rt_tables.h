@@ -140,25 +140,25 @@ static const uint32_t visfx_rt_prog_11[30] = {
 	0x00028880, 0x00028881, 0x00028882, 0x00028200, 0x000b88ce, 0x0002c008,
 };
 
-/* id 0x40000000 | idx; words / vertices per packet, alloc cost, components per vertex */
+/* id 0x40000000 | idx; words / vertices per packet, alloc cost, words and components per vertex */
 static const struct visfx_rt_format visfx_rt_formats[] = {
-	{ 0x01, 26, 13, 3, 2, 0, 0, 0, 2, true, 29, visfx_rt_prog_01, "Vertex2f" },
-	{ 0x02, 27, 9, 3, 3, 0, 0, 0, 3, false, 30, visfx_rt_prog_02, "Vertex3f" },
-	{ 0x03, 27, 9, 3, 3, 0, 1, 0, 2, true, 30, visfx_rt_prog_03, "Color4ubVertex2f" },
-	{ 0x04, 24, 6, 2, 4, 0, 1, 0, 3, false, 27, visfx_rt_prog_04, "Color4ubVertex3f" },
-	{ 0x05, 24, 4, 2, 6, 0, 3, 0, 3, false, 27, visfx_rt_prog_05, "Color3fVertex3f" },
-	{ 0x06, 24, 4, 2, 6, 0, 0, 3, 3, false, 27, visfx_rt_prog_06, "Normal3fVertex3f" },
-	{ 0x07, 20, 2, 2, 10, 0, 4, 3, 3, false, 23, visfx_rt_prog_07, "Color4fNormal3fVertex3f" },
-	{ 0x08, 25, 5, 2, 5, 2, 0, 0, 3, true, 28, visfx_rt_prog_08, "TexCoord2fVertex3f" },
-	{ 0x09, 24, 3, 2, 8, 4, 0, 0, 4, false, 27, visfx_rt_prog_09, "TexCoord4fVertex4f" },
-	{ 0x0a, 24, 4, 2, 6, 2, 1, 0, 3, true, 27, visfx_rt_prog_0a, "TexCoord2fColor4ubVertex3f" },
-	{ 0x0b, 24, 3, 2, 8, 2, 3, 0, 3, true, 27, visfx_rt_prog_0b, "TexCoord2fColor3fVertex3f" },
-	{ 0x0c, 24, 3, 2, 8, 2, 0, 3, 3, true, 27, visfx_rt_prog_0c, "TexCoord2fNormal3fVertex3f" },
-	{ 0x0d, 24, 2, 2, 12, 2, 4, 3, 3, true, 27, visfx_rt_prog_0d, "TexCoord2fColor4fNormal3fVertex3f" },
-	{ 0x0e, 15, 1, 2, 15, 4, 4, 3, 4, false, 18, visfx_rt_prog_0e, "TexCoord4fColor4fNormal3fVertex4f" },
-	{ 0x0f, 21, 3, 2, 7, 0, 4, 0, 3, false, 24, visfx_rt_prog_0f, "Color4fVertex3f" },
-	{ 0x10, 24, 6, 2, 4, 0, 1, 0, 3, false, 27, visfx_rt_prog_10, "Color4ubVertex3f (0xee235c)" },
-	{ 0x11, 27, 3, 3, 9, 0, 3, 3, 3, false, 30, visfx_rt_prog_11, "Color3fNormal3fVertex3f" },
+	{ 0x01, 26, 13, 3, 2, 0, 0, false, 0, 2, true, 29, visfx_rt_prog_01, "Vertex2f" },
+	{ 0x02, 27, 9, 3, 3, 0, 0, false, 0, 3, false, 30, visfx_rt_prog_02, "Vertex3f" },
+	{ 0x03, 27, 9, 3, 3, 0, 4, true, 0, 2, true, 30, visfx_rt_prog_03, "Color4ubVertex2f" },
+	{ 0x04, 24, 6, 2, 4, 0, 4, true, 0, 3, false, 27, visfx_rt_prog_04, "Color4ubVertex3f" },
+	{ 0x05, 24, 4, 2, 6, 0, 3, false, 0, 3, false, 27, visfx_rt_prog_05, "Color3fVertex3f" },
+	{ 0x06, 24, 4, 2, 6, 0, 0, false, 3, 3, false, 27, visfx_rt_prog_06, "Normal3fVertex3f" },
+	{ 0x07, 20, 2, 2, 10, 0, 4, false, 3, 3, false, 23, visfx_rt_prog_07, "Color4fNormal3fVertex3f" },
+	{ 0x08, 25, 5, 2, 5, 2, 0, false, 0, 3, true, 28, visfx_rt_prog_08, "TexCoord2fVertex3f" },
+	{ 0x09, 24, 3, 2, 8, 4, 0, false, 0, 4, false, 27, visfx_rt_prog_09, "TexCoord4fVertex4f" },
+	{ 0x0a, 24, 4, 2, 6, 2, 4, true, 0, 3, true, 27, visfx_rt_prog_0a, "TexCoord2fColor4ubVertex3f" },
+	{ 0x0b, 24, 3, 2, 8, 2, 3, false, 0, 3, true, 27, visfx_rt_prog_0b, "TexCoord2fColor3fVertex3f" },
+	{ 0x0c, 24, 3, 2, 8, 2, 0, false, 3, 3, true, 27, visfx_rt_prog_0c, "TexCoord2fNormal3fVertex3f" },
+	{ 0x0d, 24, 2, 2, 12, 2, 4, false, 3, 3, true, 27, visfx_rt_prog_0d, "TexCoord2fColor4fNormal3fVertex3f" },
+	{ 0x0e, 15, 1, 2, 15, 4, 4, false, 3, 4, false, 18, visfx_rt_prog_0e, "TexCoord4fColor4fNormal3fVertex4f" },
+	{ 0x0f, 21, 3, 2, 7, 0, 4, false, 0, 3, false, 24, visfx_rt_prog_0f, "Color4fVertex3f" },
+	{ 0x10, 24, 6, 2, 4, 0, 3, true, 0, 3, false, 27, visfx_rt_prog_10, "Color3ubVertex3f" },
+	{ 0x11, 27, 3, 3, 9, 0, 3, false, 3, 3, false, 30, visfx_rt_prog_11, "Color3fNormal3fVertex3f" },
 };
 
 #endif

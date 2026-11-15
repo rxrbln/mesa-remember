@@ -120,7 +120,8 @@
 #define VISFX_GA_TEX4			0xca3040	/* 4 floats strq */
 #define VISFX_GA_RGBA			0xca3100	/* 4 floats */
 #define VISFX_GA_POS4			0xca3200	/* 4 floats */
-#define VISFX_GA_PACKED_COLOR		0xee235c	/* one word */
+#define VISFX_GA_PACKED_RGB		0xee235c	/* glColor3ub: r << 24 | g << 16 | b << 8 */
+#define VISFX_GA_PACKED_RGBA		0xee2360	/* glColor4ub: r << 24 | g << 16 | b << 8 | a */
 
 /* 2D clip extents fully open, legoWindowSetup (gl-3d-state.md, verified) */
 #define VISFX_CLIP_OPEN_MAX		0x7fff7fff
@@ -150,7 +151,7 @@
 #define VISFX_GA_TEX_MATRIX		0xc80300	/* 16 floats, texture matrix (inferred) */
 /* texgen plane coefficient k of coordinate j (S, T, R, Q), single word packets (gl-xform.md) */
 #define VISFX_GA_TEXGEN(j, k)		(0xc807c0 + 4 * (j) + 0x10 * (k))
-/* 0xcb0008 texture fields: coordinate count, min != mag, texgen S/T/R/Q enables (Q inferred) */
+/* 0xcb0008 texture fields: coordinate count, min != mag, texgen S/T/R/Q enables 19..16 */
 #define  VISFX_POLY_TEX_COORDS(n)	((uint32_t)(n) << 20)
 #define  VISFX_POLY_TEX_MINMAG		((1u << 22) | (1u << 13))
 #define  VISFX_POLY_TEXGEN(j)		(1u << (19 - (j)))
@@ -166,7 +167,7 @@
 #define  VISFX_CMD_TEX_RGBA		0x40000000
 #define VISFX_TEX_BURST			30
 
-/* retargeter: program words to 0xdc3000 + 8 * i, slot n vertex input (gl-vertex.md, gl-left.md) */
+/* retargeter: program words to 0xdc3000 + 8 * i, vertex input of pool start n (gl-vertex.md) */
 #define VISFX_RT_SLOTS			8
 #define VISFX_RT_INPUT(slot)		(0xdc2000 + 0x38 * (slot))
 #define VISFX_RT_PROG(i)		(0xdc3000 + 8 * (i))

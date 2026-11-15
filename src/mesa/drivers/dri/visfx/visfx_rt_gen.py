@@ -8,14 +8,14 @@
 import re
 import sys
 
-# gl-vertex.md routine names; 0f / 10 are not in the routine list (names inferred, gl-left.md)
+# gl-vertex.md routine names, 0f / 10 inferred (gl-left.md 10); index 00 is the DrawPixels stream
 NAMES = {
     0x01: 'Vertex2f', 0x02: 'Vertex3f', 0x03: 'Color4ubVertex2f', 0x04: 'Color4ubVertex3f',
     0x05: 'Color3fVertex3f', 0x06: 'Normal3fVertex3f', 0x07: 'Color4fNormal3fVertex3f',
     0x08: 'TexCoord2fVertex3f', 0x09: 'TexCoord4fVertex4f', 0x0a: 'TexCoord2fColor4ubVertex3f',
     0x0b: 'TexCoord2fColor3fVertex3f', 0x0c: 'TexCoord2fNormal3fVertex3f',
     0x0d: 'TexCoord2fColor4fNormal3fVertex3f', 0x0e: 'TexCoord4fColor4fNormal3fVertex4f',
-    0x0f: 'Color4fVertex3f', 0x10: 'Color4ubVertex3f (0xee235c)', 0x11: 'Color3fNormal3fVertex3f',
+    0x0f: 'Color4fVertex3f', 0x10: 'Color3ubVertex3f', 0x11: 'Color3fNormal3fVertex3f',
 }
 
 
@@ -38,14 +38,16 @@ def parse(path):
 def layout(f):
     """Components of the first vertex by destination group, in program order."""
     wpv = f['wpp'] // f['vpp']
-    comp = {'tex': 0, 'color': 0, 'normal': 0, 'pos': 0}
+    comp = {'tex': 0, 'color': 0, 'packed': 0, 'normal': 0, 'pos': 0}
     for _field, reg in f['prog'][:wpv]:
         if 0xca3040 <= reg <= 0xca304c:
             comp['tex'] += 1
         elif 0xca3100 <= reg <= 0xca310c or 0xca2100 <= reg <= 0xca2108:
             comp['color'] += 1
         elif reg in (0xee235c, 0xee2360):
-            comp['color'] = 1
+            # one word: RGB r<<24|g<<16|b<<8 (0xee235c) or RGBA (0xee2360)
+            comp['color'] = 3 if reg == 0xee235c else 4
+            comp['packed'] = 1
         elif 0xca2080 <= reg <= 0xca2088:
             comp['normal'] += 1
         elif 0xca2200 <= reg <= 0xca2208 or 0xca3200 <= reg <= 0xca320c:
@@ -70,14 +72,15 @@ def main():
             out.write('%s0x%08x,' % ('\n\t' if k % 6 == 0 else ' ',
                                      field << 20 | ((reg - 0xc00000) >> 2)))
         out.write('\n};\n\n')
-    out.write('/* id 0x40000000 | idx; words / vertices per packet, alloc cost, components per vertex */\n'
+    out.write('/* id 0x40000000 | idx; words / vertices per packet, alloc cost, words and components per vertex */\n'
               'static const struct visfx_rt_format visfx_rt_formats[] = {\n')
     for f in fmts:
         wpv, c = layout(f)
         fill = any(field for field, _reg in f['prog'])
-        out.write('\t{ 0x%02x, %d, %d, %d, %d, %d, %d, %d, %d, %s, %d, visfx_rt_prog_%02x, "%s" },\n'
-                  % (f['idx'], f['wpp'], f['vpp'], f['cost'], wpv, c['tex'], c['color'], c['normal'],
-                     c['pos'], 'true' if fill else 'false', f['n'], f['idx'], NAMES[f['idx']]))
+        out.write('\t{ 0x%02x, %d, %d, %d, %d, %d, %d, %s, %d, %d, %s, %d, visfx_rt_prog_%02x, "%s" },\n'
+                  % (f['idx'], f['wpp'], f['vpp'], f['cost'], wpv, c['tex'], c['color'],
+                     'true' if c['packed'] else 'false', c['normal'], c['pos'],
+                     'true' if fill else 'false', f['n'], f['idx'], NAMES[f['idx']]))
     out.write('};\n\n#endif\n')
 
 

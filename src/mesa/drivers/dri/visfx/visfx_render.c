@@ -33,7 +33,9 @@ bool visfx_draw_path_verified(void)
 struct visfx_rt_format {
 	uint8_t idx;			/* format id 0x40000000 | idx */
 	uint8_t wpp, vpp, cost;		/* words / vertices per packet, retargeterAlloc cost */
-	uint8_t wpv, tex, color, normal, pos;	/* words and components per vertex; color 1: 4ub word */
+	uint8_t wpv, tex, color;	/* words and components per vertex */
+	bool packed;			/* colour as one 4ub word */
+	uint8_t normal, pos;
 	bool fill;			/* program fields default missing components */
 	uint8_t nprog;
 	const uint32_t *prog;		/* per vertex word destinations, then end / interlock / begin */
@@ -43,8 +45,8 @@ struct visfx_rt_format {
 #include "visfx_rt_tables.h"
 
 /*
- * Float colours (the packed 4ub word and which of 0xee235c / 0xee2360 is primary are open);
- * slot programs with fill fields need legoInitRetargeter's run time defaults (open).
+ * Packed 4ub colours first (fewer words, 8 bit channels as the frame buffer), no extra
+ * normal; slot programs with fill fields need legoInitRetargeter's run time defaults (open).
  */
 static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *ctx, bool tex,
 						      unsigned pos, bool rt)
@@ -56,10 +58,11 @@ static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *c
 	for (i = 0; i < ARRAY_SIZE(visfx_rt_formats); i++) {
 		const struct visfx_rt_format *f = &visfx_rt_formats[i];
 
-		if (f->color == 1 || (rt && f->fill) || f->color != color ||
-		    f->tex != (tex ? 4 : 0) || f->pos != (tex ? 4 : pos))
+		if ((rt && f->fill) || f->color != color || f->tex != (tex ? 4 : 0) ||
+		    f->pos != (tex ? 4 : pos))
 			continue;
-		if (!best || f->normal < best->normal)
+		if (!best || f->packed > best->packed ||
+		    (f->packed == best->packed && f->normal < best->normal))
 			best = f;
 	}
 	return best;
@@ -120,7 +123,7 @@ static void visfx_emit_vertex(struct visfx_context *vctx, const struct vertex_bu
 	GLfloat v[4][4];
 	const uint32_t regs[4] = { VISFX_GA_TEX4, f->color == 4 ? VISFX_GA_RGBA : VISFX_GA_RGB,
 				   VISFX_GA_NORMAL, f->pos == 4 ? VISFX_GA_POS4 : VISFX_GA_POS3 };
-	const unsigned n[4] = { f->tex, f->color, f->normal, f->pos == 4 ? 4 : 3 };
+	const unsigned n[4] = { f->tex, f->packed ? 0 : f->color, f->normal, f->pos == 4 ? 4 : 3 };
 	unsigned a, k;
 
 	if (f->tex)
@@ -137,6 +140,17 @@ static void visfx_emit_vertex(struct visfx_context *vctx, const struct vertex_bu
 	else
 		visfx_attr4(VB->AttribPtr[_TNL_ATTRIB_POS], i, v[3]);
 	for (a = 0; a < 4; a++) {
+		if (a == 1 && f->packed) {
+			GLubyte c[4];
+
+			for (k = 0; k < 4; k++)
+				UNCLAMPED_FLOAT_TO_UBYTE(c[k], v[1][k]);
+			if (!rt)
+				visfx_out(vctx, VISFX_PKT(1, f->color == 4 ? VISFX_GA_PACKED_RGBA
+									   : VISFX_GA_PACKED_RGB));
+			visfx_out(vctx, (uint32_t)c[0] << 24 | (uint32_t)c[1] << 16 |
+					(uint32_t)c[2] << 8 | (f->color == 4 ? c[3] : 0));
+		}
 		if (!n[a])
 			continue;
 		if (!rt)
@@ -147,16 +161,19 @@ static void visfx_emit_vertex(struct visfx_context *vctx, const struct vertex_bu
 }
 
 /*
- * Slot index 0 only: how retargeterAlloc binds a slot to its program is open, at 0 the
- * program (0xdc3000 + 8 * i) and the input (0xdc2000 + 0x38 * n) formulas agree.
+ * stub: retargeterAlloc's slot binding is open (format index 0 is HP's DrawPixels stream, not
+ * a slot); one program in HP's first cache entry 1 (gl-vertex.md), inputs at pool start 0
  */
+#define VISFX_RT_SLOT		1
+#define VISFX_RT_POOL_START	0
+
 static void visfx_rt_load(struct visfx_context *vctx, const struct visfx_rt_format *f)
 {
 	unsigned k;
 
 	if (vctx->rt_loaded == f->idx)
 		return;
-	visfx_out(vctx, VISFX_PKT(f->nprog, VISFX_RT_PROG(0)));
+	visfx_out(vctx, VISFX_PKT(f->nprog, VISFX_RT_PROG(VISFX_RT_SLOT)));
 	for (k = 0; k < f->nprog; k++)
 		visfx_out(vctx, f->prog[k]);
 	vctx->rt_loaded = f->idx;
@@ -173,7 +190,7 @@ static void visfx_emit_prim(struct visfx_context *vctx, const struct vertex_buff
 		const GLuint nv = rt ? MIN2(f->vpp, prim->start + prim->count - i) : 1;
 
 		if (rt)
-			visfx_out(vctx, VISFX_PKT(nv * f->wpv, VISFX_RT_INPUT(0)));
+			visfx_out(vctx, VISFX_PKT(nv * f->wpv, VISFX_RT_INPUT(VISFX_RT_POOL_START)));
 		for (j = i; j < i + nv; j++)
 			visfx_emit_vertex(vctx, VB, f, win, rt, scale, translate,
 					  VB->Elts ? VB->Elts[j] : j);
@@ -275,8 +292,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	f = visfx_fmt_select(ctx, tex, win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4, rt);
 	if (!f)
 		return false;
-	vctx->texgen_hw = !win && tex ? ctx->Texture.FixedFuncUnit[0].TexGenEnabled & (S_BIT | T_BIT | R_BIT)
-				      : 0;
+	vctx->texgen_hw = !win && tex ? ctx->Texture.FixedFuncUnit[0].TexGenEnabled : 0;
 	total = visfx_state_emit_dw() + VISFX_XFORM_DW + visfx_tex_emit_dw(ctx) + 1 + f->nprog;
 	for (p = 0; p < VB->PrimitiveCount; p++) {
 		const struct _mesa_prim *prim = &VB->Primitive[p];

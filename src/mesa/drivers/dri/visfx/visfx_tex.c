@@ -208,17 +208,15 @@ bool visfx_tex_hw_ok(struct gl_context *ctx)
 	return visfx_env(ctx->Texture.FixedFuncUnit[0].EnvMode, code) != NULL;
 }
 
-/* texgen on the card: planes on object coordinates, S / T / R linear (Q enable inferred) */
+/* texgen on the card: planes on object coordinates, eye or object linear */
 bool visfx_texgen_hw_ok(struct gl_context *ctx)
 {
 	const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
-	const struct gl_texgen *gen[3] = { &u->GenS, &u->GenT, &u->GenR };
+	const struct gl_texgen *gen[4] = { &u->GenS, &u->GenT, &u->GenR, &u->GenQ };
 	unsigned j;
 
-	if (u->TexGenEnabled & Q_BIT)
-		return false;
 	/* stub: sphere map needs eye space normals, the normal matrix 0xc80380 is inferred */
-	for (j = 0; j < 3; j++)
+	for (j = 0; j < 4; j++)
 		if ((u->TexGenEnabled & (1u << j)) && gen[j]->Mode != GL_OBJECT_LINEAR &&
 		    gen[j]->Mode != GL_EYE_LINEAR)
 			return false;
@@ -333,7 +331,7 @@ uint32_t visfx_tex_poly_bits(struct gl_context *ctx)
 	v = VISFX_POLY_TEX_COORDS(2);
 	if (samp->Attrib.MinFilter != samp->Attrib.MagFilter)
 		v |= VISFX_POLY_TEX_MINMAG;
-	for (j = 0; j < 3; j++)
+	for (j = 0; j < 4; j++)
 		if (vctx->texgen_hw & (1u << j))
 			v |= VISFX_POLY_TEXGEN(j);
 	return v;
@@ -353,11 +351,11 @@ static void visfx_texgen_emit(struct visfx_context *vctx)
 {
 	struct gl_context *ctx = &vctx->ctx;
 	const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
-	const struct gl_texgen *gen[3] = { &u->GenS, &u->GenT, &u->GenR };
+	const struct gl_texgen *gen[4] = { &u->GenS, &u->GenT, &u->GenR, &u->GenQ };
 	const GLfloat *mv = ctx->ModelviewMatrixStack.Top->m;
 	unsigned j, k, r;
 
-	for (j = 0; j < 3; j++) {
+	for (j = 0; j < 4; j++) {
 		GLfloat p[4];
 
 		if (!(vctx->texgen_hw & (1u << j)))
