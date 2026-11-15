@@ -34,6 +34,7 @@
 struct visfx_tex_level {
 	struct visfx_bo *bo;
 	bool dirty;		/* swrast's image newer than the card's level */
+	unsigned rx0, ry0, rx1, ry1;	/* its rectangle (texels, end exclusive) */
 	bool card_newer;	/* the card's level newer (on-card copies) */
 };
 
@@ -42,6 +43,24 @@ struct visfx_texture_object {
 	struct visfx_tex_level *lv;	/* per mip level, grown on demand */
 	unsigned nlv;
 };
+
+/* a written rectangle of the level, merged into the one to upload */
+static void visfx_lv_dirty(struct visfx_tex_level *lv, unsigned x, unsigned y, unsigned w,
+			   unsigned h)
+{
+	if (!lv->dirty) {
+		lv->rx0 = x;
+		lv->ry0 = y;
+		lv->rx1 = x + w;
+		lv->ry1 = y + h;
+	} else {
+		lv->rx0 = MIN2(lv->rx0, x);
+		lv->ry0 = MIN2(lv->ry0, y);
+		lv->rx1 = MAX2(lv->rx1, x + w);
+		lv->ry1 = MAX2(lv->ry1, y + h);
+	}
+	lv->dirty = true;
+}
 
 static struct visfx_tex_level *visfx_tex_level(struct visfx_texture_object *vt, unsigned level)
 {
@@ -238,7 +257,7 @@ static void visfx_map_teximage(struct gl_context *ctx, struct gl_texture_image *
 		if (lv && lv->card_newer)
 			visfx_tex_readback(ctx, img, lv);
 		if (lv && (mode & GL_MAP_WRITE_BIT))
-			lv->dirty = true;
+			visfx_lv_dirty(lv, x, y, w, h);
 	}
 	_swrast_map_teximage(ctx, img, slice, x, y, w, h, mode, map, stride);
 }
@@ -423,11 +442,16 @@ static unsigned visfx_tex_levels(struct gl_context *ctx, const struct gl_texture
 
 /* one slice of a level at card x0, rows from ybase */
 static bool visfx_tex_upload_slice(struct visfx_context *vctx, struct gl_texture_image *img,
-				   const struct visfx_bo *bo, unsigned z, unsigned x0, unsigned ybase)
+				   const struct visfx_bo *bo, unsigned z, unsigned x0, unsigned ybase,
+				   const struct visfx_tex_level *lv)
 {
 	struct gl_context *ctx = &vctx->ctx;
 	const struct visfx_tex_fmt *tf = visfx_tex_fmt(visfx_tex_code(img->InternalFormat));
-	const unsigned w = img->Width, h = img->Height, words = DIV_ROUND_UP(w * tf->cpp, 4);
+	/* the dirty columns, whole host words for 1 / 2 byte texels */
+	const unsigned tpw = 4 / tf->cpp;
+	const unsigned xs = lv->rx0 - lv->rx0 % tpw, xe = MIN2(img->Width, ALIGN(lv->rx1, tpw));
+	const unsigned w = xe - xs, ys = lv->ry0, h = lv->ry1;
+	const unsigned words = DIV_ROUND_UP(w * tf->cpp, 4);
 	const unsigned row_dw = words + DIV_ROUND_UP(words, VISFX_TEX_BURST) + 2;
 	const unsigned setup_dw = 10 * 2 + 3, end_dw = 2;
 	unsigned rows, y, y0, x, b;
@@ -437,10 +461,11 @@ static bool visfx_tex_upload_slice(struct visfx_context *vctx, struct gl_texture
 	if (setup_dw + end_dw + row_dw > vctx->max_dw)
 		return false;
 	rows = (vctx->max_dw - setup_dw - end_dw) / row_dw;
-	ctx->Driver.MapTextureImage(ctx, img, z, 0, 0, w, h, GL_MAP_READ_BIT, &map, &stride);
+	ctx->Driver.MapTextureImage(ctx, img, z, 0, 0, img->Width, img->Height, GL_MAP_READ_BIT,
+				    &map, &stride);
 	if (!map)
 		return false;
-	for (y0 = 0; y0 < h; y0 += rows) {
+	for (y0 = ys; y0 < h; y0 += rows) {
 		const unsigned n = MIN2(rows, h - y0);
 
 		if (!visfx_cmd_space(vctx, setup_dw + end_dw + n * row_dw)) {
@@ -466,9 +491,9 @@ static bool visfx_tex_upload_slice(struct visfx_context *vctx, struct gl_texture
 		visfx_out(vctx, VISFX_PKT(2, VISFX_CLIP_MIN));
 		visfx_out(vctx, 0);
 		visfx_out(vctx, VISFX_CLIP_TEXEL_MAX);
-		visfx_reg(vctx, VISFX_HOST_START, (uint32_t)(ybase + y0) << 16 | x0);
+		visfx_reg(vctx, VISFX_HOST_START, (uint32_t)(ybase + y0) << 16 | (x0 + xs));
 		for (y = y0; y < y0 + n; y++) {
-			const GLubyte *s = map + (GLint)y * stride;
+			const GLubyte *s = map + (GLint)y * stride + xs * tf->cpp;
 
 			for (x = 0; x < words; x++) {
 				const unsigned nb = MIN2(4, w * tf->cpp - 4 * x);
@@ -481,7 +506,7 @@ static bool visfx_tex_upload_slice(struct visfx_context *vctx, struct gl_texture
 					v |= (uint32_t)s[4 * x + b] << (24 - 8 * b);
 				visfx_out(vctx, v);
 			}
-			visfx_reg(vctx, VISFX_HOST_START, (uint32_t)(ybase + y + 1) << 16 | x0);
+			visfx_reg(vctx, VISFX_HOST_START, (uint32_t)(ybase + y + 1) << 16 | (x0 + xs));
 		}
 		visfx_reg(vctx, VISFX_BYTE_LANE_W, VISFX_LANE_DEFAULT);
 	}
@@ -494,14 +519,23 @@ static bool visfx_tex_upload_slice(struct visfx_context *vctx, struct gl_texture
  * level goes to band z / 2 at x (z & 1) * w (kernel layout, inferred)
  */
 static bool visfx_tex_upload(struct visfx_context *vctx, struct gl_texture_image *img,
-			     const struct visfx_bo *bo)
+			     const struct visfx_bo *bo, struct visfx_tex_level *lv)
 {
 	unsigned z;
+
+	/* 3D levels whole; 2D levels the written rectangle */
+	if (img->Depth > 1 || lv->rx1 > img->Width || lv->ry1 > img->Height) {
+		lv->rx0 = lv->ry0 = 0;
+		lv->rx1 = img->Width;
+		lv->ry1 = img->Height;
+	}
+	vctx->st_uploads++;
+	vctx->st_up_dw += (uint64_t)(lv->rx1 - lv->rx0) * (lv->ry1 - lv->ry0) * img->Depth;
 
 	for (z = 0; z < img->Depth; z++)
 		if (!visfx_tex_upload_slice(vctx, img, bo, z,
 					    img->Depth > 1 ? (z & 1) * img->Width : 0,
-					    img->Depth > 1 ? (z / 2) * ALIGN(img->Height, 32) : 0))
+					    img->Depth > 1 ? (z / 2) * ALIGN(img->Height, 32) : 0, lv))
 			return false;
 	return true;
 }
@@ -536,9 +570,10 @@ bool visfx_tex_prepare(struct visfx_context *vctx)
 						      img->Height, cpp);
 			if (!lv->bo)
 				return false;
-			lv->dirty = true;
+			lv->dirty = false;
+			visfx_lv_dirty(lv, 0, 0, img->Width, img->Height);
 		}
-		if (lv->dirty && !visfx_tex_upload(vctx, img, lv->bo))
+		if (lv->dirty && !visfx_tex_upload(vctx, img, lv->bo, lv))
 			return false;
 		lv->dirty = false;
 	}

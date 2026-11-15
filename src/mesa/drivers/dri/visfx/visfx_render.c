@@ -6,6 +6,7 @@
  * tnl stages: object space with the 0xc80340 matrix (tnl), Mesa's window space (draw); fixed
  * vertex formats as attribute packets or retargeter slots; the depth DrawPixels stream.
  */
+#include <math.h>
 #include <stdlib.h>
 
 #include "main/framebuffer.h"
@@ -65,6 +66,28 @@ static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *c
 			best = f;
 	}
 	return best;
+}
+
+/*
+ * Immediate mode packets: each attribute its own header, any combination; the fewest words:
+ * packed colour, no colour when lighting replaces it, xyz without w
+ */
+static const struct visfx_rt_format *visfx_fmt_immediate(struct visfx_context *vctx,
+							 struct visfx_rt_format *f, bool tex,
+							 unsigned pos, bool normal, bool lit)
+{
+	struct gl_context *ctx = &vctx->ctx;
+	const unsigned color = tex || ctx->Color.AlphaEnabled || (ctx->Color.BlendEnabled & 1) ? 4 : 3;
+
+	memset(f, 0, sizeof(*f));
+	f->vpp = 1;
+	f->tex = tex ? 4 : 0;
+	f->color = lit ? 0 : color;
+	f->packed = f->color && visfx_has(vctx, VISFX_F_PACKED);
+	f->normal = normal ? 3 : 0;
+	f->pos = pos;
+	f->wpv = f->tex + (f->packed ? 1 : f->color) + f->normal + f->pos;
+	return f;
 }
 
 /* per vertex materials (glMaterial inside Begin / End) */
@@ -128,6 +151,29 @@ static void visfx_win_position(const struct vertex_buffer *VB, GLuint i, const G
 	p[3] = w;
 }
 
+/* Mesa's normal stage on the host: (MV^-1)^T n, rescaled or normalized */
+static void visfx_eye_normal(const struct visfx_context *vctx, GLfloat n[4])
+{
+	const GLfloat *m = vctx->eye_nrm;
+	GLfloat e[3], l;
+	unsigned k;
+
+	for (k = 0; k < 3; k++)
+		e[k] = (m[3 * k] * n[0] + m[3 * k + 1] * n[1] + m[3 * k + 2] * n[2]) * vctx->eye_scale;
+	if (vctx->eye_normalize) {
+		l = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+		if (l > 1e-30f) {
+			l = 1.0f / sqrtf(l);
+			e[0] *= l;
+			e[1] *= l;
+			e[2] *= l;
+		}
+	}
+	n[0] = e[0];
+	n[1] = e[1];
+	n[2] = e[2];
+}
+
 /* one vertex in program order: texcoord, colour, normal, position; packets of their own unless rt */
 static void visfx_emit_vertex(struct visfx_context *vctx, const struct vertex_buffer *VB,
 			      const struct visfx_rt_format *f, bool win, bool rt,
@@ -146,8 +192,11 @@ static void visfx_emit_vertex(struct visfx_context *vctx, const struct vertex_bu
 		if (VB->AttribPtr[_TNL_ATTRIB_COLOR0]->size < 4)
 			v[1][3] = 1.0f;
 	}
-	if (f->normal)
+	if (f->normal) {
 		visfx_attr4(VB->AttribPtr[_TNL_ATTRIB_NORMAL], i, v[2]);
+		if (vctx->eye_normals)
+			visfx_eye_normal(vctx, v[2]);
+	}
 	if (win)
 		visfx_win_position(VB, i, scale, translate, f->pos == 4, v[3]);
 	else
@@ -553,6 +602,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	const bool rt = visfx_has(vctx, VISFX_F_RETARGET);
 	const bool lit = !win && ctx->Light.Enabled;
 	struct visfx_renderbuffer *t[VISFX_MAX_TARGETS], *target, *ds;
+	struct visfx_rt_format imm;
 	const struct visfx_rt_format *f;
 	bool sphere;
 	GLfloat scale[3] = { 0 }, translate[3] = { 0 }, m[16], V[16];
@@ -561,8 +611,13 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 
 	vctx->texgen_hw = !win && tex ? ctx->Texture.FixedFuncUnit[0].TexGenEnabled : 0;
 	sphere = visfx_tex_sphere_bits(ctx) != 0;
-	f = visfx_fmt_select(ctx, tex, win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4,
-			     lit || sphere, lit && !ctx->Light.ColorMaterialEnabled);
+	if (rt)
+		f = visfx_fmt_select(ctx, tex, win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4,
+				     lit || sphere, lit && !ctx->Light.ColorMaterialEnabled);
+	else
+		f = visfx_fmt_immediate(vctx, &imm, tex, win ? (tex ? 4 : 3) :
+					VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4,
+					lit || sphere, lit && !ctx->Light.ColorMaterialEnabled);
 	if (!f) {
 		vctx->draw_why = "no vertex format";
 		return false;
@@ -854,8 +909,8 @@ done:
 }
 
 /*
- * The card transforms normals by the 0xc80380 matrix with no known normalize / rescale
- * control: GL_NORMALIZE, and GL_RESCALE_NORMAL under a scaling modelview, need Mesa's T&L
+ * The Ga normalises (cb0010 bit 6 clear) for GL_NORMALIZE; GL_RESCALE_NORMAL under a scaling
+ * modelview is transformed here (the card's rescale factor word 0xc8077c is untested)
  */
 static bool visfx_normals_sw(struct gl_context *ctx)
 {
@@ -866,9 +921,26 @@ static bool visfx_normals_sw(struct gl_context *ctx)
 
 	if (!ctx->Light.Enabled && !sphere)
 		return false;
-	return ctx->Transform.Normalize ||
-	       (ctx->Transform.RescaleNormals &&
-		!_math_matrix_is_length_preserving(ctx->ModelviewMatrixStack.Top));
+	return !ctx->Transform.Normalize && ctx->Transform.RescaleNormals &&
+	       !_math_matrix_is_length_preserving(ctx->ModelviewMatrixStack.Top);
+}
+
+static void visfx_eye_normals_setup(struct visfx_context *vctx)
+{
+	struct gl_context *ctx = &vctx->ctx;
+	GLmatrix *mv = ctx->ModelviewMatrixStack.Top;
+	unsigned i, k;
+
+	vctx->eye_normals = visfx_normals_sw(ctx);
+	if (!vctx->eye_normals)
+		return;
+	_math_matrix_analyse(mv);
+	for (i = 0; i < 3; i++)
+		for (k = 0; k < 3; k++)
+			vctx->eye_nrm[3 * i + k] = mv->inv[4 * i + k];
+	vctx->eye_normalize = ctx->Transform.Normalize;
+	vctx->eye_scale = !ctx->Transform.Normalize && ctx->Transform.RescaleNormals ?
+			  ctx->_ModelViewInvScale : 1.0f;
 }
 
 /* object space: lighting, clip planes and texgen on the card where it can do them */
@@ -885,18 +957,20 @@ static GLboolean visfx_tnl_stage_run(struct gl_context *ctx, struct tnl_pipeline
 		why = "state fallback";
 	else if (!visfx_texgen_hw_ok(ctx))
 		why = "texgen";
-	else if (visfx_normals_sw(ctx))
-		why = "normalize";
 	else if (ctx->Light.Enabled && !visfx_light_hw_ok(ctx))
 		why = "lighting state";
 	else if (ctx->Light.Enabled && visfx_vb_materials(ctx))
 		why = "per vertex materials";
-	else if (!visfx_hw_draw(ctx, false))
-		why = vctx->draw_why;
+	else {
+		visfx_eye_normals_setup(vctx);
+		if (!visfx_hw_draw(ctx, false))
+			why = vctx->draw_why;
+	}
 	if (!why) {
 		vctx->st_tnl++;
 		return GL_FALSE;
 	}
+	vctx->eye_normals = false;
 	if (!vctx->st_tnl_why)
 		vctx->st_tnl_why = why;
 	return GL_TRUE;

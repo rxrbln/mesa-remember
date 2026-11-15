@@ -278,6 +278,8 @@ void visfx_cmd_flush(struct visfx_context *vctx, uint32_t flags)
 		ret = visfx_submit(vctx, vctx->rst, vctx->rst_count, NULL, 0, 0);
 	if (!ret)
 		ret = visfx_submit(vctx, vctx->cmd, vctx->cmd_count, vctx->rst, vctx->rst_count, flags);
+	vctx->st_submits++;
+	vctx->st_dw += vctx->cmd_count;
 	vs->last_ctx = vctx;
 	simple_mtx_unlock(&vs->submit_lock);
 	vctx->cmd_count = 0;

@@ -192,11 +192,16 @@ struct visfx_context {
 	uint32_t frag_src;		/* 0xa00858 of the next draw (texture word or 0x94) */
 	/* VISFX_STATS: primitives per path since the last report, first decline reasons */
 	unsigned stats;			/* report period in frames, 0 off */
-	unsigned st_frames, st_tnl, st_win, st_sw;
+	unsigned st_frames, st_tnl, st_win, st_sw, st_submits;
+	uint64_t st_dw, st_up_dw;
+	unsigned st_uploads;
 	const char *st_tnl_why, *st_win_why;
 	const char *draw_why;		/* why visfx_hw_draw refused */
 	const char *tex_why;
 	char tex_why_buf[64];		/* last texture software path reason printed (VISFX_DEBUG) */
+	/* GL_NORMALIZE / GL_RESCALE_NORMAL: eye space normals from the host, identity 0xc80380 */
+	bool eye_normals, eye_normalize;
+	GLfloat eye_nrm[9], eye_scale;
 	bool z_bound;			/* 0x92113c holds a private Z: fbm 2 back at the batch end */
 	bool depth_bits_valid;		/* hw.depth bits 9/8 computed once */
 	uint32_t tex_param, tex_env;	/* shadows of 0xce5810 / 0xd20420 */

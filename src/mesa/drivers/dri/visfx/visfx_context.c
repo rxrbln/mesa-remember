@@ -99,10 +99,15 @@ void visfx_flush_drawable(struct visfx_context *vctx, __DRIdrawable *drawable)
 	visfx_sync_framebuffer(vctx, drawable->driverPrivate);
 	visfx_cmd_flush(vctx, VISFX_SUBMIT_FLUSH);
 	if (vctx->stats && ++vctx->st_frames == vctx->stats) {
-		fprintf(stderr, "visfx: %u frames: %u card object space, %u card window space, %u software"
-			" (object space: %s, window space: %s)\n", vctx->stats, vctx->st_tnl, vctx->st_win, vctx->st_sw,
+		fprintf(stderr, "visfx: %u frames: %u submissions, %llu words, %u level uploads of %llu "
+			"texels; %u card object space, %u card window space, %u software (object space: "
+			"%s, window space: %s)\n", vctx->stats, vctx->st_submits,
+			(unsigned long long)vctx->st_dw, vctx->st_uploads,
+			(unsigned long long)vctx->st_up_dw, vctx->st_tnl, vctx->st_win, vctx->st_sw,
 			vctx->st_tnl_why ? vctx->st_tnl_why : "-", vctx->st_win_why ? vctx->st_win_why : "-");
-		vctx->st_frames = vctx->st_tnl = vctx->st_win = vctx->st_sw = 0;
+		vctx->st_frames = vctx->st_tnl = vctx->st_win = vctx->st_sw = vctx->st_submits = 0;
+		vctx->st_dw = vctx->st_up_dw = 0;
+		vctx->st_uploads = 0;
 		vctx->st_tnl_why = vctx->st_win_why = NULL;
 	}
 }

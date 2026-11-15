@@ -34,6 +34,8 @@
 /* 0xcb0010: lighting active bit 0 (inferred), local viewer bit 7, two side bits 3 and 25 */
 #define VISFX_LF_LIGHTING		(1u << 0)
 #define VISFX_LF_LOCAL_VIEWER		(1u << 7)
+/* the Ga normalises normals unless bit 6 is set (gl-normalize-clip.md) */
+#define VISFX_LF_NO_NORMALIZE		(1u << 6)
 #define VISFX_LF_TWO_SIDE		((1u << 3) | (1u << 25))
 
 #define VISFX_LIGHTS			8
@@ -111,6 +113,7 @@ void visfx_light_bits(const struct gl_context *ctx, struct visfx_hw_state *hw)
 	hw->polymode |= VISFX_POLY_LIGHTING;
 	hw->light_fog |= VISFX_LF_LIGHTING | VISFX_LF_SPOT(spot) | VISFX_LF_POSITIONAL(pos) |
 			 (ctx->Light.Model.LocalViewer ? VISFX_LF_LOCAL_VIEWER : 0) |
+			 (ctx->Transform.Normalize ? 0 : VISFX_LF_NO_NORMALIZE) |
 			 (ctx->Light.Model.TwoSide ? VISFX_LF_TWO_SIDE : 0);
 	hw->rast |= VISFX_RAST_LIGHTS(on) | VISFX_RAST_ATTEN(att) | visfx_color_material_bits(ctx);
 }
@@ -146,7 +149,7 @@ void visfx_normal_matrix_emit(struct visfx_context *vctx)
 
 	_math_matrix_analyse(mv);
 	for (k = 0; k < 9; k++)
-		n[k] = mv->inv[order[k]];
+		n[k] = vctx->eye_normals ? (k % 4 ? 0.0f : 1.0f) : mv->inv[order[k]];
 	visfx_floats(vctx, VISFX_NORMAL_MATRIX, n, 9);
 }
 
