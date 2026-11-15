@@ -25,8 +25,8 @@ static const char *const visfx_fb_names[VISFX_FB_NBITS] = {
 	"selection / feedback",
 	"texturing (feature tex off, or a format / wrap / LOD bias state the card path lacks)",
 	"two-sided lighting (per primitive facing)",
-	"fog (feature fog off)",
-	"stencil test (depth / stencil buffer not on the card)",
+	"fog (feature fog off, or the fog coordinate source)",
+	"stencil test (depth / stencil buffer not on the card, wrap ops or two sided)",
 	"depth test (depth buffer not on the card)",
 	"scissor (feature scissor off)",
 	"blend equation, separate or constant factors",
@@ -43,6 +43,19 @@ static uint32_t visfx_func(GLenum f)
 	return f & 7;
 }
 
+/* the card has no wrap ops (codes 0..5, gl-3d-state.md) and one stencil state for both faces */
+static bool visfx_stencil_hw_ok(const struct gl_context *ctx)
+{
+	const GLenum ops[3] = { ctx->Stencil.FailFunc[0], ctx->Stencil.ZFailFunc[0],
+				ctx->Stencil.ZPassFunc[0] };
+	unsigned k;
+
+	for (k = 0; k < 3; k++)
+		if (ops[k] == GL_INCR_WRAP || ops[k] == GL_DECR_WRAP)
+			return false;
+	return !_mesa_stencil_is_two_sided(ctx);
+}
+
 static uint32_t visfx_stencil_op(GLenum op)
 {
 	switch (op) {
@@ -57,7 +70,7 @@ static uint32_t visfx_stencil_op(GLenum op)
 	case GL_INVERT:
 		return 5;
 	default:
-		/* GL_KEEP; the wrap ops are not exposed */
+		/* GL_KEEP; the wrap ops take the software path */
 		return 1;
 	}
 }
@@ -332,9 +345,11 @@ void visfx_update_fallbacks(struct gl_context *ctx)
 		fb_bits |= VISFX_FB_TEXTURE;
 	if (ctx->Light.Enabled && ctx->Light.Model.TwoSide && !visfx_light_hw_ok(ctx))
 		fb_bits |= VISFX_FB_TWOSIDE;
-	if (ctx->Fog.Enabled && !visfx_has(vctx, VISFX_F_FOG))
+	/* the card fogs by the eye distance only */
+	if (ctx->Fog.Enabled &&
+	    (!visfx_has(vctx, VISFX_F_FOG) || ctx->Fog.FogCoordinateSource != GL_FRAGMENT_DEPTH_EXT))
 		fb_bits |= VISFX_FB_FOG;
-	if (_mesa_stencil_is_enabled(ctx) && !ds_hw)
+	if (_mesa_stencil_is_enabled(ctx) && (!ds_hw || !visfx_stencil_hw_ok(ctx)))
 		fb_bits |= VISFX_FB_STENCIL;
 	if (ctx->Depth.Test && fb && fb->Visual.depthBits && !ds_hw)
 		fb_bits |= VISFX_FB_DEPTH;
