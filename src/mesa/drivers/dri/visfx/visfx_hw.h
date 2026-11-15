@@ -28,6 +28,8 @@
 #define VISFX_RECT_SRC			0xb3c010
 #define VISFX_RECT_DST			0xb3c000
 #define VISFX_RECT_SIZE_START		0xb3cc08
+#define VISFX_RECT_SIZE			0xb3c008
+#define VISFX_RECT_DST_START		0xb3cc00	/* destination + start (legoCopyTexels) */
 
 /* 2D solid fill, legoSolid_PolyFillRect (x-2d.md, verified) */
 #define VISFX_ROP			0x921110

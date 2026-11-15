@@ -31,6 +31,7 @@ const struct visfx_feature_desc visfx_feature_desc[VISFX_F_COUNT] = {
 	[VISFX_F_LIGHT] = { "light", false, false, "strided light writes, light vector roles, enables" },
 	[VISFX_F_TEX] = { "tex", false, true, "level index base, texel byte order, 1 / 2 byte writers" },
 	[VISFX_F_TEX3D] = { "tex3d", false, true, "slice layout, two slices per band of 2w x roundup32(h)" },
+	[VISFX_F_COPYTEX] = { "copytex", false, true, "source command 0x40000000, RGB textures only" },
 	[VISFX_F_DEPTH] = { "depth", false, true, "Z binding 0x9208a4, Z word layout Z24 << 8 | S" },
 	[VISFX_F_FASTCLEAR] = { "fastclear", false, false, "fast Z / image clear tags and the resolve" },
 	[VISFX_F_SCISSOR] = { "scissor", false, true, "clip rectangle 0xe00900 / 0xe00904 layout" },

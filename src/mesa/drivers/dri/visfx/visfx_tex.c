@@ -15,6 +15,7 @@
 #include "main/samplerobj.h"
 #include "main/texformat.h"
 #include "main/texobj.h"
+#include "drivers/common/meta.h"
 #include "swrast/swrast.h"
 #include "util/u_endian.h"
 #include "util/u_math.h"
@@ -31,7 +32,8 @@
 
 struct visfx_tex_level {
 	struct visfx_bo *bo;
-	bool dirty;
+	bool dirty;		/* swrast's image newer than the card's level */
+	bool card_newer;	/* the card's level newer (on-card copies) */
 };
 
 struct visfx_texture_object {
@@ -158,16 +160,54 @@ static void visfx_delete_texture(struct gl_context *ctx, struct gl_texture_objec
 	_mesa_delete_texture_object(ctx, t);
 }
 
-/* every CPU write of a level (TexImage, CopyTex, mipmap generation, render to texture) */
+/* a level copied on the card back into swrast's image: image words 0x00RRGGBB as R, G, B, X */
+static void visfx_tex_readback(struct gl_context *ctx, struct gl_texture_image *img,
+			       struct visfx_tex_level *lv)
+{
+	struct visfx_context *vctx = visfx_context(ctx);
+	const unsigned w = img->Width, h = img->Height;
+	const uint32_t *src;
+	GLubyte *map;
+	GLint stride;
+	unsigned i, j;
+
+	lv->card_newer = false;
+	if (!visfx_scratch(vctx, (uint64_t)w * h * 4))
+		return;
+	visfx_cmd_flush(vctx, 0);
+	if (visfx_xfer(vctx->screen->fd, VISFX_XFER_TO_HOST, lv->bo, vctx->scratch, 0, w * 4, 0, 0, w, h))
+		return;
+	_swrast_map_teximage(ctx, img, 0, 0, 0, w, h, GL_MAP_WRITE_BIT, &map, &stride);
+	if (!map)
+		return;
+	src = vctx->scratch->map;
+	for (j = 0; j < h; j++) {
+		GLubyte *d = map + (GLint)j * stride;
+
+		for (i = 0; i < w; i++) {
+			const uint32_t v = src[j * w + i];
+
+			d[4 * i] = v >> 16;
+			d[4 * i + 1] = v >> 8;
+			d[4 * i + 2] = v;
+			d[4 * i + 3] = 0xff;
+		}
+	}
+	_swrast_unmap_teximage(ctx, img, 0);
+}
+
+/* every CPU access of a level (TexImage, CopyTex, mipmap generation, render to texture, sampling) */
 static void visfx_map_teximage(struct gl_context *ctx, struct gl_texture_image *img, GLuint slice,
 			       GLuint x, GLuint y, GLuint w, GLuint h, GLbitfield mode,
 			       GLubyte **map, GLint *stride)
 {
-	if ((mode & GL_MAP_WRITE_BIT) && img->TexObject && !img->Face) {
+	if (img->TexObject && !img->Face) {
 		struct visfx_tex_level *lv =
 			visfx_tex_level((struct visfx_texture_object *)img->TexObject, img->Level);
 
-		if (lv)
+		if (lv && lv->card_newer)
+			visfx_tex_readback(ctx, img, lv);
+		if (lv && (mode & GL_MAP_WRITE_BIT))
 			lv->dirty = true;
 	}
 	_swrast_map_teximage(ctx, img, slice, x, y, w, h, mode, map, stride);
@@ -529,8 +569,74 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 		visfx_state1(vctx, VISFX_TEX_LEVEL(k0 - i), vt->lv[t->Attrib.BaseLevel + i].bo->bmap);
 }
 
+/*
+ * legoCopyTexels (gl-copytex.md): the read buffer bound as source, the level as destination,
+ * one row per copy from the buffer's bottom row up; RGB levels only, the copied alpha byte of
+ * colour buffers without alpha planes is unknown
+ */
+static bool visfx_copy_tex_hw(struct gl_context *ctx, GLuint dims, struct gl_texture_image *img,
+			      GLint xoffset, GLint yoffset, struct gl_renderbuffer *rb, GLint x,
+			      GLint y, GLsizei w, GLsizei h)
+{
+	struct visfx_context *vctx = visfx_context(ctx);
+	struct visfx_renderbuffer *src = visfx_renderbuffer(rb);
+	struct visfx_texture_object *vt = (struct visfx_texture_object *)img->TexObject;
+	struct visfx_tex_level *lv;
+	const unsigned dw = 9 * 2 + 3 + 6 * (unsigned)MAX2(h, 0);
+	uint32_t d;
+	GLint j, sh;
+
+	if (!visfx_has(vctx, VISFX_F_COPYTEX) || dims > 2 || img->Face || !vt || !visfx_rb_card(src) ||
+	    visfx_tex_code(img->InternalFormat) != VISFX_TEX_CODE_RGB || dw > vctx->max_dw)
+		return false;
+	lv = visfx_tex_level(vt, img->Level);
+	if (!lv || !lv->bo || lv->dirty || lv->bo->depth || lv->bo->width != img->Width ||
+	    lv->bo->height != img->Height)
+		return false;
+	if (w <= 0 || h <= 0)
+		return true;
+	sh = src->base.Base.Height;
+	visfx_rb_make_real(vctx, src);
+	visfx_rb_push(vctx, src);
+	if (!visfx_cmd_space(vctx, dw))
+		return false;
+	visfx_2d_begin(vctx);
+	d = lv->bo->bmap;
+	visfx_reg(vctx, VISFX_OP_MARK, VISFX_OP_BEGIN);
+	/* inferred: legoSetupHardwareAccess(0x40000000) puts the argument in the command word */
+	visfx_reg(vctx, VISFX_CMD, 0x40000000);
+	visfx_reg(vctx, VISFX_SRC_FMT, src->bo->fmt << 24);
+	visfx_reg(vctx, VISFX_SRC_BMAP, src->bo->bmap);
+	visfx_reg(vctx, VISFX_REG_9211E8, 0);
+	visfx_reg(vctx, VISFX_PMASK, 0xffffffff);
+	visfx_out(vctx, VISFX_PKT(2, VISFX_CLIP_MIN));
+	visfx_out(vctx, 0);
+	visfx_out(vctx, VISFX_CLIP_OPEN_MAX);
+	visfx_reg(vctx, VISFX_DST_BMAP, (d >> 2) & 7 ? d : d & ~3u);
+	visfx_reg(vctx, VISFX_DST_DESC, d);
+	for (j = 0; j < h; j++) {
+		visfx_reg(vctx, VISFX_RECT_SRC, VISFX_XY(x, sh - 1 - (y + j)));
+		visfx_reg(vctx, VISFX_RECT_SIZE, VISFX_XY(w, 1));
+		visfx_reg(vctx, VISFX_RECT_DST_START, VISFX_XY(xoffset, yoffset + j));
+	}
+	visfx_reg(vctx, VISFX_OP_MARK, VISFX_OP_END);
+	lv->card_newer = true;
+	return true;
+}
+
+static void visfx_copy_tex_sub_image(struct gl_context *ctx, GLuint dims,
+				     struct gl_texture_image *img, GLint xoffset, GLint yoffset,
+				     GLint slice, struct gl_renderbuffer *rb, GLint x, GLint y,
+				     GLsizei w, GLsizei h)
+{
+	visfx_prepare_render(visfx_context(ctx));
+	if (!visfx_copy_tex_hw(ctx, dims, img, xoffset, yoffset, rb, x, y, w, h))
+		_mesa_meta_CopyTexSubImage(ctx, dims, img, xoffset, yoffset, slice, rb, x, y, w, h);
+}
+
 void visfx_init_texture_funcs(struct dd_function_table *functions)
 {
+	functions->CopyTexSubImage = visfx_copy_tex_sub_image;
 	functions->ChooseTextureFormat = visfx_choose_tex_format;
 	functions->NewTextureObject = visfx_new_texture_object;
 	functions->DeleteTexture = visfx_delete_texture;
