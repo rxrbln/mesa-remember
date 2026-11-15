@@ -116,6 +116,38 @@ static bool visfx_fast_z_clear(struct visfx_context *vctx, struct visfx_renderbu
 	return true;
 }
 
+/*
+ * doFastImageClear (gl-buffers.md round 2): colour descriptor in 0xa008a0 / 0xa008a8, the
+ * clear value in 0x9211c4 / 0x9211c8 (inferred, branch choice open), then the fill
+ */
+static bool visfx_fast_image_clear(struct visfx_context *vctx, struct visfx_renderbuffer *vrb,
+				   int x, int y, int w, int h, uint32_t pixel)
+{
+	const int cy = (int)vrb->base.Base.Height - (y + h);
+
+	if (vrb->fast_cleared && (vrb->fc_x != x || vrb->fc_y != cy || vrb->fc_w != w || vrb->fc_h != h))
+		visfx_rb_make_real(vctx, vrb);
+	if (!visfx_cmd_space(vctx, 3 + 3 * 2 + VISFX_FILL_DW))
+		return false;
+	visfx_2d_begin(vctx);
+	visfx_out(vctx, VISFX_PKT(2, VISFX_ZBUF(0)));
+	visfx_out(vctx, pixel);
+	visfx_out(vctx, pixel);
+	visfx_reg(vctx, VISFX_DST_DESC, vrb->bo->bmap);
+	visfx_reg(vctx, VISFX_SRC_BMAP, vrb->bo->bmap);
+	/* the 0x0082ff82 template ORed into 0xa0083c is not applied: its fields are open */
+	visfx_reg(vctx, VISFX_FG, pixel);
+	if (!visfx_fill(vctx, vrb, x, y, w, h, pixel, 0xffffffff))
+		return false;
+	vrb->fast_cleared = true;
+	vrb->fc_x = x;
+	vrb->fc_y = cy;
+	vrb->fc_w = w;
+	vrb->fc_h = h;
+	vrb->fc_word = pixel;
+	return true;
+}
+
 /* depth / stencil of a Z surface on the card: one fill under the depth / stencil plane masks */
 static GLbitfield visfx_clear_ds_hw(struct gl_context *ctx, GLbitfield mask)
 {
@@ -167,7 +199,10 @@ static GLbitfield visfx_clear_color_hw(struct gl_context *ctx, GLbitfield mask)
 			continue;
 		pmask |= (cm & 1 ? 0x00ff0000 : 0) | (cm & 2 ? 0x0000ff00 : 0) | (cm & 4 ? 0x000000ff : 0);
 		/* nothing to write, or nothing inside the scissor */
-		if (!(cm & 7) || w <= 0 || h <= 0 || visfx_fill(vctx, vrb, x, y, w, h, pixel, pmask)) {
+		if (!(cm & 7) || w <= 0 || h <= 0 ||
+		    (visfx_has(vctx, VISFX_F_FASTCLEAR) && (cm & 7) == 7 ?
+		     visfx_fast_image_clear(vctx, vrb, x, y, w, h, pixel) :
+		     visfx_fill(vctx, vrb, x, y, w, h, pixel, pmask))) {
 			mask &= ~BITFIELD_BIT(b);
 			if (vrb->winsys && b == BUFFER_FRONT_LEFT)
 				vctx->front_dirty = true;

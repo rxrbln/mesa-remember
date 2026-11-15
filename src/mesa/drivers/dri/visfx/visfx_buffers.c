@@ -237,8 +237,13 @@ void visfx_sync_framebuffer(struct visfx_context *vctx, struct gl_framebuffer *f
 
 	if (!fb)
 		return;
-	for (i = 0; i < BUFFER_COUNT; i++)
-		visfx_rb_push(vctx, visfx_renderbuffer(fb->Attachment[i].Renderbuffer));
+	for (i = 0; i < BUFFER_COUNT; i++) {
+		struct visfx_renderbuffer *vrb = visfx_renderbuffer(fb->Attachment[i].Renderbuffer);
+
+		/* X and other clients see real pixels */
+		visfx_rb_make_real(vctx, vrb);
+		visfx_rb_push(vctx, vrb);
+	}
 }
 
 static void visfx_map_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb, GLuint x,

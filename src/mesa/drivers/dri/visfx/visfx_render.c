@@ -391,9 +391,10 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 		return false;
 	target = visfx_renderbuffer(fb->_ColorDrawBuffers[0]);
 	ds = visfx_has(vctx, VISFX_F_DEPTH) && visfx_rb_on_card(visfx_fb_ds(fb)) ? visfx_fb_ds(fb) : NULL;
+	visfx_rb_make_real(vctx, target);
+	visfx_rb_make_real(vctx, ds);
 	visfx_rb_push(vctx, target);
 	visfx_rb_push(vctx, ds);
-	visfx_rb_make_real(vctx, ds);
 	if (tex && !visfx_tex_prepare(vctx))
 		return false;
 	if (!visfx_cmd_space(vctx, total))

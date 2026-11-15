@@ -106,6 +106,8 @@ static bool visfx_copy_hw(struct gl_context *ctx, int srcx, int srcy, int w, int
 		return true;
 	scy = sh - (srcy + h);
 	dcy = dh - (dsty + h);
+	visfx_rb_make_real(vctx, src);
+	visfx_rb_make_real(vctx, dst);
 	visfx_rb_push(vctx, src);
 	visfx_rb_push(vctx, dst);
 	if (!visfx_cmd_space(vctx, VISFX_COPY_DW))
@@ -181,6 +183,7 @@ static bool visfx_draw_pixels_hw(struct gl_context *ctx, GLint x, GLint y, GLsiz
 		for (i = 0; i < w; i++, s += cpp)
 			d[i] = (uint32_t)s[ri] << 16 | (uint32_t)s[1] << 8 | s[bi];
 	}
+	visfx_rb_make_real(vctx, dst);
 	visfx_rb_push(vctx, dst);
 	visfx_cmd_flush(vctx, 0);
 	ret = visfx_xfer(vctx->screen->fd, VISFX_XFER_TO_CARD, dst->bo, vctx->scratch, 0, w * 4, x,
@@ -234,6 +237,7 @@ static bool visfx_bitmap_hw(struct gl_context *ctx, GLint px, GLint py, GLsizei 
 	cy = dst->base.Base.Height - (y + h);
 	for (k = 0; k < 3; k++)
 		UNCLAMPED_FLOAT_TO_UBYTE(c[k], ctx->Current.RasterColor[k]);
+	visfx_rb_make_real(vctx, dst);
 	visfx_rb_push(vctx, dst);
 	if (!visfx_cmd_space(vctx, 24 * 2 + height * row_dw))
 		return false;
