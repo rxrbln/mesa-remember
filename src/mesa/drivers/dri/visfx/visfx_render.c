@@ -173,7 +173,7 @@ static void visfx_emit_vertex(struct visfx_context *vctx, const struct vertex_bu
  * legoInitRetargeter (misc-final.md): the default program of the 9th unit and the default
  * components (t, r, q, z; material scalars of RGBA visuals) for fill fields
  */
-#define VISFX_RT_DEFAULTS_DW	(3 + 10 * 2)
+#define VISFX_RT_DEFAULTS_DW	(3 + 12 * 2)
 
 static void visfx_rt_defaults(struct visfx_context *vctx)
 {
