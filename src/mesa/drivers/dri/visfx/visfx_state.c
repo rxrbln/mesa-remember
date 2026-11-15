@@ -30,7 +30,7 @@ static const char *const visfx_fb_names[VISFX_FB_NBITS] = {
 	"depth test (depth buffer not on the card)",
 	"scissor (clip rectangle 0xe00900 inferred)",
 	"blend equation, separate or constant factors",
-	"face culling (cull enable register open)",
+	"face culling (feature cull off)",
 	"polygon mode with edge flags (edge flag attribute open)",
 	"polygon stipple (feature stipple off)",
 	"separate specular colour (no hardware path)",
@@ -216,10 +216,15 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 			hw->cmask |= 0xff000000;
 	}
 
-	/* stub: further fields of the shadow words 0xcb0008 / 0xcb0018 / 0xe0040c are open */
+	/* whether the window y flip inverts the facing is open: faceflip inverts bit 27 */
 	hw->polymode = VISFX_POLY_FRONT(visfx_poly_mode(ctx->Polygon.FrontMode)) |
 		       VISFX_POLY_BACK(visfx_poly_mode(ctx->Polygon.BackMode)) |
-		       (ctx->Polygon.FrontFace == GL_CW ? VISFX_POLY_CW : 0) | visfx_tex_poly_bits(ctx);
+		       ((ctx->Polygon.FrontFace == GL_CW) != visfx_has(vctx, VISFX_F_FACEFLIP) ?
+			VISFX_POLY_CW : 0) | visfx_tex_poly_bits(ctx);
+	if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode != GL_BACK)
+		hw->polymode |= VISFX_POLY_CULL_FRONT;
+	if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode != GL_FRONT)
+		hw->polymode |= VISFX_POLY_CULL_BACK;
 	hw->rast = (ctx->Light.ShadeModel == GL_FLAT ? VISFX_RAST_FLAT : 0) |
 		   (ctx->Polygon.OffsetPoint ? VISFX_RAST_OFS_POINT : 0) |
 		   (ctx->Polygon.OffsetLine ? VISFX_RAST_OFS_LINE : 0) |
@@ -237,8 +242,7 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 	hw->point_size = visfx_fui(CLAMP(ctx->Point.Size, VISFX_SIZE_MIN, VISFX_SIZE_MAX));
 	hw->pofs_factor = visfx_fui(ctx->Polygon.OffsetFactor);
 	hw->pofs_units = visfx_fui(ctx->Polygon.OffsetUnits);
-	/* inferred: culling off as 0 in the raw GL enum register */
-	hw->cull_face = ctx->Polygon.CullFlag ? ctx->Polygon.CullFaceMode : 0;
+	hw->cull_face = ctx->Polygon.CullFaceMode;
 	/* the draw bounds (scissor included) in card rows, top first */
 	hw->scissor[0] = VISFX_XY(fb->_Xmin, (int)fb->Height - fb->_Ymax);
 	hw->scissor[1] = VISFX_XY(fb->_Xmax, (int)fb->Height - fb->_Ymin);

@@ -105,6 +105,8 @@
 #define  VISFX_POLY_FRONT(m)		((uint32_t)(m) << 30)
 #define  VISFX_POLY_BACK(m)		((uint32_t)(m) << 28)
 #define  VISFX_POLY_CW			(1u << 27)
+#define  VISFX_POLY_CULL_BACK		(1u << 26)	/* gl-raster2.md, no separate enable */
+#define  VISFX_POLY_CULL_FRONT		(1u << 25)
 #define  VISFX_POLY_LIGHTING		(1u << 5)	/* GL_LIGHTING (gl-light2.md) */
 /* fog mode bits 30..28, light model bits 7 / 3 / 25, bit 0 lighting active (inferred) */
 #define VISFX_GA_LIGHT_FOG		0xcb0010
@@ -150,7 +152,7 @@
 #define  VISFX_RCTL_POFS		(1u << 27)
 #define  VISFX_RCTL_POINT_SMOOTH	(1u << 16)
 #define  VISFX_RCTL_LINE_SMOOTH		(1u << 8)
-/* cull face: three repeated zero words to 0xee2338, then the GL enum */
+/* three repeated zero words to 0xee2338, then the glCullFace enum whatever the enable (role inferred) */
 #define VISFX_RAST_CULL_PRE		0xee2338
 #define VISFX_RAST_CULL			0xee231c
 

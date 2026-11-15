@@ -97,6 +97,7 @@ enum visfx_feature {
 	VISFX_F_SCISSOR,	/* scissor as the 0xe00900 clip rectangle */
 	VISFX_F_CULL,		/* face culling */
 	VISFX_F_STIPPLE,	/* polygon stipple */
+	VISFX_F_FACEFLIP,	/* front face winding inverted (window y flip test) */
 	VISFX_F_FOG,		/* fog */
 	VISFX_F_RETARGET,	/* fixed formats through a retargeter slot */
 	VISFX_F_COUNT
