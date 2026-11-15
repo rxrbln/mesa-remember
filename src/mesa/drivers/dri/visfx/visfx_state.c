@@ -32,8 +32,8 @@ static const char *const visfx_fb_names[VISFX_FB_NBITS] = {
 	"blend equation, separate or constant factors",
 	"face culling (cull enable register open)",
 	"polygon mode with edge flags (edge flag attribute open)",
-	"polygon stipple / smooth (no register found)",
-	"separate specular colour",
+	"polygon stipple (feature stipple off)",
+	"separate specular colour (no hardware path)",
 	"polygon offset of points",
 };
 
@@ -231,6 +231,8 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 	hw->lstipple = ctx->Line.StippleFlag ?
 		       ((uint32_t)(ctx->Line.StippleFactor - 1) << 16) | ctx->Line.StipplePattern :
 		       0xffff;
+	/* GL_POLYGON_SMOOTH has no register: accepted without effect as HP does (gl-raster2.md) */
+	hw->rast_enable = ctx->Polygon.StippleFlag ? VISFX_RENA_PSTIPPLE : 0;
 	hw->line_width = visfx_fui(CLAMP(ctx->Line.Width, VISFX_SIZE_MIN, VISFX_SIZE_MAX));
 	hw->point_size = visfx_fui(CLAMP(ctx->Point.Size, VISFX_SIZE_MIN, VISFX_SIZE_MAX));
 	hw->pofs_factor = visfx_fui(ctx->Polygon.OffsetFactor);
@@ -253,7 +255,7 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 
 unsigned visfx_state_emit_dw(void)
 {
-	return 16 * 2 + 3 + 4 + 6;
+	return 17 * 2 + 3 + 4 + 6 + 4 * 9;
 }
 
 /* the colour mask 0xe0084c goes with the transform setup (visfx_render.c) */
@@ -276,6 +278,14 @@ void visfx_state_emit(struct visfx_context *vctx)
 	visfx_state(vctx, VISFX_PKT(2, VISFX_GA_POINT_SIZE), ps, false);
 	visfx_state1(vctx, VISFX_GA_LINE_WIDTH, hw->line_width);
 	visfx_state1(vctx, VISFX_GL_LSTIPPLE, hw->lstipple);
+	visfx_state1(vctx, VISFX_GL_RAST_ENABLE, hw->rast_enable);
+	if (hw->rast_enable & VISFX_RENA_PSTIPPLE) {
+		unsigned k;
+
+		for (k = 0; k < 4; k++)
+			visfx_state(vctx, VISFX_PKT(8, VISFX_GL_PSTIPPLE(k)),
+				    &vctx->ctx.PolygonStipple[8 * k], false);
+	}
 	visfx_state1(vctx, VISFX_SCISSOR_MIN, hw->scissor[0]);
 	visfx_state1(vctx, VISFX_SCISSOR_MAX, hw->scissor[1]);
 	/* inferred: the fog code alone in the texture control word, its other fields open */
@@ -333,7 +343,7 @@ void visfx_update_fallbacks(struct gl_context *ctx)
 	    (ctx->Current.Attrib[VERT_ATTRIB_EDGEFLAG][0] != 1.0f ||
 	     (ctx->Array.VAO->Enabled & VERT_BIT_EDGEFLAG)))
 		fb_bits |= VISFX_FB_UNFILLED;
-	if (ctx->Polygon.StippleFlag || ctx->Polygon.SmoothFlag)
+	if (ctx->Polygon.StippleFlag && !visfx_has(vctx, VISFX_F_STIPPLE))
 		fb_bits |= VISFX_FB_STIPPLE;
 	if (_mesa_need_secondary_color(ctx))
 		fb_bits |= VISFX_FB_SPECULAR;

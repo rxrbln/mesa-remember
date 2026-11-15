@@ -141,6 +141,11 @@
 #define  VISFX_SIZE_MIN			1.0f
 #define  VISFX_SIZE_MAX			768.0f
 #define VISFX_GL_LSTIPPLE		0xd01200	/* (factor - 1) << 16 | pattern */
+/* polygon stipple (gl-raster2.md): enable in 0xe00404 (other fields 0 as legoInitMiscHardware) */
+#define VISFX_GL_RAST_ENABLE		0xe00404
+#define  VISFX_RENA_PSTIPPLE		(1u << 10)
+/* pattern rows from the window bottom, MSB the leftmost pixel (both inferred), 8 per packet */
+#define VISFX_GL_PSTIPPLE(k)		(0xd20480 + 0x20 * (k))
 #define VISFX_RAST_CTRL			0xe0040c
 #define  VISFX_RCTL_POFS		(1u << 27)
 #define  VISFX_RCTL_POINT_SMOOTH	(1u << 16)

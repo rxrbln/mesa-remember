@@ -96,6 +96,7 @@ enum visfx_feature {
 	VISFX_F_FASTCLEAR,	/* 0x9211d8 fast clears */
 	VISFX_F_SCISSOR,	/* scissor as the 0xe00900 clip rectangle */
 	VISFX_F_CULL,		/* face culling */
+	VISFX_F_STIPPLE,	/* polygon stipple */
 	VISFX_F_FOG,		/* fog */
 	VISFX_F_RETARGET,	/* fixed formats through a retargeter slot */
 	VISFX_F_COUNT
@@ -131,7 +132,7 @@ extern const struct visfx_feature_desc visfx_feature_desc[VISFX_F_COUNT];
 /* the register words of the fragment and raster state (visfx_state.c) */
 struct visfx_hw_state {
 	uint32_t blend, depth, stencil, alpha, cmask;
-	uint32_t polymode, rast, rast_ctrl, lstipple, light_fog;
+	uint32_t polymode, rast, rast_ctrl, lstipple, light_fog, rast_enable;
 	uint32_t line_width, point_size, pofs_factor, pofs_units;
 	uint32_t cull_face;
 	uint32_t scissor[2];

@@ -38,6 +38,7 @@ const struct visfx_feature_desc visfx_feature_desc[VISFX_F_COUNT] = {
 	[VISFX_F_FASTCLEAR] = { "fastclear", false, false, "fast Z / image clear tags and the resolve" },
 	[VISFX_F_SCISSOR] = { "scissor", false, true, "clip rectangle 0xe00900 / 0xe00904 layout" },
 	[VISFX_F_CULL] = { "cull", false, true, "cull off as 0 in 0xee231c" },
+	[VISFX_F_STIPPLE] = { "stipple", false, true, "pattern row order and bit order" },
 	[VISFX_F_FOG] = { "fog", false, true, "fog parameter placement in 0xc80e18..28" },
 	[VISFX_F_RETARGET] = { "retarget", false, false, "unit ring allocation of the programs" },
 };
