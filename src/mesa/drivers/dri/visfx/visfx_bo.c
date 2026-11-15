@@ -17,6 +17,9 @@
 #include "drm-uapi/visfx_drm.h"
 #include "visfx_bo.h"
 
+/* GEM fake offsets of a 64 bit kernel need a 64 bit off_t (meson's _FILE_OFFSET_BITS=64) */
+_Static_assert(sizeof(off_t) == sizeof(uint64_t), "visfx needs a 64 bit off_t for mmap");
+
 static void visfx_gem_close(int fd, uint32_t handle)
 {
 	struct drm_gem_close cl = { .handle = handle };
