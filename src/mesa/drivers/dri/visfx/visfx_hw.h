@@ -105,9 +105,20 @@
 #define  VISFX_POLY_FRONT(m)		((uint32_t)(m) << 30)
 #define  VISFX_POLY_BACK(m)		((uint32_t)(m) << 28)
 #define  VISFX_POLY_CW			(1u << 27)
+#define  VISFX_POLY_LIGHTING		(1u << 5)	/* GL_LIGHTING (gl-light2.md) */
 /* fog mode bits 30..28, light model bits 7 / 3 / 25, bit 0 lighting active (inferred) */
 #define VISFX_GA_LIGHT_FOG		0xcb0010
+#define  VISFX_LF_SPOT(m)		((uint32_t)(m) << 16)	/* bit i: GL_LIGHTi spot light */
+#define  VISFX_LF_POSITIONAL(m)		((uint32_t)(m) << 8)	/* bit i: GL_LIGHTi positional */
 #define VISFX_GA_RAST			0xcb0018
+#define  VISFX_RAST_CM_FRONT		(1u << 26)	/* colour material faces and attributes */
+#define  VISFX_RAST_CM_BACK		(1u << 25)
+#define  VISFX_RAST_CM_AMBIENT		(1u << 24)
+#define  VISFX_RAST_CM_DIFFUSE		(1u << 23)
+#define  VISFX_RAST_CM_SPECULAR		(1u << 22)
+#define  VISFX_RAST_CM_EMISSION		(1u << 21)
+#define  VISFX_RAST_ATTEN(m)		((uint32_t)(m) << 8)	/* bit i: GL_LIGHTi attenuated */
+#define  VISFX_RAST_LIGHTS(m)		((uint32_t)(m))		/* bit i: GL_LIGHTi enabled */
 #define  VISFX_RAST_FLAT		(1u << 20)
 #define  VISFX_RAST_OFS_LINE		(1u << 17)
 #define  VISFX_RAST_OFS_FILL		(1u << 16)

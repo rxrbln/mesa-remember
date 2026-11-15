@@ -38,7 +38,7 @@ struct visfx_rt_format {
 
 /*
  * The fewest words per vertex (packed 4ub colours, 8 bit channels as the frame buffer);
- * a lit vertex needs a normal and no colour (no colour material on the card)
+ * lit: the lighting result replaces the vertex colour (no colour material), any colour layout
  */
 static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *ctx, bool tex,
 						      unsigned pos, bool normal, bool lit)
@@ -373,7 +373,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	vctx->texgen_hw = !win && tex ? ctx->Texture.FixedFuncUnit[0].TexGenEnabled : 0;
 	sphere = visfx_tex_sphere_bits(ctx) != 0;
 	f = visfx_fmt_select(ctx, tex, win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4,
-			     lit || sphere, lit);
+			     lit || sphere, lit && !ctx->Light.ColorMaterialEnabled);
 	if (!f)
 		return false;
 	total = visfx_state_emit_dw() + VISFX_XFORM_DW + visfx_tex_emit_dw(ctx) + 1 + f->nprog +
@@ -402,7 +402,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 
 	visfx_state_compute(ctx, &vctx->hw, !win && ctx->Fog.Enabled);
 	if (lit)
-		vctx->hw.light_fog |= visfx_light_bits(ctx);
+		visfx_light_bits(ctx, &vctx->hw);
 	visfx_state_emit(vctx);
 	visfx_emit_binding(vctx, target, ds);
 	if (win) {
