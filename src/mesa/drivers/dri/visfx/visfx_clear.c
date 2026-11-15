@@ -74,9 +74,10 @@ void visfx_rb_make_real(struct visfx_context *vctx, struct visfx_renderbuffer *v
 	if (!vrb || !vrb->fast_cleared)
 		return;
 	vrb->fast_cleared = false;
-	if (!visfx_cmd_space(vctx, 10 * 2))
+	if (!visfx_cmd_space(vctx, 11 * 2))
 		return;
 	visfx_2d_begin(vctx);
+	visfx_reg(vctx, VISFX_ROP, 0);
 	visfx_reg(vctx, VISFX_FC_MODE, VISFX_FC_RESOLVE);
 	visfx_reg(vctx, VISFX_ZBUF(0), vrb->fc_word);
 	visfx_reg(vctx, VISFX_CMD, vrb->bo->fmt << 24);

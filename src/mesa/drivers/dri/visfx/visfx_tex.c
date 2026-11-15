@@ -384,7 +384,7 @@ static bool visfx_tex_upload_slice(struct visfx_context *vctx, struct gl_texture
 	const struct visfx_tex_fmt *tf = visfx_tex_fmt(visfx_tex_code(img->InternalFormat));
 	const unsigned w = img->Width, h = img->Height, words = DIV_ROUND_UP(w * tf->cpp, 4);
 	const unsigned row_dw = words + DIV_ROUND_UP(words, VISFX_TEX_BURST) + 2;
-	const unsigned setup_dw = 4 * 2 + 3, end_dw = 2;
+	const unsigned setup_dw = 5 * 2 + 3, end_dw = 2;
 	unsigned rows, y, y0, x, b;
 	GLubyte *map;
 	GLint stride;
@@ -403,6 +403,7 @@ static bool visfx_tex_upload_slice(struct visfx_context *vctx, struct gl_texture
 			return false;
 		}
 		visfx_2d_begin(vctx);
+		visfx_reg(vctx, VISFX_ROP, 0);
 		visfx_reg(vctx, VISFX_CMD, tf->cmd);
 		visfx_reg(vctx, VISFX_BYTE_LANE_W, tf->lane);
 		/* the level as 2D destination (inferred) */
@@ -621,7 +622,7 @@ static bool visfx_copy_tex_hw(struct gl_context *ctx, GLuint dims, struct gl_tex
 	struct visfx_renderbuffer *src = visfx_renderbuffer(rb);
 	struct visfx_texture_object *vt = (struct visfx_texture_object *)img->TexObject;
 	struct visfx_tex_level *lv;
-	const unsigned dw = 9 * 2 + 3 + 6 * (unsigned)MAX2(h, 0);
+	const unsigned dw = 10 * 2 + 3 + 6 * (unsigned)MAX2(h, 0);
 	uint32_t d;
 	GLint j, sh;
 
@@ -642,6 +643,7 @@ static bool visfx_copy_tex_hw(struct gl_context *ctx, GLuint dims, struct gl_tex
 	visfx_2d_begin(vctx);
 	d = lv->bo->bmap;
 	visfx_reg(vctx, VISFX_OP_MARK, VISFX_OP_BEGIN);
+	visfx_reg(vctx, VISFX_ROP, 0);
 	/* inferred: legoSetupHardwareAccess(0x40000000) puts the argument in the command word */
 	visfx_reg(vctx, VISFX_CMD, 0x40000000);
 	visfx_reg(vctx, VISFX_SRC_FMT, src->bo->fmt << 24);
