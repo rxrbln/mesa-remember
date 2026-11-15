@@ -531,6 +531,18 @@ static void visfx_emit_xform(struct visfx_context *vctx, struct visfx_renderbuff
 }
 
 /* the vertex buffer on the card; false: tnl / swrast draw it */
+/* libHpGL's projective flag: the w row of the projection or the modelview not (0, 0, 0, 1) */
+static bool visfx_projective(struct gl_context *ctx)
+{
+	const GLfloat *m[2] = { ctx->ProjectionMatrixStack.Top->m, ctx->ModelviewMatrixStack.Top->m };
+	unsigned k;
+
+	for (k = 0; k < 2; k++)
+		if (m[k][3] != 0.0f || m[k][7] != 0.0f || m[k][11] != 0.0f || m[k][15] != 1.0f)
+			return true;
+	return false;
+}
+
 static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 {
 	static const GLfloat ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -609,8 +621,11 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	vctx->frag_src = tex ? visfx_tex_frag_word(ctx) : VISFX_FRAG_SRC_DEFAULT;
 	if (lit)
 		visfx_light_bits(ctx, &vctx->hw);
-	if (!win)
+	if (!win) {
 		vctx->hw.rast |= visfx_clip_rast_bits(ctx);
+		if (visfx_projective(ctx))
+			vctx->hw.polymode |= VISFX_POLY_PROJECTIVE;
+	}
 	visfx_state_emit(vctx);
 	visfx_emit_binding(vctx, t, nt, ds);
 	if (win) {
