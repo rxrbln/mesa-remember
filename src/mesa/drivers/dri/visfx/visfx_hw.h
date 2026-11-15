@@ -246,6 +246,9 @@
 #define  VISFX_TEXF_CPP(v)		((uint32_t)(v) << 28)	/* table 3,0,1,0,2 by bytes per texel */
 #define  VISFX_TEXF_LOG2MAX(k)		((uint32_t)(k) << 24)	/* log2 largest dimension, min == mag */
 #define  VISFX_TEXF_LOG2(w, h, d)	((uint32_t)(w) << 8 | (uint32_t)(h) << 4 | (uint32_t)(d))
+/* closing pair of every legoUpdateTextureState / legoCopyTexels: texture commit (inferred role) */
+#define VISFX_TEX_COMMIT0		0xce5860	/* 0 */
+#define VISFX_TEX_COMMIT1		0xe00850	/* 1 */
 #define VISFX_GA_TEX_SCALE		0xc803b4	/* w, h, d / largest dimension (inferred role) */
 #define VISFX_GA_TEX_OFFSET		0xc803a8	/* 3 words, 0 */
 #define VISFX_TEX_PARAM			0xce5810

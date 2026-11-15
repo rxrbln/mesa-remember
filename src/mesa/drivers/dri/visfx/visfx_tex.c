@@ -516,7 +516,7 @@ unsigned visfx_tex_emit_dw(struct gl_context *ctx)
 	struct gl_texture_object *t = visfx_tex_current(ctx);
 	unsigned k0, first;
 
-	return t ? 17 + 12 * 2 + 2 * visfx_tex_levels(ctx, t, &first, &k0) +
+	return t ? 17 + 14 * 2 + 2 * visfx_tex_levels(ctx, t, &first, &k0) +
 		   2 * 4 * util_bitcount(visfx_context(ctx)->texgen_hw) : 2;
 }
 
@@ -652,6 +652,8 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	visfx_state1(vctx, VISFX_TEX_LEVELS, vctx->tex_levels);
 	for (i = 0; i < n; i++)
 		visfx_state1(vctx, VISFX_TEX_LEVEL(k0 - i), vt->lv[first + i].bo->bmap);
+	visfx_reg(vctx, VISFX_TEX_COMMIT0, 0);
+	visfx_reg(vctx, VISFX_TEX_COMMIT1, 1);
 }
 
 /*
