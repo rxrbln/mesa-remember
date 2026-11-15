@@ -105,6 +105,19 @@ static const struct visfx_tex_fmt *visfx_tex_fmt(unsigned code)
 	}
 }
 
+/* 0xce5810 bits 14..12 of legoUpdateTextureState: 5 RGBA, 4 RGB, 3 LA, 2 L, 1 A, 0 I */
+static unsigned visfx_tex_class(unsigned code)
+{
+	switch (code) {
+	case VISFX_TEX_CODE_RGBA: return 5;
+	case VISFX_TEX_CODE_RGB: return 4;
+	case 4: return 3;
+	case 6: return 2;
+	case 8: return 1;
+	default: return 0;
+	}
+}
+
 /* the border switch of legoUpdateTextureState: 8 bit channels x 255, truncated */
 static uint32_t visfx_border_word(unsigned code, const GLfloat *c)
 {
@@ -620,9 +633,8 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 	wr = visfx_wrap_code(samp->Attrib.WrapR);
 	param |= wr >= 0 ? VISFX_TEXP_WRAP_R(wr) : vctx->tex_param & VISFX_TEXP_WRAP_R(7);
 	vctx->tex_param = (vctx->tex_param & ~VISFX_TEXP_FIELDS) | param;
-	/* code 2 also sets bits 14..12 to 4, code 1 keeps them */
-	if (code == VISFX_TEX_CODE_RGB)
-		vctx->tex_param = (vctx->tex_param & ~VISFX_TEXP_FMT_LO_MASK) | VISFX_TEXP_FMT_LO(4);
+	/* bits 14..12: texel expansion class per format code (gl-min-draw.md section 9) */
+	vctx->tex_param = (vctx->tex_param & ~VISFX_TEXP_FMT_LO_MASK) | VISFX_TEXP_FMT_LO(visfx_tex_class(code));
 	visfx_state1(vctx, VISFX_TEX_PARAM, vctx->tex_param);
 
 	env = visfx_env(u->EnvMode, code);
