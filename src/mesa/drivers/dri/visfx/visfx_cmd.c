@@ -18,6 +18,8 @@
 
 #define VISFX_CMD_INITIAL	1024
 #define VISFX_CMD_DEFAULT_MAX	(64 * 1024)
+/* about a FIFO drain (2048 entries) of card time is built faster than the card takes it */
+#define VISFX_VERT_BATCH_DW	2048
 /* room kept beyond max_dw: the 2D restore of visfx_3d_end, 0x9211d8, 0x9211e8, 0x92113c */
 #define VISFX_CMD_TAIL_DW	(VISFX_3D_END_DW + 6)
 
@@ -58,6 +60,10 @@ bool visfx_cmd_init(struct visfx_context *vctx)
 	memset(vctx->rt_owner, 0xff, sizeof(vctx->rt_owner));
 	vctx->max_dw = (vctx->screen->max_submit_dw ? (unsigned)MIN2(vctx->screen->max_submit_dw, 1u << 24)
 						    : VISFX_CMD_DEFAULT_MAX) - VISFX_CMD_TAIL_DW;
+	vctx->vert_dw = MIN2(vctx->max_dw, getenv("VISFX_BATCH_DW") ? (unsigned)atoi(getenv("VISFX_BATCH_DW")) :
+							       VISFX_VERT_BATCH_DW);
+	if (vctx->vert_dw < 256)
+		vctx->vert_dw = MIN2(vctx->max_dw, 256);
 	vctx->cmd_count = 0;
 	vctx->sh_index = _mesa_hash_table_u64_create(NULL);
 	return vctx->sh_index &&

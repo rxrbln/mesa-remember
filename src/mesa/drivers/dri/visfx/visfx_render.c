@@ -379,6 +379,9 @@ static void visfx_draw_resume(struct visfx_prim_out *o)
 		visfx_reg(o->vctx, VISFX_REG_9211E8, 0);
 		visfx_reg(o->vctx, VISFX_ZBIND, o->ds->bo->bmap);
 		o->vctx->z_bound = true;
+		/* the batch end turned the tag compare off: fast cleared Z read stale otherwise */
+		visfx_state1(vctx, VISFX_FC_MODE, VISFX_FC_TAGS);
+		vctx->fc_tags_on = true;
 	}
 	if (o->tex) {
 		visfx_reg(o->vctx, VISFX_TEX_COMMIT0, 0);
@@ -386,7 +389,7 @@ static void visfx_draw_resume(struct visfx_prim_out *o)
 	}
 }
 
-#define VISFX_RESUME_DW		(visfx_state_emit_dw() + 2 + 8)
+#define VISFX_RESUME_DW		(visfx_state_emit_dw() + 2 + 10)
 #define VISFX_PRIM_FRAME_DW	(2 * 2 + 4 * 2)	/* begin, end, interlock words */
 
 /* restart of a split primitive: vertices repeated, the split step and the first new vertex */
@@ -424,7 +427,7 @@ static GLuint visfx_verts_fit(const struct visfx_prim_out *o)
 	const unsigned used = o->vctx->cmd_count + 2;
 	const unsigned per = o->rt ? o->f->wpv + 1 : visfx_verts_dw(o->f, false, 1);
 
-	return used >= o->vctx->max_dw ? 0 : (o->vctx->max_dw - used) / per;
+	return used >= o->vctx->vert_dw ? 0 : (o->vctx->vert_dw - used) / per;
 }
 
 /* a new submission inside a draw: resume words and the primitive begun again */

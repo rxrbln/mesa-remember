@@ -166,6 +166,7 @@ struct visfx_context {
 	/* packets of the open batch, one DRM_VISFX_SUBMIT, and its restore stream */
 	uint32_t *cmd;
 	unsigned cmd_count, cmd_size, max_dw;
+	unsigned vert_dw;		/* vertex batch: the card drains one while the next is built */
 	uint32_t *rst;
 	unsigned rst_count, rst_size;
 	/* state packets as the card holds them (visfx_cmd.c) */
