@@ -13,15 +13,24 @@
 #include <xf86drm.h>
 
 #include "main/macros.h"
+#include "util/hash_table.h"
 #include "visfx_context.h"
 
 #define VISFX_CMD_INITIAL	1024
 #define VISFX_CMD_DEFAULT_MAX	(64 * 1024)
 
 struct visfx_shadow_ent {
-	uint32_t hdr;		/* count, flags, register */
+	uint32_t hdr;		/* count, flags, register; 0: forgotten */
 	uint32_t off;		/* data words in vctx->sh_w */
 };
+
+/* entries keep the order of their first send; vctx->sh_index maps a register to entry + 1 */
+static struct visfx_shadow_ent *visfx_shadow_find(struct visfx_context *vctx, uint32_t reg)
+{
+	const uintptr_t i = (uintptr_t)_mesa_hash_table_u64_search(vctx->sh_index, reg);
+
+	return i ? &vctx->sh[i - 1] : NULL;
+}
 
 static bool visfx_grow(uint32_t **buf, unsigned *size, unsigned need, unsigned max)
 {
@@ -48,7 +57,9 @@ bool visfx_cmd_init(struct visfx_context *vctx)
 	vctx->max_dw = vctx->screen->max_submit_dw ? (unsigned)MIN2(vctx->screen->max_submit_dw, 1u << 24)
 						   : VISFX_CMD_DEFAULT_MAX;
 	vctx->cmd_count = 0;
-	return visfx_grow(&vctx->cmd, &vctx->cmd_size, MIN2(VISFX_CMD_INITIAL, vctx->max_dw),
+	vctx->sh_index = _mesa_hash_table_u64_create(NULL);
+	return vctx->sh_index &&
+	       visfx_grow(&vctx->cmd, &vctx->cmd_size, MIN2(VISFX_CMD_INITIAL, vctx->max_dw),
 			  vctx->max_dw);
 }
 
@@ -56,6 +67,9 @@ void visfx_cmd_fini(struct visfx_context *vctx)
 {
 	if (vctx->screen->last_ctx == vctx)
 		vctx->screen->last_ctx = NULL;
+	if (vctx->sh_index)
+		_mesa_hash_table_u64_destroy(vctx->sh_index);
+	vctx->sh_index = NULL;
 	free(vctx->cmd);
 	free(vctx->sh);
 	free(vctx->sh_w);
@@ -73,12 +87,15 @@ static void visfx_restore_snapshot(struct visfx_context *vctx)
 
 	vctx->rst_count = 0;
 	for (i = 0; i < vctx->nsh; i++)
-		need += 1 + VISFX_PKT_COUNT(vctx->sh[i].hdr);
+		need += vctx->sh[i].hdr ? 1 + VISFX_PKT_COUNT(vctx->sh[i].hdr) : 0;
 	if (!need || need > vctx->max_dw ||
 	    !visfx_grow(&vctx->rst, &vctx->rst_size, need, vctx->max_dw))
 		return;
 	for (i = 0; i < vctx->nsh; i++) {
 		const unsigned n = VISFX_PKT_COUNT(vctx->sh[i].hdr);
+
+		if (!vctx->sh[i].hdr)
+			continue;
 
 		vctx->rst[vctx->rst_count++] = vctx->sh[i].hdr;
 		memcpy(vctx->rst + vctx->rst_count, vctx->sh_w + vctx->sh[i].off, n * sizeof(uint32_t));
@@ -104,24 +121,48 @@ bool visfx_cmd_space(struct visfx_context *vctx, unsigned ndw)
 	return !vctx->hw_dead;
 }
 
-static struct visfx_shadow_ent *visfx_shadow_find(struct visfx_context *vctx, uint32_t reg)
-{
-	unsigned i;
-
-	for (i = 0; i < vctx->nsh; i++)
-		if (VISFX_PKT_REG(vctx->sh[i].hdr) == reg)
-			return &vctx->sh[i];
-	return NULL;
-}
-
 void visfx_shadow_forget(struct visfx_context *vctx, uint32_t reg)
 {
 	struct visfx_shadow_ent *e = visfx_shadow_find(vctx, reg);
 
 	if (!e)
 		return;
-	memmove(e, e + 1, (vctx->nsh - (e - vctx->sh) - 1) * sizeof(*e));
-	vctx->nsh--;
+	e->hdr = 0;
+	_mesa_hash_table_u64_remove(vctx->sh_index, reg);
+	vctx->sh_dead++;
+}
+
+/* forgotten entries and their words dropped, the index rebuilt */
+static bool visfx_shadow_compact(struct visfx_context *vctx, unsigned extra_words)
+{
+	uint32_t *pool = NULL;
+	unsigned size = 0, used = 0, i, n = 0;
+
+	for (i = 0; i < vctx->nsh; i++)
+		used += VISFX_PKT_COUNT(vctx->sh[i].hdr);
+	if (!visfx_grow(&pool, &size, used + extra_words + 64, 1u << 24))
+		return false;
+	_mesa_hash_table_u64_clear(vctx->sh_index);
+	for (used = 0, i = 0; i < vctx->nsh; i++) {
+		const unsigned m = VISFX_PKT_COUNT(vctx->sh[i].hdr);
+
+		if (!vctx->sh[i].hdr)
+			continue;
+		memcpy(pool + used, vctx->sh_w + vctx->sh[i].off, m * sizeof(uint32_t));
+		vctx->sh[n].hdr = vctx->sh[i].hdr;
+		vctx->sh[n].off = used;
+		_mesa_hash_table_u64_insert(vctx->sh_index, VISFX_PKT_REG(vctx->sh[n].hdr),
+					    (void *)(uintptr_t)(n + 1));
+		used += m;
+		n++;
+	}
+	free(vctx->sh_w);
+	vctx->sh_w = pool;
+	vctx->sh_w_size = size;
+	vctx->nsh_w = used;
+	vctx->nsh = n;
+	vctx->sh_dead = 0;
+	return true;
 }
 
 /* the state packet differs from the card's (shadowed) registers */
@@ -149,27 +190,10 @@ void visfx_state(struct visfx_context *vctx, uint32_t hdr, const uint32_t *w, bo
 	if (!e || VISFX_PKT_COUNT(e->hdr) != n) {
 		if (e)
 			visfx_shadow_forget(vctx, VISFX_PKT_REG(hdr));
-		/* dropped and replaced words are reclaimed when the pool is rebuilt */
-		if (vctx->nsh_w + n > vctx->sh_w_size) {
-			uint32_t *pool = NULL;
-			unsigned size = 0, used = 0;
-
-			for (i = 0; i < vctx->nsh; i++)
-				used += VISFX_PKT_COUNT(vctx->sh[i].hdr);
-			if (!visfx_grow(&pool, &size, used + n + 64, 1u << 24))
-				return;
-			for (used = 0, i = 0; i < vctx->nsh; i++) {
-				const unsigned m = VISFX_PKT_COUNT(vctx->sh[i].hdr);
-
-				memcpy(pool + used, vctx->sh_w + vctx->sh[i].off, m * sizeof(uint32_t));
-				vctx->sh[i].off = used;
-				used += m;
-			}
-			free(vctx->sh_w);
-			vctx->sh_w = pool;
-			vctx->sh_w_size = size;
-			vctx->nsh_w = used;
-		}
+		/* forgotten entries and replaced words are reclaimed by a compaction */
+		if ((vctx->nsh_w + n > vctx->sh_w_size || vctx->sh_dead > vctx->nsh / 2 + 16) &&
+		    !visfx_shadow_compact(vctx, n))
+			return;
 		if (vctx->nsh == vctx->sh_size) {
 			const unsigned size = MAX2(64, 2 * vctx->sh_size);
 			struct visfx_shadow_ent *p = realloc(vctx->sh, size * sizeof(*p));
@@ -182,6 +206,8 @@ void visfx_state(struct visfx_context *vctx, uint32_t hdr, const uint32_t *w, bo
 		e = &vctx->sh[vctx->nsh++];
 		e->off = vctx->nsh_w;
 		vctx->nsh_w += n;
+		_mesa_hash_table_u64_insert(vctx->sh_index, VISFX_PKT_REG(hdr),
+					    (void *)(uintptr_t)vctx->nsh);
 	}
 	e->hdr = hdr;
 	memcpy(vctx->sh_w + e->off, w, n * sizeof(uint32_t));

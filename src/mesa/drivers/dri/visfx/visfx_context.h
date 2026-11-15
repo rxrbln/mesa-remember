@@ -24,6 +24,7 @@
 
 struct visfx_context;
 struct visfx_shadow_ent;
+struct hash_table_u64;
 
 struct visfx_screen {
 	__DRIscreen *dri;
@@ -147,7 +148,8 @@ struct visfx_context {
 	unsigned rst_count, rst_size;
 	/* state packets as the card holds them (visfx_cmd.c) */
 	struct visfx_shadow_ent *sh;
-	unsigned nsh, sh_size;
+	unsigned nsh, sh_size, sh_dead;
+	struct hash_table_u64 *sh_index;
 	uint32_t *sh_w;
 	unsigned nsh_w, sh_w_size;
 	/* retargeter units: format index whose program starts there, -1 none; ring position */
@@ -284,10 +286,20 @@ static inline bool visfx_has_draw(const struct visfx_context *vctx)
 	return visfx_has(vctx, VISFX_F_DRAW) || visfx_has(vctx, VISFX_F_TNL);
 }
 
+/* visfx_light.c */
+unsigned visfx_light_dw(void);
+bool visfx_light_hw_ok(struct gl_context *ctx);
+uint32_t visfx_light_bits(const struct gl_context *ctx);
+void visfx_light_emit(struct visfx_context *vctx);
+void visfx_normal_matrix_emit(struct visfx_context *vctx);
+void visfx_clip_planes_emit(struct visfx_context *vctx);
+
 /* visfx_tex.c */
 void visfx_init_texture_funcs(struct dd_function_table *functions);
 bool visfx_tex_hw_ok(struct gl_context *ctx);
 bool visfx_texgen_hw_ok(struct gl_context *ctx);
+unsigned visfx_tex_sphere_bits(struct gl_context *ctx);
+uint32_t visfx_tex_rast_bits(struct gl_context *ctx);
 bool visfx_tex_prepare(struct visfx_context *vctx);
 uint32_t visfx_tex_poly_bits(struct gl_context *ctx);
 unsigned visfx_tex_emit_dw(struct gl_context *ctx);

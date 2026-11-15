@@ -36,9 +36,12 @@ struct visfx_rt_format {
 
 #include "visfx_rt_tables.h"
 
-/* packed 4ub colours first (fewer words, 8 bit channels as the frame buffer), no extra normal */
+/*
+ * The fewest words per vertex (packed 4ub colours, 8 bit channels as the frame buffer);
+ * a lit vertex needs a normal and no colour (no colour material on the card)
+ */
 static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *ctx, bool tex,
-						      unsigned pos, bool rt)
+						      unsigned pos, bool normal, bool lit)
 {
 	const unsigned color = tex || ctx->Color.AlphaEnabled || (ctx->Color.BlendEnabled & 1) ? 4 : 3;
 	const struct visfx_rt_format *best = NULL;
@@ -47,14 +50,25 @@ static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *c
 	for (i = 0; i < ARRAY_SIZE(visfx_rt_formats); i++) {
 		const struct visfx_rt_format *f = &visfx_rt_formats[i];
 
-		if (f->color != color || f->tex != (tex ? 4 : 0) ||
-		    f->pos != (tex ? 4 : pos))
+		if ((!lit && f->color != color) || (normal && !f->normal) ||
+		    f->tex != (tex ? 4 : 0) || f->pos != (tex ? 4 : pos))
 			continue;
-		if (!best || f->packed > best->packed ||
-		    (f->packed == best->packed && f->normal < best->normal))
+		if (!best || f->wpv < best->wpv)
 			best = f;
 	}
 	return best;
+}
+
+/* per vertex materials (glMaterial inside Begin / End) */
+static bool visfx_vb_materials(struct gl_context *ctx)
+{
+	const struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	unsigned a;
+
+	for (a = _TNL_FIRST_MAT; a <= _TNL_LAST_MAT; a++)
+		if (VB->AttribPtr[a] && VB->AttribPtr[a]->stride)
+			return true;
+	return false;
 }
 
 /* words of a primitive: begin, end and the vertices as attribute packets or slot packets */
@@ -348,18 +362,22 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
 	const bool tex = ctx->Texture._MaxEnabledTexImageUnit >= 0;
 	const bool rt = visfx_has(vctx, VISFX_F_RETARGET);
+	const bool lit = !win && ctx->Light.Enabled;
 	struct visfx_renderbuffer *target, *ds;
 	const struct visfx_rt_format *f;
+	bool sphere;
 	GLfloat scale[3] = { 0 }, translate[3] = { 0 }, m[16], V[16];
 	uint64_t total;
 	unsigned p, unit;
 
-	f = visfx_fmt_select(ctx, tex, win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4, rt);
+	vctx->texgen_hw = !win && tex ? ctx->Texture.FixedFuncUnit[0].TexGenEnabled : 0;
+	sphere = visfx_tex_sphere_bits(ctx) != 0;
+	f = visfx_fmt_select(ctx, tex, win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4,
+			     lit || sphere, lit);
 	if (!f)
 		return false;
-	vctx->texgen_hw = !win && tex ? ctx->Texture.FixedFuncUnit[0].TexGenEnabled : 0;
 	total = visfx_state_emit_dw() + VISFX_XFORM_DW + visfx_tex_emit_dw(ctx) + 1 + f->nprog +
-		VISFX_RT_DEFAULTS_DW;
+		VISFX_RT_DEFAULTS_DW + (win ? 0 : visfx_light_dw());
 	for (p = 0; p < VB->PrimitiveCount; p++) {
 		const struct _mesa_prim *prim = &VB->Primitive[p];
 
@@ -382,6 +400,8 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 		return false;
 
 	visfx_state_compute(ctx, &vctx->hw, !win && ctx->Fog.Enabled);
+	if (lit)
+		vctx->hw.light_fog |= visfx_light_bits(ctx);
 	visfx_state_emit(vctx);
 	visfx_emit_binding(vctx, target, ds);
 	if (win) {
@@ -393,6 +413,11 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 		visfx_viewport_matrix(ctx, V);
 		visfx_matmul(m, V, ctx->_ModelProjectMatrix.m);
 		visfx_emit_xform(vctx, target, m, ctx->ModelviewMatrixStack.Top->m);
+		if (lit)
+			visfx_light_emit(vctx);
+		if (lit || sphere)
+			visfx_normal_matrix_emit(vctx);
+		visfx_clip_planes_emit(vctx);
 		visfx_tex_emit(vctx, ctx->TextureMatrixStack[0].Top->m);
 	}
 	if (rt)
@@ -409,14 +434,14 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	return true;
 }
 
-/* object space: unlit, no user clip planes, linear texgen only (eye space inputs stay Mesa's) */
+/* object space: lighting, clip planes and texgen on the card where it can do them */
 static GLboolean visfx_tnl_stage_run(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 
 	(void)stage;
-	if (!visfx_has(vctx, VISFX_F_TNL) || vctx->fallback ||
-	    ctx->Light.Enabled || !visfx_texgen_hw_ok(ctx) || ctx->Transform.ClipPlanesEnabled)
+	if (!visfx_has(vctx, VISFX_F_TNL) || vctx->fallback || !visfx_texgen_hw_ok(ctx) ||
+	    (ctx->Light.Enabled && (!visfx_light_hw_ok(ctx) || visfx_vb_materials(ctx))))
 		return GL_TRUE;
 	return !visfx_hw_draw(ctx, false);
 }
@@ -429,7 +454,7 @@ static GLboolean visfx_win_stage_run(struct gl_context *ctx, struct tnl_pipeline
 
 	(void)stage;
 	if (!visfx_has(vctx, VISFX_F_DRAW) || vctx->fallback || ctx->Fog.Enabled ||
-	    !VB->NdcPtr || VB->ClipOrMask)
+	    (ctx->Light.Enabled && ctx->Light.Model.TwoSide) || !VB->NdcPtr || VB->ClipOrMask)
 		return GL_TRUE;
 	return !visfx_hw_draw(ctx, true);
 }

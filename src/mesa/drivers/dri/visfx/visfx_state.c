@@ -223,7 +223,7 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 	hw->rast = (ctx->Light.ShadeModel == GL_FLAT ? VISFX_RAST_FLAT : 0) |
 		   (ctx->Polygon.OffsetPoint ? VISFX_RAST_OFS_POINT : 0) |
 		   (ctx->Polygon.OffsetLine ? VISFX_RAST_OFS_LINE : 0) |
-		   (ctx->Polygon.OffsetFill ? VISFX_RAST_OFS_FILL : 0);
+		   (ctx->Polygon.OffsetFill ? VISFX_RAST_OFS_FILL : 0) | visfx_tex_rast_bits(ctx);
 	hw->rast_ctrl = (ctx->Polygon.OffsetPoint || ctx->Polygon.OffsetLine || ctx->Polygon.OffsetFill ?
 			 VISFX_RCTL_POFS : 0) |
 			(ctx->Line.SmoothFlag ? VISFX_RCTL_LINE_SMOOTH : 0) |
@@ -314,7 +314,7 @@ void visfx_update_fallbacks(struct gl_context *ctx)
 		fb_bits |= VISFX_FB_RENDERMODE;
 	if (ctx->Texture._MaxEnabledTexImageUnit >= 0 && !visfx_tex_hw_ok(ctx))
 		fb_bits |= VISFX_FB_TEXTURE;
-	if (ctx->Light.Enabled && ctx->Light.Model.TwoSide)
+	if (ctx->Light.Enabled && ctx->Light.Model.TwoSide && !visfx_light_hw_ok(ctx))
 		fb_bits |= VISFX_FB_TWOSIDE;
 	if (ctx->Fog.Enabled && !visfx_has(vctx, VISFX_F_FOG))
 		fb_bits |= VISFX_FB_FOG;
