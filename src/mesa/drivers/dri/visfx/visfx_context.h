@@ -202,6 +202,8 @@ struct visfx_context {
 	/* GL_NORMALIZE / GL_RESCALE_NORMAL: eye space normals from the host, identity 0xc80380 */
 	bool eye_normals, eye_normalize;
 	GLfloat eye_nrm[9], eye_scale;
+	/* immediate mode: the card keeps the last attribute values, packets only on change */
+	uint32_t att_hdr[3], att_w[3][4];
 	bool z_bound;			/* 0x92113c holds a private Z: fbm 2 back at the batch end */
 	bool depth_bits_valid;		/* hw.depth bits 9/8 computed once */
 	uint32_t tex_param, tex_env;	/* shadows of 0xce5810 / 0xd20420 */

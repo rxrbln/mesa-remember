@@ -204,21 +204,51 @@ static void visfx_emit_vertex(struct visfx_context *vctx, const struct vertex_bu
 	for (a = 0; a < 4; a++) {
 		if (a == 1 && f->packed) {
 			GLubyte c[4];
+			uint32_t w;
 
 			for (k = 0; k < 4; k++)
 				UNCLAMPED_FLOAT_TO_UBYTE(c[k], v[1][k]);
-			if (!rt)
-				visfx_out(vctx, VISFX_PKT(1, f->color == 4 ? VISFX_GA_PACKED_RGBA
-									   : VISFX_GA_PACKED_RGB));
-			visfx_out(vctx, (uint32_t)c[0] << 24 | (uint32_t)c[1] << 16 |
-					(uint32_t)c[2] << 8 | (f->color == 4 ? c[3] : 0));
+			w = (uint32_t)c[0] << 24 | (uint32_t)c[1] << 16 | (uint32_t)c[2] << 8 |
+			    (f->color == 4 ? c[3] : 0);
+			if (rt) {
+				visfx_out(vctx, w);
+			} else {
+				const uint32_t hdr = VISFX_PKT(1, f->color == 4 ? VISFX_GA_PACKED_RGBA
+									     : VISFX_GA_PACKED_RGB);
+
+				if (vctx->att_hdr[1] != hdr || vctx->att_w[1][0] != w) {
+					visfx_out(vctx, hdr);
+					visfx_out(vctx, w);
+					vctx->att_hdr[1] = hdr;
+					vctx->att_w[1][0] = w;
+				}
+			}
 		}
 		if (!n[a])
 			continue;
-		if (!rt)
-			visfx_out(vctx, VISFX_PKT(n[a], regs[a]));
-		for (k = 0; k < n[a]; k++)
-			visfx_out(vctx, visfx_fui(v[a][k]));
+		if (rt) {
+			for (k = 0; k < n[a]; k++)
+				visfx_out(vctx, visfx_fui(v[a][k]));
+			continue;
+		}
+		{
+			const uint32_t hdr = VISFX_PKT(n[a], regs[a]);
+			uint32_t w[4];
+
+			for (k = 0; k < n[a]; k++)
+				w[k] = visfx_fui(v[a][k]);
+			/* positions always: their write starts the vertex */
+			if (a < 3 && vctx->att_hdr[a] == hdr &&
+			    !memcmp(vctx->att_w[a], w, n[a] * sizeof(w[0])))
+				continue;
+			visfx_out(vctx, hdr);
+			for (k = 0; k < n[a]; k++)
+				visfx_out(vctx, w[k]);
+			if (a < 3) {
+				vctx->att_hdr[a] = hdr;
+				memcpy(vctx->att_w[a], w, n[a] * sizeof(w[0]));
+			}
+		}
 	}
 }
 
@@ -667,6 +697,8 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 		vctx->draw_why = "texture upload";
 		return false;
 	}
+	/* the attribute cache starts empty for every draw */
+	memset(vctx->att_hdr, 0, sizeof(vctx->att_hdr));
 	if (!visfx_cmd_space(vctx, MIN2(total, (uint64_t)vctx->max_dw))) {
 		vctx->draw_why = "command space";
 		return false;
