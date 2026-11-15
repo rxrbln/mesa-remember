@@ -41,8 +41,8 @@
 #define VISFX_CMD			0xa00808
 /* bits 15..12: extra destination buffers at the 0x921194.. page distances (stereo.md) */
 /*
- * ctx+0x170 of legoInitMiscHardware: bit 31 3D fragment path, bits 21..16 ctx+0x12c = 7 on
- * the ctx+0x3ac path that also sets 0xcc1000 = 0x38 (scaled 8 bit colour output, card test)
+ * ctx+0x170 of legoInitMiscHardware: bit 31 3D fragment path, bits 21..16 ctx+0x12c = 7 for
+ * RGBA visuals (ctx+0x3ac != 0), together with 0xcc1000 = 0x38; colour index: 0x80000000, 0xe74
  */
 #define  VISFX_CMD_3D			0x80070000
 #define  VISFX_CMD_EXTRA_BUFFERS(n)	((uint32_t)(n) << 12)
@@ -185,7 +185,7 @@
 /* one-time init words of legoInitMiscHardware / legoInitGaState (gl-min-draw.md, roles open) */
 #define VISFX_INIT_AA0408		0xaa0408
 #define VISFX_INIT_CC1000		0xcc1000
-#define  VISFX_INIT_CC1000_VAL		0x00000038	/* 0xe74 (other path) writes raw 0..1 colours */
+#define  VISFX_INIT_CC1000_VAL		0x00000038	/* RGBA; 0xe74 (colour index) writes raw values */
 #define VISFX_INIT_D0013C		0xd0013c
 #define VISFX_INIT_D01208		0xd01208
 #define VISFX_INIT_ZMAX			0xd0120c	/* zmax << 8 */
