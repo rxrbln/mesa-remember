@@ -1,0 +1,205 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * HP VISUALIZE-FX5/FX10 classic DRI driver
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+#ifndef VISFX_CONTEXT_H
+#define VISFX_CONTEXT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "dri_util.h"
+#include "main/mtypes.h"
+#include "swrast/s_context.h"
+#include "util/driconf.h"
+
+#include "drm-uapi/visfx_drm.h"
+#include "visfx_bo.h"
+#include "visfx_hw.h"
+
+/* XFER host words and card image pixels: 0x00RRGGBB in host order */
+#define VISFX_FORMAT_XRGB	MESA_FORMAT_B8G8R8X8_UNORM
+
+struct visfx_screen {
+	__DRIscreen *dri;
+	int fd;
+	uint64_t sti_id, width, height, card_mem, max_submit_dw;
+	uint64_t screen_bmap, screen_fmt;
+	char renderer[64];
+	driOptionCache optionCache;
+};
+
+/* window colour: DRI2 buffers, FBO colour: own CARD surfaces; depth / stencil in host
+ * storage, a CARD depth surface only held (Z transfers and Z binding open) */
+struct visfx_renderbuffer {
+	struct swrast_renderbuffer base;
+	bool winsys;		/* window colour buffer: storage from DRI2 */
+	bool ds;		/* depth / stencil */
+	struct visfx_bo *bo;	/* DRI2 buffer or own CARD surface */
+	struct visfx_bo *stage;	/* SYSTEM copy of a CARD colour buffer */
+	unsigned pitch;		/* bytes per host row of bo (SYSTEM) or stage */
+	bool host_valid;	/* the stage holds the card contents */
+	bool host_dirty;	/* the stage is newer than the card */
+	bool noxfer;		/* transfers refused: host copy only */
+	GLbitfield map_mode;
+};
+
+#define VISFX_RB_CLASS		0x7f5a0001
+
+static inline struct visfx_renderbuffer *visfx_renderbuffer(struct gl_renderbuffer *rb)
+{
+	return rb && rb->ClassID == VISFX_RB_CLASS ? (struct visfx_renderbuffer *)rb : NULL;
+}
+
+/* a colour buffer the card draws into */
+static inline bool visfx_rb_card(const struct visfx_renderbuffer *vrb)
+{
+	return vrb && !vrb->ds && vrb->bo && vrb->bo->domain == VISFX_GEM_CARD && vrb->bo->bmap;
+}
+
+/* hardware paths, all off with VISFX_NOHW=1 or driconf no_rast */
+#define VISFX_PATH_CLEAR	(1u << 0)	/* colour clears by the 2D solid fill */
+/* experimental: window space primitives (VISFX_HWDRAW=1), unlit transform on the card (VISFX_HWTNL=1) */
+#define VISFX_PATH_DRAW		(1u << 1)
+#define VISFX_PATH_TNL		(1u << 2)
+/* fixed formats through a retargeter slot instead of attribute packets (VISFX_RETARGET=1) */
+#define VISFX_PATH_RETARGET	(1u << 3)
+
+/* per state reasons the software path draws (VISFX_DEBUG=1 prints them) */
+#define VISFX_FB_NOHW		(1u << 0)
+#define VISFX_FB_TARGET		(1u << 1)
+#define VISFX_FB_RENDERMODE	(1u << 2)
+#define VISFX_FB_TEXTURE	(1u << 3)
+#define VISFX_FB_TWOSIDE	(1u << 4)
+#define VISFX_FB_FOG		(1u << 5)
+#define VISFX_FB_STENCIL	(1u << 6)
+#define VISFX_FB_DEPTH		(1u << 7)
+#define VISFX_FB_SCISSOR	(1u << 8)
+#define VISFX_FB_BLEND		(1u << 9)
+#define VISFX_FB_CULL		(1u << 10)
+#define VISFX_FB_UNFILLED	(1u << 11)
+#define VISFX_FB_STIPPLE	(1u << 12)
+#define VISFX_FB_SPECULAR	(1u << 13)
+#define VISFX_FB_POFS_POINT	(1u << 14)
+#define VISFX_FB_NBITS		15
+
+/* the register words of the fragment and raster state (visfx_state.c) */
+struct visfx_hw_state {
+	uint32_t blend, depth, stencil, alpha, cmask;
+	uint32_t polymode, rast, rast_ctrl, lstipple;
+	uint32_t line_width, point_size, pofs_factor, pofs_units;
+	uint32_t cull_face;
+};
+
+struct visfx_context {
+	struct gl_context ctx;		/* first: the Mesa context */
+	struct visfx_screen *screen;
+	__DRIcontext *dri;
+	driOptionCache optionCache;
+
+	/* packets of the open batch, one DRM_VISFX_SUBMIT */
+	uint32_t *cmd;
+	unsigned cmd_count, cmd_size, max_dw;
+
+	unsigned hw_paths;		/* VISFX_PATH_* usable */
+	unsigned fallback;		/* VISFX_FB_* of the current state */
+	unsigned fallback_seen;		/* reasons printed so far */
+	bool hw_dead;			/* the kernel refused the stream: software from now on */
+	bool debug;			/* VISFX_DEBUG */
+	bool dump;			/* VISFX_DUMP: packets to stderr */
+	bool sync;			/* VISFX_SYNC: idle wait after every batch */
+	bool warned_xfer;
+	bool front_dirty;		/* front buffer drawn since the last flushFrontBuffer */
+
+	struct visfx_hw_state hw;	/* words of the next hardware draw */
+	bool depth_bits_valid;		/* hw.depth bits 9/8 computed once */
+	bool hw_tex;			/* VISFX_HWTEX: textures on the card */
+	uint32_t tex_param, tex_env;	/* shadows of 0xce5810 / 0xd20420 */
+	int rt_loaded;			/* format in retargeter slot 0 in this batch, -1 none */
+
+	GLboolean (*soft_storage)(struct gl_context *ctx, struct gl_renderbuffer *rb,
+				  GLenum internalFormat, GLuint width, GLuint height);
+};
+
+static inline struct visfx_context *visfx_context(struct gl_context *ctx)
+{
+	return (struct visfx_context *)ctx;
+}
+
+static inline uint32_t visfx_fui(float f)
+{
+	union { float f; uint32_t u; } v = { .f = f };
+
+	return v.u;
+}
+
+/* visfx_screen.c */
+const __DRIextension **__driDriverGetExtensions_visfx(void);
+
+/* visfx_context.c */
+GLboolean visfx_create_context(gl_api api, const struct gl_config *visual, __DRIcontext *dri,
+			       const struct __DriverContextConfig *cfg, unsigned *error,
+			       void *share);
+void visfx_destroy_context(__DRIcontext *dri);
+GLboolean visfx_make_current(__DRIcontext *dri, __DRIdrawable *draw, __DRIdrawable *read);
+GLboolean visfx_unbind_context(__DRIcontext *dri);
+void visfx_prepare_render(struct visfx_context *vctx);
+void visfx_flush_drawable(struct visfx_context *vctx, __DRIdrawable *drawable);
+void visfx_hw_failed(struct visfx_context *vctx, const char *what, int err);
+
+/* visfx_cmd.c */
+bool visfx_cmd_init(struct visfx_context *vctx);
+void visfx_cmd_fini(struct visfx_context *vctx);
+bool visfx_cmd_space(struct visfx_context *vctx, unsigned ndw);
+void visfx_cmd_flush(struct visfx_context *vctx, uint32_t flags);
+
+static inline void visfx_out(struct visfx_context *vctx, uint32_t w)
+{
+	vctx->cmd[vctx->cmd_count++] = w;
+}
+
+/* one register: room reserved by visfx_cmd_space */
+static inline void visfx_reg(struct visfx_context *vctx, uint32_t reg, uint32_t v)
+{
+	visfx_out(vctx, VISFX_PKT(1, reg));
+	visfx_out(vctx, v);
+}
+
+/* visfx_buffers.c */
+struct visfx_renderbuffer *visfx_create_winsys_renderbuffer(mesa_format format);
+struct visfx_renderbuffer *visfx_create_ds_renderbuffer(GLenum internal_format);
+struct gl_renderbuffer *visfx_new_renderbuffer(struct gl_context *ctx, GLuint name);
+bool visfx_rb_set_dri2(struct visfx_context *vctx, struct visfx_renderbuffer *vrb,
+		       const __DRIbuffer *buf);
+bool visfx_rb_flipped(const struct visfx_renderbuffer *vrb);
+void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
+void visfx_rb_card_drawn(struct visfx_renderbuffer *vrb);
+void visfx_sync_framebuffer(struct visfx_context *vctx, struct gl_framebuffer *fb);
+void visfx_init_buffer_funcs(struct dd_function_table *functions);
+void visfx_span_render_start(struct gl_context *ctx);
+void visfx_span_render_finish(struct gl_context *ctx);
+
+/* visfx_clear.c */
+void visfx_clear(struct gl_context *ctx, GLbitfield mask);
+
+/* visfx_state.c */
+void visfx_init_state_funcs(struct dd_function_table *functions);
+void visfx_update_fallbacks(struct gl_context *ctx);
+void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw);
+unsigned visfx_state_emit_dw(void);
+void visfx_state_emit(struct visfx_context *vctx);
+
+/* visfx_render.c */
+void visfx_init_render(struct gl_context *ctx);
+bool visfx_draw_path_verified(void);
+
+/* visfx_tex.c */
+void visfx_init_texture_funcs(struct dd_function_table *functions);
+bool visfx_tex_hw_ok(struct gl_context *ctx);
+bool visfx_tex_prepare(struct visfx_context *vctx);
+uint32_t visfx_tex_poly_bits(struct gl_context *ctx);
+unsigned visfx_tex_emit_dw(struct gl_context *ctx);
+void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm);
+
+#endif

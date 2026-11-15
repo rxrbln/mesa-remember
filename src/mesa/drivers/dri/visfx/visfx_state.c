@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: MIT
+/*
+ * HP VISUALIZE-FX5/FX10 fragment and raster state
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * legoUpdateFragOpState / legoUpdateRastState words (gl-3d-state.md); tests without an
+ * enable bit go as always passing, stipple off as the solid pattern.
+ */
+#include <stdio.h>
+
+#include "main/framebuffer.h"
+#include "main/macros.h"
+#include "main/state.h"
+#include "main/stencil.h"
+#include "swrast/swrast.h"
+#include "swrast_setup/swrast_setup.h"
+#include "tnl/tnl.h"
+
+#include "visfx_context.h"
+
+static const char *const visfx_fb_names[VISFX_FB_NBITS] = {
+	"hardware draw paths off (experimental, VISFX_HWDRAW=1 / VISFX_HWTNL=1)",
+	"draw buffer not a card surface",
+	"selection / feedback",
+	"texturing (off without VISFX_HWTEX=1, or not 2D RGBA / REPEAT / CLAMP_TO_EDGE)",
+	"two-sided lighting (per primitive facing)",
+	"fog (linear parameter placement open)",
+	"stencil test (depth / stencil buffer not on the card)",
+	"depth test (3D Z buffer binding open)",
+	"scissor (clip rectangle 0xe00900 inferred)",
+	"blend equation, separate or constant factors",
+	"face culling (cull enable register open)",
+	"polygon mode (edge flag attribute open)",
+	"polygon stipple / smooth",
+	"separate specular colour",
+	"polygon offset of points",
+};
+
+/* GL_NEVER .. GL_ALWAYS */
+static uint32_t visfx_func(GLenum f)
+{
+	return f & 7;
+}
+
+static uint32_t visfx_stencil_op(GLenum op)
+{
+	switch (op) {
+	case GL_ZERO:
+		return 0;
+	case GL_REPLACE:
+		return 2;
+	case GL_INCR:
+		return 3;
+	case GL_DECR:
+		return 4;
+	case GL_INVERT:
+		return 5;
+	default:
+		/* GL_KEEP; the wrap ops are not exposed */
+		return 1;
+	}
+}
+
+/* -1: no code; visuals without destination alpha read it as 1 */
+static int visfx_blend_factor(GLenum f, bool dst_alpha)
+{
+	switch (f) {
+	case GL_ZERO:
+		return 0;
+	case GL_ONE:
+		return 1;
+	case GL_SRC_COLOR:
+		return 2;
+	case GL_ONE_MINUS_SRC_COLOR:
+		return 3;
+	case GL_SRC_ALPHA:
+		return 4;
+	case GL_ONE_MINUS_SRC_ALPHA:
+		return 5;
+	case GL_DST_ALPHA:
+		return dst_alpha ? 6 : 1;
+	case GL_ONE_MINUS_DST_ALPHA:
+		return dst_alpha ? 7 : 0;
+	case GL_DST_COLOR:
+		return 8;
+	case GL_ONE_MINUS_DST_COLOR:
+		return 9;
+	case GL_SRC_ALPHA_SATURATE:
+		return dst_alpha ? 10 : 0;
+	default:
+		return -1;
+	}
+}
+
+static bool visfx_dst_alpha(const struct gl_context *ctx)
+{
+	return ctx->DrawBuffer && ctx->DrawBuffer->Visual.alphaBits > 0;
+}
+
+/* only GL_FUNC_ADD and one factor pair for RGB and alpha are encoded */
+static bool visfx_blend_ok(const struct gl_context *ctx)
+{
+	const bool da = visfx_dst_alpha(ctx);
+
+	if (!(ctx->Color.BlendEnabled & 1) || ctx->Color.ColorLogicOpEnabled)
+		return true;
+	return ctx->Color.Blend[0].EquationRGB == GL_FUNC_ADD &&
+	       ctx->Color.Blend[0].EquationA == GL_FUNC_ADD &&
+	       ctx->Color.Blend[0].SrcRGB == ctx->Color.Blend[0].SrcA &&
+	       ctx->Color.Blend[0].DstRGB == ctx->Color.Blend[0].DstA &&
+	       visfx_blend_factor(ctx->Color.Blend[0].SrcRGB, da) >= 0 &&
+	       visfx_blend_factor(ctx->Color.Blend[0].DstRGB, da) >= 0;
+}
+
+static uint32_t visfx_poly_mode(GLenum m)
+{
+	return m == GL_POINT ? 2 : m == GL_LINE ? 1 : 0;
+}
+
+void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw)
+{
+	struct visfx_context *vctx = visfx_context(ctx);
+	const bool stencil = _mesa_stencil_is_enabled(ctx);
+	const bool da = visfx_dst_alpha(ctx);
+	const uint32_t f = visfx_func(ctx->Depth.Func);
+	uint32_t v;
+
+	v = ctx->Depth.Test ? VISFX_BLEND_DEPTH_TEST : 0;
+	if (ctx->Color.ColorLogicOpEnabled)
+		v |= VISFX_BLEND_ENABLE | VISFX_BLEND_MODE_LOGIC | (ctx->Color.LogicOp & 0xf);
+	else if (ctx->Color.BlendEnabled & 1)
+		v |= VISFX_BLEND_ENABLE | VISFX_BLEND_MODE_BLEND |
+		     VISFX_BLEND_SRC(visfx_blend_factor(ctx->Color.Blend[0].SrcRGB, da)) |
+		     VISFX_BLEND_DST(visfx_blend_factor(ctx->Color.Blend[0].DstRGB, da));
+	hw->blend = v;
+
+	v = VISFX_DEPTH_FUNC(f) | (ctx->Depth.Mask ? VISFX_DEPTH_WRITE : 0) |
+	    VISFX_DEPTH_STENCIL_WMASK(ctx->Stencil.WriteMask[0]);
+	/* bits 9/8 from the depth function, kept while stencil (or HP cap 0x8378) is on */
+	if (!stencil || !vctx->depth_bits_valid) {
+		if (ctx->Depth.Mask ? f != 2 : (f == 0 || f == 7))
+			v |= VISFX_DEPTH_BIT9;
+		if (f != 5)
+			v |= VISFX_DEPTH_BIT8;
+		vctx->depth_bits_valid = true;
+	} else {
+		v |= hw->depth & (VISFX_DEPTH_BIT9 | VISFX_DEPTH_BIT8);
+	}
+	hw->depth = v;
+
+	if (stencil)
+		hw->stencil = VISFX_STENCIL_FAIL(visfx_stencil_op(ctx->Stencil.FailFunc[0])) |
+			      VISFX_STENCIL_ZFAIL(visfx_stencil_op(ctx->Stencil.ZFailFunc[0])) |
+			      VISFX_STENCIL_ZPASS(visfx_stencil_op(ctx->Stencil.ZPassFunc[0])) |
+			      VISFX_STENCIL_FUNC(visfx_func(ctx->Stencil.Function[0])) |
+			      VISFX_STENCIL_REF(_mesa_get_stencil_ref(ctx, 0)) |
+			      VISFX_STENCIL_MASK(ctx->Stencil.ValueMask[0]);
+	else
+		hw->stencil = VISFX_STENCIL_FAIL(1) | VISFX_STENCIL_ZFAIL(1) | VISFX_STENCIL_ZPASS(1) |
+			      VISFX_STENCIL_FUNC(visfx_func(GL_ALWAYS)) | VISFX_STENCIL_MASK(0xf);
+
+	if (ctx->Color.AlphaEnabled)
+		hw->alpha = VISFX_ALPHA_FUNC(ctx->Color.AlphaFunc & 0xf) |
+			    ((uint32_t)(CLAMP(ctx->Color.AlphaRef, 0.0f, 1.0f) * VISFX_ALPHA_REF_SCALE) &
+			     0xffff);
+	else
+		hw->alpha = VISFX_ALPHA_FUNC(GL_ALWAYS & 0xf);
+
+	{
+		const unsigned cm = GET_COLORMASK(ctx->Color.ColorMask, 0);
+
+		/* without alpha planes the alpha byte follows the colour bytes (inferred) */
+		hw->cmask = (cm & 1 ? 0x00ff0000 : 0) | (cm & 2 ? 0x0000ff00 : 0) | (cm & 4 ? 0x000000ff : 0);
+		if (da ? (cm & 8) : hw->cmask != 0)
+			hw->cmask |= 0xff000000;
+	}
+
+	/* stub: further fields of the shadow words 0xcb0008 / 0xcb0018 / 0xe0040c are open */
+	hw->polymode = VISFX_POLY_FRONT(visfx_poly_mode(ctx->Polygon.FrontMode)) |
+		       VISFX_POLY_BACK(visfx_poly_mode(ctx->Polygon.BackMode)) |
+		       (ctx->Polygon.FrontFace == GL_CW ? VISFX_POLY_CW : 0) | visfx_tex_poly_bits(ctx);
+	hw->rast = (ctx->Light.ShadeModel == GL_FLAT ? VISFX_RAST_FLAT : 0) |
+		   (ctx->Polygon.OffsetLine ? VISFX_RAST_OFS_LINE : 0) |
+		   (ctx->Polygon.OffsetFill ? VISFX_RAST_OFS_FILL : 0);
+	hw->rast_ctrl = (ctx->Polygon.OffsetLine || ctx->Polygon.OffsetFill ? VISFX_RCTL_POFS : 0) |
+			(ctx->Line.SmoothFlag ? VISFX_RCTL_LINE_SMOOTH : 0) |
+			(ctx->Point.SmoothFlag ? VISFX_RCTL_POINT_SMOOTH : 0);
+	hw->lstipple = ctx->Line.StippleFlag ?
+		       ((uint32_t)(ctx->Line.StippleFactor - 1) << 16) | ctx->Line.StipplePattern :
+		       0xffff;
+	hw->line_width = visfx_fui(CLAMP(ctx->Line.Width, VISFX_SIZE_MIN, VISFX_SIZE_MAX));
+	hw->point_size = visfx_fui(CLAMP(ctx->Point.Size, VISFX_SIZE_MIN, VISFX_SIZE_MAX));
+	hw->pofs_factor = visfx_fui(ctx->Polygon.OffsetFactor);
+	hw->pofs_units = visfx_fui(ctx->Polygon.OffsetUnits);
+	hw->cull_face = ctx->Polygon.CullFaceMode;
+}
+
+unsigned visfx_state_emit_dw(void)
+{
+	return 12 * 2 + 3 + 4;
+}
+
+/* the colour mask 0xe0084c goes with the transform setup (visfx_render.c) */
+void visfx_state_emit(struct visfx_context *vctx)
+{
+	const struct visfx_hw_state *hw = &vctx->hw;
+
+	visfx_reg(vctx, VISFX_GL_BLEND, hw->blend);
+	visfx_reg(vctx, VISFX_GL_DEPTH, hw->depth);
+	visfx_reg(vctx, VISFX_GL_STENCIL, hw->stencil);
+	visfx_reg(vctx, VISFX_GL_ALPHA, hw->alpha);
+	visfx_reg(vctx, VISFX_GA_POLYMODE, hw->polymode);
+	visfx_reg(vctx, VISFX_GA_RAST, hw->rast);
+	visfx_reg(vctx, VISFX_RAST_CTRL, hw->rast_ctrl);
+	visfx_reg(vctx, VISFX_GA_POFS_FACTOR, hw->pofs_factor);
+	visfx_reg(vctx, VISFX_GA_POFS_UNITS, hw->pofs_units);
+	visfx_out(vctx, VISFX_PKT(2, VISFX_GA_POINT_SIZE));
+	visfx_out(vctx, hw->point_size);
+	visfx_out(vctx, hw->point_size);
+	visfx_reg(vctx, VISFX_GA_LINE_WIDTH, hw->line_width);
+	visfx_reg(vctx, VISFX_GL_LSTIPPLE, hw->lstipple);
+	visfx_out(vctx, VISFX_PKT_REPEAT(3, VISFX_RAST_CULL_PRE));
+	visfx_out(vctx, 0);
+	visfx_out(vctx, 0);
+	visfx_out(vctx, 0);
+	visfx_reg(vctx, VISFX_RAST_CULL, hw->cull_face);
+}
+
+static bool visfx_target_card(struct gl_context *ctx)
+{
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+
+	return fb && fb->_NumColorDrawBuffers == 1 &&
+	       visfx_rb_card(visfx_renderbuffer(fb->_ColorDrawBuffers[0]));
+}
+
+void visfx_update_fallbacks(struct gl_context *ctx)
+{
+	struct visfx_context *vctx = visfx_context(ctx);
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	unsigned fb_bits = 0, i;
+
+	if (!(vctx->hw_paths & (VISFX_PATH_DRAW | VISFX_PATH_TNL)))
+		fb_bits |= VISFX_FB_NOHW;
+	if (!visfx_target_card(ctx))
+		fb_bits |= VISFX_FB_TARGET;
+	if (ctx->RenderMode != GL_RENDER)
+		fb_bits |= VISFX_FB_RENDERMODE;
+	if (ctx->Texture._MaxEnabledTexImageUnit >= 0 && !visfx_tex_hw_ok(ctx))
+		fb_bits |= VISFX_FB_TEXTURE;
+	if (ctx->Light.Enabled && ctx->Light.Model.TwoSide)
+		fb_bits |= VISFX_FB_TWOSIDE;
+	if (ctx->Fog.Enabled)
+		fb_bits |= VISFX_FB_FOG;
+	if (_mesa_stencil_is_enabled(ctx))
+		fb_bits |= VISFX_FB_STENCIL;
+	if (ctx->Depth.Test && fb && fb->Visual.depthBits)
+		fb_bits |= VISFX_FB_DEPTH;
+	if (ctx->Scissor.EnableFlags)
+		fb_bits |= VISFX_FB_SCISSOR;
+	if (!visfx_blend_ok(ctx))
+		fb_bits |= VISFX_FB_BLEND;
+	if (ctx->Polygon.CullFlag)
+		fb_bits |= VISFX_FB_CULL;
+	if (ctx->Polygon.FrontMode != GL_FILL || ctx->Polygon.BackMode != GL_FILL)
+		fb_bits |= VISFX_FB_UNFILLED;
+	if (ctx->Polygon.StippleFlag || ctx->Polygon.SmoothFlag)
+		fb_bits |= VISFX_FB_STIPPLE;
+	if (_mesa_need_secondary_color(ctx))
+		fb_bits |= VISFX_FB_SPECULAR;
+	if (ctx->Polygon.OffsetPoint)
+		fb_bits |= VISFX_FB_POFS_POINT;
+
+	vctx->fallback = fb_bits;
+	if (!vctx->debug || !(fb_bits & ~vctx->fallback_seen))
+		return;
+	for (i = 0; i < VISFX_FB_NBITS; i++)
+		if (fb_bits & ~vctx->fallback_seen & (1u << i))
+			fprintf(stderr, "visfx: software path: %s\n", visfx_fb_names[i]);
+	vctx->fallback_seen |= fb_bits;
+}
+
+static void visfx_invalidate_state(struct gl_context *ctx)
+{
+	const GLbitfield new_state = ctx->NewState;
+
+	if (new_state & (_NEW_BUFFERS | _NEW_SCISSOR | _NEW_VIEWPORT))
+		_mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
+	_swrast_InvalidateState(ctx, new_state);
+	_swsetup_InvalidateState(ctx, new_state);
+	_tnl_InvalidateState(ctx, new_state);
+	visfx_update_fallbacks(ctx);
+}
+
+void visfx_init_state_funcs(struct dd_function_table *functions)
+{
+	functions->UpdateState = visfx_invalidate_state;
+}

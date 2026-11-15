@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: MIT
+/*
+ * HP VISUALIZE-FX5/FX10 classic DRI driver: contexts and DRI2 buffers
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xf86drm.h>
+
+#include "main/api_exec.h"
+#include "main/context.h"
+#include "main/extensions.h"
+#include "main/fbobject.h"
+#include "main/framebuffer.h"
+#include "main/readpix.h"
+#include "main/renderbuffer.h"
+#include "main/state.h"
+#include "main/version.h"
+#include "main/vtxfmt.h"
+#include "swrast/swrast.h"
+#include "swrast/s_renderbuffer.h"
+#include "swrast_setup/swrast_setup.h"
+#include "tnl/tnl.h"
+#include "vbo/vbo.h"
+#include "drivers/common/driverfuncs.h"
+#include "drivers/common/meta.h"
+#include "util/debug.h"
+#include "util/u_memory.h"
+#include "utils.h"
+
+#include "visfx_context.h"
+
+static struct visfx_renderbuffer *visfx_fb_rb(struct gl_framebuffer *fb, gl_buffer_index i)
+{
+	return fb ? visfx_renderbuffer(fb->Attachment[i].Renderbuffer) : NULL;
+}
+
+void visfx_hw_failed(struct visfx_context *vctx, const char *what, int err)
+{
+	if (!vctx->hw_dead)
+		fprintf(stderr, "visfx: %s failed (%s), software rendering from now on\n", what,
+			strerror(-err));
+	vctx->hw_dead = true;
+	vctx->hw_paths = 0;
+	visfx_update_fallbacks(&vctx->ctx);
+}
+
+/* the loader copies the fake front to the window */
+static void visfx_flush_front(struct visfx_context *vctx)
+{
+	__DRIdrawable *drawable = vctx->dri->driDrawablePriv;
+	__DRIscreen *screen = vctx->dri->driScreenPriv;
+
+	if (!vctx->front_dirty || !drawable || !screen->dri2.loader ||
+	    screen->dri2.loader->base.version < 2 || !screen->dri2.loader->flushFrontBuffer)
+		return;
+	vctx->front_dirty = false;
+	screen->dri2.loader->flushFrontBuffer(drawable, drawable->loaderPrivate);
+}
+
+static void visfx_flush(struct gl_context *ctx, unsigned gallium_flush_flags)
+{
+	struct visfx_context *vctx = visfx_context(ctx);
+
+	(void)gallium_flush_flags;
+	if (ctx->Driver.CurrentExecPrimitive == PRIM_OUTSIDE_BEGIN_END)
+		_swrast_flush(ctx);
+	/* X and other clients see window buffers after a flush */
+	visfx_sync_framebuffer(vctx, ctx->WinSysDrawBuffer);
+	if (ctx->WinSysReadBuffer != ctx->WinSysDrawBuffer)
+		visfx_sync_framebuffer(vctx, ctx->WinSysReadBuffer);
+	visfx_cmd_flush(vctx, VISFX_SUBMIT_FLUSH);
+	if (ctx->DrawBuffer && _mesa_is_winsys_fbo(ctx->DrawBuffer))
+		visfx_flush_front(vctx);
+}
+
+static void visfx_finish(struct gl_context *ctx)
+{
+	struct visfx_context *vctx = visfx_context(ctx);
+	int ret;
+
+	visfx_flush(ctx, 0);
+	if (vctx->hw_dead)
+		return;
+	ret = visfx_wait_idle(vctx->screen->fd);
+	if (ret)
+		visfx_hw_failed(vctx, "WAIT_IDLE", ret);
+}
+
+/* a drawable's buffers before X acts on them (swap, copy region) */
+void visfx_flush_drawable(struct visfx_context *vctx, __DRIdrawable *drawable)
+{
+	struct gl_context *ctx = &vctx->ctx;
+
+	if (ctx->Driver.CurrentExecPrimitive == PRIM_OUTSIDE_BEGIN_END)
+		_swrast_flush(ctx);
+	visfx_sync_framebuffer(vctx, drawable->driverPrivate);
+	visfx_cmd_flush(vctx, VISFX_SUBMIT_FLUSH);
+}
+
+/* back, and the fake front when single-buffered or front drawn / read; false: the next
+ * prepare_render asks again */
+static bool visfx_update_buffers(struct visfx_context *vctx, __DRIdrawable *drawable)
+{
+	__DRIscreen *screen = vctx->dri->driScreenPriv;
+	struct gl_framebuffer *fb = drawable->driverPrivate;
+	struct visfx_renderbuffer *front = visfx_fb_rb(fb, BUFFER_FRONT_LEFT);
+	struct visfx_renderbuffer *back = visfx_fb_rb(fb, BUFFER_BACK_LEFT);
+	unsigned attachments[4], n = 0;
+	__DRIbuffer *buffers;
+	bool ok = true, fake = false;
+	int count, k;
+
+	if (!screen->dri2.loader || screen->dri2.loader->base.version < 3 ||
+	    !screen->dri2.loader->getBuffersWithFormat) {
+		drawable->lastStamp = drawable->dri2.stamp;
+		return true;
+	}
+	visfx_sync_framebuffer(vctx, fb);
+	visfx_cmd_flush(vctx, 0);
+
+	if (front && (!back || _mesa_is_front_buffer_drawing(fb) ||
+		      _mesa_is_front_buffer_reading(fb))) {
+		attachments[n++] = __DRI_BUFFER_FRONT_LEFT;
+		attachments[n++] = 32;
+	}
+	if (back) {
+		attachments[n++] = __DRI_BUFFER_BACK_LEFT;
+		attachments[n++] = 32;
+	}
+	if (!n) {
+		drawable->lastStamp = drawable->dri2.stamp;
+		return true;
+	}
+	buffers = screen->dri2.loader->getBuffersWithFormat(drawable, &drawable->w, &drawable->h,
+							     attachments, n / 2, &count,
+							     drawable->loaderPrivate);
+	if (!buffers)
+		return false;
+	for (k = 0; k < count; k++)
+		fake |= buffers[k].attachment == __DRI_BUFFER_FAKE_FRONT_LEFT;
+	for (k = 0; k < count; k++) {
+		struct visfx_renderbuffer *vrb = NULL;
+
+		switch (buffers[k].attachment) {
+		case __DRI_BUFFER_BACK_LEFT:
+			vrb = back;
+			break;
+		case __DRI_BUFFER_FAKE_FRONT_LEFT:
+			vrb = front;
+			break;
+		case __DRI_BUFFER_FRONT_LEFT:
+			/* the real front of a window is the screen: drawn through the fake front */
+			vrb = fake ? NULL : front;
+			break;
+		default:
+			break;
+		}
+		if (vrb && !visfx_rb_set_dri2(vctx, vrb, &buffers[k]))
+			ok = false;
+	}
+	driUpdateFramebufferSize(&vctx->ctx, drawable);
+	if (ok)
+		drawable->lastStamp = drawable->dri2.stamp;
+	return ok;
+}
+
+/* new buffers after a swap or resize (dri2InvalidateDrawable) */
+void visfx_prepare_render(struct visfx_context *vctx)
+{
+	__DRIcontext *dri = vctx->dri;
+	__DRIdrawable *drawable = dri->driDrawablePriv;
+
+	if (drawable && drawable->dri2.stamp != dri->dri2.draw_stamp) {
+		if (drawable->lastStamp == drawable->dri2.stamp ||
+		    visfx_update_buffers(vctx, drawable))
+			dri->dri2.draw_stamp = drawable->dri2.stamp;
+	}
+	drawable = dri->driReadablePriv;
+	if (drawable && drawable->dri2.stamp != dri->dri2.read_stamp) {
+		if (drawable->lastStamp == drawable->dri2.stamp ||
+		    visfx_update_buffers(vctx, drawable))
+			dri->dri2.read_stamp = drawable->dri2.stamp;
+	}
+}
+
+static void visfx_draw_buffer(struct gl_context *ctx)
+{
+	struct visfx_context *vctx = visfx_context(ctx);
+
+	/* front rendering needs the fake front from the X server */
+	if (ctx->DrawBuffer && _mesa_is_winsys_fbo(ctx->DrawBuffer) && vctx->dri->driDrawablePriv)
+		dri2InvalidateDrawable(vctx->dri->driDrawablePriv);
+	visfx_update_fallbacks(ctx);
+}
+
+static void visfx_read_buffer(struct gl_context *ctx, GLenum buffer)
+{
+	struct visfx_context *vctx = visfx_context(ctx);
+
+	(void)buffer;
+	if (ctx->ReadBuffer && _mesa_is_winsys_fbo(ctx->ReadBuffer) && vctx->dri->driReadablePriv)
+		dri2InvalidateDrawable(vctx->dri->driReadablePriv);
+}
+
+static void visfx_viewport(struct gl_context *ctx)
+{
+	__DRIcontext *dri = visfx_context(ctx)->dri;
+
+	/* loaders with invalidate events report resizes themselves */
+	if (dri->driScreenPriv->dri2.useInvalidate)
+		return;
+	if (dri->driDrawablePriv)
+		dri2InvalidateDrawable(dri->driDrawablePriv);
+	if (dri->driReadablePriv && dri->driReadablePriv != dri->driDrawablePriv)
+		dri2InvalidateDrawable(dri->driReadablePriv);
+}
+
+static void visfx_read_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h,
+			      GLenum format, GLenum type, const struct gl_pixelstore_attrib *pack,
+			      GLvoid *pixels)
+{
+	visfx_prepare_render(visfx_context(ctx));
+	_mesa_readpixels(ctx, x, y, w, h, format, type, pack, pixels);
+}
+
+static const GLubyte *visfx_get_string(struct gl_context *ctx, GLenum name)
+{
+	switch (name) {
+	case GL_VENDOR:
+		return (const GLubyte *)"HP";
+	case GL_RENDERER:
+		return (const GLubyte *)visfx_context(ctx)->screen->renderer;
+	default:
+		return NULL;
+	}
+}
+
+static void visfx_init_driver_funcs(struct dd_function_table *functions)
+{
+	functions->GetString = visfx_get_string;
+	functions->Flush = visfx_flush;
+	functions->Finish = visfx_finish;
+	functions->Clear = visfx_clear;
+	functions->DrawBuffer = visfx_draw_buffer;
+	functions->ReadBuffer = visfx_read_buffer;
+	functions->Viewport = visfx_viewport;
+	functions->ReadPixels = visfx_read_pixels;
+}
+
+static bool visfx_env(const char *name)
+{
+	return env_var_as_boolean(name, false);
+}
+
+GLboolean visfx_create_context(gl_api api, const struct gl_config *visual, __DRIcontext *dri,
+			       const struct __DriverContextConfig *cfg, unsigned *error,
+			       void *share)
+{
+	struct visfx_screen *vs = dri->driScreenPriv->driverPrivate;
+	struct dd_function_table functions;
+	struct swrast_device_driver *swdd;
+	struct visfx_context *vctx;
+	struct gl_context *ctx;
+	struct gl_renderbuffer *soft;
+
+	if (api != API_OPENGL_COMPAT) {
+		*error = __DRI_CTX_ERROR_BAD_API;
+		return GL_FALSE;
+	}
+	if (cfg->flags & ~(__DRI_CTX_FLAG_DEBUG | __DRI_CTX_FLAG_NO_ERROR)) {
+		*error = __DRI_CTX_ERROR_UNKNOWN_FLAG;
+		return GL_FALSE;
+	}
+	if (cfg->attribute_mask) {
+		*error = __DRI_CTX_ERROR_UNKNOWN_ATTRIBUTE;
+		return GL_FALSE;
+	}
+	vctx = align_calloc(sizeof(*vctx), 16);
+	if (!vctx) {
+		*error = __DRI_CTX_ERROR_NO_MEMORY;
+		return GL_FALSE;
+	}
+	vctx->screen = vs;
+	vctx->dri = dri;
+	driParseConfigFiles(&vctx->optionCache, &vs->optionCache, dri->driScreenPriv->myNum,
+			    "visfx", NULL, NULL, NULL, 0, NULL, 0);
+
+	_mesa_init_driver_functions(&functions);
+	_tnl_init_driver_draw_function(&functions);
+	visfx_init_driver_funcs(&functions);
+	visfx_init_state_funcs(&functions);
+	visfx_init_buffer_funcs(&functions);
+	visfx_init_texture_funcs(&functions);
+
+	ctx = &vctx->ctx;
+	if (!_mesa_initialize_context(ctx, api, visual,
+				      share ? &((struct visfx_context *)share)->ctx : NULL,
+				      &functions)) {
+		driDestroyOptionCache(&vctx->optionCache);
+		align_free(vctx);
+		*error = __DRI_CTX_ERROR_NO_MEMORY;
+		return GL_FALSE;
+	}
+	dri->driverPrivate = vctx;
+	driContextSetFlags(ctx, cfg->flags);
+
+	/* one texture object per target, no multitexture (OpenGL 1.1) */
+	ctx->Const.MaxTextureUnits = 1;
+	ctx->Const.MaxTextureCoordUnits = 1;
+	ctx->Const.MaxCombinedTextureImageUnits = 1;
+	ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits = 1;
+	ctx->Const.MaxDrawBuffers = 1;
+	_mesa_meta_init(ctx);
+
+	_swrast_CreateContext(ctx);
+	/* swrast's renderbuffer storage for host-side buffers */
+	soft = _swrast_new_soft_renderbuffer(ctx, 0);
+	if (soft) {
+		vctx->soft_storage = soft->AllocStorage;
+		soft->Delete(ctx, soft);
+	}
+	_vbo_CreateContext(ctx, false);
+	_tnl_CreateContext(ctx);
+	_swsetup_CreateContext(ctx);
+	swdd = _swrast_GetDeviceDriverReference(ctx);
+	swdd->SpanRenderStart = visfx_span_render_start;
+	swdd->SpanRenderFinish = visfx_span_render_finish;
+	visfx_init_render(ctx);
+
+	vctx->debug = visfx_env("VISFX_DEBUG");
+	vctx->dump = visfx_env("VISFX_DUMP");
+	vctx->sync = visfx_env("VISFX_SYNC");
+	if (!vctx->soft_storage || !visfx_cmd_init(vctx)) {
+		visfx_destroy_context(dri);
+		*error = __DRI_CTX_ERROR_NO_MEMORY;
+		return GL_FALSE;
+	}
+	if (visfx_env("VISFX_NOHW") || driQueryOptionb(&vctx->optionCache, "no_rast")) {
+		fprintf(stderr, "visfx: hardware paths disabled, software rendering\n");
+	} else {
+		vctx->hw_paths = VISFX_PATH_CLEAR;
+		/* the draw paths rest on inferred window space and binding parts: opt-in */
+		if (visfx_draw_path_verified() || visfx_env("VISFX_HWDRAW"))
+			vctx->hw_paths |= VISFX_PATH_DRAW;
+		if (visfx_draw_path_verified() || visfx_env("VISFX_HWTNL"))
+			vctx->hw_paths |= VISFX_PATH_TNL;
+		vctx->hw_tex = (vctx->hw_paths & (VISFX_PATH_DRAW | VISFX_PATH_TNL)) &&
+			       visfx_env("VISFX_HWTEX");
+		if ((vctx->hw_paths & (VISFX_PATH_DRAW | VISFX_PATH_TNL)) && visfx_env("VISFX_RETARGET"))
+			vctx->hw_paths |= VISFX_PATH_RETARGET;
+		if (!visfx_draw_path_verified() && (vctx->hw_paths & (VISFX_PATH_DRAW | VISFX_PATH_TNL)))
+			fprintf(stderr, "visfx: experimental hardware draw paths:%s%s%s%s\n",
+				vctx->hw_paths & VISFX_PATH_DRAW ? " window space" : "",
+				vctx->hw_paths & VISFX_PATH_TNL ? " transform" : "",
+				vctx->hw_tex ? " texturing" : "",
+				vctx->hw_paths & VISFX_PATH_RETARGET ? " retargeter" : "");
+	}
+	visfx_update_fallbacks(ctx);
+
+	_mesa_override_extensions(ctx);
+	_mesa_compute_version(ctx);
+	if (ctx->Version < cfg->major_version * 10 + cfg->minor_version) {
+		visfx_destroy_context(dri);
+		*error = __DRI_CTX_ERROR_BAD_VERSION;
+		return GL_FALSE;
+	}
+	_mesa_initialize_dispatch_tables(ctx);
+	_mesa_initialize_vbo_vtxfmt(ctx);
+	*error = __DRI_CTX_ERROR_SUCCESS;
+	return GL_TRUE;
+}
+
+void visfx_destroy_context(__DRIcontext *dri)
+{
+	struct visfx_context *vctx = dri->driverPrivate;
+	struct gl_context *ctx;
+	GET_CURRENT_CONTEXT(cur);
+
+	if (!vctx)
+		return;
+	ctx = &vctx->ctx;
+	/* texture and renderbuffer objects go through the current context's functions */
+	if (cur != ctx)
+		_mesa_make_current(ctx, NULL, NULL);
+	FLUSH_VERTICES(ctx, 0, 0);
+	if (vctx->cmd)
+		visfx_cmd_flush(vctx, VISFX_SUBMIT_FLUSH);
+	_mesa_meta_free(ctx);
+	/* _mesa_free_context_data flushes after swrast is gone */
+	ctx->Driver.Flush = NULL;
+	_swsetup_DestroyContext(ctx);
+	_tnl_DestroyContext(ctx);
+	_vbo_DestroyContext(ctx);
+	_swrast_DestroyContext(ctx);
+	_mesa_free_context_data(ctx, true);
+	if (cur && cur != ctx)
+		_mesa_make_current(cur, cur->WinSysDrawBuffer, cur->WinSysReadBuffer);
+	visfx_cmd_fini(vctx);
+	driDestroyOptionCache(&vctx->optionCache);
+	align_free(vctx);
+	dri->driverPrivate = NULL;
+}
+
+GLboolean visfx_make_current(__DRIcontext *dri, __DRIdrawable *draw, __DRIdrawable *read)
+{
+	struct visfx_context *vctx = dri ? dri->driverPrivate : NULL;
+	struct gl_framebuffer *drfb, *readfb;
+	GET_CURRENT_CONTEXT(cur);
+
+	if (cur && (!vctx || cur != &vctx->ctx ||
+		    cur->WinSysDrawBuffer != (draw ? draw->driverPrivate : NULL) ||
+		    cur->WinSysReadBuffer != (read ? read->driverPrivate : NULL)))
+		_mesa_flush(cur);
+	if (!vctx) {
+		_mesa_make_current(NULL, NULL, NULL);
+		return GL_TRUE;
+	}
+	if (!draw || !read) {
+		drfb = readfb = _mesa_get_incomplete_framebuffer();
+	} else {
+		drfb = draw->driverPrivate;
+		readfb = read->driverPrivate;
+	}
+	if (draw && read) {
+		if (visfx_update_buffers(vctx, draw))
+			dri->dri2.draw_stamp = draw->dri2.stamp;
+		if (read != draw && visfx_update_buffers(vctx, read))
+			dri->dri2.read_stamp = read->dri2.stamp;
+	}
+	_mesa_make_current(&vctx->ctx, drfb, readfb);
+	_mesa_update_state(&vctx->ctx);
+	visfx_update_fallbacks(&vctx->ctx);
+	return GL_TRUE;
+}
+
+GLboolean visfx_unbind_context(__DRIcontext *dri)
+{
+	struct visfx_context *vctx = dri->driverPrivate;
+
+	if (vctx)
+		_mesa_flush(&vctx->ctx);
+	_mesa_make_current(NULL, NULL, NULL);
+	return GL_TRUE;
+}

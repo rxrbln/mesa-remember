@@ -1,0 +1,169 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * HP VISUALIZE-FX5/FX10 command stream registers and field encodings
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * From hp-visualize/docs (HP-UX 11.11 driver RE, items verified / inferred / open);
+ * open fields are named where the code stops.
+ */
+#ifndef VISFX_HW_H
+#define VISFX_HW_H
+
+#include <stdint.h>
+
+/* header: count << 27 | flags << 24 | register, data to consecutive registers (command-stream.md) */
+#define VISFX_PKT_MAX			31
+#define VISFX_PKT(n, reg)		(((uint32_t)(n) << 27) | ((uint32_t)(reg) & 0xffffff))
+/* flag 2: all words to the same register (0x1aee2338, gl.md, inferred) */
+#define VISFX_PKT_REPEAT(n, reg)	(VISFX_PKT(n, reg) | (2u << 24))
+#define VISFX_PKT_COUNT(h)		((h) >> 27)
+#define VISFX_PKT_FLAGS(h)		(((h) >> 24) & 7)
+#define VISFX_PKT_REG(h)		((h) & 0xffffff)
+
+#define VISFX_XY(x, y)			(((uint32_t)(x) << 16) | ((uint32_t)(y) & 0xffff))
+
+/* 2D solid fill, legoSolid_PolyFillRect (x-2d.md, verified) */
+#define VISFX_ROP			0x921110
+#define VISFX_OP_MARK			0x921114
+#define  VISFX_OP_BEGIN			0x80000001
+#define  VISFX_OP_END			0x00000000
+#define VISFX_REG_9211E8		0x9211e8
+#define VISFX_CMD			0xa00808
+#define  VISFX_CMD_SOLID		0x05000880
+#define VISFX_PIX_OFFSET		0xa00818
+#define VISFX_FG			0xa0083c
+#define VISFX_PMASK			0xa0084c
+/* 24 bit drawables: plane mask with the top byte set (legoSolid_PolyFillRect) */
+#define  VISFX_PMASK_24			0xff000000
+#define VISFX_CLIP_REC			0xa0086c
+#define VISFX_DST_BMAP			0xa008a4
+/* clip extents: 0xac1050 first corner, 0xac1054 second (x << 16 | y) */
+#define VISFX_CLIP_MIN			0xac1050
+#define VISFX_ENGINE_CTRL		0xb08000
+/* rectangle port: origin, size; start (clearBufferRects, gl.md) */
+#define VISFX_RECT_FILL			0xb2c800
+
+/* fragment operations, legoUpdateFragOpState (gl-3d-state.md, verified) */
+#define VISFX_GL_BLEND			0xd21110
+#define  VISFX_BLEND_DEPTH_TEST		(1u << 27)
+#define  VISFX_BLEND_ENABLE		(1u << 25)
+#define  VISFX_BLEND_MODE_LOGIC		(0u << 8)
+#define  VISFX_BLEND_MODE_BLEND		(2u << 8)
+#define  VISFX_BLEND_SRC(f)		((uint32_t)(f) << 4)
+#define  VISFX_BLEND_DST(f)		((uint32_t)(f))
+#define VISFX_GL_DEPTH			0xd21120
+#define  VISFX_DEPTH_FUNC(f)		((uint32_t)(f) << 28)
+#define  VISFX_DEPTH_WRITE		(1u << 20)
+#define  VISFX_DEPTH_BIT9		(1u << 9)
+#define  VISFX_DEPTH_BIT8		(1u << 8)
+#define  VISFX_DEPTH_STENCIL_WMASK(m)	((uint32_t)(m) & 0xf)
+#define VISFX_GL_STENCIL		0xd21124
+#define  VISFX_STENCIL_FAIL(op)		((uint32_t)(op) << 28)
+#define  VISFX_STENCIL_ZFAIL(op)	((uint32_t)(op) << 24)
+#define  VISFX_STENCIL_ZPASS(op)	((uint32_t)(op) << 20)
+#define  VISFX_STENCIL_FUNC(f)		((uint32_t)(f) << 16)
+#define  VISFX_STENCIL_REF(r)		(((uint32_t)(r) & 0xf) << 8)
+#define  VISFX_STENCIL_MASK(m)		((uint32_t)(m) & 0xf)
+/* 4 bit stencil: ref, value and write mask masked with 0xf by the HP driver (verified) */
+#define  VISFX_STENCIL_BITS		4
+#define VISFX_GL_ALPHA			0xd21128
+#define  VISFX_ALPHA_FUNC(f)		((uint32_t)(f) << 16)
+/* reference: int(ref * 65280.0), 8.8 fixed point */
+#define  VISFX_ALPHA_REF_SCALE		65280.0f
+#define VISFX_GL_FOG_COLOR		0xd21134
+/* colour mask at the 0x400000 alias of the 2D plane mask: A << 24 | R << 16 | G << 8 | B */
+#define VISFX_GL_CMASK			0xe0084c
+
+/* rasterisation, legoUpdateRastState (gl-3d-state.md, verified) */
+#define VISFX_GA_POLYMODE		0xcb0008
+#define  VISFX_POLY_FRONT(m)		((uint32_t)(m) << 30)
+#define  VISFX_POLY_BACK(m)		((uint32_t)(m) << 28)
+#define  VISFX_POLY_CW			(1u << 27)
+/* fog mode bits 30..28, light model bits 7 / 3 / 25, bit 0 lighting active (inferred) */
+#define VISFX_GA_LIGHT_FOG		0xcb0010
+#define VISFX_GA_RAST			0xcb0018
+#define  VISFX_RAST_FLAT		(1u << 20)
+#define  VISFX_RAST_OFS_LINE		(1u << 17)
+#define  VISFX_RAST_OFS_FILL		(1u << 16)
+#define VISFX_GA_POFS_FACTOR		0xc80f4c
+#define VISFX_GA_POFS_UNITS		0xc80f8c
+#define VISFX_GA_POINT_SIZE		0xcc0410	/* the same float to 0xcc0410 and 0xcc0414 */
+#define VISFX_GA_LINE_WIDTH		0xcc0418
+#define  VISFX_SIZE_MIN			1.0f
+#define  VISFX_SIZE_MAX			768.0f
+#define VISFX_GL_LSTIPPLE		0xd01200	/* (factor - 1) << 16 | pattern */
+#define VISFX_RAST_CTRL			0xe0040c
+#define  VISFX_RCTL_POFS		(1u << 27)
+#define  VISFX_RCTL_POINT_SMOOTH	(1u << 16)
+#define  VISFX_RCTL_LINE_SMOOTH		(1u << 8)
+/* cull face: three repeated zero words to 0xee2338, then the GL enum */
+#define VISFX_RAST_CULL_PRE		0xee2338
+#define VISFX_RAST_CULL			0xee231c
+
+/* transform, legoValidateXformLights (gl-xform.md): which matrix is modelview / projection is open */
+#define VISFX_GA_MATRIX_A		0xc80340	/* 16 floats, column major */
+#define VISFX_GA_MATRIX_B		0xc802c0	/* 16 floats, column major */
+#define VISFX_GA_DEPTH_RANGE		0xc803c0	/* near * S, far * S */
+/* S: the 24 bit Z maximum (legoInit, gl-left.md) */
+#define  VISFX_ZMAX			16777215.0f
+#define VISFX_GA_VIEWPORT		0xc803c8	/* 4 floats, word layout open */
+
+/* primitives, legoGaBegin / legoGaEnd (gl-vertex.md, verified) */
+#define VISFX_GA_PRIM			0xcb0020	/* raw GL mode, GL_POINTS .. GL_POLYGON */
+#define VISFX_GA_END			0xca0800
+#define  VISFX_GA_END_WORD		0xdeadbeef
+
+/* immediate mode attribute registers, legoInitGaState table (gl-vertex.md, verified) */
+#define VISFX_GA_NORMAL			0xca2080	/* 3 floats */
+#define VISFX_GA_RGB			0xca2100	/* 3 floats */
+#define VISFX_GA_POS3			0xca2200	/* 3 floats */
+#define VISFX_GA_TEX4			0xca3040	/* 4 floats strq */
+#define VISFX_GA_RGBA			0xca3100	/* 4 floats */
+#define VISFX_GA_POS4			0xca3200	/* 4 floats */
+#define VISFX_GA_PACKED_COLOR		0xee235c	/* one word */
+
+/* 2D clip extents fully open, legoWindowSetup (gl-3d-state.md, verified) */
+#define VISFX_CLIP_OPEN_MAX		0x7fff7fff
+
+/* texturing, legoUpdateTextureState / changeTextureMap (gl-texture.md) */
+#define VISFX_TEX_CTRL			0xce5800	/* texture control word, fields open */
+#define VISFX_TEX_PARAM			0xce5810
+#define  VISFX_TEXP_TARGET(t)		((uint32_t)(t) << 23)	/* 0 1D, 1 2D, 2 3D */
+#define  VISFX_TEXP_BIT22		(1u << 22)		/* set on every update */
+#define  VISFX_TEXP_MIN(f)		((uint32_t)(f) << 19)
+#define  VISFX_TEXP_MAG_LINEAR		(1u << 18)
+#define  VISFX_TEXP_FMT_HI(v)		((uint32_t)(v) << 15)	/* bits 17..15 per format code */
+#define  VISFX_TEXP_FMT_HI_MASK		(7u << 15)
+#define  VISFX_TEXP_WRAP_S(w)		((uint32_t)(w) << 8)
+#define  VISFX_TEXP_WRAP_T(w)		((uint32_t)(w) << 5)
+#define  VISFX_TEXP_WRAP_R(w)		((uint32_t)(w) << 2)
+#define  VISFX_TEXP_WRAP_MASK		((7u << 8) | (7u << 5) | (7u << 2))
+#define  VISFX_TEXP_FIELDS		(VISFX_TEXP_TARGET(3) | VISFX_TEXP_BIT22 | VISFX_TEXP_MIN(7) | \
+					 VISFX_TEXP_MAG_LINEAR | VISFX_TEXP_FMT_HI_MASK | \
+					 VISFX_TEXP_WRAP_MASK)
+/* level descriptor of the mip level with largest dimension 2^k (changeTextureMap, gl-left.md) */
+#define VISFX_TEX_LEVEL(k)		(0xce5300 + 4 * (k))
+#define VISFX_TEX_ENV			0xd20420	/* per mode / format code fields, meaning open */
+#define VISFX_TEX_ENV_COLOR		0xd21140	/* A << 24 | R << 16 | G << 8 | B */
+#define VISFX_GA_TEX_MATRIX		0xc80300	/* 16 floats, texture matrix (inferred) */
+/* 0xcb0008 texture fields: coordinate count, min != mag, set on the filter path */
+#define  VISFX_POLY_TEX_COORDS(n)	((uint32_t)(n) << 20)
+#define  VISFX_POLY_TEX_MINMAG		((1u << 22) | (1u << 13))
+#define  VISFX_POLY_TEX_FILTER		(1u << 16)
+#define  VISFX_TEX_CODE_RGBA		1
+
+/* texel upload, kdsmTexelWritePrep / kdsmTexelWriteRGBA (gl-texture.md, verified) */
+#define VISFX_HOST_DATA			0xa60000
+#define VISFX_HOST_START		0xac1000	/* y << 16 | x of the next row */
+#define VISFX_BYTE_LANE_W		0xa4303c
+#define  VISFX_LANE_DEFAULT		0x1b1b1b1b
+#define  VISFX_LANE_TEX_RGBA		0xc6c6c6c6
+#define  VISFX_CMD_TEX_RGBA		0x40000000
+#define VISFX_TEX_BURST			30
+
+/* retargeter: program words to 0xdc3000 + 8 * i, slot n vertex input (gl-vertex.md, gl-left.md) */
+#define VISFX_RT_SLOTS			8
+#define VISFX_RT_INPUT(slot)		(0xdc2000 + 0x38 * (slot))
+#define VISFX_RT_PROG(i)		(0xdc3000 + 8 * (i))
+
+#endif

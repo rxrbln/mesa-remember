@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: MIT
+/*
+ * HP VISUALIZE-FX5/FX10 classic DRI driver: screen, configs, DRI2
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xf86drm.h>
+
+#include "main/context.h"
+#include "main/formats.h"
+#include "main/framebuffer.h"
+#include "main/renderbuffer.h"
+#include "util/u_memory.h"
+#include "utils.h"
+#include "GL/internal/dri_interface.h"
+
+#include "visfx_context.h"
+
+static const driOptionDescription visfx_driconf[] = {
+	DRI_CONF_SECTION_DEBUG
+		DRI_CONF_OPT_B(no_rast, false, "Disable 3D acceleration")
+	DRI_CONF_SECTION_END
+};
+
+static char *visfx_driconf_get_xml(const char *driver_name)
+{
+	(void)driver_name;
+	return driGetOptionsXml(visfx_driconf, ARRAY_SIZE(visfx_driconf));
+}
+
+static const __DRIconfigOptionsExtension visfx_config_options = {
+	.base = { __DRI_CONFIG_OPTIONS, 2 },
+	.xml = NULL,
+	.getXml = visfx_driconf_get_xml,
+};
+
+static void visfx_dri2_flush_with_flags(__DRIcontext *dri, __DRIdrawable *drawable,
+					unsigned flags, enum __DRI2throttleReason reason)
+{
+	struct visfx_context *vctx = dri ? dri->driverPrivate : NULL;
+	GET_CURRENT_CONTEXT(cur);
+
+	(void)reason;
+	if (!vctx || cur != &vctx->ctx)
+		return;
+	if (flags & __DRI2_FLUSH_CONTEXT)
+		FLUSH_VERTICES(cur, 0, 0);
+	/* the swapped drawable need not be the current draw buffer */
+	if (drawable && (flags & __DRI2_FLUSH_DRAWABLE))
+		visfx_flush_drawable(vctx, drawable);
+	if (flags & __DRI2_FLUSH_CONTEXT)
+		cur->Driver.Flush(cur, 0);
+}
+
+static void visfx_dri2_flush(__DRIdrawable *drawable)
+{
+	GET_CURRENT_CONTEXT(ctx);
+
+	if (ctx)
+		visfx_dri2_flush_with_flags(visfx_context(ctx)->dri, drawable,
+					    __DRI2_FLUSH_DRAWABLE | __DRI2_FLUSH_CONTEXT,
+					    __DRI2_THROTTLE_FLUSHFRONT);
+}
+
+static const struct __DRI2flushExtensionRec visfx_flush_extension = {
+	.base = { __DRI2_FLUSH, 4 },
+	.flush = visfx_dri2_flush,
+	.invalidate = dri2InvalidateDrawable,
+	.flush_with_flags = visfx_dri2_flush_with_flags,
+};
+
+static int visfx_query_renderer_integer(__DRIscreen *psp, int param, unsigned int *value)
+{
+	struct visfx_screen *vs = psp->driverPrivate;
+
+	switch (param) {
+	case __DRI2_RENDERER_VENDOR_ID:
+		value[0] = 0x103c;
+		return 0;
+	case __DRI2_RENDERER_DEVICE_ID:
+		value[0] = 0x1008;
+		return 0;
+	case __DRI2_RENDERER_ACCELERATED:
+		value[0] = visfx_draw_path_verified();
+		return 0;
+	case __DRI2_RENDERER_VIDEO_MEMORY:
+		value[0] = vs->card_mem >> 20;
+		return 0;
+	case __DRI2_RENDERER_UNIFIED_MEMORY_ARCHITECTURE:
+		value[0] = 0;
+		return 0;
+	default:
+		return driQueryRendererIntegerCommon(psp, param, value);
+	}
+}
+
+static int visfx_query_renderer_string(__DRIscreen *psp, int param, const char **value)
+{
+	(void)psp;
+	switch (param) {
+	case __DRI2_RENDERER_VENDOR_ID:
+		value[0] = "HP";
+		return 0;
+	case __DRI2_RENDERER_DEVICE_ID:
+		value[0] = "VISUALIZE-FX5/FX10";
+		return 0;
+	default:
+		return -1;
+	}
+}
+
+static const __DRI2rendererQueryExtension visfx_renderer_query_extension = {
+	.base = { __DRI2_RENDERER_QUERY, 1 },
+	.queryInteger = visfx_query_renderer_integer,
+	.queryString = visfx_query_renderer_string,
+};
+
+static const __DRIextension *visfx_screen_extensions[] = {
+	&dri2ConfigQueryExtension.base,
+	&visfx_flush_extension.base,
+	&visfx_renderer_query_extension.base,
+	&dri2NoErrorExtension.base,
+	NULL
+};
+
+/* 24 bit TrueColor: 48 image planes, no destination alpha, 24 bit Z (hardware.md); 4 bit
+ * stencil as the 0xd21124 / 0xd21120 fields (8 bit host storage), no accumulation planes */
+static const __DRIconfig **visfx_fill_in_modes(void)
+{
+	static const GLenum back_buffer_modes[] = { __DRI_ATTRIB_SWAP_UNDEFINED,
+						    __DRI_ATTRIB_SWAP_NONE };
+	static const uint8_t depth_bits[] = { 0, 24, 24 };
+	static const uint8_t stencil_bits[] = { 0, 0, VISFX_STENCIL_BITS };
+	static const uint8_t msaa_samples[] = { 0 };
+	__DRIconfig **configs;
+
+	configs = driCreateConfigs(VISFX_FORMAT_XRGB, depth_bits, stencil_bits,
+				   ARRAY_SIZE(depth_bits), back_buffer_modes,
+				   ARRAY_SIZE(back_buffer_modes), msaa_samples,
+				   ARRAY_SIZE(msaa_samples), GL_FALSE, GL_FALSE);
+	if (!configs)
+		fprintf(stderr, "visfx: error creating FBConfigs\n");
+	return (const __DRIconfig **)configs;
+}
+
+static const __DRIconfig **visfx_init_screen(__DRIscreen *driScreen)
+{
+	struct visfx_screen *vs;
+	drmVersionPtr version;
+
+	version = drmGetVersion(driScreen->fd);
+	if (!version || strcmp(version->name, "visfx")) {
+		if (version)
+			drmFreeVersion(version);
+		return NULL;
+	}
+	drmFreeVersion(version);
+	vs = calloc(1, sizeof(*vs));
+	if (!vs)
+		return NULL;
+	vs->dri = driScreen;
+	vs->fd = driScreen->fd;
+	if (visfx_getparam(vs->fd, VISFX_PARAM_STI_ID, &vs->sti_id) ||
+	    visfx_getparam(vs->fd, VISFX_PARAM_WIDTH, &vs->width) ||
+	    visfx_getparam(vs->fd, VISFX_PARAM_HEIGHT, &vs->height) ||
+	    visfx_getparam(vs->fd, VISFX_PARAM_MAX_SUBMIT_DW, &vs->max_submit_dw)) {
+		fprintf(stderr, "visfx: kernel driver without parameters\n");
+		free(vs);
+		return NULL;
+	}
+	if (vs->sti_id != 0x35acda30)
+		fprintf(stderr, "visfx: STI graphics ID 0x%08llx, not FX5/FX10\n",
+			(unsigned long long)vs->sti_id);
+	if (visfx_getparam(vs->fd, VISFX_PARAM_CARD_MEM, &vs->card_mem))
+		vs->card_mem = 0;
+	if (visfx_getparam(vs->fd, VISFX_PARAM_SCREEN_BMAP, &vs->screen_bmap) ||
+	    visfx_getparam(vs->fd, VISFX_PARAM_SCREEN_FMT, &vs->screen_fmt))
+		vs->screen_bmap = vs->screen_fmt = 0;
+	snprintf(vs->renderer, sizeof(vs->renderer), "Mesa DRI HP VISUALIZE-FX5/FX10 (%u MiB)",
+		 (unsigned)(vs->card_mem >> 20));
+
+	driParseOptionInfo(&vs->optionCache, visfx_driconf, ARRAY_SIZE(visfx_driconf));
+	driScreen->driverPrivate = vs;
+	driScreen->extensions = visfx_screen_extensions;
+	/* OpenGL 1.1 of the HP driver, Mesa's base level 1.2 */
+	driScreen->max_gl_compat_version = 12;
+	return visfx_fill_in_modes();
+}
+
+static void visfx_destroy_screen(__DRIscreen *driScreen)
+{
+	struct visfx_screen *vs = driScreen->driverPrivate;
+
+	if (!vs)
+		return;
+	driDestroyOptionInfo(&vs->optionCache);
+	free(vs);
+	driScreen->driverPrivate = NULL;
+}
+
+static GLboolean visfx_create_buffer(__DRIscreen *driScreen, __DRIdrawable *drawable,
+				     const struct gl_config *visual, GLboolean is_pixmap)
+{
+	struct gl_framebuffer *fb;
+	struct visfx_renderbuffer *vrb;
+
+	(void)driScreen;
+	if (is_pixmap)
+		return GL_FALSE;
+	fb = CALLOC_STRUCT(gl_framebuffer);
+	if (!fb)
+		return GL_FALSE;
+	_mesa_initialize_window_framebuffer(fb, visual);
+
+	vrb = visfx_create_winsys_renderbuffer(VISFX_FORMAT_XRGB);
+	if (!vrb)
+		goto fail;
+	_mesa_attach_and_own_rb(fb, BUFFER_FRONT_LEFT, &vrb->base.Base);
+	if (visual->doubleBufferMode) {
+		vrb = visfx_create_winsys_renderbuffer(VISFX_FORMAT_XRGB);
+		if (!vrb)
+			goto fail;
+		_mesa_attach_and_own_rb(fb, BUFFER_BACK_LEFT, &vrb->base.Base);
+	}
+	if (visual->depthBits) {
+		vrb = visfx_create_ds_renderbuffer(visual->stencilBits ? GL_DEPTH24_STENCIL8_EXT
+								       : GL_DEPTH_COMPONENT24);
+		if (!vrb)
+			goto fail;
+		_mesa_attach_and_own_rb(fb, BUFFER_DEPTH, &vrb->base.Base);
+		if (visual->stencilBits)
+			_mesa_attach_and_reference_rb(fb, BUFFER_STENCIL, &vrb->base.Base);
+	}
+	drawable->driverPrivate = fb;
+	return GL_TRUE;
+fail:
+	_mesa_reference_framebuffer(&fb, NULL);
+	return GL_FALSE;
+}
+
+static void visfx_destroy_buffer(__DRIdrawable *drawable)
+{
+	_mesa_reference_framebuffer((struct gl_framebuffer **)&drawable->driverPrivate, NULL);
+}
+
+static const struct __DriverAPIRec visfx_driver_api = {
+	.InitScreen = visfx_init_screen,
+	.DestroyScreen = visfx_destroy_screen,
+	.CreateContext = visfx_create_context,
+	.DestroyContext = visfx_destroy_context,
+	.CreateBuffer = visfx_create_buffer,
+	.DestroyBuffer = visfx_destroy_buffer,
+	.MakeCurrent = visfx_make_current,
+	.UnbindContext = visfx_unbind_context,
+};
+
+static const struct __DRIDriverVtableExtensionRec visfx_vtable = {
+	.base = { __DRI_DRIVER_VTABLE, 1 },
+	.vtable = &visfx_driver_api,
+};
+
+static const __DRIextension *visfx_driver_extensions[] = {
+	&driCoreExtension.base,
+	&driDRI2Extension.base,
+	&visfx_config_options.base,
+	&visfx_vtable.base,
+	NULL
+};
+
+PUBLIC const __DRIextension **__driDriverGetExtensions_visfx(void)
+{
+	globalDriverAPI = &visfx_driver_api;
+	return visfx_driver_extensions;
+}

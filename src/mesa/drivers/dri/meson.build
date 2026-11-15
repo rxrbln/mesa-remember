@@ -164,6 +164,11 @@ if with_dri_pcx
   _dri_drivers += libpcx
   _dri_link += 'pcx_dri.so'
 endif
+if with_dri_visfx
+  subdir('visfx')
+  _dri_drivers += libvisfx
+  _dri_link += 'visfx_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(

@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: MIT
+/*
+ * HP VISUALIZE-FX5/FX10 primitives on the card
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * Experimental tnl stages: unlit object space with the 0xc80340 matrix (VISFX_HWTNL=1), Mesa's
+ * window space (VISFX_HWDRAW=1); fixed vertex formats as attribute packets or retargeter slots.
+ */
+#include "main/framebuffer.h"
+#include "main/macros.h"
+#include "main/viewport.h"
+#include "math/m_matrix.h"
+#include "swrast_setup/swrast_setup.h"
+#include "tnl/tnl.h"
+#include "tnl/t_context.h"
+#include "tnl/t_pipeline.h"
+
+#include "visfx_context.h"
+
+/* every piece of a hardware draw verified: the paths go on by default */
+bool visfx_draw_path_verified(void)
+{
+	/* open: y direction and origin of the card's window space (gl-xform.md) */
+	/* open: 3D draw buffer binding (legoUpdateBufferDrawBuffer, 0xa008a0 / 0xa008a4 run time) */
+	/* open: per buffer plane mask ctx+0x1a4 of the colour mask word 0xe0084c */
+	return false;
+}
+
+/* [drawable+0x178] y direction (inferred -1); own surfaces have the origin 0 */
+#define VISFX_YDIR		-1.0f
+
+/* fixed vertex formats: retargeter tables of lib35acda30.2 (gl-left.md, verified) */
+struct visfx_rt_format {
+	uint8_t idx;			/* format id 0x40000000 | idx */
+	uint8_t wpp, vpp, cost;		/* words / vertices per packet, retargeterAlloc cost */
+	uint8_t wpv, tex, color, normal, pos;	/* words and components per vertex; color 1: 4ub word */
+	bool fill;			/* program fields default missing components */
+	uint8_t nprog;
+	const uint32_t *prog;		/* per vertex word destinations, then end / interlock / begin */
+	const char *name;
+};
+
+#include "visfx_rt_tables.h"
+
+/*
+ * Float colours (the packed 4ub word and which of 0xee235c / 0xee2360 is primary are open);
+ * slot programs with fill fields need legoInitRetargeter's run time defaults (open).
+ */
+static const struct visfx_rt_format *visfx_fmt_select(const struct gl_context *ctx, bool tex,
+						      unsigned pos, bool rt)
+{
+	const unsigned color = tex || ctx->Color.AlphaEnabled || (ctx->Color.BlendEnabled & 1) ? 4 : 3;
+	const struct visfx_rt_format *best = NULL;
+	unsigned i;
+
+	for (i = 0; i < ARRAY_SIZE(visfx_rt_formats); i++) {
+		const struct visfx_rt_format *f = &visfx_rt_formats[i];
+
+		if (f->color == 1 || (rt && f->fill) || f->color != color ||
+		    f->tex != (tex ? 4 : 0) || f->pos != (tex ? 4 : pos))
+			continue;
+		if (!best || f->normal < best->normal)
+			best = f;
+	}
+	return best;
+}
+
+/* words of a primitive: begin, end and the vertices as attribute packets or slot packets */
+static uint64_t visfx_prim_dw(const struct visfx_rt_format *f, bool rt, unsigned count)
+{
+	if (rt)
+		return 4 + DIV_ROUND_UP(count, f->vpp) + (uint64_t)count * f->wpv;
+	return 4 + (uint64_t)count * (f->wpv + !!f->tex + !!f->color + !!f->normal + 1);
+}
+
+static const GLfloat *visfx_attr(const GLvector4f *v, GLuint i)
+{
+	return (const GLfloat *)((uintptr_t)v->data + (uintptr_t)i * v->stride);
+}
+
+static void visfx_out_floats(struct visfx_context *vctx, uint32_t reg, const GLfloat *f,
+			     unsigned n)
+{
+	unsigned i;
+
+	visfx_out(vctx, VISFX_PKT(n, reg));
+	for (i = 0; i < n; i++)
+		visfx_out(vctx, visfx_fui(f[i]));
+}
+
+/* an attribute widened to 4 components with GL's defaults */
+static void visfx_attr4(const GLvector4f *v, GLuint i, GLfloat out[4])
+{
+	const GLfloat *a = visfx_attr(v, i);
+
+	out[0] = a[0];
+	out[1] = v->size > 1 ? a[1] : 0.0f;
+	out[2] = v->size > 2 ? a[2] : 0.0f;
+	out[3] = v->size > 3 ? a[3] : 1.0f;
+}
+
+/* window space: GL window coordinates, homogeneous for perspective texturing */
+static void visfx_win_position(const struct vertex_buffer *VB, GLuint i, const GLfloat scale[3],
+			       const GLfloat translate[3], bool homogeneous, GLfloat p[4])
+{
+	const GLfloat *ndc = visfx_attr(VB->NdcPtr, i);
+	const GLfloat w = homogeneous ? visfx_attr(VB->ClipPtr, i)[3] : 1.0f;
+
+	p[0] = (ndc[0] * scale[0] + translate[0]) * w;
+	p[1] = (ndc[1] * scale[1] + translate[1]) * w;
+	p[2] = (ndc[2] * scale[2] + translate[2]) * w;
+	p[3] = w;
+}
+
+/* one vertex in program order: texcoord, colour, normal, position; packets of their own unless rt */
+static void visfx_emit_vertex(struct visfx_context *vctx, const struct vertex_buffer *VB,
+			      const struct visfx_rt_format *f, bool win, bool rt,
+			      const GLfloat scale[3], const GLfloat translate[3], GLuint i)
+{
+	GLfloat v[4][4];
+	const uint32_t regs[4] = { VISFX_GA_TEX4, f->color == 4 ? VISFX_GA_RGBA : VISFX_GA_RGB,
+				   VISFX_GA_NORMAL, f->pos == 4 ? VISFX_GA_POS4 : VISFX_GA_POS3 };
+	const unsigned n[4] = { f->tex, f->color, f->normal, f->pos == 4 ? 4 : 3 };
+	unsigned a, k;
+
+	if (f->tex)
+		visfx_attr4(VB->AttribPtr[_TNL_ATTRIB_TEX0], i, v[0]);
+	if (f->color) {
+		visfx_attr4(VB->AttribPtr[_TNL_ATTRIB_COLOR0], i, v[1]);
+		if (VB->AttribPtr[_TNL_ATTRIB_COLOR0]->size < 4)
+			v[1][3] = 1.0f;
+	}
+	if (f->normal)
+		visfx_attr4(VB->AttribPtr[_TNL_ATTRIB_NORMAL], i, v[2]);
+	if (win)
+		visfx_win_position(VB, i, scale, translate, f->pos == 4, v[3]);
+	else
+		visfx_attr4(VB->AttribPtr[_TNL_ATTRIB_POS], i, v[3]);
+	for (a = 0; a < 4; a++) {
+		if (!n[a])
+			continue;
+		if (!rt)
+			visfx_out(vctx, VISFX_PKT(n[a], regs[a]));
+		for (k = 0; k < n[a]; k++)
+			visfx_out(vctx, visfx_fui(v[a][k]));
+	}
+}
+
+/*
+ * Slot index 0 only: how retargeterAlloc binds a slot to its program is open, at 0 the
+ * program (0xdc3000 + 8 * i) and the input (0xdc2000 + 0x38 * n) formulas agree.
+ */
+static void visfx_rt_load(struct visfx_context *vctx, const struct visfx_rt_format *f)
+{
+	unsigned k;
+
+	if (vctx->rt_loaded == f->idx)
+		return;
+	visfx_out(vctx, VISFX_PKT(f->nprog, VISFX_RT_PROG(0)));
+	for (k = 0; k < f->nprog; k++)
+		visfx_out(vctx, f->prog[k]);
+	vctx->rt_loaded = f->idx;
+}
+
+static void visfx_emit_prim(struct visfx_context *vctx, const struct vertex_buffer *VB,
+			    const struct visfx_rt_format *f, const struct _mesa_prim *prim, bool win,
+			    bool rt, const GLfloat scale[3], const GLfloat translate[3])
+{
+	GLuint i, j;
+
+	visfx_reg(vctx, VISFX_GA_PRIM, prim->mode);
+	for (i = prim->start; i < prim->start + prim->count; i += rt ? f->vpp : 1) {
+		const GLuint nv = rt ? MIN2(f->vpp, prim->start + prim->count - i) : 1;
+
+		if (rt)
+			visfx_out(vctx, VISFX_PKT(nv * f->wpv, VISFX_RT_INPUT(0)));
+		for (j = i; j < i + nv; j++)
+			visfx_emit_vertex(vctx, VB, f, win, rt, scale, translate,
+					  VB->Elts ? VB->Elts[j] : j);
+	}
+	visfx_reg(vctx, VISFX_GA_END, VISFX_GA_END_WORD);
+}
+
+/* column major m = a * b */
+static void visfx_matmul(GLfloat m[16], const GLfloat a[16], const GLfloat b[16])
+{
+	unsigned r, c, k;
+
+	for (c = 0; c < 4; c++)
+		for (r = 0; r < 4; r++) {
+			GLfloat s = 0.0f;
+
+			for (k = 0; k < 4; k++)
+				s += a[4 * k + r] * b[4 * c + k];
+			m[4 * c + r] = s;
+		}
+}
+
+/* V of _hpPcm_validateNdcWcGa: GL viewport and depth range into card window space */
+static void visfx_viewport_matrix(struct gl_context *ctx, GLfloat V[16])
+{
+	const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
+	unsigned i;
+
+	for (i = 0; i < 16; i++)
+		V[i] = i % 5 ? 0.0f : 1.0f;
+	V[0] = 0.5f * vp->Width;
+	V[12] = vp->X + 0.5f * vp->Width;
+	V[5] = VISFX_YDIR * 0.5f * vp->Height;
+	V[13] = VISFX_YDIR * (vp->Y + 0.5f * vp->Height);
+	V[10] = 0.5f * VISFX_ZMAX * (vp->Far - vp->Near);
+	V[14] = 0.5f * VISFX_ZMAX * (vp->Far + vp->Near);
+}
+
+/* GL window coordinates (z in [0, 1]) into card window space */
+static void visfx_window_matrix(GLfloat W[16])
+{
+	unsigned i;
+
+	for (i = 0; i < 16; i++)
+		W[i] = i % 5 ? 0.0f : 1.0f;
+	W[5] = VISFX_YDIR;
+	W[10] = VISFX_ZMAX;
+}
+
+#define VISFX_XFORM_DW	(2 + 3 + 2 * 17 + 3 + 5 + 2 + 2)
+
+/*
+ * Window setup and transform of a batch (gl-xform.md sections 1, 2, 5):
+ * 0xc80340 object to window, 0xc802c0 modelview (inferred, unused unlit).
+ */
+static void visfx_emit_xform(struct visfx_context *vctx, struct visfx_renderbuffer *target,
+			     const GLfloat *obj_to_win, const GLfloat *mv)
+{
+	struct gl_context *ctx = &vctx->ctx;
+	const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
+	const GLfloat bw = target->base.Base.Width, bh = target->base.Base.Height;
+	const GLfloat x0 = CLAMP(vp->X, 0.0f, bw), y0 = CLAMP(vp->Y, 0.0f, bh);
+	const GLfloat x1 = CLAMP(vp->X + vp->Width, 0.0f, bw), y1 = CLAMP(vp->Y + vp->Height, 0.0f, bh);
+	/* the viewport clamped to the buffer as x min / max, y min / max negated, pixel centres */
+	const GLfloat box[4] = { x0 - 0.5f, x1 - 0.5f, 0.5f - y1, 0.5f - y0 };
+	const GLfloat zr[2] = { VISFX_ZMAX * vp->Near, VISFX_ZMAX * vp->Far };
+
+	/* stub: the 3D binding is open, the experiment takes the 2D destination descriptor */
+	visfx_reg(vctx, VISFX_DST_BMAP, target->bo->bmap);
+	/* 2D clip extents fully open as legoWindowSetup */
+	visfx_out(vctx, VISFX_PKT(2, VISFX_CLIP_MIN));
+	visfx_out(vctx, 0);
+	visfx_out(vctx, VISFX_CLIP_OPEN_MAX);
+	visfx_out_floats(vctx, VISFX_GA_MATRIX_A, obj_to_win, 16);
+	visfx_out_floats(vctx, VISFX_GA_MATRIX_B, mv, 16);
+	visfx_out_floats(vctx, VISFX_GA_DEPTH_RANGE, zr, 2);
+	visfx_out_floats(vctx, VISFX_GA_VIEWPORT, box, 4);
+	/* lighting and fog off on the card */
+	visfx_reg(vctx, VISFX_GA_LIGHT_FOG, 0);
+	/* stub: per buffer plane mask ctx+0x1a4 open, all planes assumed */
+	visfx_reg(vctx, VISFX_GL_CMASK, vctx->hw.cmask);
+}
+
+/* the vertex buffer on the card; false: tnl / swrast draw it */
+static bool visfx_hw_draw(struct gl_context *ctx, bool win)
+{
+	static const GLfloat ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	struct visfx_context *vctx = visfx_context(ctx);
+	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	struct gl_framebuffer *fb = ctx->DrawBuffer;
+	const bool tex = ctx->Texture._MaxEnabledTexImageUnit >= 0;
+	const bool rt = vctx->hw_paths & VISFX_PATH_RETARGET;
+	struct visfx_renderbuffer *target;
+	const struct visfx_rt_format *f;
+	GLfloat scale[3] = { 0 }, translate[3] = { 0 }, m[16], V[16];
+	uint64_t total;
+	unsigned p;
+
+	f = visfx_fmt_select(ctx, tex, win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4, rt);
+	if (!f)
+		return false;
+	total = visfx_state_emit_dw() + VISFX_XFORM_DW + visfx_tex_emit_dw(ctx) + 1 + f->nprog;
+	for (p = 0; p < VB->PrimitiveCount; p++) {
+		const struct _mesa_prim *prim = &VB->Primitive[p];
+
+		/* loops continued across vertex buffers close in software */
+		if (prim->mode > GL_POLYGON ||
+		    (prim->mode == GL_LINE_LOOP && (!prim->begin || !prim->end)))
+			return false;
+		total += visfx_prim_dw(f, rt, prim->count);
+	}
+	if (total > vctx->max_dw)
+		return false;
+	target = visfx_renderbuffer(fb->_ColorDrawBuffers[0]);
+	visfx_rb_push(vctx, target);
+	if (tex && !visfx_tex_prepare(vctx))
+		return false;
+	if (!visfx_cmd_space(vctx, total))
+		return false;
+
+	visfx_state_compute(ctx, &vctx->hw);
+	visfx_state_emit(vctx);
+	if (win) {
+		_mesa_get_viewport_xform(ctx, 0, scale, translate);
+		visfx_window_matrix(m);
+		visfx_emit_xform(vctx, target, m, ident);
+		visfx_tex_emit(vctx, ident);
+	} else {
+		visfx_viewport_matrix(ctx, V);
+		visfx_matmul(m, V, ctx->_ModelProjectMatrix.m);
+		visfx_emit_xform(vctx, target, m, ctx->ModelviewMatrixStack.Top->m);
+		visfx_tex_emit(vctx, ctx->TextureMatrixStack[0].Top->m);
+	}
+	if (rt)
+		visfx_rt_load(vctx, f);
+	for (p = 0; p < VB->PrimitiveCount; p++)
+		if (VB->Primitive[p].count)
+			visfx_emit_prim(vctx, VB, f, &VB->Primitive[p], win, rt, scale, translate);
+	visfx_rb_card_drawn(target);
+	if (target->winsys && fb->_ColorDrawBufferIndexes[0] == BUFFER_FRONT_LEFT)
+		vctx->front_dirty = true;
+	return true;
+}
+
+/* object space: unlit, no texgen or user clip planes (their eye space inputs stay Mesa's) */
+static GLboolean visfx_tnl_stage_run(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
+{
+	struct visfx_context *vctx = visfx_context(ctx);
+
+	(void)stage;
+	if (!(vctx->hw_paths & VISFX_PATH_TNL) || vctx->fallback || vctx->hw_dead ||
+	    ctx->Light.Enabled || ctx->Texture.FixedFuncUnit[0].TexGenEnabled ||
+	    ctx->Transform.ClipPlanesEnabled)
+		return GL_TRUE;
+	return !visfx_hw_draw(ctx, false);
+}
+
+/* window space after Mesa's transform; clipped buffers go through tnl's clipper */
+static GLboolean visfx_win_stage_run(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
+{
+	struct visfx_context *vctx = visfx_context(ctx);
+	const struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+
+	(void)stage;
+	if (!(vctx->hw_paths & VISFX_PATH_DRAW) || vctx->fallback || vctx->hw_dead ||
+	    !VB->NdcPtr || VB->ClipOrMask)
+		return GL_TRUE;
+	return !visfx_hw_draw(ctx, true);
+}
+
+static const struct tnl_pipeline_stage visfx_tnl_stage = {
+	"visfx object space primitives", NULL, NULL, NULL, NULL, visfx_tnl_stage_run,
+};
+
+static const struct tnl_pipeline_stage visfx_win_stage = {
+	"visfx window space primitives", NULL, NULL, NULL, NULL, visfx_win_stage_run,
+};
+
+static const struct tnl_pipeline_stage *visfx_pipeline[] = {
+	&visfx_tnl_stage,
+	&_tnl_vertex_transform_stage,
+	&_tnl_normal_transform_stage,
+	&_tnl_lighting_stage,
+	&_tnl_texgen_stage,
+	&_tnl_texture_transform_stage,
+	&_tnl_point_attenuation_stage,
+	&_tnl_vertex_program_stage,
+	&_tnl_fog_coordinate_stage,
+	&visfx_win_stage,
+	&_tnl_render_stage,
+	NULL
+};
+
+static void visfx_run_pipeline(struct gl_context *ctx)
+{
+	visfx_prepare_render(visfx_context(ctx));
+	_tnl_run_pipeline(ctx);
+}
+
+void visfx_init_render(struct gl_context *ctx)
+{
+	TNLcontext *tnl = TNL_CONTEXT(ctx);
+
+	tnl->Driver.RunPipeline = visfx_run_pipeline;
+	_tnl_destroy_pipeline(ctx);
+	_tnl_install_pipeline(ctx, visfx_pipeline);
+	_swsetup_Wakeup(ctx);
+}
