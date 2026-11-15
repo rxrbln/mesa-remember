@@ -310,8 +310,8 @@ static void visfx_emit_binding(struct visfx_context *vctx, struct visfx_renderbu
 	uint32_t z[5];
 	unsigned k;
 
-	/* inferred: the 3D command and source words of ctx+0x170 as the destination format */
-	visfx_state1(vctx, VISFX_CMD, target->bo->fmt << 24 | VISFX_CMD_EXTRA_BUFFERS(n - 1));
+	/* ctx+0x170: the 3D fragment path command word (gl-min-draw.md section 5) */
+	visfx_state1(vctx, VISFX_CMD, VISFX_CMD_3D | VISFX_CMD_EXTRA_BUFFERS(n - 1));
 	/* legoUpdateBufferDrawBuffer: further buffers at page distances to the first (inferred for 3D) */
 	for (k = 1; k < n; k++)
 		visfx_state1(vctx, VISFX_BUF_DISTANCE(k), visfx_buf_distance(t[k], target));
