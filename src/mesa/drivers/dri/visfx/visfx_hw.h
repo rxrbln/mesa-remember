@@ -45,7 +45,7 @@
 #define VISFX_FC_MODE			0x9211d8	/* 0 normal, 0x20000 fast clear write, 0x60000 resolve */
 #define  VISFX_FC_WRITE			0x20000
 #define  VISFX_FC_RESOLVE		0x60000
-#define VISFX_ZMASK			0x921108	/* 0xffffff00 at init (legoInitMiscHardware) */
+#define VISFX_ZCLEAR			0x921108	/* the Z clear word (bind and doFastZClear) */
 /* rectangle engine self copy of makeZPixelsReal: size, origin, source + start */
 #define VISFX_RECT_SIZE2		0xb24000
 #define VISFX_RECT_ORIGIN2		0xb20000

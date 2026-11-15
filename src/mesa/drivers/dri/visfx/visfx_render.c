@@ -299,11 +299,14 @@ static void visfx_emit_binding(struct visfx_context *vctx, struct visfx_renderbu
 	}
 	visfx_state1(vctx, VISFX_PIX_OFFSET, origin);
 	visfx_state1(vctx, VISFX_ORIGIN3D, origin);
-	/* inferred: record word 1 as the Z descriptor of all five records */
+	/* record word 1 as the Z descriptor of all five records, 0x921108 the clear word */
 	if (ds) {
 		for (k = 0; k < 5; k++)
 			z[k] = ds->bo->bmap;
 		visfx_state(vctx, VISFX_PKT(5, VISFX_ZBUF(0)), z, false);
+		visfx_state1(vctx, VISFX_ZCLEAR,
+			     VISFX_ZWORD((uint32_t)(vctx->ctx.Depth.Clear * 16777215.0 + 0.5),
+					 vctx->ctx.Stencil.Clear & 0xf));
 	}
 }
 

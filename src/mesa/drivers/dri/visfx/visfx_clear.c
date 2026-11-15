@@ -88,7 +88,7 @@ void visfx_rb_make_real(struct visfx_context *vctx, struct visfx_renderbuffer *v
 	visfx_rb_card_drawn(vrb);
 }
 
-/* doFastZClear: the fill in fast clear write mode, made real before the next use */
+/* doFastZClear: 0x9211c4 / 0x9211c8 / 0x921108 take the clear word, made real before the next use */
 static bool visfx_fast_z_clear(struct visfx_context *vctx, struct visfx_renderbuffer *vrb, int x,
 			       int y, int w, int h, uint32_t word)
 {
@@ -96,18 +96,17 @@ static bool visfx_fast_z_clear(struct visfx_context *vctx, struct visfx_renderbu
 
 	if (vrb->fast_cleared && (vrb->fc_x != x || vrb->fc_y != cy || vrb->fc_w != w || vrb->fc_h != h))
 		visfx_rb_make_real(vctx, vrb);
-	if (!visfx_cmd_space(vctx, 4 * 2 + 1 + VISFX_FILL_DW + 2))
+	if (!visfx_cmd_space(vctx, 3 + 2 + VISFX_FILL_DW))
 		return false;
 	visfx_2d_begin(vctx);
-	/* inferred: X's write setup mode; 0x9211c8 and 0x921108 (open) as the clear word and init mask */
-	visfx_reg(vctx, VISFX_FC_MODE, VISFX_FC_WRITE);
+	/* inferred: the clear word replacing the Z descriptor tags the cleared buffer */
 	visfx_out(vctx, VISFX_PKT(2, VISFX_ZBUF(0)));
 	visfx_out(vctx, word);
 	visfx_out(vctx, word);
-	visfx_reg(vctx, VISFX_ZMASK, 0xffffff00);
-	if (!visfx_fill(vctx, vrb, x, y, w, h, word, 0xffffffff) || !visfx_cmd_space(vctx, 2))
+	visfx_reg(vctx, VISFX_ZCLEAR, word);
+	visfx_shadow_forget(vctx, VISFX_ZCLEAR);
+	if (!visfx_fill(vctx, vrb, x, y, w, h, word, 0xffffffff))
 		return false;
-	visfx_reg(vctx, VISFX_FC_MODE, 0);
 	vrb->fast_cleared = true;
 	vrb->fc_x = x;
 	vrb->fc_y = cy;
