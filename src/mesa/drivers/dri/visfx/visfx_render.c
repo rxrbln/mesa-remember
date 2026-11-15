@@ -612,6 +612,24 @@ done:
 	return open;
 }
 
+/*
+ * The card transforms normals by the 0xc80380 matrix with no known normalize / rescale
+ * control: GL_NORMALIZE, and GL_RESCALE_NORMAL under a scaling modelview, need Mesa's T&L
+ */
+static bool visfx_normals_sw(struct gl_context *ctx)
+{
+	const struct gl_fixedfunc_texture_unit *u = &ctx->Texture.FixedFuncUnit[0];
+	const bool sphere = ctx->Texture._MaxEnabledTexImageUnit >= 0 &&
+			    (((u->TexGenEnabled & S_BIT) && u->GenS.Mode == GL_SPHERE_MAP) ||
+			     ((u->TexGenEnabled & T_BIT) && u->GenT.Mode == GL_SPHERE_MAP));
+
+	if (!ctx->Light.Enabled && !sphere)
+		return false;
+	return ctx->Transform.Normalize ||
+	       (ctx->Transform.RescaleNormals &&
+		!_math_matrix_is_length_preserving(ctx->ModelviewMatrixStack.Top));
+}
+
 /* object space: lighting, clip planes and texgen on the card where it can do them */
 static GLboolean visfx_tnl_stage_run(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 {
@@ -619,6 +637,7 @@ static GLboolean visfx_tnl_stage_run(struct gl_context *ctx, struct tnl_pipeline
 
 	(void)stage;
 	if (!visfx_has(vctx, VISFX_F_TNL) || vctx->fallback || !visfx_texgen_hw_ok(ctx) ||
+	    visfx_normals_sw(ctx) ||
 	    (ctx->Light.Enabled && (!visfx_light_hw_ok(ctx) || visfx_vb_materials(ctx))))
 		return GL_TRUE;
 	return !visfx_hw_draw(ctx, false);
