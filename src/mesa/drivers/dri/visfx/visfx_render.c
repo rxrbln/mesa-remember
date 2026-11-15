@@ -643,8 +643,10 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	 * 2D (ours and X's) runs with X's 0xa00858 = 0 (HP's context switch restores it) and the
 	 * texture enable 0xce5800 bit 0 off (HP's pixel paths clear it): fills take it too
 	 */
-	if (visfx_cmd_space(vctx, 10)) {
+	if (visfx_cmd_space(vctx, 14)) {
 		visfx_state1(vctx, VISFX_FRAG_SRC, 0);
+		visfx_state1(vctx, VISFX_2D_TEX_CTRL, 0);
+		visfx_state1(vctx, VISFX_2D_RAST_ENABLE, 1);
 		if (tex) {
 			const uint32_t rctl = vctx->hw.rast_ctrl & ~VISFX_RCTL_TEX;
 

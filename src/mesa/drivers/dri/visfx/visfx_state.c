@@ -143,9 +143,12 @@ static void visfx_fog_words(const struct gl_context *ctx, struct visfx_hw_state 
 
 	switch (ctx->Fog.Mode) {
 	case GL_LINEAR: {
-		float s = MIN2(ctx->Fog.Start, ctx->Fog.End), e = MAX2(ctx->Fog.Start, ctx->Fog.End);
+		const bool up = ctx->Fog.Start <= ctx->Fog.End;
+		const float s = up ? ctx->Fog.Start : ctx->Fog.End, e = up ? ctx->Fog.End : ctx->Fog.Start;
 
-		/* inferred: start / end / scale in fr4 / fr6 / fr5 as the EXP cut off and term */
+		/* gl-min-fog.md: words 0 / 1 select the direction, start and end swapped for start > end */
+		p[0] = up ? 1.0f : 0.0f;
+		p[1] = up ? 0.0f : 1.0f;
 		p[2] = s;
 		p[3] = e;
 		p[4] = e > s ? -1.0f / (e - s) : -1.0f;
@@ -153,11 +156,14 @@ static void visfx_fog_words(const struct gl_context *ctx, struct visfx_hw_state 
 		break;
 	}
 	case GL_EXP:
+		/* 177 * log2 e: the scaled distance limit */
+		p[1] = 255.35703f;
 		p[3] = d > 0.0f ? 177.0f / d : FLT_MAX;
 		p[4] = d * 1.4426950f;
 		hw->fog_code = 2;
 		break;
 	default:
+		p[1] = 15.979895f;
 		p[3] = d > 0.0f ? 13.304134f / d : FLT_MAX;
 		p[4] = d * 1.2011224f;
 		hw->fog_code = 3;
@@ -239,7 +245,8 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 	hw->polymode = VISFX_POLY_FRONT(visfx_poly_mode(ctx->Polygon.FrontMode)) |
 		       VISFX_POLY_BACK(visfx_poly_mode(ctx->Polygon.BackMode)) |
 		       ((ctx->Polygon.FrontFace == GL_CW) != visfx_has(vctx, VISFX_F_FACEFLIP) ?
-			VISFX_POLY_CW : 0) | visfx_tex_poly_bits(ctx) | VISFX_POLY_BASE;
+			VISFX_POLY_CW : 0) | visfx_tex_poly_bits(ctx) | VISFX_POLY_BASE |
+		       ((ctx->Color.BlendEnabled & 1) || ctx->Color.AlphaEnabled ? VISFX_POLY_DSTREAD : 0);
 	if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode != GL_BACK)
 		hw->polymode |= VISFX_POLY_CULL_FRONT;
 	if (ctx->Polygon.CullFlag && ctx->Polygon.CullFaceMode != GL_FRONT)
@@ -257,7 +264,8 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 		       ((uint32_t)(ctx->Line.StippleFactor - 1) << 16) | ctx->Line.StipplePattern :
 		       0xffff;
 	/* GL_POLYGON_SMOOTH has no register: accepted without effect as HP does (gl-raster2.md) */
-	hw->rast_enable = (ctx->Polygon.StippleFlag ? VISFX_RENA_PSTIPPLE : 0) | (tex ? VISFX_RENA_TEX : 0);
+	hw->rast_enable = (ctx->Polygon.StippleFlag ? VISFX_RENA_PSTIPPLE : 0) | (tex ? VISFX_RENA_TEX : 0) |
+			  (fog ? VISFX_RENA_FOG : 0);
 	hw->line_width = visfx_fui(CLAMP(ctx->Line.Width, VISFX_SIZE_MIN, VISFX_SIZE_MAX));
 	hw->point_size = visfx_fui(CLAMP(ctx->Point.Size, VISFX_SIZE_MIN, VISFX_SIZE_MAX));
 	hw->pofs_factor = visfx_fui(ctx->Polygon.OffsetFactor);

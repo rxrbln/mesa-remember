@@ -686,7 +686,8 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 		for (k = 0; k < 3; k++)
 			visfx_state1(vctx, VISFX_GA_TEX_OFFSET + 4 * k, 0);
 	}
-	visfx_state1(vctx, VISFX_TEX_FRAG, vctx->frag_src);
+	/* sent on every update as HP does: with an unchanged word the sampler kept stale texels */
+	visfx_state(vctx, VISFX_PKT(1, VISFX_TEX_FRAG), &vctx->frag_src, true);
 	n = visfx_tex_levels(ctx, t, &first, &k0);
 	vctx->tex_levels = (vctx->tex_levels & ~VISFX_TEXL_COUNT_MASK) | VISFX_TEXL_COUNT(n);
 	visfx_state1(vctx, VISFX_TEX_LEVELS, vctx->tex_levels);

@@ -132,6 +132,7 @@
 #define  VISFX_POLY_CULL_FRONT		(1u << 25)
 #define  VISFX_POLY_LIGHTING		(1u << 5)	/* GL_LIGHTING (gl-light2.md) */
 #define  VISFX_POLY_BASE		(1u << 11)	/* set in every HP state (legoInitGaState) */
+#define  VISFX_POLY_DSTREAD		(1u << 8)	/* blend or alpha test: destination read (gl-min-blend.md, inferred role) */
 /* fog mode bits 30..28, light model bits 7 / 3 / 25, bit 0 lighting active (inferred) */
 #define VISFX_GA_LIGHT_FOG		0xcb0010
 #define  VISFX_LF_SPOT(m)		((uint32_t)(m) << 16)	/* bit i: GL_LIGHTi spot light */
@@ -173,6 +174,10 @@
 #define VISFX_GL_RAST_ENABLE		0xe00404
 #define  VISFX_RENA_PSTIPPLE		(1u << 10)
 #define  VISFX_RENA_TEX			(1u << 28)	/* set with texturing (legoUpdateTextureState) */
+#define  VISFX_RENA_FOG			(1u << 22)	/* set while fog is on (gl-min-fog.md) */
+/* 2D aliases X's setupHardware and HP's clear path write: 0 and 1 (gl-2d-handover.md) */
+#define VISFX_2D_TEX_CTRL		0x8e5800
+#define VISFX_2D_RAST_ENABLE		0xa00404
 /* pattern rows from the window bottom, MSB the leftmost pixel (both inferred), 8 per packet */
 #define VISFX_GL_PSTIPPLE(k)		(0xd20480 + 0x20 * (k))
 #define VISFX_RAST_CTRL			0xe0040c
