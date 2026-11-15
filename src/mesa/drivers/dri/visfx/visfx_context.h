@@ -6,6 +6,7 @@
 #ifndef VISFX_CONTEXT_H
 #define VISFX_CONTEXT_H
 
+#include <assert.h>
 #include <time.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -172,7 +173,8 @@ struct visfx_context {
 	/* state packets as the card holds them (visfx_cmd.c) */
 	struct visfx_shadow_ent *sh;
 	unsigned nsh, sh_size, sh_dead;
-	struct hash_table_u64 *sh_index;
+	uint32_t *shx_key, *shx_val;	/* register + 4 (0 empty, 1 deleted) -> entry + 1 */
+	unsigned shx_size, shx_used;
 	uint32_t *sh_w;
 	unsigned nsh_w, sh_w_size;
 	/* retargeter units: format index whose program starts there, -1 none; ring position */
@@ -304,6 +306,7 @@ static inline void visfx_2d_begin(struct visfx_context *vctx)
 
 static inline void visfx_out(struct visfx_context *vctx, uint32_t w)
 {
+	assert(vctx->cmd_count < vctx->cmd_size);
 	vctx->cmd[vctx->cmd_count++] = w;
 }
 

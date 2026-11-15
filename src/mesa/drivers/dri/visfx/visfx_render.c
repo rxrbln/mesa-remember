@@ -421,10 +421,13 @@ static void visfx_prim_restart(GLenum mode, GLuint start, GLuint i, GLuint *rep,
 	}
 }
 
-/* the most vertices from the current command count that fit with the primitive end */
+/*
+ * the most vertices from the current command count that fit with a primitive frame (a split
+ * draw's frames have no room reserved by visfx_hw_draw: each write reserves its own)
+ */
 static GLuint visfx_verts_fit(const struct visfx_prim_out *o)
 {
-	const unsigned used = o->vctx->cmd_count + 2;
+	const unsigned used = o->vctx->cmd_count + VISFX_PRIM_FRAME_DW;
 	const unsigned per = o->rt ? o->f->wpv + 1 : visfx_verts_dw(o->f, false, 1);
 
 	return used >= o->vctx->vert_dw ? 0 : (o->vctx->vert_dw - used) / per;
@@ -461,6 +464,8 @@ static void visfx_emit_prim(struct visfx_prim_out *o, const struct _mesa_prim *p
 		if (!visfx_prim_resubmit(o, mode))
 			return;
 	} else {
+		if (!visfx_cmd_space(vctx, VISFX_PRIM_FRAME_DW))
+			return;
 		visfx_prim_state(vctx, mode);
 		visfx_reg(vctx, VISFX_GA_PRIM, mode);
 	}
@@ -473,7 +478,7 @@ static void visfx_emit_prim(struct visfx_prim_out *o, const struct _mesa_prim *p
 			if (i + n - prim->start < 2 && step < 3)
 				n = 0;
 		}
-		if (n && !visfx_cmd_space(vctx, visfx_verts_dw(o->f, o->rt, n) + 2))
+		if (!visfx_cmd_space(vctx, (n ? visfx_verts_dw(o->f, o->rt, n) : 0) + 2))
 			return;
 		visfx_out_verts(o, NULL, i, n);
 		if (i + n == end)
@@ -490,10 +495,12 @@ static void visfx_emit_prim(struct visfx_prim_out *o, const struct _mesa_prim *p
 	if (mode != prim->mode && prim->count > 1) {
 		const GLuint seg[2] = { end - 1, prim->start };
 
-		if (vctx->cmd_count + VISFX_PRIM_FRAME_DW + visfx_verts_dw(o->f, o->rt, 2) > vctx->max_dw) {
+		if (vctx->cmd_count + VISFX_PRIM_FRAME_DW + visfx_verts_dw(o->f, o->rt, 2) > vctx->vert_dw) {
 			if (!visfx_prim_resubmit(o, GL_LINE_STRIP))
 				return;
 		} else {
+			if (!visfx_cmd_space(vctx, 2))
+				return;
 			visfx_reg(vctx, VISFX_GA_PRIM, GL_LINE_STRIP);
 		}
 		if (!visfx_cmd_space(vctx, visfx_verts_dw(o->f, o->rt, 2) + 2))

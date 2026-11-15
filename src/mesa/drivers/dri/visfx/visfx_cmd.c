@@ -28,12 +28,96 @@ struct visfx_shadow_ent {
 	uint32_t off;		/* data words in vctx->sh_w */
 };
 
-/* entries keep the order of their first send; vctx->sh_index maps a register to entry + 1 */
+#define VISFX_SHX_EMPTY		0
+#define VISFX_SHX_DELETED	1
+
+static inline unsigned visfx_shx_slot(const struct visfx_context *vctx, uint32_t reg)
+{
+	return ((reg >> 2) * 2654435761u) & (vctx->shx_size - 1);
+}
+
+/* the slot of reg, or of the empty key ending its probe run */
+static unsigned visfx_shx_probe(const struct visfx_context *vctx, uint32_t reg)
+{
+	unsigned i = visfx_shx_slot(vctx, reg);
+
+	while (vctx->shx_key[i] != reg + 4 && vctx->shx_key[i] != VISFX_SHX_EMPTY)
+		i = (i + 1) & (vctx->shx_size - 1);
+	return i;
+}
+
+static bool visfx_shx_resize(struct visfx_context *vctx, unsigned size)
+{
+	uint32_t *key = calloc(size, sizeof(*key)), *val = malloc(size * sizeof(*val));
+	uint32_t *okey = vctx->shx_key, *oval = vctx->shx_val;
+	const unsigned osize = vctx->shx_size;
+	unsigned i, j;
+
+	if (!key || !val) {
+		free(key);
+		free(val);
+		return false;
+	}
+	vctx->shx_key = key;
+	vctx->shx_val = val;
+	vctx->shx_size = size;
+	vctx->shx_used = 0;
+	for (i = 0; i < osize; i++) {
+		if (okey[i] <= VISFX_SHX_DELETED)
+			continue;
+		j = visfx_shx_probe(vctx, okey[i] - 4);
+		key[j] = okey[i];
+		val[j] = oval[i];
+		vctx->shx_used++;
+	}
+	free(okey);
+	free(oval);
+	return true;
+}
+
+static void visfx_shx_insert(struct visfx_context *vctx, uint32_t reg, uint32_t v)
+{
+	unsigned i, slot;
+
+	if ((vctx->shx_used + 1) * 4 > vctx->shx_size * 3) {
+		unsigned live = 0, size = vctx->shx_size;
+
+		for (i = 0; i < vctx->shx_size; i++)
+			live += vctx->shx_key[i] > VISFX_SHX_DELETED;
+		/* deleted slots dropped; doubled only when the live entries need it */
+		if ((live + 1) * 2 > size)
+			size *= 2;
+		if (!visfx_shx_resize(vctx, MAX2(256, size)))
+			return;
+	}
+	/* the key's slot, else the first deleted slot of its probe run */
+	i = slot = visfx_shx_slot(vctx, reg);
+	while (vctx->shx_key[i] != reg + 4 && vctx->shx_key[i] != VISFX_SHX_EMPTY) {
+		if (vctx->shx_key[i] == VISFX_SHX_DELETED && vctx->shx_key[slot] != VISFX_SHX_DELETED)
+			slot = i;
+		i = (i + 1) & (vctx->shx_size - 1);
+	}
+	if (vctx->shx_key[i] == VISFX_SHX_EMPTY) {
+		if (vctx->shx_key[slot] != VISFX_SHX_DELETED) {
+			slot = i;
+			vctx->shx_used++;
+		}
+	} else {
+		slot = i;
+	}
+	vctx->shx_key[slot] = reg + 4;
+	vctx->shx_val[slot] = v;
+}
+
+/* entries keep the order of their first send; the index maps a register to entry + 1 */
 static struct visfx_shadow_ent *visfx_shadow_find(struct visfx_context *vctx, uint32_t reg)
 {
-	const uintptr_t i = (uintptr_t)_mesa_hash_table_u64_search(vctx->sh_index, reg);
+	unsigned i;
 
-	return i ? &vctx->sh[i - 1] : NULL;
+	if (!vctx->shx_size)
+		return NULL;
+	i = visfx_shx_probe(vctx, reg);
+	return vctx->shx_key[i] == reg + 4 ? &vctx->sh[vctx->shx_val[i] - 1] : NULL;
 }
 
 static bool visfx_grow(uint32_t **buf, unsigned *size, unsigned need, unsigned max)
@@ -65,8 +149,7 @@ bool visfx_cmd_init(struct visfx_context *vctx)
 	if (vctx->vert_dw < 256)
 		vctx->vert_dw = MIN2(vctx->max_dw, 256);
 	vctx->cmd_count = 0;
-	vctx->sh_index = _mesa_hash_table_u64_create(NULL);
-	return vctx->sh_index &&
+	return visfx_shx_resize(vctx, 256) &&
 	       visfx_grow(&vctx->cmd, &vctx->cmd_size, MIN2(VISFX_CMD_INITIAL, vctx->max_dw),
 			  vctx->max_dw);
 }
@@ -75,9 +158,10 @@ void visfx_cmd_fini(struct visfx_context *vctx)
 {
 	if (vctx->screen->last_ctx == vctx)
 		vctx->screen->last_ctx = NULL;
-	if (vctx->sh_index)
-		_mesa_hash_table_u64_destroy(vctx->sh_index);
-	vctx->sh_index = NULL;
+	free(vctx->shx_key);
+	free(vctx->shx_val);
+	vctx->shx_key = vctx->shx_val = NULL;
+	vctx->shx_size = vctx->shx_used = 0;
 	free(vctx->cmd);
 	free(vctx->sh);
 	free(vctx->sh_w);
@@ -121,8 +205,10 @@ bool visfx_cmd_space(struct visfx_context *vctx, unsigned ndw)
 		return false;
 	if (vctx->cmd_count + ndw > vctx->max_dw)
 		visfx_cmd_flush(vctx, 0);
-	if (vctx->cmd_count + ndw > vctx->cmd_size &&
-	    !visfx_grow(&vctx->cmd, &vctx->cmd_size, vctx->cmd_count + ndw, vctx->max_dw)) {
+	/* plus the lazy 2D restore a following visfx_2d_begin writes into the reserved room */
+	if (vctx->cmd_count + ndw + VISFX_3D_END_DW > vctx->cmd_size &&
+	    !visfx_grow(&vctx->cmd, &vctx->cmd_size, vctx->cmd_count + ndw + VISFX_3D_END_DW,
+			vctx->max_dw + VISFX_CMD_TAIL_DW)) {
 		visfx_cmd_flush(vctx, 0);
 		if (ndw > vctx->cmd_size)
 			return false;
@@ -139,7 +225,7 @@ void visfx_shadow_forget(struct visfx_context *vctx, uint32_t reg)
 	if (!e)
 		return;
 	e->hdr = 0;
-	_mesa_hash_table_u64_remove(vctx->sh_index, reg);
+	vctx->shx_key[visfx_shx_probe(vctx, reg)] = VISFX_SHX_DELETED;
 	vctx->sh_dead++;
 }
 
@@ -153,7 +239,8 @@ static bool visfx_shadow_compact(struct visfx_context *vctx, unsigned extra_word
 		used += VISFX_PKT_COUNT(vctx->sh[i].hdr);
 	if (!visfx_grow(&pool, &size, used + extra_words + 64, 1u << 24))
 		return false;
-	_mesa_hash_table_u64_clear(vctx->sh_index);
+	memset(vctx->shx_key, 0, vctx->shx_size * sizeof(*vctx->shx_key));
+	vctx->shx_used = 0;
 	for (used = 0, i = 0; i < vctx->nsh; i++) {
 		const unsigned m = VISFX_PKT_COUNT(vctx->sh[i].hdr);
 
@@ -162,8 +249,7 @@ static bool visfx_shadow_compact(struct visfx_context *vctx, unsigned extra_word
 		memcpy(pool + used, vctx->sh_w + vctx->sh[i].off, m * sizeof(uint32_t));
 		vctx->sh[n].hdr = vctx->sh[i].hdr;
 		vctx->sh[n].off = used;
-		_mesa_hash_table_u64_insert(vctx->sh_index, VISFX_PKT_REG(vctx->sh[n].hdr),
-					    (void *)(uintptr_t)(n + 1));
+		visfx_shx_insert(vctx, VISFX_PKT_REG(vctx->sh[n].hdr), n + 1);
 		used += m;
 		n++;
 	}
@@ -200,12 +286,12 @@ void visfx_state(struct visfx_context *vctx, uint32_t hdr, const uint32_t *w, bo
 	struct visfx_shadow_ent *e;
 	unsigned i;
 
-	if (!always && !visfx_state_changed(vctx, hdr, w))
+	e = visfx_shadow_find(vctx, VISFX_PKT_REG(hdr));
+	if (!always && e && e->hdr == hdr && !memcmp(vctx->sh_w + e->off, w, n * sizeof(uint32_t)))
 		return;
 	visfx_out(vctx, hdr);
 	for (i = 0; i < n; i++)
 		visfx_out(vctx, w[i]);
-	e = visfx_shadow_find(vctx, VISFX_PKT_REG(hdr));
 	if (!e || VISFX_PKT_COUNT(e->hdr) != n) {
 		if (e)
 			visfx_shadow_forget(vctx, VISFX_PKT_REG(hdr));
@@ -225,8 +311,7 @@ void visfx_state(struct visfx_context *vctx, uint32_t hdr, const uint32_t *w, bo
 		e = &vctx->sh[vctx->nsh++];
 		e->off = vctx->nsh_w;
 		vctx->nsh_w += n;
-		_mesa_hash_table_u64_insert(vctx->sh_index, VISFX_PKT_REG(hdr),
-					    (void *)(uintptr_t)vctx->nsh);
+		visfx_shx_insert(vctx, VISFX_PKT_REG(hdr), vctx->nsh);
 	}
 	e->hdr = hdr;
 	memcpy(vctx->sh_w + e->off, w, n * sizeof(uint32_t));
