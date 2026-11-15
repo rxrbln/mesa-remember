@@ -145,7 +145,8 @@ extern const struct visfx_feature_desc visfx_feature_desc[VISFX_F_COUNT];
 #define VISFX_FB_STIPPLE	(1u << 12)
 #define VISFX_FB_SPECULAR	(1u << 13)
 #define VISFX_FB_POFS_POINT	(1u << 14)
-#define VISFX_FB_NBITS		15
+#define VISFX_FB_SMOOTH_WIDE	(1u << 15)
+#define VISFX_FB_NBITS		16
 
 /* the register words of the fragment and raster state (visfx_state.c) */
 struct visfx_hw_state {

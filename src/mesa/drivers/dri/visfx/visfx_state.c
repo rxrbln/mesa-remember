@@ -35,6 +35,7 @@ static const char *const visfx_fb_names[VISFX_FB_NBITS] = {
 	"polygon stipple (feature stipple off)",
 	"separate specular colour (no hardware path)",
 	"polygon offset of points",
+	"smooth lines wider than 1 (the card draws them 1 wide)",
 };
 
 /* GL_NEVER .. GL_ALWAYS */
@@ -266,8 +267,25 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 	/* GL_POLYGON_SMOOTH has no register: accepted without effect as HP does (gl-raster2.md) */
 	hw->rast_enable = (ctx->Polygon.StippleFlag ? VISFX_RENA_PSTIPPLE : 0) | (tex ? VISFX_RENA_TEX : 0) |
 			  (fog ? VISFX_RENA_FOG : 0);
-	hw->line_width = visfx_fui(CLAMP(ctx->Line.Width, VISFX_SIZE_MIN, VISFX_SIZE_MAX));
-	hw->point_size = visfx_fui(CLAMP(ctx->Point.Size, VISFX_SIZE_MIN, VISFX_SIZE_MAX));
+	/*
+	 * HP's update{Point,Line}Width...: above 1 the wide bits with integer sizes up to 768;
+	 * smooth points at most 2, smooth lines 1 wide (wider ones are a software fallback)
+	 */
+	{
+		const float ps = ctx->Point.Size, lw = ctx->Line.Width;
+		float p = VISFX_SIZE_MIN, l = VISFX_SIZE_MIN;
+
+		if (ps > VISFX_SIZE_MIN) {
+			p = ctx->Point.SmoothFlag && ps >= 2.0f ? 2.0f : MIN2(VISFX_SIZE_MAX, (float)(int)(ps + 0.5f));
+			hw->rast_ctrl |= VISFX_RCTL_WIDE_POINTS;
+		}
+		if (lw > VISFX_SIZE_MIN && !ctx->Line.SmoothFlag) {
+			l = MIN2(VISFX_SIZE_MAX, (float)(int)(lw + 0.5f));
+			hw->rast_ctrl |= VISFX_RCTL_WIDE_LINES;
+		}
+		hw->point_size = visfx_fui(p);
+		hw->line_width = visfx_fui(l);
+	}
 	hw->pofs_factor = visfx_fui(ctx->Polygon.OffsetFactor);
 	hw->pofs_units = visfx_fui(ctx->Polygon.OffsetUnits);
 	/* the draw bounds (scissor included) in card rows, top first */
@@ -339,11 +357,16 @@ void visfx_prim_state(struct visfx_context *vctx, GLenum mode)
 	static const uint32_t interlock[3];
 	const uint32_t rctl = vctx->hw.rast_ctrl | (mode == GL_LINES ? VISFX_RCTL_LINES : 0);
 	const uint32_t cull = mode != GL_POLYGON ? VISFX_RCULL_NOT_POLYGON : 0;
+	/* face culling is for polygons only: points and lines keep the 0xcb0008 cull bits clear */
+	const uint32_t poly = mode <= GL_LINE_STRIP ?
+			      vctx->hw.polymode & ~(VISFX_POLY_CULL_FRONT | VISFX_POLY_CULL_BACK) :
+			      vctx->hw.polymode;
 
 	if (visfx_state_changed(vctx, VISFX_PKT(1, VISFX_RAST_CTRL), &rctl)) {
 		visfx_state1(vctx, VISFX_RAST_CTRL, rctl);
 		visfx_reg(vctx, VISFX_RAST_CTRL_LATCH, 2);
 	}
+	visfx_state1(vctx, VISFX_GA_POLYMODE, poly);
 	if (visfx_state_changed(vctx, VISFX_PKT(1, VISFX_RAST_CULL), &cull)) {
 		visfx_state(vctx, VISFX_PKT_REPEAT(3, VISFX_RAST_CULL_PRE), interlock, true);
 		visfx_state1(vctx, VISFX_RAST_CULL, cull);
@@ -457,6 +480,8 @@ void visfx_update_fallbacks(struct gl_context *ctx)
 		fb_bits |= VISFX_FB_STIPPLE;
 	if (_mesa_need_secondary_color(ctx))
 		fb_bits |= VISFX_FB_SPECULAR;
+	if (ctx->Line.SmoothFlag && ctx->Line.Width > 1.5f)
+		fb_bits |= VISFX_FB_SMOOTH_WIDE;
 
 	vctx->fallback = fb_bits;
 	if (!vctx->debug || !(fb_bits & ~vctx->fallback_seen))
