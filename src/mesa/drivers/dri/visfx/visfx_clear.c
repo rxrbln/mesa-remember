@@ -114,7 +114,7 @@ static bool visfx_fast_z_clear(struct visfx_context *vctx, struct visfx_renderbu
 		return false;
 	ds->z_tag = (ds->z_tag + 1) % 8;
 	ds->z_cw = word | VISFX_Z_TAG(ds->z_tag);
-	visfx_reg(vctx, VISFX_FG, ds->z_cw);
+	visfx_state1(vctx, VISFX_FG, ds->z_cw);
 	visfx_state1(vctx, VISFX_ZCLEAR, ds->z_cw);
 	visfx_rb_card_drawn(ds);
 	return true;
@@ -134,6 +134,8 @@ static GLbitfield visfx_clear_ds_hw(struct gl_context *ctx, GLbitfield mask)
 
 	if (!ds || !ds->ds)
 		return mask;
+	/* the surface's first use paints it, not its first draw: earlier clears would be lost */
+	visfx_rb_z_paint(vctx, ds);
 	if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask)
 		pmask |= 0xffffff00;
 	if ((mask & BUFFER_BIT_STENCIL) && fb->Visual.stencilBits)
@@ -146,6 +148,10 @@ static GLbitfield visfx_clear_ds_hw(struct gl_context *ctx, GLbitfield mask)
 		 (pmask & ~VISFX_Z_GATE) == (fb->Visual.stencilBits ? 0xffffff0f : 0xffffff00) &&
 		 (ds->z_tag + 1) % 8)
 		ok = visfx_fast_z_clear(vctx, ds, word);
+	/* some planes only over words of an older tag: the host clear substitutes the clear word */
+	else if (ds->z_tag && (pmask & ~VISFX_Z_GATE) !=
+				      (fb->Visual.stencilBits ? 0xffffff0f : 0xffffff00))
+		return mask;
 	else {
 		/* filled words are current: the tag goes with them */
 		if (pmask == (fb->Visual.stencilBits ? 0xffffff8f : 0xffffff80) && !x && !y &&

@@ -738,7 +738,7 @@ static void visfx_window_matrix(GLfloat W[16], GLfloat zmax)
 	W[10] = zmax;
 }
 
-#define VISFX_XFORM_DW	(16 * 2 + 6 + 3 + 2 * 17 + 3 + 5 + 2 + 2)
+#define VISFX_XFORM_DW	(16 * 2 + 6 + 3 + 2 * 18 + 3 + 5 + 2 + 2)
 
 /*
  * legoSetupHardwareAccess (gl-buffers.md): colour descriptor D as the 2D destination
@@ -785,6 +785,8 @@ static void visfx_emit_binding(struct visfx_context *vctx, struct visfx_renderbu
 		vctx->z_bound = true;
 		/* the surface's clear word and the tag compare (initFastClears) */
 		visfx_state1(vctx, VISFX_ZCLEAR, ds->z_cw | VISFX_Z_TAG(ds->z_tag));
+		/* stale tags read as 0xa0083c as well, which 2D fills overwrite */
+		visfx_state1(vctx, VISFX_FG, ds->z_cw | VISFX_Z_TAG(ds->z_tag));
 		visfx_state1(vctx, VISFX_FC_MODE, VISFX_FC_TAGS);
 		vctx->fc_tags_on = true;
 	}

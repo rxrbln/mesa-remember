@@ -202,6 +202,8 @@ static void visfx_rb_fetch(struct visfx_context *vctx, struct visfx_renderbuffer
 
 	if (vrb->host_valid || vrb->noxfer)
 		return;
+	if (vrb->ds)
+		visfx_rb_z_paint(vctx, vrb);
 	visfx_rb_make_real(vctx, vrb);
 	if (whole) {
 		y = 0;
@@ -233,6 +235,9 @@ void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb)
 	if (!visfx_rb_on_card(vrb) || !vrb->host_dirty || !vrb->stage || vrb->noxfer)
 		return;
 	rb = &vrb->base.Base;
+	/* painted before the host words land: a later first draw would paint over them */
+	if (vrb->ds)
+		visfx_rb_z_paint(vctx, vrb);
 	visfx_cmd_flush(vctx, 0);
 	if (vrb->ds)
 		visfx_ds_gate(vrb, 0, rb->Height, true);

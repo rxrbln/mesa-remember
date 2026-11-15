@@ -296,7 +296,7 @@ static inline void visfx_2d_begin(struct visfx_context *vctx)
 	static const uint32_t regs[] = { VISFX_DST_BMAP, VISFX_DST_DESC, VISFX_SRC_BMAP, VISFX_CMD,
 					 VISFX_SRC_FMT, VISFX_PIX_OFFSET, VISFX_CLIP_MIN,
 					 VISFX_REG_9211E8, VISFX_ZBUF(0), VISFX_GL_CMASK, VISFX_ORIGIN3D,
-					 VISFX_GL_BLEND, VISFX_GL_DEPTH, VISFX_GL_STENCIL };
+					 VISFX_GL_BLEND, VISFX_GL_DEPTH, VISFX_GL_STENCIL, VISFX_FG };
 	unsigned i;
 
 	visfx_3d_end(vctx);
