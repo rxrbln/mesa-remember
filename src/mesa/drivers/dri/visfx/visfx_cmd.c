@@ -18,6 +18,8 @@
 
 #define VISFX_CMD_INITIAL	1024
 #define VISFX_CMD_DEFAULT_MAX	(64 * 1024)
+/* room kept for the batch end: 0x9211e8, 0x92113c = fbm 2 */
+#define VISFX_CMD_TAIL_DW	4
 
 struct visfx_shadow_ent {
 	uint32_t hdr;		/* count, flags, register; 0: forgotten */
@@ -54,8 +56,8 @@ bool visfx_cmd_init(struct visfx_context *vctx)
 {
 	vctx->rt_next = 0;
 	memset(vctx->rt_owner, 0xff, sizeof(vctx->rt_owner));
-	vctx->max_dw = vctx->screen->max_submit_dw ? (unsigned)MIN2(vctx->screen->max_submit_dw, 1u << 24)
-						   : VISFX_CMD_DEFAULT_MAX;
+	vctx->max_dw = (vctx->screen->max_submit_dw ? (unsigned)MIN2(vctx->screen->max_submit_dw, 1u << 24)
+						    : VISFX_CMD_DEFAULT_MAX) - VISFX_CMD_TAIL_DW;
 	vctx->cmd_count = 0;
 	vctx->sh_index = _mesa_hash_table_u64_create(NULL);
 	return vctx->sh_index &&
@@ -252,6 +254,16 @@ void visfx_cmd_flush(struct visfx_context *vctx, uint32_t flags)
 
 	if (!vctx->cmd_count)
 		return;
+	/* X's clip gated 2D reads 0x92113c: fbm 2 back after a private Z */
+	if (vctx->z_bound &&
+	    (vctx->cmd_count + VISFX_CMD_TAIL_DW <= vctx->cmd_size ||
+	     visfx_grow(&vctx->cmd, &vctx->cmd_size, vctx->cmd_count + VISFX_CMD_TAIL_DW,
+			vctx->max_dw + VISFX_CMD_TAIL_DW))) {
+		visfx_reg(vctx, VISFX_REG_9211E8, 0);
+		visfx_reg(vctx, VISFX_ZBIND, (uint32_t)vs->clip_bmap);
+		vctx->z_bound = false;
+		visfx_shadow_forget(vctx, VISFX_REG_9211E8);
+	}
 	if (vctx->dump) {
 		visfx_cmd_dump("restore", vctx->rst, vctx->rst_count);
 		visfx_cmd_dump("batch", vctx->cmd, vctx->cmd_count);

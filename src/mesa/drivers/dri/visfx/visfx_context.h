@@ -33,6 +33,7 @@ struct visfx_screen {
 	struct visfx_context *last_ctx;	/* whose state the card holds for this fd */
 	uint64_t sti_id, width, height, card_mem, max_submit_dw;
 	uint64_t screen_bmap, screen_fmt;
+	uint64_t clip_bmap;		/* fbm 2, X's clip planes, 0: card Z off */
 	bool stereo;			/* right eye screen objects (VISFX_PARAM_STEREO_BUFFERS) */
 	unsigned features;		/* 1 << VISFX_F_* switched on */
 	char renderer[64];
@@ -55,6 +56,7 @@ struct visfx_renderbuffer {
 	bool fast_cleared;	/* Z cleared by the fast clear, pixels not real yet */
 	int fc_x, fc_y, fc_w, fc_h;	/* its card rectangle */
 	uint32_t fc_word;
+	bool z_painted;		/* gate bit 7 set over the whole Z surface */
 };
 
 #define VISFX_RB_CLASS		0x7f5a0001
@@ -188,6 +190,7 @@ struct visfx_context {
 	struct visfx_hw_state hw;	/* words of the next hardware draw */
 	GLfloat zmax;			/* depth buffer maximum of the bound Z buffer, 1 without */
 	uint32_t frag_src;		/* 0xa00858 of the next draw (texture word or 0x94) */
+	bool z_bound;			/* 0x92113c holds a private Z: fbm 2 back at the batch end */
 	bool depth_bits_valid;		/* hw.depth bits 9/8 computed once */
 	uint32_t tex_param, tex_env;	/* shadows of 0xce5810 / 0xd20420 */
 	uint32_t tex_levels;		/* shadow of 0xce5060 */
@@ -279,6 +282,7 @@ bool visfx_rb_flipped(const struct visfx_renderbuffer *vrb);
 void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
 void visfx_rb_card_drawn(struct visfx_renderbuffer *vrb);
 void visfx_rb_make_real(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
+void visfx_rb_z_paint(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
 struct visfx_renderbuffer *visfx_fb_ds(struct gl_framebuffer *fb);
 struct visfx_renderbuffer *visfx_fb_card_ds(struct visfx_context *vctx, struct gl_framebuffer *fb);
 unsigned visfx_fb_card_targets(struct visfx_context *vctx, struct gl_framebuffer *fb,

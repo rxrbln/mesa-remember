@@ -45,7 +45,7 @@ struct visfx_renderbuffer *visfx_fb_card_ds(struct visfx_context *vctx, struct g
 	struct visfx_renderbuffer *ds = visfx_fb_ds(fb);
 	const struct gl_renderbuffer *drb, *srb;
 
-	if (!ds || !visfx_has(vctx, VISFX_F_DEPTH) || !visfx_rb_on_card(ds) ||
+	if (!ds || !visfx_has(vctx, VISFX_F_DEPTH) || !vctx->screen->clip_bmap || !visfx_rb_on_card(ds) ||
 	    fb->Visual.stencilBits > VISFX_STENCIL_BITS)
 		return NULL;
 	drb = fb->Attachment[BUFFER_DEPTH].Renderbuffer;

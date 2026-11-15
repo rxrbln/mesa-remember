@@ -69,6 +69,10 @@
 #define  VISFX_FC_WRITE			0x20000
 #define  VISFX_FC_RESOLVE		0x60000
 #define VISFX_ZCLEAR			0x921108	/* the Z clear word (bind and doFastZClear) */
+/* Z / clip plane surface of 3D and the 2D clip gate: fbm 2 for windows, aux Z per drawable (gl-min-depth.md) */
+#define VISFX_ZBIND			0x92113c
+/* Z word bit 7: the clip plane write gate, 1 = writable */
+#define  VISFX_Z_GATE			0x80
 /* rectangle engine self copy of makeZPixelsReal: size, origin, source + start */
 #define VISFX_RECT_SIZE2		0xb24000
 #define VISFX_RECT_ORIGIN2		0xb20000

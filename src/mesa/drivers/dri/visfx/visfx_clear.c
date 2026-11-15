@@ -42,7 +42,8 @@ static bool visfx_fill(struct visfx_context *vctx, struct visfx_renderbuffer *vr
 	if (!visfx_cmd_space(vctx, VISFX_FILL_DW))
 		return false;
 	visfx_2d_begin(vctx);
-	visfx_reg(vctx, VISFX_OP_MARK, VISFX_OP_BEGIN);
+	/* the clip plane gate only for the screen; private buffers and Z fill ungated */
+	visfx_reg(vctx, VISFX_OP_MARK, vrb->bo->bmap == vctx->screen->screen_bmap ? VISFX_OP_BEGIN : 0);
 	/* the X fill expects GXcopy in the ROP word, which GL blend state shares (0xd21110 alias) */
 	visfx_reg(vctx, VISFX_ROP, 0);
 	visfx_reg(vctx, VISFX_PMASK, pmask);
@@ -89,6 +90,15 @@ void visfx_rb_make_real(struct visfx_context *vctx, struct visfx_renderbuffer *v
 	visfx_reg(vctx, VISFX_RECT_SRC_START, VISFX_XY(vrb->fc_x, vrb->fc_y));
 	visfx_reg(vctx, VISFX_FC_MODE, 0);
 	visfx_rb_card_drawn(vrb);
+}
+
+/* a new Z surface: gate bit 7 and the far plane over all of it before its first binding */
+void visfx_rb_z_paint(struct visfx_context *vctx, struct visfx_renderbuffer *vrb)
+{
+	if (!vrb || vrb->z_painted)
+		return;
+	vrb->z_painted = visfx_fill(vctx, vrb, 0, 0, vrb->base.Base.Width, vrb->base.Base.Height,
+				    VISFX_ZWORD(0xffffff, 0) | VISFX_Z_GATE, 0xffffffff);
 }
 
 /* doFastZClear: 0x9211c4 / 0x9211c8 / 0x921108 take the clear word, made real before the next use */
@@ -159,8 +169,8 @@ static GLbitfield visfx_clear_ds_hw(struct gl_context *ctx, GLbitfield mask)
 	struct visfx_renderbuffer *ds = visfx_fb_card_ds(vctx, fb);
 	const int x = fb->_Xmin, y = fb->_Ymin, w = fb->_Xmax - fb->_Xmin, h = fb->_Ymax - fb->_Ymin;
 	const uint32_t word = VISFX_ZWORD((uint32_t)(ctx->Depth.Clear * 16777215.0 + 0.5),
-					  ctx->Stencil.Clear & 0xf);
-	uint32_t pmask = 0;
+					  ctx->Stencil.Clear & 0xf) | VISFX_Z_GATE;
+	uint32_t pmask = VISFX_Z_GATE;
 	bool ok;
 
 	if (!ds || !ds->ds)
@@ -169,9 +179,9 @@ static GLbitfield visfx_clear_ds_hw(struct gl_context *ctx, GLbitfield mask)
 		pmask |= 0xffffff00;
 	if ((mask & BUFFER_BIT_STENCIL) && fb->Visual.stencilBits)
 		pmask |= ctx->Stencil.WriteMask[0] & 0xf;
-	if (w <= 0 || h <= 0 || !pmask)
+	if (w <= 0 || h <= 0 || pmask == VISFX_Z_GATE)
 		ok = true;
-	else if (visfx_has(vctx, VISFX_F_FASTCLEAR) && pmask == (fb->Visual.stencilBits ? 0xffffff0f : 0xffffff00))
+	else if (visfx_has(vctx, VISFX_F_FASTCLEAR) && (pmask & ~VISFX_Z_GATE) == (fb->Visual.stencilBits ? 0xffffff0f : 0xffffff00))
 		ok = visfx_fast_z_clear(vctx, ds, x, y, w, h, word);
 	else
 		ok = visfx_fill(vctx, ds, x, y, w, h, word, pmask);

@@ -301,7 +301,7 @@ static void visfx_window_matrix(GLfloat W[16], GLfloat zmax)
 	W[10] = zmax;
 }
 
-#define VISFX_XFORM_DW	(14 * 2 + 6 + 3 + 2 * 17 + 3 + 5 + 2 + 2)
+#define VISFX_XFORM_DW	(16 * 2 + 6 + 3 + 2 * 17 + 3 + 5 + 2 + 2)
 
 /*
  * legoSetupHardwareAccess (gl-buffers.md): colour descriptor D as the 2D destination
@@ -339,9 +339,13 @@ static void visfx_emit_binding(struct visfx_context *vctx, struct visfx_renderbu
 		visfx_state1(vctx, VISFX_ZCLEAR, 0x100);
 	/* record word 1 as the Z descriptor of all five records, 0x921108 the clear word */
 	if (ds) {
+		/* fast clear words 0 as HP's init; the Z surface itself through 0x92113c */
 		for (k = 0; k < 5; k++)
-			z[k] = ds->bo->bmap;
+			z[k] = 0;
 		visfx_state(vctx, VISFX_PKT(5, VISFX_ZBUF(0)), z, false);
+		visfx_reg(vctx, VISFX_REG_9211E8, 0);
+		visfx_reg(vctx, VISFX_ZBIND, ds->bo->bmap);
+		vctx->z_bound = true;
 		visfx_state1(vctx, VISFX_ZCLEAR,
 			     VISFX_ZWORD((uint32_t)(vctx->ctx.Depth.Clear * 16777215.0 + 0.5),
 					 vctx->ctx.Stencil.Clear & 0xf));
@@ -423,6 +427,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 		visfx_rb_push(vctx, t[k]);
 	}
 	visfx_rb_make_real(vctx, ds);
+	visfx_rb_z_paint(vctx, ds);
 	visfx_rb_push(vctx, ds);
 	if (tex && !visfx_tex_prepare(vctx))
 		return false;
@@ -589,6 +594,7 @@ bool visfx_draw_depth_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w
 
 	visfx_rb_make_real(vctx, target);
 	visfx_rb_make_real(vctx, ds);
+	visfx_rb_z_paint(vctx, ds);
 	visfx_rb_push(vctx, target);
 	visfx_rb_push(vctx, ds);
 	for (j = 0; j < height; j++) {

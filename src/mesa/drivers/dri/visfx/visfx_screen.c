@@ -266,6 +266,8 @@ static const __DRIconfig **visfx_init_screen(__DRIscreen *driScreen)
 	if (visfx_getparam(vs->fd, VISFX_PARAM_CARD_MEM, &vs->card_mem))
 		vs->card_mem = 0;
 	vs->stereo = !visfx_getparam(vs->fd, VISFX_PARAM_STEREO_BUFFERS, &v) && v;
+	if (visfx_getparam(vs->fd, VISFX_PARAM_STATIC_BMAP(2), &vs->clip_bmap))
+		vs->clip_bmap = 0;
 	if (visfx_getparam(vs->fd, VISFX_PARAM_SCREEN_BMAP, &vs->screen_bmap) ||
 	    visfx_getparam(vs->fd, VISFX_PARAM_SCREEN_FMT, &vs->screen_fmt))
 		vs->screen_bmap = vs->screen_fmt = 0;
