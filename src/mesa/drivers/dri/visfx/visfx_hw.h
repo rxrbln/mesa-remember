@@ -234,6 +234,8 @@
 /* primitives, legoGaBegin / legoGaEnd (gl-vertex.md, verified) */
 #define VISFX_GA_PRIM			0xcb0020	/* raw GL mode, GL_POINTS .. GL_POLYGON */
 #define VISFX_GA_END			0xca0800
+/* current edge flag 0 / 1: _hpDSM_glEdgeFlag, legoGaSetVapiState; GL_LINE polygons hide 0 edges */
+#define VISFX_GA_EDGEFLAG		0xca0400
 #define  VISFX_GA_END_WORD		0xdeadbeef
 
 /* immediate mode attribute registers, legoInitGaState table (gl-vertex.md, verified) */

@@ -287,7 +287,7 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 
 unsigned visfx_state_emit_dw(void)
 {
-	return 17 * 2 + 2 + 3 + 4 + 6 + 4 * 9;
+	return 18 * 2 + 2 + 3 + 4 + 6 + 4 * 9;
 }
 
 /* the colour mask 0xe0084c goes with the transform setup (visfx_render.c) */
@@ -313,6 +313,7 @@ void visfx_state_emit(struct visfx_context *vctx)
 	visfx_state1(vctx, VISFX_GA_LINE_WIDTH, hw->line_width);
 	visfx_state1(vctx, VISFX_GL_LSTIPPLE, hw->lstipple);
 	visfx_state1(vctx, VISFX_GL_RAST_ENABLE, hw->rast_enable);
+	visfx_state1(vctx, VISFX_GA_EDGEFLAG, vctx->ctx.Current.Attrib[VERT_ATTRIB_EDGEFLAG][0] != 0.0f);
 	if (hw->rast_enable & VISFX_RENA_PSTIPPLE) {
 		unsigned k;
 
@@ -362,7 +363,7 @@ void visfx_hw_init_emit(struct visfx_context *vctx)
 	vctx->zmax = vctx->ctx.Visual.depthBits ? VISFX_ZMAX : 1.0f;
 	vctx->frag_src = VISFX_FRAG_SRC_DEFAULT;
 
-	if (!visfx_cmd_space(vctx, 46 * 2 + 4 + 5))
+	if (!visfx_cmd_space(vctx, 47 * 2 + 4 + 5))
 		return;
 	/* legoInitMiscHardware */
 	visfx_reg(vctx, VISFX_BYTE_LANE_W, VISFX_LANE_DEFAULT);
@@ -394,6 +395,7 @@ void visfx_hw_init_emit(struct visfx_context *vctx)
 	visfx_reg(vctx, VISFX_GA_LIGHT_FOG, VISFX_LF_BASE);
 	visfx_reg(vctx, VISFX_RAST_CULL_PRE, 0);
 	visfx_reg(vctx, VISFX_GA_RAST, VISFX_RAST_BASE);
+	visfx_state1(vctx, VISFX_GA_EDGEFLAG, 1);
 	visfx_state1(vctx, VISFX_INIT_CB4000, 0);
 	visfx_reg(vctx, VISFX_GA_DEPTH_RANGE, 0);
 	visfx_reg(vctx, VISFX_GA_DEPTH_RANGE + 4, visfx_fui(vctx->zmax));

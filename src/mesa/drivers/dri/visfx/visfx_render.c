@@ -678,6 +678,9 @@ void visfx_3d_end(struct visfx_context *vctx)
 	visfx_state1(vctx, VISFX_FRAG_SRC, 0);
 	visfx_state1(vctx, VISFX_2D_TEX_CTRL, 0);
 	visfx_state1(vctx, VISFX_2D_RAST_ENABLE, 1);
+	/* the 3D words at the +0x400000 alias now hold these: sent again by the next draw */
+	visfx_shadow_forget(vctx, VISFX_TEX_CTRL);
+	visfx_shadow_forget(vctx, VISFX_GL_RAST_ENABLE);
 	if (vctx->reset_tex) {
 		const uint32_t rctl = vctx->hw.rast_ctrl & ~VISFX_RCTL_TEX;
 
