@@ -179,6 +179,7 @@
 #define VISFX_GL_LSTIPPLE		0xd01200	/* (factor - 1) << 16 | pattern */
 /* polygon stipple (gl-raster2.md): enable in 0xe00404 (other fields 0 as legoInitMiscHardware) */
 #define VISFX_GL_RAST_ENABLE		0xe00404
+#define  VISFX_RENA_BASE			(1u << 0)	/* HP's clear path value; role inferred: smooth line ends, black with tex / fog */
 #define  VISFX_RENA_PSTIPPLE		(1u << 10)
 #define  VISFX_RENA_TEX			(1u << 28)	/* set with texturing (legoUpdateTextureState) */
 #define  VISFX_RENA_FOG			(1u << 22)	/* set while fog is on (gl-min-fog.md) */
