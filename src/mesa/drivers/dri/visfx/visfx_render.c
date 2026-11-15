@@ -381,7 +381,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	if (!visfx_cmd_space(vctx, total))
 		return false;
 
-	visfx_state_compute(ctx, &vctx->hw);
+	visfx_state_compute(ctx, &vctx->hw, !win && ctx->Fog.Enabled);
 	visfx_state_emit(vctx);
 	visfx_emit_binding(vctx, target, ds);
 	if (win) {
@@ -421,14 +421,14 @@ static GLboolean visfx_tnl_stage_run(struct gl_context *ctx, struct tnl_pipeline
 	return !visfx_hw_draw(ctx, false);
 }
 
-/* window space after Mesa's transform; clipped buffers go through tnl's clipper */
+/* window space after Mesa's transform; clipped buffers go through tnl's clipper, fog needs eye distance */
 static GLboolean visfx_win_stage_run(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 	const struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
 
 	(void)stage;
-	if (!visfx_has(vctx, VISFX_F_DRAW) || vctx->fallback ||
+	if (!visfx_has(vctx, VISFX_F_DRAW) || vctx->fallback || ctx->Fog.Enabled ||
 	    !VB->NdcPtr || VB->ClipOrMask)
 		return GL_TRUE;
 	return !visfx_hw_draw(ctx, true);

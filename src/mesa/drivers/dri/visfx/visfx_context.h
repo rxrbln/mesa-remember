@@ -129,6 +129,9 @@ struct visfx_hw_state {
 	uint32_t polymode, rast, rast_ctrl, lstipple, light_fog;
 	uint32_t line_width, point_size, pofs_factor, pofs_units;
 	uint32_t cull_face;
+	uint32_t scissor[2];
+	bool fog;
+	uint32_t fog_code, fog_color, fog_params[5];
 };
 
 struct visfx_context {
@@ -263,7 +266,7 @@ void visfx_clear(struct gl_context *ctx, GLbitfield mask);
 /* visfx_state.c */
 void visfx_init_state_funcs(struct dd_function_table *functions);
 void visfx_update_fallbacks(struct gl_context *ctx);
-void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw);
+void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool fog);
 unsigned visfx_state_emit_dw(void);
 void visfx_state_emit(struct visfx_context *vctx);
 

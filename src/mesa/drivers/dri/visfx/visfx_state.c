@@ -6,6 +6,7 @@
  * legoUpdateFragOpState / legoUpdateRastState words (gl-3d-state.md); tests without an
  * enable bit go as always passing, stipple off as the solid pattern.
  */
+#include <float.h>
 #include <stdio.h>
 
 #include "main/framebuffer.h"
@@ -30,8 +31,8 @@ static const char *const visfx_fb_names[VISFX_FB_NBITS] = {
 	"scissor (clip rectangle 0xe00900 inferred)",
 	"blend equation, separate or constant factors",
 	"face culling (cull enable register open)",
-	"polygon mode (edge flag attribute open)",
-	"polygon stipple / smooth",
+	"polygon mode with edge flags (edge flag attribute open)",
+	"polygon stipple / smooth (no register found)",
 	"separate specular colour",
 	"polygon offset of points",
 };
@@ -117,8 +118,48 @@ static uint32_t visfx_poly_mode(GLenum m)
 	return m == GL_POINT ? 2 : m == GL_LINE ? 1 : 0;
 }
 
-void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw)
+/*
+ * legoUpdateFragOpState fog (gl-3d-state.md): EXP / EXP2 density term and cut off, LINEAR
+ * scale, start, end; words to fr8, fr9, fr4, fr6, fr5 (placement partly inferred)
+ */
+static void visfx_fog_words(const struct gl_context *ctx, struct visfx_hw_state *hw)
 {
+	const float d = ctx->Fog.Density;
+	float p[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+	unsigned k;
+
+	switch (ctx->Fog.Mode) {
+	case GL_LINEAR: {
+		float s = MIN2(ctx->Fog.Start, ctx->Fog.End), e = MAX2(ctx->Fog.Start, ctx->Fog.End);
+
+		/* inferred: start / end / scale in fr4 / fr6 / fr5 as the EXP cut off and term */
+		p[2] = s;
+		p[3] = e;
+		p[4] = e > s ? -1.0f / (e - s) : -1.0f;
+		hw->fog_code = 1;
+		break;
+	}
+	case GL_EXP:
+		p[3] = d > 0.0f ? 177.0f / d : FLT_MAX;
+		p[4] = d * 1.4426950f;
+		hw->fog_code = 2;
+		break;
+	default:
+		p[3] = d > 0.0f ? 13.304134f / d : FLT_MAX;
+		p[4] = d * 1.2011224f;
+		hw->fog_code = 3;
+		break;
+	}
+	for (k = 0; k < 5; k++)
+		hw->fog_params[k] = visfx_fui(p[k]);
+	hw->fog_color = (uint32_t)(CLAMP(ctx->Fog.Color[0], 0.0f, 1.0f) * 255.0f + 0.5f) << 16 |
+			(uint32_t)(CLAMP(ctx->Fog.Color[1], 0.0f, 1.0f) * 255.0f + 0.5f) << 8 |
+			(uint32_t)(CLAMP(ctx->Fog.Color[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+
+void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool fog)
+{
+	const struct gl_framebuffer *fb = ctx->DrawBuffer;
 	struct visfx_context *vctx = visfx_context(ctx);
 	const bool stencil = _mesa_stencil_is_enabled(ctx);
 	const bool da = visfx_dst_alpha(ctx);
@@ -180,9 +221,11 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw)
 		       VISFX_POLY_BACK(visfx_poly_mode(ctx->Polygon.BackMode)) |
 		       (ctx->Polygon.FrontFace == GL_CW ? VISFX_POLY_CW : 0) | visfx_tex_poly_bits(ctx);
 	hw->rast = (ctx->Light.ShadeModel == GL_FLAT ? VISFX_RAST_FLAT : 0) |
+		   (ctx->Polygon.OffsetPoint ? VISFX_RAST_OFS_POINT : 0) |
 		   (ctx->Polygon.OffsetLine ? VISFX_RAST_OFS_LINE : 0) |
 		   (ctx->Polygon.OffsetFill ? VISFX_RAST_OFS_FILL : 0);
-	hw->rast_ctrl = (ctx->Polygon.OffsetLine || ctx->Polygon.OffsetFill ? VISFX_RCTL_POFS : 0) |
+	hw->rast_ctrl = (ctx->Polygon.OffsetPoint || ctx->Polygon.OffsetLine || ctx->Polygon.OffsetFill ?
+			 VISFX_RCTL_POFS : 0) |
 			(ctx->Line.SmoothFlag ? VISFX_RCTL_LINE_SMOOTH : 0) |
 			(ctx->Point.SmoothFlag ? VISFX_RCTL_POINT_SMOOTH : 0);
 	hw->lstipple = ctx->Line.StippleFlag ?
@@ -192,12 +235,25 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw)
 	hw->point_size = visfx_fui(CLAMP(ctx->Point.Size, VISFX_SIZE_MIN, VISFX_SIZE_MAX));
 	hw->pofs_factor = visfx_fui(ctx->Polygon.OffsetFactor);
 	hw->pofs_units = visfx_fui(ctx->Polygon.OffsetUnits);
-	hw->cull_face = ctx->Polygon.CullFaceMode;
+	/* inferred: culling off as 0 in the raw GL enum register */
+	hw->cull_face = ctx->Polygon.CullFlag ? ctx->Polygon.CullFaceMode : 0;
+	/* the draw bounds (scissor included) in card rows, top first */
+	hw->scissor[0] = VISFX_XY(fb->_Xmin, (int)fb->Height - fb->_Ymax);
+	hw->scissor[1] = VISFX_XY(fb->_Xmax, (int)fb->Height - fb->_Ymin);
+	hw->fog = fog;
+	hw->light_fog = 0;
+	if (fog) {
+		visfx_fog_words(ctx, hw);
+		hw->light_fog |= ctx->Fog.Mode == GL_LINEAR ? VISFX_FOG_LINEAR :
+				 ctx->Fog.Mode == GL_EXP ? VISFX_FOG_EXP : VISFX_FOG_EXP2;
+	} else {
+		hw->fog_code = 0;
+	}
 }
 
 unsigned visfx_state_emit_dw(void)
 {
-	return 12 * 2 + 3 + 4;
+	return 16 * 2 + 3 + 4 + 6;
 }
 
 /* the colour mask 0xe0084c goes with the transform setup (visfx_render.c) */
@@ -220,6 +276,14 @@ void visfx_state_emit(struct visfx_context *vctx)
 	visfx_state(vctx, VISFX_PKT(2, VISFX_GA_POINT_SIZE), ps, false);
 	visfx_state1(vctx, VISFX_GA_LINE_WIDTH, hw->line_width);
 	visfx_state1(vctx, VISFX_GL_LSTIPPLE, hw->lstipple);
+	visfx_state1(vctx, VISFX_SCISSOR_MIN, hw->scissor[0]);
+	visfx_state1(vctx, VISFX_SCISSOR_MAX, hw->scissor[1]);
+	/* inferred: the fog code alone in the texture control word, its other fields open */
+	visfx_state1(vctx, VISFX_TEX_CTRL, hw->fog_code);
+	if (hw->fog) {
+		visfx_state1(vctx, VISFX_GL_FOG_COLOR, hw->fog_color);
+		visfx_state(vctx, VISFX_PKT(5, VISFX_GA_FOG_PARAMS), hw->fog_params, false);
+	}
 	/* the interlock precedes every cull face write (legoUpdateRastState) */
 	if (visfx_state_changed(vctx, VISFX_PKT(1, VISFX_RAST_CULL), &hw->cull_face)) {
 		visfx_state(vctx, VISFX_PKT_REPEAT(3, VISFX_RAST_CULL_PRE), interlock, true);
@@ -252,26 +316,27 @@ void visfx_update_fallbacks(struct gl_context *ctx)
 		fb_bits |= VISFX_FB_TEXTURE;
 	if (ctx->Light.Enabled && ctx->Light.Model.TwoSide)
 		fb_bits |= VISFX_FB_TWOSIDE;
-	if (ctx->Fog.Enabled)
+	if (ctx->Fog.Enabled && !visfx_has(vctx, VISFX_F_FOG))
 		fb_bits |= VISFX_FB_FOG;
 	if (_mesa_stencil_is_enabled(ctx) && !ds_hw)
 		fb_bits |= VISFX_FB_STENCIL;
 	if (ctx->Depth.Test && fb && fb->Visual.depthBits && !ds_hw)
 		fb_bits |= VISFX_FB_DEPTH;
-	if (ctx->Scissor.EnableFlags)
+	if (ctx->Scissor.EnableFlags && !visfx_has(vctx, VISFX_F_SCISSOR))
 		fb_bits |= VISFX_FB_SCISSOR;
 	if (!visfx_blend_ok(ctx))
 		fb_bits |= VISFX_FB_BLEND;
-	if (ctx->Polygon.CullFlag)
+	if (ctx->Polygon.CullFlag && !visfx_has(vctx, VISFX_F_CULL))
 		fb_bits |= VISFX_FB_CULL;
-	if (ctx->Polygon.FrontMode != GL_FILL || ctx->Polygon.BackMode != GL_FILL)
+	/* outlines on the card without edge flag words: only with all edge flags set (inferred) */
+	if ((ctx->Polygon.FrontMode != GL_FILL || ctx->Polygon.BackMode != GL_FILL) &&
+	    (ctx->Current.Attrib[VERT_ATTRIB_EDGEFLAG][0] != 1.0f ||
+	     (ctx->Array.VAO->Enabled & VERT_BIT_EDGEFLAG)))
 		fb_bits |= VISFX_FB_UNFILLED;
 	if (ctx->Polygon.StippleFlag || ctx->Polygon.SmoothFlag)
 		fb_bits |= VISFX_FB_STIPPLE;
 	if (_mesa_need_secondary_color(ctx))
 		fb_bits |= VISFX_FB_SPECULAR;
-	if (ctx->Polygon.OffsetPoint)
-		fb_bits |= VISFX_FB_POFS_POINT;
 
 	vctx->fallback = fb_bits;
 	if (!vctx->debug || !(fb_bits & ~vctx->fallback_seen))

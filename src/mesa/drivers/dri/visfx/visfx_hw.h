@@ -109,6 +109,16 @@
 #define  VISFX_RAST_FLAT		(1u << 20)
 #define  VISFX_RAST_OFS_LINE		(1u << 17)
 #define  VISFX_RAST_OFS_FILL		(1u << 16)
+/* point offset as bit 18 of the 18..16 group 0xe0040c tests (inferred) */
+#define  VISFX_RAST_OFS_POINT		(1u << 18)
+/* fog: one hot mode in 0xcb0010, code in 0xce5800 bits 1..0, colour, 5 parameter floats */
+#define  VISFX_FOG_EXP2			(1u << 30)
+#define  VISFX_FOG_EXP			(1u << 29)
+#define  VISFX_FOG_LINEAR		(1u << 28)
+#define VISFX_GA_FOG_PARAMS		0xc80e18
+/* scissor merged into the clip rectangle, x1 << 16 | y1, x2 << 16 | y2 (legoWindowSetup) */
+#define VISFX_SCISSOR_MIN		0xe00900
+#define VISFX_SCISSOR_MAX		0xe00904
 #define VISFX_GA_POFS_FACTOR		0xc80f4c
 #define VISFX_GA_POFS_UNITS		0xc80f8c
 #define VISFX_GA_POINT_SIZE		0xcc0410	/* the same float to 0xcc0410 and 0xcc0414 */

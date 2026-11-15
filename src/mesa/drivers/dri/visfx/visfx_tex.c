@@ -421,7 +421,7 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 		c[i] = (uint32_t)(CLAMP(u->EnvColor[i], 0.0f, 1.0f) * 255.0f);
 	visfx_state1(vctx, VISFX_TEX_ENV_COLOR, c[3] << 24 | c[0] << 16 | c[1] << 8 | c[2]);
 
-	/* stub: the control word 0xce5800 is open, not sent */
+	/* the control word 0xce5800 carries only the fog code (visfx_state.c), its texture fields are open */
 	n = visfx_tex_levels(t, &k0);
 	for (i = 0; i < n; i++)
 		visfx_state1(vctx, VISFX_TEX_LEVEL(k0 - i), vt->lv[t->Attrib.BaseLevel + i].bo->bmap);
