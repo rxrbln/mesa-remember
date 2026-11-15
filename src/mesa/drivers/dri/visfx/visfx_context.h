@@ -159,6 +159,7 @@ struct visfx_context {
 	bool dump;			/* VISFX_DUMP: packets to stderr */
 	bool sync;			/* VISFX_SYNC: idle wait after every batch */
 	bool warned_xfer;
+	struct visfx_bo *scratch;	/* SYSTEM staging of pixel rectangles */
 	bool front_dirty;		/* front buffer drawn since the last flushFrontBuffer */
 
 	struct visfx_hw_state hw;	/* words of the next hardware draw */
@@ -250,6 +251,11 @@ void visfx_sync_framebuffer(struct visfx_context *vctx, struct gl_framebuffer *f
 void visfx_init_buffer_funcs(struct dd_function_table *functions);
 void visfx_span_render_start(struct gl_context *ctx);
 void visfx_span_render_finish(struct gl_context *ctx);
+
+bool visfx_scratch(struct visfx_context *vctx, uint64_t size);
+
+/* visfx_pixel.c */
+void visfx_init_pixel_funcs(struct dd_function_table *functions);
 
 /* visfx_clear.c */
 void visfx_clear(struct gl_context *ctx, GLbitfield mask);

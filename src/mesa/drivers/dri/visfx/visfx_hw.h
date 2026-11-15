@@ -21,9 +21,17 @@
 #define VISFX_PKT_REG(h)		((h) & 0xffffff)
 
 #define VISFX_XY(x, y)			(((uint32_t)(x) << 16) | ((uint32_t)(y) & 0xffff))
+/* origin words (0xa00818) carry y in the high half */
+#define VISFX_YX(x, y)			(((uint32_t)(y) << 16) | ((uint32_t)(x) & 0xffff))
+
+/* screen to screen copy, legoFbToFb_FullDepthBlt: source, destination, size + start */
+#define VISFX_RECT_SRC			0xb3c010
+#define VISFX_RECT_DST			0xb3c000
+#define VISFX_RECT_SIZE_START		0xb3cc08
 
 /* 2D solid fill, legoSolid_PolyFillRect (x-2d.md, verified) */
 #define VISFX_ROP			0x921110
+#define  VISFX_ROP_ENABLE		0x02000000	/* | GX function, only when not GXcopy */
 #define VISFX_OP_MARK			0x921114
 #define  VISFX_OP_BEGIN			0x80000001
 #define  VISFX_OP_END			0x00000000
@@ -31,6 +39,7 @@
 #define VISFX_CMD			0xa00808
 #define  VISFX_CMD_SOLID		0x05000880
 #define VISFX_PIX_OFFSET		0xa00818
+#define VISFX_COPY_MASK			0xa0082c
 #define VISFX_FG			0xa0083c
 #define VISFX_PMASK			0xa0084c
 /* 24 bit drawables: plane mask with the top byte set (legoSolid_PolyFillRect) */

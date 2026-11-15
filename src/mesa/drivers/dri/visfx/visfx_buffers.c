@@ -212,6 +212,18 @@ void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb)
 	vrb->host_dirty = false;
 }
 
+/* a mapped SYSTEM object of at least size bytes in vctx->scratch */
+bool visfx_scratch(struct visfx_context *vctx, uint64_t size)
+{
+	if (vctx->scratch && vctx->scratch->size >= size)
+		return true;
+	visfx_bo_reference(&vctx->scratch, NULL);
+	vctx->scratch = visfx_bo_create_system(vctx->screen->fd, MAX2(size, 64 * 1024));
+	if (vctx->scratch && !visfx_bo_map(vctx->scratch))
+		visfx_bo_reference(&vctx->scratch, NULL);
+	return vctx->scratch != NULL;
+}
+
 /* the card drew into vrb: the stage is stale */
 void visfx_rb_card_drawn(struct visfx_renderbuffer *vrb)
 {

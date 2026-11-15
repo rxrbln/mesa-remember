@@ -294,6 +294,7 @@ GLboolean visfx_create_context(gl_api api, const struct gl_config *visual, __DRI
 	visfx_init_state_funcs(&functions);
 	visfx_init_buffer_funcs(&functions);
 	visfx_init_texture_funcs(&functions);
+	visfx_init_pixel_funcs(&functions);
 
 	ctx = &vctx->ctx;
 	if (!_mesa_initialize_context(ctx, api, visual,
@@ -372,6 +373,7 @@ void visfx_destroy_context(__DRIcontext *dri)
 	FLUSH_VERTICES(ctx, 0, 0);
 	if (vctx->cmd)
 		visfx_cmd_flush(vctx, VISFX_SUBMIT_FLUSH);
+	visfx_bo_reference(&vctx->scratch, NULL);
 	_mesa_meta_free(ctx);
 	/* _mesa_free_context_data flushes after swrast is gone */
 	ctx->Driver.Flush = NULL;
