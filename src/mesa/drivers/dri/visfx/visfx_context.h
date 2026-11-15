@@ -227,9 +227,11 @@ static inline void visfx_state1(struct visfx_context *vctx, uint32_t reg, uint32
 /* 2D sequences write registers the 3D state shares: re-sent by the next draw */
 static inline void visfx_2d_begin(struct visfx_context *vctx)
 {
+	/* plus the GL words at the +0x400000 alias of the 2D plane mask and ROP block (inferred) */
 	static const uint32_t regs[] = { VISFX_DST_BMAP, VISFX_DST_DESC, VISFX_SRC_BMAP, VISFX_CMD,
 					 VISFX_SRC_FMT, VISFX_PIX_OFFSET, VISFX_CLIP_MIN,
-					 VISFX_REG_9211E8, VISFX_ZBUF(0) };
+					 VISFX_REG_9211E8, VISFX_ZBUF(0), VISFX_GL_CMASK,
+					 VISFX_GL_BLEND, VISFX_GL_DEPTH, VISFX_GL_STENCIL };
 	unsigned i;
 
 	for (i = 0; i < sizeof(regs) / sizeof(regs[0]); i++)

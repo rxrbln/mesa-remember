@@ -13,7 +13,7 @@
 #include "visfx_context.h"
 
 /* clearBufferRects' trailing run time 0x921124 word is open; the X fill does not write it */
-#define VISFX_FILL_DW	(10 * 2 + 2 * 3)
+#define VISFX_FILL_DW	(11 * 2 + 2 * 3)
 
 /* the clear colour as a 32 bpp image pixel 0x00RRGGBB */
 static uint32_t visfx_clear_pixel(const struct gl_context *ctx)
@@ -43,6 +43,8 @@ static bool visfx_fill(struct visfx_context *vctx, struct visfx_renderbuffer *vr
 		return false;
 	visfx_2d_begin(vctx);
 	visfx_reg(vctx, VISFX_OP_MARK, VISFX_OP_BEGIN);
+	/* the X fill expects GXcopy in the ROP word, which GL blend state shares (0xd21110 alias) */
+	visfx_reg(vctx, VISFX_ROP, 0);
 	visfx_reg(vctx, VISFX_PMASK, pmask);
 	visfx_reg(vctx, VISFX_FG, pixel);
 	visfx_reg(vctx, VISFX_REG_9211E8, 0);
