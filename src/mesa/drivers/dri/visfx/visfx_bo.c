@@ -174,6 +174,20 @@ int visfx_wait_idle(int fd)
 	return drmIoctl(fd, DRM_IOCTL_VISFX_WAIT_IDLE, NULL) ? -errno : 0;
 }
 
+/* result registers once the stream is drained and idle, at most VISFX_READ_REGS_MAX */
+int visfx_read_regs(int fd, const uint32_t *regs, uint32_t *values, unsigned count)
+{
+	struct drm_visfx_read_regs rr = {
+		.regs = (uintptr_t)regs,
+		.values = (uintptr_t)values,
+		.count = count,
+	};
+
+	if (!count || count > VISFX_READ_REGS_MAX)
+		return -EINVAL;
+	return drmIoctl(fd, DRM_IOCTL_VISFX_READ_REGS, &rr) ? -errno : 0;
+}
+
 /* card NULL: the visible screen; host rows are 32 bpp 0x00RRGGBB words, card row y first */
 int visfx_xfer(int fd, uint32_t direction, const struct visfx_bo *card, const struct visfx_bo *host,
 	       uint64_t host_offset, uint32_t host_pitch, unsigned x, unsigned y, unsigned w,

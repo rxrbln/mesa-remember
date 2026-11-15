@@ -18,12 +18,16 @@
 
 #include "visfx_context.h"
 
-/* fragment operations that change the pixels of a rectangle: none on the 2D engine paths */
+/*
+ * fragment operations that change the pixels of a rectangle: none on the 2D engine paths; nor
+ * an occlusion query, whose fragments only swrast counts there
+ */
 static bool visfx_pixel_frag_ok(struct gl_context *ctx, bool rop)
 {
 	const struct gl_framebuffer *fb = ctx->DrawBuffer;
 
 	return ctx->RenderMode == GL_RENDER && fb && fb->_NumColorDrawBuffers == 1 &&
+	       !ctx->Query.CurrentOcclusionObject &&
 	       !ctx->Color.AlphaEnabled && !(ctx->Color.BlendEnabled & 1) && !ctx->Depth.Test &&
 	       !_mesa_stencil_is_enabled(ctx) && !ctx->Fog.Enabled &&
 	       ctx->Texture._MaxEnabledTexImageUnit < 0 && (rop || !ctx->Color.ColorLogicOpEnabled) &&

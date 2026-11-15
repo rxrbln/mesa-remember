@@ -43,6 +43,7 @@ const struct visfx_feature_desc visfx_feature_desc[VISFX_F_COUNT] = {
 	[VISFX_F_FACEFLIP] = { "faceflip", false, false, "test switch: 0xcb0008 bit 27 inverted" },
 	[VISFX_F_FOG] = { "fog", false, true, "fog parameter placement in 0xc80e18..28" },
 	[VISFX_F_RETARGET] = { "retarget", false, false, "unit ring allocation of the programs" },
+	[VISFX_F_OCCLUSION] = { "occlusion", false, false, "0xd21184 mode 1, any nonzero result word as passed" },
 };
 
 /* comma separated feature names, "all" for every one but the faceflip test switch */

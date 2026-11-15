@@ -32,6 +32,7 @@ void visfx_bo_reference(struct visfx_bo **dst, struct visfx_bo *src);
 
 int visfx_getparam(int fd, uint32_t param, uint64_t *value);
 int visfx_wait_idle(int fd);
+int visfx_read_regs(int fd, const uint32_t *regs, uint32_t *values, unsigned count);
 int visfx_xfer(int fd, uint32_t direction, const struct visfx_bo *card, const struct visfx_bo *host,
 	       uint64_t host_offset, uint32_t host_pitch, unsigned x, unsigned y, unsigned w,
 	       unsigned h);

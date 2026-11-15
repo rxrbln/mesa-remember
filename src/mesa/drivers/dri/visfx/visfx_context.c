@@ -319,6 +319,7 @@ GLboolean visfx_create_context(gl_api api, const struct gl_config *visual, __DRI
 	visfx_init_buffer_funcs(&functions);
 	visfx_init_texture_funcs(&functions);
 	visfx_init_pixel_funcs(&functions);
+	visfx_init_query_funcs(&functions);
 
 	ctx = &vctx->ctx;
 	if (!_mesa_initialize_context(ctx, api, visual,
@@ -368,6 +369,11 @@ GLboolean visfx_create_context(gl_api api, const struct gl_config *visual, __DRI
 	else
 		vctx->features = vs->features;
 	visfx_update_fallbacks(ctx);
+	/* query2 needs ARB_occlusion_query: sample counts from swrast plus the card's passed bit */
+	if (visfx_has(vctx, VISFX_F_OCCLUSION)) {
+		ctx->Extensions.ARB_occlusion_query = GL_TRUE;
+		ctx->Extensions.ARB_occlusion_query2 = GL_TRUE;
+	}
 
 	_mesa_override_extensions(ctx);
 	_mesa_compute_version(ctx);

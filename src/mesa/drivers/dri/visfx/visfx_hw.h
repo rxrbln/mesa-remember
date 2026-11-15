@@ -97,6 +97,13 @@
 /* reference: int(ref * 65280.0), 8.8 fixed point */
 #define  VISFX_ALPHA_REF_SCALE		65280.0f
 #define VISFX_GL_FOG_COLOR		0xd21134
+/* GL_OCCLUSION_TEST_HP (gl-occlusion.md): reset / mode written, results read back */
+#define VISFX_GL_OCCL_RESET		0xd21180	/* always 0 */
+#define VISFX_GL_OCCL_MODE		0xd21184	/* 0 off; HP's caller value is open */
+#define  VISFX_OCCL_ON			1		/* inferred */
+#define VISFX_GL_OCCL_RESULT(k)		(0xd21804 + 4 * (k))
+#define VISFX_GL_OCCL_RESULT4		0xd21840
+#define VISFX_GL_VIS_COUNT(k)		(0xd21900 + 4 * (k))	/* visibility counters, semantics open */
 /* colour mask at the 0x400000 alias of the 2D plane mask: A << 24 | R << 16 | G << 8 | B */
 #define VISFX_GL_CMASK			0xe0084c
 

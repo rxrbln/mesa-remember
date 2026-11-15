@@ -15,6 +15,7 @@ files_visfx = files(
   'visfx_hw.h',
   'visfx_light.c',
   'visfx_pixel.c',
+  'visfx_query.c',
   'visfx_render.c',
   'visfx_rt_tables.h',
   'visfx_screen.c',

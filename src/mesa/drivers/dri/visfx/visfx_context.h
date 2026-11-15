@@ -100,6 +100,7 @@ enum visfx_feature {
 	VISFX_F_FACEFLIP,	/* front face winding inverted (window y flip test) */
 	VISFX_F_FOG,		/* fog */
 	VISFX_F_RETARGET,	/* fixed formats through a retargeter slot */
+	VISFX_F_OCCLUSION,	/* occlusion queries by the occlusion test */
 	VISFX_F_COUNT
 };
 
@@ -170,6 +171,7 @@ struct visfx_context {
 	bool dump;			/* VISFX_DUMP: packets to stderr */
 	bool sync;			/* VISFX_SYNC: idle wait after every batch */
 	bool warned_xfer;
+	bool occl_on;			/* the card's occlusion test runs for the active query */
 	bool warned_noname;
 	struct visfx_bo *scratch;	/* SYSTEM staging of pixel rectangles */
 	bool front_dirty;		/* front buffer drawn since the last flushFrontBuffer */
@@ -275,6 +277,7 @@ bool visfx_scratch(struct visfx_context *vctx, uint64_t size);
 
 /* visfx_pixel.c */
 void visfx_init_pixel_funcs(struct dd_function_table *functions);
+void visfx_init_query_funcs(struct dd_function_table *functions);
 bool visfx_draw_depth_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei width,
 			     GLsizei height, GLenum type, const struct gl_pixelstore_attrib *unpack,
 			     const GLvoid *pixels);
