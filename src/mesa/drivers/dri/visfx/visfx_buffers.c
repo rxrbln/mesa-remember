@@ -281,6 +281,7 @@ void visfx_span_render_start(struct gl_context *ctx)
 	visfx_prepare_render(vctx);
 	if (fb && _mesa_is_winsys_fbo(fb) && _mesa_is_front_buffer_drawing(fb))
 		vctx->front_dirty = true;
+	visfx_tex_sync_sw(ctx);
 	_swrast_span_render_start(ctx);
 }
 

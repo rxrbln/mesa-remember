@@ -196,7 +196,23 @@ static void visfx_tex_readback(struct gl_context *ctx, struct gl_texture_image *
 	_swrast_unmap_teximage(ctx, img, 0);
 }
 
-/* every CPU access of a level (TexImage, CopyTex, mipmap generation, render to texture, sampling) */
+/* swrast samples its images without MapTextureImage: levels copied on the card read back first */
+void visfx_tex_sync_sw(struct gl_context *ctx)
+{
+	int u;
+
+	for (u = 0; u <= ctx->Texture._MaxEnabledTexImageUnit; u++) {
+		struct visfx_texture_object *vt =
+			(struct visfx_texture_object *)ctx->Texture.Unit[u]._Current;
+		unsigned level;
+
+		for (level = 0; vt && level < vt->nlv && level < MAX_TEXTURE_LEVELS; level++)
+			if (vt->lv[level].card_newer && vt->base.Image[0][level])
+				visfx_tex_readback(ctx, vt->base.Image[0][level], &vt->lv[level]);
+	}
+}
+
+/* every CPU access of a level (TexImage, CopyTex, mipmap generation, render to texture) */
 static void visfx_map_teximage(struct gl_context *ctx, struct gl_texture_image *img, GLuint slice,
 			       GLuint x, GLuint y, GLuint w, GLuint h, GLbitfield mode,
 			       GLubyte **map, GLint *stride)

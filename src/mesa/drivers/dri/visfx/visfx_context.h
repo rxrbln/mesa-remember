@@ -312,6 +312,7 @@ uint32_t visfx_clip_rast_bits(const struct gl_context *ctx);
 /* visfx_tex.c */
 void visfx_init_texture_funcs(struct dd_function_table *functions);
 bool visfx_tex_hw_ok(struct gl_context *ctx);
+void visfx_tex_sync_sw(struct gl_context *ctx);
 bool visfx_texgen_hw_ok(struct gl_context *ctx);
 unsigned visfx_tex_sphere_bits(struct gl_context *ctx);
 uint32_t visfx_tex_rast_bits(struct gl_context *ctx);
