@@ -270,9 +270,9 @@ static GLboolean visfx_create_buffer(__DRIscreen *driScreen, __DRIdrawable *draw
 	struct gl_framebuffer *fb;
 	struct visfx_renderbuffer *vrb;
 
+	/* GLX pixmaps: the DDX hands out their CARD object as the DRI2 front */
 	(void)driScreen;
-	if (is_pixmap)
-		return GL_FALSE;
+	(void)is_pixmap;
 	fb = CALLOC_STRUCT(gl_framebuffer);
 	if (!fb)
 		return GL_FALSE;
