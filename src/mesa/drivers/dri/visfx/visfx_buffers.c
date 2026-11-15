@@ -270,6 +270,10 @@ static void visfx_unmap_renderbuffer(struct gl_context *ctx, struct gl_renderbuf
 	}
 	if ((vrb->map_mode & GL_MAP_WRITE_BIT) && visfx_rb_on_card(vrb) && vrb->stage && !vrb->noxfer)
 		vrb->host_dirty = true;
+	/* CPU writes outside swrast (glAccum GL_RETURN) reach the real front at the next flush */
+	if ((vrb->map_mode & GL_MAP_WRITE_BIT) && vrb->winsys && ctx->DrawBuffer &&
+	    ctx->DrawBuffer->Attachment[BUFFER_FRONT_LEFT].Renderbuffer == rb)
+		visfx_context(ctx)->front_dirty = true;
 	vrb->map_mode = 0;
 }
 

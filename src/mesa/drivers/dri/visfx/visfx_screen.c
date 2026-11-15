@@ -13,6 +13,7 @@
 #include "main/formats.h"
 #include "main/framebuffer.h"
 #include "main/renderbuffer.h"
+#include "swrast/s_renderbuffer.h"
 #include "util/debug.h"
 #include "util/u_memory.h"
 #include "utils.h"
@@ -190,8 +191,11 @@ static const __DRIextension *visfx_screen_extensions[] = {
 	NULL
 };
 
-/* 24 bit TrueColor: 48 image planes, no destination alpha, 24 bit Z (hardware.md); 4 bit
- * stencil as the 0xd21124 / 0xd21120 fields (8 bit host storage), no accumulation planes */
+/*
+ * 24 bit TrueColor: 48 image planes, no destination alpha, 24 bit Z (hardware.md); 4 bit
+ * stencil as the 0xd21124 / 0xd21120 fields (8 bit host storage); each also with a 16 bit
+ * per channel accumulation buffer in host memory, as the HP driver (gl-accum.md)
+ */
 static const __DRIconfig **visfx_fill_in_modes(void)
 {
 	static const GLenum back_buffer_modes[] = { __DRI_ATTRIB_SWAP_UNDEFINED,
@@ -204,7 +208,7 @@ static const __DRIconfig **visfx_fill_in_modes(void)
 	configs = driCreateConfigs(VISFX_FORMAT_XRGB, depth_bits, stencil_bits,
 				   ARRAY_SIZE(depth_bits), back_buffer_modes,
 				   ARRAY_SIZE(back_buffer_modes), msaa_samples,
-				   ARRAY_SIZE(msaa_samples), GL_FALSE, GL_FALSE);
+				   ARRAY_SIZE(msaa_samples), GL_TRUE, GL_FALSE);
 	if (!configs)
 		fprintf(stderr, "visfx: error creating FBConfigs\n");
 	return (const __DRIconfig **)configs;
@@ -302,6 +306,9 @@ static GLboolean visfx_create_buffer(__DRIscreen *driScreen, __DRIdrawable *draw
 		if (visual->stencilBits)
 			_mesa_attach_and_reference_rb(fb, BUFFER_STENCIL, &vrb->base.Base);
 	}
+	/* glAccum by Mesa on the host: read back / written through the mapped colour buffers */
+	if (visual->accumRedBits)
+		_swrast_add_soft_renderbuffers(fb, GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE, GL_FALSE);
 	drawable->driverPrivate = fb;
 	return GL_TRUE;
 fail:

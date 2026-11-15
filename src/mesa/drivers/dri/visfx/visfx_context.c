@@ -235,6 +235,20 @@ static void visfx_read_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei 
 	_mesa_readpixels(ctx, x, y, w, h, format, type, pack, pixels);
 }
 
+/* Mesa's host accumulation on the current DRI2 buffers (no accumulation hardware) */
+static GLboolean visfx_accum(struct gl_context *ctx, GLenum op, GLfloat value, GLint x, GLint y,
+			     GLsizei w, GLsizei h)
+{
+	(void)op;
+	(void)value;
+	(void)x;
+	(void)y;
+	(void)w;
+	(void)h;
+	visfx_prepare_render(visfx_context(ctx));
+	return GL_FALSE;
+}
+
 static const GLubyte *visfx_get_string(struct gl_context *ctx, GLenum name)
 {
 	switch (name) {
@@ -257,6 +271,7 @@ static void visfx_init_driver_funcs(struct dd_function_table *functions)
 	functions->ReadBuffer = visfx_read_buffer;
 	functions->Viewport = visfx_viewport;
 	functions->ReadPixels = visfx_read_pixels;
+	functions->Accum = visfx_accum;
 }
 
 static bool visfx_env(const char *name)
