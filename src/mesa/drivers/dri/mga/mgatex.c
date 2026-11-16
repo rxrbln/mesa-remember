@@ -479,7 +479,7 @@ mga_stage_map( mgaContextPtr mmesa, mgaTextureObjectPtr t,
    const GLuint spitch = ALIGN( w, 8 );
 
    if ( !(mode & GL_MAP_INVALIDATE_RANGE_BIT) || (mode & GL_MAP_READ_BIT) ||
-        (cpp != 1 && cpp != 2 && cpp != 4) || pitch % 8 || pitch >= 4096 ||
+        (cpp != 1 && cpp != 2 && cpp != 4) || pitch % 32 || pitch >= 4096 ||
         spitch >= 4096 || !w || !h ||
         (x == 0 && y == 0 && w == texImage->Width && h == texImage->Height &&
          mga_tree_images( t ) == 1) )

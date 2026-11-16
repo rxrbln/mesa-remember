@@ -330,7 +330,10 @@ mgaBlitBo( mgaContextPtr mmesa, GLuint cpp,
    struct mga_bo *bos[2] = { src_bo, dst_bo };
    static const bool tex[2] = { false, false };
 
-   if (!src_bo || !dst_bo || src_pitch % 8 || dst_pitch % 8 ||
+   /* The destination Y addressing (PITCH) takes multiples of 32 pixels,
+    * measured: a 16 pixel pitch blit lands every row on the first one
+    */
+   if (!src_bo || !dst_bo || src_pitch % 8 || dst_pitch % 32 ||
        src_pitch >= 4096 || dst_pitch >= 4096 ||
        src_offset % 8 || dst_offset % 8)
       return GL_FALSE;
