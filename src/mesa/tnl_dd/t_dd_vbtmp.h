@@ -521,7 +521,22 @@ static void TAG(interp)( struct gl_context *ctx,
 	 INTERP_UB( t, dst->v.specular.blue,  out->v.specular.blue,  in->v.specular.blue );
       }
       if (DO_FOG) {
-	 INTERP_UB( t, dst->v.specular.alpha, out->v.specular.alpha, in->v.specular.alpha );
+	 /* The emitted factors are clamped, the fog stage's are not: a vertex
+	  * clipped behind the eye interpolates from those, kept for the next
+	  * plane in the stage's own storage
+	  */
+	 GLvector4f *fogp = VB->AttribPtr[_TNL_ATTRIB_FOG];
+
+	 if (fogp && (fogp->flags & VEC_MALLOC)) {
+	    GLfloat *fdst = (GLfloat *)((GLubyte *)fogp->data + edst * fogp->stride);
+	    const GLfloat *fout = (const GLfloat *)((const GLubyte *)fogp->data + eout * fogp->stride);
+	    const GLfloat *fin = (const GLfloat *)((const GLubyte *)fogp->data + ein * fogp->stride);
+
+	    fdst[0] = LINTERP( t, fout[0], fin[0] );
+	    UNCLAMPED_FLOAT_TO_UBYTE( dst->v.specular.alpha, fdst[0] );
+	 } else {
+	    INTERP_UB( t, dst->v.specular.alpha, out->v.specular.alpha, in->v.specular.alpha );
+	 }
       }
       if (DO_TEX0) {
 	 if (DO_PTEX) {
