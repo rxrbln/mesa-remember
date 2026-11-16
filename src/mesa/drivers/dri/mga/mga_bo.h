@@ -55,6 +55,8 @@ void mga_bo_manager_fini(struct mga_bo_manager *bom);
 
 struct mga_bo *mga_bo_create(struct mga_bo_manager *bom, uint64_t size,
                              uint32_t domain);
+struct mga_bo *mga_bo_create_quiet(struct mga_bo_manager *bom, uint64_t size,
+                                   uint32_t domain);
 struct mga_bo *mga_bo_open_name(struct mga_bo_manager *bom, uint32_t name);
 void mga_bo_ref(struct mga_bo *bo);
 void mga_bo_unref(struct mga_bo *bo);

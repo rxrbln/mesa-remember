@@ -61,8 +61,9 @@ mga_bo_manager_fini(struct mga_bo_manager *bom)
    simple_mtx_destroy(&bom->lock);
 }
 
-struct mga_bo *
-mga_bo_create(struct mga_bo_manager *bom, uint64_t size, uint32_t domain)
+static struct mga_bo *
+mga_bo_create_req(struct mga_bo_manager *bom, uint64_t size, uint32_t domain,
+                  bool report)
 {
    struct drm_mga_gem_create req;
    struct mga_bo *bo;
@@ -75,8 +76,9 @@ mga_bo_create(struct mga_bo_manager *bom, uint64_t size, uint32_t domain)
    req.size = size;
    req.flags = domain;
    if (drmIoctl(bom->fd, DRM_IOCTL_MGA_GEM_CREATE, &req)) {
-      fprintf(stderr, "mga: GEM_CREATE of %llu bytes failed: %s\n",
-              (unsigned long long) size, strerror(errno));
+      if (report)
+         fprintf(stderr, "mga: GEM_CREATE of %llu bytes failed: %s\n",
+                 (unsigned long long) size, strerror(errno));
       free(bo);
       return NULL;
    }
@@ -86,6 +88,19 @@ mga_bo_create(struct mga_bo_manager *bom, uint64_t size, uint32_t domain)
    bo->handle = req.handle;
    bo->size = size;
    return bo;
+}
+
+struct mga_bo *
+mga_bo_create(struct mga_bo_manager *bom, uint64_t size, uint32_t domain)
+{
+   return mga_bo_create_req(bom, size, domain, true);
+}
+
+/* For allocations with a fallback */
+struct mga_bo *
+mga_bo_create_quiet(struct mga_bo_manager *bom, uint64_t size, uint32_t domain)
+{
+   return mga_bo_create_req(bom, size, domain, false);
 }
 
 struct mga_bo *

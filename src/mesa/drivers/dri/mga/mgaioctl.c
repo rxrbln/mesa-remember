@@ -112,14 +112,16 @@ mgaReserveBatch( mgaContextPtr mmesa, struct mga_bo *const *bos,
 static struct mga_bo *
 mgaVtxCreate( mgaContextPtr mmesa )
 {
-   struct mga_bo *bo;
+   mgaScreenPrivate *screen = mmesa->mgaScreen;
+   struct mga_bo *bo = NULL;
 
-   /* contiguous memory: fall back to the size of one packet */
-   bo = mga_bo_create(&mmesa->mgaScreen->bom, MGA_VTX_BO_MAX,
-                      MGA_GEM_DOMAIN_VERTEX);
-   if (!bo)
-      bo = mga_bo_create(&mmesa->mgaScreen->bom, mmesa->mgaScreen->vertex_max,
-                         MGA_GEM_DOMAIN_VERTEX);
+   /* contiguous memory: once the large size failed, the size of one packet */
+   if (!screen->vertex_bo_small)
+      bo = mga_bo_create_quiet(&screen->bom, MGA_VTX_BO_MAX, MGA_GEM_DOMAIN_VERTEX);
+   if (!bo) {
+      screen->vertex_bo_small = true;
+      bo = mga_bo_create(&screen->bom, screen->vertex_max, MGA_GEM_DOMAIN_VERTEX);
+   }
    if (bo && !mga_bo_map(bo)) {
       mga_bo_unref(bo);
       bo = NULL;

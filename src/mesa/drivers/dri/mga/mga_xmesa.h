@@ -71,6 +71,7 @@ typedef struct mga_screen_private_s {
    uint64_t agp_size;		/**< AGP memory usable for textures */
    unsigned int vertex_max;	/**< max bytes of one vertex packet */
    bool vertex_bo;		/**< MGA_PKT_VERTEX_BO from mapped buffers */
+   bool vertex_bo_small;	/**< MGA_VTX_BO_MAX contiguous memory failed */
    unsigned int aperture_swap;	/**< byte swap unit of CPU VRAM accesses */
    GLboolean sgram;
 
