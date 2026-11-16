@@ -4,7 +4,7 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * legoUpdateFragOpState / legoUpdateRastState words (gl-3d-state.md); tests without an
- * enable bit go as always passing, stipple off as the solid pattern.
+ * enable bit go as always passing; line stipple by 0xe0040c bit 10 (gl-raster2.md).
  */
 #include <float.h>
 #include <stdio.h>
@@ -261,7 +261,8 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 		   (ctx->Polygon.OffsetLine ? VISFX_RAST_OFS_LINE : 0) |
 		   (ctx->Polygon.OffsetFill ? VISFX_RAST_OFS_FILL : 0) | visfx_tex_rast_bits(ctx) |
 		   VISFX_RAST_BASE;
-	hw->rast_ctrl = VISFX_RCTL_BASE | (tex ? VISFX_RCTL_TEX : 0) | (ctx->Polygon.OffsetPoint || ctx->Polygon.OffsetLine || ctx->Polygon.OffsetFill ?
+	hw->rast_ctrl = VISFX_RCTL_BASE | (tex ? VISFX_RCTL_TEX : 0) |
+			(ctx->Line.StippleFlag ? VISFX_RCTL_LINE_STIPPLE : 0) | (ctx->Polygon.OffsetPoint || ctx->Polygon.OffsetLine || ctx->Polygon.OffsetFill ?
 			 VISFX_RCTL_POFS : 0) |
 			(ctx->Line.SmoothFlag ? VISFX_RCTL_LINE_SMOOTH : 0) |
 			(ctx->Point.SmoothFlag ? VISFX_RCTL_POINT_SMOOTH : 0);
@@ -356,15 +357,17 @@ void visfx_state_emit(struct visfx_context *vctx)
 void visfx_prim_state(struct visfx_context *vctx, GLenum mode)
 {
 	static const uint32_t interlock[3];
-	const uint32_t rctl = vctx->hw.rast_ctrl | (mode == GL_LINES ? VISFX_RCTL_LINES : 0);
+	const bool stipple = vctx->hw.rast_ctrl & VISFX_RCTL_LINE_STIPPLE;
+	const uint32_t rctl = vctx->hw.rast_ctrl | (stipple && mode == GL_LINES ? VISFX_RCTL_LINES : 0);
 	const uint32_t cull = mode != GL_POLYGON ? VISFX_RCULL_NOT_POLYGON : 0;
 	/* face culling is for polygons only: points and lines keep the 0xcb0008 cull bits clear */
 	const uint32_t poly = mode <= GL_LINE_STRIP ?
 			      vctx->hw.polymode & ~(VISFX_POLY_CULL_FRONT | VISFX_POLY_CULL_BACK) :
 			      vctx->hw.polymode;
 
-	if (visfx_state_changed(vctx, VISFX_PKT(1, VISFX_RAST_CTRL), &rctl)) {
-		visfx_state1(vctx, VISFX_RAST_CTRL, rctl);
+	/* with line stipple every primitive gets the pair, as legoGaBegin (the pattern restarts) */
+	if (stipple || visfx_state_changed(vctx, VISFX_PKT(1, VISFX_RAST_CTRL), &rctl)) {
+		visfx_state(vctx, VISFX_PKT(1, VISFX_RAST_CTRL), &rctl, true);
 		visfx_reg(vctx, VISFX_RAST_CTRL_LATCH, 2);
 	}
 	visfx_state1(vctx, VISFX_GA_POLYMODE, poly);

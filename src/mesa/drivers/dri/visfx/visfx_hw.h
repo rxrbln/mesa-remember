@@ -196,7 +196,8 @@
 #define  VISFX_RCTL_LINE_SMOOTH		(1u << 8)
 #define  VISFX_RCTL_WIDE_LINES		(1u << 9)	/* aliased width > 1 (updateLineWidthAndSmoothEnable) */
 #define  VISFX_RCTL_WIDE_POINTS		(1u << 17)	/* size > 1 (updatePointSizeAndSmoothEnable) */
-#define  VISFX_RCTL_LINES		(1u << 13)	/* GL_LINES (legoHandleInterlocks) */
+#define  VISFX_RCTL_LINES		(1u << 13)	/* GL_LINES with stipple: restart per segment */
+#define  VISFX_RCTL_LINE_STIPPLE	(1u << 10)	/* line stipple enable (gl-raster2.md) */
 #define  VISFX_RCTL_BASE		0x00300006	/* legoInitMiscHardware shadow */
 #define VISFX_RAST_CTRL_LATCH		0xe00120	/* 2 after every 0xe0040c write */
 /* three repeated zero words to 0xee2338, then 0xee231c: bit 2 = mode != GL_POLYGON (gl-min-draw.md) */

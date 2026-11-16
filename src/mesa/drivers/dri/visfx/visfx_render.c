@@ -390,7 +390,8 @@ static void visfx_draw_resume(struct visfx_prim_out *o)
 }
 
 #define VISFX_RESUME_DW		(visfx_state_emit_dw() + 2 + 10)
-#define VISFX_PRIM_FRAME_DW	(3 * 2 + 4 * 2)	/* begin, end, polygon mode, interlock words */
+/* begin, end; raster control and latch, polygon mode, cull interlock (visfx_prim_state) */
+#define VISFX_PRIM_FRAME_DW	(2 * 2 + 2 * 2 + 2 + 4 + 2)
 
 /* restart of a split primitive: vertices repeated, the split step and the first new vertex */
 static void visfx_prim_restart(GLenum mode, GLuint start, GLuint i, GLuint *rep, GLuint *nrep,
