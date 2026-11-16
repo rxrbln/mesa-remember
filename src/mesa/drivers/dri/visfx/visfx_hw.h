@@ -109,8 +109,9 @@
 #define  VISFX_STENCIL_ZFAIL(op)	((uint32_t)(op) << 24)
 #define  VISFX_STENCIL_ZPASS(op)	((uint32_t)(op) << 20)
 #define  VISFX_STENCIL_FUNC(f)		((uint32_t)(f) << 16)
-#define  VISFX_STENCIL_REF(r)		(((uint32_t)(r) & 0xf) << 8)
-#define  VISFX_STENCIL_MASK(m)		((uint32_t)(m) & 0xf)
+/* bits 11..8 value mask, 3..0 reference and REPLACE value (glStencilFunc packing, gl-stencil.md) */
+#define  VISFX_STENCIL_MASK(m)		(((uint32_t)(m) & 0xf) << 8)
+#define  VISFX_STENCIL_REF(r)		((uint32_t)(r) & 0xf)
 /* 4 bit stencil: ref, value and write mask masked with 0xf by the HP driver (verified) */
 #define  VISFX_STENCIL_BITS		4
 #define VISFX_GL_ALPHA			0xd21128
