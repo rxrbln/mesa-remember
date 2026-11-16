@@ -24,6 +24,7 @@
  */
 
 
+#include <float.h>
 #include "c99_math.h"
 #include "main/glheader.h"
 #include "main/light.h"
@@ -288,6 +289,54 @@ lookup_shininess(const struct gl_context *ctx, GLuint face, GLfloat dp)
       return tab->tab[k] + (f - k) * (tab->tab[k+1] - tab->tab[k]);
 }
 
+/* x^SpotExponent of light l for x in (cos cutoff, 1] */
+static inline GLfloat
+lookup_spot(const struct gl_context *ctx, GLuint l, GLfloat x)
+{
+   const struct tnl_spot_tab *s = &TNL_CONTEXT(ctx)->_SpotExpTable[l];
+   const GLfloat f = x * (SPOT_EXP_TABLE_SIZE - 1);
+   const int k = (int) f;
+
+   if (k < 0 || k > SPOT_EXP_TABLE_SIZE - 1)
+      return powf(x, s->exponent);
+   return s->tab[k][0] + (f - k) * s->tab[k][1];
+}
+
+/* The spot exponent tables of the enabled spot lights */
+static void
+validate_spot_tables( struct gl_context *ctx )
+{
+   TNLcontext *tnl = TNL_CONTEXT(ctx);
+   GLbitfield mask = ctx->Light._EnabledLights;
+
+   while (mask) {
+      const int l = u_bit_scan(&mask);
+      const GLfloat exponent = ctx->Light.LightSource[l].SpotExponent;
+      struct tnl_spot_tab *s = &tnl->_SpotExpTable[l];
+      GLdouble t = 0.0;
+      GLboolean clamp = GL_FALSE;
+      GLint i;
+
+      if (!(ctx->Light.Light[l]._Flags & LIGHT_SPOT) || s->exponent == exponent)
+         continue;
+      s->tab[0][0] = 0.0F;
+      for (i = SPOT_EXP_TABLE_SIZE - 1; i > 0; i--) {
+         if (!clamp) {
+            t = pow(i / (GLdouble) (SPOT_EXP_TABLE_SIZE - 1), exponent);
+            if (t < FLT_MIN * 100.0) {
+               t = 0.0;
+               clamp = GL_TRUE;
+            }
+         }
+         s->tab[i][0] = (GLfloat) t;
+      }
+      for (i = 0; i < SPOT_EXP_TABLE_SIZE - 1; i++)
+         s->tab[i][1] = s->tab[i + 1][0] - s->tab[i][0];
+      s->tab[SPOT_EXP_TABLE_SIZE - 1][1] = 0.0F;
+      s->exponent = exponent;
+   }
+}
+
 /* Tables for all the shading functions.
  */
 static light_func _tnl_light_tab[MAX_LIGHT_FUNC];
@@ -337,6 +386,8 @@ static GLboolean run_lighting( struct gl_context *ctx,
 
    if (!ctx->Light.Enabled || ctx->VertexProgram._Current)
       return GL_TRUE;
+
+   validate_spot_tables( ctx );
 
    /* Make sure we can talk about position x,y and z:
     */

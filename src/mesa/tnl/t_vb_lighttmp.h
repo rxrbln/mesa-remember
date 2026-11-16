@@ -153,7 +153,7 @@ static void TAG(light_rgba_spec)( struct gl_context *ctx,
 		  continue; /* this light makes no contribution */
 	       }
 	       else {
-                  GLfloat spot = powf(PV_dot_dir, lu->SpotExponent);
+                  GLfloat spot = lookup_spot(ctx, l, PV_dot_dir);
 		  attenuation *= spot;
 	       }
 	    }
@@ -336,7 +336,7 @@ static void TAG(light_rgba)( struct gl_context *ctx,
 		  continue; /* this light makes no contribution */
 	       }
 	       else {
-                  GLfloat spot = powf(PV_dot_dir, lu->SpotExponent);
+                  GLfloat spot = lookup_spot(ctx, l, PV_dot_dir);
 		  attenuation *= spot;
 	       }
 	    }

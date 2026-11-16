@@ -386,6 +386,7 @@ struct tnl_clipspace
 
 
 #define SHINE_TABLE_SIZE 256	/**< Material shininess lookup table sizes */
+#define SPOT_EXP_TABLE_SIZE 512	/**< Spot exponent lookup table sizes */
 
 /**
  * Material shininess lookup table.
@@ -580,6 +581,14 @@ typedef struct
    GLuint CurInstance;
 
    struct tnl_shine_tab *_ShineTable[2]; /**< Active shine tables */
+
+   /* x^SpotExponent of each light, interpolated like the shine tables:
+    * a pow() per vertex and spot light costs more than the lighting
+    */
+   struct tnl_spot_tab {
+      GLfloat exponent;		/**< of tab, -1: not computed */
+      GLfloat tab[SPOT_EXP_TABLE_SIZE][2];
+   } _SpotExpTable[MAX_LIGHTS];
    struct tnl_shine_tab *_ShineTabList;  /**< MRU list of inactive shine tables */
    /**@}*/
 

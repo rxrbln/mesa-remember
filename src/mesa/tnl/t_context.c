@@ -59,6 +59,9 @@ _tnl_CreateContext( struct gl_context *ctx )
       return GL_FALSE;
    }
 
+   for (i = 0; i < MAX_LIGHTS; i++)
+      tnl->_SpotExpTable[i].exponent = -1.0F;
+
    /* Initialize the VB.
     */
    tnl->vb.Size = ctx->Const.MaxArrayLockSize + MAX_CLIPPED_VERTICES;
