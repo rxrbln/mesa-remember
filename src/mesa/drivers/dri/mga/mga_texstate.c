@@ -33,6 +33,9 @@
 #include "main/formats.h"
 #include "main/macros.h"
 #include "main/samplerobj.h"
+#include "main/state.h"
+#include "main/teximage.h"
+#include "main/texobj.h"
 
 #include "mgacontext.h"
 #include "mgatex.h"
@@ -871,6 +874,87 @@ static GLboolean updateTextureUnit( struct gl_context *ctx, int unit )
    }
 }
 
+/* A 1x1 GL_ALPHA texture of this context, created on first use */
+static struct gl_texture_object *
+mgaColorSumTexture( struct gl_context *ctx )
+{
+   mgaContextPtr mmesa = MGA_CONTEXT( ctx );
+   static const GLubyte texel = 0xff;
+   struct gl_texture_image *img;
+   struct gl_texture_object *tObj;
+   mesa_format fmt;
+
+   if (mmesa->colorsum_tex)
+      return mmesa->colorsum_tex;
+
+   tObj = ctx->Driver.NewTextureObject( ctx, 0, GL_TEXTURE_2D );
+   if (!tObj)
+      return NULL;
+   tObj->Sampler.Attrib.MinFilter = GL_NEAREST;
+   tObj->Sampler.Attrib.MagFilter = GL_NEAREST;
+   fmt = ctx->Driver.ChooseTextureFormat( ctx, GL_TEXTURE_2D, GL_ALPHA,
+                                          GL_ALPHA, GL_UNSIGNED_BYTE );
+   img = _mesa_get_tex_image( ctx, tObj, GL_TEXTURE_2D, 0 );
+   if (!img) {
+      _mesa_reference_texobj( &tObj, NULL );
+      return NULL;
+   }
+   _mesa_init_teximage_fields( ctx, img, 1, 1, 1, 0, GL_ALPHA, fmt );
+   ctx->Driver.TexImage( ctx, 2, img, GL_ALPHA, GL_UNSIGNED_BYTE, &texel,
+                         &ctx->DefaultPacking );
+   _mesa_test_texobj_completeness( ctx, tObj );
+   if (!tObj->_BaseComplete) {
+      _mesa_reference_texobj( &tObj, NULL );
+      return NULL;
+   }
+   mmesa->colorsum_tex = tObj;
+   return tObj;
+}
+
+/* The secondary color is added by the texture stage (TMC_specen_enable):
+ * untextured primitives with a color sum go through it with a texture
+ * that passes the fragment color and alpha.  G200: REPLACE of a GL_ALPHA
+ * texture (idecal) with the diffuse alpha; G400: Cv = Cf, Av = Af.
+ */
+static GLboolean mgaEnableColorSumTexture( struct gl_context *ctx )
+{
+   mgaContextPtr mmesa = MGA_CONTEXT( ctx );
+   struct gl_texture_object *tObj = mgaColorSumTexture( ctx );
+   mgaTextureObjectPtr t;
+
+   if (!tObj)
+      return GL_FALSE;
+   FLUSH_BATCH( mmesa );
+   if (!mgaSetTexImages( mmesa, tObj, &tObj->Sampler ))
+      return GL_FALSE;
+
+   t = mga_tex_obj( tObj );
+   mmesa->CurrentTexObj[0] = t;
+   mgaSetTexSampler( t, &tObj->Sampler );
+   t->texenv_fallback = GL_FALSE;
+   t->setup.texctl &= ~TMC_tmodulate_enable;
+   t->setup.texctl2 &= ~(TMC_decalblend_enable |
+                         TMC_idecal_enable |
+                         TMC_decaldis_enable);
+   t->setup.texctl2 &= TMC_dualtex_MASK;
+
+   if (MGA_IS_G400(mmesa)) {
+      mmesa->setup.tdualstage0 = (TD0_color_arg2_diffuse |
+                                  TD0_color_sel_arg2 |
+                                  TD0_alpha_arg2_diffuse |
+                                  TD0_alpha_sel_arg2);
+      mmesa->hw.alpha_sel = AC_alphasel_fromtex;
+   } else {
+      t->setup.texctl2 |= TMC_idecal_enable;
+      mmesa->hw.alpha_sel = AC_alphasel_diffused;
+   }
+
+   mmesa->setup.dwgctl &= DC_opcod_MASK;
+   mmesa->setup.dwgctl |= DC_opcod_texture_trap;
+   mmesa->dirty |= MGA_UPLOAD_CONTEXT | MGA_UPLOAD_TEX0;
+   return GL_TRUE;
+}
+
 /* The G400 is now programmed quite differently wrt texture environment.
  */
 void mgaUpdateTextureState( struct gl_context *ctx )
@@ -901,6 +985,9 @@ void mgaUpdateTextureState( struct gl_context *ctx )
 	 ; i++ ) {
       ok = updateTextureUnit( ctx, i );
    }
+
+   if (ok && !ctx->Texture._EnabledCoordUnits && _mesa_need_secondary_color( ctx ))
+      ok = mgaEnableColorSumTexture( ctx );
 
    FALLBACK( ctx, MGA_FALLBACK_TEXTURE, !ok );
 }

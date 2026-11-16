@@ -45,6 +45,7 @@
 #include "main/fbobject.h"
 #include "main/state.h"
 #include "main/renderbuffer.h"
+#include "main/texobj.h"
 #include "main/version.h"
 #include "main/vtxfmt.h"
 #include "util/u_memory.h"
@@ -590,6 +591,7 @@ mgaDestroyContext( __DRIcontext *driContextPriv )
    _swrast_DestroyContext( ctx );
 
    mgaFreeVB( ctx );
+   _mesa_reference_texobj( &mmesa->colorsum_tex, NULL );
 
    /* free the Mesa context data */
    _mesa_free_context_data( ctx, true );

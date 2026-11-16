@@ -489,6 +489,8 @@ static void updateSpecularLighting( struct gl_context *ctx )
    if ( specen != mmesa->hw.specen ) {
       mmesa->hw.specen = specen;
       mmesa->dirty |= MGA_UPLOAD_TEX0 | MGA_UPLOAD_TEX1;
+      /* untextured primitives need the color sum texture, see mga_texstate.c */
+      mmesa->NewGLState |= _NEW_TEXTURE;
    }
 }
 

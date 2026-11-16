@@ -227,6 +227,8 @@ struct mga_context_t {
    /* Bookkeeping for texturing
     */
    struct mga_texture_object_s *CurrentTexObj[2];
+   /* GL_ALPHA texel bound while untextured: the color sum is texture stage */
+   struct gl_texture_object *colorsum_tex;
 
    /* Map GL texture units onto hardware.
     */
