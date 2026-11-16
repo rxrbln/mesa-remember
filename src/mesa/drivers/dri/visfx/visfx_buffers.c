@@ -40,6 +40,48 @@ struct visfx_renderbuffer *visfx_fb_ds(struct gl_framebuffer *fb)
  * The depth / stencil buffer the card tests against, NULL: software. Depth and stencil in one
  * card Z surface (no separate stencil attachment), at most the card's 4 stencil bits.
  */
+/* buffer map pitch units, bits 16..5; a 32 bpp image surface has format 0, kind 2 */
+static unsigned visfx_bmap_pitch(uint32_t bmap)
+{
+	return (bmap >> 5) & 0xfff;
+}
+
+#define VISFX_BMAP_IMAGE32	0x02
+
+static void visfx_rb_release(struct visfx_renderbuffer *vrb);
+
+/*
+ * The card addresses the Z surface with the colour target's pitch: a window Z surface follows
+ * its colour buffer's (the screen's image A / B under page flips, sized for the largest mode),
+ * or its writes run past it into the next objects. Both 32 bpp image and Z layouts take 16 units
+ * per 256 pixels; the Z contents start over (painted at first use).
+ */
+static bool visfx_ds_follow_pitch(struct visfx_context *vctx, struct visfx_renderbuffer *ds,
+				  struct gl_framebuffer *fb)
+{
+	struct visfx_renderbuffer *col = fb->_NumColorDrawBuffers ?
+					 visfx_renderbuffer(fb->_ColorDrawBuffers[0]) : NULL;
+	unsigned n, w;
+	struct visfx_bo *bo;
+
+	if (!visfx_rb_card(col) || (col->bo->bmap & 0x1f) != VISFX_BMAP_IMAGE32)
+		return true;
+	n = visfx_bmap_pitch(col->bo->bmap);
+	if (visfx_bmap_pitch(ds->bo->bmap) == n)
+		return true;
+	w = MAX2(ds->base.Base.Width, n / 16 * 256);
+	bo = visfx_bo_create_card(vctx->screen->fd, VISFX_SURF_DEPTH, w, ds->base.Base.Height, 0);
+	if (!bo || visfx_bmap_pitch(bo->bmap) != n) {
+		visfx_bo_reference(&bo, NULL);
+		return false;
+	}
+	visfx_rb_release(ds);
+	ds->bo = bo;
+	ds->z_painted = ds->fast_cleared = false;
+	ds->z_tag = 0;
+	return true;
+}
+
 struct visfx_renderbuffer *visfx_fb_card_ds(struct visfx_context *vctx, struct gl_framebuffer *fb)
 {
 	struct visfx_renderbuffer *ds = visfx_fb_ds(fb);
@@ -50,7 +92,10 @@ struct visfx_renderbuffer *visfx_fb_card_ds(struct visfx_context *vctx, struct g
 		return NULL;
 	drb = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
 	srb = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
-	return drb && srb && drb != srb ? NULL : ds;
+	if (drb && srb && drb != srb)
+		return NULL;
+	/* no Z surface of the colour target's pitch: Mesa's depth path */
+	return visfx_ds_follow_pitch(vctx, ds, fb) ? ds : NULL;
 }
 
 /* buffer k's page distance to the first one in the high half, (desc >> 17) differences (stereo.md) */
