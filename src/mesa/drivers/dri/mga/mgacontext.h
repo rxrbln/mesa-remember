@@ -283,7 +283,7 @@ struct mga_context_t {
    struct drm_mga_pkt_clip clip;
    GLboolean front_buffer_dirty;
 
-   /* Vertex data of the next vertex packet
+   /* Vertex data of the next vertex packet, little-endian words
     */
    GLuint *vb;
    GLuint vb_used;		/* bytes */

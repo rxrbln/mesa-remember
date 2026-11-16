@@ -50,10 +50,20 @@ static void mgaRenderPrimitive( struct gl_context *ctx, GLenum prim );
  ***********************************************************************/
 
 
+/* The vertex buffer holds the engine's little-endian words */
+static inline GLuint
+mga_le_float( GLfloat f )
+{
+   fi_type u;
+
+   u.f = f;
+   return util_cpu_to_le32(u.u);
+}
+
 #define EMIT_VERT( j, vb, vertex_size, v )	\
 do {						\
    for ( j = 0 ; j < vertex_size ; j++ )	\
-      vb[j] = (v)->ui[j];			\
+      vb[j] = util_cpu_to_le32((v)->ui[j]);			\
    vb += vertex_size;				\
 } while (0)
 
@@ -108,40 +118,40 @@ static inline void mga_draw_point( mgaContextPtr mmesa,
 
    /* Draw a point as two triangles.
     */
-   *(float *)&vb[0] = tmp->v.x - sz;
-   *(float *)&vb[1] = tmp->v.y - sz;
+   vb[0] = mga_le_float(tmp->v.x - sz);
+   vb[1] = mga_le_float(tmp->v.y - sz);
    for (j = 2 ; j < vertex_size ; j++) 
-      vb[j] = tmp->ui[j];
+      vb[j] = util_cpu_to_le32(tmp->ui[j]);
    vb += vertex_size;
 
-   *(float *)&vb[0] = tmp->v.x + sz;
-   *(float *)&vb[1] = tmp->v.y - sz;
+   vb[0] = mga_le_float(tmp->v.x + sz);
+   vb[1] = mga_le_float(tmp->v.y - sz);
    for (j = 2 ; j < vertex_size ; j++) 
-      vb[j] = tmp->ui[j];
+      vb[j] = util_cpu_to_le32(tmp->ui[j]);
    vb += vertex_size;
 
-   *(float *)&vb[0] = tmp->v.x + sz;
-   *(float *)&vb[1] = tmp->v.y + sz;
+   vb[0] = mga_le_float(tmp->v.x + sz);
+   vb[1] = mga_le_float(tmp->v.y + sz);
    for (j = 2 ; j < vertex_size ; j++) 
-      vb[j] = tmp->ui[j];
+      vb[j] = util_cpu_to_le32(tmp->ui[j]);
    vb += vertex_size;
 
-   *(float *)&vb[0] = tmp->v.x + sz;
-   *(float *)&vb[1] = tmp->v.y + sz;
+   vb[0] = mga_le_float(tmp->v.x + sz);
+   vb[1] = mga_le_float(tmp->v.y + sz);
    for (j = 2 ; j < vertex_size ; j++) 
-      vb[j] = tmp->ui[j];
+      vb[j] = util_cpu_to_le32(tmp->ui[j]);
    vb += vertex_size;
 
-   *(float *)&vb[0] = tmp->v.x - sz;
-   *(float *)&vb[1] = tmp->v.y + sz;
+   vb[0] = mga_le_float(tmp->v.x - sz);
+   vb[1] = mga_le_float(tmp->v.y + sz);
    for (j = 2 ; j < vertex_size ; j++) 
-      vb[j] = tmp->ui[j];
+      vb[j] = util_cpu_to_le32(tmp->ui[j]);
    vb += vertex_size;
 
-   *(float *)&vb[0] = tmp->v.x - sz;
-   *(float *)&vb[1] = tmp->v.y - sz;
+   vb[0] = mga_le_float(tmp->v.x - sz);
+   vb[1] = mga_le_float(tmp->v.y - sz);
    for (j = 2 ; j < vertex_size ; j++) 
-      vb[j] = tmp->ui[j];
+      vb[j] = util_cpu_to_le32(tmp->ui[j]);
 
 #if 0
    v0->v.x -= PNT_X_OFFSET - TRI_X_OFFSET;
@@ -177,40 +187,40 @@ static inline void mga_draw_line( mgaContextPtr mmesa,
       iy = ix; ix = 0;
    }
 
-   *(float *)&vb[0] = v0->v.x - ix;
-   *(float *)&vb[1] = v0->v.y - iy;
+   vb[0] = mga_le_float(v0->v.x - ix);
+   vb[1] = mga_le_float(v0->v.y - iy);
    for (j = 2 ; j < vertex_size ; j++) 
-      vb[j] = v0->ui[j];
+      vb[j] = util_cpu_to_le32(v0->ui[j]);
    vb += vertex_size;
 
-   *(float *)&vb[0] = v1->v.x + ix;
-   *(float *)&vb[1] = v1->v.y + iy;
+   vb[0] = mga_le_float(v1->v.x + ix);
+   vb[1] = mga_le_float(v1->v.y + iy);
    for (j = 2 ; j < vertex_size ; j++) 
-      vb[j] = v1->ui[j];
+      vb[j] = util_cpu_to_le32(v1->ui[j]);
    vb += vertex_size;
 
-   *(float *)&vb[0] = v0->v.x + ix;
-   *(float *)&vb[1] = v0->v.y + iy;
+   vb[0] = mga_le_float(v0->v.x + ix);
+   vb[1] = mga_le_float(v0->v.y + iy);
    for (j = 2 ; j < vertex_size ; j++) 
-      vb[j] = v0->ui[j];
+      vb[j] = util_cpu_to_le32(v0->ui[j]);
    vb += vertex_size;
 	 
-   *(float *)&vb[0] = v0->v.x - ix;
-   *(float *)&vb[1] = v0->v.y - iy;
+   vb[0] = mga_le_float(v0->v.x - ix);
+   vb[1] = mga_le_float(v0->v.y - iy);
    for (j = 2 ; j < vertex_size ; j++) 
-      vb[j] = v0->ui[j];
+      vb[j] = util_cpu_to_le32(v0->ui[j]);
    vb += vertex_size;
 
-   *(float *)&vb[0] = v1->v.x - ix;
-   *(float *)&vb[1] = v1->v.y - iy;
+   vb[0] = mga_le_float(v1->v.x - ix);
+   vb[1] = mga_le_float(v1->v.y - iy);
    for (j = 2 ; j < vertex_size ; j++) 
-      vb[j] = v1->ui[j];
+      vb[j] = util_cpu_to_le32(v1->ui[j]);
    vb += vertex_size;
 
-   *(float *)&vb[0] = v1->v.x + ix;
-   *(float *)&vb[1] = v1->v.y + iy;
+   vb[0] = mga_le_float(v1->v.x + ix);
+   vb[1] = mga_le_float(v1->v.y + iy);
    for (j = 2 ; j < vertex_size ; j++) 
-      vb[j] = v1->ui[j];
+      vb[j] = util_cpu_to_le32(v1->ui[j]);
    vb += vertex_size;
 
 #if 0

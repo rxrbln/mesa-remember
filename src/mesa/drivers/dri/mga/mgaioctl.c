@@ -207,16 +207,6 @@ mgaFlushVertexBo( mgaContextPtr mmesa, GLuint ndw )
    const unsigned pkt_ndw = sizeof(*pkt) / 4;
    int index;
 
-#if UTIL_ARCH_BIG_ENDIAN
-   {
-      /* the engine reads little-endian words */
-      GLuint i;
-
-      for (i = 0; i < ndw; i++)
-         mmesa->vb[i] = __builtin_bswap32(mmesa->vb[i]);
-   }
-#endif
-
    if (!mgaEmitHwState(mmesa, 1 + pkt_ndw))
       return;
    index = mga_cmdbuf_add_vertex_bo(&mmesa->cmdbuf, bo);
@@ -256,9 +246,19 @@ mgaFlushVertices( mgaContextPtr mmesa )
    if (!mgaEmitHwState(mmesa, ndw + 1))
       return;
 
+   /* the inline packet carries host-endian words */
    pkt = mga_cmdbuf_packet(&mmesa->cmdbuf, MGA_PKT_VERTEX, ndw);
+#if UTIL_ARCH_BIG_ENDIAN
+   if (pkt) {
+      GLuint i;
+
+      for (i = 0; i < ndw; i++)
+         pkt[i] = util_le32_to_cpu(mmesa->vb[i]);
+   }
+#else
    if (pkt)
       memcpy(pkt, mmesa->vb, ndw * 4);
+#endif
 }
 
 /**
