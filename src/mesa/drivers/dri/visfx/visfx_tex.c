@@ -6,6 +6,7 @@
  * swrast holds every texture image; the tex feature puts the levels of 1D / 2D textures of
  * every format code also on CARD texture surfaces (gl-texture.md, gl-left.md).
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -320,6 +321,8 @@ static unsigned visfx_tex_obj_code(const struct gl_texture_object *t)
 	return img ? visfx_tex_code(img->InternalFormat) : 0;
 }
 
+static bool visfx_tex_lod_exact(struct gl_context *ctx, const struct gl_texture_object *t);
+
 /*
  * The card's texture path for the current state (VISFX_HWTEX=1): unit 0,
  * 2D, RGB / RGBA, no border; GL_CLAMP needs the border colour packing (open).
@@ -359,8 +362,8 @@ static const char *visfx_tex_hw_reason(struct gl_context *ctx)
 	    (t->Target == GL_TEXTURE_3D && visfx_wrap_code(samp->Attrib.WrapR) < 0))
 		return "wrap mode";
 	/* no LOD bias on the card (gl-tex3.md); MIN / MAX_LOD only by the levels sent */
-	if (!visfx_has(vctx, VISFX_F_LODCLAMP) &&
-	    (samp->Attrib.MinLod != -1000.0f || samp->Attrib.MaxLod != 1000.0f))
+	if ((samp->Attrib.MinLod != -1000.0f || samp->Attrib.MaxLod != 1000.0f) &&
+	    !visfx_tex_lod_exact(ctx, t))
 		return "LOD clamp";
 	if (samp->Attrib.LodBias != 0.0f || ctx->Texture.Unit[0].LodBias != 0.0f)
 		return "LOD bias";
@@ -438,6 +441,29 @@ static unsigned visfx_tex_levels(struct gl_context *ctx, const struct gl_texture
 	*first = lo;
 	*k0 = util_logbase2(MAX3(img->Width, img->Height, img->Depth));
 	return hi - lo + 1;
+}
+
+/*
+ * MIN / MAX_LOD exactly as whole levels: integral clamps select [lo, hi] (gl-tex-lod.md: level lo
+ * presented as level 0); the card magnifies below a rebased lo where GL minifies at lo, equal
+ * only when the mag filter is the min filter's filter within a level
+ */
+static bool visfx_tex_lod_exact(struct gl_context *ctx, const struct gl_texture_object *t)
+{
+	const struct gl_sampler_object *samp = _mesa_get_samplerobj(ctx, 0);
+	const GLfloat mn = samp->Attrib.MinLod, mx = samp->Attrib.MaxLod;
+	const GLenum minf = samp->Attrib.MinFilter;
+
+	if (!visfx_has(visfx_context(ctx), VISFX_F_LODCLAMP))
+		return false;
+	if (!_mesa_is_mipmap_filter(samp))
+		return true;
+	if ((mn > 0.0f && floorf(mn) != mn) || (mx < t->_MaxLevel - t->Attrib.BaseLevel && floorf(mx) != mx))
+		return false;
+	if (mn > 0.0f)
+		return (minf == GL_LINEAR_MIPMAP_NEAREST || minf == GL_LINEAR_MIPMAP_LINEAR) ?
+		       samp->Attrib.MagFilter == GL_LINEAR : samp->Attrib.MagFilter == GL_NEAREST;
+	return true;
 }
 
 /* one slice of a level at card x0, rows from ybase */
@@ -616,9 +642,15 @@ unsigned visfx_tex_emit_dw(struct gl_context *ctx)
 }
 
 /* the base level's dimensions, depth 0 for 1D / 2D as HP's texture object */
-static void visfx_tex_dims(const struct gl_texture_object *t, unsigned *w, unsigned *h, unsigned *d)
+/* the level presented as level 0 (gl-tex-lod.md): 0xce5850 and the coordinate scale follow it */
+static void visfx_tex_dims(struct gl_context *ctx, const struct gl_texture_object *t, unsigned *w,
+			   unsigned *h, unsigned *d)
 {
-	const struct gl_texture_image *img = t->Image[0][t->Attrib.BaseLevel];
+	unsigned first, k0;
+	const struct gl_texture_image *img;
+
+	visfx_tex_levels(ctx, t, &first, &k0);
+	img = t->Image[0][first];
 
 	*w = img->Width;
 	*h = img->Height;
@@ -637,7 +669,7 @@ uint32_t visfx_tex_frag_word(struct gl_context *ctx)
 
 	if (!t || !(tf = visfx_tex_fmt(visfx_tex_obj_code(t))))
 		return VISFX_FRAG_SRC_DEFAULT;
-	visfx_tex_dims(t, &w, &h, &d);
+	visfx_tex_dims(ctx, t, &w, &h, &d);
 	v = VISFX_TEXF_CPP(cpp_code[tf->cpp & 7]) |
 	    VISFX_TEXF_LOG2(util_logbase2(w), util_logbase2(h), d ? util_logbase2(d) : 0);
 	if (samp->Attrib.MinFilter == samp->Attrib.MagFilter)
@@ -732,7 +764,7 @@ void visfx_tex_emit(struct visfx_context *vctx, const GLfloat *texm)
 		unsigned w, h, d, k;
 		GLfloat mx;
 
-		visfx_tex_dims(t, &w, &h, &d);
+		visfx_tex_dims(ctx, t, &w, &h, &d);
 		mx = MAX3(w, h, d);
 		visfx_state1(vctx, VISFX_GA_TEX_SCALE, visfx_fui(w / mx));
 		visfx_state1(vctx, VISFX_GA_TEX_SCALE + 4, visfx_fui(h / mx));
