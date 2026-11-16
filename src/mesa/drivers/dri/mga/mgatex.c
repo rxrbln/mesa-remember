@@ -462,6 +462,84 @@ mga_tree_prepare_access( mgaContextPtr mmesa, mgaTextureObjectPtr t,
 }
 
 
+/* A write to part of an image the engine still reads goes to a staging
+ * buffer of its own, blitted into the tree at unmap in command order and
+ * freed by the kernel once the blit ran: no wait
+ */
+static GLboolean
+mga_stage_map( mgaContextPtr mmesa, mgaTextureObjectPtr t,
+               struct gl_texture_image *texImage, GLbitfield mode,
+               GLuint x, GLuint y, GLuint w, GLuint h,
+               GLubyte **map, GLint *stride )
+{
+   mga_texture_image *mi = mga_tex_image( texImage );
+   const GLuint cpp = _mesa_get_format_bytes( texImage->TexFormat );
+   const GLuint pitch = _mesa_format_row_stride( texImage->TexFormat,
+                                                 texImage->Width ) / cpp;
+   const GLuint spitch = ALIGN( w, 8 );
+
+   if ( !(mode & GL_MAP_INVALIDATE_RANGE_BIT) || (mode & GL_MAP_READ_BIT) ||
+        (cpp != 1 && cpp != 2 && cpp != 4) || pitch % 8 || pitch >= 4096 ||
+        spitch >= 4096 || !w || !h ||
+        (x == 0 && y == 0 && w == texImage->Width && h == texImage->Height &&
+         mga_tree_images( t ) == 1) )
+      return GL_FALSE;
+   if ( !mga_cmdbuf_references( &mmesa->cmdbuf, t->bo ) && !mga_bo_busy( t->bo ) )
+      return GL_FALSE;
+   mi->stage_bo = mga_bo_create( &mmesa->mgaScreen->bom,
+                                 ALIGN( spitch * cpp * h, 4096 ),
+                                 MGA_GEM_DOMAIN_VRAM );
+   if ( mi->stage_bo && !mga_bo_map( mi->stage_bo ) )
+      mga_bo_reference( &mi->stage_bo, NULL );
+   if ( !mi->stage_bo )
+      return GL_FALSE;
+
+   mi->stage_pitch = spitch;
+   mi->stage_x = x;
+   mi->stage_y = y;
+   mi->stage_w = w;
+   mi->stage_h = h;
+   *map = mi->stage_bo->map;
+   *stride = spitch * cpp;
+   return GL_TRUE;
+}
+
+static void
+mgaUnmapTextureImage( struct gl_context *ctx, struct gl_texture_image *texImage,
+                      GLuint slice )
+{
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   mgaTextureObjectPtr t = mga_tex_obj( texImage->TexObject );
+   mga_texture_image *mi = mga_tex_image( texImage );
+   const GLuint cpp = _mesa_get_format_bytes( texImage->TexFormat );
+   const GLint stride = _mesa_format_row_stride( texImage->TexFormat,
+                                                 texImage->Width );
+   const GLubyte *src;
+   GLubyte *dst;
+   GLuint i;
+
+   if ( !mi->stage_bo )
+      return;
+
+   if ( !mgaBlitBo( mmesa, cpp, mi->stage_bo, 0, mi->stage_pitch, 0, 0, t->bo,
+                    t->tree_offsets[texImage->Level], stride / cpp,
+                    mi->stage_x, mi->stage_y, mi->stage_w, mi->stage_h ) ) {
+      /* refused: copy by the CPU behind the engine */
+      mgaFlushCmdBuf( mmesa );
+      mga_bo_wait( t->bo, 0 );
+      dst = (GLubyte *)mga_bo_map( t->bo );
+      src = mi->stage_bo->map;
+      if ( dst ) {
+         dst += t->tree_offsets[texImage->Level] + mi->stage_y * stride +
+                mi->stage_x * cpp;
+         for ( i = 0 ; i < mi->stage_h ; i++ )
+            memcpy( dst + i * stride, src + i * mi->stage_pitch * cpp,
+                    mi->stage_w * cpp );
+      }
+   }
+   mga_bo_reference( &mi->stage_bo, NULL );
+}
+
 static void
 mgaMapTextureImage( struct gl_context *ctx, struct gl_texture_image *texImage,
                     GLuint slice, GLuint x, GLuint y, GLuint w, GLuint h,
@@ -481,6 +559,9 @@ mgaMapTextureImage( struct gl_context *ctx, struct gl_texture_image *texImage,
                             stride );
       return;
    }
+
+   if ( mga_stage_map( mmesa, t, texImage, mode, x, y, w, h, map, stride ) )
+      return;
 
    mga_tree_prepare_access( mmesa, t, texImage, mode, x, y, w, h );
    base = mga_bo_map( t->bo );
@@ -550,6 +631,7 @@ mgaInitTextureFuncs( struct dd_function_table *functions )
    functions->NewTextureImage		= mgaNewTextureImage;
    functions->FreeTextureImageBuffer	= mgaFreeTextureImageBuffer;
    functions->MapTextureImage		= mgaMapTextureImage;
+   functions->UnmapTextureImage		= mgaUnmapTextureImage;
    functions->AllocTextureImageBuffer	= mgaAllocTextureImageBuffer;
    functions->GenerateMipmap		= _mesa_generate_mipmap;
    functions->CopyTexSubImage		= mgaCopyTexSubImage;

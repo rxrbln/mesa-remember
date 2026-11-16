@@ -40,6 +40,11 @@ typedef struct mga_texture_object_s *mgaTextureObjectPtr;
 typedef struct mga_texture_image {
    struct swrast_texture_image base;
    GLboolean in_tree;
+
+   /* A mapped write staged for a blit into the tree at unmap */
+   struct mga_bo *stage_bo;
+   GLuint stage_pitch;			/* pixels */
+   GLuint stage_x, stage_y, stage_w, stage_h;
 } mga_texture_image;
 
 static inline mga_texture_image *
