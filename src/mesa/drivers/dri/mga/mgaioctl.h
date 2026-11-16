@@ -41,6 +41,11 @@ GLboolean mgaReserveBatch( mgaContextPtr mmesa, struct mga_bo *const *bos,
                            unsigned ndw );
 void mgaWaitRenderbuffer( mgaContextPtr mmesa, struct mga_renderbuffer *rb,
                           GLbitfield mode );
+GLboolean mgaBlitBo( mgaContextPtr mmesa, GLuint cpp,
+                     struct mga_bo *src_bo, GLuint src_offset, GLuint src_pitch,
+                     GLint srcx, GLint srcy,
+                     struct mga_bo *dst_bo, GLuint dst_offset, GLuint dst_pitch,
+                     GLint dstx, GLint dsty, GLsizei width, GLsizei height );
 GLboolean mgaBlit( mgaContextPtr mmesa,
                    struct mga_renderbuffer *src, GLint srcx, GLint srcy,
                    struct mga_renderbuffer *dst, GLint dstx, GLint dsty,

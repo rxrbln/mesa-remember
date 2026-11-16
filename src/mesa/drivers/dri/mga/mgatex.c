@@ -38,6 +38,8 @@
 #include "util/u_memory.h"
 #include "main/teximage.h"
 #include "main/texobj.h"
+#include "drivers/common/meta.h"
+#include "main/fbobject.h"
 #include "swrast/swrast.h"
 
 #include "mgacontext.h"
@@ -494,6 +496,50 @@ mgaMapTextureImage( struct gl_context *ctx, struct gl_texture_image *texImage,
 }
 
 
+/* Window system buffer to a tree image by the blitter, a row at a time:
+ * window buffers are stored top to bottom, textures bottom to top
+ */
+static void
+mgaCopyTexSubImage( struct gl_context *ctx, GLuint dims,
+                    struct gl_texture_image *texImage,
+                    GLint xoffset, GLint yoffset, GLint slice,
+                    struct gl_renderbuffer *rb, GLint x, GLint y,
+                    GLsizei width, GLsizei height )
+{
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   mgaTextureObjectPtr t = mga_tex_obj( texImage->TexObject );
+   const GLuint cpp = _mesa_get_format_bytes( texImage->TexFormat );
+   struct mga_renderbuffer *src;
+   GLuint pitch;
+   GLint i = 0;
+
+   if ( dims != 2 || slice || !mga_tex_image( texImage )->in_tree ||
+        !t->bo || !_mesa_is_winsys_fbo( ctx->ReadBuffer ) ||
+        rb->Format != texImage->TexFormat || ctx->_ImageTransferState )
+      goto fallback;
+
+   mgaPrepareRender( mmesa );
+   src = mga_renderbuffer( rb );
+   pitch = _mesa_format_row_stride( texImage->TexFormat,
+                                    texImage->Width ) / cpp;
+   if ( !src->bo || src->cpp != cpp )
+      goto fallback;
+
+   for ( ; i < height ; i++ ) {
+      if ( !mgaBlitBo( mmesa, cpp, src->bo, 0, src->pitch / cpp,
+                       x, rb->Height - 1 - (y + i),
+                       t->bo, t->tree_offsets[texImage->Level], pitch,
+                       xoffset, yoffset + i, width, 1 ) )
+         goto fallback;
+   }
+   return;
+
+fallback:
+   _mesa_meta_CopyTexSubImage( ctx, dims, texImage, xoffset, yoffset + i,
+                               slice, rb, x, y + i, width, height - i );
+}
+
+
 void
 mgaInitTextureFuncs( struct dd_function_table *functions )
 {
@@ -506,4 +552,5 @@ mgaInitTextureFuncs( struct dd_function_table *functions )
    functions->MapTextureImage		= mgaMapTextureImage;
    functions->AllocTextureImageBuffer	= mgaAllocTextureImageBuffer;
    functions->GenerateMipmap		= _mesa_generate_mipmap;
+   functions->CopyTexSubImage		= mgaCopyTexSubImage;
 }

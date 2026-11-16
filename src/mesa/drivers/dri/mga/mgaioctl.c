@@ -317,22 +317,22 @@ mgaWaitRenderbuffer( mgaContextPtr mmesa, struct mga_renderbuffer *rb,
 }
 
 /**
- * Screen to screen copy between two renderbuffers of the same format.
- * Coordinates are buffer relative.
+ * Video memory copy between two buffer objects, pitches in pixels.
  */
 GLboolean
-mgaBlit( mgaContextPtr mmesa,
-         struct mga_renderbuffer *src, GLint srcx, GLint srcy,
-         struct mga_renderbuffer *dst, GLint dstx, GLint dsty,
-         GLsizei width, GLsizei height )
+mgaBlitBo( mgaContextPtr mmesa, GLuint cpp,
+           struct mga_bo *src_bo, GLuint src_offset, GLuint src_pitch,
+           GLint srcx, GLint srcy,
+           struct mga_bo *dst_bo, GLuint dst_offset, GLuint dst_pitch,
+           GLint dstx, GLint dsty, GLsizei width, GLsizei height )
 {
    struct drm_mga_pkt_blit *blit;
-   struct mga_bo *bos[2] = { src->bo, dst->bo };
+   struct mga_bo *bos[2] = { src_bo, dst_bo };
    static const bool tex[2] = { false, false };
 
-   if (!src->bo || !dst->bo || src->cpp != dst->cpp ||
-       (src->pitch / src->cpp) % 8 || (dst->pitch / dst->cpp) % 8 ||
-       src->pitch / src->cpp >= 4096 || dst->pitch / dst->cpp >= 4096)
+   if (!src_bo || !dst_bo || src_pitch % 8 || dst_pitch % 8 ||
+       src_pitch >= 4096 || dst_pitch >= 4096 ||
+       src_offset % 8 || dst_offset % 8)
       return GL_FALSE;
 
    FLUSH_BATCH(mmesa);
@@ -345,15 +345,15 @@ mgaBlit( mgaContextPtr mmesa,
    if (!blit)
       return GL_FALSE;
 
-   blit->src_bo = mga_cmdbuf_add_bo(&mmesa->cmdbuf, src->bo,
+   blit->src_bo = mga_cmdbuf_add_bo(&mmesa->cmdbuf, src_bo,
                                     MGA_SUBMIT_BO_READ, false);
-   blit->src_offset = 0;
-   blit->src_pitch = src->pitch / src->cpp;
-   blit->dst_bo = mga_cmdbuf_add_bo(&mmesa->cmdbuf, dst->bo,
+   blit->src_offset = src_offset;
+   blit->src_pitch = src_pitch;
+   blit->dst_bo = mga_cmdbuf_add_bo(&mmesa->cmdbuf, dst_bo,
                                     MGA_SUBMIT_BO_WRITE, false);
-   blit->dst_offset = 0;
-   blit->dst_pitch = dst->pitch / dst->cpp;
-   blit->cpp = dst->cpp;
+   blit->dst_offset = dst_offset;
+   blit->dst_pitch = dst_pitch;
+   blit->cpp = cpp;
    blit->src_x = srcx;
    blit->src_y = srcy;
    blit->dst_x = dstx;
@@ -365,6 +365,23 @@ mgaBlit( mgaContextPtr mmesa,
    /* Restore the 3D state before the next primitive */
    mmesa->dirty |= MGA_UPLOAD_ALL;
    return GL_TRUE;
+}
+
+/**
+ * Screen to screen copy between two renderbuffers of the same format.
+ * Coordinates are buffer relative.
+ */
+GLboolean
+mgaBlit( mgaContextPtr mmesa,
+         struct mga_renderbuffer *src, GLint srcx, GLint srcy,
+         struct mga_renderbuffer *dst, GLint dstx, GLint dsty,
+         GLsizei width, GLsizei height )
+{
+   if (!src->bo || !dst->bo || src->cpp != dst->cpp)
+      return GL_FALSE;
+   return mgaBlitBo(mmesa, dst->cpp, src->bo, 0, src->pitch / src->cpp,
+                    srcx, srcy, dst->bo, 0, dst->pitch / dst->cpp,
+                    dstx, dsty, width, height);
 }
 
 static GLboolean
