@@ -887,6 +887,16 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 			vctx->draw_why = "primitive mode";
 			return false;
 		}
+		/*
+		 * smooth lines come out as one byte (blue x coverage, red and green 0) on the card,
+		 * with HP's own packets too; the RGBA AA output state is open (hp-visualize gl-raster2)
+		 */
+		if (ctx->Line.SmoothFlag &&
+		    (lines || (prim->mode >= GL_TRIANGLES &&
+			       (ctx->Polygon.FrontMode == GL_LINE || ctx->Polygon.BackMode == GL_LINE)))) {
+			vctx->draw_why = "smooth lines";
+			return false;
+		}
 		/* restarts would reset the line stipple and add interior edges to unfilled polygons */
 		if (setup + VISFX_PRIM_FRAME_DW + visfx_prim_dw(f, rt, prim->count) > vctx->max_dw &&
 		    ((lines && ctx->Line.StippleFlag) ||

@@ -35,7 +35,6 @@ static const char *const visfx_fb_names[VISFX_FB_NBITS] = {
 	"polygon stipple (feature stipple off)",
 	"separate specular colour (no hardware path)",
 	"polygon offset of points",
-	"smooth lines wider than 1 (the card draws them 1 wide)",
 };
 
 /* GL_NEVER .. GL_ALWAYS */
@@ -484,8 +483,6 @@ void visfx_update_fallbacks(struct gl_context *ctx)
 		fb_bits |= VISFX_FB_STIPPLE;
 	if (_mesa_need_secondary_color(ctx))
 		fb_bits |= VISFX_FB_SPECULAR;
-	if (ctx->Line.SmoothFlag && ctx->Line.Width > 1.5f)
-		fb_bits |= VISFX_FB_SMOOTH_WIDE;
 
 	vctx->fallback = fb_bits;
 	if (!vctx->debug || !(fb_bits & ~vctx->fallback_seen))
