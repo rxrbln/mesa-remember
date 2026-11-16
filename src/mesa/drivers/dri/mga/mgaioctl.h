@@ -30,6 +30,7 @@
 #ifndef MGA_IOCTL_H
 #define MGA_IOCTL_H
 
+#include "util/u_cache_zero.h"
 #include "mgacontext.h"
 #include "mga_xmesa.h"
 
@@ -79,6 +80,8 @@ GLuint *mgaAllocDmaLow( mgaContextPtr mmesa, int bytes )
 
    head = (GLuint *)((char *)mmesa->vb + mmesa->vb_used);
    mmesa->vb_used += bytes;
+   /* every byte is written next: no line fills for the write misses */
+   util_cache_zero_range( head, bytes );
    return head;
 }
 
