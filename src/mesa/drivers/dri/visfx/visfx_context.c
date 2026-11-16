@@ -177,6 +177,8 @@ static bool visfx_update_buffers(struct visfx_context *vctx, __DRIdrawable *draw
 	}
 	visfx_sync_framebuffer(vctx, fb);
 	visfx_cmd_flush(vctx, 0);
+	/* the server fills a new fake front from the window: front drawing reaches the window first */
+	visfx_flush_front(vctx);
 
 	n = visfx_eye_attachments(fb, BUFFER_FRONT_LEFT, BUFFER_BACK_LEFT, __DRI_BUFFER_FRONT_LEFT,
 				  __DRI_BUFFER_BACK_LEFT, attachments);
