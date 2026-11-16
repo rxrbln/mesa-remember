@@ -143,7 +143,8 @@ static GLbitfield visfx_clear_ds_hw(struct gl_context *ctx, GLbitfield mask)
 	if (w <= 0 || h <= 0 || pmask == VISFX_Z_GATE)
 		ok = true;
 	/* a whole surface clear of depth and all stencil bits: the next tag, no Z writes */
-	else if (visfx_has(vctx, VISFX_F_FASTCLEAR) && !x && !y && w == (int)ds->base.Base.Width &&
+	else if (visfx_has(vctx, VISFX_F_FASTCLEAR) && !ds->stencil_used && !x && !y &&
+		 w == (int)ds->base.Base.Width &&
 		 h == (int)ds->base.Base.Height &&
 		 (pmask & ~VISFX_Z_GATE) == (fb->Visual.stencilBits ? 0xffffff0f : 0xffffff00) &&
 		 (ds->z_tag + 1) % 8)

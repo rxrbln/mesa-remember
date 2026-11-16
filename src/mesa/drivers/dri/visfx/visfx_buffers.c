@@ -227,6 +227,23 @@ static void visfx_rb_fetch(struct visfx_context *vctx, struct visfx_renderbuffer
 }
 
 /* CPU writes of a CARD buffer to the card before the card or X uses it */
+void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
+
+/*
+ * every Z word current: older fast clear tags substituted on the host and written back, the
+ * card's tag compare does not substitute the stencil bits (stencil test on fast cleared Z)
+ */
+void visfx_rb_ds_resolve(struct visfx_context *vctx, struct visfx_renderbuffer *vrb)
+{
+	if (!vrb || !vrb->ds || !vrb->z_tag || !visfx_rb_on_card(vrb) || !visfx_rb_stage(vctx, vrb))
+		return;
+	visfx_rb_fetch(vctx, vrb, 0, vrb->base.Base.Height, true);
+	if (!vrb->host_valid)
+		return;
+	vrb->host_dirty = true;
+	visfx_rb_push(vctx, vrb);
+}
+
 void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb)
 {
 	struct gl_renderbuffer *rb;

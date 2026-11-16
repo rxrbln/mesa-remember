@@ -189,7 +189,8 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 	const bool dwrite = zbuf && ctx->Depth.Mask;
 	uint32_t v;
 
-	v = zbuf && ctx->Depth.Test ? VISFX_BLEND_DEPTH_TEST : 0;
+	v = (zbuf && ctx->Depth.Test ? VISFX_BLEND_DEPTH_TEST : 0) |
+	    (zbuf && stencil ? VISFX_BLEND_STENCIL_TEST : 0);
 	/* the logic op field is applied without the enable: GL_COPY by default (card test) */
 	if (ctx->Color.ColorLogicOpEnabled)
 		v |= VISFX_BLEND_ENABLE | VISFX_BLEND_MODE_LOGIC | (ctx->Color.LogicOp & 0xf);
@@ -203,15 +204,12 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 
 	v = VISFX_DEPTH_FUNC(f) | (dwrite ? VISFX_DEPTH_WRITE : 0) |
 	    (zbuf ? VISFX_DEPTH_STENCIL_WMASK(ctx->Stencil.WriteMask[0]) : 0);
-	/* bits 9/8 from the depth function, kept while stencil (or HP cap 0x8378) is on */
-	if (!stencil || !vctx->depth_bits_valid) {
+	/* bits 9/8 from the depth function; updateStencilTestEnable clears both for stencil */
+	if (!stencil) {
 		if (dwrite ? f != 2 : (f == 0 || f == 7))
 			v |= VISFX_DEPTH_BIT9;
 		if (f != 5)
 			v |= VISFX_DEPTH_BIT8;
-		vctx->depth_bits_valid = true;
-	} else {
-		v |= hw->depth & (VISFX_DEPTH_BIT9 | VISFX_DEPTH_BIT8);
 	}
 	hw->depth = v;
 

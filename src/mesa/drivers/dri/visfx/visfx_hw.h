@@ -91,6 +91,7 @@
 
 /* fragment operations, legoUpdateFragOpState (gl-3d-state.md, verified) */
 #define VISFX_GL_BLEND			0xd21110
+#define  VISFX_BLEND_STENCIL_TEST	(1u << 28)	/* updateStencilTestEnable */
 #define  VISFX_BLEND_DEPTH_TEST		(1u << 27)
 #define  VISFX_BLEND_ENABLE		(1u << 25)
 #define  VISFX_BLEND_MODE_LOGIC		(0u << 8)

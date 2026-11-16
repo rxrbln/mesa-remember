@@ -906,6 +906,10 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	}
 	visfx_rb_make_real(vctx, ds);
 	visfx_rb_z_paint(vctx, ds);
+	if (ds && _mesa_stencil_is_enabled(ctx) && !ds->stencil_used) {
+		ds->stencil_used = true;
+		visfx_rb_ds_resolve(vctx, ds);
+	}
 	visfx_rb_push(vctx, ds);
 	if (tex && !visfx_tex_prepare(vctx)) {
 		vctx->draw_why = "texture upload";

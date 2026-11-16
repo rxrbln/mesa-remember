@@ -59,6 +59,7 @@ struct visfx_renderbuffer {
 	int fc_x, fc_y, fc_w, fc_h;	/* its card rectangle */
 	uint32_t fc_word;
 	bool z_painted;		/* gate bit 7 set over the whole Z surface */
+	bool stencil_used;	/* drawn with the stencil test: no more fast clears */
 	/* fast Z clears: current tag, its clear word (words with an older tag read as this) */
 	unsigned z_tag;
 	uint32_t z_cw;
@@ -223,7 +224,6 @@ struct visfx_context {
 	GLuint fan_size;
 	bool z_bound;
 	bool fc_tags_on;		/* 0x9211d8 tag compare on: 0 again for X at the batch end */			/* 0x92113c holds a private Z: fbm 2 back at the batch end */
-	bool depth_bits_valid;		/* hw.depth bits 9/8 computed once */
 	uint32_t tex_param, tex_env;	/* shadows of 0xce5810 / 0xd20420 */
 	uint32_t tex_levels;		/* shadow of 0xce5060 */
 	unsigned texgen_hw;		/* S_BIT / T_BIT / R_BIT generated on the card this draw */
@@ -326,6 +326,7 @@ bool visfx_rb_set_dri2(struct visfx_context *vctx, struct visfx_renderbuffer *vr
 		       const __DRIbuffer *buf);
 bool visfx_rb_flipped(const struct visfx_renderbuffer *vrb);
 void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
+void visfx_rb_ds_resolve(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
 void visfx_rb_card_drawn(struct visfx_renderbuffer *vrb);
 void visfx_rb_make_real(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
 void visfx_rb_z_paint(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
