@@ -17,6 +17,7 @@
 #include "main/viewport.h"
 #include "math/m_matrix.h"
 #include "swrast_setup/swrast_setup.h"
+#include "util/u_math.h"
 #include "tnl/tnl.h"
 #include "tnl/t_context.h"
 #include "tnl/t_pipeline.h"
@@ -842,13 +843,13 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
 	const bool tex = ctx->Texture._MaxEnabledTexImageUnit >= 0;
-	const bool rt = visfx_has(vctx, VISFX_F_RETARGET);
+	bool rt = visfx_has(vctx, VISFX_F_RETARGET);
 	const bool lit = !win && ctx->Light.Enabled;
 	struct visfx_renderbuffer *t[VISFX_MAX_TARGETS], *target, *ds;
 	struct visfx_rt_format imm;
 	const struct visfx_rt_format *f;
 	bool sphere;
-	GLfloat scale[3] = { 0 }, translate[3] = { 0 }, m[16], V[16];
+	GLfloat scale[3] = { 0 }, translate[3] = { 0 }, m[16], V[16], vp_inv[16];
 	uint64_t total, setup;
 	unsigned p, unit, nt, k;
 
@@ -857,18 +858,29 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 		return true;
 	vctx->texgen_hw = !win && tex ? ctx->Texture.FixedFuncUnit[0].TexGenEnabled : 0;
 	sphere = visfx_tex_sphere_bits(ctx) != 0;
-	if (rt)
-		f = visfx_fmt_select(ctx, !tex ? 0 : win || vctx->texgen_hw ||
-				     VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 2 ? 4 : 2,
-				     win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4,
-				     lit || sphere, lit && !ctx->Light.ColorMaterialEnabled);
-	else
+	f = !rt ? NULL : visfx_fmt_select(ctx, !tex ? 0 : win || vctx->texgen_hw ||
+					  VB->AttribPtr[_TNL_ATTRIB_TEX0]->size > 2 ? 4 : 2,
+					  win || VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4,
+					  lit || sphere, lit && !ctx->Light.ColorMaterialEnabled);
+	/* no retargeter format (xyzw without texture): HP's immediate packets take any layout */
+	rt = f != NULL;
+	if (!rt)
 		f = visfx_fmt_immediate(vctx, &imm, tex, win ? (tex ? 4 : 3) :
 					VB->AttribPtr[_TNL_ATTRIB_POS]->size <= 3 ? 3 : 4,
 					lit || sphere, lit && !ctx->Light.ColorMaterialEnabled);
 	if (!f) {
 		vctx->draw_why = "no vertex format";
 		return false;
+	}
+	if (!win && (ctx->Transform.ClipPlanesEnabled & 0x3f)) {
+		GLfloat VP[16];
+
+		visfx_viewport_matrix(ctx, V);
+		visfx_matmul(VP, V, ctx->ProjectionMatrixStack.Top->m);
+		if (!util_invert_mat4x4(vp_inv, VP)) {
+			vctx->draw_why = "clip planes with a singular projection or depth range";
+			return false;
+		}
 	}
 	setup = visfx_state_emit_dw() + VISFX_XFORM_DW + visfx_tex_emit_dw(ctx) + 1 + f->nprog +
 		VISFX_RT_DEFAULTS_DW + (win ? 0 : visfx_light_dw());
@@ -956,7 +968,7 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 			visfx_light_emit(vctx);
 		if (lit || sphere)
 			visfx_normal_matrix_emit(vctx);
-		visfx_clip_planes_emit(vctx);
+		visfx_clip_planes_emit(vctx, vp_inv);
 		visfx_tex_emit(vctx, ctx->TextureMatrixStack[0].Top->m);
 	}
 	if (rt)

@@ -166,15 +166,32 @@ void visfx_normal_matrix_emit(struct visfx_context *vctx)
 	visfx_floats(vctx, VISFX_NORMAL_MATRIX, n, 9);
 }
 
-/* the enabled planes packed into slots 0.. in plane order, eye space (gl-light2.md) */
-void visfx_clip_planes_emit(struct visfx_context *vctx)
+/*
+ * the enabled planes packed into slots 0.. in plane order: p_eye * (V * P)^-1, the space of the
+ * 0xc80340 output, scaled to unit length over all four components as _hpPcm_statei (gl-light2.md)
+ */
+void visfx_clip_planes_emit(struct visfx_context *vctx, const GLfloat vp_inv[16])
 {
 	const struct gl_context *ctx = &vctx->ctx;
-	unsigned p, k = 0;
+	unsigned p, i, j, k = 0;
 
-	for (p = 0; p < 6; p++)
-		if (ctx->Transform.ClipPlanesEnabled & (1u << p))
-			visfx_floats(vctx, VISFX_CLIP_PLANE(k++), ctx->Transform.EyeUserPlane[p], 4);
+	for (p = 0; p < 6; p++) {
+		const GLfloat *e = ctx->Transform.EyeUserPlane[p];
+		GLfloat w[4], len = 0.0f;
+
+		if (!(ctx->Transform.ClipPlanesEnabled & (1u << p)))
+			continue;
+		for (j = 0; j < 4; j++) {
+			w[j] = 0.0f;
+			for (i = 0; i < 4; i++)
+				w[j] += e[i] * vp_inv[4 * j + i];
+			len += w[j] * w[j];
+		}
+		if (len > 0.0f)
+			for (j = 0, len = 1.0f / sqrtf(len); j < 4; j++)
+				w[j] *= len;
+		visfx_floats(vctx, VISFX_CLIP_PLANE(k++), w, 4);
+	}
 }
 
 uint32_t visfx_clip_rast_bits(const struct gl_context *ctx)

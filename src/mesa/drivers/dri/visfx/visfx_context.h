@@ -378,7 +378,7 @@ bool visfx_light_hw_ok(struct gl_context *ctx);
 void visfx_light_bits(const struct gl_context *ctx, struct visfx_hw_state *hw);
 void visfx_light_emit(struct visfx_context *vctx);
 void visfx_normal_matrix_emit(struct visfx_context *vctx);
-void visfx_clip_planes_emit(struct visfx_context *vctx);
+void visfx_clip_planes_emit(struct visfx_context *vctx, const GLfloat vp_inv[16]);
 uint32_t visfx_clip_rast_bits(const struct gl_context *ctx);
 
 /* visfx_tex.c */
