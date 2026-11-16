@@ -861,7 +861,10 @@ static void mgaBuildVertices( struct gl_context *ctx, GLuint start,
    GLubyte *v = NULL;
    GLuint i, j;
 
-   _tnl_build_vertices( ctx, start, end, newinputs );
+   if (mmesa->setup_index)
+      mgaEmitVertices( ctx, start, end );
+   else
+      _tnl_build_vertices( ctx, start, end, newinputs );
    if (!mmesa->color_scale2)
       return;
 

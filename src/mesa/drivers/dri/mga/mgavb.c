@@ -51,6 +51,143 @@
 
 #define MGA_MAX_VERTEX_SIZE	(10 * sizeof(GLfloat))
 
+/* Vertex setup of the template for the layout above, the DRI1 driver's */
+#define MGA_TEX1_BIT       0x1
+#define MGA_TEX0_BIT       0x2
+#define MGA_RGBA_BIT       0x4
+#define MGA_SPEC_BIT       0x8
+#define MGA_FOG_BIT        0x10
+#define MGA_XYZW_BIT       0x20
+#define MGA_MAX_SETUP      0x40
+
+static struct {
+   void                (*emit)( struct gl_context *, GLuint, GLuint, void *, GLuint );
+   tnl_interp_func      interp;
+   tnl_copy_pv_func     copy_pv;
+   GLboolean           (*check_tex_sizes)( struct gl_context *ctx );
+   GLuint               vertex_size;
+   GLuint               vertex_format;
+} setup_tab[MGA_MAX_SETUP];
+
+#define TINY_VERTEX_FORMAT      0
+#define NOTEX_VERTEX_FORMAT     0
+#define PROJ_TEX1_VERTEX_FORMAT 0
+#define TEX2_VERTEX_FORMAT      0
+#define TEX3_VERTEX_FORMAT      0
+#define PROJ_TEX3_VERTEX_FORMAT 0
+
+#define DO_XYZW (IND & MGA_XYZW_BIT)
+#define DO_RGBA (IND & MGA_RGBA_BIT)
+#define DO_SPEC (IND & MGA_SPEC_BIT)
+#define DO_FOG  (IND & MGA_FOG_BIT)
+#define DO_TEX0 (IND & MGA_TEX0_BIT)
+#define DO_TEX1 (IND & MGA_TEX1_BIT)
+#define DO_TEX2 0
+#define DO_TEX3 0
+#define DO_PTEX 0
+
+#define VERTEX mgaVertex
+#define VERTEX_COLOR mga_color_t
+#define LOCALVARS mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+#define GET_VIEWPORT_MAT() mmesa->ViewportMatrix.m
+#define GET_TEXSOURCE(n)  mmesa->tmu_source[n]
+#define GET_VERTEX_FORMAT() mmesa->vertex_format
+#define GET_VERTEX_STORE() mmesa->verts
+#define GET_VERTEX_SIZE() (mmesa->vertex_size * sizeof(GLuint))
+
+#define HAVE_HW_VIEWPORT    0
+#define HAVE_HW_DIVIDE      0
+#define HAVE_RGBA_COLOR     0
+#define HAVE_TINY_VERTICES  0
+#define HAVE_NOTEX_VERTICES 0
+#define HAVE_TEX0_VERTICES  1
+#define HAVE_TEX1_VERTICES  1
+#define HAVE_TEX2_VERTICES  0
+#define HAVE_TEX3_VERTICES  0
+#define HAVE_PTEX_VERTICES  0
+
+#define PTEX_FALLBACK() FALLBACK(ctx, MGA_FALLBACK_TEXTURE, 1)
+
+#define INTERP_VERTEX setup_tab[mmesa->setup_index].interp
+#define COPY_PV_VERTEX setup_tab[mmesa->setup_index].copy_pv
+
+#define TAG(x) mga_##x
+#include "tnl_dd/t_dd_vb.c"
+
+#define IND (MGA_XYZW_BIT|MGA_RGBA_BIT)
+#define TAG(x) x##_wg
+#include "tnl_dd/t_dd_vbtmp.h"
+
+#define IND (MGA_XYZW_BIT|MGA_RGBA_BIT|MGA_SPEC_BIT)
+#define TAG(x) x##_wgs
+#include "tnl_dd/t_dd_vbtmp.h"
+
+#define IND (MGA_XYZW_BIT|MGA_RGBA_BIT|MGA_TEX0_BIT)
+#define TAG(x) x##_wgt0
+#include "tnl_dd/t_dd_vbtmp.h"
+
+#define IND (MGA_XYZW_BIT|MGA_RGBA_BIT|MGA_TEX0_BIT|MGA_TEX1_BIT)
+#define TAG(x) x##_wgt0t1
+#include "tnl_dd/t_dd_vbtmp.h"
+
+#define IND (MGA_XYZW_BIT|MGA_RGBA_BIT|MGA_SPEC_BIT|MGA_TEX0_BIT)
+#define TAG(x) x##_wgst0
+#include "tnl_dd/t_dd_vbtmp.h"
+
+#define IND (MGA_XYZW_BIT|MGA_RGBA_BIT|MGA_SPEC_BIT|MGA_TEX0_BIT|MGA_TEX1_BIT)
+#define TAG(x) x##_wgst0t1
+#include "tnl_dd/t_dd_vbtmp.h"
+
+#define IND (MGA_XYZW_BIT|MGA_RGBA_BIT|MGA_FOG_BIT)
+#define TAG(x) x##_wgf
+#include "tnl_dd/t_dd_vbtmp.h"
+
+#define IND (MGA_XYZW_BIT|MGA_RGBA_BIT|MGA_FOG_BIT|MGA_SPEC_BIT)
+#define TAG(x) x##_wgfs
+#include "tnl_dd/t_dd_vbtmp.h"
+
+#define IND (MGA_XYZW_BIT|MGA_RGBA_BIT|MGA_FOG_BIT|MGA_TEX0_BIT)
+#define TAG(x) x##_wgft0
+#include "tnl_dd/t_dd_vbtmp.h"
+
+#define IND (MGA_XYZW_BIT|MGA_RGBA_BIT|MGA_FOG_BIT|MGA_TEX0_BIT|MGA_TEX1_BIT)
+#define TAG(x) x##_wgft0t1
+#include "tnl_dd/t_dd_vbtmp.h"
+
+#define IND (MGA_XYZW_BIT|MGA_RGBA_BIT|MGA_FOG_BIT|MGA_SPEC_BIT|MGA_TEX0_BIT)
+#define TAG(x) x##_wgfst0
+#include "tnl_dd/t_dd_vbtmp.h"
+
+#define IND (MGA_XYZW_BIT|MGA_RGBA_BIT|MGA_FOG_BIT|MGA_SPEC_BIT|MGA_TEX0_BIT|\
+             MGA_TEX1_BIT)
+#define TAG(x) x##_wgfst0t1
+#include "tnl_dd/t_dd_vbtmp.h"
+
+static void init_setup_tab( void )
+{
+   init_wg();
+   init_wgs();
+   init_wgt0();
+   init_wgt0t1();
+   init_wgst0();
+   init_wgst0t1();
+   init_wgf();
+   init_wgfs();
+   init_wgft0();
+   init_wgft0t1();
+   init_wgfst0();
+   init_wgfst0t1();
+}
+
+void mgaEmitVertices( struct gl_context *ctx, GLuint start, GLuint end )
+{
+   mgaContextPtr mmesa = MGA_CONTEXT( ctx );
+   const GLuint stride = mmesa->vertex_size * sizeof(GLuint);
+
+   setup_tab[mmesa->setup_index].emit( ctx, start, end,
+                                       mmesa->verts + start * stride, stride );
+}
+
 #define EMIT_ATTR( ATTR, STYLE )					\
 do {									\
    mmesa->vertex_attrs[mmesa->vertex_attr_count].attrib = (ATTR);	\
@@ -95,7 +232,7 @@ GLboolean mgaSetVertexFormat( struct gl_context *ctx )
    struct vertex_buffer *VB = &tnl->vb;
    GLbitfield64 index_bitset = tnl->render_inputs_bitset;
    GLuint units = (mmesa->vertex_format & MGA_T2) ? 2 : 1;
-   GLuint i;
+   GLuint i, ind;
 
    VB->AttribPtr[VERT_ATTRIB_POS] = VB->NdcPtr;
    mmesa->vertex_attr_count = 0;
@@ -151,6 +288,34 @@ GLboolean mgaSetVertexFormat( struct gl_context *ctx )
    mmesa->tnl_index_bitset = index_bitset;
 
    mmesa->verts = (GLubyte *) tnl->clipspace.vertex_buf;
+
+   /* The same layout from the template setup where it has one */
+   ind = MGA_XYZW_BIT | MGA_RGBA_BIT;
+   if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_COLOR1))
+      ind |= MGA_SPEC_BIT;
+   if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_FOG))
+      ind |= MGA_FOG_BIT;
+   for (i = 0; i < units; i++) {
+      if (index_bitset & BITFIELD64_BIT(_TNL_ATTRIB_TEX(mmesa->tmu_source[i])))
+         ind |= i ? MGA_TEX1_BIT : MGA_TEX0_BIT;
+   }
+   if (((ind & MGA_TEX1_BIT) && !(ind & MGA_TEX0_BIT)) ||
+       !setup_tab[ind].emit || setup_tab[ind].vertex_size != mmesa->vertex_size)
+      ind = 0;
+   mmesa->setup_index = ind;
+
+   if (!ind) {
+      tnl->Driver.Render.Interp = _tnl_interp;
+      tnl->Driver.Render.CopyPV = _tnl_copy_pv;
+   } else if ((ctx->Light.Enabled && ctx->Light.Model.TwoSide) ||
+              ctx->Polygon.FrontMode != GL_FILL ||
+              ctx->Polygon.BackMode != GL_FILL) {
+      tnl->Driver.Render.Interp = mga_interp_extras;
+      tnl->Driver.Render.CopyPV = mga_copy_pv_extras;
+   } else {
+      tnl->Driver.Render.Interp = setup_tab[ind].interp;
+      tnl->Driver.Render.CopyPV = setup_tab[ind].copy_pv;
+   }
    return GL_TRUE;
 }
 
@@ -158,6 +323,12 @@ GLboolean mgaSetVertexFormat( struct gl_context *ctx )
 void mgaInitVB( struct gl_context *ctx )
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   static GLboolean firsttime = GL_TRUE;
+
+   if (firsttime) {
+      init_setup_tab();
+      firsttime = GL_FALSE;
+   }
 
    _tnl_init_vertices( ctx, ctx->Const.MaxArrayLockSize + 12,
 		       MGA_MAX_VERTEX_SIZE );

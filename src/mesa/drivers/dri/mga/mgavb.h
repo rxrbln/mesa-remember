@@ -39,6 +39,7 @@
 
 extern void mgaChooseVertexState( struct gl_context *ctx );
 extern GLboolean mgaSetVertexFormat( struct gl_context *ctx );
+extern void mgaEmitVertices( struct gl_context *ctx, GLuint start, GLuint end );
 extern void mgaInitVB( struct gl_context *ctx );
 extern void mgaFreeVB( struct gl_context *ctx );
 

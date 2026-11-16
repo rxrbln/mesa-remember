@@ -246,6 +246,7 @@ struct mga_context_t {
    GLboolean fcol_used;
    GLboolean force_dualtex;
    GLboolean combine_scale_approx;	/* driconf combine_scale_approx */
+   GLuint setup_index;			/* t_dd_vbtmp vertex setup, 0: t_vertex */
    GLboolean color_scale2;		/* G200: vertex colors doubled */
 
    /* Rasterization state
