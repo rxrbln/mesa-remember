@@ -758,7 +758,7 @@ NORMALIZE_3FV(GLfloat v[3])
 {
    GLfloat len = (GLfloat) LEN_SQUARED_3FV(v);
    if (len) {
-      len = 1.0f / sqrtf(len);
+      len = util_rsqrtf(len);
       v[0] *= len;
       v[1] *= len;
       v[2] *= len;

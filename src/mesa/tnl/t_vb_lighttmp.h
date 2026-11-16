@@ -131,12 +131,15 @@ static void TAG(light_rgba_spec)( struct gl_context *ctx,
 
 	    SUB_3V(VP, light->_Position, vertex);
 
-	    d = (GLfloat) LEN_3FV( VP );
-
-	    if (d > 1e-6F) {
-	       GLfloat invd = 1.0F / d;
+	    /* distance and its reciprocal from one reciprocal square root */
+	    d = LEN_SQUARED_3FV( VP );
+	    if (d > 1e-12F) {
+	       GLfloat invd = util_rsqrtf(d);
+	       d *= invd;
 	       SELF_SCALE_SCALAR_3V(VP, invd);
 	    }
+	    else
+	       d = sqrtf(d);
 
 	    attenuation = 1.0F / (lu->ConstantAttenuation + d *
 				  (lu->LinearAttenuation + d *
@@ -311,12 +314,15 @@ static void TAG(light_rgba)( struct gl_context *ctx,
 
 	    SUB_3V(VP, light->_Position, vertex);
 
-	    d = (GLfloat) LEN_3FV( VP );
-
-	    if (d > 1e-6F) {
-	       GLfloat invd = 1.0F / d;
+	    /* distance and its reciprocal from one reciprocal square root */
+	    d = LEN_SQUARED_3FV( VP );
+	    if (d > 1e-12F) {
+	       GLfloat invd = util_rsqrtf(d);
+	       d *= invd;
 	       SELF_SCALE_SCALAR_3V(VP, invd);
 	    }
+	    else
+	       d = sqrtf(d);
 
             attenuation = 1.0F / (lu->ConstantAttenuation + d *
                                   (lu->LinearAttenuation + d *
