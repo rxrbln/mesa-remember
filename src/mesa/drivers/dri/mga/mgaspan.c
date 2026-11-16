@@ -44,6 +44,7 @@
 #include "mgaspan.h"
 #include "mga_xmesa.h"
 #include "mga_swap.h"
+#include "mgatex.h"
 
 #define MGA_RB_CLASS 0x6d676172	/* "mgar" */
 
@@ -104,6 +105,14 @@ mgaMapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb,
    GLint stride;
 
    if (rb->ClassID != MGA_RB_CLASS) {
+      /* Render to texture: a tree image lives in the texture's buffer
+       * object, swrast's buffer of the attachment is empty
+       */
+      if (rb->TexImage && mga_tex_image( rb->TexImage )->in_tree) {
+	 ctx->Driver.MapTextureImage( ctx, rb->TexImage, 0, x, y, w, h, mode,
+				      out_map, out_stride );
+	 return;
+      }
       _swrast_map_soft_renderbuffer( ctx, rb, x, y, w, h, mode,
 				     out_map, out_stride, flip_y );
       return;
@@ -176,7 +185,10 @@ mgaUnmapRenderbuffer( struct gl_context *ctx, struct gl_renderbuffer *rb )
    struct mga_renderbuffer *mrb = mga_renderbuffer(rb);
 
    if (rb->ClassID != MGA_RB_CLASS) {
-      _swrast_unmap_soft_renderbuffer( ctx, rb );
+      if (rb->TexImage && mga_tex_image( rb->TexImage )->in_tree)
+	 ctx->Driver.UnmapTextureImage( ctx, rb->TexImage, 0 );
+      else
+	 _swrast_unmap_soft_renderbuffer( ctx, rb );
       return;
    }
 
