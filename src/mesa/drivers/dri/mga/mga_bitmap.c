@@ -59,19 +59,22 @@ static void
 mga_bitmap_rect( mgaContextPtr mmesa, struct mga_bitmap *b,
                  GLint x0, GLint x1, GLint r0, GLint r1 )
 {
-   const GLfloat xl = b->hx + x0, xr = b->hx + x1;
-   const GLfloat yb = b->hy + b->ysign * r0, yt = b->hy + b->ysign * r1;
-   const GLfloat cx[6] = { xl, xr, xr, xl, xr, xl };
-   const GLfloat cy[6] = { yb, yb, yt, yb, yt, yt };
-   GLuint *vb = mgaAllocDmaLow( mmesa, 6 * 4 * b->vsize );
+   const GLuint xl = mga_bitmap_le_float( b->hx + x0 );
+   const GLuint xr = mga_bitmap_le_float( b->hx + x1 );
+   const GLuint yb = mga_bitmap_le_float( b->hy + b->ysign * r0 );
+   const GLuint yt = mga_bitmap_le_float( b->hy + b->ysign * r1 );
+   const GLuint cx[6] = { xl, xr, xr, xl, xr, xl };
+   const GLuint cy[6] = { yb, yb, yt, yb, yt, yt };
+   const GLuint vsize = b->vsize;
+   GLuint *vb = mgaAllocDmaLow( mmesa, 6 * 4 * vsize );
    GLuint i, j;
 
-   for (i = 0; i < 6; i++) {
-      vb[0] = mga_bitmap_le_float( cx[i] );
-      vb[1] = mga_bitmap_le_float( cy[i] );
-      for (j = 2; j < b->vsize; j++)
+   /* the corners converted once, the constant words copied per vertex */
+   for (i = 0; i < 6; i++, vb += vsize) {
+      vb[0] = cx[i];
+      vb[1] = cy[i];
+      for (j = 2; j < vsize; j++)
          vb[j] = b->v[j];
-      vb += b->vsize;
    }
 }
 
