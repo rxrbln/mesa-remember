@@ -119,6 +119,12 @@ static bool visfx_blend_ok(const struct gl_context *ctx)
 
 	if (!(ctx->Color.BlendEnabled & 1) || ctx->Color.ColorLogicOpEnabled)
 		return true;
+	/* NV_blend_square (a colour factor from its own operand) renders 0 on the card */
+	if (ctx->Color.Blend[0].SrcRGB == GL_SRC_COLOR ||
+	    ctx->Color.Blend[0].SrcRGB == GL_ONE_MINUS_SRC_COLOR ||
+	    ctx->Color.Blend[0].DstRGB == GL_DST_COLOR ||
+	    ctx->Color.Blend[0].DstRGB == GL_ONE_MINUS_DST_COLOR)
+		return false;
 	return ctx->Color.Blend[0].EquationRGB == GL_FUNC_ADD &&
 	       ctx->Color.Blend[0].EquationA == GL_FUNC_ADD &&
 	       ctx->Color.Blend[0].SrcRGB == ctx->Color.Blend[0].SrcA &&
