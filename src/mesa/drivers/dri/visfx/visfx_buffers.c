@@ -179,7 +179,7 @@ static struct visfx_bo *visfx_rb_stage(struct visfx_context *vctx, struct visfx_
 static void visfx_ds_gate(struct visfx_renderbuffer *vrb, GLuint y, GLuint h, bool set)
 {
 	const GLuint w = vrb->base.Base.Width;
-	const uint32_t tag = VISFX_Z_TAG(vrb->z_tag), cw = vrb->z_cw & ~0xf0u;
+	const uint32_t tag = VISFX_Z_TAG(vrb->z_tag), cw = vrb->z_cw & ~0xffu;
 	GLuint i, j;
 
 	for (j = y; j < y + h; j++) {
@@ -189,7 +189,7 @@ static void visfx_ds_gate(struct visfx_renderbuffer *vrb, GLuint y, GLuint h, bo
 			if (set)
 				p[i] = (p[i] & ~0xf0u) | VISFX_Z_GATE | tag;
 			else
-				p[i] = (p[i] & VISFX_Z_TAG_MASK) == tag ? p[i] & ~0xf0u : cw;
+				p[i] = (p[i] & VISFX_Z_TAG_MASK) == tag ? p[i] & ~0xf0u : cw | (p[i] & 0x0fu);
 	}
 }
 
@@ -227,23 +227,6 @@ static void visfx_rb_fetch(struct visfx_context *vctx, struct visfx_renderbuffer
 }
 
 /* CPU writes of a CARD buffer to the card before the card or X uses it */
-void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
-
-/*
- * every Z word current: older fast clear tags substituted on the host and written back, the
- * card's tag compare does not substitute the stencil bits (stencil test on fast cleared Z)
- */
-void visfx_rb_ds_resolve(struct visfx_context *vctx, struct visfx_renderbuffer *vrb)
-{
-	if (!vrb || !vrb->ds || !vrb->z_tag || !visfx_rb_on_card(vrb) || !visfx_rb_stage(vctx, vrb))
-		return;
-	visfx_rb_fetch(vctx, vrb, 0, vrb->base.Base.Height, true);
-	if (!vrb->host_valid)
-		return;
-	vrb->host_dirty = true;
-	visfx_rb_push(vctx, vrb);
-}
-
 void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb)
 {
 	struct gl_renderbuffer *rb;

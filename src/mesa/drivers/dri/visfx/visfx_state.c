@@ -295,9 +295,6 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 	/* the draw bounds (scissor included) in card rows, top first */
 	hw->scissor[0] = VISFX_XY(fb->_Xmin, (int)fb->Height - fb->_Ymax);
 	hw->scissor[1] = VISFX_XY(fb->_Xmax, (int)fb->Height - fb->_Ymin);
-	/* bit 0 as HP's clear path leaves it for untextured, unfogged draws (smooth line ends); with tex or fog black */
-	if (!(hw->rast_enable & (VISFX_RENA_TEX | VISFX_RENA_FOG)))
-		hw->rast_enable |= VISFX_RENA_BASE;
 	hw->fog = fog;
 	hw->tex = tex;
 	hw->light_fog = VISFX_LF_BASE;

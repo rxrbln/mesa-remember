@@ -59,7 +59,6 @@ struct visfx_renderbuffer {
 	int fc_x, fc_y, fc_w, fc_h;	/* its card rectangle */
 	uint32_t fc_word;
 	bool z_painted;		/* gate bit 7 set over the whole Z surface */
-	bool stencil_used;	/* drawn with the stencil test: no more fast clears */
 	/* fast Z clears: current tag, its clear word (words with an older tag read as this) */
 	unsigned z_tag;
 	uint32_t z_cw;
@@ -326,7 +325,6 @@ bool visfx_rb_set_dri2(struct visfx_context *vctx, struct visfx_renderbuffer *vr
 		       const __DRIbuffer *buf);
 bool visfx_rb_flipped(const struct visfx_renderbuffer *vrb);
 void visfx_rb_push(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
-void visfx_rb_ds_resolve(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
 void visfx_rb_card_drawn(struct visfx_renderbuffer *vrb);
 void visfx_rb_make_real(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);
 void visfx_rb_z_paint(struct visfx_context *vctx, struct visfx_renderbuffer *vrb);

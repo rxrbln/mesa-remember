@@ -120,49 +120,46 @@ static bool visfx_fast_z_clear(struct visfx_context *vctx, struct visfx_renderbu
 	return true;
 }
 
-/* depth / stencil of a Z surface on the card: one fill under the depth / stencil plane masks */
+/*
+ * depth / stencil of a Z surface (legoClear, gl-min-depth.md): depth of the whole surface by the
+ * fast clear tag, else a fill of the depth, gate and tag planes; stencil by a fill of its planes
+ * only, which leaves Z and the tag alone (the tag compare substitutes Z bits 31..8 only)
+ */
 static GLbitfield visfx_clear_ds_hw(struct gl_context *ctx, GLbitfield mask)
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 	struct gl_framebuffer *fb = ctx->DrawBuffer;
 	struct visfx_renderbuffer *ds = visfx_fb_card_ds(vctx, fb);
 	const int x = fb->_Xmin, y = fb->_Ymin, w = fb->_Xmax - fb->_Xmin, h = fb->_Ymax - fb->_Ymin;
-	const uint32_t word = VISFX_ZWORD((uint32_t)(ctx->Depth.Clear * 16777215.0 + 0.5),
-					  ctx->Stencil.Clear & 0xf) | VISFX_Z_GATE;
-	uint32_t pmask = VISFX_Z_GATE;
-	bool ok;
+	const uint32_t zword = VISFX_ZWORD((uint32_t)(ctx->Depth.Clear * 16777215.0 + 0.5), 0) |
+			       VISFX_Z_GATE;
+	const uint32_t sval = ctx->Stencil.Clear & 0xf;
+	const bool depth = (mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask;
+	uint32_t smask = (mask & BUFFER_BIT_STENCIL) && fb->Visual.stencilBits ?
+			 ctx->Stencil.WriteMask[0] & 0xf : 0;
+	bool whole, ok = true;
 
 	if (!ds || !ds->ds)
 		return mask;
 	/* the surface's first use paints it, not its first draw: earlier clears would be lost */
 	visfx_rb_z_paint(vctx, ds);
-	if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask)
-		pmask |= 0xffffff00;
-	if ((mask & BUFFER_BIT_STENCIL) && fb->Visual.stencilBits)
-		pmask |= ctx->Stencil.WriteMask[0] & 0xf;
-	if (w <= 0 || h <= 0 || pmask == VISFX_Z_GATE)
-		ok = true;
-	/* a whole surface clear of depth and all stencil bits: the next tag, no Z writes */
-	else if (visfx_has(vctx, VISFX_F_FASTCLEAR) && !ds->stencil_used && !x && !y &&
-		 w == (int)ds->base.Base.Width &&
-		 h == (int)ds->base.Base.Height &&
-		 (pmask & ~VISFX_Z_GATE) == (fb->Visual.stencilBits ? 0xffffff0f : 0xffffff00) &&
-		 (ds->z_tag + 1) % 8)
-		ok = visfx_fast_z_clear(vctx, ds, word);
-	/* some planes only over words of an older tag: the host clear substitutes the clear word */
-	else if (ds->z_tag && (pmask & ~VISFX_Z_GATE) !=
-				      (fb->Visual.stencilBits ? 0xffffff0f : 0xffffff00))
-		return mask;
-	else {
-		/* filled words are current: the tag goes with them */
-		if (pmask == (fb->Visual.stencilBits ? 0xffffff8f : 0xffffff80) && !x && !y &&
-		    w == (int)ds->base.Base.Width && h == (int)ds->base.Base.Height) {
+	whole = !x && !y && w == (int)ds->base.Base.Width && h == (int)ds->base.Base.Height;
+	if (w <= 0 || h <= 0 || (!depth && !smask))
+		return mask & ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
+	if (depth && whole && visfx_has(vctx, VISFX_F_FASTCLEAR) && (ds->z_tag + 1) % 8) {
+		ok = visfx_fast_z_clear(vctx, ds, zword);
+	} else if (depth) {
+		/* a whole surface fill (the tag wrap) starts the tags over */
+		if (whole) {
 			ds->z_tag = 0;
-			ds->z_cw = word;
+			ds->z_cw = zword;
 		}
-		ok = visfx_fill(vctx, ds, x, y, w, h, word | VISFX_Z_TAG(ds->z_tag),
-				pmask | VISFX_Z_TAG_MASK);
+		ok = visfx_fill(vctx, ds, x, y, w, h, zword | VISFX_Z_TAG(ds->z_tag) | sval,
+				0xffffff00 | VISFX_Z_GATE | VISFX_Z_TAG_MASK | smask);
+		smask = 0;
 	}
+	if (ok && smask)
+		ok = visfx_fill(vctx, ds, x, y, w, h, sval, smask);
 	return ok ? mask & ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL) : mask;
 }
 

@@ -909,10 +909,6 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	}
 	visfx_rb_make_real(vctx, ds);
 	visfx_rb_z_paint(vctx, ds);
-	if (ds && _mesa_stencil_is_enabled(ctx) && !ds->stencil_used) {
-		ds->stencil_used = true;
-		visfx_rb_ds_resolve(vctx, ds);
-	}
 	visfx_rb_push(vctx, ds);
 	if (tex && !visfx_tex_prepare(vctx)) {
 		vctx->draw_why = "texture upload";
@@ -1180,6 +1176,33 @@ static void visfx_eye_normals_setup(struct visfx_context *vctx)
 			  ctx->_ModelViewInvScale : 1.0f;
 }
 
+/*
+ * the card's fog distance is per vertex and taken before clipping (gl-min-fog.md): a vertex at
+ * or behind the eye plane over-fogs what the near plane cuts off, those draws take Mesa's fog
+ */
+static bool visfx_fog_behind_eye(struct gl_context *ctx)
+{
+	const struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+	const GLvector4f *pos = VB->AttribPtr[_TNL_ATTRIB_POS];
+	const GLfloat *m = ctx->ModelviewMatrixStack.Top->m;
+	GLuint i;
+
+	for (i = 0; i < VB->Count; i++) {
+		const GLfloat *v = (const GLfloat *)((const GLubyte *)pos->data + i * pos->stride);
+		GLfloat z = m[2] * v[0] + m[14];
+
+		if (pos->size > 1)
+			z += m[6] * v[1];
+		if (pos->size > 2)
+			z += m[10] * v[2];
+		if (pos->size > 3)
+			z += m[14] * (v[3] - 1.0f);
+		if (z >= 0.0f)
+			return true;
+	}
+	return false;
+}
+
 /* object space: lighting, clip planes and texgen on the card where it can do them */
 static GLboolean visfx_tnl_stage_run(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
 {
@@ -1198,6 +1221,8 @@ static GLboolean visfx_tnl_stage_run(struct gl_context *ctx, struct tnl_pipeline
 		why = "lighting state";
 	else if (ctx->Light.Enabled && visfx_vb_materials(ctx))
 		why = "per vertex materials";
+	else if (ctx->Fog.Enabled && visfx_fog_behind_eye(ctx))
+		why = "fog with a vertex behind the eye plane";
 	else {
 		const uint64_t t0 = vctx->stats ? visfx_ns() : 0;
 
