@@ -116,6 +116,44 @@ static void mgaDDAlphaFunc(struct gl_context *ctx, GLenum func, GLfloat ref)
    mmesa->hw.alpha_func = a | MGA_FIELD( AC_atref, refByte );
 }
 
+/* The blend unit adds, with one factor pair for color and alpha: no source
+ * color as source and no destination color as destination factor
+ */
+static GLboolean mgaBlendSupported( const struct gl_context *ctx )
+{
+   const GLboolean alpha = ctx->Visual.alphaBits > 0;
+   GLenum src = ctx->Color.Blend[0].SrcRGB;
+   GLenum dst = ctx->Color.Blend[0].DstRGB;
+
+   if (ctx->Color.Blend[0].EquationRGB != GL_FUNC_ADD ||
+       (alpha && (ctx->Color.Blend[0].EquationA != GL_FUNC_ADD ||
+                  ctx->Color.Blend[0].SrcA != src ||
+                  ctx->Color.Blend[0].DstA != dst)))
+      return GL_FALSE;
+
+   switch (src) {
+   case GL_ZERO: case GL_ONE: case GL_SRC_ALPHA: case GL_ONE_MINUS_SRC_ALPHA:
+   case GL_DST_COLOR: case GL_ONE_MINUS_DST_COLOR: case GL_DST_ALPHA:
+   case GL_ONE_MINUS_DST_ALPHA:
+      break;
+   case GL_SRC_ALPHA_SATURATE:
+      /* saturate with a zero destination factor is no hardware state */
+      if (alpha && dst == GL_ZERO)
+         return GL_FALSE;
+      break;
+   default:
+      return GL_FALSE;
+   }
+   switch (dst) {
+   case GL_ZERO: case GL_ONE: case GL_SRC_ALPHA: case GL_ONE_MINUS_SRC_ALPHA:
+   case GL_SRC_COLOR: case GL_ONE_MINUS_SRC_COLOR: case GL_DST_ALPHA:
+   case GL_ONE_MINUS_DST_ALPHA:
+      return GL_TRUE;
+   default:
+      return GL_FALSE;
+   }
+}
+
 static void updateBlendLogicOp(struct gl_context *ctx)
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
@@ -128,14 +166,12 @@ static void updateBlendLogicOp(struct gl_context *ctx)
       (ctx->Color.BlendEnabled && !logicOp) ? ~0 : 0;
 
    FALLBACK( ctx, MGA_FALLBACK_BLEND,
-             ctx->Color.BlendEnabled && !logicOp &&
-             mmesa->hw.blend_func == (AC_src_src_alpha_sat | AC_dst_zero) );
+             ctx->Color.BlendEnabled && !logicOp && !mgaBlendSupported( ctx ) );
 }
 
 static void mgaDDBlendEquationSeparate(struct gl_context *ctx, 
 				       GLenum modeRGB, GLenum modeA)
 {
-   assert( modeRGB == modeA );
    updateBlendLogicOp( ctx );
 }
 
@@ -204,7 +240,7 @@ static void mgaDDBlendFuncSeparate( struct gl_context *ctx, GLenum sfactorRGB,
 
    FALLBACK( ctx, MGA_FALLBACK_BLEND,
              ctx->Color.BlendEnabled && !ctx->Color.ColorLogicOpEnabled &&
-             mmesa->hw.blend_func == (AC_src_src_alpha_sat | AC_dst_zero) );
+             !mgaBlendSupported( ctx ) );
 }
 
 /* =============================================================
