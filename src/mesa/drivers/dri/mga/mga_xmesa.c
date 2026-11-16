@@ -310,6 +310,8 @@ mgaInitScreen( __DRIscreen *sPriv )
        mgaGetParam( sPriv->fd, MGA_PARAM_VERTEX_MAX, &value ))
       goto fail;
    mgaScreen->vertex_max = value & ~3;
+   mgaScreen->vertex_bo = !mgaGetParam( sPriv->fd, MGA_PARAM_VERTEX_BO, &value ) &&
+                          value && mgaScreen->vertex_max <= MGA_VTX_BO_MAX;
 
    if (mgaGetParam( sPriv->fd, MGA_PARAM_VRAM_AVAIL, &mgaScreen->vram_avail ) ||
        !mgaScreen->vram_avail)
@@ -509,7 +511,8 @@ mgaCreateContext( gl_api api,
 
    mga_cmdbuf_init( &mmesa->cmdbuf );
    mmesa->vb_size = mgaScreen->vertex_max;
-   mmesa->vb = malloc( mmesa->vb_size );
+   if (!mgaScreen->vertex_bo || !mgaVtxInit( mmesa ))
+      mmesa->vb = malloc( mmesa->vb_size );
    mmesa->sync_bo = mga_bo_create( &mgaScreen->bom, 4096,
 				   MGA_GEM_DOMAIN_VRAM );
    if (!mmesa->vb || !mmesa->sync_bo) {
@@ -547,7 +550,7 @@ fail:
    _mesa_free_context_data( ctx, true );
    mga_bo_unref( mmesa->sync_bo );
    mga_cmdbuf_fini( &mmesa->cmdbuf );
-   free( mmesa->vb );
+   mgaVtxFini( mmesa );
    driDestroyOptionCache( &mmesa->optionCache );
    align_free( mmesa );
    return GL_FALSE;
@@ -592,7 +595,7 @@ mgaDestroyContext( __DRIcontext *driContextPriv )
    mga_bo_unref( mmesa->sync_bo );
    for (i = 0; i < 2; i++)
       mga_bo_unref( mmesa->throttle_bo[i] );
-   free( mmesa->vb );
+   mgaVtxFini( mmesa );
 
    /* free the option cache */
    driDestroyOptionCache( &mmesa->optionCache );

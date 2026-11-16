@@ -34,6 +34,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include "util/u_endian.h"
 
 #include "main/mtypes.h"
 #include "main/macros.h"
@@ -105,6 +106,130 @@ mgaReserveBatch( mgaContextPtr mmesa, struct mga_bo *const *bos,
    return rt <= rt_limit && rt + tex <= limit;
 }
 
+/* Vertex buffer objects in flight at most, beyond that the CPU waits */
+#define MGA_VTX_BOS_MAX	16
+
+static struct mga_bo *
+mgaVtxCreate( mgaContextPtr mmesa )
+{
+   struct mga_bo *bo;
+
+   /* contiguous memory: fall back to the size of one packet */
+   bo = mga_bo_create(&mmesa->mgaScreen->bom, MGA_VTX_BO_MAX,
+                      MGA_GEM_DOMAIN_VERTEX);
+   if (!bo)
+      bo = mga_bo_create(&mmesa->mgaScreen->bom, mmesa->mgaScreen->vertex_max,
+                         MGA_GEM_DOMAIN_VERTEX);
+   if (bo && !mga_bo_map(bo)) {
+      mga_bo_unref(bo);
+      bo = NULL;
+   }
+   return bo;
+}
+
+GLboolean
+mgaVtxInit( mgaContextPtr mmesa )
+{
+   mmesa->vtx_bo = calloc(MGA_VTX_BOS_MAX, sizeof(*mmesa->vtx_bo));
+   if (!mmesa->vtx_bo)
+      return GL_FALSE;
+   mmesa->vtx_bo[0] = mgaVtxCreate(mmesa);
+   if (!mmesa->vtx_bo[0]) {
+      free(mmesa->vtx_bo);
+      mmesa->vtx_bo = NULL;
+      return GL_FALSE;
+   }
+   mmesa->vtx_nr = 1;
+   mmesa->vtx_cur = 0;
+   mmesa->vtx_offset = 0;
+   mmesa->vb = mmesa->vtx_bo[0]->map;
+   return GL_TRUE;
+}
+
+void
+mgaVtxFini( mgaContextPtr mmesa )
+{
+   unsigned i;
+
+   if (!mmesa->vtx_bo) {
+      free(mmesa->vb);
+      return;
+   }
+   for (i = 0; i < mmesa->vtx_nr; i++)
+      mga_bo_unref(mmesa->vtx_bo[i]);
+   free(mmesa->vtx_bo);
+   mmesa->vtx_bo = NULL;
+   mmesa->vb = NULL;
+}
+
+/* Room for the next vertex packet: the next buffer once this one is full,
+ * a new one while that is still read by the engine
+ */
+static void
+mgaVtxAdvance( mgaContextPtr mmesa, GLuint bytes )
+{
+   struct mga_bo *bo = mmesa->vtx_bo[mmesa->vtx_cur];
+   unsigned next;
+
+   mmesa->vtx_offset = ALIGN(mmesa->vtx_offset + bytes, MGA_VTX_ALIGN);
+   if (mmesa->vtx_offset + mmesa->vb_size <= bo->size)
+      goto out;
+
+   next = (mmesa->vtx_cur + 1) % mmesa->vtx_nr;
+   bo = mmesa->vtx_bo[next];
+   if (mmesa->vtx_nr < MGA_VTX_BOS_MAX &&
+       (mga_cmdbuf_references(&mmesa->cmdbuf, bo) || mga_bo_busy(bo))) {
+      struct mga_bo *nbo = mgaVtxCreate(mmesa);
+
+      if (nbo) {
+         next = mmesa->vtx_cur + 1;
+         memmove(&mmesa->vtx_bo[next + 1], &mmesa->vtx_bo[next],
+                 (mmesa->vtx_nr - next) * sizeof(*mmesa->vtx_bo));
+         mmesa->vtx_bo[next] = bo = nbo;
+         mmesa->vtx_nr++;
+      }
+   }
+   if (mga_cmdbuf_references(&mmesa->cmdbuf, bo))
+      mgaSubmit(mmesa);
+   mga_bo_wait(bo, 0);
+   mmesa->vtx_cur = next;
+   mmesa->vtx_offset = 0;
+out:
+   mmesa->vb = (GLuint *)((char *)bo->map + mmesa->vtx_offset);
+}
+
+/* The pending vertices in place, handed to the engine by reference */
+static void
+mgaFlushVertexBo( mgaContextPtr mmesa, GLuint ndw )
+{
+   struct mga_bo *bo = mmesa->vtx_bo[mmesa->vtx_cur];
+   struct drm_mga_pkt_vertex_bo *pkt;
+   const unsigned pkt_ndw = sizeof(*pkt) / 4;
+   int index;
+
+#if UTIL_ARCH_BIG_ENDIAN
+   {
+      /* the engine reads little-endian words */
+      GLuint i;
+
+      for (i = 0; i < ndw; i++)
+         mmesa->vb[i] = __builtin_bswap32(mmesa->vb[i]);
+   }
+#endif
+
+   if (!mgaEmitHwState(mmesa, 1 + pkt_ndw))
+      return;
+   index = mga_cmdbuf_add_vertex_bo(&mmesa->cmdbuf, bo);
+   pkt = (struct drm_mga_pkt_vertex_bo *)
+      mga_cmdbuf_packet(&mmesa->cmdbuf, MGA_PKT_VERTEX_BO, pkt_ndw);
+   if (index < 0 || !pkt)
+      return;
+   pkt->bo = index;
+   pkt->offset = mmesa->vtx_offset;
+   pkt->size = ndw * 4;
+   mgaVtxAdvance(mmesa, ndw * 4);
+}
+
 /**
  * Turn the pending vertices into a vertex packet, preceded by any
  * state changes.
@@ -122,6 +247,11 @@ mgaFlushVertices( mgaContextPtr mmesa )
 
    if (!mmesa->draw_rb || !mmesa->draw_rb->bo)
       return;
+
+   if (mmesa->vtx_bo) {
+      mgaFlushVertexBo(mmesa, ndw);
+      return;
+   }
 
    if (!mgaEmitHwState(mmesa, ndw + 1))
       return;

@@ -289,6 +289,14 @@ struct mga_context_t {
    GLuint vb_used;		/* bytes */
    GLuint vb_size;		/* bytes */
 
+   /* With vertex buffer objects vb points into the current one; buffers are
+    * added while all are busy, up to MGA_VTX_BOS_MAX
+    */
+   struct mga_bo **vtx_bo;
+   unsigned vtx_nr;
+   unsigned vtx_cur;
+   GLuint vtx_offset;		/* bytes, of vb in vtx_bo[vtx_cur] */
+
    struct mga_cmdbuf cmdbuf;
 
    /* Referenced by every submission to wait for all rendering, and

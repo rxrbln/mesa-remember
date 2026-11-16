@@ -58,6 +58,7 @@ uint32_t *mga_cmdbuf_packet(struct mga_cmdbuf *cb, unsigned type,
                             unsigned ndw);
 int mga_cmdbuf_add_bo(struct mga_cmdbuf *cb, struct mga_bo *bo,
                       uint32_t flags, bool texture);
+int mga_cmdbuf_add_vertex_bo(struct mga_cmdbuf *cb, struct mga_bo *bo);
 bool mga_cmdbuf_references(const struct mga_cmdbuf *cb,
                            const struct mga_bo *bo);
 void mga_cmdbuf_extra_size(const struct mga_cmdbuf *cb,

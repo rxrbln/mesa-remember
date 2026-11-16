@@ -90,16 +90,17 @@ mga_cmdbuf_packet(struct mga_cmdbuf *cb, unsigned type, unsigned ndw)
 }
 
 /* Returns the bo list index of bo, adding it if necessary. */
-int
-mga_cmdbuf_add_bo(struct mga_cmdbuf *cb, struct mga_bo *bo, uint32_t flags,
-                  bool texture)
+/* sized: counted against the video / AGP memory limits of a submission */
+static int
+mga_cmdbuf_list_bo(struct mga_cmdbuf *cb, struct mga_bo *bo, uint32_t flags,
+                   bool texture, bool sized)
 {
    unsigned i;
 
    for (i = 0; i < cb->nr_bos; i++) {
       if (cb->bos[i] == bo) {
          cb->bo_list[i].flags |= flags;
-         if (cb->bo_tex[i] && !texture) {
+         if (sized && cb->bo_tex[i] && !texture) {
             cb->bo_tex[i] = false;
             cb->tex_size -= bo->size;
             cb->rt_size += bo->size;
@@ -137,11 +138,27 @@ mga_cmdbuf_add_bo(struct mga_cmdbuf *cb, struct mga_bo *bo, uint32_t flags,
    cb->bo_list[i].handle = bo->handle;
    cb->bo_list[i].flags = flags;
    cb->nr_bos++;
+   if (!sized)
+      return i;
    if (texture)
       cb->tex_size += bo->size;
    else
       cb->rt_size += bo->size;
    return i;
+}
+
+int
+mga_cmdbuf_add_bo(struct mga_cmdbuf *cb, struct mga_bo *bo, uint32_t flags,
+                  bool texture)
+{
+   return mga_cmdbuf_list_bo(cb, bo, flags, texture, true);
+}
+
+/* Vertex buffer objects are system memory: no video memory accounting */
+int
+mga_cmdbuf_add_vertex_bo(struct mga_cmdbuf *cb, struct mga_bo *bo)
+{
+   return mga_cmdbuf_list_bo(cb, bo, MGA_SUBMIT_BO_READ, false, false);
 }
 
 bool

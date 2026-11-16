@@ -47,6 +47,8 @@ GLboolean mgaBlit( mgaContextPtr mmesa,
                    GLsizei width, GLsizei height );
 
 void mgaInitIoctlFuncs( struct dd_function_table *functions );
+GLboolean mgaVtxInit( mgaContextPtr mmesa );
+void mgaVtxFini( mgaContextPtr mmesa );
 
 #define FLUSH_BATCH(mmesa) do {						\
 	if (MGA_DEBUG&DEBUG_VERBOSE_IOCTL)  				\
