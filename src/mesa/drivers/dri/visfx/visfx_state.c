@@ -270,7 +270,7 @@ void visfx_state_compute(struct gl_context *ctx, struct visfx_hw_state *hw, bool
 		       0xffff;
 	/* GL_POLYGON_SMOOTH has no register: accepted without effect as HP does (gl-raster2.md) */
 	hw->rast_enable = (ctx->Polygon.StippleFlag ? VISFX_RENA_PSTIPPLE : 0) | (tex ? VISFX_RENA_TEX : 0) |
-			  (fog ? VISFX_RENA_FOG : 0);
+			  (fog ? VISFX_RENA_FOG : 0) | (ctx->Color.AlphaEnabled ? VISFX_RENA_ALPHA_TEST : 0);
 	/*
 	 * HP's update{Point,Line}Width...: above 1 the wide bits with integer sizes up to 768;
 	 * smooth points at most 2, smooth lines 1 wide (wider ones are a software fallback)

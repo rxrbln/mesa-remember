@@ -184,6 +184,7 @@
 #define  VISFX_RENA_PSTIPPLE		(1u << 10)
 #define  VISFX_RENA_TEX			(1u << 28)	/* set with texturing (legoUpdateTextureState) */
 #define  VISFX_RENA_FOG			(1u << 22)	/* set while fog is on (gl-min-fog.md) */
+#define  VISFX_RENA_ALPHA_TEST		(1u << 16)	/* GL_ALPHA_TEST (legoUpdateFragOpState, gl-3d-state.md) */
 /* 2D aliases X's setupHardware and HP's clear path write: 0 and 1 (gl-2d-handover.md) */
 #define VISFX_2D_TEX_CTRL		0x8e5800
 #define VISFX_2D_RAST_ENABLE		0xa00404
