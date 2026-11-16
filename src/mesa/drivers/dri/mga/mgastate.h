@@ -34,6 +34,7 @@ extern void mgaDDInitStateFuncs(struct gl_context *ctx);
 extern void mgaUpdateClipping(const struct gl_context *ctx);
 extern void mgaUpdateCull( struct gl_context *ctx );
 extern void mgaCalcViewport( struct gl_context *ctx );
+extern void mgaDDValidateState( struct gl_context *ctx );
 extern void mgaUpdateDrawBuffer( struct gl_context *ctx );
 extern GLboolean mgaEmitHwState( mgaContextPtr mmesa, unsigned ndw );
 

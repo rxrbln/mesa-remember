@@ -331,6 +331,7 @@ extern int MGA_DEBUG;
 #define DEBUG_VERBOSE_IOCTL	0x04
 #define DEBUG_VERBOSE_TEXTURE   0x08
 #define DEBUG_VERBOSE_FALLBACK	0x10
+#define DEBUG_SW_BITMAP		0x20
 
 static inline GLuint mgaPackColor(GLuint cpp,
                                   GLubyte r, GLubyte g,

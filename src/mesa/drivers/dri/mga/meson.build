@@ -19,6 +19,8 @@
 # SOFTWARE.
 
 files_mga = files(
+  'mga_bitmap.c',
+  'mga_bitmap.h',
   'mga_bo.c',
   'mga_bo.h',
   'mga_cmdbuf.c',

@@ -66,6 +66,7 @@
 #include "mgaioctl.h"
 #include "mgatris.h"
 #include "mgavb.h"
+#include "mga_bitmap.h"
 
 #include "utils.h"
 
@@ -106,6 +107,7 @@ static const struct debug_control debug_control[] =
     { "ioctl", DEBUG_VERBOSE_IOCTL },
     { "verb",  DEBUG_VERBOSE_MSG },
     { "dri",   DEBUG_VERBOSE_DRI },
+    { "swbitmap", DEBUG_SW_BITMAP },
     { NULL,    0 }
 };
 
@@ -394,6 +396,7 @@ mgaCreateContext( gl_api api,
    mgaInitDriverFuncs( &functions );
    mgaInitTextureFuncs( &functions );
    mgaInitIoctlFuncs( &functions );
+   mgaInitBitmapFuncs( &functions );
    mgaInitRenderbufferFuncs( &functions );
 
    /* Allocate the Mesa context */

@@ -1114,9 +1114,19 @@ GLboolean mgaEmitHwState( mgaContextPtr mmesa, unsigned ndw )
  */
 
 
-static void mgaDDValidateState( struct gl_context *ctx )
+/* The state validated below; other changes (e.g. pixel store) keep the batch */
+#define MGA_VALIDATED_STATE (_NEW_BUFFERS | _NEW_SCISSOR | _NEW_VIEWPORT |	\
+			     _NEW_TEXTURE | _MGA_NEW_RASTERSETUP |		\
+			     _MGA_NEW_RENDERSTATE)
+
+void mgaDDValidateState( struct gl_context *ctx )
 {
    mgaContextPtr mmesa = MGA_CONTEXT( ctx );
+
+   if (!(mmesa->NewGLState & MGA_VALIDATED_STATE)) {
+      mmesa->NewGLState = 0;
+      return;
+   }
 
    FLUSH_BATCH( mmesa );
 
