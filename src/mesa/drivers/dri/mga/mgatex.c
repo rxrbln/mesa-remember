@@ -257,8 +257,11 @@ mgaChooseTextureFormat( struct gl_context *ctx, GLenum target,
    case GL_ALPHA12:
    case GL_ALPHA16:
    case GL_COMPRESSED_ALPHA:
-      /* FIXME: This will report incorrect component sizes... */
-      return MGA_IS_G400(mmesa) ? MESA_FORMAT_LA_UNORM8 : MESA_FORMAT_B4G4R4A4_UNORM;
+      /* The G200 has no 8 bit alpha or luminance texels: 8888 with 32 bit
+       * textures, 4444 or 565 else
+       */
+      return MGA_IS_G400(mmesa) ? MESA_FORMAT_LA_UNORM8 :
+             do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case 1:
    case GL_LUMINANCE:
@@ -267,8 +270,8 @@ mgaChooseTextureFormat( struct gl_context *ctx, GLenum target,
    case GL_LUMINANCE12:
    case GL_LUMINANCE16:
    case GL_COMPRESSED_LUMINANCE:
-      /* FIXME: This will report incorrect component sizes... */
-      return MGA_IS_G400(mmesa) ? MESA_FORMAT_LA_UNORM8 : MESA_FORMAT_B5G6R5_UNORM;
+      return MGA_IS_G400(mmesa) ? MESA_FORMAT_LA_UNORM8 :
+             do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B5G6R5_UNORM;
 
    case 2:
    case GL_LUMINANCE_ALPHA:
@@ -279,8 +282,8 @@ mgaChooseTextureFormat( struct gl_context *ctx, GLenum target,
    case GL_LUMINANCE12_ALPHA12:
    case GL_LUMINANCE16_ALPHA16:
    case GL_COMPRESSED_LUMINANCE_ALPHA:
-      /* FIXME: This will report incorrect component sizes... */
-      return MGA_IS_G400(mmesa) ? MESA_FORMAT_LA_UNORM8 : MESA_FORMAT_B4G4R4A4_UNORM;
+      return MGA_IS_G400(mmesa) ? MESA_FORMAT_LA_UNORM8 :
+             do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_INTENSITY:
    case GL_INTENSITY4:
@@ -288,8 +291,8 @@ mgaChooseTextureFormat( struct gl_context *ctx, GLenum target,
    case GL_INTENSITY12:
    case GL_INTENSITY16:
    case GL_COMPRESSED_INTENSITY:
-      /* FIXME: This will report incorrect component sizes... */
-      return MGA_IS_G400(mmesa) ? MESA_FORMAT_I_UNORM8 : MESA_FORMAT_B4G4R4A4_UNORM;
+      return MGA_IS_G400(mmesa) ? MESA_FORMAT_I_UNORM8 :
+             do32bpt ? MESA_FORMAT_B8G8R8A8_UNORM : MESA_FORMAT_B4G4R4A4_UNORM;
 
    case GL_YCBCR_MESA:
       if (MGA_IS_G400(mmesa) &&
