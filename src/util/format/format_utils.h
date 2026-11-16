@@ -91,6 +91,14 @@ _mesa_unorm_to_unorm(unsigned x, unsigned src_bits, unsigned dst_bits)
    } else if (src_bits > dst_bits) {
       unsigned src_half = (1u << (src_bits - 1)) - 1;
 
+      /* The same rounding without a division, exact for all 8 bit x */
+      if (src_bits == 8 && dst_bits == 4)
+         return (x * 15 + 135) >> 8;
+      if (src_bits == 8 && dst_bits == 2)
+         return (x * 3 + 129) >> 8;
+      if (src_bits == 8 && dst_bits == 1)
+         return (x + 128) >> 8;
+
       if (src_bits + dst_bits > sizeof(x) * 8) {
          assert(src_bits + dst_bits <= sizeof(uint64_t) * 8);
          return (((uint64_t) x * u_uintN_max(dst_bits) + src_half) /
