@@ -356,6 +356,9 @@ static const char *visfx_tex_hw_reason(struct gl_context *ctx)
 		return "internal format";
 	if (img->TexFormat != visfx_tex_fmt(code)->format)
 		return "storage format";
+	/* the 3D pair interleave is known for 4 byte texels (gl-tex3.md section 3) */
+	if (t->Target == GL_TEXTURE_3D && visfx_tex_fmt(code)->cpp != 4)
+		return "3D texels other than 4 bytes";
 	samp = _mesa_get_samplerobj(ctx, 0);
 	if (visfx_wrap_code(samp->Attrib.WrapS) < 0 ||
 	    (t->Target != GL_TEXTURE_1D && visfx_wrap_code(samp->Attrib.WrapT) < 0) ||
@@ -541,9 +544,83 @@ static bool visfx_tex_upload_slice(struct visfx_context *vctx, struct gl_texture
 }
 
 /*
- * kdsmTexelWrite*: 30 word bursts to the host port, then the next row's start; slice z of a 3D
- * level goes to band z / 2 at x (z & 1) * w (kernel layout, inferred)
+ * downloadTexels3D / kdsmTexelWriteRGBA3D (gl-tex3.md section 3): slices in pairs (z, z + 1),
+ * texels interleaved (z, z + 1) along each row of 2 w words, a pair per band of max(32, h)
+ * rows; the command word carries the pair's first slice; the last pair of an odd depth repeats
  */
+static bool visfx_tex_upload_pair(struct visfx_context *vctx, struct gl_texture_image *img,
+				  const struct visfx_bo *bo, unsigned z)
+{
+	struct gl_context *ctx = &vctx->ctx;
+	const struct visfx_tex_fmt *tf = visfx_tex_fmt(visfx_tex_code(img->InternalFormat));
+	const unsigned w = img->Width, h = img->Height, z1 = MIN2(z + 1, img->Depth - 1);
+	const unsigned words = 2 * w, band = (z / 2) * MAX2(32, h);
+	const unsigned row_dw = words + DIV_ROUND_UP(words, VISFX_TEX_BURST) + 2;
+	const unsigned setup_dw = 11 * 2 + 3, end_dw = 2 * 2;
+	unsigned rows, y, y0, x;
+	GLubyte *m0, *m1;
+	GLint st0, st1;
+
+	if (tf->cpp != 4 || setup_dw + end_dw + row_dw > vctx->max_dw)
+		return false;
+	rows = (vctx->max_dw - setup_dw - end_dw) / row_dw;
+	ctx->Driver.MapTextureImage(ctx, img, z, 0, 0, w, h, GL_MAP_READ_BIT, &m0, &st0);
+	if (!m0)
+		return false;
+	m1 = m0;
+	st1 = st0;
+	if (z1 != z) {
+		ctx->Driver.MapTextureImage(ctx, img, z1, 0, 0, w, h, GL_MAP_READ_BIT, &m1, &st1);
+		if (!m1) {
+			ctx->Driver.UnmapTextureImage(ctx, img, z);
+			return false;
+		}
+	}
+	for (y0 = 0; y0 < h; y0 += rows) {
+		const unsigned n = MIN2(rows, h - y0);
+
+		if (!visfx_cmd_space(vctx, setup_dw + end_dw + n * row_dw))
+			break;
+		visfx_2d_begin(vctx);
+		visfx_reg(vctx, VISFX_ROP, 0);
+		visfx_reg(vctx, VISFX_PMASK, 0xffffffff);
+		visfx_reg(vctx, VISFX_PIX_OFFSET, 0);
+		visfx_reg(vctx, VISFX_ORIGIN3D, 0);
+		visfx_reg(vctx, VISFX_CLIP_REC, 0);
+		visfx_reg(vctx, VISFX_OP_MARK, 0);
+		visfx_reg(vctx, VISFX_CMD, tf->cmd);
+		visfx_reg(vctx, VISFX_BYTE_LANE_W, tf->lane);
+		visfx_reg(vctx, VISFX_DST_BMAP, bo->bmap);
+		visfx_out(vctx, VISFX_PKT(2, VISFX_CLIP_MIN));
+		visfx_out(vctx, 0);
+		visfx_out(vctx, VISFX_CLIP_TEXEL_MAX);
+		visfx_reg(vctx, VISFX_HOST_START, (uint32_t)(band + y0) << 16);
+		visfx_reg(vctx, VISFX_CMD, tf->cmd | (z & 0x1f));
+		for (y = y0; y < y0 + n; y++) {
+			const uint32_t *s0 = (const uint32_t *)(m0 + (GLint)y * st0);
+			const uint32_t *s1 = (const uint32_t *)(m1 + (GLint)y * st1);
+
+			for (x = 0; x < words; x++) {
+				const GLubyte *t = (const GLubyte *)(x & 1 ? &s1[x / 2] : &s0[x / 2]);
+
+				if (!(x % VISFX_TEX_BURST))
+					visfx_out(vctx, VISFX_PKT(MIN2(VISFX_TEX_BURST, words - x),
+								  VISFX_HOST_DATA));
+				visfx_out(vctx, (uint32_t)t[0] << 24 | (uint32_t)t[1] << 16 |
+						(uint32_t)t[2] << 8 | t[3]);
+			}
+			visfx_reg(vctx, VISFX_HOST_START, (uint32_t)(band + y + 1) << 16);
+		}
+		visfx_reg(vctx, VISFX_CMD, tf->cmd);
+		visfx_reg(vctx, VISFX_BYTE_LANE_W, VISFX_LANE_DEFAULT);
+	}
+	if (z1 != z)
+		ctx->Driver.UnmapTextureImage(ctx, img, z1);
+	ctx->Driver.UnmapTextureImage(ctx, img, z);
+	return y0 >= h;
+}
+
+/* kdsmTexelWrite*: 30 word bursts to the host port, then the next row's start */
 static bool visfx_tex_upload(struct visfx_context *vctx, struct gl_texture_image *img,
 			     const struct visfx_bo *bo, struct visfx_tex_level *lv)
 {
@@ -558,10 +635,14 @@ static bool visfx_tex_upload(struct visfx_context *vctx, struct gl_texture_image
 	vctx->st_uploads++;
 	vctx->st_up_dw += (uint64_t)(lv->rx1 - lv->rx0) * (lv->ry1 - lv->ry0) * img->Depth;
 
+	if (bo->depth) {
+		for (z = 0; z < img->Depth; z += 2)
+			if (!visfx_tex_upload_pair(vctx, img, bo, z))
+				return false;
+		return true;
+	}
 	for (z = 0; z < img->Depth; z++)
-		if (!visfx_tex_upload_slice(vctx, img, bo, z,
-					    img->Depth > 1 ? (z & 1) * img->Width : 0,
-					    img->Depth > 1 ? (z / 2) * ALIGN(img->Height, 32) : 0, lv))
+		if (!visfx_tex_upload_slice(vctx, img, bo, z, 0, 0, lv))
 			return false;
 	return true;
 }
