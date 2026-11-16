@@ -851,6 +851,9 @@ static bool visfx_hw_draw(struct gl_context *ctx, bool win)
 	uint64_t total, setup;
 	unsigned p, unit, nt, k;
 
+	/* an empty scissor rasterizes nothing: the card's clip rectangle has no empty form */
+	if (ctx->Scissor.EnableFlags && (fb->_Xmin >= fb->_Xmax || fb->_Ymin >= fb->_Ymax))
+		return true;
 	vctx->texgen_hw = !win && tex ? ctx->Texture.FixedFuncUnit[0].TexGenEnabled : 0;
 	sphere = visfx_tex_sphere_bits(ctx) != 0;
 	if (rt)
