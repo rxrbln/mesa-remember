@@ -437,8 +437,6 @@ mgaCreateContext( gl_api api,
    ctx->Const.MaxTextureCoordUnits = ctx->Const.MaxTextureUnits;
    ctx->Const.MaxCombinedTextureImageUnits = ctx->Const.MaxTextureUnits;
 
-   ctx->Const.MaxTextureSize = 2048;
-   ctx->Const.MaxTextureRectSize = 2048;
    ctx->Const.Max3DTextureLevels = 9;
    ctx->Const.StripTextureBorder = GL_TRUE;
 
@@ -457,6 +455,21 @@ mgaCreateContext( gl_api api,
    if (mmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_FB)
       mmesa->texture_depth = ( mesaVis->rgbBits >= 24 ) ?
 	 DRI_CONF_TEXTURE_DEPTH_32 : DRI_CONF_TEXTURE_DEPTH_16;
+
+   /* A full mipmap tree of the largest texture of each unit fits in half
+    * the texture memory, rendering needs the rest
+    */
+   {
+      const uint64_t heap = (mgaScreen->vram_avail + mgaScreen->agp_size) / 2 /
+                            ctx->Const.MaxTextureUnits;
+      const uint64_t cpp = mmesa->texture_depth == DRI_CONF_TEXTURE_DEPTH_32 ? 4 : 2;
+      GLuint size = 2048;
+
+      while (size > 256 && (uint64_t) size * size * cpp * 4 / 3 > heap)
+         size /= 2;
+      ctx->Const.MaxTextureSize = size;
+      ctx->Const.MaxTextureRectSize = size;
+   }
    mmesa->hw_stencil = mesaVis->stencilBits && mesaVis->depthBits == 24;
    mmesa->combine_scale_approx = driQueryOptionb(&mmesa->optionCache,
                                                  "combine_scale_approx");
