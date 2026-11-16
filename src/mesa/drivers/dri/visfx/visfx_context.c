@@ -135,16 +135,20 @@ static bool visfx_front_used(const struct gl_framebuffer *fb, gl_buffer_index fr
 	return false;
 }
 
-/* per eye: front request when single buffered or the front is drawn / read */
+/*
+ * per eye: front request when single buffered, the front is drawn / read or holds drawing not
+ * yet flushed to the window (a request without it drops the fake front, the next one refills it
+ * from the window)
+ */
 static unsigned visfx_eye_attachments(struct gl_framebuffer *fb, gl_buffer_index front_idx,
 				      gl_buffer_index back_idx, unsigned dri_front,
-				      unsigned dri_back, unsigned *att)
+				      unsigned dri_back, bool front_dirty, unsigned *att)
 {
 	struct visfx_renderbuffer *front = visfx_fb_rb(fb, front_idx);
 	struct visfx_renderbuffer *back = visfx_fb_rb(fb, back_idx);
 	unsigned n = 0;
 
-	if (front && (!back || visfx_front_used(fb, front_idx))) {
+	if (front && (!back || front_dirty || visfx_front_used(fb, front_idx))) {
 		att[n++] = dri_front;
 		att[n++] = 32;
 	}
@@ -177,13 +181,12 @@ static bool visfx_update_buffers(struct visfx_context *vctx, __DRIdrawable *draw
 	}
 	visfx_sync_framebuffer(vctx, fb);
 	visfx_cmd_flush(vctx, 0);
-	/* the server fills a new fake front from the window: front drawing reaches the window first */
-	visfx_flush_front(vctx);
 
 	n = visfx_eye_attachments(fb, BUFFER_FRONT_LEFT, BUFFER_BACK_LEFT, __DRI_BUFFER_FRONT_LEFT,
-				  __DRI_BUFFER_BACK_LEFT, attachments);
+				  __DRI_BUFFER_BACK_LEFT, vctx->front_dirty, attachments);
 	n += visfx_eye_attachments(fb, BUFFER_FRONT_RIGHT, BUFFER_BACK_RIGHT,
-				   __DRI_BUFFER_FRONT_RIGHT, __DRI_BUFFER_BACK_RIGHT, attachments + n);
+				   __DRI_BUFFER_FRONT_RIGHT, __DRI_BUFFER_BACK_RIGHT, vctx->front_dirty,
+				   attachments + n);
 	if (!n) {
 		drawable->lastStamp = drawable->dri2.stamp;
 		return true;
@@ -264,9 +267,15 @@ static void visfx_draw_buffer(struct gl_context *ctx)
 {
 	struct visfx_context *vctx = visfx_context(ctx);
 
-	/* front rendering needs the fake front from the X server */
-	if (ctx->DrawBuffer && _mesa_is_winsys_fbo(ctx->DrawBuffer) && vctx->dri->driDrawablePriv)
+	/*
+	 * front rendering needs the fake front from the X server, which fills a new one from the
+	 * window: front drawing reaches the window first (outside any vertex flush here)
+	 */
+	if (ctx->DrawBuffer && _mesa_is_winsys_fbo(ctx->DrawBuffer) && vctx->dri->driDrawablePriv) {
+		visfx_cmd_flush(vctx, 0);
+		visfx_flush_front(vctx);
 		dri2InvalidateDrawable(vctx->dri->driDrawablePriv);
+	}
 	visfx_update_fallbacks(ctx);
 }
 
@@ -275,8 +284,11 @@ static void visfx_read_buffer(struct gl_context *ctx, GLenum buffer)
 	struct visfx_context *vctx = visfx_context(ctx);
 
 	(void)buffer;
-	if (ctx->ReadBuffer && _mesa_is_winsys_fbo(ctx->ReadBuffer) && vctx->dri->driReadablePriv)
+	if (ctx->ReadBuffer && _mesa_is_winsys_fbo(ctx->ReadBuffer) && vctx->dri->driReadablePriv) {
+		visfx_cmd_flush(vctx, 0);
+		visfx_flush_front(vctx);
 		dri2InvalidateDrawable(vctx->dri->driReadablePriv);
+	}
 }
 
 static void visfx_viewport(struct gl_context *ctx)
