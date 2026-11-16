@@ -482,9 +482,20 @@ mgaClear( struct gl_context *ctx, GLbitfield mask )
       GLuint value = 0, wmask = 0;
       GLbitfield done = 0;
 
-      if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask) {
+      if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask && drb->cpp == 4 &&
+          MGA_IS_G200(mmesa)) {
+         /* 32 bit depth: the window z float the engine gets times 2^32 */
+         const GLfloat zf = ctx->Depth.Clear * ctx->DrawBuffer->_DepthMaxF /
+                            (ctx->DrawBuffer->_DepthMaxF + 1.0f);
+         const double z = (double) zf * 4294967296.0;
+
+         value = z >= 4294967295.0 ? 0xffffffff : (GLuint) z;
+         wmask |= mmesa->depth_clear_mask;
+         done |= BUFFER_BIT_DEPTH;
+      } else if ((mask & BUFFER_BIT_DEPTH) && ctx->Depth.Mask) {
          GLuint maxval = (drb->cpp == 2) ? 0xffff : 0xffffff;
-         GLuint z = (GLuint) (ctx->Depth.Clear * maxval);
+         /* rounded like the fragments' depth */
+         GLuint z = (GLuint) (ctx->Depth.Clear * maxval + 0.5);
 
          value |= (drb->cpp == 2) ? z : (z << 8);
          wmask |= mmesa->depth_clear_mask;

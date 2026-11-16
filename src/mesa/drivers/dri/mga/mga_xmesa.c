@@ -470,7 +470,9 @@ mgaCreateContext( gl_api api,
       ctx->Const.MaxTextureSize = size;
       ctx->Const.MaxTextureRectSize = size;
    }
-   mmesa->hw_stencil = mesaVis->stencilBits && mesaVis->depthBits == 24;
+   /* The G200 has no stencil unit, its Z24S8 mode stores 32 bit depth */
+   mmesa->hw_stencil = mesaVis->stencilBits && mesaVis->depthBits == 24 &&
+                       mgaScreen->chipset != MGA_CARD_TYPE_G200;
    mmesa->combine_scale_approx = driQueryOptionb(&mmesa->optionCache,
                                                  "combine_scale_approx");
 
@@ -640,8 +642,10 @@ mgaCreateBuffer( __DRIscreen *driScrnPriv,
                  const struct gl_config *mesaVis,
                  GLboolean isPixmap )
 {
-   const GLboolean swStencil = mesaVis->stencilBits > 0 &&
-			       mesaVis->depthBits != 24;
+   const mgaScreenPrivate *screen = driScrnPriv->driverPrivate;
+   const GLboolean hwStencil = mesaVis->depthBits == 24 &&
+			       screen->chipset != MGA_CARD_TYPE_G200;
+   const GLboolean swStencil = mesaVis->stencilBits > 0 && !hwStencil;
    struct mga_framebuffer *mfb;
    mesa_format rgbFormat;
 
@@ -672,7 +676,7 @@ mgaCreateBuffer( __DRIscreen *driScrnPriv,
    }
 
    /* Depth/stencil are allocated by the driver with the color pitch */
-   if (mesaVis->depthBits == 24 && mesaVis->stencilBits == 8) {
+   if (mesaVis->depthBits == 24 && mesaVis->stencilBits == 8 && hwStencil) {
       mfb->depth_rb = mga_create_renderbuffer( MESA_FORMAT_S8_UINT_Z24_UNORM,
 					       driDrawPriv );
       _mesa_attach_and_own_rb( &mfb->base, BUFFER_DEPTH,

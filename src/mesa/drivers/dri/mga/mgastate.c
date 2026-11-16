@@ -834,7 +834,8 @@ void mgaUpdateDrawBuffer( struct gl_context *ctx )
    /* Without depth buffer zwidth must not exceed the color cpp */
    mmesa->setup.maccess &= MA_zwidth_MASK;
    if (drb)
-      mmesa->setup.maccess |= (drb->cpp == 2) ? MA_zwidth_16 : MA_zwidth_24;
+      mmesa->setup.maccess |= (drb->cpp == 2) ? MA_zwidth_16 :
+                              MGA_IS_G200(mmesa) ? MA_zwidth_32 : MA_zwidth_24;
 
    mgaUpdateClipping( ctx );
    mgaCalcViewport( ctx );
