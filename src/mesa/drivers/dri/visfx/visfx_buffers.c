@@ -511,8 +511,20 @@ struct gl_renderbuffer *visfx_new_renderbuffer(struct gl_context *ctx, GLuint na
 	return vrb ? &vrb->base.Base : NULL;
 }
 
+/* the drawable's DRI2 buffers first: a front just selected by glDrawBuffer has none yet */
+static void visfx_blit_framebuffer(struct gl_context *ctx, struct gl_framebuffer *read_fb,
+				   struct gl_framebuffer *draw_fb, GLint sx0, GLint sy0, GLint sx1,
+				   GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1,
+				   GLbitfield mask, GLenum filter)
+{
+	visfx_prepare_render(visfx_context(ctx));
+	_swrast_BlitFramebuffer(ctx, read_fb, draw_fb, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask,
+				filter);
+}
+
 void visfx_init_buffer_funcs(struct dd_function_table *functions)
 {
+	functions->BlitFramebuffer = visfx_blit_framebuffer;
 	functions->NewRenderbuffer = visfx_new_renderbuffer;
 	functions->MapRenderbuffer = visfx_map_renderbuffer;
 	functions->UnmapRenderbuffer = visfx_unmap_renderbuffer;
