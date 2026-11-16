@@ -79,6 +79,8 @@ static const driOptionDescription mga_driconf[] = {
     DRI_CONF_SECTION_QUALITY
         DRI_CONF_TEXTURE_DEPTH(DRI_CONF_TEXTURE_DEPTH_FB)
         DRI_CONF_COLOR_REDUCTION(DRI_CONF_COLOR_REDUCTION_DITHER)
+        DRI_CONF_OPT_B(combine_scale_approx, true,
+                       "G200: GL_COMBINE MODULATE with RGB_SCALE 2 as doubled vertex colors (approximate, fast)")
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_DEBUG
         DRI_CONF_NO_RAST(false)
@@ -456,6 +458,8 @@ mgaCreateContext( gl_api api,
       mmesa->texture_depth = ( mesaVis->rgbBits >= 24 ) ?
 	 DRI_CONF_TEXTURE_DEPTH_32 : DRI_CONF_TEXTURE_DEPTH_16;
    mmesa->hw_stencil = mesaVis->stencilBits && mesaVis->depthBits == 24;
+   mmesa->combine_scale_approx = driQueryOptionb(&mmesa->optionCache,
+                                                 "combine_scale_approx");
 
    switch (mesaVis->depthBits) {
    case 16:

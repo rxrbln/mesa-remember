@@ -237,6 +237,82 @@ mgaSetTexImages( mgaContextPtr mmesa,
  * Texture unit state management
  */
 
+/* G200 combine argument: 1 texture, 2 fragment color, 0 not expressible */
+static int mgaG200CombineArg( GLenum source, GLenum operand, GLenum want )
+{
+   if (operand != want)
+      return 0;
+   if (source == GL_TEXTURE || source == GL_TEXTURE0)
+      return 1;
+   if (source == GL_PRIMARY_COLOR || source == GL_PREVIOUS)
+      return 2;
+   return 0;
+}
+
+/* GL_COMBINE as the G200 modes: REPLACE or MODULATE of texture and fragment
+ * color unscaled; MODULATE with RGB_SCALE 2 with doubled vertex colors.
+ */
+static GLboolean mgaG200Combine( struct gl_context *ctx,
+                                 mgaTextureObjectPtr t, GLenum format )
+{
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   const struct gl_tex_env_combine_state *c =
+      &ctx->Texture.FixedFuncUnit[0].Combine;
+   const GLboolean tex_alpha = format == GL_RGBA ||
+                               format == GL_LUMINANCE_ALPHA;
+   int a0, a1;
+
+   if (format != GL_RGB && format != GL_RGBA &&
+       format != GL_LUMINANCE && format != GL_LUMINANCE_ALPHA)
+      return GL_FALSE;
+   if (c->ScaleShiftA)
+      return GL_FALSE;
+
+   a0 = mgaG200CombineArg(c->SourceRGB[0], c->OperandRGB[0], GL_SRC_COLOR);
+   switch (c->ModeRGB) {
+   case GL_REPLACE:
+      if (!a0 || c->ScaleShiftRGB)
+         return GL_FALSE;
+      if (a0 == 2)
+         t->setup.texctl2 |= TMC_idecal_enable;
+      break;
+   case GL_MODULATE:
+      a1 = mgaG200CombineArg(c->SourceRGB[1], c->OperandRGB[1], GL_SRC_COLOR);
+      if (a0 + a1 != 3 || a0 * a1 != 2)
+         return GL_FALSE;
+      if (c->ScaleShiftRGB == 1 && mmesa->combine_scale_approx)
+         mmesa->color_scale2 = GL_TRUE;
+      else if (c->ScaleShiftRGB)
+         return GL_FALSE;
+      t->setup.texctl |= TMC_tmodulate_enable;
+      break;
+   default:
+      return GL_FALSE;
+   }
+
+   a0 = mgaG200CombineArg(c->SourceA[0], c->OperandA[0], GL_SRC_ALPHA);
+   switch (c->ModeA) {
+   case GL_REPLACE:
+      if (a0 == 2)
+         mmesa->hw.alpha_sel = AC_alphasel_diffused;
+      else if (a0 == 1 && tex_alpha)
+         mmesa->hw.alpha_sel = AC_alphasel_fromtex;
+      else
+         return GL_FALSE;
+      break;
+   case GL_MODULATE:
+      a1 = mgaG200CombineArg(c->SourceA[1], c->OperandA[1], GL_SRC_ALPHA);
+      if (a0 + a1 != 3 || a0 * a1 != 2)
+         return GL_FALSE;
+      mmesa->hw.alpha_sel = tex_alpha ? AC_alphasel_modulated
+                                      : AC_alphasel_diffused;
+      break;
+   default:
+      return GL_FALSE;
+   }
+   return GL_TRUE;
+}
+
 static void mgaUpdateTextureEnvG200( struct gl_context *ctx, GLuint unit )
 {
    mgaContextPtr mmesa = MGA_CONTEXT(ctx);
@@ -296,8 +372,13 @@ static void mgaUpdateTextureEnvG200( struct gl_context *ctx, GLuint unit )
       }
       break;
 
+   case GL_COMBINE:
+      if (!mgaG200Combine(ctx, t, format))
+         t->texenv_fallback = GL_TRUE;
+      break;
+
    default:
-      /* GL_ADD and GL_COMBINE need the G400 combiners */
+      /* GL_ADD needs the G400 combiners */
       t->texenv_fallback = GL_TRUE;
       break;
    }
@@ -965,6 +1046,7 @@ void mgaUpdateTextureState( struct gl_context *ctx )
 
    mmesa->force_dualtex = GL_FALSE;
    mmesa->fcol_used = GL_FALSE;
+   mmesa->color_scale2 = GL_FALSE;
 
    /* This works around a quirk with the MGA hardware.  If only OpenGL 
     * TEXTURE1 is enabled, then the hardware TEXTURE0 must be used.  The

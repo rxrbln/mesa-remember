@@ -27,6 +27,7 @@
  */
 
 #include "main/mtypes.h"
+#include "util/u_endian.h"
 #include "main/macros.h"
 #include "main/colormac.h"
 #include "main/state.h"
@@ -848,6 +849,36 @@ static void mgaRenderPrimitive( struct gl_context *ctx, GLenum prim )
    }
 }
 
+/* Vertex colors doubled with saturation for the G200 GL_COMBINE
+ * RGB_SCALE 2 approximation, exact for colors up to 0.5
+ */
+static void mgaBuildVertices( struct gl_context *ctx, GLuint start,
+                              GLuint end, GLuint newinputs )
+{
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);
+   struct tnl_clipspace *vtx = GET_VERTEX_STATE(ctx);
+   const unsigned alpha = UTIL_ARCH_LITTLE_ENDIAN ? 3 : 0;
+   GLubyte *v = NULL;
+   GLuint i, j;
+
+   _tnl_build_vertices( ctx, start, end, newinputs );
+   if (!mmesa->color_scale2)
+      return;
+
+   for (i = 0; i < vtx->attr_count; i++) {
+      if (vtx->attr[i].attrib == _TNL_ATTRIB_COLOR0)
+         v = vtx->vertex_buf + start * vtx->vertex_size + vtx->attr[i].vertoffset;
+   }
+   if (!v)
+      return;
+   for (i = start; i < end; i++, v += vtx->vertex_size) {
+      for (j = 0; j < 4; j++) {
+         if (j != alpha)
+            v[j] = v[j] > 127 ? 255 : v[j] << 1;
+      }
+   }
+}
+
 static void mgaRenderStart( struct gl_context *ctx )
 {
    TNLcontext *tnl = TNL_CONTEXT(ctx);
@@ -920,7 +951,7 @@ void mgaFallback( struct gl_context *ctx, GLuint bit, GLboolean mode )
 	 tnl->Driver.Render.Start = mgaRenderStart;
 	 tnl->Driver.Render.PrimitiveNotify = mgaRenderPrimitive;
 	 tnl->Driver.Render.Finish = mgaRenderFinish;
-	 tnl->Driver.Render.BuildVertices = _tnl_build_vertices;
+	 tnl->Driver.Render.BuildVertices = mgaBuildVertices;
 	 tnl->Driver.Render.CopyPV = _tnl_copy_pv;
 	 tnl->Driver.Render.Interp = _tnl_interp;
 	 _tnl_invalidate_vertex_state( ctx, ~0 );
@@ -953,7 +984,7 @@ void mgaDDInitTriFuncs( struct gl_context *ctx )
    tnl->Driver.Render.Finish             = mgaRenderFinish; 
    tnl->Driver.Render.PrimitiveNotify    = mgaRenderPrimitive;
    tnl->Driver.Render.ResetLineStipple   = _swrast_ResetLineStipple;
-   tnl->Driver.Render.BuildVertices      = _tnl_build_vertices;
+   tnl->Driver.Render.BuildVertices      = mgaBuildVertices;
    tnl->Driver.Render.CopyPV             = _tnl_copy_pv;
    tnl->Driver.Render.Interp             = _tnl_interp;
 }

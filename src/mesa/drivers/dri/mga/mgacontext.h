@@ -245,6 +245,8 @@ struct mga_context_t {
    unsigned int envcolor[2];
    GLboolean fcol_used;
    GLboolean force_dualtex;
+   GLboolean combine_scale_approx;	/* driconf combine_scale_approx */
+   GLboolean color_scale2;		/* G200: vertex colors doubled */
 
    /* Rasterization state
     */
