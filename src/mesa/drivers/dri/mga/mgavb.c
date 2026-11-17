@@ -29,6 +29,7 @@
 #include "main/glheader.h"
 #include "main/mtypes.h"
 #include "main/macros.h"
+#include "main/state.h"
 #include "util/u_endian.h"
 
 #include "tnl/t_context.h"
@@ -205,13 +206,25 @@ do {									\
 
 
 /**
- * Select the WARP pipe for the enabled texture units.
+ * Select the WARP pipe for the enabled texture units.  The G200 pipes
+ * without fog or specular set up fewer gradients per triangle (loop of
+ * 135 words for TGZA against 158 for TGZSAF, docs/mga-200/WARP.md) with
+ * the same vertex layout.  Alpha stays: blending toggles often and every
+ * pipe change drains the engine (kernel mga_pipe_ready).
  */
 void mgaChooseVertexState( struct gl_context *ctx )
 {
    mgaContextPtr mmesa = MGA_CONTEXT( ctx );
    GLuint format = (ctx->Texture._EnabledCoordUnits & 0x3) == 0x3
       ? TEX1_VERTEX_FORMAT : TEX0_VERTEX_FORMAT;
+
+   if (MGA_IS_G200(mmesa) && mmesa->setup_pipe_min) {
+      format &= ~(MGA_S | MGA_F);
+      if (_mesa_need_secondary_color(ctx))
+         format |= MGA_S;
+      if (ctx->Fog.Enabled)
+         format |= MGA_F;
+   }
 
    if (format != mmesa->vertex_format) {
       FLUSH_BATCH(mmesa);
