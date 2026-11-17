@@ -479,6 +479,7 @@ impactCreateContext(gl_api api, const struct gl_config *mesaVis,
    _mesa_initialize_dispatch_tables(ctx);
    _mesa_initialize_vbo_vtxfmt(ctx);
    impact_init_matrix_dispatch(imp);
+   impact_select_init(ctx);
    impact_imaging_init(imp);
    impact_texext_init(imp);
    impact_init_eval(ctx);
@@ -522,6 +523,7 @@ impactDestroyContext(__DRIcontext *driContextPriv)
    ctx = &imp->glCtx;
 
    impact_finish(imp);
+   impact_select_fini(imp);
    impact_dl_fini(imp);
    impact_texext_destroy(imp);
    _mesa_meta_free(ctx);

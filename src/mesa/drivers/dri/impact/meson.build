@@ -31,6 +31,7 @@ files_impact = files(
   'impact_matrix.c',
   'impact_mc.h',
   'impact_pixels.c',
+  'impact_select.c',
   'impact_render.c',
   'impact_screen.c',
   'impact_state.c',

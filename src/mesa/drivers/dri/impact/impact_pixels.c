@@ -1090,6 +1090,33 @@ emit_raster_window(struct impact_context *imp, float x, float y, float z)
                         IMPACT_ST_MATERIAL | IMPACT_ST_TRANSFORM);
 }
 
+/*
+ * Selection: points at window (x, y) and depths z0, z1 under the window
+ * projection of emit_raster_window, which the GE records as hits of the
+ * current names (a raster position's hit made by Mesa's RasterPos)
+ */
+void
+impact_select_window_points(struct impact_context *imp, float x, float y,
+                            float z0, float z1)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   uint32_t *p;
+
+   impact_validate_state(imp);
+   emit_raster_window(imp, x, y, z0);
+   p = impact_cmd_space(cb, 10);
+   p[0] = IMP_HDR(IMP_OP_BEGIN + GL_POINTS, 0);
+   p[1] = IMP_VERTEX3F;
+   p[2] = impact_fui(x);
+   p[3] = impact_fui(y);
+   p[4] = impact_fui(-z0);
+   p[5] = IMP_VERTEX3F;
+   p[6] = impact_fui(x);
+   p[7] = impact_fui(y);
+   p[8] = impact_fui(-z1);
+   p[9] = IMP_HDR(IMP_OP_END + GL_POINTS, 0);
+}
+
 void
 impact_set_raster_window(struct impact_context *imp, float x, float y, float z)
 {

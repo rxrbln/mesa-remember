@@ -177,6 +177,7 @@ impact_cmd_submit(struct impact_cmdbuf *cb)
    unsigned i;
    int ret = 0;
 
+   cb->nanswers = 0;
    if (cb->used && !cb->no_submit) {
       memset(&req, 0, sizeof(req));
       req.cmds = (uintptr_t) cb->words;
@@ -185,6 +186,8 @@ impact_cmd_submit(struct impact_cmdbuf *cb)
       req.nr_bos = cb->nr_bos;
       req.ctx = cb->hw_ctx;
       req.flags = cb->flags;
+      req.answers = (uintptr_t) cb->answers;
+      req.nr_answers = cb->answers ? cb->nr_answers : 0;
       if (cb->used > IMPACT_SUBMIT_MAX_DW)
          fprintf(stderr, "impact: submission of %u words above the limit\n",
                  cb->used);
@@ -195,7 +198,10 @@ impact_cmd_submit(struct impact_cmdbuf *cb)
       } else {
          cb->last_seq = req.seq;
       }
+      cb->nanswers = req.nanswers;
    }
+   cb->answers = NULL;
+   cb->nr_answers = 0;
 
    for (i = 0; i < cb->nr_bos; i++) {
       cb->bo_refs[i]->last_seq = cb->last_seq;

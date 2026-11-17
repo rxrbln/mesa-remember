@@ -71,6 +71,9 @@ struct impact_cmdbuf {
    uint32_t cur_color[4], cur_normal[3];
    bool cur_color_ok, cur_normal_ok;
    bool no_submit;		/* IMPACT_DEBUG nosubmit */
+   /* the GE query answers of the next submission (IMPACT_SUBMIT answers) */
+   uint32_t *answers;
+   unsigned nr_answers, nanswers;
 };
 
 bool impact_cmd_init(struct impact_cmdbuf *cb, int fd, unsigned max_sel,
@@ -188,6 +191,14 @@ enum impact_op {
    IMP_OP_READ_END = 0x97,
    IMP_OP_LIGHT_DISABLE = 0xa0,
    IMP_OP_GE_FENCE = 0xa2,
+   /* selection on the GE (3D §4.9 [T]): begin {ERAM resource}, name stack, end, done */
+   IMP_OP_SEL_BEGIN = 0xcb,
+   IMP_OP_INIT_NAMES = 0xc4,
+   IMP_OP_LOAD_NAME = 0xc5,
+   IMP_OP_POP_NAME = 0xc6,
+   IMP_OP_PUSH_NAME = 0xc7,
+   IMP_OP_SEL_END = 0xc9,
+   IMP_OP_SEL_DONE = 0x62,
    IMP_OP_NORMALIZE = 0xa3,
    IMP_OP_CLIP_PLANE = 0xa5,
    IMP_OP_CLIP_ENABLE = 0xa6,

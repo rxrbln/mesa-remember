@@ -1190,20 +1190,23 @@ impact_run_hwtcl(struct gl_context *ctx, struct tnl_pipeline_stage *stage)
    struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
    struct impact_vsrc s;
    bool texgen_normals;
+   /* GE selection: positions and clipping only, every draw on the GE T&L path */
+   const bool sel = impact_select_on(imp);
 
-   /* feedback, selection, user framebuffers and fallbacks: tnl + swrast */
-   if (ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
-       impact_check_fallback(imp)) {
+   /* feedback, software selection, user framebuffers and fallbacks: tnl + swrast */
+   if (!sel && (ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
+                impact_check_fallback(imp))) {
       impact_prim_close(imp);
       return GL_TRUE;
    }
    /* AA lines are drawn from window positions: tnl's clip coordinates */
-   if (!impact_hw_tcl_possible(ctx) || (aa_line_mode(ctx) != AA_NONE && vb_has_lines(VB))) {
+   if (!sel && (!impact_hw_tcl_possible(ctx) ||
+                (aa_line_mode(ctx) != AA_NONE && vb_has_lines(VB)))) {
       impact_prim_close(imp);
       impact_set_tcl_mode(imp, IMPACT_TCL_SW);
       return GL_TRUE;
    }
-   if (!VB->Count || scissor_empty(ctx))
+   if (!VB->Count || (!sel && scissor_empty(ctx)))
       return GL_FALSE;
 
    impact_set_tcl_mode(imp, IMPACT_TCL_HW);
@@ -1557,10 +1560,12 @@ impact_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prim,
    struct impact_vsrc s;
    unsigned nbo = 0, i, end = 0;
    bool lines = false, texgen_normals, ok = true;
+   const bool sel = impact_select_on(imp);
 
    if ((IMPACT_DEBUG & IMPACT_DEBUG_TNL_DRAW) || num_instances != 1 || base_instance ||
-       primitive_restart || ctx->RenderMode != GL_RENDER ||
-       !_mesa_is_winsys_fbo(ctx->DrawBuffer) || ctx->VertexProgram._VPMode != VP_MODE_FF ||
+       primitive_restart || (!sel && (ctx->RenderMode != GL_RENDER ||
+                                      !_mesa_is_winsys_fbo(ctx->DrawBuffer))) ||
+       ctx->VertexProgram._VPMode != VP_MODE_FF ||
        (ctx->Array._DrawVAOEnabledAttribs & VERT_BIT_MAT_ALL))
       return false;
    for (i = 0; i < nr_prims; i++) {
@@ -1576,8 +1581,8 @@ impact_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prim,
       return true;
 
    impact_prepare_render(imp);
-   if (impact_check_fallback(imp) || !impact_hw_tcl_possible(ctx) ||
-       (lines && aa_line_mode(ctx) != AA_NONE))
+   if (!sel && (impact_check_fallback(imp) || !impact_hw_tcl_possible(ctx) ||
+                (lines && aa_line_mode(ctx) != AA_NONE)))
       return false;
 
    texgen_normals = ctx->Texture.FixedFuncUnit[0].TexGenEnabled &&
@@ -1592,7 +1597,7 @@ impact_draw_direct(struct gl_context *ctx, const struct _mesa_prim *prim,
        (ib && end && !(vb.Elts = (GLuint *) direct_elts(imp, prim, nr_prims, ib, end, bo, &nbo))))
       ok = false;
 
-   if (ok && end && !scissor_empty(ctx)) {
+   if (ok && end && (sel || !scissor_empty(ctx))) {
       impact_set_tcl_mode(imp, IMPACT_TCL_HW);
       update_replace(imp);
       impact_validate_state(imp);
@@ -1846,10 +1851,11 @@ eval_on_ge(struct gl_context *ctx, bool two_d)
    impact_prepare_render(imp);
    if (ctx->NewState)
       _mesa_update_state(ctx);
-   if (ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
-       impact_check_fallback(imp) || !impact_hw_tcl_possible(ctx) ||
-       replace_mode(ctx) != IMPACT_REPLACE_NONE || rescale_factor(ctx) != 1.0f ||
-       scissor_empty(ctx))
+   if ((impact_select_on(imp) ? false :
+        ctx->RenderMode != GL_RENDER || !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
+        impact_check_fallback(imp) || !impact_hw_tcl_possible(ctx) ||
+        replace_mode(ctx) != IMPACT_REPLACE_NONE || scissor_empty(ctx)) ||
+       rescale_factor(ctx) != 1.0f)
       return false;
    n = eval_maps(ctx, two_d, e);
    if (!n || e[0].index)

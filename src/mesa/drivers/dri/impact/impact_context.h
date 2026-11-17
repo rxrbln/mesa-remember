@@ -163,6 +163,8 @@ struct impact_context {
 
    uint32_t hw_ctx;
    struct impact_cmdbuf cmd;
+   bool sel_on;			/* GE selection: hits in the ERAM block sel_index */
+   uint32_t sel_index;
    struct impact_bo *bound_bo;	/* CTX_BIND object */
    struct impact_bo *bound_read_bo;	/* CTX_BIND read object, NULL: the same */
    bool initial_sent;
@@ -326,6 +328,7 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_NO_LISTS	0x8000000
 /* no 4-bit storage of generic RGB/RGBA textures when texture memory is full */
 #define IMPACT_DEBUG_NO_SHRINK	0x20000000
+#define IMPACT_DEBUG_SW_SELECT	0x40000000	/* Mesa's software selection, not the GE's */
 
 const __DRIextension **__driDriverGetExtensions_impact(void);
 
@@ -450,5 +453,12 @@ enum { IMPACT_PLANE_RGBA, IMPACT_PLANE_DEPTH, IMPACT_PLANE_STENCIL };
 unsigned impact_back_code(const struct gl_config *vis);
 void impact_draw_buffer_words(unsigned back, GLenum draw, uint32_t dw[3]);
 void impact_read_buffer_words(unsigned back, GLenum read, uint32_t rw[3]);
+
+/* selection on the GE (impact_select.c) */
+void impact_select_init(struct gl_context *ctx);
+void impact_select_fini(struct impact_context *imp);
+bool impact_select_on(const struct impact_context *imp);
+void impact_select_window_points(struct impact_context *imp, float x, float y,
+                                 float z0, float z1);
 
 #endif
