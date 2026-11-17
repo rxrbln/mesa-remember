@@ -210,7 +210,7 @@ impact_init_symbols(struct impact_screen *screen, int fd)
  * every layout, as on the MXI's PROM mode with DB32 and no Z bank [I]
  */
 static const __DRIconfig **
-impact_fill_in_modes(unsigned layout)
+impact_fill_in_modes(unsigned layout, unsigned screen_mode)
 {
    static const GLenum back_buffer_modes[] = {
       __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
@@ -219,14 +219,30 @@ impact_fill_in_modes(unsigned layout)
    static const uint8_t stencil_bits[] = { 0, 0, 8 };
    uint8_t msaa_samples[1] = { 0 };
    __DRIconfig **configs;
+   const unsigned px = screen_mode & 0x1f;
 
-   configs = driCreateConfigs(MESA_FORMAT_B8G8R8X8_UNORM,
-                              depth_bits, stencil_bits,
-                              ARRAY_SIZE(depth_bits),
-                              back_buffer_modes,
-                              layout & IMPACT_LAYOUT_DB32 ? ARRAY_SIZE(back_buffer_modes) : 1,
-                              msaa_samples, ARRAY_SIZE(msaa_samples),
-                              GL_TRUE, GL_FALSE);
+   /*
+    * A 15/12-bit screen (DID 0 pixel mode 0x07 / 0x05): IRIX's 5/5/5/1 and
+    * 4/4/4/4 visuals, double buffered in the pixel only (octane-si /
+    * octane-mxi GLX lists 0x20000b, 0x200009); the X visuals of that depth
+    * are the only ones with windows there
+    */
+   if (px == 0x07 || px == 0x05)
+      configs = driCreateConfigs(px == 0x07 ? MESA_FORMAT_R5G5B5A1_UNORM :
+                                 MESA_FORMAT_R4G4B4A4_UNORM,
+                                 depth_bits, stencil_bits,
+                                 ARRAY_SIZE(depth_bits),
+                                 back_buffer_modes + 1, 1,
+                                 msaa_samples, ARRAY_SIZE(msaa_samples),
+                                 GL_TRUE, GL_FALSE);
+   else
+      configs = driCreateConfigs(MESA_FORMAT_B8G8R8X8_UNORM,
+                                 depth_bits, stencil_bits,
+                                 ARRAY_SIZE(depth_bits),
+                                 back_buffer_modes,
+                                 layout & IMPACT_LAYOUT_DB32 ? ARRAY_SIZE(back_buffer_modes) : 1,
+                                 msaa_samples, ARRAY_SIZE(msaa_samples),
+                                 GL_TRUE, GL_FALSE);
    if (!configs)
       fprintf(stderr, "impact: no FBConfigs\n");
    return (const __DRIconfig **) configs;
@@ -389,6 +405,10 @@ impactInitScreen(__DRIscreen *sPriv)
    screen->fb_layout = 2 | IMPACT_LAYOUT_DB32 | IMPACT_LAYOUT_Z;
    if (impact_getparam(sPriv->fd, IMPACT_PARAM_FB_LAYOUT, &v) == 0)
       screen->fb_layout = v;
+   /* kernels without it: the 24-bit screen */
+   screen->screen_mode = 0x7a4;
+   if (impact_getparam(sPriv->fd, IMPACT_PARAM_SCREEN_MODE, &v) == 0)
+      screen->screen_mode = v;
    if (IMPACT_DEBUG & IMPACT_DEBUG_DRI)
       fprintf(stderr, "impact: layout %u visible banks%s%s\n", IMPACT_LAYOUT_VISIBLE(screen->fb_layout),
               screen->fb_layout & IMPACT_LAYOUT_DB32 ? ", DB32" : "",
@@ -421,7 +441,7 @@ impactInitScreen(__DRIscreen *sPriv)
    sPriv->extensions = impact_screen_extensions;
    sPriv->max_gl_compat_version = 13;
 
-   return impact_fill_in_modes(screen->fb_layout);
+   return impact_fill_in_modes(screen->fb_layout, screen->screen_mode);
 
 fail:
    free(screen->mc_words);
@@ -473,11 +493,13 @@ impact_create_renderbuffer(mesa_format format, GLenum buffer,
    return irb;
 }
 
-/* Colour rows as the RGBA unsigned byte readback writes them: R,G,B,X */
+/* Colour rows as the RGBA unsigned byte readback writes them: R,G,B,X / R,G,B,A */
 #if UTIL_ARCH_LITTLE_ENDIAN
 #define IMPACT_FORMAT_RGBX MESA_FORMAT_R8G8B8X8_UNORM
+#define IMPACT_FORMAT_RGBA MESA_FORMAT_R8G8B8A8_UNORM
 #else
 #define IMPACT_FORMAT_RGBX MESA_FORMAT_X8B8G8R8_UNORM
+#define IMPACT_FORMAT_RGBA MESA_FORMAT_A8B8G8R8_UNORM
 #endif
 
 static GLboolean
@@ -496,14 +518,16 @@ impactCreateBuffer(__DRIscreen *driScrnPriv, __DRIdrawable *driDrawPriv,
 
    _mesa_initialize_window_framebuffer(&ifb->base, mesaVis);
 
-   ifb->color_rb[0] = impact_create_renderbuffer(IMPACT_FORMAT_RGBX,
-                                                 GL_FRONT, driDrawPriv);
+   /* host copies of the window pixels are RGBA8 as the GE pixel path reads
+    * them; the visual's bits are the board's (5/5/5/1, 4/4/4/4: alpha kept) */
+   const mesa_format cfmt = mesaVis->alphaBits ? IMPACT_FORMAT_RGBA : IMPACT_FORMAT_RGBX;
+
+   ifb->color_rb[0] = impact_create_renderbuffer(cfmt, GL_FRONT, driDrawPriv);
    _mesa_attach_and_own_rb(&ifb->base, BUFFER_FRONT_LEFT,
                            &ifb->color_rb[0]->base.Base);
 
    if (mesaVis->doubleBufferMode) {
-      ifb->color_rb[1] = impact_create_renderbuffer(IMPACT_FORMAT_RGBX,
-                                                    GL_BACK, driDrawPriv);
+      ifb->color_rb[1] = impact_create_renderbuffer(cfmt, GL_BACK, driDrawPriv);
       _mesa_attach_and_own_rb(&ifb->base, BUFFER_BACK_LEFT,
                               &ifb->color_rb[1]->base.Base);
    }

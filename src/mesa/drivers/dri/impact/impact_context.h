@@ -53,6 +53,7 @@ struct impact_screen {
    unsigned num_ge, num_rss;
    unsigned fb_width, fb_height, fb_banks;
    unsigned fb_layout;		/* IMPACT_LAYOUT_*: visible banks, DB32, Z */
+   unsigned screen_mode;	/* DID 0's XMAP mode word: the screen's pixel class */
    uint64_t tex_mem;
    bool tram_big;		/* 2 MiB TRAM per RSS and more */
    unsigned max_sel;

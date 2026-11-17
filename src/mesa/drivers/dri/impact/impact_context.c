@@ -306,6 +306,15 @@ impact_emit_initial_state(struct impact_context *imp, unsigned width,
    p[screen->mc_viewport + 3] = height;
    p[screen->mc_scissor + 1] = width - 1;
    p[screen->mc_scissor + 3] = height - 1;
+   /* op 0x9a {PP1 read mode x2} of the visual: 24-bit 0x2200, 15-bit 0x100,
+    * 12-bit 0 [T irixemu octane-si 0x20000d / 0x20000b / 0x200009] */
+   if (screen->mc_pp1read) {
+      const unsigned rbits = imp->glCtx.Visual.redBits;
+      const uint32_t rd = rbits >= 8 ? 0x2200 : rbits == 5 ? 0x100 : 0;
+
+      p[screen->mc_pp1read + 1] = rd;
+      p[screen->mc_pp1read + 2] = rd;
+   }
    /* the buffer selects of this context's visual: back drawn and read when double buffered */
    for (unsigned i = 0; i < screen->mc_nbufsel; i++) {
       uint32_t *t = p + screen->mc_bufsel[i];
