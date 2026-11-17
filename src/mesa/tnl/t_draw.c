@@ -530,9 +530,14 @@ void _tnl_draw_prims(struct gl_context *ctx,
               this_nr_prims++) {
             const struct _mesa_prim *p = &prim[i + this_nr_prims];
 
-            /* same start as before, or the contiguous range that follows */
+            /* Indexed: same start as before, or the contiguous range that
+             * follows (VB->Elts is built per run).  Non-indexed prims render
+             * from their own start over the bound vertices: one run, else
+             * every prim of an immediate mode flush ran the pipeline over
+             * all its vertices.
+             */
             if (prim[i].basevertex != p->basevertex ||
-                (p->start != prim[i].start &&
+                (ib && p->start != prim[i].start &&
                  (!tnl->MergeContiguousPrims || p->start != end)))
                break;
             if (tnl->MergeContiguousPrims)
