@@ -2881,6 +2881,32 @@ dri_imaging_pcm_scale_bias(struct gl_context *ctx, const GLfloat **scale, const 
 }
 
 bool
+dri_imaging_conv(struct gl_context *ctx, struct dri_imaging_conv *out)
+{
+   const struct dri_imaging *img = IMG(ctx);
+   const struct img_conv *f;
+
+   if (!img || img->bypass)
+      return false;
+   if ((img->enables & EN_C2D) && img->conv[CV_2D].base)
+      f = &img->conv[CV_2D];
+   else if ((img->enables & EN_SEP) && img->conv[CV_SEP].base)
+      f = &img->conv[CV_SEP];
+   else
+      return false;
+   out->separable = f == &img->conv[CV_SEP];
+   out->base = f->base;
+   out->w = f->w;
+   out->h = f->h;
+   out->f = f->f;
+   out->row = f->row;
+   out->col = f->col;
+   out->pc_scale = img->pc_scale;
+   out->pc_bias = img->pc_bias;
+   return true;
+}
+
+bool
 dri_imaging_histmm(struct gl_context *ctx, struct dri_imaging_histmm *out)
 {
    const struct dri_imaging *img = IMG(ctx);

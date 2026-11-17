@@ -10,9 +10,10 @@
  * dri_imaging (IMPACT_DEBUG=noimaging turns it off).  DrawPixels /
  * CopyPixels of RGBA ub without zoom take the three colour tables, the
  * colour matrix and its scale/bias on the board's pixel path as libGLcore
- * does, histogram and minmax too (IMPACT_DEBUG=noimagingboard: host); convolution,
- * ReadPixels (libGLcore: readback, then host) and texture images run the GL
- * pipeline on the host, the board draws or loads the result.
+ * does, histogram, minmax and the 2-D / separable convolution too
+ * (IMPACT_DEBUG=noimagingboard: host); ReadPixels (libGLcore: readback, then
+ * host) and texture images run the GL pipeline on the host, the board draws
+ * or loads the result.
  */
 
 #include <stdlib.h>
@@ -23,6 +24,7 @@
 #include "main/context.h"
 #include "main/macros.h"
 #include "main/mtypes.h"
+#include "util/u_math.h"
 
 #include "dri_imaging.h"
 #include "impact_context.h"
@@ -57,6 +59,12 @@ struct impact_imaging {
    bool hist_eram, hist_used, mm_used;
    uint32_t hist_index;
    uint32_t sym_hist, sym_mm, sym_mm_mem, ent_hist, ent_mm;
+   /* convolution: line memory requested with the first convolving draw and
+    * kept, the taps' ERAM block (above 50 words) requested per draw
+    */
+   bool conv_board, lb_eram, taps_eram;
+   uint32_t lb_index, taps_index;
+   uint32_t taps[4 * 7 * 7];
 };
 
 static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -191,6 +199,186 @@ hist_var(struct impact_context *imp)
    return imp->screen->ge_sym[IMPACT_SYM_EMH] + imp->img->hist_index;
 }
 
+/* ------------------------------------------------------------------ */
+/* board convolution (§5.12.3) */
+
+static bool
+sb_default4(const GLfloat *s, const GLfloat *b)
+{
+   unsigned i;
+
+   for (i = 0; i < 4; i++)
+      if (s[i] != 1.0f || b[i] != 0.0f)
+         return false;
+   return true;
+}
+
+/* .u indices: chain entries 2-D 3 / 5 / 7, separable 5 / 7, control CRAM
+ * 0x128, taps CRAM 0xf2, 0x19b words, post convolution scale/bias 0xd11
+ * [T HQ4 0x1fda/0x20c0/0x2264, 0x41b1/0x42df, 0x35a6/0x35e9/0x3623]
+ */
+#define SYM_CONV_CTL	202
+#define SYM_CONV_TAPS	241
+#define SYM_PC_SB	110
+static const unsigned sym_conv2d[3] = { 224, 238, 239 };
+static const unsigned sym_conv_sep[3] = { 0, 279, 280 };
+static const unsigned sym_conv_store[3] = { 293, 294, 295 };
+
+/* filter class: max(w, h) up to 3, 5, 7 [T: cs-fWxH-16x16] */
+static unsigned
+conv_class(GLint w, GLint h)
+{
+   const GLint m = MAX2(w, h);
+
+   return m <= 3 ? 3 : m <= 5 ? 5 : 7;
+}
+
+static unsigned
+conv_ci(unsigned k)
+{
+   return (k - 3) / 2;
+}
+
+/* pixel transfer scale/bias and maps before a convolution: no vendor words */
+static bool
+conv_possible(struct impact_context *imp, unsigned st)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   struct dri_imaging_conv cv;
+
+   return imp->img->conv_board && dri_imaging_conv(ctx, &cv) && cv.w >= 1 && cv.h >= 1 &&
+          cv.w <= 7 && cv.h <= 7 &&
+          !(ctx->_ImageTransferState & (IMAGE_SCALE_BIAS_BIT | IMAGE_MAP_COLOR_BIT));
+}
+
+/* the tap words: per component a K x K plane, tap (x, y) at y K + x, or
+ * above 3 separable K row then K column taps; components the filter lacks
+ * pass the source pixel under the centre as a delta [T: c2-if-*, cs-*]
+ */
+static unsigned
+conv_taps(uint32_t *t, const struct dri_imaging_conv *cv, unsigned k, bool sep)
+{
+   const unsigned mask = base_mask(cv->base);
+   const unsigned cx = (cv->w - 1) / 2, cy = (cv->h - 1) / 2;
+   const unsigned plane = sep ? 2 * k : k * k;
+   unsigned c, x, y;
+
+   memset(t, 0, 4 * 4 * plane);
+   for (c = 0; c < 4; c++) {
+      uint32_t *p = t + c * plane;
+
+      if (!(mask & (1 << c))) {
+         if (sep) {
+            p[cx] = fui(1.0f);
+            p[k + cy] = fui(1.0f);
+         } else {
+            p[cy * k + cx] = fui(1.0f);
+         }
+         continue;
+      }
+      if (sep) {
+         for (x = 0; x < (unsigned) cv->w; x++)
+            p[x] = fui(cv->row[4 * x + c]);
+         for (y = 0; y < (unsigned) cv->h; y++)
+            p[k + y] = fui(cv->col[4 * y + c]);
+      } else {
+         for (y = 0; y < (unsigned) cv->h; y++)
+            for (x = 0; x < (unsigned) cv->w; x++)
+               p[y * k + x] = fui(cv->f[4 * (y * cv->w + x) + c]);
+      }
+   }
+   return 4 * plane;
+}
+
+/* an ERAM block of the context: the previous one of the resource freed */
+static bool
+img_eram(struct impact_context *imp, bool *held, uint32_t *index, uint32_t size)
+{
+   const int fd = imp->screen->sPriv->fd;
+   struct drm_impact_eram_alloc req;
+
+   if (*held) {
+      struct drm_impact_eram_free fr = { .ctx = imp->hw_ctx, .index = *index };
+
+      impact_flush_cmds(imp);
+      drmIoctl(fd, DRM_IOCTL_IMPACT_ERAM_FREE, &fr);
+      *held = false;
+   }
+   memset(&req, 0, sizeof(req));
+   req.ctx = imp->hw_ctx;
+   req.size = size;
+   if (drmIoctl(fd, DRM_IOCTL_IMPACT_ERAM_ALLOC, &req))
+      return false;
+   *index = req.index;
+   *held = true;
+   return true;
+}
+
+/*
+ * The stage of a draw: line capacity 4 odd(t) and 1-GE line of odd(t) / 4
+ * columns with an odd output, t = (0x7ce - SYM[0x310]) / 3n with n 2 for
+ * class 3, else 3 (__glMgrMakeTiles [T: 0x234 / 0x174, 35 / 23 columns]);
+ * line memory 0x400 words with the first convolving draw, the taps' ERAM
+ * block of 0x100 words requested again per draw [T: eram 0x6d670012/13]
+ */
+static bool
+conv_setup(struct impact_context *imp, struct impact_img_draw *s)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   struct impact_imaging *img = imp->img;
+   const uint32_t *sym = imp->screen->ge_sym;
+   const uint32_t emh = sym[IMPACT_SYM_EMH];
+   struct impact_img_conv *c = &s->cv;
+   struct dri_imaging_conv cv;
+   uint32_t t;
+   bool sep;
+   unsigned i;
+
+   if (!dri_imaging_conv(ctx, &cv))
+      return false;
+   c->fw = cv.w;
+   c->fh = cv.h;
+   c->k = conv_class(cv.w, cv.h);
+   sep = cv.separable && c->k > 3;
+   c->entry = sym[sep ? sym_conv_sep[conv_ci(c->k)] : sym_conv2d[conv_ci(c->k)]];
+   c->ctl = sym[SYM_CONV_CTL];
+   c->store = sym[sym_conv_store[conv_ci(c->k)]];
+   t = (0x7ce - imp->hq->pp_split) / (3 * (c->k == 3 ? 2 : 3));
+   t -= !(t & 1);
+   c->cap = 4 * t;
+   c->chunk = t / 4;
+   if (!((c->chunk - c->fw + 1) & 1))
+      c->chunk--;
+   c->e43 = c->fh > 1 ? -(int32_t) (c->k + 1 - c->fh) : 0;
+   c->ntaps = conv_taps(img->taps, &cv, c->k, sep);
+   c->taps = img->taps;
+   if (c->ntaps <= c->ctl - 4 - sym[SYM_CONV_TAPS])
+      c->taps_addr = sym[SYM_CONV_TAPS];
+   else
+      c->taps_addr = c->ctl - 4 - c->ntaps;
+   c->move = c->taps_addr < sym[SYM_CONV_TAPS];
+   c->move_n = sym[SYM_CONV_TAPS] - c->taps_addr;
+   /* the taps' block before the line memory [T: first draw 7x7 c99 / c9a] */
+   if (c->move) {
+      if (!img_eram(imp, &img->taps_eram, &img->taps_index, 0x100))
+         return false;
+      c->move_var = emh + img->taps_index;
+   }
+   if (!img->lb_eram && !img_eram(imp, &img->lb_eram, &img->lb_index, 0x400))
+      return false;
+   c->lb_var = emh + img->lb_index;
+   if (!sb_default4(cv.pc_scale, cv.pc_bias)) {
+      s->pc_sb = true;
+      s->pc_sb_addr = sym[SYM_PC_SB];
+      for (i = 0; i < 12; i++) {
+         s->pc_sbv[2 * i] = cv.pc_bias[i % 4];
+         s->pc_sbv[2 * i + 1] = cv.pc_scale[i % 4];
+      }
+   }
+   s->conv = true;
+   return true;
+}
+
 /* source, I2F, colour matrix, store; scale/bias 1, maps 3 */
 bool
 impact_imaging_board_possible(struct impact_context *imp)
@@ -202,8 +390,10 @@ impact_imaging_board_possible(struct impact_context *imp)
    struct dri_imaging_histmm h;
    unsigned i, pairs = 4;
 
-   if (!img || !img->board || (st & DRI_IMAGING_CONV))
+   if (!img || !img->board || ((st & DRI_IMAGING_CONV) && !conv_possible(imp, st)))
       return false;
+   if (st & DRI_IMAGING_CONV)
+      pairs += (st & DRI_IMAGING_PC_SB) ? 2 : 1;
    dri_imaging_histmm(ctx, &h);
    /* histogram / minmax: opt-in, no sinks (their draw words differ [T]),
     * the board's 256 counters
@@ -256,6 +446,8 @@ impact_imaging_board(struct impact_context *imp, struct impact_img_draw *s)
          return false;
       if (i == CT_POSTCM)
          s->npre = s->nlut;
+      if (i == CT_COLOR)
+         s->nct = 1;
       l = &s->lut[s->nlut++];
       l->clamp = img->sym_clamp[i];
       l->lut = img->sym_lut[i];
@@ -272,6 +464,8 @@ impact_imaging_board(struct impact_context *imp, struct impact_img_draw *s)
    }
    if (!(st & DRI_IMAGING_PCMCT))
       s->npre = s->nlut;
+   if ((st & DRI_IMAGING_CONV) && !conv_setup(imp, s))
+      return false;
    dri_imaging_histmm(ctx, &h);
    if (h.hist) {
       s->hist = true;
@@ -568,6 +762,11 @@ impact_imaging_init(struct impact_context *imp)
    img->ent_hist = sym[228];
    img->ent_mm = sym[231];
    img->board = imp->screen->ge_ucode && sym_ok(sym, IMPACT_SYM_EMH) && sym_ok(sym, 111);
+   img->conv_board = sym_ok(sym, SYM_CONV_CTL) && sym_ok(sym, SYM_CONV_TAPS) &&
+                     sym_ok(sym, SYM_PC_SB) && imp->hq->pp_split < 0x7ce - 9 * 9;
+   for (i = 0; i < 3; i++)
+      img->conv_board = img->conv_board && sym_ok(sym, sym_conv2d[i]) &&
+                        sym_ok(sym, sym_conv_store[i]) && (!i || sym_ok(sym, sym_conv_sep[i]));
    for (i = 0; i < CT_NUM; i++)
       img->board = img->board && sym_ok(sym, clamp[i]) && sym_ok(sym, lut[i]) &&
                    sym_ok(sym, i2f[i]);

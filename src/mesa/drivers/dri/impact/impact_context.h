@@ -165,6 +165,10 @@ struct impact_context {
    struct impact_cmdbuf cmd;
    bool sel_on;			/* GE selection: hits in the ERAM block sel_index */
    uint32_t sel_index;
+   /* pp_send words 0..3 of the last histogram / minmax / convolution draw,
+    * kept by later DrawPixels [T: c1-*, c2-post-sb-only]
+    */
+   uint32_t pp_send[4];
    struct impact_bo *bound_bo;	/* CTX_BIND object */
    struct impact_bo *bound_read_bo;	/* CTX_BIND read object, NULL: the same */
    bool initial_sent;

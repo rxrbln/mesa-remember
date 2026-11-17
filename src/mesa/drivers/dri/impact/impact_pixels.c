@@ -296,9 +296,10 @@ pix_dma(const struct impact_pix_draw *d)
 /* A stage block (or LUT table) recorded per GE for an uneven two-GE line */
 struct pp_rec {
    bool lut, cram;
+   unsigned op;			/* a GE op of n words (once for both GEs) */
    uint32_t addr, zmask, off;
    unsigned n;
-   const uint32_t *e;
+   const uint32_t *e;		/* LUT entries, or the words of a long block */
    uint32_t w[32];
 };
 
@@ -333,11 +334,30 @@ emit_block(struct pp_sink *s, bool cram, uint32_t addr,
       impact_gemem_pp(s->cb, cram, addr, w, n, zmask, s->idle);
       return;
    }
-   assert(n <= ARRAY_SIZE(r->w));
    r = pp_rec_add(s);
    r->cram = cram;
    r->addr = addr;
    r->zmask = zmask;
+   r->n = n;
+   /* long blocks (convolution taps) stay where they are */
+   if (n > ARRAY_SIZE(r->w))
+      r->e = w;
+   else
+      memcpy(r->w, w, 4 * n);
+}
+
+static void
+emit_op(struct pp_sink *s, unsigned op, const uint32_t *w, unsigned n)
+{
+   struct pp_rec *r;
+
+   if (!s->record) {
+      impact_opv(s->cb, op, n, w);
+      return;
+   }
+   assert(n <= ARRAY_SIZE(r->w));
+   r = pp_rec_add(s);
+   r->op = op;
    r->n = n;
    memcpy(r->w, w, 4 * n);
 }
@@ -385,11 +405,10 @@ emit_lut_table(struct pp_sink *s, uint32_t base, uint32_t off,
  * 1/65535 [T: imgscene ct-*, §5.12.1]
  */
 static void
-emit_img_lut(struct pp_sink *s, const struct impact_hq *hq,
-             const struct impact_img_lut *l, unsigned c24, unsigned m24,
-             bool tables)
+emit_img_lut(struct pp_sink *s, uint32_t pw, const struct impact_img_lut *l,
+             unsigned c24, unsigned m24, bool tables)
 {
-   const uint32_t pw = hq->pp_word, f = impact_fui((float) (l->n - 1));
+   const uint32_t f = impact_fui((float) (l->n - 1));
    const bool load = tables && l->rg;
    const uint32_t lut[14] = {
       pw, 0, pw, c24, m24, l->ctl, l->var, 0, l->off_ba, 0, l->off_ba, 0,
@@ -412,19 +431,61 @@ emit_img_lut(struct pp_sink *s, const struct impact_hq *hq,
    emit_block(s, false, l->i2f, i2f, 6, IMP_PPZ_I2F);
 }
 
+/*
+ * The convolution stage after the I2F and colour table: control {line
+ * memory 0x80c8, I2F + 1, 0, 0x10, taps, 0, capacity x2, output columns, 0,
+ * 1, 0 x4, line memory variable} (idle GE: words 6..8 cleared), with the
+ * first column chunk the ERAM move of the taps below 0xf2 (0x850c, sent
+ * before them) and the taps; the post convolution scale/bias block after
+ * it [T: cs-*, cw-*, c2-post-scale-bias]
+ */
+static void
+emit_conv_stage(struct pp_sink *s, const struct impact_hq *hq,
+                const struct impact_img_draw *g, unsigned rw, unsigned co,
+                bool tables)
+{
+   const struct impact_img_conv *cv = &g->cv;
+   const uint32_t ctl[16] = {
+      0x80c8, hq->pp_i2f + 1, 0, 0x10, cv->taps_addr, 0, cv->cap, cv->cap, rw,
+      0, 1, 0, 0, 0, 0, cv->lb_var
+   };
+
+   emit_block(s, true, cv->ctl, ctl, 16, 0x1c0);
+   if (tables) {
+      if (cv->move) {
+         const uint32_t mv[3] = { cv->move_n, cv->taps_addr, cv->move_var };
+
+         emit_op(s, 0x85, mv, 3);
+      }
+      emit_block(s, true, cv->taps_addr, cv->taps, cv->ntaps, 0);
+   }
+   if (g->pc_sb) {
+      uint32_t v[29];
+
+      v[0] = cv->cap; v[1] = 0; v[2] = cv->cap; v[3] = co / 24; v[4] = co % 24;
+      memcpy(v + 5, g->pc_sbv, 24 * 4);
+      emit_block(s, false, g->pc_sb_addr, v, 29, IMP_PPZ_SB);
+   }
+}
+
 /* The stage parameters of one GE line format: wpl words, rows_per source
  * rows per line (negative for flipped Y), lbytes host bytes per line; LUT
  * tables and table words only with the first column chunk [T:
- * px-map-rgba-all-draw128]
+ * px-map-rgba-all-draw128].  A convolution: wpl input columns, rw output
+ * columns (0: none), every stage at the class's line capacity, the stages
+ * after it with the output's components, lbytes 4 rw
  */
 static void
 emit_pix_stages_ge(struct pp_sink *s, const struct impact_hq *hq,
                    const struct impact_pix_draw *d, unsigned wpl, unsigned comps,
-                   int rows_per, unsigned lbytes, bool tables)
+                   int rows_per, unsigned lbytes, bool tables, unsigned rw)
 {
-   const uint32_t pw = hq->pp_word;
+   const bool conv = d->img && d->img->conv;
+   const uint32_t pw = conv ? d->img->cv.cap : hq->pp_word;
    const uint32_t i2f_rgba = hq->i2f_host[IMPACT_HQ_HOST_RGBA];
    const unsigned c = comps, c24 = c / 24, m24 = c % 24;
+   const unsigned co = conv ? 4 * rw : c, co24 = co / 24, mo24 = co % 24;
+   const unsigned wo = conv ? rw : wpl;
    const uint32_t w0 = 4 * (wpl | 1);
    const bool yz = zoom_y(d), xf = zoom_x_frac(d) && fabsf(d->zx) > 1.0f;
    const uint32_t cleanup[7] = {
@@ -439,7 +500,7 @@ emit_pix_stages_ge(struct pp_sink *s, const struct impact_hq *hq,
    switch (d->type) {
    case IMPACT_PIX_RGBA_UB: {
       const uint32_t i2f[6] = { w0, i2f_rgba, pw, c24, m24, F_1_255 };
-      const uint32_t cmat[5] = { (4 * wpl) / 8, (4 * wpl) % 8, 0, pw, pw };
+      const uint32_t cmat[5] = { (4 * wo) / 8, (4 * wo) % 8, 0, pw, pw };
 
       emit_block(s, false, hq->pp_i2f, i2f, 6, IMP_PPZ_I2F);
       if (d->scale_bias) {
@@ -465,33 +526,42 @@ emit_pix_stages_ge(struct pp_sink *s, const struct impact_hq *hq,
          emit_block(s, false, hq->pp_lut, lut, tables ? 14 : 5, IMP_PPZ_I2F);
          emit_block(s, false, hq->pp_i2f2, i2f16, 6, IMP_PPZ_I2F);
       }
-      for (i = 0; d->img && i < d->img->npre; i++)
-         emit_img_lut(s, hq, &d->img->lut[i], c24, m24, tables);
+      for (i = 0; d->img && i < d->img->npre; i++) {
+         if (conv && i == d->img->nct)
+            emit_conv_stage(s, hq, d->img, rw, co, tables);
+         if (conv && i >= d->img->nct)
+            emit_img_lut(s, pw, &d->img->lut[i], co24, mo24, tables);
+         else
+            emit_img_lut(s, pw, &d->img->lut[i], c24, m24, tables);
+      }
+      if (conv && d->img->npre <= d->img->nct)
+         emit_conv_stage(s, hq, d->img, rw, co, tables);
       emit_block(s, true, hq->pp_cmat, cmat, 5, IMP_PPZ_CMAT);
       if (d->img && d->img->cm_sb) {
-         v[0] = pw; v[1] = 0; v[2] = pw; v[3] = c24; v[4] = m24;
+         v[0] = pw; v[1] = 0; v[2] = pw; v[3] = co24; v[4] = mo24;
          memcpy(v + 5, d->img->cm_sbv, 24 * 4);
          emit_block(s, false, d->img->cm_sb_addr, v, 29, IMP_PPZ_SB);
       }
       for (i = d->img ? d->img->npre : 0; d->img && i < d->img->nlut; i++)
-         emit_img_lut(s, hq, &d->img->lut[i], c24, m24, tables);
-      /* histogram {var, 4, 0x100, w - 1 x2, pw, 0x100, 4}, minmax {pw, line
-       * pixels / 3, 4 (pixels mod 3), 4, 0, 0, 1.0}; idle GE: words 5, 6 /
-       * 0..2 cleared [T: hist-*, mm-*, mm-dp-*; mod 3 = 2 I]
+         emit_img_lut(s, pw, &d->img->lut[i], co24, mo24, tables);
+      /* histogram {var, 4, 0x100, w - 1 x2, pw, line components, 4},
+       * minmax {pw, line pixels / 3, 4 (pixels mod 3), 4, 0, 0, 1.0}; idle
+       * GE: words 5, 6 / 0..2 cleared [T: hist-*, mm-*, mm-dp-*,
+       * combo-c2-hist 0x38; mod 3 = 2 I]
        */
       if (d->img && d->img->hist) {
          const uint32_t f = impact_fui(d->img->hist_scale);
-         const uint32_t h[8] = { d->img->hist_var, 4, 0x100, f, f, pw, 0x100, 4 };
+         const uint32_t h[8] = { d->img->hist_var, 4, 0x100, f, f, pw, co, 4 };
 
          emit_block(s, true, d->img->hist_addr, h, 8, 0x60);
       }
       if (d->img && d->img->mm) {
-         const uint32_t m[7] = { pw, c / 4 / 3, 4 * ((c / 4) % 3), 4, 0, 0, F_ONE };
+         const uint32_t m[7] = { pw, co / 4 / 3, 4 * ((co / 4) % 3), 4, 0, 0, F_ONE };
 
          emit_block(s, true, d->img->mm_addr, m, 7, 0x7);
       }
       v[0] = pw; v[1] = (yz || xf) ? 0 : 0x1a000; v[2] = pw;
-      v[3] = c24; v[4] = m24;
+      v[3] = co24; v[4] = mo24;
       for (i = 5; i < 17; i++)
          v[i] = F_255;
       emit_block(s, false, hq->pp_clamp, v, 17, IMP_PPZ_I2F);
@@ -567,7 +637,7 @@ emit_pix_stages_ge(struct pp_sink *s, const struct impact_hq *hq,
          emit_block(s, false, hq->pp_xzoom, v, 19, IMP_PPZ_XZOOM);
    }
    emit_block(s, true, hq->pp_cleanup, cleanup, 7, IMP_PPZ_CLEANUP);
-   emit_block(s, true, hq->pp_store, store, 1, 0);
+   emit_block(s, true, hq->pp_store, conv ? &d->img->cv.store : store, 1, 0);
    if (yz) {
       const float rz = 1.0f / fabsf(d->zy);
       const uint32_t z18e[5] = { pw, c / 16, c % 16, 0, impact_fui(rz) };
@@ -592,6 +662,26 @@ emit_pix_stages_ge(struct pp_sink *s, const struct impact_hq *hq,
    emit_block(s, true, hq->pp_pack, pack, 8, 0);
 }
 
+/* the recorded blocks of both GEs, a GE op once */
+static void
+pp_emit_recs(struct impact_cmdbuf *cb, const struct pp_sink *a, const struct pp_sink *b)
+{
+   unsigned i;
+
+   assert(a->nrec == b->nrec);
+   for (i = 0; i < a->nrec; i++) {
+      const struct pp_rec *ra = &a->rec[i], *rb = &b->rec[i];
+
+      if (ra->op)
+         impact_opv(cb, ra->op, ra->n, ra->w);
+      else if (ra->lut)
+         emit_lut_raw(cb, ra->addr, ra->off, ra->n, ra->e);
+      else
+         impact_gemem(cb, ra->cram, ra->addr, ra->e ? ra->e : ra->w, ra->n,
+                      rb->e ? rb->e : rb->w, rb->n);
+   }
+}
+
 /* The stage blocks of a line: one set for both GEs, or with an uneven
  * two-GE split each GE's own (wpl_b words, lbytes_b bytes) in the second-GE
  * lists [T: depth 123 -> {0xf4, 7, 4} / {0xfc, 7, 7}, m24 0xc / 0xf,
@@ -605,27 +695,38 @@ emit_pix_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
 {
    const struct impact_pix_type *t = &pix_types[d->type];
    struct pp_sink a = { .cb = cb, .idle = idle }, b = { .cb = cb, .record = true };
-   unsigned i;
 
    if (!wpl_b || (wpl_b == wpl && lbytes_b == lbytes)) {
-      emit_pix_stages_ge(&a, hq, d, wpl, wpl * t->cpw, rows_per, lbytes, tables);
+      emit_pix_stages_ge(&a, hq, d, wpl, wpl * t->cpw, rows_per, lbytes, tables, 0);
       return;
    }
    /* GE 1's line ends inside its last word: the components of its bytes, not
     * words x cpw [T: depth us 123 -> 63, RGBA ub 123 -> 252 (c24 10, m24 12)]
     */
    a.record = true;
-   emit_pix_stages_ge(&a, hq, d, wpl, wpl * t->cpw, rows_per, lbytes, tables);
-   emit_pix_stages_ge(&b, hq, d, wpl_b, lbytes_b * t->cpw / 4, rows_per, lbytes_b, tables);
-   assert(a.nrec == b.nrec);
-   for (i = 0; i < a.nrec; i++) {
-      const struct pp_rec *ra = &a.rec[i], *rb = &b.rec[i];
+   emit_pix_stages_ge(&a, hq, d, wpl, wpl * t->cpw, rows_per, lbytes, tables, 0);
+   emit_pix_stages_ge(&b, hq, d, wpl_b, lbytes_b * t->cpw / 4, rows_per, lbytes_b, tables, 0);
+   pp_emit_recs(cb, &a, &b);
+}
 
-      if (ra->lut)
-         emit_lut_raw(cb, ra->addr, ra->off, ra->n, ra->e);
-      else
-         impact_gemem(cb, ra->cram, ra->addr, ra->w, ra->n, rb->w, rb->n);
+/* A convolution line: GE 0 in_a input / rw_a output columns, GE 1 in_b /
+ * rw_b (0: idle), one source row per line [T: cw-*]
+ */
+static void
+emit_conv_stages(struct impact_cmdbuf *cb, const struct impact_hq *hq,
+                 const struct impact_pix_draw *d, unsigned in_a, unsigned rw_a,
+                 unsigned in_b, unsigned rw_b, bool idle, bool tables)
+{
+   struct pp_sink a = { .cb = cb, .idle = idle }, b = { .cb = cb, .record = true };
+
+   if (!in_b || (in_a == in_b && rw_a == rw_b)) {
+      emit_pix_stages_ge(&a, hq, d, in_a, 4 * in_a, 1, 4 * rw_a, tables, rw_a);
+      return;
    }
+   a.record = true;
+   emit_pix_stages_ge(&a, hq, d, in_a, 4 * in_a, 1, 4 * rw_a, tables, rw_a);
+   emit_pix_stages_ge(&b, hq, d, in_b, 4 * in_b, 1, 4 * rw_b, tables, rw_b);
+   pp_emit_recs(cb, &a, &b);
 }
 
 /*
@@ -644,6 +745,9 @@ emit_img_chain(struct impact_context *imp, const struct impact_pix_draw *d)
 #define ST(e, p) do { st[2 * n] = (e); st[2 * n + 1] = (p); n++; } while (0)
 #define ST_LUT(l) do { ST(hq->ent222, (l)->clamp); ST(hq->ent219, (l)->lut); \
                        ST(hq->ent229, (l)->i2f); } while (0)
+   /* the convolution, its post scale/bias [T: combo-ct-c2, c2-post-scale-bias] */
+#define ST_CONV(g) do { ST((g)->cv.entry, (g)->cv.ctl); \
+                        if ((g)->pc_sb) ST(hq->ent232, (g)->pc_sb_addr); } while (0)
    ST(0, 0);
    ST(hq->ent229, hq->pp_i2f);
    if (d->scale_bias)
@@ -653,8 +757,13 @@ emit_img_chain(struct impact_context *imp, const struct impact_pix_draw *d)
       ST(hq->ent219, hq->pp_lut);
       ST(hq->ent229, hq->pp_i2f2);
    }
-   for (i = 0; i < g->npre; i++)
+   for (i = 0; i < g->npre; i++) {
+      if (g->conv && i == g->nct)
+         ST_CONV(g);
       ST_LUT(&g->lut[i]);
+   }
+   if (g->conv && g->npre <= g->nct)
+      ST_CONV(g);
    ST(hq->ent223, hq->pp_cmat);
    if (g->cm_sb)
       ST(hq->ent232, g->cm_sb_addr);
@@ -665,6 +774,7 @@ emit_img_chain(struct impact_context *imp, const struct impact_pix_draw *d)
    if (g->mm)
       ST(g->mm_entry, g->mm_addr);
    ST(hq->ent222, hq->pp_clamp);
+#undef ST_CONV
 #undef ST_LUT
 #undef ST
    for (i = 0; i + 1 < n; i++) {
@@ -792,6 +902,150 @@ zoom_step(const struct impact_pix_draw *d, unsigned src, unsigned dst)
    return (z < 1.0f ? 256 : 512) * src / MAX2(dst, 1);
 }
 
+/*
+ * DrawPixels / CopyPixels through a convolution (§5.12.3) [T: cs-*, cw-*,
+ * c2-op-*, octane-si 1 GE, octane-mxi-hw 2 GE]: column chunks overlapping
+ * by fw - 1 input columns; a 1-GE line of cv.chunk columns, on two GEs one
+ * column less per GE.  Two GEs from 32 columns or above that line: GE 0
+ * (columns / 2) & ~1 of its own, the fw - 1 after them to both, GE 1 the
+ * rest; from two GE lines (line - fw + 1 own columns each) on chunks of
+ * those two [T: 7x7 36 -> 18/12, 38 -> 16/16, 40 -> 16/16 + 2]; 0x8d20 {own
+ * 0, own 1, shared, ...} flags
+ * bit 0 own 0 + shared odd, 1 own 1 + fw - 1 odd, 2/3/4 a zero word.
+ * One source row per line, the reduced rectangle in e34, PIO for
+ * DrawPixels, DMA for CopyPixels, 0x8600 after taps moved to ERAM.  An
+ * empty result draws nothing.  The stage set of a chunk is left out when
+ * equal to the last one without the taps.
+ */
+static bool
+draw_pixels_conv(struct impact_context *imp, const struct impact_pix_draw *d,
+                 struct impact_bo *src)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   const struct impact_hq *hq = imp->hq;
+   const struct impact_img_conv *cv = &d->img->cv;
+   const struct impact_pix_type *t = &pix_types[d->type];
+   static const uint32_t texoff[4] = { 1, 0, 0, 0 };
+   const uint32_t save_rss[5] = { 0x01e03929, 0x01400000, t->save2, t->save3, 3 };
+   static const uint32_t e31e[1] = { 0x18d };
+   static const uint32_t r156[1][2] = { { 0x156, 0xffffffff } };
+   static const uint32_t r191[2] = { 0, 0x3f800000 };
+   const uint32_t r155[2][3] = {
+      { 0x155, 0x100, hq->tag_155 }, { 0x154, 0x100, hq->tag_154 }
+   };
+   const unsigned b = cv->fw - 1, rh = d->h - (cv->fh - 1);
+   const bool ge2 = cb->num_ge > 1;
+   const unsigned cap2 = cv->chunk - 1, own = cap2 - b;
+   unsigned ix, cw;
+   int sel = -1;
+
+   if (d->w < cv->fw || d->h < cv->fh)
+      return true;
+   if (d->dma) {
+      sel = impact_dma_bo(imp, src, IMPACT_SUBMIT_BO_READ);
+      if (sel < 0)
+         return false;
+   }
+   /* the taps load with the chain, as a table [T: cs-* every draw] */
+   cb->pp[IMPACT_PP_CHAIN].len = 0;
+   emit_pix_chain(imp, d);
+   impact_opv(cb, IMP_OP_TEXMODE_SAVE, 4, texoff);
+   imp->tex_on = false;
+   impact_state_clobber(imp, IMPACT_ST_TEXTURE);
+   impact_opv(cb, IMP_OP_RSS_SAVE, 5, save_rss);
+   impact_gemem(cb, false, hq->pix_mode, e31e, 1, NULL, 0);
+
+   for (ix = 0; ix + b < d->w; ix += cw - b) {
+      const unsigned rem = d->w - ix;
+      const bool split = ge2 && (rem >= 32 || rem > cap2);
+      unsigned x0, x1 = 0, x2 = 0, rw, start;
+      uint32_t x[8], r159v;
+
+      if (split && rem >= 2 * own + b) {
+         x0 = x1 = own;
+         x2 = b;
+         cw = 2 * own + b;
+      } else if (split) {
+         x0 = (rem / 2) & ~1u;
+         x1 = rem - x0 - b;
+         x2 = b;
+         cw = rem;
+      } else {
+         cw = MIN2(rem, ge2 ? cap2 : cv->chunk);
+         x0 = cw;
+      }
+      rw = cw - b;
+
+      /* the first chunk's set always, with the taps */
+      if (!ix)
+         cb->pp[IMPACT_PP_STAGES].len = 0;
+      start = cb->used;
+      emit_conv_stages(cb, hq, d, split ? x0 + b : cw, split ? x0 : rw,
+                       split ? x1 + b : 0, split ? x1 : 0, ge2 && !split, !ix);
+      impact_pp_end(cb, IMPACT_PP_STAGES, start);
+      if (!ix) {
+         start = cb->used;
+         emit_conv_stages(cb, hq, d, split ? x0 + b : cw, split ? x0 : rw,
+                          split ? x1 + b : 0, split ? x1 : 0, ge2 && !split, false);
+         impact_pp_end(cb, IMPACT_PP_STAGES, start);
+         cb->used = start;
+      }
+
+      impact_gemem(cb, true, hq->pp_host_zoom, r191, 2, NULL, 0);
+      impact_reglist(cb, r155, 2);
+      /* bit 16: an odd output width [T: c10080 / c00080] */
+      r159v = 0x00c00000 | t->desc | ((rw & 1) << 16);
+      {
+         const uint32_t r159[1][2] = { { 0x159, r159v } };
+
+         impact_reglist_b(cb, r159, 1);
+      }
+      impact_op0(cb, IMP_OP_DRAW_PIX_D7);
+      {
+         const uint32_t e34[6] = {
+            ix, 0, ix + rw - 1, rh - 1, (rh << 16) | rw, 1
+         };
+         const uint32_t e43[6] = {
+            (uint32_t) cv->e43, (0x80c8 + 3 * cv->cap) >> 1, 0x80c8 >> 1,
+            (0x80c8 + 6 * cv->cap) >> 1, t->e43, 0
+         };
+
+         memcpy(imp->pp_send, e43, sizeof(imp->pp_send));
+         impact_gemem(cb, false, hq->pp_rect, e34, 6, NULL, 0);
+         impact_gemem(cb, false, hq->pp_send, e43, 6, NULL, 0);
+      }
+      x[0] = x0;
+      x[1] = x1;
+      x[2] = x2;
+      x[3] = d->h % 3;
+      x[4] = d->h / 3;
+      x[5] = 1;
+      x[6] = hq->xfer_draw;
+      x[7] = ((x0 + x2) & 1) | (((x1 + b) & 1) << 1) | (!x0 << 2) | (!x2 << 3) |
+             (!x1 << 4) | (d->dma ? 0x80 : 0);
+      impact_opv(cb, IMP_OP_PIXEL_XFER, 8, x);
+      imp->tx_valid = false;
+      if (d->dma) {
+         if (cw == d->w && d->pitch == 4 * cw && !(cw & 1))
+            impact_emit_dma_rows(imp, sel, 0, d->h, 4 * cw);
+         else
+            impact_emit_dma_write(imp, sel, d->pitch, 4 * ix, d->h, 4 * cw);
+      } else {
+         const GLubyte *row = (const GLubyte *) src->map + 4 * ix;
+         unsigned y;
+
+         for (y = 0; y < d->h; y++, row += d->pitch)
+            memcpy(impact_raw(cb, cw), row, 4 * cw);
+      }
+      impact_reglist_b(cb, r156, 1);
+   }
+   if (cv->move)
+      impact_op0(cb, 0x86);
+   impact_op0(cb, IMP_OP_RSS_RESTORE);
+   impact_op0(cb, IMP_OP_DRAW_PIX_END);
+   return true;
+}
+
 /* Host->board pixels at the GE raster position (DrawPixels, CopyPixels
  * draw, mapped buffer write-back) in column chunks of the line capacity
  * [T 128 -> 69 + 59 HQ4, 79 + 49 hq3.u]; the e34 rectangle is relative to
@@ -829,6 +1083,8 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
    unsigned cx, cw;
    int sel = -1;
 
+   if (d->img && d->img->conv)
+      return draw_pixels_conv(imp, d, src);
    if (dma) {
       sel = impact_dma_bo(imp, src, IMPACT_SUBMIT_BO_READ);
       if (sel < 0)
@@ -1008,16 +1264,17 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
 
          /* with histogram / minmax: {~0, line memory at 6 t, 0, 12 t} of
           * the tile geometry, t = (0x7ce - split) / 3 [T HQ4 0x43b2, 0x4064,
-          * 0x4700: hist-32, mm; I other sets]
+          * 0x4700: hist-32, mm; I other sets]; else the last such words
           */
          if (d->img && (d->img->hist || d->img->mm)) {
             const uint32_t tg = (0x7ce - hq->pp_split) / 3;
 
-            e43[0] = 0xffffffff;
-            e43[1] = (0x80c8 + 6 * tg) >> 1;
-            e43[2] = 0x80c8 >> 1;
-            e43[3] = (0x80c8 + 12 * tg) >> 1;
+            imp->pp_send[0] = 0xffffffff;
+            imp->pp_send[1] = (0x80c8 + 6 * tg) >> 1;
+            imp->pp_send[2] = 0x80c8 >> 1;
+            imp->pp_send[3] = (0x80c8 + 12 * tg) >> 1;
          }
+         memcpy(e43, imp->pp_send, sizeof(imp->pp_send));
          impact_gemem(cb, false, hq->pp_send, e43, 6, NULL, 0);
       }
       impact_emit_xfer(imp, wpl, wpl_b, lines, 1, hq->xfer_draw, dma && !yz);
@@ -1553,6 +1810,24 @@ pix_needs_swrast(struct gl_context *ctx, bool depth, bool stencil)
  * board (§5.10 items 7, 8); everything else through meta (and swrast,
  * which writes depth/stencil through the mapped buffers)
  */
+/* a board convolution clips nothing: its reduced w x h output at (x, y)
+ * inside the draw bounds, else the host (the source taps of clipped
+ * columns would be lost)
+ */
+static bool
+conv_unclipped(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h)
+{
+   const struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct dri_imaging_conv cv;
+
+   if (!(dri_imaging_stages(ctx) & DRI_IMAGING_CONV) || !dri_imaging_conv(ctx, &cv))
+      return true;
+   w -= cv.w - 1;
+   h -= cv.h - 1;
+   return w <= 0 || h <= 0 ||
+          (x >= fb->_Xmin && y >= fb->_Ymin && x + w <= fb->_Xmax && y + h <= fb->_Ymax);
+}
+
 static void
 impactDrawPixels(struct gl_context *ctx, GLint x, GLint y,
                  GLsizei width, GLsizei height, GLenum format, GLenum type,
@@ -1586,7 +1861,8 @@ impactDrawPixels(struct gl_context *ctx, GLint x, GLint y,
           !_mesa_is_winsys_fbo(ctx->DrawBuffer) ||
           pix_needs_swrast(ctx, false, false) ||
           ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
-          !impact_imaging_board_possible(imp) || !pix_transfer(imp, &d)) {
+          !impact_imaging_board_possible(imp) || !pix_transfer(imp, &d) ||
+          !conv_unclipped(ctx, x, y, width, height)) {
          dri_imaging_draw_pixels(ctx, x, y, width, height, format, type,
                                  unpack, pixels);
          return;
@@ -1610,7 +1886,9 @@ impactDrawPixels(struct gl_context *ctx, GLint x, GLint y,
                             pixels);
       return;
    }
+   /* a convolution's source stays whole (conv_unclipped) */
    if (d.zx == 1.0f && d.zy == 1.0f &&
+       !(img_board && (dri_imaging_stages(ctx) & DRI_IMAGING_CONV)) &&
        !_mesa_clip_drawpixels(ctx, &x, &y, &width, &height, &clip))
       return;
    if (width <= 0 || height <= 0)
@@ -1670,7 +1948,11 @@ impactCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
    memset(&d, 0, sizeof(d));
    if (imaging && (pix_needs_swrast(ctx, false, false) ||
                    ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
-                   !impact_imaging_board_possible(imp))) {
+                   !impact_imaging_board_possible(imp) ||
+                   !conv_unclipped(ctx, dstx, dsty, width, height) ||
+                   ((dri_imaging_stages(ctx) & DRI_IMAGING_CONV) &&
+                    (srcx < 0 || srcy < 0 || srcx + width > (GLint) ctx->ReadBuffer->Width ||
+                     srcy + height > (GLint) ctx->ReadBuffer->Height)))) {
       dri_imaging_copy_pixels(ctx, srcx, srcy, width, height, dstx, dsty);
       return;
    }
@@ -1704,6 +1986,7 @@ impactCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
        (plane == IMPACT_PLANE_RGBA && !winsys_color_rb(rb)) ||
        !_mesa_is_winsys_fbo(ctx->DrawBuffer) || !pix_transfer(imp, &d) ||
        (d.zx == 1.0f && d.zy == 1.0f &&
+        !(imaging && (dri_imaging_stages(ctx) & DRI_IMAGING_CONV)) &&
         !_mesa_clip_copytexsubimage(ctx, &dstx, &dsty, &srcx, &srcy,
                                     &width, &height))) {
       if (imaging)

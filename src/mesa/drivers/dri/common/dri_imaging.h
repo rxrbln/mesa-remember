@@ -51,6 +51,20 @@ const GLfloat *dri_imaging_color_matrix(struct gl_context *ctx);
 /* post colour matrix scale and bias (RGBA) */
 void dri_imaging_pcm_scale_bias(struct gl_context *ctx, const GLfloat **scale, const GLfloat **bias);
 
+/* the 2-D or separable filter of DrawPixels (REDUCE), the post convolution
+ * scale / bias; f, row and col with the filter scale / bias, reduced to base
+ */
+struct dri_imaging_conv {
+   bool separable;
+   GLenum base;
+   GLint w, h;
+   const GLfloat *f;		/* w x h x RGBA (separable: outer product) */
+   const GLfloat *row, *col;	/* separable: w, h x RGBA */
+   const GLfloat *pc_scale, *pc_bias;
+};
+
+bool dri_imaging_conv(struct gl_context *ctx, struct dri_imaging_conv *out);
+
 struct dri_imaging_histmm {
    bool hist, mm;		/* enabled */
    GLint hist_width;

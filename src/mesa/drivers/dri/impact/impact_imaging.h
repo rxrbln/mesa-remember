@@ -35,7 +35,24 @@ struct impact_img_lut {
 };
 
 /* The stages imaging adds to an RGBA ub DrawPixels / CopyPixels */
+/* the convolution stage of a draw (§5.12.3, imgscene c2-*, cs-*, cw-*) */
+struct impact_img_conv {
+   unsigned fw, fh, k;		/* filter, its class 3 / 5 / 7 */
+   uint32_t entry, ctl, store;	/* chain entry, control CRAM, 0x19b word */
+   uint32_t cap;		/* GE line capacity of the class */
+   unsigned chunk;		/* input columns of a 1-GE line */
+   uint32_t lb_var;		/* emh + line memory resource */
+   uint32_t taps_addr;		/* CRAM of the taps, below 0xf2 moved to ERAM */
+   unsigned ntaps;
+   const uint32_t *taps;
+   bool move;			/* 0x850c {move_n, taps_addr, move_var}, 0x8600 */
+   uint32_t move_n;		/* the taps below 0xf2 */
+   uint32_t move_var;
+   int32_t e43;			/* pp_send word 0 */
+};
+
 struct impact_img_draw {
+   unsigned nct;		/* LUT groups before the convolution (CT) */
    unsigned npre;		/* LUT groups before the colour matrix (CT, PCCT) */
    unsigned nlut;		/* npre + PCMCT */
    struct impact_img_lut lut[3];
@@ -46,6 +63,11 @@ struct impact_img_draw {
    bool hist, mm;
    uint32_t hist_addr, hist_entry, hist_var, mm_addr, mm_entry;
    GLfloat hist_scale;		/* width - 1 */
+   bool conv;
+   struct impact_img_conv cv;
+   bool pc_sb;			/* post convolution scale/bias (ERAM 0xd11) */
+   uint32_t pc_sb_addr;
+   GLfloat pc_sbv[24];		/* (bias, scale) x 12 */
 };
 
 /* dri_imaging (API, state, host pipeline) and the board stages below */
