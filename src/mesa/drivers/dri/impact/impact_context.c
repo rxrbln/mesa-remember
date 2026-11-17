@@ -306,6 +306,18 @@ impact_emit_initial_state(struct impact_context *imp, unsigned width,
    p[screen->mc_viewport + 3] = height;
    p[screen->mc_scissor + 1] = width - 1;
    p[screen->mc_scissor + 3] = height - 1;
+   /* the buffer selects of this context's visual: back drawn and read when double buffered */
+   for (unsigned i = 0; i < screen->mc_nbufsel; i++) {
+      uint32_t *t = p + screen->mc_bufsel[i];
+      const unsigned back = impact_back_code(&imp->glCtx.Visual);
+      const GLenum buf = back ? GL_BACK : GL_FRONT;
+
+      t[2] = buf;
+      if (t[3] == 0x0000490c)
+         impact_draw_buffer_words(back, buf, t + 4);
+      else
+         impact_read_buffer_words(back, buf, t + 4);
+   }
    impact_state_clobber(imp, IMPACT_ST_ALL);
    impact_pp_invalidate(&imp->cmd);
    imp->bm.valid = false;

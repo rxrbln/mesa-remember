@@ -52,6 +52,7 @@ struct impact_screen {
    unsigned chip;		/* IMPACT_CHIP_* */
    unsigned num_ge, num_rss;
    unsigned fb_width, fb_height, fb_banks;
+   unsigned fb_layout;		/* IMPACT_LAYOUT_*: visible banks, DB32, Z */
    uint64_t tex_mem;
    bool tram_big;		/* 2 MiB TRAM per RSS and more */
    unsigned max_sel;
@@ -61,6 +62,8 @@ struct impact_screen {
    uint32_t ge_sym[IMPACT_GE_SYMBOLS];	/* the whole .u symbol table */
    uint32_t *mc_words;		/* MakeCurrent stream with them */
    unsigned mc_len, mc_viewport, mc_scissor;
+   /* make-current tokens patched per context: op 0x9a, buffer selects (0: none) */
+   unsigned mc_pp1read, mc_bufsel[4], mc_nbufsel;
    struct impact_tram tram;
    char renderer[40];	/* vendor GL_RENDERER "IMPACT/<GE>/<RSS>/<TRAM>" */
 };
@@ -441,5 +444,10 @@ void impact_set_raster_window(struct impact_context *imp,
 
 /* pixel planes of impact_read_rect */
 enum { IMPACT_PLANE_RGBA, IMPACT_PLANE_DEPTH, IMPACT_PLANE_STENCIL };
+
+/* GE buffer codes of the context's visual (IRIX libGLcore, irixemu octane-si/-mxi) */
+unsigned impact_back_code(const struct gl_config *vis);
+void impact_draw_buffer_words(unsigned back, GLenum draw, uint32_t dw[3]);
+void impact_read_buffer_words(unsigned back, GLenum read, uint32_t rw[3]);
 
 #endif

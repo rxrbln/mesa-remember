@@ -130,6 +130,38 @@ impact_getparam(int fd, uint32_t param, uint64_t *value)
    return 0;
 }
 
+/*
+ * Tokens of the make-current stream that depend on the context's visual:
+ * op 0x9a {PP1 read mode x2} and the buffer selects 0xed08 + 0x440c /
+ * 0x490c (traced from a 24-bit double-buffered DB32 window).  Token
+ * lengths: raw blocks bit 31, byte count 19:0 plus an odd pad; else the
+ * byte count in bits 7:0.
+ */
+static void
+impact_mc_find_tokens(struct impact_screen *screen)
+{
+   const uint32_t *w = screen->mc_words;
+   unsigned i = 0, n;
+
+   screen->mc_pp1read = 0;
+   screen->mc_nbufsel = 0;
+   while (i < screen->mc_len) {
+      if (w[i] & 0x80000000u) {
+         n = (w[i] & 0xfffff) / 4;
+         n += n & 1;
+      } else {
+         n = ((w[i] & 0xff) + 3) / 4;
+      }
+      if (w[i] == 0x00009a08)
+         screen->mc_pp1read = i;
+      else if (w[i] == 0x0000ed08 && i + 3 < screen->mc_len &&
+               (w[i + 3] == 0x0000440c || w[i + 3] == 0x0000490c) &&
+               screen->mc_nbufsel < ARRAY_SIZE(screen->mc_bufsel))
+         screen->mc_bufsel[screen->mc_nbufsel++] = i;
+      i += 1 + n;
+   }
+}
+
 /* The .u symbol table of the loaded microcode and what is taken from it,
  * including the pixel-path tile geometry; without it no 3D
  */
@@ -166,14 +198,19 @@ impact_init_symbols(struct impact_screen *screen, int fd)
    screen->mc_len = ARRAY_SIZE(impact_mc_words);
    screen->mc_viewport = IMPACT_MC_VIEWPORT;
    screen->mc_scissor = IMPACT_MC_SCISSOR;
+   impact_mc_find_tokens(screen);
    return true;
 }
 
 /* 24-bit TrueColor, single and double buffered, without and with the
- * 24-bit depth / 8-bit stencil planes; accumulation in host memory
+ * 24-bit depth / 8-bit stencil planes; accumulation in host memory.  Double
+ * buffered only with DB32: without it (1 RSS at 1280x1024) IRIX offers the
+ * 24-bit visuals single buffered (0x20000d/e, irixemu octane-si GLX list).
+ * The layout's Z flag only names a bank slot (vfc_drb): depth is offered in
+ * every layout, as on the MXI's PROM mode with DB32 and no Z bank [I]
  */
 static const __DRIconfig **
-impact_fill_in_modes(void)
+impact_fill_in_modes(unsigned layout)
 {
    static const GLenum back_buffer_modes[] = {
       __DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
@@ -187,7 +224,7 @@ impact_fill_in_modes(void)
                               depth_bits, stencil_bits,
                               ARRAY_SIZE(depth_bits),
                               back_buffer_modes,
-                              ARRAY_SIZE(back_buffer_modes),
+                              layout & IMPACT_LAYOUT_DB32 ? ARRAY_SIZE(back_buffer_modes) : 1,
                               msaa_samples, ARRAY_SIZE(msaa_samples),
                               GL_TRUE, GL_FALSE);
    if (!configs)
@@ -348,6 +385,14 @@ impactInitScreen(__DRIscreen *sPriv)
       screen->fb_height = v;
    if (impact_getparam(sPriv->fd, IMPACT_PARAM_FB_BANKS, &v) == 0)
       screen->fb_banks = v;
+   /* kernels without the parameter: the 2-RSS layout */
+   screen->fb_layout = 2 | IMPACT_LAYOUT_DB32 | IMPACT_LAYOUT_Z;
+   if (impact_getparam(sPriv->fd, IMPACT_PARAM_FB_LAYOUT, &v) == 0)
+      screen->fb_layout = v;
+   if (IMPACT_DEBUG & IMPACT_DEBUG_DRI)
+      fprintf(stderr, "impact: layout %u visible banks%s%s\n", IMPACT_LAYOUT_VISIBLE(screen->fb_layout),
+              screen->fb_layout & IMPACT_LAYOUT_DB32 ? ", DB32" : "",
+              screen->fb_layout & IMPACT_LAYOUT_Z ? ", Z" : "");
    if (impact_getparam(sPriv->fd, IMPACT_PARAM_TEX_MEM, &v) == 0)
       screen->tex_mem = v;
    screen->cmd_lists = impact_getparam(sPriv->fd, IMPACT_PARAM_CMD_LISTS, &v) == 0 && v;
@@ -376,7 +421,7 @@ impactInitScreen(__DRIscreen *sPriv)
    sPriv->extensions = impact_screen_extensions;
    sPriv->max_gl_compat_version = 13;
 
-   return impact_fill_in_modes();
+   return impact_fill_in_modes(screen->fb_layout);
 
 fail:
    free(screen->mc_words);

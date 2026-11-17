@@ -70,16 +70,14 @@ impact_read_split(int w)
 }
 
 static void
-emit_read_buffer(struct impact_cmdbuf *cb, const struct impact_hq *hq,
-                 GLenum buffer)
+emit_read_buffer(struct impact_context *imp, GLenum buffer)
 {
-   const uint32_t sel[2] = { hq->read_sel, buffer };
-   const uint32_t rw[3] = {
-      buffer == GL_FRONT ? 0 : 2, buffer == GL_FRONT ? 2 : 0, buffer
-   };
+   const uint32_t sel[2] = { imp->hq->read_sel, buffer };
+   uint32_t rw[3];
 
-   impact_opv(cb, IMP_OP_BUFFER_SEL, 2, sel);
-   impact_opv(cb, IMP_OP_READ_BUFFER, 3, rw);
+   impact_read_buffer_words(impact_back_code(&imp->glCtx.Visual), buffer, rw);
+   impact_opv(&imp->cmd, IMP_OP_BUFFER_SEL, 2, sel);
+   impact_opv(&imp->cmd, IMP_OP_READ_BUFFER, 3, rw);
 }
 
 /* The bank the ReadBuffer state selects (impact_state.c emit_buffers) */
@@ -137,7 +135,7 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
     */
    if (buffer != state_read_buffer(&imp->glCtx) ||
        (imp->glCtx.NewState & _NEW_BUFFERS)) {
-      emit_read_buffer(cb, hq, buffer);
+      emit_read_buffer(imp, buffer);
       impact_state_clobber(imp, IMPACT_ST_BUFFERS);
    }
 
@@ -1210,10 +1208,9 @@ impactUnmapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
       impact_emit_passthrough_fragment(imp, plane);
       if (plane == IMPACT_PLANE_RGBA) {
          const uint32_t sel[2] = { imp->hq->draw_sel, rb_buffer(irb) };
-         const uint32_t dw[3] = {
-            rb_buffer(irb) == GL_FRONT ? 1 : 4,
-            rb_buffer(irb) == GL_FRONT ? 4 : 1, 0
-         };
+         uint32_t dw[3];
+
+         impact_draw_buffer_words(impact_back_code(&imp->glCtx.Visual), rb_buffer(irb), dw);
 
          impact_opv(&imp->cmd, IMP_OP_BUFFER_SEL, 2, sel);
          impact_opv(&imp->cmd, IMP_OP_DRAW_BUFFER, 3, dw);

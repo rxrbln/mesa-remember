@@ -589,6 +589,60 @@ emit_matrix(struct impact_context *imp)
    imp->mat_mode = cur;
 }
 
+/*
+ * Buffer code of the back buffer: 4 for the 24-bit visuals' second bank
+ * (DB32), 2 for the 12/16-bit visuals' second half of the pixel, 0 single
+ * buffered [T: irixemu octane-mxi 0x200013 / 0x20000b, octane-si
+ * 0x200009 / 0x20000b / 0x20000d]
+ */
+unsigned
+impact_back_code(const struct gl_config *vis)
+{
+   if (!vis->doubleBufferMode)
+      return 0;
+   return vis->redBits > 5 ? 4 : 2;
+}
+
+/* 0x490c {drawn, the others (all when none), both drawn}: DB32 front {1, 4,
+ * 0}, back {4, 1, 0}, both {5, 5, 1}; single front and both {1, 1, 0} [T]
+ */
+void
+impact_draw_buffer_words(unsigned back, GLenum draw, uint32_t dw[3])
+{
+   const unsigned all = 1 | back;
+   unsigned m;
+
+   switch (draw) {
+   case GL_FRONT:
+   case GL_FRONT_LEFT:
+      m = 1;
+      break;
+   case GL_BACK:
+   case GL_BACK_LEFT:
+      m = back;
+      break;
+   case GL_FRONT_AND_BACK:
+   case GL_LEFT:
+      m = all;
+      break;
+   default:
+      m = 0;
+      break;
+   }
+   dw[0] = m;
+   dw[1] = m ? ((all & ~m) ? all & ~m : all) : 0;
+   dw[2] = back && m == all;
+}
+
+/* 0x440c {back read, front read, enum}: the read code is half the draw code [T] */
+void
+impact_read_buffer_words(unsigned back, GLenum read, uint32_t rw[3])
+{
+   rw[0] = read == GL_BACK ? back / 2 : 0;
+   rw[1] = read == GL_BACK ? 0 : back / 2;
+   rw[2] = read;
+}
+
 /* DrawBuffer / ReadBuffer: 0xed08 {draw_sel / read_sel, the application's
  * enum} + 0x490c by the buffers it names (LEFT as FRONT_AND_BACK, *_LEFT as
  * FRONT / BACK) / 0x440c {.., FRONT or BACK} [T: piglit drawbuffer-modes]
@@ -602,34 +656,18 @@ emit_buffers(struct impact_context *imp)
    GLenum draw = dfb ? dfb->ColorDrawBuffer[0] : GL_NONE;
    const GLenum read_enum = rfb ? rfb->ColorReadBuffer : GL_NONE;
    const GLenum read = read_enum == GL_BACK_LEFT || read_enum == GL_BACK ? GL_BACK : GL_FRONT;
+   const unsigned back = impact_back_code(&ctx->Visual);
    uint32_t sel[2], dw[3], rw[3];
 
-   switch (draw) {
-   case GL_FRONT:
-   case GL_FRONT_LEFT:
-      dw[0] = 1; dw[1] = 4; dw[2] = 0;
-      break;
-   case GL_BACK:
-   case GL_BACK_LEFT:
-      dw[0] = 4; dw[1] = 1; dw[2] = 0;
-      break;
-   case GL_FRONT_AND_BACK:
-   case GL_LEFT:
-      dw[0] = 5; dw[1] = 5; dw[2] = 1;
-      break;
-   default:
+   impact_draw_buffer_words(back, draw, dw);
+   if (!dw[0])
       draw = GL_NONE;
-      dw[0] = 0; dw[1] = 0; dw[2] = 0;
-      break;
-   }
    sel[0] = imp->hq->draw_sel;
    sel[1] = draw;
    impact_opv(cb, IMP_OP_BUFFER_SEL, 2, sel);
    impact_opv(cb, IMP_OP_DRAW_BUFFER, 3, dw);
 
-   rw[0] = read == GL_FRONT ? 0 : 2;
-   rw[1] = read == GL_FRONT ? 2 : 0;
-   rw[2] = read;
+   impact_read_buffer_words(back, read, rw);
    sel[0] = imp->hq->read_sel;
    sel[1] = read_enum == GL_NONE ? read : read_enum;
    impact_opv(cb, IMP_OP_BUFFER_SEL, 2, sel);
