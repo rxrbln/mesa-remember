@@ -84,6 +84,10 @@ static const driOptionDescription mga_driconf[] = {
     DRI_CONF_SECTION_END
     DRI_CONF_SECTION_DEBUG
         DRI_CONF_NO_RAST(false)
+        DRI_CONF_OPT_B(vertex_indexed, true,
+                       "G200: unclipped triangles as vertex indices by the setup DMA")
+        DRI_CONF_OPT_B(setup_pipe_min, true,
+                       "G200: WARP setup pipe without the fog and specular the state does not need")
     DRI_CONF_SECTION_END
 };
 
@@ -317,6 +321,10 @@ mgaInitScreen( __DRIscreen *sPriv )
    mgaScreen->vertex_max = value & ~3;
    mgaScreen->vertex_bo = !mgaGetParam( sPriv->fd, MGA_PARAM_VERTEX_BO, &value ) &&
                           value && mgaScreen->vertex_max <= MGA_VTX_BO_MAX;
+   mgaScreen->vertex_bo_size = MGA_VTX_BO_MAX;
+   if (mgaScreen->vertex_bo &&
+       !mgaGetParam( sPriv->fd, MGA_PARAM_VERTEX_INDEXED, &value ))
+      mgaScreen->vertex_indexed = value;
 
    if (mgaGetParam( sPriv->fd, MGA_PARAM_VRAM_AVAIL, &mgaScreen->vram_avail ) ||
        !mgaScreen->vram_avail)
@@ -473,6 +481,8 @@ mgaCreateContext( gl_api api,
    /* The G200 has no stencil unit, its Z24S8 mode stores 32 bit depth */
    mmesa->hw_stencil = mesaVis->stencilBits && mesaVis->depthBits == 24 &&
                        mgaScreen->chipset != MGA_CARD_TYPE_G200;
+   mmesa->vertex_indexed = driQueryOptionb(&mmesa->optionCache, "vertex_indexed");
+   mmesa->setup_pipe_min = driQueryOptionb(&mmesa->optionCache, "setup_pipe_min");
    mmesa->combine_scale_approx = driQueryOptionb(&mmesa->optionCache,
                                                  "combine_scale_approx");
 

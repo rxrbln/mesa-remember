@@ -302,6 +302,18 @@ struct mga_context_t {
    unsigned vtx_cur;
    GLuint vtx_offset;		/* bytes, of vb in vtx_bo[vtx_cur] */
 
+   /* MGA_PKT_VERTEX_INDEXED: the vertices of the current VB copied once to
+    * ivtx_offset of vtx_bo[ivtx_cur]; with vb_indexed vb holds __u16
+    * indices into them
+    */
+   GLboolean vertex_indexed;	/* driconf: indexed triangles allowed */
+   GLboolean setup_pipe_min;	/* driconf: cheapest G200 setup pipe */
+   GLboolean vb_indexed;
+   GLboolean ivtx_valid;
+   GLuint ivtx_cur;
+   GLuint ivtx_offset;
+   GLuint ivtx_count;
+
    struct mga_cmdbuf cmdbuf;
 
    /* Referenced by every submission to wait for all rendering, and

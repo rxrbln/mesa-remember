@@ -115,11 +115,15 @@ mgaVtxCreate( mgaContextPtr mmesa )
    mgaScreenPrivate *screen = mmesa->mgaScreen;
    struct mga_bo *bo = NULL;
 
-   /* contiguous memory: once the large size failed, the size of one packet */
-   if (!screen->vertex_bo_small)
-      bo = mga_bo_create_quiet(&screen->bom, MGA_VTX_BO_MAX, MGA_GEM_DOMAIN_VERTEX);
+   /* contiguous memory: halved down to one packet while it fails, kept then */
+   while (!bo && screen->vertex_bo_size > screen->vertex_max) {
+      bo = mga_bo_create_quiet(&screen->bom, screen->vertex_bo_size,
+                               MGA_GEM_DOMAIN_VERTEX);
+      if (!bo)
+         screen->vertex_bo_size /= 2;
+   }
    if (!bo) {
-      screen->vertex_bo_small = true;
+      screen->vertex_bo_size = screen->vertex_max;
       bo = mga_bo_create(&screen->bom, screen->vertex_max, MGA_GEM_DOMAIN_VERTEX);
    }
    if (bo && !mga_bo_map(bo)) {
@@ -164,17 +168,16 @@ mgaVtxFini( mgaContextPtr mmesa )
    mmesa->vb = NULL;
 }
 
-/* Room for the next vertex packet: the next buffer once this one is full,
- * a new one while that is still read by the engine
+/* Room for need bytes at vtx_offset: the next buffer once this one is
+ * full, a new one while that is still read by the engine
  */
 static void
-mgaVtxAdvance( mgaContextPtr mmesa, GLuint bytes )
+mgaVtxReserve( mgaContextPtr mmesa, GLuint need )
 {
    struct mga_bo *bo = mmesa->vtx_bo[mmesa->vtx_cur];
    unsigned next;
 
-   mmesa->vtx_offset = ALIGN(mmesa->vtx_offset + bytes, MGA_VTX_ALIGN);
-   if (mmesa->vtx_offset + mmesa->vb_size <= bo->size)
+   if (mmesa->vtx_offset + need <= bo->size)
       goto out;
 
    next = (mmesa->vtx_cur + 1) % mmesa->vtx_nr;
@@ -196,8 +199,125 @@ mgaVtxAdvance( mgaContextPtr mmesa, GLuint bytes )
    mga_bo_wait(bo, 0);
    mmesa->vtx_cur = next;
    mmesa->vtx_offset = 0;
+   /* indices and their vertex block are in one buffer */
+   mmesa->ivtx_valid = GL_FALSE;
 out:
    mmesa->vb = (GLuint *)((char *)bo->map + mmesa->vtx_offset);
+}
+
+/* Past the flushed bytes, room for the next packet of the current mode */
+static void
+mgaVtxAdvance( mgaContextPtr mmesa, GLuint bytes )
+{
+   mmesa->vtx_offset = ALIGN(mmesa->vtx_offset + bytes, MGA_VTX_ALIGN);
+   mgaVtxReserve(mmesa, mmesa->vb_indexed ? MGA_VTX_ALIGN : mmesa->vb_size);
+   if (mmesa->vb_indexed)
+      mmesa->vb_size = MIN2(mmesa->vtx_bo[mmesa->vtx_cur]->size - mmesa->vtx_offset,
+                            MGA_VTX_IDX_MAX * 2);
+}
+
+/* The pending indices into the VB's vertex block */
+static void
+mgaFlushIndexed( mgaContextPtr mmesa, GLuint bytes )
+{
+   struct mga_bo *bo = mmesa->vtx_bo[mmesa->vtx_cur];
+   struct drm_mga_pkt_vertex_indexed *pkt;
+   const unsigned pkt_ndw = sizeof(*pkt) / 4;
+   int index;
+
+   if (!mgaEmitHwState(mmesa, 1 + pkt_ndw))
+      return;
+   index = mga_cmdbuf_add_vertex_bo(&mmesa->cmdbuf, bo);
+   pkt = (struct drm_mga_pkt_vertex_indexed *)
+      mga_cmdbuf_packet(&mmesa->cmdbuf, MGA_PKT_VERTEX_INDEXED, pkt_ndw);
+   if (index < 0 || !pkt)
+      return;
+   pkt->bo = index;
+   pkt->vtx_offset = mmesa->ivtx_offset;
+   pkt->vtx_count = mmesa->ivtx_count;
+   pkt->idx_offset = mmesa->vtx_offset;
+   pkt->idx_count = bytes / 2;
+   mgaVtxAdvance(mmesa, bytes);
+}
+
+/* Room for bytes of indices: flushed, in a new buffer with the vertex
+ * block copied again when this one is full.  GL_FALSE: no room at all.
+ */
+GLboolean
+mgaVtxIndexedRoom( mgaContextPtr mmesa, GLuint bytes )
+{
+   mgaFlushVertices(mmesa);
+   /* the flush may have moved to the next buffer: the block again there */
+   if (mmesa->ivtx_valid && mmesa->ivtx_cur == mmesa->vtx_cur &&
+       bytes <= mmesa->vb_size)
+      return GL_TRUE;
+   if (bytes > mmesa->vb_size)
+      mgaVtxReserve(mmesa, mmesa->vtx_bo[mmesa->vtx_cur]->size);
+   mmesa->ivtx_valid = GL_FALSE;
+   return mgaVtxIndexedBegin(mmesa, mmesa->ivtx_count) && bytes <= mmesa->vb_size;
+}
+
+/* Back to vertex lists after indexed triangles */
+void
+mgaVtxListMode( mgaContextPtr mmesa )
+{
+   mgaFlushVertices(mmesa);
+   mmesa->vb_indexed = GL_FALSE;
+   mmesa->vb_size = mmesa->mgaScreen->vertex_max;
+   mgaVtxReserve(mmesa, mmesa->vb_size);
+}
+
+/* The first count vertices of mmesa->verts as the vertex block of indexed
+ * triangles, copied once per VB.  GL_FALSE: they do not fit, use lists.
+ */
+GLboolean
+mgaVtxIndexedBegin( mgaContextPtr mmesa, GLuint count )
+{
+   const GLuint stride = mmesa->mgaScreen->vertex_indexed;
+   const GLuint bytes = count * stride;
+   const GLuint *src = (const GLuint *)mmesa->verts;
+   GLuint *dst, i;
+
+   if (mmesa->ivtx_valid && mmesa->ivtx_cur == mmesa->vtx_cur) {
+      if (!mmesa->vb_indexed) {
+         mgaFlushVertices(mmesa);
+         mmesa->vb_indexed = GL_TRUE;
+         mgaVtxAdvance(mmesa, 0);
+      }
+      /* the advance may have moved to the next buffer */
+      if (mmesa->ivtx_valid && mmesa->ivtx_cur == mmesa->vtx_cur)
+         return GL_TRUE;
+   }
+
+   if (!mmesa->vtx_bo || !stride || stride != mmesa->vertex_size * 4 ||
+       !count || count > 0x10000 ||
+       bytes + MGA_VTX_ALIGN * 2 > mmesa->vtx_bo[mmesa->vtx_cur]->size)
+      return GL_FALSE;
+
+   mgaFlushVertices(mmesa);
+   mmesa->vb_indexed = GL_TRUE;
+   mmesa->ivtx_valid = GL_FALSE;
+   mgaVtxReserve(mmesa, bytes + MGA_VTX_ALIGN * 2);
+   if (bytes + MGA_VTX_ALIGN * 2 > mmesa->vtx_bo[mmesa->vtx_cur]->size - mmesa->vtx_offset) {
+      mmesa->vb_indexed = GL_FALSE;
+      return GL_FALSE;
+   }
+
+   /* the engine reads little-endian words */
+   dst = mmesa->vb;
+#if UTIL_ARCH_BIG_ENDIAN
+   for (i = 0; i < bytes / 4; i++)
+      dst[i] = util_cpu_to_le32(src[i]);
+#else
+   (void) i;
+   memcpy(dst, src, bytes);
+#endif
+   mmesa->ivtx_cur = mmesa->vtx_cur;
+   mmesa->ivtx_offset = mmesa->vtx_offset;
+   mmesa->ivtx_count = count;
+   mmesa->ivtx_valid = GL_TRUE;
+   mgaVtxAdvance(mmesa, bytes);
+   return GL_TRUE;
 }
 
 /* The pending vertices in place, handed to the engine by reference */
@@ -230,9 +350,9 @@ void
 mgaFlushVertices( mgaContextPtr mmesa )
 {
    uint32_t *pkt;
-   GLuint ndw = mmesa->vb_used / 4;
+   GLuint bytes = mmesa->vb_used, ndw = bytes / 4;
 
-   if (!ndw)
+   if (!bytes)
       return;
 
    mmesa->vb_used = 0;
@@ -240,6 +360,10 @@ mgaFlushVertices( mgaContextPtr mmesa )
    if (!mmesa->draw_rb || !mmesa->draw_rb->bo)
       return;
 
+   if (mmesa->vb_indexed) {
+      mgaFlushIndexed(mmesa, bytes);
+      return;
+   }
    if (mmesa->vtx_bo) {
       mgaFlushVertexBo(mmesa, ndw);
       return;

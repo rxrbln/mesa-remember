@@ -640,6 +640,173 @@ static void init_rast_tab( void )
 #include "tnl/t_vb_rendertmp.h"
 
 
+
+/**********************************************************************/
+/*      Indexed triangles of unclipped primitives (setup DMA)         */
+/**********************************************************************/
+
+/* Each vertex of the VB once, triangles as __u16 indices: strips, fans,
+ * quads and display list (Elts) meshes no longer repeat vertex data.
+ * Points and lines stay vertex lists.
+ */
+#define IDX_TRI( a, b, c ) do {				\
+   GLushort *i_ = mgaAllocIdx( mmesa, 3 );		\
+   if (!i_)						\
+      return;						\
+   i_[0] = (a); i_[1] = (b); i_[2] = (c);		\
+} while (0)
+
+#define IDX_QUAD( a, b, c, d ) do {			\
+   GLushort *i_ = mgaAllocIdx( mmesa, 6 );		\
+   if (!i_)						\
+      return;						\
+   i_[0] = (a); i_[1] = (b); i_[2] = (d);		\
+   i_[3] = (b); i_[4] = (c); i_[5] = (d);		\
+} while (0)
+
+#define LAST_PV (ctx->Light.ProvokingVertex == GL_LAST_VERTEX_CONVENTION_EXT)
+#define QUAD_LAST_PV (LAST_PV || !ctx->Const.QuadsFollowProvokingVertexConvention)
+
+#define IDX_TEMPLATE( TAG, ELT, LIST )					\
+static void TAG(triangles)( struct gl_context *ctx, GLuint start,	\
+                            GLuint count, GLuint flags )		\
+{									\
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);				\
+   const GLuint * const elt = TNL_CONTEXT(ctx)->vb.Elts;		\
+   GLuint j;								\
+   (void) elt;								\
+   mgaRenderPrimitive( ctx, GL_TRIANGLES );				\
+   if (!mgaVtxIndexedBegin( mmesa, TNL_CONTEXT(ctx)->vb.Count )) {	\
+      LIST[GL_TRIANGLES]( ctx, start, count, flags );			\
+      return;								\
+   }									\
+   for (j = start + 2; j < count; j += 3) {				\
+      if (LAST_PV)							\
+         IDX_TRI( ELT(j-2), ELT(j-1), ELT(j) );				\
+      else								\
+         IDX_TRI( ELT(j-1), ELT(j), ELT(j-2) );				\
+   }									\
+}									\
+									\
+static void TAG(tri_strip)( struct gl_context *ctx, GLuint start,	\
+                            GLuint count, GLuint flags )		\
+{									\
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);				\
+   const GLuint * const elt = TNL_CONTEXT(ctx)->vb.Elts;		\
+   GLuint j, parity = 0;						\
+   (void) elt;								\
+   mgaRenderPrimitive( ctx, GL_TRIANGLE_STRIP );			\
+   if (!mgaVtxIndexedBegin( mmesa, TNL_CONTEXT(ctx)->vb.Count )) {	\
+      LIST[GL_TRIANGLE_STRIP]( ctx, start, count, flags );		\
+      return;								\
+   }									\
+   for (j = start + 2; j < count; j++, parity ^= 1) {			\
+      if (LAST_PV)							\
+         IDX_TRI( ELT(j-2+parity), ELT(j-1-parity), ELT(j) );		\
+      else								\
+         IDX_TRI( ELT(j-1+parity), ELT(j-parity), ELT(j-2) );		\
+   }									\
+}									\
+									\
+static void TAG(tri_fan)( struct gl_context *ctx, GLuint start,		\
+                          GLuint count, GLuint flags )			\
+{									\
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);				\
+   const GLuint * const elt = TNL_CONTEXT(ctx)->vb.Elts;		\
+   GLuint j;								\
+   (void) elt;								\
+   mgaRenderPrimitive( ctx, GL_TRIANGLE_FAN );				\
+   if (!mgaVtxIndexedBegin( mmesa, TNL_CONTEXT(ctx)->vb.Count )) {	\
+      LIST[GL_TRIANGLE_FAN]( ctx, start, count, flags );		\
+      return;								\
+   }									\
+   for (j = start + 2; j < count; j++) {				\
+      if (LAST_PV)							\
+         IDX_TRI( ELT(start), ELT(j-1), ELT(j) );			\
+      else								\
+         IDX_TRI( ELT(j), ELT(start), ELT(j-1) );			\
+   }									\
+}									\
+									\
+static void TAG(poly)( struct gl_context *ctx, GLuint start,		\
+                       GLuint count, GLuint flags )			\
+{									\
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);				\
+   const GLuint * const elt = TNL_CONTEXT(ctx)->vb.Elts;		\
+   GLuint j;								\
+   (void) elt;								\
+   mgaRenderPrimitive( ctx, GL_POLYGON );				\
+   if (!mgaVtxIndexedBegin( mmesa, TNL_CONTEXT(ctx)->vb.Count )) {	\
+      LIST[GL_POLYGON]( ctx, start, count, flags );			\
+      return;								\
+   }									\
+   for (j = start + 2; j < count; j++)					\
+      IDX_TRI( ELT(j-1), ELT(j), ELT(start) );				\
+}									\
+									\
+static void TAG(quads)( struct gl_context *ctx, GLuint start,		\
+                        GLuint count, GLuint flags )			\
+{									\
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);				\
+   const GLuint * const elt = TNL_CONTEXT(ctx)->vb.Elts;		\
+   GLuint j;								\
+   (void) elt;								\
+   mgaRenderPrimitive( ctx, GL_QUADS );					\
+   if (!mgaVtxIndexedBegin( mmesa, TNL_CONTEXT(ctx)->vb.Count )) {	\
+      LIST[GL_QUADS]( ctx, start, count, flags );			\
+      return;								\
+   }									\
+   for (j = start + 3; j < count; j += 4) {				\
+      if (QUAD_LAST_PV)							\
+         IDX_QUAD( ELT(j-3), ELT(j-2), ELT(j-1), ELT(j) );		\
+      else								\
+         IDX_QUAD( ELT(j-2), ELT(j-1), ELT(j), ELT(j-3) );		\
+   }									\
+}									\
+									\
+static void TAG(quad_strip)( struct gl_context *ctx, GLuint start,	\
+                             GLuint count, GLuint flags )		\
+{									\
+   mgaContextPtr mmesa = MGA_CONTEXT(ctx);				\
+   const GLuint * const elt = TNL_CONTEXT(ctx)->vb.Elts;		\
+   GLuint j;								\
+   (void) elt;								\
+   mgaRenderPrimitive( ctx, GL_QUAD_STRIP );				\
+   if (!mgaVtxIndexedBegin( mmesa, TNL_CONTEXT(ctx)->vb.Count )) {	\
+      LIST[GL_QUAD_STRIP]( ctx, start, count, flags );			\
+      return;								\
+   }									\
+   for (j = start + 3; j < count; j += 2) {				\
+      if (QUAD_LAST_PV)							\
+         IDX_QUAD( ELT(j-1), ELT(j-3), ELT(j-2), ELT(j) );		\
+      else								\
+         IDX_QUAD( ELT(j-2), ELT(j), ELT(j-1), ELT(j-3) );		\
+   }									\
+}
+
+#define IDX_VERT(x) (x)
+#define IDX_ELT(x) elt[x]
+#define IDX_TAG_VERTS(x) mga_idx_##x##_verts
+#define IDX_TAG_ELTS(x) mga_idx_##x##_elts
+IDX_TEMPLATE( IDX_TAG_VERTS, IDX_VERT, mga_render_tab_verts )
+IDX_TEMPLATE( IDX_TAG_ELTS, IDX_ELT, mga_render_tab_elts )
+
+static tnl_render_func mga_idx_tab_verts[GL_POLYGON + 2] = {
+   mga_render_points_verts, mga_render_lines_verts,
+   mga_render_line_loop_verts, mga_render_line_strip_verts,
+   mga_idx_triangles_verts, mga_idx_tri_strip_verts, mga_idx_tri_fan_verts,
+   mga_idx_quads_verts, mga_idx_quad_strip_verts, mga_idx_poly_verts,
+   mga_render_noop_verts
+};
+
+static tnl_render_func mga_idx_tab_elts[GL_POLYGON + 2] = {
+   mga_render_points_elts, mga_render_lines_elts,
+   mga_render_line_loop_elts, mga_render_line_strip_elts,
+   mga_idx_triangles_elts, mga_idx_tri_strip_elts, mga_idx_tri_fan_elts,
+   mga_idx_quads_elts, mga_idx_quad_strip_elts, mga_idx_poly_elts,
+   mga_render_noop_elts
+};
+
 /**********************************************************************/
 /*                   Render clipped primitives                        */
 /**********************************************************************/
@@ -764,8 +931,11 @@ void mgaChooseRenderState(struct gl_context *ctx)
       tnl->Driver.Render.Quad = rast_tab[index].quad;
          
       if (index == 0) {
-	 tnl->Driver.Render.PrimTabVerts = mga_render_tab_verts;
-	 tnl->Driver.Render.PrimTabElts = mga_render_tab_elts;
+	 const GLboolean idx = mmesa->vtx_bo && mmesa->mgaScreen->vertex_indexed &&
+	                       mmesa->vertex_indexed;
+
+	 tnl->Driver.Render.PrimTabVerts = idx ? mga_idx_tab_verts : mga_render_tab_verts;
+	 tnl->Driver.Render.PrimTabElts = idx ? mga_idx_tab_elts : mga_render_tab_elts;
 	 tnl->Driver.Render.ClippedLine = line; /* from tritmp.h */
 	 tnl->Driver.Render.ClippedPolygon = mgaFastRenderClippedPoly;
       } else {
@@ -885,6 +1055,9 @@ static void mgaBuildVertices( struct gl_context *ctx, GLuint start,
 static void mgaRenderStart( struct gl_context *ctx )
 {
    TNLcontext *tnl = TNL_CONTEXT(ctx);
+
+   /* new vertices: indexed triangles copy them again */
+   MGA_CONTEXT(ctx)->ivtx_valid = GL_FALSE;
 
    /* Projective texture coordinates need the software rasterizer */
    if (!mgaSetVertexFormat( ctx )) {

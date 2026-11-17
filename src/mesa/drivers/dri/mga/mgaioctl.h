@@ -54,6 +54,9 @@ GLboolean mgaBlit( mgaContextPtr mmesa,
 
 void mgaInitIoctlFuncs( struct dd_function_table *functions );
 GLboolean mgaVtxInit( mgaContextPtr mmesa );
+GLboolean mgaVtxIndexedBegin( mgaContextPtr mmesa, GLuint count );
+GLboolean mgaVtxIndexedRoom( mgaContextPtr mmesa, GLuint bytes );
+void mgaVtxListMode( mgaContextPtr mmesa );
 void mgaVtxFini( mgaContextPtr mmesa );
 
 #define FLUSH_BATCH(mmesa) do {						\
@@ -72,6 +75,8 @@ GLuint *mgaAllocDmaLow( mgaContextPtr mmesa, int bytes )
 {
    GLuint *head;
 
+   if (mmesa->vb_indexed)
+      mgaVtxListMode( mmesa );
    assert(bytes <= (int)mmesa->vb_size);
 
    /* Vertex packets are flushed whole, primitives never straddle two. */
@@ -82,6 +87,23 @@ GLuint *mgaAllocDmaLow( mgaContextPtr mmesa, int bytes )
    mmesa->vb_used += bytes;
    /* every byte is written next: no line fills for the write misses */
    util_cache_zero_range( head, bytes );
+   return head;
+}
+
+/* n indices of indexed triangles (see mgaVtxIndexedBegin), NULL when the
+ * vertex block can not be placed again
+ */
+static inline GLushort *
+mgaAllocIdx( mgaContextPtr mmesa, GLuint n )
+{
+   const GLuint bytes = n * 2;
+   GLushort *head;
+
+   if (mmesa->vb_used + bytes > mmesa->vb_size &&
+       !mgaVtxIndexedRoom( mmesa, bytes ))
+      return NULL;
+   head = (GLushort *)((char *)mmesa->vb + mmesa->vb_used);
+   mmesa->vb_used += bytes;
    return head;
 }
 
