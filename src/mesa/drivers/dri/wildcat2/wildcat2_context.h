@@ -112,6 +112,7 @@ struct wc2_context {
 	uint32_t vtx_word;	/* vertex packet header of the open primitive */
 	bool destroying;	/* in wc2_destroy_context */
 	bool imaging;		/* the imaging subset (dri_imaging) */
+	bool imaging_board;	/* its convolution on the GA */
 	bool unfilled;		/* a polygon mode other than FILL */
 	uint32_t color;		/* last colour attribute in this primitive */
 	bool color_valid;
@@ -159,6 +160,7 @@ bool wc2_cmd_init(struct wc2_context *wctx);
 void wc2_cmd_fini(struct wc2_context *wctx);
 void wc2_cmd_space(struct wc2_context *wctx, unsigned n);
 void wc2_cmd_flush(struct wc2_context *wctx);
+void wc2_cmd_flush_image(struct wc2_context *wctx);
 void wc2_cmd_finish(struct wc2_context *wctx);
 void wc2_emit_state(struct wc2_context *wctx);
 void wc2_prim_begin(struct wc2_context *wctx, uint32_t begin);

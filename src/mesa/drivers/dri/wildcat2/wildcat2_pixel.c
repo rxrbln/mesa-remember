@@ -19,6 +19,7 @@
 #include "main/macros.h"
 #include "main/pbo.h"
 #include "main/state.h"
+#include "main/format_utils.h"
 #include "main/glformats.h"
 #include "swrast/swrast.h"
 #include "dri_imaging.h"
@@ -38,9 +39,10 @@ static bool wc2_pixel_hw(struct gl_context *ctx)
 	       ctx->RenderMode == GL_RENDER && ctx->Pixel.ZoomX == 1.0f && ctx->Pixel.ZoomY == 1.0f;
 }
 
+/* raster z x 0xffffff00 (0.5 -> 7fffff80 [obs icdprobe, convprobe]) */
 static uint32_t wc2_raster_z(struct gl_context *ctx)
 {
-	return (uint32_t)(CLAMP(ctx->Current.RasterPos[2], 0.0f, 1.0f) * 4294967040.0) & 0xffffff00;
+	return (uint32_t)(CLAMP(ctx->Current.RasterPos[2], 0.0f, 1.0f) * 4294967040.0);
 }
 
 /* g1[10]/g1[11] of a zoom: |zoom| x 0x80000 */
@@ -179,6 +181,146 @@ static bool wc2_imaging(struct gl_context *ctx, GLenum format)
 	       format != GL_COLOR_INDEX && dri_imaging_active(ctx);
 }
 
+/*
+ * DrawPixels through a 2-D / separable filter on the GA as the ICD and wcgdd
+ * (CONV-NOTES): GA image packet 1080000a, taps 10809000 | n, post convolution
+ * scale/bias 10805008, then the image header bf00c000 and the window stream:
+ * per output row, 4-pixel group and filter row the fw + 3 pixels of the
+ * source rows padded to max(w, fw + 3) pixels.  The stream is gathered here
+ * (wcgdd's rectangle DMA does the same walk); rows of output in strips that
+ * fit a buffer, each a draw of its own.  Missing filter components pass the
+ * centre pixel (dri_imaging; the ICD puts a delta at tap 0).  false: host.
+ */
+#define WC2_CONV_TEMPLATE	0xbf00c000u
+#define WC2_CONV_OP		0x31f02300u
+#define WC2_CONV_RESERVE	4096	/* prologue, tail and packets of a strip buffer */
+
+static bool wc2_conv_draw(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h,
+			  GLenum format, GLenum type, const struct gl_pixelstore_attrib *unpack,
+			  const GLvoid *pixels)
+{
+	struct wc2_context *wctx = wc2_context(ctx);
+	const struct gl_viewport_attrib *vp = &ctx->ViewportArray[0];
+	const unsigned st = dri_imaging_stages(ctx);
+	struct dri_imaging_conv cv;
+	uint32_t taps[15 * 15 * 4], g10;
+	unsigned fw, fh, ow, oh, ng, B, A, words, row_words, i, c, r0, rows, max_rows;
+	GLubyte *src;
+	GLint stride;
+	GLfloat bx, by;
+
+	if (!wctx->imaging_board || (st & ~(DRI_IMAGING_CONV | DRI_IMAGING_PC_SB)) ||
+	    !dri_imaging_conv(ctx, &cv) || type != GL_UNSIGNED_BYTE || unpack->SwapBytes ||
+	    ctx->_ImageTransferState || ctx->Fog.Enabled || !_mesa_is_color_format(format) ||
+	    cv.w > 15 || cv.h > 15 || !wc2_pixel_hw(ctx))
+		return false;
+	fw = cv.w;
+	fh = cv.h;
+	if (w < (GLsizei)fw || h < (GLsizei)fh)
+		return true;
+	ow = w - fw + 1;
+	oh = h - fh + 1;
+	ng = (ow + 3) >> 2;
+	B = 4 * MAX2((unsigned)w, fw + 3);
+	A = 4 * (fw + 3);
+	words = (A / 4) * fh;
+	row_words = ng * words;
+	/* a strip: prologue, preamble, GA packets, header and its stream in one buffer */
+	if (wctx->cmd_size < WC2_CONV_RESERVE + 4 * fw * fh + row_words)
+		return false;
+	max_rows = (wctx->cmd_size - WC2_CONV_RESERVE - 4 * fw * fh) / row_words;
+
+	pixels = _mesa_map_pbo_source(ctx, unpack, pixels);
+	if (!pixels)
+		return true;
+	/* the source as RGBA8 rows of B bytes, 3 pixels of readable slack after them */
+	src = calloc(1, (size_t)B * h + 16);
+	if (!src) {
+		_mesa_unmap_pbo_source(ctx, unpack);
+		return false;
+	}
+	stride = _mesa_image_row_stride(unpack, w, format, type);
+	for (i = 0; i < (unsigned)h; i++)
+		_mesa_format_convert(src + (size_t)i * B, RGBA8_UBYTE, B,
+				     (void *)_mesa_image_address2d(unpack, pixels, w, h, format, type, i, 0),
+				     _mesa_format_from_format_and_type(format, type), stride, w, 1, NULL);
+	_mesa_unmap_pbo_source(ctx, unpack);
+
+	/* taps in GL order, the missing components as the centre's delta */
+	for (i = 0; i < fw * fh; i++)
+		for (c = 0; c < 4; c++)
+			taps[4 * i + c] = fui(cv.f[4 * i + c]);
+	if (cv.base == GL_RGB || cv.base == GL_LUMINANCE || cv.base == GL_ALPHA) {
+		const unsigned ctr = ((fh - 1) / 2) * fw + (fw - 1) / 2;
+		const unsigned lo = cv.base == GL_ALPHA ? 0 : 3, hi = cv.base == GL_ALPHA ? 3 : 4;
+
+		for (i = 0; i < fw * fh; i++)
+			for (c = lo; c < hi; c++)
+				taps[4 * i + c] = fui(i == ctr ? 1.0f : 0.0f);
+	}
+	g10 = wctx->hw.g1[0] & ~0x40000u;
+	bx = x - vp->X + WC2_PIXEL_BIAS;
+	by = y - vp->Y + WC2_PIXEL_BIAS;
+	wc2_cmd_flush(wctx);
+	for (r0 = 0; r0 < oh; r0 += rows) {
+		const GLubyte *s0 = src + (size_t)r0 * B;
+		unsigned r, g, j, k;
+
+		rows = MIN2(oh - r0, max_rows);
+		wc2_cmd_space(wctx, 64 + 4 * fw * fh + rows * row_words);
+		wc2_prim_end(wctx);
+		wc2_out(wctx, WC2_RAST(5));
+		wc2_out(wctx, 0x5b000002);
+		wc2_out(wctx, 0x5a000000);
+		wc2_out(wctx, 0x61401000);
+		wc2_out(wctx, wc2_raster_z(ctx));
+		wc2_out(wctx, 0);
+		wc2_out(wctx, WC2_RAST(5));
+		wc2_out(wctx, 0x61080001);
+		wc2_out(wctx, g10);
+		wc2_out(wctx, 0xff000000);
+		wc2_out(wctx, 0x5a000001);
+		wc2_out(wctx, 0x5b000001);
+		wc2_out(wctx, 0x1080000a);
+		wc2_out(wctx, WC2_CONV_OP);
+		wc2_out(wctx, fui(bx));
+		wc2_out(wctx, fui(by + r0));
+		wc2_out(wctx, fui(4.0f));
+		wc2_out(wctx, fui(1.0f));
+		wc2_out(wctx, ng - 1);
+		wc2_out(wctx, fw);
+		wc2_out(wctx, fh);
+		wc2_out(wctx, 0);
+		wc2_out(wctx, fui((GLfloat)(rows + fh - 1)));
+		wc2_out(wctx, 0x10809000 | (4 * fw * fh));
+		for (i = 0; i < 4 * fw * fh; i++)
+			wc2_out(wctx, taps[i]);
+		wc2_out(wctx, 0x10805008);
+		for (c = 0; c < 4; c++) {
+			wc2_out(wctx, fui(cv.pc_scale[c]));
+			wc2_out(wctx, fui(cv.pc_bias[c]));
+		}
+		wc2_out(wctx, WC2_CONV_TEMPLATE | (ow & 3) << 11 | words);
+		wc2_out(wctx, (rows - 1) << 16 | (ng - 1));
+		/* window bytes as stream words, the first byte in bits 0..7 */
+		for (r = 0; r < rows; r++)
+			for (g = 0; g < ng; g++)
+				for (j = 0; j < fh; j++) {
+					const GLubyte *p = s0 + (size_t)(r + j) * B + 16 * g;
+
+					for (k = 0; k < A; k += 4)
+						wc2_out(wctx, p[k] | p[k + 1] << 8 | p[k + 2] << 16 |
+							      (uint32_t)p[k + 3] << 24);
+				}
+		wc2_cmd_flush_image(wctx);
+	}
+	free(src);
+	wctx->color_valid = false;
+	wctx->tc_valid = false;
+	wctx->hw_dirty = true;
+	return true;
+}
+
 static void wc2_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei width,
 			    GLsizei height, GLenum format, GLenum type,
 			    const struct gl_pixelstore_attrib *unpack, const GLvoid *pixels)
@@ -196,7 +338,9 @@ static void wc2_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei wi
 	const GLubyte *base;
 
 	if (wc2_imaging(ctx, format)) {
-		dri_imaging_draw_pixels(ctx, x, y, width, height, format, type, unpack, pixels);
+		if (!wc2_conv_draw(ctx, x, y, width, height, format, type, unpack, pixels))
+			dri_imaging_draw_pixels(ctx, x, y, width, height, format, type, unpack,
+						pixels);
 		return;
 	}
 	if (!wc2_image_format(ctx, format, type, &f) || unpack->SwapBytes ||

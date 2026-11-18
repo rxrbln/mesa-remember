@@ -303,7 +303,7 @@ static void wc2_prologue(struct wc2_context *wctx)
 	wctx->tc_valid = false;
 }
 
-static void wc2_submit(struct wc2_context *wctx)
+static void wc2_submit(struct wc2_context *wctx, bool end_words)
 {
 	struct drm_wildcat2_submit s = {
 		.words = (uintptr_t)wctx->cmd,
@@ -313,8 +313,10 @@ static void wc2_submit(struct wc2_context *wctx)
 		WC2_RAST(6), WC2_RAST_OPEN, 0x63800000, 0, WC2_RAST_CLOSE,
 	};
 
-	memcpy(wctx->cmd + wctx->cmd_count, end, sizeof(end));
-	s.count += ARRAY_SIZE(end);
+	if (end_words) {
+		memcpy(wctx->cmd + wctx->cmd_count, end, sizeof(end));
+		s.count += ARRAY_SIZE(end);
+	}
 	if (getenv("WILDCAT2_DUMP")) {
 		FILE *f = fopen(getenv("WILDCAT2_DUMP"), "a");
 		unsigned i;
@@ -339,7 +341,16 @@ void wc2_cmd_flush(struct wc2_context *wctx)
 	if (!wctx->cmd_count)
 		return;
 	wc2_prim_end(wctx);
-	wc2_submit(wctx);
+	wc2_submit(wctx, true);
+}
+
+/* the buffer as the ICD hands its imaging DrawPixels to wcgdd: no end packet
+ * after the image stream (CONV-NOTES "Flow")
+ */
+void wc2_cmd_flush_image(struct wc2_context *wctx)
+{
+	if (wctx->cmd_count)
+		wc2_submit(wctx, false);
 }
 
 /*

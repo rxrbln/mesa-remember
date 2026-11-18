@@ -702,6 +702,7 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	/* the ICD's ARB_imaging (WILDCAT2_IMAGING=0: off) */
 	if (env_var_as_boolean("WILDCAT2_IMAGING", true))
 		wctx->imaging = dri_imaging_init(ctx);
+	wctx->imaging_board = wctx->imaging && env_var_as_boolean("WILDCAT2_IMAGING_BOARD", true);
 	*error = __DRI_CTX_ERROR_SUCCESS;
 	return GL_TRUE;
 }
