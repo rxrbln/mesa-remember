@@ -2611,6 +2611,13 @@ impactChooseTextureFormat(struct gl_context *ctx, GLenum target,
       case GL_LUMINANCE_ALPHA:
          return MESA_FORMAT_LA_UNORM8;
       case GL_RGB:
+         /* without texture memory the host samples: 4-byte texels, one load */
+         if (!IMPACT_CONTEXT(ctx)->screen->tex_mem)
+#if UTIL_ARCH_LITTLE_ENDIAN
+            return MESA_FORMAT_R8G8B8X8_UNORM;
+#else
+            return MESA_FORMAT_X8B8G8R8_UNORM;
+#endif
          return MESA_FORMAT_RGB_UNORM8;
       case GL_ALPHA:
          /* C = 2: an L channel (tex_class) */
