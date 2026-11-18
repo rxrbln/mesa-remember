@@ -1553,6 +1553,38 @@ impact_sw_mark_dirty(struct impact_context *imp, GLbitfield bits)
    }
 }
 
+/* A clear of the whole buffer overwrites every pixel: a buffer with an
+ * allocated host copy of its size takes it without reading back
+ */
+void
+impact_sw_adopt_cleared(struct impact_context *imp, GLbitfield mask)
+{
+   struct gl_context *ctx = &imp->glCtx;
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   unsigned i;
+
+   if (!fb || !_mesa_is_winsys_fbo(fb) || (IMPACT_DEBUG & IMPACT_DEBUG_NO_SW_COPY) ||
+       fb->_Xmin || fb->_Ymin || fb->_Xmax != (GLint) fb->Width || fb->_Ymax != (GLint) fb->Height)
+      return;
+   for (i = 0; i < ARRAY_SIZE(sh_index); i++) {
+      const gl_buffer_index b = sh_index[i];
+      struct impact_renderbuffer *irb = fb_irb(fb, b);
+      bool full;
+
+      if (!(mask & BITFIELD_BIT(b)) || !irb || irb->sh_valid || !irb->sh_bo ||
+          irb->sh_w != (GLint) irb->base.Base.Width || irb->sh_h != (GLint) irb->base.Base.Height)
+         continue;
+      full = b == BUFFER_DEPTH ? ctx->Depth.Mask :
+             b == BUFFER_STENCIL ? (ctx->Stencil.WriteMask[0] & 0xff) == 0xff :
+             GET_COLORMASK(ctx->Color.ColorMask, 0) == 0xf;
+      if (!full)
+         continue;
+      sh_idle(imp, irb->sh_bo);
+      irb->sh_valid = true;
+      irb->sh_dirty = false;
+   }
+}
+
 /* buffers of the draw framebuffer held on the host */
 GLbitfield
 impact_sw_owned(struct impact_context *imp)

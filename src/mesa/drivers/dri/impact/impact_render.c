@@ -2184,7 +2184,11 @@ impactClear(struct gl_context *ctx, GLbitfield mask)
    if (scissor_empty(ctx))
       return;
 
-   /* buffers held on the host are cleared there and stay there */
+   /* buffers held on the host are cleared there and stay there; a host copy
+    * of a full clear's buffer needs no readback first (span rendering
+    * follows, it was in use)
+    */
+   impact_sw_adopt_cleared(imp, mask);
    {
       const GLbitfield host = mask & impact_sw_owned(imp);
 

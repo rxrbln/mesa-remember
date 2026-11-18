@@ -455,6 +455,7 @@ void impact_sw_release_for_draw(struct impact_context *imp);
 GLbitfield impact_sw_owned(struct impact_context *imp);
 void impact_sw_drop(struct impact_renderbuffer *irb);
 void impact_sw_mark_dirty(struct impact_context *imp, GLbitfield bits);
+void impact_sw_adopt_cleared(struct impact_context *imp, GLbitfield mask);
 bool impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
                       uint32_t dst_offset, uint32_t dst_pitch,
                       GLenum buffer, unsigned plane,
