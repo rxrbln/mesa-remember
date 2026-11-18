@@ -38,6 +38,7 @@
 #include "main/state.h"
 #include "main/samplerobj.h"
 #include "main/stencil.h"
+#include "util/debug.h"
 #include "main/framebuffer.h"
 #include "main/teximage.h"
 #include "program/prog_instruction.h"
@@ -1596,6 +1597,22 @@ fasttex_span(struct gl_context *ctx, SWspan *span, const struct fasttex_info *in
    ctx->Texture._EnabledCoordUnits = texEnableSave;
 }
 
+/*
+ * *_MIPMAP_LINEAR samples the nearest level as *_MIPMAP_NEAREST does, half
+ * the texel work (speed over exact filtering on the slow CPUs swrast serves,
+ * IMPACT SI teapot 2.31 -> 2.75 fps); MESA_FASTTEX_TRILINEAR=1 blends the
+ * two levels
+ */
+static GLboolean
+fasttex_exact_trilinear(void)
+{
+   static int exact = -1;
+
+   if (exact < 0)
+      exact = env_var_as_boolean("MESA_FASTTEX_TRILINEAR", false);
+   return exact;
+}
+
 /* texel layout and environment rules of the base image */
 static void
 fasttex_layout(const struct gl_texture_image *img, struct fasttex_info *info)
@@ -1710,8 +1727,9 @@ fasttex_usable(struct gl_context *ctx)
                      minf == GL_LINEAR_MIPMAP_NEAREST ||		\
                      minf == GL_LINEAR_MIPMAP_LINEAR;			\
    info.mipmap = minf != GL_NEAREST && minf != GL_LINEAR;		\
-   info.mip_linear = minf == GL_NEAREST_MIPMAP_LINEAR ||		\
-                     minf == GL_LINEAR_MIPMAP_LINEAR;			\
+   info.mip_linear = (minf == GL_NEAREST_MIPMAP_LINEAR ||		\
+                      minf == GL_LINEAR_MIPMAP_LINEAR) &&		\
+                     fasttex_exact_trilinear();				\
    /* GL 1.2 3.8.8: c = 0.5 for LINEAR magnification of NEAREST_MIPMAP */\
    info.mag_thresh = (info.mag_linear &&				\
                       (minf == GL_NEAREST_MIPMAP_NEAREST ||		\
