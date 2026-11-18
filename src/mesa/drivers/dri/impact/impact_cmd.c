@@ -324,7 +324,7 @@ impact_gemem_pp(struct impact_cmdbuf *cb, bool cram, uint32_t addr,
 
    if (cb->num_ge < 2 || !idle)
       return;
-   for (i = 0; i < n; i++)
+   for (i = 0; i < n && i < 32; i++)
       if ((zmask >> i) & 1)
          b[i] = 0;
 }
