@@ -32,4 +32,5 @@ static const GLubyte *tgaDDGetString(struct gl_context *ctx, GLenum name)
 void tgaInitDriverFuncs(struct dd_function_table *functions)
 {
 	functions->GetString = tgaDDGetString;
+	functions->Bitmap = tgaBitmap;
 }

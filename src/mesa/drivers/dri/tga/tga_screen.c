@@ -74,6 +74,20 @@ static void tga_dri2_flush(__DRIdrawable *drawable)
 	tmesa = drawable->driContextPriv->driverPrivate;
 	tgaFlushCmdBuf(tmesa);
 	tmesa->glCtx.Driver.Flush(&tmesa->glCtx, 0);
+	if (tmesa->stats && ++tmesa->stat_frames == 50) {
+		fprintf(stderr, "tga: per frame %u states %u triangles %u spans, "
+			"CPU Z %llu pixels in %llu pass, %u spans all pass\n",
+			(tmesa->cmdbuf.pkt_count[TGA_PKT_STATE] -
+			 tmesa->stat_states) / 50,
+			tmesa->stat_tris / 50, tmesa->stat_spans / 50,
+			(unsigned long long)tmesa->stat_pix_in / 50,
+			(unsigned long long)tmesa->stat_pix_pass / 50,
+			tmesa->stat_full / 50);
+		tmesa->stat_frames = tmesa->stat_tris = tmesa->stat_spans = 0;
+		tmesa->stat_full = 0;
+		tmesa->stat_states = tmesa->cmdbuf.pkt_count[TGA_PKT_STATE];
+		tmesa->stat_pix_in = tmesa->stat_pix_pass = 0;
+	}
 }
 
 static const struct __DRI2flushExtensionRec tgaFlushExtension = {
@@ -176,11 +190,13 @@ static const __DRIconfig **tga_init_screen(__DRIscreen *driScreen)
 			drmFreeVersion(version);
 		return NULL;
 	}
-	drmFreeVersion(version);
-
 	screen = calloc(1, sizeof(*screen));
-	if (!screen)
+	if (!screen) {
+		drmFreeVersion(version);
 		return NULL;
+	}
+	screen->full_spans = version->version_minor >= 1;
+	drmFreeVersion(version);
 	screen->driScreen = driScreen;
 	driScreen->driverPrivate = screen;
 

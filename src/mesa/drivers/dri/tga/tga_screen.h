@@ -12,6 +12,7 @@ typedef struct tga_screen {
 	int revision;
 	int board;			/* TGA_BOARD_* */
 	int cpp;			/* of the display: 1 (3/3/2) or 4 */
+	int full_spans;			/* TGA_SPAN_FULL, kernel 1.1 */
 	uint64_t vram_size;		/* video memory for buffer objects */
 	uint64_t vram_avail;		/* of it beside the display reservation */
 	__DRIscreen *driScreen;

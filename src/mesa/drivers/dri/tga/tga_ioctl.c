@@ -290,11 +290,10 @@ static void tgaClear(struct gl_context *ctx, GLbitfield mask)
 				drb->zresolved = 0;
 				zmask = 0;
 			} else if (zmask == 0x00ffffff && !fb->Visual.stencilBits) {
-				tgaResolveDepth(drb);
+				/* tagged words of the current generation; the
+				 * others keep reading as their own clear value */
 				zmask = 0xffffffff;
 				value = (drb->zgen << 24) | (value & 0xffffff);
-			} else {
-				tgaResolveDepth(drb);
 			}
 			if (zmask)
 				tgaClearCpuDepth(tmesa, drb, cx, cy, cw, ch, value,

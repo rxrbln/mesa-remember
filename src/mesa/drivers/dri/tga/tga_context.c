@@ -55,6 +55,7 @@ GLboolean tgaCreateContext(gl_api api, const struct gl_config *glVisual,
 	}
 	tmesa->screen = (tgaScreenPtr)driScreen->driverPrivate;
 	tmesa->driContext = driContextPriv;
+	tmesa->stats = getenv("TGA_DEBUG_STATS") != NULL;
 
 	driParseConfigFiles(&tmesa->optionCache, &tmesa->screen->optionCache,
 			    driScreen->myNum, "tga", NULL, NULL, NULL, 0, NULL, 0);
@@ -153,7 +154,7 @@ void tgaDestroyContext(__DRIcontext *driContextPriv)
 	ctx = &tmesa->glCtx;
 
 	tgaFlushCmdBuf(tmesa);
-	if (getenv("TGA_DEBUG_STATS")) {
+	if (tmesa->stats) {
 		const unsigned *p = tmesa->cmdbuf.pkt_count;
 
 		fprintf(stderr, "tga: packets state %u spans %u lines %u trap %u "

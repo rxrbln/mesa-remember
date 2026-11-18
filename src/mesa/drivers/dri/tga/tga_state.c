@@ -261,7 +261,7 @@ static void tgaViewport(struct gl_context *ctx)
 	tgaCalcViewport(ctx);
 }
 
-static void tgaDDValidateState(struct gl_context *ctx)
+void tgaDDValidateState(struct gl_context *ctx)
 {
 	tgaContextPtr tmesa = TGA_CONTEXT(ctx);
 

@@ -87,7 +87,10 @@ static void tga_map_renderbuffer(struct gl_context *ctx,
 	}
 
 	tgaWaitRenderbuffer(TGA_CONTEXT(ctx), trb);
-	tgaResolveDepth(trb);
+	/* swrast rendering touches Z only with the depth test (glBitmap text
+	 * mapped and resolved the whole buffer every frame) */
+	if (!TGA_CONTEXT(ctx)->swrast_rendering || ctx->Depth.Test)
+		tgaResolveDepth(trb);
 
 	map = tga_bo_map(trb->bo);
 	if (!map) {
@@ -115,8 +118,12 @@ static void tga_unmap_renderbuffer(struct gl_context *ctx,
 
 static void tga_span_render_start(struct gl_context *ctx)
 {
-	tgaFlushCmdBuf(TGA_CONTEXT(ctx));
+	tgaContextPtr tmesa = TGA_CONTEXT(ctx);
+
+	tgaFlushCmdBuf(tmesa);
+	tmesa->swrast_rendering = GL_TRUE;
 	_swrast_span_render_start(ctx);
+	tmesa->swrast_rendering = GL_FALSE;
 }
 
 static void tga_span_render_finish(struct gl_context *ctx)

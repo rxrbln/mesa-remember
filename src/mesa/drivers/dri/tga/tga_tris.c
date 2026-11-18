@@ -18,6 +18,9 @@
 #include "main/macros.h"
 #include "main/colormac.h"
 #include "main/state.h"
+#include "main/condrender.h"
+#include "main/fbobject.h"
+#include "main/image.h"
 
 #include "swrast/swrast.h"
 #include "swrast_setup/swrast_setup.h"
@@ -51,15 +54,17 @@ static inline uint32_t tga_fg(const tgaContextPtr tmesa, GLuint c)
 	       0x01010101;
 }
 
+/* lrint is one fistp in the current rounding mode, a (int) cast reloads
+ * the x87 control word twice (slow on CPUs without SSE) */
 static inline int tga_ifloor(double d)
 {
-	int i = (int)d;
+	int i = (int)lrint(d);
 	return i - (d < i);
 }
 
 static inline int tga_iceil(double d)
 {
-	int i = (int)d;
+	int i = (int)lrint(d);
 	return i + (d > i);
 }
 
@@ -70,6 +75,35 @@ static inline int64_t tga_clamp64(int64_t v, int64_t lo, int64_t hi)
 
 /* Start of a span whose n values stay inside [0, max] (the engine does not
  * saturate as far as known): shift a span that leaves the range back */
+struct tga_plane {
+	int64_t base;		/* value at pixel (0, 0), fixed point */
+	int64_t dx, dy;		/* per pixel, per scan line */
+};
+
+/* tga_span_start for values known to stay within 2^30 */
+static inline int32_t tga_span_start32(int32_t s, int32_t d, unsigned n,
+				       int32_t max)
+{
+	int32_t e;
+
+	s = CLAMP(s, 0, max);
+	e = s + d * (int32_t)(n - 1);
+	if (e > max)
+		s -= e - max;
+	else if (e < 0)
+		s -= e;
+	return CLAMP(s, 0, max);
+}
+
+/* every value of the plane in the w x h pixels from x0, y0 below 2^30 */
+static inline GLboolean tga_plane_fits(const struct tga_plane *pl, int x0,
+				       int y0, int w, int h)
+{
+	const int64_t v = pl->base + pl->dx * x0 + pl->dy * y0;
+
+	return llabs(v) + llabs(pl->dx) * w + llabs(pl->dy) * h < (1 << 30);
+}
+
 static inline int64_t tga_span_start(int64_t s, int64_t d, unsigned n,
 				     int64_t max)
 {
@@ -156,10 +190,6 @@ static GLboolean tga_spans_room(struct tga_spans *sp, unsigned ndw,
  * Setup
  */
 
-struct tga_plane {
-	int64_t base;		/* value at pixel (0, 0), fixed point */
-	int64_t dx, dy;		/* per pixel, per scan line */
-};
 
 /* a(x, y) through the three vertices, sampled at the pixel centres */
 static void tga_plane_setup(struct tga_plane *pl, const double x[3],
@@ -186,9 +216,14 @@ static void tga_plane_setup(struct tga_plane *pl, const double x[3],
 		const uint32_t zv = !tag ? zb & 0xffffff :		\
 			(zb & 0xff000000) == tag ? zb & 0xffffff : zclear;\
 									\
+		if (in && !((in[k >> 5] >> (k & 31)) & 1))		\
+			continue;					\
 		if (!(test))						\
 			continue;					\
 		bits[k >> 5] |= 1u << (k & 31);				\
+		if (!npass++)						\
+			lo = k;						\
+		hi = k;							\
 		if (write)						\
 			zrow[k] = (tag ? tag : zb & 0xff000000) | z;	\
 	}
@@ -200,16 +235,18 @@ static void tga_plane_setup(struct tga_plane *pl, const double x[3],
  * the pixels left (0 when none passes) and in *first the bit of the new
  * start.
  */
-static unsigned tga_cpu_z(tgaContextPtr tmesa, int *px, int y, unsigned n,
-			  int64_t zs, int64_t dz, uint32_t *bits, unsigned *first)
+static inline __attribute__((always_inline)) unsigned
+tga_cpu_z(tgaContextPtr tmesa, int *px, int y, unsigned n,
+			  uint32_t z8, uint32_t dz8, const uint32_t *in,
+			  uint32_t *bits, unsigned *first, unsigned *pass)
 {
+	unsigned npass = 0;
 	uint32_t *zrow = tmesa->zmap + (size_t)y * tmesa->zpitch + *px;
 	const GLboolean write = tmesa->depth_write;
 	const uint32_t tag = tmesa->depth_rb->zgen << 24;
 	const uint32_t zclear = tmesa->depth_rb->zclear;
 	const unsigned words = n / 32 + 1;
-	uint32_t z8 = (uint32_t)(zs >> 4), dz8 = (uint32_t)(int32_t)(dz >> 4);
-	unsigned k, lo, hi;
+	unsigned k, lo = 0, hi = 0;
 
 	memset(bits, 0, (words + 1) * 4);
 	switch (tmesa->zfunc) {
@@ -223,14 +260,9 @@ static unsigned tga_cpu_z(tgaContextPtr tmesa, int *px, int y, unsigned n,
 	default:		return 0;
 	}
 
-	for (lo = 0; lo < words && !bits[lo]; lo++)
-		;
-	if (lo == words)
+	*pass = npass;
+	if (!npass)
 		return 0;
-	for (hi = words - 1; !bits[hi]; hi--)
-		;
-	lo = lo * 32 + __builtin_ctz(bits[lo]);
-	hi = hi * 32 + 31 - __builtin_clz(bits[hi]);
 	*px += lo;
 	*first = lo;
 	return hi - lo + 1;
@@ -276,11 +308,16 @@ static void tga_draw_triangle(tgaContextPtr tmesa, tgaVertex *v0,
 	double x[3], y[3], a[3], d, area, ymid, yc;
 	double long_dxdy, top_dxdy = 0, bot_dxdy = 0;
 	int64_t xl_f, xs_f, dl_f, ds_f, zrow, rrow, grow, brow;
+	int32_t r32 = 0, g32 = 0, b32 = 0;
+	uint32_t dz8;
+	int bx0, bw;
+	GLboolean c32;
 	int iymid;
 	GLboolean smooth, long_left;
 	int iy, iy0, iy1, i;
 	uint32_t bits[TGA_PASS_WORDS];
-	unsigned first = 0;
+	unsigned first = 0, npass;
+	GLboolean full;
 
 	area = (v1->v.x - v0->v.x) * (v2->v.y - v0->v.y) -
 	       (v2->v.x - v0->v.x) * (v1->v.y - v0->v.y);
@@ -370,9 +407,24 @@ static void tga_draw_triangle(tgaContextPtr tmesa, tgaVertex *v0,
 	rrow = pr.base + pr.dy * iy0;
 	grow = pg.base + pg.dy * iy0;
 	brow = pb.base + pb.dy * iy0;
+	dz8 = (uint32_t)(int32_t)(pz.dx >> 4);
+
+	/* colours in 32 bits from the bounding box's left edge when every
+	 * value in the box fits (the same integers as the 64 bit planes) */
+	bx0 = tga_ifloor(MIN3(x[0], x[1], x[2]));
+	bw = tga_iceil(MAX3(x[0], x[1], x[2])) - bx0 + 1;
+	c32 = smooth && tga_plane_fits(&pr, bx0, iy0, bw, iy1 - iy0 + 1) &&
+	      tga_plane_fits(&pg, bx0, iy0, bw, iy1 - iy0 + 1) &&
+	      tga_plane_fits(&pb, bx0, iy0, bw, iy1 - iy0 + 1);
+	if (c32) {
+		r32 = (int32_t)(rrow + pr.dx * bx0);
+		g32 = (int32_t)(grow + pg.dx * bx0);
+		b32 = (int32_t)(brow + pb.dx * bx0);
+	}
 
 	for (iy = iy0; iy < iy1; iy++, xl_f += dl_f, xs_f += ds_f,
-	     zrow += pz.dy, rrow += pr.dy, grow += pg.dy, brow += pb.dy) {
+	     zrow += pz.dy, r32 += (int32_t)pr.dy, g32 += (int32_t)pg.dy,
+	     b32 += (int32_t)pb.dy) {
 		int ix0, ix1;
 		unsigned n, ndw;
 		uint32_t *w;
@@ -391,15 +443,26 @@ static void tga_draw_triangle(tgaContextPtr tmesa, tgaVertex *v0,
 			continue;
 		n = ix1 - ix0;
 
+		full = GL_FALSE;
 		if (cpu_z) {
-			n = tga_cpu_z(tmesa, &ix0, iy, n, zrow + pz.dx * ix0,
-				      pz.dx, bits, &first);
+			const unsigned n_in = n;
+
+			n = tga_cpu_z(tmesa, &ix0, iy, n,
+				      (uint32_t)((zrow + pz.dx * ix0) >> 4), dz8,
+				      NULL, bits, &first, &npass);
+			if (tmesa->stats) {
+				tmesa->stat_pix_in += n_in;
+				tmesa->stat_pix_pass += n ? npass : 0;
+				tmesa->stat_full += n && npass == n_in;
+			}
 			if (!n)
 				continue;
+			/* every pixel between the first and last passing one */
+			full = npass == n && tmesa->screen->full_spans;
 		}
 
 		ndw = 2 + (smooth ? 3 : 0) + (sp.hdr.flags & TGA_SPANS_Z ? 1 : 0) +
-		      (cpu_z ? (DIV_ROUND_UP(n, 16) + 1) / 2 : 0);
+		      (cpu_z && !full ? (DIV_ROUND_UP(n, 16) + 1) / 2 : 0);
 		if (!tga_spans_room(&sp, ndw, (iy1 - iy) * ndw))
 			return;
 		w = sp.p;
@@ -411,21 +474,36 @@ static void tga_draw_triangle(tgaContextPtr tmesa, tgaVertex *v0,
 			*w++ = n | (uint32_t)((z >> 32) & 0xf) << 16;
 			*w++ = (uint32_t)z;
 		} else {
-			*w++ = n;
+			*w++ = n | (full ? TGA_SPAN_FULL : 0);
 		}
-		if (smooth) {
-			*w++ = tga_span_start(rrow + pr.dx * ix0, pr.dx, n,
+		if (c32) {
+			const int32_t o = ix0 - bx0;
+
+			*w++ = tga_span_start32(r32 + (int32_t)pr.dx * o,
+						(int32_t)pr.dx, n, TGA_COLOR_MAX);
+			*w++ = tga_span_start32(g32 + (int32_t)pg.dx * o,
+						(int32_t)pg.dx, n, TGA_COLOR_MAX);
+			*w++ = tga_span_start32(b32 + (int32_t)pb.dx * o,
+						(int32_t)pb.dx, n, TGA_COLOR_MAX);
+		} else if (smooth) {
+			const int64_t ry = rrow + pr.dy * (iy - iy0);
+			const int64_t gy = grow + pg.dy * (iy - iy0);
+			const int64_t by = brow + pb.dy * (iy - iy0);
+
+			*w++ = tga_span_start(ry + pr.dx * ix0, pr.dx, n,
 					      TGA_COLOR_MAX);
-			*w++ = tga_span_start(grow + pg.dx * ix0, pg.dx, n,
+			*w++ = tga_span_start(gy + pg.dx * ix0, pg.dx, n,
 					      TGA_COLOR_MAX);
-			*w++ = tga_span_start(brow + pb.dx * ix0, pb.dx, n,
+			*w++ = tga_span_start(by + pb.dx * ix0, pb.dx, n,
 					      TGA_COLOR_MAX);
 		}
-		if (cpu_z)
+		if (cpu_z && !full)
 			w += tga_pack_masks(w, bits, first, n);
 		sp.p = w;
 		sp.count++;
+		tmesa->stat_spans++;
 	}
+	tmesa->stat_tris++;
 	tga_spans_finish(&sp);
 }
 
@@ -544,7 +622,7 @@ static void tga_draw_point(tgaContextPtr tmesa, tgaVertexPtr v0)
 	const int64_t z = tga_clamp64(llrint(v0->v.z * TGA_Z_ONE), 0, TGA_Z_MAX);
 	struct tga_spans sp;
 	uint32_t bits[TGA_PASS_WORDS];
-	unsigned first = 0;
+	unsigned first = 0, npass;
 	int iy;
 
 	if (size > TGA_MAX_COORD) {
@@ -567,7 +645,8 @@ static void tga_draw_point(tgaContextPtr tmesa, tgaVertexPtr v0)
 		uint32_t *w;
 
 		if (cpu_z) {
-			n = tga_cpu_z(tmesa, &x, iy, n, z, 0, bits, &first);
+			n = tga_cpu_z(tmesa, &x, iy, n, (uint32_t)(z >> 4), 0, NULL,
+				      bits, &first, &npass);
 			if (!n)
 				continue;
 		}
@@ -585,6 +664,113 @@ static void tga_draw_point(tgaContextPtr tmesa, tgaVertexPtr v0)
 		}
 		if (cpu_z)
 			w += tga_pack_masks(w, bits, first, n);
+		sp.p = w;
+		sp.count++;
+	}
+	tga_spans_finish(&sp);
+}
+
+/*
+ * glBitmap as masked flat spans (the vendor draws bitmaps with stipple
+ * row masks): one span per row from its first to its last set pixel, the
+ * CPU Z test at the raster position depth limited to the set pixels
+ */
+void tgaBitmap(struct gl_context *ctx, GLint px, GLint py, GLsizei width,
+	       GLsizei height, const struct gl_pixelstore_attrib *unpack,
+	       const GLubyte *bitmap)
+{
+	tgaContextPtr tmesa = TGA_CONTEXT(ctx);
+	const struct gl_framebuffer *fb = ctx->DrawBuffer;
+	uint32_t in[TGA_PASS_WORDS], bits[TGA_PASS_WORDS];
+	struct tga_spans sp;
+	GLboolean cpu_z;
+	int64_t z;
+	GLubyte c[4];
+	int row;
+
+	tgaPrepareRender(tmesa);
+	if (tmesa->NewGLState)
+		tgaDDValidateState(ctx);
+	if (tmesa->Fallback || ctx->RenderMode != GL_RENDER ||
+	    unpack->BufferObj || !_mesa_is_winsys_fbo(fb) ||
+	    (tmesa->depth_test && tmesa->hw_z) ||
+	    !_mesa_check_conditional_render(ctx)) {
+		_swrast_Bitmap(ctx, px, py, width, height, unpack, bitmap);
+		return;
+	}
+
+	cpu_z = tmesa->depth_test && tmesa->depth_rb && tmesa->depth_rb->bo;
+	if (cpu_z) {
+		tmesa->zmap = tga_bo_map(tmesa->depth_rb->bo);
+		tmesa->zpitch = tmesa->depth_rb->pitch / 4;
+		if (!tmesa->zmap)
+			cpu_z = GL_FALSE;
+	}
+	z = tga_clamp64(llrint(ctx->Current.RasterPos[2] * TGA_Z_ONE), 0,
+			TGA_Z_MAX);
+	UNCLAMPED_FLOAT_TO_UBYTE(c[0], ctx->Current.RasterColor[0]);
+	UNCLAMPED_FLOAT_TO_UBYTE(c[1], ctx->Current.RasterColor[1]);
+	UNCLAMPED_FLOAT_TO_UBYTE(c[2], ctx->Current.RasterColor[2]);
+	UNCLAMPED_FLOAT_TO_UBYTE(c[3], ctx->Current.RasterColor[3]);
+
+	memset(&sp, 0, sizeof(sp));
+	sp.tmesa = tmesa;
+	sp.hdr.flags = TGA_SPANS_FG | TGA_SPANS_MASK;
+	sp.hdr.fg = tga_fg(tmesa, (GLuint)c[3] << 24 | c[0] << 16 | c[1] << 8 |
+			   c[2]);
+
+	for (row = 0; row < height; row++) {
+		/* window rows are stored top to bottom */
+		const int iy = (int)fb->Height - 1 - (py + row);
+		const int x0 = MAX2(px, tmesa->clip_x0);
+		const int x1 = MIN2(px + width, tmesa->clip_x1);
+		const GLubyte *src;
+		unsigned n, first = 0, ndw, k, lo, hi, words, npass;
+		int x = x0, col;
+		uint32_t *w;
+
+		if (iy < tmesa->clip_y0 || iy >= tmesa->clip_y1 || x0 >= x1)
+			continue;
+		src = _mesa_image_address2d(unpack, bitmap, width, height,
+					    GL_COLOR_INDEX, GL_BITMAP, row, 0);
+		n = x1 - x0;
+		words = n / 32 + 1;
+		memset(in, 0, (words + 1) * 4);
+		for (k = 0, col = x0 - px; k < n; k++, col++) {
+			const unsigned b = (unpack->SkipPixels & 7) + col;
+			const GLubyte m = unpack->LsbFirst ? 1u << (b & 7) :
+							     128u >> (b & 7);
+
+			if (src[b >> 3] & m)
+				in[k >> 5] |= 1u << (k & 31);
+		}
+
+		if (cpu_z) {
+			n = tga_cpu_z(tmesa, &x, iy, n, (uint32_t)(z >> 4), 0, in,
+				      bits, &first, &npass);
+			if (!n)
+				continue;
+		} else {
+			for (lo = 0; lo < words && !in[lo]; lo++)
+				;
+			if (lo == words)
+				continue;
+			for (hi = words - 1; !in[hi]; hi--)
+				;
+			lo = lo * 32 + __builtin_ctz(in[lo]);
+			hi = hi * 32 + 31 - __builtin_clz(in[hi]);
+			memcpy(bits, in, (words + 1) * 4);
+			first = lo;
+			x += lo;
+			n = hi - lo + 1;
+		}
+		ndw = 2 + (DIV_ROUND_UP(n, 16) + 1) / 2;
+		if (!tga_spans_room(&sp, ndw, (height - row) * ndw))
+			break;
+		w = sp.p;
+		*w++ = TGA_XY(x, iy);
+		*w++ = n;
+		w += tga_pack_masks(w, bits, first, n);
 		sp.p = w;
 		sp.count++;
 	}

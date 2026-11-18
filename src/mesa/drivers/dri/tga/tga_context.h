@@ -136,6 +136,12 @@ struct tga_context {
 	struct tga_renderbuffer *draw_rb;
 	struct tga_renderbuffer *depth_rb;
 	GLboolean front_buffer_dirty;
+	GLboolean swrast_rendering;	/* maps for swrast span rendering */
+
+	/* TGA_DEBUG_STATS: per frame triangle and span load */
+	GLboolean stats;
+	unsigned stat_frames, stat_tris, stat_spans, stat_full, stat_states;
+	uint64_t stat_pix_in, stat_pix_pass;
 
 	uint32_t *zmap;			/* CPU mapping of a system memory depth buffer */
 	GLuint zpitch;			/* words */
@@ -184,5 +190,9 @@ struct tga_renderbuffer *tga_create_renderbuffer(mesa_format format,
 
 #define FALLBACK(tmesa, bit, mode) tgaFallback(tmesa, bit, mode)
 void tgaFallback(tgaContextPtr tmesa, GLuint bit, GLboolean mode);
+void tgaDDValidateState(struct gl_context *ctx);
+void tgaBitmap(struct gl_context *ctx, GLint px, GLint py, GLsizei width,
+	       GLsizei height, const struct gl_pixelstore_attrib *unpack,
+	       const GLubyte *bitmap);
 
 #endif
