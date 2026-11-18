@@ -924,11 +924,30 @@ fasttex_row(const struct fasttex_level *l, GLint j)
 }
 
 /*
- * The texel at (s, t) of level lv as two 16-bit lane words, c0 | c2 << 16
- * and c1 | c3 << 16: bilinear weights of 8 bits summing to 256 keep every
- * lane below 65536, so one multiply weights two channels (integer
- * multiplies do not pipeline on many of the CPUs swrast serves, e.g. the
- * R10000)
+ * Lane words of a texel: two channels in the 16-bit halves, so one multiply
+ * weights two channels.  The order follows a 4-byte texel loaded as one
+ * word (R, G, B, A in memory): word & 0x00ff00ff and (word >> 8) & 0x00ff00ff
+ */
+#if UTIL_ARCH_LITTLE_ENDIAN
+#define FT_P0(c0, c2)	((c0) | (c2) << 16)
+#define FT_P1(c1, c3)	((c1) | (c3) << 16)
+#define FT_W0(w)	((w) & 0x00ff00ff)
+#define FT_W1(w)	(((w) >> 8) & 0x00ff00ff)
+#define FT_LO(p)	((p) & 0xff)		/* c0 of P0, c1 of P1 */
+#define FT_HI(p)	((p) >> 16)		/* c2, c3 */
+#else
+#define FT_P0(c0, c2)	((c2) | (c0) << 16)
+#define FT_P1(c1, c3)	((c3) | (c1) << 16)
+#define FT_W0(w)	(((w) >> 8) & 0x00ff00ff)
+#define FT_W1(w)	((w) & 0x00ff00ff)
+#define FT_LO(p)	((p) >> 16)
+#define FT_HI(p)	((p) & 0xff)
+#endif
+
+/*
+ * The texel at (s, t) of level lv as its two lane words: bilinear weights of
+ * 8 bits summing to 256 keep every lane below 65536 (integer multiplies do
+ * not pipeline on many of the CPUs swrast serves, e.g. the R10000)
  */
 static inline __attribute__((always_inline)) void
 fasttex_sample2(const struct fasttex_info *info, const GLuint comps, GLuint lv,
@@ -943,8 +962,15 @@ fasttex_sample2(const struct fasttex_info *info, const GLuint comps, GLuint lv,
       const GLint j = fasttex_wrap(t >> 16, l->hmask, info->repeat_t);
       const GLubyte *p = fasttex_row(l, j) + i * comps;
 
-      out[0] = p[0] | p[2] << 16;
-      out[1] = p[1] | (comps == 4 ? p[3] : 255) << 16;
+      if (comps == 4) {
+         const GLuint w = *(const GLuint *) p;
+
+         out[0] = FT_W0(w);
+         out[1] = FT_W1(w);
+      } else {
+         out[0] = FT_P0(p[0], p[2]);
+         out[1] = FT_P1(p[1], 255);
+      }
    } else {
       const GLint sf = s - 0x8000, tf = t - 0x8000;
       const GLint i0 = fasttex_wrap(sf >> 16, l->wmask, info->repeat_s);
@@ -956,17 +982,26 @@ fasttex_sample2(const struct fasttex_info *info, const GLuint comps, GLuint lv,
       const GLuint w00 = 256 - ws - wt + w11;
       const GLubyte *r0 = fasttex_row(l, j0);
       const GLubyte *r1 = fasttex_row(l, j1);
-      const GLubyte *p00 = r0 + i0 * comps, *p01 = r0 + i1 * comps;
-      const GLubyte *p10 = r1 + i0 * comps, *p11 = r1 + i1 * comps;
-      const GLuint a00 = comps == 4 ? p00[3] : 255, a01 = comps == 4 ? p01[3] : 255;
-      const GLuint a10 = comps == 4 ? p10[3] : 255, a11 = comps == 4 ? p11[3] : 255;
 
-      out[0] = (((p00[0] | p00[2] << 16) * w00 + (p01[0] | p01[2] << 16) * w01 +
-                 (p10[0] | p10[2] << 16) * w10 + (p11[0] | p11[2] << 16) * w11 +
-                 0x00800080) >> 8) & 0x00ff00ff;
-      out[1] = (((p00[1] | a00 << 16) * w00 + (p01[1] | a01 << 16) * w01 +
-                 (p10[1] | a10 << 16) * w10 + (p11[1] | a11 << 16) * w11 +
-                 0x00800080) >> 8) & 0x00ff00ff;
+      if (comps == 4) {
+         const GLuint t00 = ((const GLuint *) r0)[i0], t01 = ((const GLuint *) r0)[i1];
+         const GLuint t10 = ((const GLuint *) r1)[i0], t11 = ((const GLuint *) r1)[i1];
+
+         out[0] = ((FT_W0(t00) * w00 + FT_W0(t01) * w01 + FT_W0(t10) * w10 +
+                    FT_W0(t11) * w11 + 0x00800080) >> 8) & 0x00ff00ff;
+         out[1] = ((FT_W1(t00) * w00 + FT_W1(t01) * w01 + FT_W1(t10) * w10 +
+                    FT_W1(t11) * w11 + 0x00800080) >> 8) & 0x00ff00ff;
+      } else {
+         const GLubyte *p00 = r0 + i0 * 3, *p01 = r0 + i1 * 3;
+         const GLubyte *p10 = r1 + i0 * 3, *p11 = r1 + i1 * 3;
+
+         out[0] = ((FT_P0(p00[0], p00[2]) * w00 + FT_P0(p01[0], p01[2]) * w01 +
+                    FT_P0(p10[0], p10[2]) * w10 + FT_P0(p11[0], p11[2]) * w11 +
+                    0x00800080) >> 8) & 0x00ff00ff;
+         out[1] = ((FT_P1(p00[1], 255) * w00 + FT_P1(p01[1], 255) * w01 +
+                    FT_P1(p10[1], 255) * w10 + FT_P1(p11[1], 255) * w11 +
+                    0x00800080) >> 8) & 0x00ff00ff;
+      }
    }
 }
 
@@ -1319,10 +1354,10 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
                p[0] = fasttex_lerp2(p[0], q[0], f);
                p[1] = fasttex_lerp2(p[1], q[1], f);
             }
-            tex[0] = p[0] & 0xff;
-            tex[2] = p[0] >> 16;
-            tex[1] = p[1] & 0xff;
-            tex[3] = p[1] >> 16;
+            tex[0] = FT_LO(p[0]);
+            tex[2] = FT_HI(p[0]);
+            tex[1] = FT_LO(p[1]);
+            tex[3] = FT_HI(p[1]);
          }
          {
             GLuint o[4];
