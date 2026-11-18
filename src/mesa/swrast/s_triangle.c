@@ -1017,48 +1017,58 @@ fasttex_lambda(const SWspan *span, const struct fasttex_info *info,
 /* x * y / 255 approximated as (x * y + 255) >> 8, off by at most 1 */
 #define FASTTEX_MUL(x, y)	(((x) * (y) + 255) >> 8)
 
+/* fasttex_env on values: fragment colour r, g, b, a, texel t, result o */
 static inline __attribute__((always_inline)) void
-fasttex_env(const struct fasttex_info *info, const SWspan *span,
-            const GLuint t[4], GLchan *dest)
+fasttex_env4(const struct fasttex_info *info, GLuint r, GLuint g, GLuint b, GLuint a,
+             const GLuint t[4], GLuint o[4])
 {
-   const GLuint r = FixedToChan(span->red), g = FixedToChan(span->green);
-   const GLuint b = FixedToChan(span->blue), a = FixedToChan(span->alpha);
    const GLboolean rgba = info->has_alpha;
 
    switch (info->envmode) {
    case GL_REPLACE:
-      dest[0] = t[0]; dest[1] = t[1]; dest[2] = t[2];
-      dest[3] = rgba ? t[3] : a;
+      o[0] = t[0]; o[1] = t[1]; o[2] = t[2];
+      o[3] = rgba ? t[3] : a;
       break;
    case GL_MODULATE:
-      dest[0] = FASTTEX_MUL(r, t[0]);
-      dest[1] = FASTTEX_MUL(g, t[1]);
-      dest[2] = FASTTEX_MUL(b, t[2]);
-      dest[3] = rgba ? FASTTEX_MUL(a, t[3]) : a;
+      o[0] = FASTTEX_MUL(r, t[0]);
+      o[1] = FASTTEX_MUL(g, t[1]);
+      o[2] = FASTTEX_MUL(b, t[2]);
+      o[3] = rgba ? FASTTEX_MUL(a, t[3]) : a;
       break;
    case GL_DECAL:
       if (rgba) {
-         dest[0] = FASTTEX_MUL(r, 255 - t[3]) + FASTTEX_MUL(t[0], t[3]);
-         dest[1] = FASTTEX_MUL(g, 255 - t[3]) + FASTTEX_MUL(t[1], t[3]);
-         dest[2] = FASTTEX_MUL(b, 255 - t[3]) + FASTTEX_MUL(t[2], t[3]);
+         o[0] = FASTTEX_MUL(r, 255 - t[3]) + FASTTEX_MUL(t[0], t[3]);
+         o[1] = FASTTEX_MUL(g, 255 - t[3]) + FASTTEX_MUL(t[1], t[3]);
+         o[2] = FASTTEX_MUL(b, 255 - t[3]) + FASTTEX_MUL(t[2], t[3]);
       } else {
-         dest[0] = t[0]; dest[1] = t[1]; dest[2] = t[2];
+         o[0] = t[0]; o[1] = t[1]; o[2] = t[2];
       }
-      dest[3] = a;
+      o[3] = a;
       break;
    case GL_ADD:
-      dest[0] = MIN2(r + t[0], 255);
-      dest[1] = MIN2(g + t[1], 255);
-      dest[2] = MIN2(b + t[2], 255);
-      dest[3] = rgba ? FASTTEX_MUL(a, t[3]) : a;
+      o[0] = MIN2(r + t[0], 255);
+      o[1] = MIN2(g + t[1], 255);
+      o[2] = MIN2(b + t[2], 255);
+      o[3] = rgba ? FASTTEX_MUL(a, t[3]) : a;
       break;
    default: /* GL_BLEND */
-      dest[0] = MIN2(FASTTEX_MUL(r, 255 - t[0]) + FASTTEX_MUL(info->env[0], t[0]), 255);
-      dest[1] = MIN2(FASTTEX_MUL(g, 255 - t[1]) + FASTTEX_MUL(info->env[1], t[1]), 255);
-      dest[2] = MIN2(FASTTEX_MUL(b, 255 - t[2]) + FASTTEX_MUL(info->env[2], t[2]), 255);
-      dest[3] = rgba ? FASTTEX_MUL(a, t[3]) : a;
+      o[0] = MIN2(FASTTEX_MUL(r, 255 - t[0]) + FASTTEX_MUL(info->env[0], t[0]), 255);
+      o[1] = MIN2(FASTTEX_MUL(g, 255 - t[1]) + FASTTEX_MUL(info->env[1], t[1]), 255);
+      o[2] = MIN2(FASTTEX_MUL(b, 255 - t[2]) + FASTTEX_MUL(info->env[2], t[2]), 255);
+      o[3] = rgba ? FASTTEX_MUL(a, t[3]) : a;
       break;
    }
+}
+
+/* R, G, B, A bytes in memory order as one word */
+static inline GLuint
+fasttex_pack(GLuint r, GLuint g, GLuint b, GLuint a)
+{
+#if UTIL_ARCH_LITTLE_ENDIAN
+   return r | g << 8 | b << 16 | a << 24;
+#else
+   return r << 24 | g << 16 | b << 8 | a;
+#endif
 }
 
 #if defined(__sparc__) && defined(__VIS__)
@@ -1209,7 +1219,11 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
    const GLfloat dw = span->attrStepX[VARYING_SLOT_POS][3];
    const GLfloat tw = info->level[0].width, th = info->level[0].height;
    const GLboolean need_lambda = info->mipmap || info->mag_linear != info->min_linear;
-   GLchan *dest = span->array->rgba[0];
+   GLuint *restrict dest = (GLuint *) span->array->rgba[0];
+   GLfixed red = span->red, green = span->green, blue = span->blue, alpha = span->alpha;
+   const GLfixed dred = span->redStep, dgreen = span->greenStep;
+   const GLfixed dblue = span->blueStep, dalpha = span->alphaStep;
+   const GLuint fogrb = fogc[0] | fogc[2] << 16;
    GLuint i = 0;
 
    /* run ends: the start of a run is the end of the one before */
@@ -1277,8 +1291,8 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
             if (l1 >= 0 && f)
                tv = fasttex_vis_lerp(tv, fasttex_vis_sample(info, l1, linear, s, t), f);
             if (info->envmode == GL_MODULATE) {
-               c.u = FixedToChan(span->red) << 24 | FixedToChan(span->green) << 16 |
-                     FixedToChan(span->blue) << 8 | FixedToChan(span->alpha);
+               c.u = FixedToChan(red) << 24 | FixedToChan(green) << 16 |
+                     FixedToChan(blue) << 8 | FixedToChan(alpha);
                tv = __builtin_vis_fpack16(__builtin_vis_fmul8x16(tv,
                                           __builtin_vis_fexpand(c.v)));
             }
@@ -1290,7 +1304,7 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
             *(fasttex_v4qi *) dest = tv;
             /* RGB textures: the fragment alpha */
             if (!info->has_alpha)
-               dest[3] = FixedToChan(span->alpha);
+               ((GLubyte *) dest)[3] = FixedToChan(alpha);
             goto next;
          }
 #endif
@@ -1310,28 +1324,40 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
             tex[1] = p[1] & 0xff;
             tex[3] = p[1] >> 16;
          }
-         fasttex_env(info, span, tex, dest);
-         if (fog) {
-            const GLuint ff = CLAMP(fogf, 0, 256);
+         {
+            GLuint o[4];
 
-            dest[0] = (dest[0] * ff + fogc[0] * (256 - ff)) >> 8;
-            dest[1] = (dest[1] * ff + fogc[1] * (256 - ff)) >> 8;
-            dest[2] = (dest[2] * ff + fogc[2] * (256 - ff)) >> 8;
-            fogf += dfog;
+            fasttex_env4(info, FixedToChan(red), FixedToChan(green), FixedToChan(blue),
+                         FixedToChan(alpha), tex, o);
+            if (fog) {
+               /* R | B in one lane word, G alone */
+               const GLuint ff = CLAMP(fogf, 0, 256);
+               const GLuint rb = ((o[0] | o[2] << 16) * ff + fogrb * (256 - ff)) >> 8;
+
+               o[1] = (o[1] * ff + fogc[1] * (256 - ff)) >> 8;
+               o[0] = rb & 0xff;
+               o[2] = (rb >> 16) & 0xff;
+               fogf += dfog;
+            }
+            *dest = fasttex_pack(o[0], o[1], o[2], o[3]);
          }
 #ifdef FASTTEX_VIS
       next:
 #endif
-         span->red += span->redStep;
-         span->green += span->greenStep;
-         span->blue += span->blueStep;
-         span->alpha += span->alphaStep;
+         red += dred;
+         green += dgreen;
+         blue += dblue;
+         alpha += dalpha;
          s += ds;
          t += dt;
          lambda += dlambda;
-         dest += 4;
+         dest++;
       }
    }
+   span->red = red;
+   span->green = green;
+   span->blue = blue;
+   span->alpha = alpha;
 }
 
 /*
