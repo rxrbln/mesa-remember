@@ -910,6 +910,7 @@ struct fasttex_info
    GLint nlevels;
    GLubyte env[4];
    GLboolean store;		/* the spans are stored here, not by swrast */
+   GLuint blend;		/* FASTTEX_BLEND_* of the direct store */
    struct fasttex_level level[MAX_TEXTURE_LEVELS];
 };
 
@@ -1079,18 +1080,18 @@ fasttex_lambda(const SWspan *span, const struct fasttex_info *info,
 
 /* fasttex_env on values: fragment colour r, g, b, a, texel t, result o */
 static inline __attribute__((always_inline)) void
-fasttex_env4(const struct fasttex_info *info, GLuint r, GLuint g, GLuint b, GLuint a,
-             const GLuint t[4], GLuint o[4])
+fasttex_env4(const struct fasttex_info *info, GLenum envmode, GLuint r, GLuint g, GLuint b,
+             GLuint a, const GLuint t[4], GLuint o[4])
 {
    const GLboolean rgba = info->has_alpha;
 
    /* GL 1.2 table 3.18: alpha textures keep the fragment colour */
    if (info->base == GL_ALPHA) {
       o[0] = r; o[1] = g; o[2] = b;
-      o[3] = info->envmode == GL_REPLACE ? t[3] : FASTTEX_MUL(a, t[3]);
+      o[3] = envmode == GL_REPLACE ? t[3] : FASTTEX_MUL(a, t[3]);
       return;
    }
-   switch (info->envmode) {
+   switch (envmode) {
    case GL_REPLACE:
       o[0] = t[0]; o[1] = t[1]; o[2] = t[2];
       o[3] = rgba ? t[3] : a;
@@ -1271,6 +1272,96 @@ fasttex_lambda_fix(GLfloat lambda)
    return (GLint) (CLAMP(lambda, -64.0f, 64.0f) * 256.0f);
 }
 
+/* blend factor pairs (add equation, the same for colour and alpha) the direct store does */
+enum {
+   FASTTEX_BLEND_NONE,
+   FASTTEX_BLEND_MOD,		/* ZERO, SRC_COLOR or DST_COLOR, ZERO: s * d */
+   FASTTEX_BLEND_MOD2X,		/* DST_COLOR, SRC_COLOR: 2 s d (Quake's overbright lightmaps) */
+   FASTTEX_BLEND_ALPHA,		/* SRC_ALPHA, ONE_MINUS_SRC_ALPHA */
+   FASTTEX_BLEND_ADD,		/* ONE, ONE */
+   FASTTEX_BLEND_OTHER
+};
+
+static GLuint
+fasttex_blend_mode(const struct gl_context *ctx)
+{
+   const __typeof__(ctx->Color.Blend[0]) *b = &ctx->Color.Blend[0];
+
+   if (!ctx->Color.BlendEnabled)
+      return FASTTEX_BLEND_NONE;
+   if (b->EquationRGB != GL_FUNC_ADD || b->EquationA != GL_FUNC_ADD ||
+       b->SrcRGB != b->SrcA || b->DstRGB != b->DstA)
+      return FASTTEX_BLEND_OTHER;
+   if ((b->SrcRGB == GL_ZERO && b->DstRGB == GL_SRC_COLOR) ||
+       (b->SrcRGB == GL_DST_COLOR && b->DstRGB == GL_ZERO))
+      return FASTTEX_BLEND_MOD;
+   if (b->SrcRGB == GL_DST_COLOR && b->DstRGB == GL_SRC_COLOR)
+      return FASTTEX_BLEND_MOD2X;
+   if (b->SrcRGB == GL_SRC_ALPHA && b->DstRGB == GL_ONE_MINUS_SRC_ALPHA)
+      return FASTTEX_BLEND_ALPHA;
+   if (b->SrcRGB == GL_ONE && b->DstRGB == GL_ONE)
+      return FASTTEX_BLEND_ADD;
+   return FASTTEX_BLEND_OTHER;
+}
+
+/* x * y / 255 rounded, x, y 0..255 */
+static inline GLuint
+fasttex_mul255(GLuint x, GLuint y)
+{
+   const GLuint v = x * y + 128;
+
+   return (v + (v >> 8)) >> 8;
+}
+
+/* destination word in R, G, B, A (or X, B, G, R) memory order to channels */
+static inline void
+fasttex_unpack(GLuint w, GLboolean xbgr, GLuint c[4])
+{
+#if UTIL_ARCH_LITTLE_ENDIAN
+   if (xbgr) {
+      c[0] = w >> 24; c[1] = (w >> 16) & 0xff; c[2] = (w >> 8) & 0xff; c[3] = w & 0xff;
+   } else {
+      c[0] = w & 0xff; c[1] = (w >> 8) & 0xff; c[2] = (w >> 16) & 0xff; c[3] = w >> 24;
+   }
+#else
+   if (xbgr) {
+      c[0] = w & 0xff; c[1] = (w >> 8) & 0xff; c[2] = (w >> 16) & 0xff; c[3] = w >> 24;
+   } else {
+      c[0] = w >> 24; c[1] = (w >> 16) & 0xff; c[2] = (w >> 8) & 0xff; c[3] = w & 0xff;
+   }
+#endif
+}
+
+/* the fragment o blended with the destination word */
+static inline void
+fasttex_blend(GLuint mode, GLuint dw, GLboolean xbgr, GLuint o[4])
+{
+   GLuint d[4], k;
+
+   fasttex_unpack(dw, xbgr, d);
+   switch (mode) {
+   case FASTTEX_BLEND_MOD:
+      for (k = 0; k < 4; k++)
+         o[k] = fasttex_mul255(o[k], d[k]);
+      break;
+   case FASTTEX_BLEND_MOD2X:
+      for (k = 0; k < 4; k++)
+         o[k] = MIN2(2 * fasttex_mul255(o[k], d[k]), 255);
+      break;
+   case FASTTEX_BLEND_ALPHA: {
+      const GLuint a = o[3];
+
+      for (k = 0; k < 4; k++)
+         o[k] = fasttex_mul255(o[k], a) + fasttex_mul255(d[k], 255 - a);
+      break;
+   }
+   default: /* FASTTEX_BLEND_ADD */
+      for (k = 0; k < 4; k++)
+         o[k] = MIN2(o[k] + d[k], 255);
+      break;
+   }
+}
+
 /*
  * Texture coordinates exact at the ends of runs of FASTTEX_LOD_RUN pixels
  * and linear in between (subdivided perspective correction), likewise the
@@ -1297,6 +1388,11 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
    const GLfixed dred = span->redStep, dgreen = span->greenStep;
    const GLfixed dblue = span->blueStep, dalpha = span->alphaStep;
    const GLuint fogrb = fogc[0] | fogc[2] << 16;
+   /* a constant white fragment: modulate equals replace exactly ((255 t + 255) >> 8 = t) */
+   const GLenum envmode = info->envmode == GL_MODULATE && !dred && !dgreen && !dblue && !dalpha &&
+                          FixedToChan(red) == 255 && FixedToChan(green) == 255 &&
+                          FixedToChan(blue) == 255 && FixedToChan(alpha) == 255 ?
+                          GL_REPLACE : info->envmode;
    GLuint i = 0;
 
    /* run ends: the start of a run is the end of the one before */
@@ -1359,6 +1455,17 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
          dfr_g = -(GLint) fogc[1] * dfog;
       }
 
+      /* nearest-level sampling: the level and filter of the whole run when both ends agree */
+      GLuint rl0 = 0, rf = 0, el0 = 0, ef = 0;
+      GLint rl1 = -1, el1 = -1;
+      GLboolean rlin = GL_FALSE, elin = GL_FALSE, run_sel = GL_FALSE;
+
+      if (!info->mip_linear) {
+         fasttex_select(info, lambda, &rl0, &rl1, &rf, &rlin);
+         fasttex_select(info, lambda + (GLint) (n - 1) * dlambda, &el0, &el1, &ef, &elin);
+         run_sel = rl0 == el0 && rlin == elin;
+      }
+
       for (k = 0; k < n; k++, i++) {
          GLuint tex[4], l0, f = 0;
          GLint l1;
@@ -1366,13 +1473,20 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
 
          /* failed the early depth test: no texel work */
          if (mask && !mask[i]) {
-            if (fog)
+            if (fog) {
                fogf += dfog;
                fr_rb += dfr_rb;
                fr_g += dfr_g;
+            }
             goto next;
          }
-         fasttex_select(info, lambda, &l0, &l1, &f, &linear);
+         if (run_sel) {
+            l0 = rl0;
+            l1 = -1;
+            linear = rlin;
+         } else {
+            fasttex_select(info, lambda, &l0, &l1, &f, &linear);
+         }
 #ifdef FASTTEX_VIS
          if (vis) {
             union { GLuint u; fasttex_v4qi v; } c;
@@ -1420,7 +1534,7 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
          {
             GLuint o[4];
 
-            fasttex_env4(info, FixedToChan(red), FixedToChan(green), FixedToChan(blue),
+            fasttex_env4(info, envmode, FixedToChan(red), FixedToChan(green), FixedToChan(blue),
                          FixedToChan(alpha), tex, o);
             if (fog) {
                /* R | B in one lane word, G alone */
@@ -1435,6 +1549,8 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
                fr_rb += dfr_rb;
                fr_g += dfr_g;
             }
+            if (info->blend && fbdst)
+               fasttex_blend(info->blend, *dest, xbgr, o);
             *dest = fasttex_pack(o[0], o[1], o[2], o[3], xbgr) & keep;
          }
       next:
@@ -1522,11 +1638,11 @@ fasttex_store_usable(struct gl_context *ctx)
    struct gl_framebuffer *fb = ctx->DrawBuffer;
    struct gl_renderbuffer *crb;
 
-   if (swrast->_RasterMask & ~(DEPTH_BIT | FOG_BIT | CLIP_BIT | TEXTURE_BIT) ||
+   if (swrast->_RasterMask & ~(DEPTH_BIT | FOG_BIT | CLIP_BIT | TEXTURE_BIT | BLEND_BIT) ||
        ctx->Polygon.StippleFlag || ctx->Depth.BoundsTest || ctx->Query.CurrentOcclusionObject ||
        (ctx->Transform.DepthClampNear && ctx->Transform.DepthClampFar) ||
        _mesa_stencil_is_enabled(ctx) || ctx->Color.AlphaEnabled ||
-       ctx->Color.ColorLogicOpEnabled || ctx->Color.BlendEnabled ||
+       ctx->Color.ColorLogicOpEnabled || fasttex_blend_mode(ctx) == FASTTEX_BLEND_OTHER ||
        _mesa_is_multisample_enabled(ctx) || ctx->Polygon.SmoothFlag ||
        fb->_NumColorDrawBuffers != 1 || !(crb = fb->_ColorDrawBuffers[0]) ||
        GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf ||
@@ -1588,7 +1704,7 @@ fasttex_span(struct gl_context *ctx, SWspan *span, const struct fasttex_info *in
    }
 
 #ifdef FASTTEX_VIS
-   if (info->comps == 4 && info->base != GL_ALPHA && !xbgr &&
+   if (info->comps == 4 && info->base != GL_ALPHA && !xbgr && !info->blend &&
        (info->envmode == GL_MODULATE || info->envmode == GL_REPLACE)) {
       __builtin_vis_write_gsr(3 << 3);
       fasttex_span_comps(ctx, span, info, 4, GL_TRUE, fog, pixel_fog, fogc, mask, fbdst, keep, xbgr);
@@ -1781,7 +1897,8 @@ fasttex_usable(struct gl_context *ctx)
    }									\
    if (info.max_lod > (GLfloat) (info.nlevels - 1) && info.mipmap)	\
       info.max_lod = (GLfloat) (info.nlevels - 1);			\
-   info.store = fasttex_store_usable(ctx);
+   info.store = fasttex_store_usable(ctx);					\
+   info.blend = fasttex_blend_mode(ctx);
 
 #define RENDER_SPAN( span )			\
    span.interpMask &= ~SPAN_RGBA;		\
