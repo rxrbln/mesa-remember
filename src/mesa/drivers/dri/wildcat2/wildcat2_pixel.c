@@ -19,7 +19,9 @@
 #include "main/macros.h"
 #include "main/pbo.h"
 #include "main/state.h"
+#include "main/glformats.h"
 #include "swrast/swrast.h"
+#include "dri_imaging.h"
 
 #include "wildcat2_context.h"
 
@@ -170,6 +172,13 @@ static void wc2_image_packet(struct wc2_context *wctx, GLfloat x, GLfloat y, uns
 	wc2_out(wctx, (uint32_t)(lines - 1) << 16);
 }
 
+/* the imaging subset on the host (the board's convolution path: CONV-NOTES) */
+static bool wc2_imaging(struct gl_context *ctx, GLenum format)
+{
+	return wc2_context(ctx)->imaging && _mesa_is_color_format(format) &&
+	       format != GL_COLOR_INDEX && dri_imaging_active(ctx);
+}
+
 static void wc2_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei width,
 			    GLsizei height, GLenum format, GLenum type,
 			    const struct gl_pixelstore_attrib *unpack, const GLvoid *pixels)
@@ -186,6 +195,10 @@ static void wc2_draw_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei wi
 	GLsizei cx, cy;
 	const GLubyte *base;
 
+	if (wc2_imaging(ctx, format)) {
+		dri_imaging_draw_pixels(ctx, x, y, width, height, format, type, unpack, pixels);
+		return;
+	}
 	if (!wc2_image_format(ctx, format, type, &f) || unpack->SwapBytes ||
 	    (f.kind == GL_COLOR && ctx->_ImageTransferState) ||
 	    (f.kind == GL_DEPTH && !fb->Visual.depthBits) ||
@@ -396,6 +409,10 @@ static void wc2_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsi
 	GLubyte c[4];
 	int i;
 
+	if (colour && wc2_imaging(ctx, GL_RGBA)) {
+		dri_imaging_copy_pixels(ctx, srcx, srcy, w, h, dstx, dsty);
+		return;
+	}
 	wc2_validate(ctx);
 	if (wctx->fallback || wctx->target < 0 || wctx->hw.tex || ctx->Fog.Enabled ||
 	    ctx->RenderMode != GL_RENDER || ctx->ReadBuffer != fb || w <= 0 || h <= 0 ||
@@ -534,6 +551,10 @@ static void wc2_read_pixels(struct gl_context *ctx, GLint x, GLint y, GLsizei wi
 	GLubyte *tmp, *dst;
 	GLsizei j;
 
+	if (wc2_imaging(ctx, format)) {
+		dri_imaging_read_pixels(ctx, x, y, width, height, format, type, pack, pixels);
+		return;
+	}
 	wc2_validate(ctx);
 	/* swrast wrote what a fallback drew through the aperture: it reads it back too */
 	if (!op || wctx->fallback || wctx->target < 0 || fb != ctx->DrawBuffer || pack->SwapBytes ||

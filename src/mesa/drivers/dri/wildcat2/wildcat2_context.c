@@ -28,6 +28,8 @@
 #include "swrast/swrast.h"
 #include "swrast/s_renderbuffer.h"
 #include "swrast_setup/swrast_setup.h"
+#include "util/debug.h"
+#include "dri_imaging.h"
 #include "tnl/tnl.h"
 #include "tnl/t_context.h"
 #include "tnl/t_pipeline.h"
@@ -56,6 +58,8 @@ static const GLubyte *wc2_get_string(struct gl_context *ctx, GLenum name)
 		return (const GLubyte *)"René Rebe";
 	case GL_RENDERER:
 		return (const GLubyte *)"Mesa DRI 3Dlabs Wildcat II";
+	case GL_EXTENSIONS:
+		return wc2_context(ctx)->imaging ? (const GLubyte *)dri_imaging_extensions(ctx) : NULL;
 	default:
 		return NULL;
 	}
@@ -695,6 +699,9 @@ GLboolean wc2_create_context(gl_api api, const struct gl_config *visual, __DRIco
 	}
 	_mesa_initialize_dispatch_tables(ctx);
 	_mesa_initialize_vbo_vtxfmt(ctx);
+	/* the ICD's ARB_imaging (WILDCAT2_IMAGING=0: off) */
+	if (env_var_as_boolean("WILDCAT2_IMAGING", true))
+		wctx->imaging = dri_imaging_init(ctx);
 	*error = __DRI_CTX_ERROR_SUCCESS;
 	return GL_TRUE;
 }
@@ -718,6 +725,8 @@ void wc2_destroy_context(__DRIcontext *dri)
 	_tnl_DestroyContext(ctx);
 	_vbo_DestroyContext(ctx);
 	_swrast_DestroyContext(ctx);
+	if (wctx->imaging)
+		dri_imaging_destroy(ctx);
 	_mesa_free_context_data(ctx, true);
 	driDestroyOptionCache(&wctx->optionCache);
 	wc2_cmd_fini(wctx);

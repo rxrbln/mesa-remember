@@ -111,6 +111,7 @@ struct wc2_context {
 	int vtx_hdr;		/* index of the open vertex packet or -1 */
 	uint32_t vtx_word;	/* vertex packet header of the open primitive */
 	bool destroying;	/* in wc2_destroy_context */
+	bool imaging;		/* the imaging subset (dri_imaging) */
 	bool unfilled;		/* a polygon mode other than FILL */
 	uint32_t color;		/* last colour attribute in this primitive */
 	bool color_valid;
