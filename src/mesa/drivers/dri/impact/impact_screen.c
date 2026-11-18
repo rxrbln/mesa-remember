@@ -89,6 +89,7 @@ static const struct debug_control debug_control[] = {
    { "noimagingboard", IMPACT_DEBUG_NO_IMAGING_BOARD },
    { "noshrink", IMPACT_DEBUG_NO_SHRINK },
    { "swselect", IMPACT_DEBUG_SW_SELECT },
+   { "noswcopy", IMPACT_DEBUG_NO_SW_COPY },
    { NULL,   0 }
 };
 

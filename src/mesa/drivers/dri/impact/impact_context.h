@@ -341,6 +341,7 @@ extern int IMPACT_DEBUG;
 #define IMPACT_DEBUG_NO_LISTS	0x8000000
 /* no 4-bit storage of generic RGB/RGBA textures when texture memory is full */
 #define IMPACT_DEBUG_NO_SHRINK	0x20000000
+#define IMPACT_DEBUG_NO_SW_COPY	0x10000000	/* swrast maps read and write back per batch */
 #define IMPACT_DEBUG_SW_SELECT	0x40000000	/* Mesa's software selection, not the GE's */
 
 const __DRIextension **__driDriverGetExtensions_impact(void);

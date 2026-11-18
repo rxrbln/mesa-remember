@@ -1651,7 +1651,8 @@ impactMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
    if (!w || !h)
       return;
 
-   if ((irb->sh_valid || whole) && in_draw_fb(ctx, rb) && sh_alloc(imp, irb)) {
+   if ((irb->sh_valid || whole) && !(IMPACT_DEBUG & IMPACT_DEBUG_NO_SW_COPY) &&
+       in_draw_fb(ctx, rb) && sh_alloc(imp, irb)) {
       if (!irb->sh_valid) {
          if (!(whole && (mode & GL_MAP_INVALIDATE_RANGE_BIT))) {
             const bool q = imp->sw_quiet;
