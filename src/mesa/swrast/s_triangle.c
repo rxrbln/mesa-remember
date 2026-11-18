@@ -1389,6 +1389,12 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
    const GLfloat dw = span->attrStepX[VARYING_SLOT_POS][3];
    const GLfloat tw = info->level[0].width, th = info->level[0].height;
    const GLboolean need_lambda = info->mipmap || info->mag_linear != info->min_linear;
+   /*
+    * nearest-level sampling: one level of detail per span, at its middle
+    * (texture-less boards: speed over exact level transitions)
+    */
+   const GLboolean span_lod = need_lambda && !info->mip_linear;
+   GLint lambda_span = 0;
    /* fasttex_store_usable state: straight into the colour row */
    GLuint *restrict dest = fbdst ? fbdst : (GLuint *) span->array->rgba[0];
    GLfixed red = span->red, green = span->green, blue = span->blue, alpha = span->alpha;
@@ -1417,6 +1423,14 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
       GLint sb, tb;
       GLuint k;
 
+      if (span_lod && !have_e) {
+         const GLfloat m = 0.5f * (span->end - 1);
+         const GLfloat sqm = start[0] + m * step[0], tqm = start[1] + m * step[1];
+         const GLfloat qm = start[3] + m * step[3];
+
+         lambda_span = fasttex_lambda_fix(fasttex_lambda(span, info, sqm, tqm, qm,
+                                                         qm != 0.0f ? 1.0f / qm : 1.0f));
+      }
       if (!have_e) {
          const GLfloat sqa = start[0] + i * step[0], tqa = start[1] + i * step[1];
          const GLfloat qa = start[3] + i * step[3];
@@ -1424,7 +1438,7 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
 
          s_e = fasttex_fix(sqa * ia, tw);
          t_e = fasttex_fix(tqa * ia, th);
-         if (need_lambda)
+         if (need_lambda && !span_lod)
             lambda_e = fasttex_lambda_fix(fasttex_lambda(span, info, sqa, tqa, qa, ia));
          if (fog)
             fog_e = (GLint) (fasttex_fog(ctx, fabsf(fstart[0] + i * fstep[0]) /
@@ -1439,7 +1453,10 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
       dt = fasttex_step(tb - t, n);
       s_e = sb;
       t_e = tb;
-      if (need_lambda) {
+      if (span_lod) {
+         lambda = lambda_span;
+         dlambda = 0;
+      } else if (need_lambda) {
          const GLint lb = fasttex_lambda_fix(fasttex_lambda(span, info, sqb, tqb, qb, ib));
 
          lambda = lambda_e;
