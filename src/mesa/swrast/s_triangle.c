@@ -875,9 +875,11 @@ fast_persp_span(struct gl_context *ctx, SWspan *span,
 #if UTIL_ARCH_LITTLE_ENDIAN
 #define FASTTEX_FORMAT_RGBX MESA_FORMAT_R8G8B8X8_UNORM
 #define FASTTEX_FORMAT_RGBA MESA_FORMAT_R8G8B8A8_UNORM
+#define FASTTEX_FORMAT_XBGR MESA_FORMAT_X8B8G8R8_UNORM	/* X, B, G, R bytes */
 #else
 #define FASTTEX_FORMAT_RGBX MESA_FORMAT_X8B8G8R8_UNORM
 #define FASTTEX_FORMAT_RGBA MESA_FORMAT_A8B8G8R8_UNORM
+#define FASTTEX_FORMAT_XBGR MESA_FORMAT_R8G8B8X8_UNORM
 #endif
 
 #define FASTTEX_LOD_SHIFT 4
@@ -1128,14 +1130,14 @@ fasttex_env4(const struct fasttex_info *info, GLuint r, GLuint g, GLuint b, GLui
    }
 }
 
-/* R, G, B, A bytes in memory order as one word */
+/* R, G, B, A bytes in memory order as one word, or A, B, G, R (xbgr) */
 static inline GLuint
-fasttex_pack(GLuint r, GLuint g, GLuint b, GLuint a)
+fasttex_pack(GLuint r, GLuint g, GLuint b, GLuint a, GLboolean xbgr)
 {
 #if UTIL_ARCH_LITTLE_ENDIAN
-   return r | g << 8 | b << 16 | a << 24;
+   return xbgr ? a | b << 8 | g << 16 | r << 24 : r | g << 8 | b << 16 | a << 24;
 #else
-   return r << 24 | g << 16 | b << 8 | a;
+   return xbgr ? a << 24 | b << 16 | g << 8 | r : r << 24 | g << 16 | b << 8 | a;
 #endif
 }
 
@@ -1277,7 +1279,8 @@ static inline __attribute__((always_inline)) void
 fasttex_span_comps(struct gl_context *ctx, SWspan *span,
                    const struct fasttex_info *info, const GLuint comps,
                    const GLboolean vis, const GLboolean fog, const GLboolean pixel_fog,
-                   const GLuint fogc[3], const GLubyte *mask, GLuint *fbdst, GLuint keep)
+                   const GLuint fogc[3], const GLubyte *mask, GLuint *fbdst, GLuint keep,
+                   const GLboolean xbgr)
 {
    const GLfloat *start = span->attrStart[VARYING_SLOT_TEX0];
    const GLfloat *step = span->attrStepX[VARYING_SLOT_TEX0];
@@ -1415,7 +1418,7 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
                o[2] = (rb >> 16) & 0xff;
                fogf += dfog;
             }
-            *dest = fasttex_pack(o[0], o[1], o[2], o[3]) & keep;
+            *dest = fasttex_pack(o[0], o[1], o[2], o[3], xbgr) & keep;
          }
       next:
          red += dred;
@@ -1511,7 +1514,8 @@ fasttex_store_usable(struct gl_context *ctx)
        fb->_NumColorDrawBuffers != 1 || !(crb = fb->_ColorDrawBuffers[0]) ||
        GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf ||
        !swrast_renderbuffer(crb)->Map ||
-       (crb->Format != FASTTEX_FORMAT_RGBX && crb->Format != FASTTEX_FORMAT_RGBA))
+       (crb->Format != FASTTEX_FORMAT_RGBX && crb->Format != FASTTEX_FORMAT_RGBA &&
+        crb->Format != FASTTEX_FORMAT_XBGR))
       return GL_FALSE;
    if (ctx->Depth.Test) {
       struct gl_renderbuffer *drb = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
@@ -1535,6 +1539,7 @@ fasttex_span(struct gl_context *ctx, SWspan *span, const struct fasttex_info *in
    GLuint fogc[3] = { 0, 0, 0 };
    const GLubyte *mask = NULL;
    GLuint *fbdst = NULL, keep = ~0u;
+   GLboolean xbgr = GL_FALSE;
 
    if (info->store) {
       struct gl_renderbuffer *crb = ctx->DrawBuffer->_ColorDrawBuffers[0];
@@ -1544,12 +1549,19 @@ fasttex_span(struct gl_context *ctx, SWspan *span, const struct fasttex_info *in
       mask = span->array->mask;
       /* pixel 0 of the span; only passing pixels (inside the clip) are stored */
       fbdst = (GLuint *) _swrast_pixel_address(crb, 0, span->y) + span->x;
-      /* RGBX: the X byte as swrast's pack writes it */
+      /* RGBX / XBGR: the X byte as swrast's pack writes it */
+      xbgr = crb->Format == FASTTEX_FORMAT_XBGR;
       if (crb->Format == FASTTEX_FORMAT_RGBX)
 #if UTIL_ARCH_LITTLE_ENDIAN
          keep = 0x00ffffff;
 #else
          keep = 0xffffff00;
+#endif
+      else if (xbgr)
+#if UTIL_ARCH_LITTLE_ENDIAN
+         keep = 0xffffff00;
+#else
+         keep = 0x00ffffff;
 #endif
    }
    if (fog) {
@@ -1559,20 +1571,20 @@ fasttex_span(struct gl_context *ctx, SWspan *span, const struct fasttex_info *in
    }
 
 #ifdef FASTTEX_VIS
-   if (info->comps == 4 && info->base != GL_ALPHA &&
+   if (info->comps == 4 && info->base != GL_ALPHA && !xbgr &&
        (info->envmode == GL_MODULATE || info->envmode == GL_REPLACE)) {
       __builtin_vis_write_gsr(3 << 3);
-      fasttex_span_comps(ctx, span, info, 4, GL_TRUE, fog, pixel_fog, fogc, mask, fbdst, keep);
+      fasttex_span_comps(ctx, span, info, 4, GL_TRUE, fog, pixel_fog, fogc, mask, fbdst, keep, xbgr);
    } else
 #endif
    if (info->comps == 1)
-      fasttex_span_comps(ctx, span, info, 1, GL_FALSE, fog, pixel_fog, fogc, mask, fbdst, keep);
+      fasttex_span_comps(ctx, span, info, 1, GL_FALSE, fog, pixel_fog, fogc, mask, fbdst, keep, xbgr);
    else if (info->comps == 2)
-      fasttex_span_comps(ctx, span, info, 2, GL_FALSE, fog, pixel_fog, fogc, mask, fbdst, keep);
+      fasttex_span_comps(ctx, span, info, 2, GL_FALSE, fog, pixel_fog, fogc, mask, fbdst, keep, xbgr);
    else if (info->comps == 3)
-      fasttex_span_comps(ctx, span, info, 3, GL_FALSE, fog, pixel_fog, fogc, mask, fbdst, keep);
+      fasttex_span_comps(ctx, span, info, 3, GL_FALSE, fog, pixel_fog, fogc, mask, fbdst, keep, xbgr);
    else
-      fasttex_span_comps(ctx, span, info, 4, GL_FALSE, fog, pixel_fog, fogc, mask, fbdst, keep);
+      fasttex_span_comps(ctx, span, info, 4, GL_FALSE, fog, pixel_fog, fogc, mask, fbdst, keep, xbgr);
 
    if (info->store)
       return;
