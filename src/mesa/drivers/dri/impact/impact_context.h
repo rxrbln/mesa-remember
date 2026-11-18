@@ -90,6 +90,7 @@ struct impact_renderbuffer {
    struct impact_bo *sh_bo;
    GLint sh_w, sh_h, sh_stride;
    bool sh_valid, sh_dirty, sh_mapped;
+   GLint sh_y0, sh_y1;		/* dirty rows */
 };
 
 struct impact_framebuffer {
@@ -437,6 +438,7 @@ enum impact_pix {
 struct impact_pix_draw {
    enum impact_pix type;
    unsigned w, h, pitch;
+   uint32_t off;		/* first byte in the source object */
    float zx, zy;		/* RGBA only */
    bool dma;			/* CopyPixels: always DMA */
    bool scale_bias;		/* pp_scale_bias (bias, scale) floats */

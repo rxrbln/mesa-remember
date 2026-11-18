@@ -331,6 +331,10 @@ typedef struct
       GLubyte *buf1, *buf2, *buf3, *buf4;
    } stencil_temp;
 
+   /** Window area the primitives since _swrast_dirty_reset can touch,
+    * x0 >= x1: none; pixel operations (swrast_render_start) mark all
+    */
+   GLint DirtyBox[4];
 } SWcontext;
 
 
@@ -365,6 +369,8 @@ static inline void
 swrast_render_start(struct gl_context *ctx)
 {
    SWcontext *swrast = SWRAST_CONTEXT(ctx);
+   swrast->DirtyBox[0] = swrast->DirtyBox[1] = -(1 << 30);
+   swrast->DirtyBox[2] = swrast->DirtyBox[3] = 1 << 30;
    if (swrast->Driver.SpanRenderStart)
       swrast->Driver.SpanRenderStart(ctx);
 }

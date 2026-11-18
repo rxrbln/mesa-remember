@@ -1035,11 +1035,11 @@ draw_pixels_conv(struct impact_context *imp, const struct impact_pix_draw *d,
       imp->tx_valid = false;
       if (d->dma) {
          if (cw == d->w && d->pitch == 4 * cw && !(cw & 1))
-            impact_emit_dma_rows(imp, sel, 0, d->h, 4 * cw);
+            impact_emit_dma_rows(imp, sel, d->off, d->h, 4 * cw);
          else
-            impact_emit_dma_write(imp, sel, d->pitch, 4 * ix, d->h, 4 * cw);
+            impact_emit_dma_write(imp, sel, d->pitch, d->off + 4 * ix, d->h, 4 * cw);
       } else {
-         const GLubyte *row = (const GLubyte *) src->map + 4 * ix;
+         const GLubyte *row = (const GLubyte *) src->map + d->off + 4 * ix;
          unsigned y;
 
          for (y = 0; y < d->h; y++, row += d->pitch)
@@ -1255,9 +1255,9 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
          impact_unit1(cb, IMP_HQ_0C, 0x600 | t->fast);
          impact_opv(cb, 0x9d, 4, fsp);
          if (d->pitch == rowbytes && !(rowbytes % 8))
-            impact_emit_dma_rows(imp, sel, 0, d->h, rowbytes);
+            impact_emit_dma_rows(imp, sel, d->off, d->h, rowbytes);
          else
-            impact_emit_dma_write(imp, sel, d->pitch, 0, d->h, rowbytes);
+            impact_emit_dma_write(imp, sel, d->pitch, d->off, d->h, rowbytes);
          impact_unit1(cb, IMP_HQ_0C, 0xe00);
          impact_reglist_b(cb, r156, 1);
          {
@@ -1288,11 +1288,11 @@ impact_draw_pixels(struct impact_context *imp, const struct impact_pix_draw *d,
       impact_emit_xfer(imp, wpl, wpl_b, lines, 1, hq->xfer_draw, dma && !yz);
       if (dma) {
          if (whole)
-            impact_emit_dma_rows(imp, sel, 0, d->h, rowbytes);
+            impact_emit_dma_rows(imp, sel, d->off, d->h, rowbytes);
          else
-            impact_emit_dma_write(imp, sel, d->pitch, cx * t->cpp, d->h, rowbytes);
+            impact_emit_dma_write(imp, sel, d->pitch, d->off + cx * t->cpp, d->h, rowbytes);
       } else {
-         const GLubyte *row = (const GLubyte *) src->map + cx * t->cpp;
+         const GLubyte *row = (const GLubyte *) src->map + d->off + cx * t->cpp;
          unsigned y;
 
          for (y = 0; y < d->h; y++, row += d->pitch) {
@@ -1476,13 +1476,32 @@ impact_sw_drop(struct impact_renderbuffer *irb)
    irb->sh_valid = irb->sh_dirty = false;
 }
 
+/* rows y0 .. y1 - 1 of the host copy newer than the board */
+static void
+sh_mark(struct impact_renderbuffer *irb, GLint y0, GLint y1)
+{
+   y0 = MAX2(y0, 0);
+   y1 = MIN2(y1, irb->sh_h);
+   if (y0 >= y1)
+      return;
+   if (!irb->sh_dirty) {
+      irb->sh_y0 = y0;
+      irb->sh_y1 = y1;
+   } else {
+      irb->sh_y0 = MIN2(irb->sh_y0, y0);
+      irb->sh_y1 = MAX2(irb->sh_y1, y1);
+   }
+   irb->sh_dirty = true;
+}
+
 /* raw write-back of host pixels: fragment operations off except the written
  * plane, colour into the mapped bank only, depth as 32-bit and stencil as
  * byte DrawPixels (§5.10 item 8)
  */
 static void
 rb_write_back(struct impact_context *imp, struct impact_renderbuffer *irb,
-              struct impact_bo *bo, GLint x, GLint y, GLint w, GLint h, GLint pitch)
+              struct impact_bo *bo, uint32_t off, GLint x, GLint y, GLint w, GLint h,
+              GLint pitch)
 {
    static const enum impact_pix type[3] = {
       IMPACT_PIX_RGBA_UB, IMPACT_PIX_DEPTH_UI, IMPACT_PIX_STENCIL_UB
@@ -1497,6 +1516,7 @@ rb_write_back(struct impact_context *imp, struct impact_renderbuffer *irb,
    d.w = w;
    d.h = h;
    d.pitch = pitch;
+   d.off = off;
    d.zx = d.zy = 1.0f;
    impact_set_raster_window(imp, x, y, 0.0f);
    impact_emit_passthrough_fragment(imp, plane);
@@ -1532,7 +1552,8 @@ impact_sw_release(struct impact_context *imp, GLbitfield bits, bool keep)
          continue;
       if (irb->sh_dirty) {
          impact_prim_close(imp);
-         rb_write_back(imp, irb, irb->sh_bo, 0, 0, irb->sh_w, irb->sh_h, irb->sh_stride);
+         rb_write_back(imp, irb, irb->sh_bo, irb->sh_y0 * irb->sh_stride, 0, irb->sh_y0,
+                       irb->sh_w, irb->sh_y1 - irb->sh_y0, irb->sh_stride);
          irb->sh_dirty = false;
       }
       if (!keep)
@@ -1549,7 +1570,7 @@ impact_sw_mark_dirty(struct impact_context *imp, GLbitfield bits)
       struct impact_renderbuffer *irb = fb_irb(imp->glCtx.DrawBuffer, sh_index[i]);
 
       if ((bits & BITFIELD_BIT(sh_index[i])) && irb && irb->sh_valid)
-         irb->sh_dirty = true;
+         sh_mark(irb, imp->glCtx.DrawBuffer->_Ymin, imp->glCtx.DrawBuffer->_Ymax);
    }
 }
 
@@ -1702,6 +1723,8 @@ impactMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
       }
       irb->sh_mapped = true;
       irb->map_mode = mode;
+      irb->map_y = y;
+      irb->map_h = h;
       *out_map = (GLubyte *) irb->sh_bo->map + y * irb->sh_stride + x * cpp;
       *out_stride = irb->sh_stride;
       return;
@@ -1753,15 +1776,26 @@ impactUnmapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
    }
    if (irb->sh_mapped) {
       irb->sh_mapped = false;
-      if (map_written(ctx, irb))
-         irb->sh_dirty = true;
+      if (!map_written(ctx, irb))
+         return;
+      /* span rendering: the rows its primitives touched (pixel operations
+       * mark all), other mappings their rectangle
+       */
+      if (imp->sw_rendering) {
+         GLint box[4];
+
+         _swrast_dirty_box(ctx, box);
+         sh_mark(irb, box[1], box[3]);
+      } else {
+         sh_mark(irb, irb->map_y, irb->map_y + irb->map_h);
+      }
       return;
    }
    if (!irb->map_bo)
       return;
 
    if (irb->map_mode & GL_MAP_WRITE_BIT)
-      rb_write_back(imp, irb, irb->map_bo, irb->map_x, irb->map_y, irb->map_w,
+      rb_write_back(imp, irb, irb->map_bo, 0, irb->map_x, irb->map_y, irb->map_w,
                     irb->map_h, irb->map_stride);
 
    impact_staging_put(imp, irb->map_bo);
@@ -1789,6 +1823,7 @@ impact_span_render_finish(struct gl_context *ctx)
       _swrast_span_render_finish(ctx);
       IMPACT_CONTEXT(ctx)->sw_rendering = false;
    }
+   _swrast_dirty_reset(ctx);
 }
 
 void

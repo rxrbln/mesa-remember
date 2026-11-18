@@ -598,6 +598,39 @@ _swrast_validate_derived( struct gl_context *ctx )
 
 /* Public entrypoints:  See also s_bitmap.c, etc.
  */
+/* window area of a primitive: its vertices, widened by r pixels */
+static inline void
+dirty_add(struct gl_context *ctx, const SWvertex *v, GLint r)
+{
+   GLint *b = SWRAST_CONTEXT(ctx)->DirtyBox;
+   const GLint x = (GLint) v->attrib[VARYING_SLOT_POS][0];
+   const GLint y = (GLint) v->attrib[VARYING_SLOT_POS][1];
+
+   if (x - r - 1 < b[0])
+      b[0] = x - r - 1;
+   if (y - r - 1 < b[1])
+      b[1] = y - r - 1;
+   if (x + r + 2 > b[2])
+      b[2] = x + r + 2;
+   if (y + r + 2 > b[3])
+      b[3] = y + r + 2;
+}
+
+void
+_swrast_dirty_reset(struct gl_context *ctx)
+{
+   GLint *b = SWRAST_CONTEXT(ctx)->DirtyBox;
+
+   b[0] = b[1] = 1 << 30;
+   b[2] = b[3] = -(1 << 30);
+}
+
+void
+_swrast_dirty_box(struct gl_context *ctx, GLint box[4])
+{
+   memcpy(box, SWRAST_CONTEXT(ctx)->DirtyBox, 4 * sizeof(GLint));
+}
+
 void
 _swrast_Quad( struct gl_context *ctx,
 	      const SWvertex *v0, const SWvertex *v1,
@@ -610,6 +643,10 @@ _swrast_Quad( struct gl_context *ctx,
       _swrast_print_vertex( ctx, v2 );
       _swrast_print_vertex( ctx, v3 );
    }
+   dirty_add(ctx, v0, 0);
+   dirty_add(ctx, v1, 0);
+   dirty_add(ctx, v2, 0);
+   dirty_add(ctx, v3, 0);
    SWRAST_CONTEXT(ctx)->Triangle( ctx, v0, v1, v3 );
    SWRAST_CONTEXT(ctx)->Triangle( ctx, v1, v2, v3 );
 }
@@ -624,6 +661,9 @@ _swrast_Triangle( struct gl_context *ctx, const SWvertex *v0,
       _swrast_print_vertex( ctx, v1 );
       _swrast_print_vertex( ctx, v2 );
    }
+   dirty_add(ctx, v0, 0);
+   dirty_add(ctx, v1, 0);
+   dirty_add(ctx, v2, 0);
    SWRAST_CONTEXT(ctx)->Triangle( ctx, v0, v1, v2 );
 }
 
@@ -635,6 +675,12 @@ _swrast_Line( struct gl_context *ctx, const SWvertex *v0, const SWvertex *v1 )
       _swrast_print_vertex( ctx, v0 );
       _swrast_print_vertex( ctx, v1 );
    }
+   {
+      const GLint r = (GLint) (ctx->Line.Width * 0.5f) + 1;
+
+      dirty_add(ctx, v0, r);
+      dirty_add(ctx, v1, r);
+   }
    SWRAST_CONTEXT(ctx)->Line( ctx, v0, v1 );
 }
 
@@ -645,6 +691,7 @@ _swrast_Point( struct gl_context *ctx, const SWvertex *v0 )
       _mesa_debug(ctx, "_swrast_Point\n");
       _swrast_print_vertex( ctx, v0 );
    }
+   dirty_add(ctx, v0, (GLint) (MAX2(v0->pointSize, ctx->Point.Size) * 0.5f) + 1);
    SWRAST_CONTEXT(ctx)->Point( ctx, v0 );
 }
 
@@ -770,6 +817,8 @@ _swrast_CreateContext( struct gl_context *ctx )
     * using multiple threads, it is necessary to have one SpanArrays instance
     * per thread.
     */
+   swrast->DirtyBox[0] = swrast->DirtyBox[1] = 1 << 30;
+   swrast->DirtyBox[2] = swrast->DirtyBox[3] = -(1 << 30);
    swrast->SpanArrays = malloc(maxThreads * sizeof(SWspanarrays));
    if (!swrast->SpanArrays) {
       free(swrast);

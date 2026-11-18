@@ -205,6 +205,12 @@ extern void
 _swrast_render_primitive( struct gl_context *ctx, GLenum mode );
 
 extern void
+_swrast_dirty_reset(struct gl_context *ctx);
+
+extern void
+_swrast_dirty_box(struct gl_context *ctx, GLint box[4]);
+
+extern void
 _swrast_render_start( struct gl_context *ctx );
 
 extern void
