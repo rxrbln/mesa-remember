@@ -248,7 +248,7 @@ static GLboolean tga_create_buffer(__DRIscreen *driScrnPriv,
 
 	/* Z in bits 23:0, stencil in 31:24 of one word, as the engine has it */
 	if (mesaVis->depthBits == 24) {
-		tfb->depth_rb = tga_create_renderbuffer(MESA_FORMAT_S8_UINT_Z24_UNORM,
+		tfb->depth_rb = tga_create_renderbuffer(MESA_FORMAT_Z24_UNORM_S8_UINT,
 							driDrawPriv);
 		_mesa_attach_and_own_rb(&tfb->base, BUFFER_DEPTH,
 					&tfb->depth_rb->base.Base);
