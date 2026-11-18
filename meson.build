@@ -231,6 +231,7 @@ with_dri_odyssey = dri_drivers.contains('odyssey')
 with_dri_lynx3d = dri_drivers.contains('lynx3d')
 with_dri_pcx = dri_drivers.contains('pcx')
 with_dri_visfx = dri_drivers.contains('visfx')
+with_dri_tga = dri_drivers.contains('tga')
 
 with_dri = dri_drivers.length() != 0
 

@@ -169,6 +169,11 @@ if with_dri_visfx
   _dri_drivers += libvisfx
   _dri_link += 'visfx_dri.so'
 endif
+if with_dri_tga
+  subdir('tga')
+  _dri_drivers += libtga
+  _dri_link += 'tga_dri.so'
+endif
 
 if _dri_drivers != []
   libmesa_dri_drivers = shared_library(
