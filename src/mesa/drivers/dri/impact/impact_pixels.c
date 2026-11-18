@@ -53,6 +53,9 @@
 #include "swrast/swrast.h"
 #include "swrast/s_context.h"
 #include "swrast/s_renderbuffer.h"
+#include "tnl/t_context.h"
+#include "main/viewport.h"
+#include "math/m_xform.h"
 #include "drivers/common/meta.h"
 
 #include "impact_context.h"
@@ -1603,6 +1606,8 @@ impact_sw_adopt_cleared(struct impact_context *imp, GLbitfield mask)
       sh_idle(imp, irb->sh_bo);
       irb->sh_valid = true;
       irb->sh_dirty = false;
+      irb->sh_v0 = 0;
+      irb->sh_v1 = irb->sh_h;
    }
 }
 
@@ -1673,6 +1678,59 @@ in_draw_fb(struct gl_context *ctx, struct gl_renderbuffer *rb)
 }
 
 /*
+ * Rows y0 .. y1 - 1 of the host copy valid: the valid range grows to the
+ * hull of both, the rows it gains are read back (all at once, one wait)
+ */
+static void
+sh_rows(struct impact_context *imp, struct impact_renderbuffer *irb, GLint y0, GLint y1)
+{
+   struct gl_renderbuffer *rb = &irb->base.Base;
+   GLint v0, v1, r[2][2], k;
+   bool q;
+
+   y0 = MAX2(y0, 0);
+   y1 = MIN2(y1, irb->sh_h);
+   if (!irb->sh_valid) {
+      irb->sh_valid = true;
+      irb->sh_dirty = false;
+      irb->sh_v0 = irb->sh_v1 = y0;
+   }
+   if (y0 >= y1)
+      return;
+   v0 = irb->sh_v0;
+   v1 = irb->sh_v1;
+   if (v0 >= v1) {
+      r[0][0] = y0;
+      r[0][1] = y1;
+      r[1][0] = r[1][1] = 0;
+      v0 = y0;
+      v1 = y1;
+   } else {
+      r[0][0] = MIN2(y0, v0);
+      r[0][1] = v0;
+      r[1][0] = v1;
+      r[1][1] = MAX2(y1, v1);
+      v0 = r[0][0];
+      v1 = r[1][1];
+   }
+   if (r[0][0] >= r[0][1] && r[1][0] >= r[1][1]) {
+      sh_idle(imp, irb->sh_bo);
+      return;
+   }
+   q = imp->sw_quiet;
+   imp->sw_quiet = true;
+   for (k = 0; k < 2; k++)
+      if (r[k][0] < r[k][1])
+         impact_read_rect(imp, irb->sh_bo, r[k][0] * irb->sh_stride, irb->sh_stride,
+                          read_buffer_of(&imp->glCtx, rb), rb_plane(rb), 0, r[k][0],
+                          irb->sh_w, r[k][1] - r[k][0]);
+   impact_finish(imp);
+   imp->sw_quiet = q;
+   irb->sh_v0 = v0;
+   irb->sh_v1 = v1;
+}
+
+/*
  * Mappings of the window buffers: a mapping of the whole buffer (swrast's
  * span rendering) or of a buffer held on the host returns the host copy,
  * read back from the board only when it is not valid; the copy stays the
@@ -1706,20 +1764,17 @@ impactMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
 
    if ((irb->sh_valid || whole) && !(IMPACT_DEBUG & IMPACT_DEBUG_NO_SW_COPY) &&
        in_draw_fb(ctx, rb) && sh_alloc(imp, irb)) {
-      if (!irb->sh_valid) {
-         if (!(whole && (mode & GL_MAP_INVALIDATE_RANGE_BIT))) {
-            const bool q = imp->sw_quiet;
-
-            imp->sw_quiet = true;
-            impact_read_rect(imp, irb->sh_bo, 0, irb->sh_stride,
-                             read_buffer_of(ctx, rb), rb_plane(rb), 0, 0, irb->sh_w, irb->sh_h);
-            impact_finish(imp);
-            imp->sw_quiet = q;
-         }
+      /* span rendering reads and writes only the batch's rows */
+      if (whole && (mode & GL_MAP_INVALIDATE_RANGE_BIT) && !irb->sh_valid) {
+         sh_idle(imp, irb->sh_bo);
          irb->sh_valid = true;
          irb->sh_dirty = false;
+         irb->sh_v0 = 0;
+         irb->sh_v1 = irb->sh_h;
+      } else if (imp->sw_rendering && whole) {
+         sh_rows(imp, irb, imp->sw_need0, imp->sw_need1);
       } else {
-         sh_idle(imp, irb->sh_bo);
+         sh_rows(imp, irb, y, y + h);
       }
       irb->sh_mapped = true;
       irb->map_mode = mode;
@@ -1803,6 +1858,41 @@ impactUnmapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
    irb->map = NULL;
 }
 
+/*
+ * Rows a span render batch can touch: a pixel operation (swrast marked all
+ * at its start) the scissor rows, primitives the extent of tnl's window
+ * positions widened by more than swrast's dirty box adds, the viewport's
+ * rows when clipping can make vertices on its edges
+ */
+static void
+batch_rows(struct gl_context *ctx, GLint *y0, GLint *y1)
+{
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   struct vertex_buffer *VB = &TNL_CONTEXT(ctx)->vb;
+   GLint box[4];
+   float scale[3], translate[3], lo, hi;
+   GLint r;
+   GLuint i;
+
+   *y0 = fb->_Ymin;
+   *y1 = fb->_Ymax;
+   _swrast_dirty_box(ctx, box);
+   if (box[0] < box[2] || !VB->Count || !VB->NdcPtr || (VB->ClipOrMask & CLIP_FRUSTUM_BITS) ||
+       ctx->Point._Attenuated || ctx->VertexProgram.PointSizeEnabled)
+      return;
+   _mesa_get_viewport_xform(ctx, 0, scale, translate);
+   lo = hi = VB->NdcPtr->data[0][1];
+   for (i = 1; i < VB->Count; i++) {
+      const float y = *(const float *) ((const GLubyte *) VB->NdcPtr->data + i * VB->NdcPtr->stride + 4);
+
+      lo = MIN2(lo, y);
+      hi = MAX2(hi, y);
+   }
+   r = (GLint) (MAX2(ctx->Line.Width, ctx->Point.Size) * 0.5f) + 4;
+   *y0 = MAX2(*y0, (GLint) (lo * scale[1] + translate[1]) - r);
+   *y1 = MIN2(*y1, (GLint) (hi * scale[1] + translate[1]) + r);
+}
+
 static void
 impact_span_render_start(struct gl_context *ctx)
 {
@@ -1810,8 +1900,9 @@ impact_span_render_start(struct gl_context *ctx)
 
    impact_flush_cmds(imp);
    if (ctx->RenderMode == GL_RENDER) {
-      _swrast_span_render_start(ctx);
+      batch_rows(ctx, &imp->sw_need0, &imp->sw_need1);
       imp->sw_rendering = true;
+      _swrast_span_render_start(ctx);
    }
 }
 

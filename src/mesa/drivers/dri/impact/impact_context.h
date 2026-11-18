@@ -91,6 +91,7 @@ struct impact_renderbuffer {
    GLint sh_w, sh_h, sh_stride;
    bool sh_valid, sh_dirty, sh_mapped;
    GLint sh_y0, sh_y1;		/* dirty rows */
+   GLint sh_v0, sh_v1;		/* valid rows (of a valid copy) */
 };
 
 struct impact_framebuffer {
@@ -252,6 +253,7 @@ struct impact_context {
    GLboolean front_buffer_dirty;
    bool sw_quiet;		/* host copy transfers: no release in validation */
    bool sw_rendering;		/* inside swrast's span render start / finish */
+   GLint sw_need0, sw_need1;	/* rows the span render batch can touch */
 
    struct impact_imaging *img;	/* IMPACT_DEBUG imaging, else NULL */
    struct impact_texext *tx;	/* IMPACT_DEBUG texext, else NULL */
