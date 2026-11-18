@@ -457,6 +457,7 @@ impact_delete_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
    struct impact_renderbuffer *irb = (struct impact_renderbuffer *) rb;
 
    impact_bo_unref(irb->map_bo);
+   impact_sw_drop(irb);
    impact_bo_unref(irb->bo);
    _mesa_delete_renderbuffer(ctx, rb);
 }
@@ -631,6 +632,8 @@ impact_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
          fprintf(stderr, "impact: buffer %u at attachment %d\n",
                  buffers[i].name, buffers[i].attachment);
 
+      /* another bank behind the buffer (swap): its host copy is stale */
+      rb->sh_valid = rb->sh_dirty = false;
       bo = impact_bo_open_name(&imp->screen->bom, buffers[i].name);
       impact_bo_reference(&rb->bo, bo);
       impact_bo_unref(bo);
@@ -712,6 +715,8 @@ impactUnbindContext(__DRIcontext *driContextPriv)
       struct gl_context *ctx = &imp->glCtx;
 
       FLUSH_VERTICES(ctx, 0, 0);
+      /* host copies back: the next context draws on the board's pixels */
+      impact_sw_release(imp, ~0u, false);
       impact_op0(&imp->cmd, IMP_OP_FLUSH);
       imp->cmd.flags |= IMPACT_SUBMIT_FLUSH;
       impact_flush_cmds(imp);
@@ -736,6 +741,11 @@ impactMakeCurrent(__DRIcontext *driContextPriv, __DRIdrawable *driDrawPriv,
       _mesa_make_current(NULL, NULL, NULL);
       return GL_TRUE;
    }
+
+   /* host copies of the drawable left go back to its board pixels */
+   if (cur == &imp->glCtx && imp->glCtx.DrawBuffer &&
+       (!driDrawPriv || imp->glCtx.DrawBuffer != driDrawPriv->driverPrivate))
+      impact_sw_release(imp, ~0u, false);
 
    if (!driDrawPriv && !driReadPriv) {
       drfb = _mesa_get_incomplete_framebuffer();

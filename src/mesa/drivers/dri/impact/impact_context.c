@@ -124,6 +124,10 @@ impactFlush(struct gl_context *ctx, unsigned gallium_flush_flags)
    struct impact_context *imp = IMPACT_CONTEXT(ctx);
 
    FLUSH_VERTICES(ctx, 0, 0);
+   /* colour on the host reaches the board (swap, other clients); depth and
+    * stencil stay host-side until a board operation needs them
+    */
+   impact_sw_release(imp, BUFFER_BITS_COLOR, true);
    if (imp->cmd.used) {
       impact_op0(&imp->cmd, IMP_OP_FLUSH);
       imp->cmd.flags |= IMPACT_SUBMIT_FLUSH;
@@ -522,6 +526,8 @@ impactDestroyContext(__DRIcontext *driContextPriv)
       return;
    ctx = &imp->glCtx;
 
+   if (cur == ctx)
+      impact_sw_release(imp, ~0u, false);
    impact_finish(imp);
    impact_select_fini(imp);
    impact_dl_fini(imp);

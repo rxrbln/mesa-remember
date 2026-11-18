@@ -41,6 +41,7 @@
 #include <xf86drm.h>
 
 #include "main/bufferobj.h"
+#include "main/stencil.h"
 #include "main/fbobject.h"
 #include "main/framebuffer.h"
 #include "main/glformats.h"
@@ -94,6 +95,8 @@ state_read_buffer(const struct gl_context *ctx)
  * (readpixels-rgba-16, p-read-pack-row-32, p-read-depth/stencil-ub).
  * The kernel waits for the transfer inside the submission.
  */
+static void sw_sync_read(struct impact_context *imp, GLenum buffer, unsigned plane);
+
 bool
 impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
                  uint32_t dst_offset, uint32_t dst_pitch, GLenum buffer,
@@ -113,6 +116,7 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
    static const unsigned cpp[3] = { 4, 4, 1 };
    static const uint32_t e31e[1] = { 0x18d };
    int cx, cw, sel, vx0, vy0, vx1, vy1;
+   bool q;
 
    /* pixels outside the screen do not exist: skipped, dst keeps its bytes there */
    if (impact_read_visible(imp, &vx0, &vy0, &vx1, &vy1)) {
@@ -128,7 +132,11 @@ impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
       h = nh;
    }
 
+   sw_sync_read(imp, buffer, plane);
+   q = imp->sw_quiet;
+   imp->sw_quiet = true;
    impact_validate_state(imp);
+   imp->sw_quiet = q;
    /* libGLcore reads through the ReadBuffer state; a select of its own only
     * for another bank (mapped draw buffers, depth/stencil of the drawing bank)
     * or while a buffer change is not yet validated [T: pgscissor, dsclear]
@@ -1413,6 +1421,211 @@ read_buffer_of(struct gl_context *ctx, struct gl_renderbuffer *rb)
           GL_FRONT : GL_BACK;
 }
 
+/* attachments that can hold a host copy, by GL buffer bit */
+static const gl_buffer_index sh_index[] = {
+   BUFFER_FRONT_LEFT, BUFFER_BACK_LEFT, BUFFER_DEPTH, BUFFER_STENCIL
+};
+
+static struct impact_renderbuffer *
+fb_irb(struct gl_framebuffer *fb, gl_buffer_index i)
+{
+   return fb ? impact_renderbuffer(fb->Attachment[i].Renderbuffer) : NULL;
+}
+
+/* the host copy no longer reaches the DMA engine once its submission ran */
+static void
+sh_idle(struct impact_context *imp, struct impact_bo *bo)
+{
+   unsigned i;
+
+   for (i = 0; i < imp->cmd.nr_bos; i++)
+      if (imp->cmd.bo_refs[i] == bo) {
+         impact_flush_cmds(imp);
+         break;
+      }
+   impact_cmd_wait_seq(&imp->cmd, bo->last_seq, false);
+}
+
+static bool
+sh_alloc(struct impact_context *imp, struct impact_renderbuffer *irb)
+{
+   struct gl_renderbuffer *rb = &irb->base.Base;
+   const GLint stride = rb->Width * _mesa_get_format_bytes(rb->Format);
+
+   if (irb->sh_bo && irb->sh_w == (GLint) rb->Width && irb->sh_h == (GLint) rb->Height)
+      return true;
+   impact_sw_drop(irb);
+   irb->sh_bo = impact_bo_create_host(&imp->screen->bom, MAX2((uint64_t) stride * rb->Height, 4096));
+   if (irb->sh_bo && !impact_bo_map(irb->sh_bo)) {
+      impact_bo_unref(irb->sh_bo);
+      irb->sh_bo = NULL;
+   }
+   if (!irb->sh_bo)
+      return false;
+   irb->sh_w = rb->Width;
+   irb->sh_h = rb->Height;
+   irb->sh_stride = stride;
+   return true;
+}
+
+void
+impact_sw_drop(struct impact_renderbuffer *irb)
+{
+   impact_bo_unref(irb->sh_bo);
+   irb->sh_bo = NULL;
+   irb->sh_valid = irb->sh_dirty = false;
+}
+
+/* raw write-back of host pixels: fragment operations off except the written
+ * plane, colour into the mapped bank only, depth as 32-bit and stencil as
+ * byte DrawPixels (§5.10 item 8)
+ */
+static void
+rb_write_back(struct impact_context *imp, struct impact_renderbuffer *irb,
+              struct impact_bo *bo, GLint x, GLint y, GLint w, GLint h, GLint pitch)
+{
+   static const enum impact_pix type[3] = {
+      IMPACT_PIX_RGBA_UB, IMPACT_PIX_DEPTH_UI, IMPACT_PIX_STENCIL_UB
+   };
+   const unsigned plane = rb_plane(&irb->base.Base);
+   const bool q = imp->sw_quiet;
+   struct impact_pix_draw d;
+
+   imp->sw_quiet = true;
+   memset(&d, 0, sizeof(d));
+   d.type = type[plane];
+   d.w = w;
+   d.h = h;
+   d.pitch = pitch;
+   d.zx = d.zy = 1.0f;
+   impact_set_raster_window(imp, x, y, 0.0f);
+   impact_emit_passthrough_fragment(imp, plane);
+   if (plane == IMPACT_PLANE_RGBA) {
+      const uint32_t sel[2] = { imp->hq->draw_sel, rb_buffer(irb) };
+      uint32_t dw[3];
+
+      impact_draw_buffer_words(impact_back_code(&imp->glCtx.Visual), rb_buffer(irb), dw);
+
+      impact_opv(&imp->cmd, IMP_OP_BUFFER_SEL, 2, sel);
+      impact_opv(&imp->cmd, IMP_OP_DRAW_BUFFER, 3, dw);
+      impact_state_clobber(imp, IMPACT_ST_BUFFERS);
+   }
+   impact_draw_pixels(imp, &d, bo);
+   imp->sw_quiet = q;
+}
+
+/* Host copies of the draw framebuffer named by bits: newer ones written to
+ * the board; dropped (the board will change the pixels) unless keep
+ */
+void
+impact_sw_release(struct impact_context *imp, GLbitfield bits, bool keep)
+{
+   struct gl_framebuffer *fb = imp->glCtx.DrawBuffer;
+   unsigned i;
+
+   if (!fb || !_mesa_is_winsys_fbo(fb))
+      return;
+   for (i = 0; i < ARRAY_SIZE(sh_index); i++) {
+      struct impact_renderbuffer *irb = fb_irb(fb, sh_index[i]);
+
+      if (!(bits & BITFIELD_BIT(sh_index[i])) || !irb || !irb->sh_valid || irb->sh_mapped)
+         continue;
+      if (irb->sh_dirty) {
+         impact_prim_close(imp);
+         rb_write_back(imp, irb, irb->sh_bo, 0, 0, irb->sh_w, irb->sh_h, irb->sh_stride);
+         irb->sh_dirty = false;
+      }
+      if (!keep)
+         irb->sh_valid = false;
+   }
+}
+
+void
+impact_sw_mark_dirty(struct impact_context *imp, GLbitfield bits)
+{
+   unsigned i;
+
+   for (i = 0; i < ARRAY_SIZE(sh_index); i++) {
+      struct impact_renderbuffer *irb = fb_irb(imp->glCtx.DrawBuffer, sh_index[i]);
+
+      if ((bits & BITFIELD_BIT(sh_index[i])) && irb && irb->sh_valid)
+         irb->sh_dirty = true;
+   }
+}
+
+/* buffers of the draw framebuffer held on the host */
+GLbitfield
+impact_sw_owned(struct impact_context *imp)
+{
+   struct gl_framebuffer *fb = imp->glCtx.DrawBuffer;
+   GLbitfield bits = 0;
+   unsigned i;
+
+   if (!fb || !_mesa_is_winsys_fbo(fb))
+      return 0;
+   for (i = 0; i < ARRAY_SIZE(sh_index); i++) {
+      struct impact_renderbuffer *irb = fb_irb(fb, sh_index[i]);
+
+      if (irb && irb->sh_valid)
+         bits |= BITFIELD_BIT(sh_index[i]);
+   }
+   return bits;
+}
+
+/* a board draw under the current state: its colour buffers, depth with the
+ * depth test and stencil with the stencil test come back to the board
+ */
+void
+impact_sw_release_for_draw(struct impact_context *imp)
+{
+   const struct gl_context *ctx = &imp->glCtx;
+   GLbitfield bits = BUFFER_BIT_FRONT_LEFT | BUFFER_BIT_BACK_LEFT;
+
+   if (imp->sw_quiet || !impact_sw_owned(imp))
+      return;
+   if (ctx->Depth.Test)
+      bits |= BUFFER_BIT_DEPTH;
+   if (_mesa_stencil_is_enabled(ctx))
+      bits |= BUFFER_BIT_STENCIL;
+   impact_sw_release(imp, bits, false);
+}
+
+/* the host copy of the board buffer read at (buffer, plane) written back */
+static void
+sw_sync_read(struct impact_context *imp, GLenum buffer, unsigned plane)
+{
+   struct gl_framebuffer *fb = imp->glCtx.DrawBuffer;
+   gl_buffer_index i;
+
+   if (imp->sw_quiet || !impact_sw_owned(imp))
+      return;
+   i = plane == IMPACT_PLANE_DEPTH ? BUFFER_DEPTH :
+       plane == IMPACT_PLANE_STENCIL ? BUFFER_STENCIL :
+       buffer == GL_BACK ? BUFFER_BACK_LEFT : BUFFER_FRONT_LEFT;
+   if (fb_irb(fb, i))
+      impact_sw_release(imp, BITFIELD_BIT(i), true);
+}
+
+/* rb is one of the draw framebuffer's attachments */
+static bool
+in_draw_fb(struct gl_context *ctx, struct gl_renderbuffer *rb)
+{
+   struct gl_framebuffer *fb = ctx->DrawBuffer;
+   unsigned i;
+
+   for (i = 0; fb && i < ARRAY_SIZE(sh_index); i++)
+      if (fb->Attachment[sh_index[i]].Renderbuffer == rb)
+         return true;
+   return false;
+}
+
+/*
+ * Mappings of the window buffers: a mapping of the whole buffer (swrast's
+ * span rendering) or of a buffer held on the host returns the host copy,
+ * read back from the board only when it is not valid; the copy stays the
+ * buffer's contents until a board operation needs it.  Other mappings read
+ * and write back their rectangle.
+ */
 static void
 impactMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
                       GLuint x, GLuint y, GLuint w, GLuint h, GLbitfield mode,
@@ -1425,6 +1638,7 @@ impactMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
     * DMA pitch = row bytes [T: depth 123 0x1ec, stencil 123 0x7b]
     */
    const GLint stride = w * cpp;
+   const bool whole = !x && !y && w == rb->Width && h == rb->Height;
 
    if (!irb) {
       _swrast_map_soft_renderbuffer(ctx, rb, x, y, w, h, mode,
@@ -1436,6 +1650,29 @@ impactMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
    *out_stride = 0;
    if (!w || !h)
       return;
+
+   if ((irb->sh_valid || whole) && in_draw_fb(ctx, rb) && sh_alloc(imp, irb)) {
+      if (!irb->sh_valid) {
+         if (!(whole && (mode & GL_MAP_INVALIDATE_RANGE_BIT))) {
+            const bool q = imp->sw_quiet;
+
+            imp->sw_quiet = true;
+            impact_read_rect(imp, irb->sh_bo, 0, irb->sh_stride,
+                             read_buffer_of(ctx, rb), rb_plane(rb), 0, 0, irb->sh_w, irb->sh_h);
+            impact_finish(imp);
+            imp->sw_quiet = q;
+         }
+         irb->sh_valid = true;
+         irb->sh_dirty = false;
+      } else {
+         sh_idle(imp, irb->sh_bo);
+      }
+      irb->sh_mapped = true;
+      irb->map_mode = mode;
+      *out_map = (GLubyte *) irb->sh_bo->map + y * irb->sh_stride + x * cpp;
+      *out_stride = irb->sh_stride;
+      return;
+   }
 
    irb->map_bo = impact_staging_get(imp, (uint64_t) stride * h);
    if (!irb->map_bo)
@@ -1458,6 +1695,19 @@ impactMapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
    *out_stride = stride;
 }
 
+/* written: in span rendering depth only under the depth test with depth
+ * writes (swrast's only depth stores, clears are marked by impactClear)
+ */
+static bool
+map_written(struct gl_context *ctx, struct impact_renderbuffer *irb)
+{
+   if (!(irb->map_mode & GL_MAP_WRITE_BIT))
+      return false;
+   if (IMPACT_CONTEXT(ctx)->sw_rendering && rb_plane(&irb->base.Base) == IMPACT_PLANE_DEPTH)
+      return ctx->Depth.Test && ctx->Depth.Mask;
+   return true;
+}
+
 static void
 impactUnmapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
 {
@@ -1468,40 +1718,18 @@ impactUnmapRenderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
       _swrast_unmap_soft_renderbuffer(ctx, rb);
       return;
    }
+   if (irb->sh_mapped) {
+      irb->sh_mapped = false;
+      if (map_written(ctx, irb))
+         irb->sh_dirty = true;
+      return;
+   }
    if (!irb->map_bo)
       return;
 
-   /* raw write-back of what swrast or the core wrote: fragment operations
-    * off except the written plane, colour into the mapped bank only, depth
-    * as 32-bit and stencil as byte DrawPixels (§5.10 item 8)
-    */
-   if (irb->map_mode & GL_MAP_WRITE_BIT) {
-      static const enum impact_pix type[3] = {
-         IMPACT_PIX_RGBA_UB, IMPACT_PIX_DEPTH_UI, IMPACT_PIX_STENCIL_UB
-      };
-      const unsigned plane = rb_plane(rb);
-      struct impact_pix_draw d;
-
-      memset(&d, 0, sizeof(d));
-      d.type = type[plane];
-      d.w = irb->map_w;
-      d.h = irb->map_h;
-      d.pitch = irb->map_stride;
-      d.zx = d.zy = 1.0f;
-      impact_set_raster_window(imp, irb->map_x, irb->map_y, 0.0f);
-      impact_emit_passthrough_fragment(imp, plane);
-      if (plane == IMPACT_PLANE_RGBA) {
-         const uint32_t sel[2] = { imp->hq->draw_sel, rb_buffer(irb) };
-         uint32_t dw[3];
-
-         impact_draw_buffer_words(impact_back_code(&imp->glCtx.Visual), rb_buffer(irb), dw);
-
-         impact_opv(&imp->cmd, IMP_OP_BUFFER_SEL, 2, sel);
-         impact_opv(&imp->cmd, IMP_OP_DRAW_BUFFER, 3, dw);
-         impact_state_clobber(imp, IMPACT_ST_BUFFERS);
-      }
-      impact_draw_pixels(imp, &d, irb->map_bo);
-   }
+   if (irb->map_mode & GL_MAP_WRITE_BIT)
+      rb_write_back(imp, irb, irb->map_bo, irb->map_x, irb->map_y, irb->map_w,
+                    irb->map_h, irb->map_stride);
 
    impact_staging_put(imp, irb->map_bo);
    irb->map_bo = NULL;
@@ -1514,16 +1742,20 @@ impact_span_render_start(struct gl_context *ctx)
    struct impact_context *imp = IMPACT_CONTEXT(ctx);
 
    impact_flush_cmds(imp);
-   if (ctx->RenderMode == GL_RENDER)
+   if (ctx->RenderMode == GL_RENDER) {
       _swrast_span_render_start(ctx);
+      imp->sw_rendering = true;
+   }
 }
 
 static void
 impact_span_render_finish(struct gl_context *ctx)
 {
    _swrast_flush(ctx);
-   if (ctx->RenderMode == GL_RENDER)
+   if (ctx->RenderMode == GL_RENDER) {
       _swrast_span_render_finish(ctx);
+      IMPACT_CONTEXT(ctx)->sw_rendering = false;
+   }
 }
 
 void

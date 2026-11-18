@@ -83,6 +83,13 @@ struct impact_renderbuffer {
    GLubyte *map;
    GLbitfield map_mode;
    GLint map_x, map_y, map_w, map_h, map_stride;
+
+   /* host copy of the whole buffer for swrast: valid = equal to or newer
+    * than the board, dirty = newer (written back where the board needs it)
+    */
+   struct impact_bo *sh_bo;
+   GLint sh_w, sh_h, sh_stride;
+   bool sh_valid, sh_dirty, sh_mapped;
 };
 
 struct impact_framebuffer {
@@ -242,6 +249,8 @@ struct impact_context {
    uint32_t stream_head;
 
    GLboolean front_buffer_dirty;
+   bool sw_quiet;		/* host copy transfers: no release in validation */
+   bool sw_rendering;		/* inside swrast's span render start / finish */
 
    struct impact_imaging *img;	/* IMPACT_DEBUG imaging, else NULL */
    struct impact_texext *tx;	/* IMPACT_DEBUG texext, else NULL */
@@ -440,6 +449,11 @@ struct impact_pix_draw {
 };
 void impactInitPixelFuncs(struct dd_function_table *functions);
 void impact_init_span_funcs(struct gl_context *ctx);
+void impact_sw_release(struct impact_context *imp, GLbitfield bits, bool keep);
+void impact_sw_release_for_draw(struct impact_context *imp);
+GLbitfield impact_sw_owned(struct impact_context *imp);
+void impact_sw_drop(struct impact_renderbuffer *irb);
+void impact_sw_mark_dirty(struct impact_context *imp, GLbitfield bits);
 bool impact_read_rect(struct impact_context *imp, struct impact_bo *dst,
                       uint32_t dst_offset, uint32_t dst_pitch,
                       GLenum buffer, unsigned plane,

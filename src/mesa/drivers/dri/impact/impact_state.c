@@ -778,6 +778,8 @@ impact_validate_state(struct impact_context *imp)
 {
    unsigned i;
 
+   /* a board operation: host copies of the buffers it uses written back */
+   impact_sw_release_for_draw(imp);
    /* state words only outside a primitive */
    if (imp->dirty)
       impact_prim_close(imp);

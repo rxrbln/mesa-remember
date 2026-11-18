@@ -905,6 +905,80 @@ emit_consts(struct impact_cmdbuf *cb, struct impact_vsrc *s)
       emit_tex(cb, s, 0);
 }
 
+/* a primitive's vertex count n at which it can end and start again with
+ * the vertices overlap() names, equal to the unsplit primitive (strips
+ * after an even number of triangles keep their facing, as vbo's splits)
+ */
+static bool
+split_point(GLenum mode, GLuint n)
+{
+   switch (mode) {
+   case GL_POINTS:
+      return true;
+   case GL_LINES:
+      return !(n % 2);
+   case GL_TRIANGLES:
+      return !(n % 3);
+   case GL_QUADS:
+      return !(n % 4);
+   case GL_LINE_STRIP:
+      return n >= 2;
+   case GL_TRIANGLE_STRIP:
+   case GL_QUAD_STRIP:
+      return n >= 4 && !(n % 2);
+   case GL_TRIANGLE_FAN:
+      return n >= 3;
+   default:
+      return false;		/* polygons: edges of a split outline differ */
+   }
+}
+
+/*
+ * Vertices start .. start + count of an open primitive; above the
+ * submission size it ends at the next split point, the submission goes
+ * out and the primitive begins again with its last vertices (a fan with
+ * its centre, the part's first vertex: vbo copies it there)
+ */
+static void
+emit_run(struct impact_context *imp, struct vertex_buffer *VB, struct impact_vsrc *s,
+         GLenum mode, GLuint first, GLuint start, GLuint count)
+{
+   struct impact_cmdbuf *cb = &imp->cmd;
+   GLuint j;
+
+   for (j = start; j < start + count; j++) {
+      if (cb->used > IMPACT_FLUSH_WORDS && !imp->dl_capture && j >= start + 2 &&
+          split_point(mode, imp->prim_total)) {
+         impact_op0(cb, prim_end[mode]);
+         impact_flush_cmds(imp);
+         impact_op0(cb, prim_begin[mode]);
+         imp->prim_begin_pos = cb->used - 1;
+         imp->prim_total = 0;
+         switch (mode) {
+         case GL_LINE_STRIP:
+            emit_vertex(cb, s, vidx(VB, j - 1));
+            imp->prim_total = 1;
+            break;
+         case GL_TRIANGLE_STRIP:
+         case GL_QUAD_STRIP:
+            emit_vertex(cb, s, vidx(VB, j - 2));
+            emit_vertex(cb, s, vidx(VB, j - 1));
+            imp->prim_total = 2;
+            break;
+         case GL_TRIANGLE_FAN:
+            emit_vertex(cb, s, vidx(VB, first));
+            emit_vertex(cb, s, vidx(VB, j - 1));
+            imp->prim_total = 2;
+            break;
+         default:
+            break;
+         }
+      }
+      emit_vertex(cb, s, vidx(VB, j));
+      imp->prim_total++;
+   }
+}
+
 static void
 emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
            struct impact_vsrc *s)
@@ -938,6 +1012,14 @@ emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
        */
       if (mode != GL_LINE_LOOP) {
          cont = !prim->begin && imp->prim_mode == (int) mode;
+         /* at the submission size the primitive ends and starts again with
+          * the vertices vbo copied into this part (kernel limit 1 Mi words)
+          */
+         if (cont && cb->used > IMPACT_FLUSH_WORDS && !imp->dl_capture) {
+            impact_prim_close(imp);
+            impact_flush_cmds(imp);
+            cont = false;
+         }
          if (!cont)
             impact_prim_close(imp);
          /*
@@ -965,9 +1047,7 @@ emit_prims(struct impact_context *imp, struct vertex_buffer *VB,
             imp->prim_begin_pos = cb->used - 1;
             imp->prim_total = 0;
          }
-         for (j = start; j < start + count; j++)
-            emit_vertex(cb, s, vidx(VB, j));
-         imp->prim_total += count;
+         emit_run(imp, VB, s, mode, prim->start, start, count);
          if (prim->end) {
             impact_op0(cb, prim_end[mode]);
             imp->prim_mode = -1;
@@ -2104,7 +2184,21 @@ impactClear(struct gl_context *ctx, GLbitfield mask)
    if (scissor_empty(ctx))
       return;
 
+   /* buffers held on the host are cleared there and stay there */
+   {
+      const GLbitfield host = mask & impact_sw_owned(imp);
+
+      if (host) {
+         _swrast_Clear(ctx, host);
+         impact_sw_mark_dirty(imp, host);
+         mask &= ~host;
+         if (!mask)
+            return;
+      }
+   }
+   imp->sw_quiet = true;
    impact_validate_state(imp);
+   imp->sw_quiet = false;
    /*
     * a value the GE lost with a clobber (context switch, new board objects)
     * or Mesa changed without the dispatch (glPopAttrib) before its buffer [I]
