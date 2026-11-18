@@ -880,7 +880,8 @@ fast_persp_span(struct gl_context *ctx, SWspan *span,
 #define FASTTEX_FORMAT_RGBA MESA_FORMAT_A8B8G8R8_UNORM
 #endif
 
-#define FASTTEX_LOD_RUN 8	/* pixels between exact perspective divisions */
+#define FASTTEX_LOD_SHIFT 4
+#define FASTTEX_LOD_RUN (1 << FASTTEX_LOD_SHIFT)	/* pixels between exact perspective divisions */
 
 struct fasttex_level
 {
@@ -976,18 +977,15 @@ fasttex_lerp2(GLuint a, GLuint b, GLuint f)
    return ((a * (256 - f) + b * f + 0x00800080) >> 8) & 0x00ff00ff;
 }
 
-/* 1 / n in 0.16 for the steps of a partial run */
-static const GLuint fasttex_recip[FASTTEX_LOD_RUN + 1] = {
-   0, 65536, 32768, 21846, 16384, 13108, 10923, 9363, 8192
-};
-
-/* d / n for the run of n pixels: a shift for full runs */
+/* d / n for the run of n pixels: a shift for full runs, a multiply by
+ * 1 / n in 0.16 (rounded up) for the partial last one
+ */
 static inline GLint
 fasttex_step(GLint d, GLuint n)
 {
    if (n == FASTTEX_LOD_RUN)
-      return d >> 3;
-   return (GLint) (((int64_t) d * fasttex_recip[n]) >> 16);
+      return d >> FASTTEX_LOD_SHIFT;
+   return (GLint) (((int64_t) d * ((65535 + n) / n)) >> 16);
 }
 
 /*
