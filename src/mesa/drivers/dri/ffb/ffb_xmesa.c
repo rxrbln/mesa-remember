@@ -41,6 +41,7 @@
 #include "main/state.h"
 #include "main/version.h"
 #include "main/vtxfmt.h"
+#include "util/debug.h"
 #include "util/driconf.h"
 #include "util/u_memory.h"
 
@@ -54,6 +55,7 @@
 #include "drivers/common/meta.h"
 
 #include "utils.h"
+#include "dri_imaging.h"
 #include "GL/internal/dri_interface.h"
 
 #include "ffb_xmesa.h"
@@ -471,6 +473,9 @@ ffbCreateContext(gl_api api,
 	/* Exec table initialization requires the version to be computed */
 	_mesa_initialize_dispatch_tables(ctx);
 	_mesa_initialize_vbo_vtxfmt(ctx);
+	/* the imaging subset of Sun's extension list (FFB_IMAGING=0: off) */
+	if (env_var_as_boolean("FFB_IMAGING", true))
+		fmesa->imaging = dri_imaging_init(ctx);
 
 	*error = __DRI_CTX_ERROR_SUCCESS;
 	return GL_TRUE;
@@ -522,6 +527,8 @@ ffbDestroyContext(__DRIcontext *driContextPriv)
 	_tnl_DestroyContext(ctx);
 	_vbo_DestroyContext(ctx);
 	_swrast_DestroyContext(ctx);
+	if (fmesa->imaging)
+		dri_imaging_destroy(ctx);
 
 	/* free the Mesa context data */
 	_mesa_free_context_data(ctx, true);

@@ -96,6 +96,9 @@ typedef struct ffb_context_t {
 	struct ffb_renderbuffer	*stencil_rb;	/* Y of the depth view */
 	GLboolean		front_buffer_dirty;
 
+	/* the imaging subset on the host as Sun's library (dri_imaging) */
+	GLboolean		imaging;
+
 	/* Software rendering state, see ffb_span.c */
 	GLboolean		sw_active;
 	GLboolean		have_shadows;

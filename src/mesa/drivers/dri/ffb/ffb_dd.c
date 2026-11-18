@@ -34,7 +34,11 @@
 #include "main/framebuffer.h"
 #include "main/fbobject.h"
 #include "main/texformat.h"
+#include "main/glformats.h"
+#include "main/readpix.h"
+#include "swrast/swrast.h"
 #include "util/u_endian.h"
+#include "dri_imaging.h"
 #include "ffb_dd.h"
 #include "ffb_afb.h"
 #include "ffb_span.h"
@@ -74,6 +78,9 @@ static const GLubyte *ffbDDGetString(struct gl_context *ctx, GLenum name)
 
 	case GL_RENDERER:
 		return (GLubyte *) ffbGetRendererString(fmesa->ffbScreen);
+
+	case GL_EXTENSIONS:
+		return fmesa->imaging ? (const GLubyte *)dri_imaging_extensions(ctx) : NULL;
 
 	default:
 		return NULL;
@@ -261,6 +268,47 @@ static void ffbEndQuery(struct gl_context *ctx, struct gl_query_object *q)
 	q->Ready = GL_TRUE;
 }
 
+/*
+ * Imaging subset (SGI_color_table, EXT_convolution, EXT_histogram,
+ * SGI_color_matrix) on the host: the Elite3D has no imaging stage, Sun's
+ * oglSUNWafb applies the pixel transfer in the GL core (oglApplyPixelTransfer)
+ * and draws the result; the float microcode has no pixel opcode
+ */
+static bool ffb_imaging(struct gl_context *ctx, GLenum format)
+{
+	return FFB_CONTEXT(ctx)->imaging && _mesa_is_color_format(format) &&
+	       format != GL_COLOR_INDEX && dri_imaging_active(ctx);
+}
+
+static void ffbDDDrawPixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h,
+			    GLenum format, GLenum type, const struct gl_pixelstore_attrib *unpack,
+			    const GLvoid *pixels)
+{
+	if (ffb_imaging(ctx, format))
+		dri_imaging_draw_pixels(ctx, x, y, w, h, format, type, unpack, pixels);
+	else
+		_swrast_DrawPixels(ctx, x, y, w, h, format, type, unpack, pixels);
+}
+
+static void ffbDDCopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy, GLsizei w,
+			    GLsizei h, GLint dstx, GLint dsty, GLenum type)
+{
+	if (type == GL_COLOR && ffb_imaging(ctx, GL_RGBA))
+		dri_imaging_copy_pixels(ctx, srcx, srcy, w, h, dstx, dsty);
+	else
+		_swrast_CopyPixels(ctx, srcx, srcy, w, h, dstx, dsty, type);
+}
+
+static void ffbDDReadPixels(struct gl_context *ctx, GLint x, GLint y, GLsizei w, GLsizei h,
+			    GLenum format, GLenum type, const struct gl_pixelstore_attrib *pack,
+			    GLvoid *pixels)
+{
+	if (ffb_imaging(ctx, format))
+		dri_imaging_read_pixels(ctx, x, y, w, h, format, type, pack, pixels);
+	else
+		_mesa_readpixels(ctx, x, y, w, h, format, type, pack, pixels);
+}
+
 void ffbDDInitDriverFuncs(struct dd_function_table *functions)
 {
 	functions->BeginQuery = ffbBeginQuery;
@@ -271,5 +319,8 @@ void ffbDDInitDriverFuncs(struct dd_function_table *functions)
 	functions->Flush	= ffbDDFlush;
 	functions->Finish	= ffbDDFinish;
 	functions->Bitmap	= ffbDDBitmap;
+	functions->DrawPixels	= ffbDDDrawPixels;
+	functions->CopyPixels	= ffbDDCopyPixels;
+	functions->ReadPixels	= ffbDDReadPixels;
 	ffbAfbInitTextureFuncs(functions);
 }
