@@ -894,8 +894,10 @@ struct fasttex_level
 
 struct fasttex_info
 {
-   GLuint comps;		/* bytes per texel: 3 RGB, 4 RGBA or RGBX */
-   GLboolean has_alpha;
+   GLuint comps;		/* bytes per texel: 1 L/I/A, 2 LA, 3 RGB, 4 RGBA or RGBX */
+   GLenum one;			/* the channel of a 1-byte texel: GL_LUMINANCE, GL_INTENSITY, GL_ALPHA */
+   GLenum base;			/* the base format: the environment's rules */
+   GLboolean has_alpha;		/* the texture gives alpha (RGBA, LA, A, I) */
    GLenum envmode;
    GLboolean repeat_s, repeat_t;
    GLboolean min_linear, mag_linear, mip_linear;
@@ -944,6 +946,26 @@ fasttex_row(const struct fasttex_level *l, GLint j)
 #define FT_HI(p)	((p) & 0xff)
 #endif
 
+/* lane words of a 1-, 2- or 3-byte texel at p (RGB, L A, or one channel) */
+static inline __attribute__((always_inline)) void
+fasttex_lanes(const struct fasttex_info *info, const GLuint comps, const GLubyte *p,
+              GLuint out[2])
+{
+   if (comps == 3) {
+      out[0] = FT_P0(p[0], p[2]);
+      out[1] = FT_P1(p[1], 255);
+   } else if (comps == 2) {
+      out[0] = FT_P0(p[0], p[0]);
+      out[1] = FT_P1(p[0], p[1]);
+   } else if (info->one == GL_ALPHA) {
+      out[0] = 0;
+      out[1] = FT_P1(0, p[0]);
+   } else {
+      out[0] = FT_P0(p[0], p[0]);
+      out[1] = FT_P1(p[0], info->one == GL_INTENSITY ? p[0] : 255);
+   }
+}
+
 /*
  * The texel at (s, t) of level lv as its two lane words: bilinear weights of
  * 8 bits summing to 256 keep every lane below 65536 (integer multiplies do
@@ -968,8 +990,7 @@ fasttex_sample2(const struct fasttex_info *info, const GLuint comps, GLuint lv,
          out[0] = FT_W0(w);
          out[1] = FT_W1(w);
       } else {
-         out[0] = FT_P0(p[0], p[2]);
-         out[1] = FT_P1(p[1], 255);
+         fasttex_lanes(info, comps, p, out);
       }
    } else {
       const GLint sf = s - 0x8000, tf = t - 0x8000;
@@ -992,14 +1013,15 @@ fasttex_sample2(const struct fasttex_info *info, const GLuint comps, GLuint lv,
          out[1] = ((FT_W1(t00) * w00 + FT_W1(t01) * w01 + FT_W1(t10) * w10 +
                     FT_W1(t11) * w11 + 0x00800080) >> 8) & 0x00ff00ff;
       } else {
-         const GLubyte *p00 = r0 + i0 * 3, *p01 = r0 + i1 * 3;
-         const GLubyte *p10 = r1 + i0 * 3, *p11 = r1 + i1 * 3;
+         GLuint q00[2], q01[2], q10[2], q11[2];
 
-         out[0] = ((FT_P0(p00[0], p00[2]) * w00 + FT_P0(p01[0], p01[2]) * w01 +
-                    FT_P0(p10[0], p10[2]) * w10 + FT_P0(p11[0], p11[2]) * w11 +
+         fasttex_lanes(info, comps, r0 + i0 * comps, q00);
+         fasttex_lanes(info, comps, r0 + i1 * comps, q01);
+         fasttex_lanes(info, comps, r1 + i0 * comps, q10);
+         fasttex_lanes(info, comps, r1 + i1 * comps, q11);
+         out[0] = ((q00[0] * w00 + q01[0] * w01 + q10[0] * w10 + q11[0] * w11 +
                     0x00800080) >> 8) & 0x00ff00ff;
-         out[1] = ((FT_P1(p00[1], 255) * w00 + FT_P1(p01[1], 255) * w01 +
-                    FT_P1(p10[1], 255) * w10 + FT_P1(p11[1], 255) * w11 +
+         out[1] = ((q00[1] * w00 + q01[1] * w01 + q10[1] * w10 + q11[1] * w11 +
                     0x00800080) >> 8) & 0x00ff00ff;
       }
    }
@@ -1059,6 +1081,12 @@ fasttex_env4(const struct fasttex_info *info, GLuint r, GLuint g, GLuint b, GLui
 {
    const GLboolean rgba = info->has_alpha;
 
+   /* GL 1.2 table 3.18: alpha textures keep the fragment colour */
+   if (info->base == GL_ALPHA) {
+      o[0] = r; o[1] = g; o[2] = b;
+      o[3] = info->envmode == GL_REPLACE ? t[3] : FASTTEX_MUL(a, t[3]);
+      return;
+   }
    switch (info->envmode) {
    case GL_REPLACE:
       o[0] = t[0]; o[1] = t[1]; o[2] = t[2];
@@ -1084,13 +1112,18 @@ fasttex_env4(const struct fasttex_info *info, GLuint r, GLuint g, GLuint b, GLui
       o[0] = MIN2(r + t[0], 255);
       o[1] = MIN2(g + t[1], 255);
       o[2] = MIN2(b + t[2], 255);
-      o[3] = rgba ? FASTTEX_MUL(a, t[3]) : a;
+      /* intensity: Af + It */
+      o[3] = info->base == GL_INTENSITY ? MIN2(a + t[3], 255) :
+             rgba ? FASTTEX_MUL(a, t[3]) : a;
       break;
    default: /* GL_BLEND */
       o[0] = MIN2(FASTTEX_MUL(r, 255 - t[0]) + FASTTEX_MUL(info->env[0], t[0]), 255);
       o[1] = MIN2(FASTTEX_MUL(g, 255 - t[1]) + FASTTEX_MUL(info->env[1], t[1]), 255);
       o[2] = MIN2(FASTTEX_MUL(b, 255 - t[2]) + FASTTEX_MUL(info->env[2], t[2]), 255);
-      o[3] = rgba ? FASTTEX_MUL(a, t[3]) : a;
+      /* intensity: Af (1 - It) + Ac It */
+      o[3] = info->base == GL_INTENSITY ?
+             MIN2(FASTTEX_MUL(a, 255 - t[3]) + FASTTEX_MUL(info->env[3], t[3]), 255) :
+             rgba ? FASTTEX_MUL(a, t[3]) : a;
       break;
    }
 }
@@ -1513,13 +1546,17 @@ fasttex_span(struct gl_context *ctx, SWspan *span, const struct fasttex_info *in
    }
 
 #ifdef FASTTEX_VIS
-   if (info->comps == 4 && (info->envmode == GL_MODULATE ||
-                            info->envmode == GL_REPLACE)) {
+   if (info->comps == 4 && info->base != GL_ALPHA &&
+       (info->envmode == GL_MODULATE || info->envmode == GL_REPLACE)) {
       __builtin_vis_write_gsr(3 << 3);
       fasttex_span_comps(ctx, span, info, 4, GL_TRUE, fog, pixel_fog, fogc);
    } else
 #endif
-   if (info->comps == 3)
+   if (info->comps == 1)
+      fasttex_span_comps(ctx, span, info, 1, GL_FALSE, fog, pixel_fog, fogc);
+   else if (info->comps == 2)
+      fasttex_span_comps(ctx, span, info, 2, GL_FALSE, fog, pixel_fog, fogc);
+   else if (info->comps == 3)
       fasttex_span_comps(ctx, span, info, 3, GL_FALSE, fog, pixel_fog, fogc);
    else
       fasttex_span_comps(ctx, span, info, 4, GL_FALSE, fog, pixel_fog, fogc);
@@ -1534,6 +1571,39 @@ fasttex_span(struct gl_context *ctx, SWspan *span, const struct fasttex_info *in
    _swrast_write_rgba_span(ctx, span);
    swrast->_FogEnabled = fogSave;
    ctx->Texture._EnabledCoordUnits = texEnableSave;
+}
+
+/* texel layout and environment rules of the base image */
+static void
+fasttex_layout(const struct gl_texture_image *img, struct fasttex_info *info)
+{
+   const GLenum b = img->_BaseFormat;
+
+   switch (img->TexFormat) {
+   case MESA_FORMAT_RGB_UNORM8:
+      info->comps = 3;
+      break;
+   case MESA_FORMAT_LA_UNORM8:
+      info->comps = 2;
+      break;
+   case MESA_FORMAT_L_UNORM8:
+      info->comps = 1;
+      info->one = GL_LUMINANCE;
+      break;
+   case MESA_FORMAT_I_UNORM8:
+      info->comps = 1;
+      info->one = GL_INTENSITY;
+      break;
+   case MESA_FORMAT_A_UNORM8:
+      info->comps = 1;
+      info->one = GL_ALPHA;
+      break;
+   default:
+      info->comps = 4;
+      break;
+   }
+   info->base = b;
+   info->has_alpha = b == GL_RGBA || b == GL_LUMINANCE_ALPHA || b == GL_INTENSITY || b == GL_ALPHA;
 }
 
 /* Whether fast_texture_triangle can draw with the current state */
@@ -1569,13 +1639,23 @@ fasttex_usable(struct gl_context *ctx)
        !util_is_power_of_two_nonzero(img->Height) ||
        !swrast_texture_image_const(img)->ImageSlices)
       return GL_FALSE;
+   /* texel layouts and the base formats they can hold */
    switch (img->TexFormat) {
    case MESA_FORMAT_RGB_UNORM8:
-      return img->_BaseFormat == GL_RGB;
-   case MESA_FORMAT_RGBA_UNORM8:
-      return img->_BaseFormat == GL_RGBA || img->_BaseFormat == GL_RGB;
    case FASTTEX_FORMAT_RGBX:
-      return img->_BaseFormat == GL_RGB;
+      return img->_BaseFormat == GL_RGB || img->_BaseFormat == GL_LUMINANCE;
+   case MESA_FORMAT_RGBA_UNORM8:
+      return img->_BaseFormat == GL_RGBA || img->_BaseFormat == GL_RGB ||
+             img->_BaseFormat == GL_LUMINANCE || img->_BaseFormat == GL_LUMINANCE_ALPHA ||
+             img->_BaseFormat == GL_INTENSITY || img->_BaseFormat == GL_ALPHA;
+   case MESA_FORMAT_L_UNORM8:
+      return img->_BaseFormat == GL_LUMINANCE;
+   case MESA_FORMAT_LA_UNORM8:
+      return img->_BaseFormat == GL_LUMINANCE_ALPHA;
+   case MESA_FORMAT_I_UNORM8:
+      return img->_BaseFormat == GL_INTENSITY;
+   case MESA_FORMAT_A_UNORM8:
+      return img->_BaseFormat == GL_ALPHA;
    default:
       return GL_FALSE;
    }
@@ -1598,9 +1678,7 @@ fasttex_usable(struct gl_context *ctx)
    const GLenum minf = samp->Attrib.MinFilter;				\
    const GLint base = obj->Attrib.BaseLevel;				\
    GLint lv;								\
-   info.comps = _mesa_base_tex_image(obj)->TexFormat ==			\
-                MESA_FORMAT_RGB_UNORM8 ? 3 : 4;				\
-   info.has_alpha = _mesa_base_tex_image(obj)->_BaseFormat == GL_RGBA;	\
+   fasttex_layout(_mesa_base_tex_image(obj), &info);			\
    info.envmode = ffUnit->EnvMode;					\
    info.repeat_s = samp->Attrib.WrapS == GL_REPEAT;			\
    info.repeat_t = samp->Attrib.WrapT == GL_REPEAT;			\
