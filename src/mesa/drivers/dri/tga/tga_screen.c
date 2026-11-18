@@ -38,8 +38,14 @@ static const __DRIconfigOptionsExtension tga_config_options = {
 	.getXml = tga_driconf_get_xml,
 };
 
-/* 24-bit colour in 32-bit pixels, Z24 + stencil 8 in one 32-bit word */
-static const __DRIconfig **tga_fill_in_modes(void)
+/* 24-bit colour in 32-bit pixels or 3/3/2 on 8-plane boards (the vendor's
+ * R3@5 G3@2 B2@0 pixel formats), Z24 + stencil 8 in one 32-bit word */
+static mesa_format tga_color_format(int cpp)
+{
+	return cpp == 1 ? MESA_FORMAT_B2G3R3_UNORM : MESA_FORMAT_B8G8R8X8_UNORM;
+}
+
+static const __DRIconfig **tga_fill_in_modes(int cpp)
 {
 	static const GLenum back_buffer_modes[] = {
 		__DRI_ATTRIB_SWAP_NONE, __DRI_ATTRIB_SWAP_UNDEFINED
@@ -49,7 +55,7 @@ static const __DRIconfig **tga_fill_in_modes(void)
 	uint8_t msaa_samples_array[1] = { 0 };
 	__DRIconfig **configs;
 
-	configs = driCreateConfigs(MESA_FORMAT_B8G8R8X8_UNORM,
+	configs = driCreateConfigs(tga_color_format(cpp),
 		depth_bits, stencil_bits, ARRAY_SIZE(depth_bits),
 		back_buffer_modes, ARRAY_SIZE(back_buffer_modes),
 		msaa_samples_array, ARRAY_SIZE(msaa_samples_array),
@@ -191,10 +197,11 @@ static const __DRIconfig **tga_init_screen(__DRIscreen *driScreen)
 			 &screen->vram_avail) || !screen->vram_avail)
 		screen->vram_avail = screen->vram_size;
 
-	if (cpp != 4) {
-		fprintf(stderr, "tga: 8-plane boards are not supported yet\n");
+	if (cpp != 1 && cpp != 4) {
+		fprintf(stderr, "tga: display of %u bytes per pixel\n", (unsigned)cpp);
 		goto fail;
 	}
+	screen->cpp = cpp;
 
 	if (!tga_bo_manager_init(&screen->bom, driScreen->fd))
 		goto fail;
@@ -204,7 +211,7 @@ static const __DRIconfig **tga_init_screen(__DRIscreen *driScreen)
 
 	driScreen->extensions = tgaScreenExtensions;
 	driScreen->max_gl_compat_version = 13;
-	return tga_fill_in_modes();
+	return tga_fill_in_modes(cpp);
 fail:
 	free(screen);
 	driScreen->driverPrivate = NULL;
@@ -216,6 +223,8 @@ static GLboolean tga_create_buffer(__DRIscreen *driScrnPriv,
 				   const struct gl_config *mesaVis,
 				   GLboolean isPixmap)
 {
+	tgaScreenPtr screen = driScrnPriv->driverPrivate;
+	const mesa_format format = tga_color_format(screen->cpp);
 	struct tga_framebuffer *tfb;
 
 	if (isPixmap)
@@ -227,14 +236,12 @@ static GLboolean tga_create_buffer(__DRIscreen *driScrnPriv,
 
 	_mesa_initialize_window_framebuffer(&tfb->base, mesaVis);
 
-	tfb->color_rb[0] = tga_create_renderbuffer(MESA_FORMAT_B8G8R8X8_UNORM,
-						   driDrawPriv);
+	tfb->color_rb[0] = tga_create_renderbuffer(format, driDrawPriv);
 	_mesa_attach_and_own_rb(&tfb->base, BUFFER_FRONT_LEFT,
 				&tfb->color_rb[0]->base.Base);
 
 	if (mesaVis->doubleBufferMode) {
-		tfb->color_rb[1] = tga_create_renderbuffer(MESA_FORMAT_B8G8R8X8_UNORM,
-							   driDrawPriv);
+		tfb->color_rb[1] = tga_create_renderbuffer(format, driDrawPriv);
 		_mesa_attach_and_own_rb(&tfb->base, BUFFER_BACK_LEFT,
 					&tfb->color_rb[1]->base.Base);
 	}

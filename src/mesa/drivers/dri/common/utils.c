@@ -230,6 +230,9 @@ driCreateConfigs(mesa_format format,
       /* MESA_FORMAT_R5G5B5A1_UNORM: red in the low bits as the SGI 15-bit TrueColor visuals */
       {{ 0x0000001F, 0x000003E0, 0x00007C00, 0x00008000 },
        { 0, 5, 10, 15 }},
+      /* MESA_FORMAT_B2G3R3_UNORM: 8-bit 3/3/2 TrueColor */
+      {{ 0x000000E0, 0x0000001C, 0x00000003, 0x00000000 },
+       { 5, 2, 0, -1 }},
    };
 
    const uint32_t * masks;
@@ -270,6 +273,10 @@ driCreateConfigs(mesa_format format,
    case MESA_FORMAT_R5G5B5A1_UNORM:
       masks = format_table[15].masks;
       shifts = format_table[15].shifts;
+      break;
+   case MESA_FORMAT_B2G3R3_UNORM:
+      masks = format_table[16].masks;
+      shifts = format_table[16].shifts;
       break;
    case MESA_FORMAT_B8G8R8X8_UNORM:
    case MESA_FORMAT_B8G8R8X8_SRGB:

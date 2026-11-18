@@ -205,11 +205,11 @@ void tga_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
 	    (_mesa_is_front_buffer_drawing(&tfb->base) ||
 	     _mesa_is_front_buffer_reading(&tfb->base) || !tfb->color_rb[1])) {
 		attachments[i++] = __DRI_BUFFER_FRONT_LEFT;
-		attachments[i++] = 32;
+		attachments[i++] = tscreen->cpp * 8;
 	}
 	if (tfb->color_rb[1]) {
 		attachments[i++] = __DRI_BUFFER_BACK_LEFT;
-		attachments[i++] = 32;
+		attachments[i++] = tscreen->cpp * 8;
 	}
 
 	buffers = screen->dri2.loader->getBuffersWithFormat(drawable,

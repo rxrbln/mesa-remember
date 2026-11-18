@@ -48,9 +48,10 @@ void tgaCalcViewport(struct gl_context *ctx)
 	m[MAT_TZ] = translate[2] * depth_max;
 }
 
-static GLboolean tga_render_target(const struct tga_renderbuffer *rb)
+static GLboolean tga_render_target(const tgaContextPtr tmesa,
+				   const struct tga_renderbuffer *rb)
 {
-	return rb && rb->bo && rb->cpp == 4 && !(rb->pitch % 4) &&
+	return rb && rb->bo && rb->cpp == tmesa->screen->cpp && !(rb->pitch % 4) &&
 	       rb->base.Base.Width <= TGA_MAX_COORD &&
 	       rb->base.Base.Height <= TGA_MAX_COORD;
 }
@@ -65,7 +66,7 @@ void tgaUpdateDrawBuffer(struct gl_context *ctx)
 	    fb->_ColorDrawBuffers[0])
 		rb = tga_renderbuffer(fb->_ColorDrawBuffers[0]);
 
-	tmesa->draw_rb = tga_render_target(rb) ? rb : NULL;
+	tmesa->draw_rb = tga_render_target(tmesa, rb) ? rb : NULL;
 	tmesa->depth_rb = _mesa_is_winsys_fbo(fb) ?
 		((struct tga_framebuffer *)fb)->depth_rb : NULL;
 	FALLBACK(tmesa, TGA_FALLBACK_DRAW_BUFFER, !tmesa->draw_rb);
@@ -216,9 +217,15 @@ void tgaUpdateHwState(struct gl_context *ctx)
 	tmesa->flat = ctx->Light.ShadeModel == GL_FLAT;
 	tmesa->rop = ctx->Color.ColorLogicOpEnabled ?
 		     ctx->Color.LogicOp - GL_CLEAR : 3;
-	tmesa->planemask = ((mask & 1) ? 0xff0000 : 0) |
-			   ((mask & 2) ? 0x00ff00 : 0) |
-			   ((mask & 4) ? 0x0000ff : 0);
+	/* 3/3/2 at 8 bpp: R 7:5, G 4:2, B 1:0 in every byte */
+	tmesa->dither = tmesa->screen->cpp == 1;
+	if (tmesa->dither)
+		tmesa->planemask = (((mask & 1) ? 0xe0 : 0) | ((mask & 2) ? 0x1c : 0) |
+				    ((mask & 4) ? 0x03 : 0)) * 0x01010101;
+	else
+		tmesa->planemask = ((mask & 1) ? 0xff0000 : 0) |
+				   ((mask & 2) ? 0x00ff00 : 0) |
+				   ((mask & 4) ? 0x0000ff : 0);
 
 	tga_update_cull(ctx);
 	tmesa->dirty |= TGA_UPLOAD_STATE;

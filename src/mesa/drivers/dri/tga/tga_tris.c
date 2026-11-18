@@ -32,12 +32,23 @@ static const GLenum reduced_prim[GL_POLYGON + 1] = {
 	GL_TRIANGLES, GL_TRIANGLES, GL_TRIANGLES, GL_TRIANGLES
 };
 
-/* 8.12 colour and 24.12 Z, with the start rounding of undithered spans */
+/* 8.12 colour and 24.12 Z; start rounding 0x800 undithered, 0x400 with
+ * the dither as the vendor's smooth lines (func_100d4670) */
 #define TGA_COLOR_ONE		4096.0
 #define TGA_COLOR_MAX		0xfffff
-#define TGA_COLOR_BIAS		0x800
+#define TGA_COLOR_BIAS		(tmesa->dither ? 0x400 : 0x800)
 #define TGA_Z_ONE		4096.0
 #define TGA_Z_MAX		((int64_t)0xffffff << 12)
+
+/* Flat colour register value of a 0xAARRGGBB vertex colour: 24-bit, or
+ * 3/3/2 in every byte at 8 bpp */
+static inline uint32_t tga_fg(const tgaContextPtr tmesa, GLuint c)
+{
+	if (!tmesa->dither)
+		return c & 0x00ffffff;
+	return (((c >> 16) & 0xe0) | ((c >> 11) & 0x1c) | ((c >> 6) & 0x03)) *
+	       0x01010101;
+}
 
 static inline int tga_ifloor(double d)
 {
@@ -80,7 +91,9 @@ static inline int64_t tga_span_start(int64_t s, int64_t d, unsigned n,
 static uint32_t *tga_begin_prim(tgaContextPtr tmesa, GLboolean smooth,
 				unsigned type, unsigned ndw)
 {
-	const GLuint mode = tmesa->mode | (smooth ? TGA_MODE_CINTER : 0);
+	/* the dither is part of the interpolating modes (0x2e, 0x3e) */
+	const GLuint mode = tmesa->mode | (smooth ? TGA_MODE_CINTER |
+		(tmesa->dither ? TGA_MODE_DITHER : 0) : 0);
 	uint32_t *pkt;
 
 	if (!tmesa->draw_rb || !tmesa->draw_rb->bo)
@@ -308,7 +321,7 @@ static void tga_draw_triangle(tgaContextPtr tmesa, tgaVertex *v0,
 		sp.hdr.dbdx = pb.dx;
 	} else {
 		sp.hdr.flags |= TGA_SPANS_FG;
-		sp.hdr.fg = pv & 0x00ffffff;
+		sp.hdr.fg = tga_fg(tmesa, pv);
 	}
 	if (tmesa->depth_test) {
 		for (i = 0; i < 3; i++)
@@ -450,7 +463,7 @@ static void tga_draw_line(tgaContextPtr tmesa, tgaVertexPtr v0, tgaVertexPtr v1)
 		p.flags |= TGA_LINES_SMOOTH;
 	} else {
 		p.flags |= TGA_LINES_FG;
-		p.fg = v1->v.color & 0x00ffffff;
+		p.fg = tga_fg(tmesa, v1->v.color);
 	}
 	memcpy(pkt, &p, sizeof(p));
 	w = pkt + hdr;
@@ -504,7 +517,7 @@ static void tga_draw_point(tgaContextPtr tmesa, tgaVertexPtr v0)
 	memset(&sp, 0, sizeof(sp));
 	sp.tmesa = tmesa;
 	sp.hdr.flags = TGA_SPANS_FG;
-	sp.hdr.fg = v0->v.color & 0x00ffffff;
+	sp.hdr.fg = tga_fg(tmesa, v0->v.color);
 	if (tmesa->depth_test)
 		sp.hdr.flags |= cpu_z ? TGA_SPANS_MASK : TGA_SPANS_Z;
 

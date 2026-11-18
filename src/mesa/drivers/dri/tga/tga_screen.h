@@ -11,6 +11,7 @@ typedef struct tga_screen {
 	int chipset;			/* PCI device ID 0x0004 TGA, 0x000d TGA2 */
 	int revision;
 	int board;			/* TGA_BOARD_* */
+	int cpp;			/* of the display: 1 (3/3/2) or 4 */
 	uint64_t vram_size;		/* video memory for buffer objects */
 	uint64_t vram_avail;		/* of it beside the display reservation */
 	__DRIscreen *driScreen;

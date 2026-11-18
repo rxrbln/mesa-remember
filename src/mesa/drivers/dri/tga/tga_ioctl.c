@@ -64,7 +64,7 @@ static GLboolean tgaEmitState(tgaContextPtr tmesa)
 	st->color_pitch = rb->pitch;
 	st->width = rb->base.Base.Width;
 	st->height = rb->base.Base.Height;
-	st->format = TGA_FMT_32;
+	st->format = rb->cpp == 1 ? TGA_FMT_8 : TGA_FMT_32;
 	if (tmesa->state_mode & TGA_MODE_Z) {
 		st->depth_bo = tga_cmdbuf_add_bo(&tmesa->cmdbuf, drb->bo,
 						 TGA_SUBMIT_BO_READ |
@@ -128,7 +128,7 @@ void tgaWaitRenderbuffer(tgaContextPtr tmesa, struct tga_renderbuffer *rb)
 
 static GLboolean tgaTarget(const struct tga_renderbuffer *rb)
 {
-	return rb && rb->bo && rb->cpp == 4 && !(rb->pitch % 4) &&
+	return rb && rb->bo && (rb->cpp == 1 || rb->cpp == 4) && !(rb->pitch % 4) &&
 	       rb->base.Base.Width <= TGA_MAX_COORD &&
 	       rb->base.Base.Height <= TGA_MAX_COORD;
 }
@@ -150,7 +150,7 @@ static GLboolean tgaFillBuffer(tgaContextPtr tmesa, struct tga_renderbuffer *rb,
 	fill->bo = tga_cmdbuf_add_bo(&tmesa->cmdbuf, rb->bo, TGA_SUBMIT_BO_WRITE);
 	fill->offset = 0;
 	fill->pitch = rb->pitch;
-	fill->format = TGA_FMT_32;
+	fill->format = rb->cpp == 1 ? TGA_FMT_8 : TGA_FMT_32;
 	fill->x = x;
 	fill->y = y;
 	fill->width = w;
@@ -219,7 +219,10 @@ static void tgaClear(struct gl_context *ctx, GLbitfield mask)
 		_mesa_pack_float_rgba_row(rb->Format, 1,
 			(const GLfloat (*)[4])ctx->Color.ClearColor.f, &packed);
 		if (tgaFillBuffer(tmesa, tga_renderbuffer(rb), cx, cy, cw, ch,
-				  packed & 0xffffff,
+				  tmesa->dither ? packed & 0xff : packed & 0xffffff,
+				  tmesa->dither ?
+				  ((cmask & 1) ? 0xe0 : 0) | ((cmask & 2) ? 0x1c : 0) |
+				  ((cmask & 4) ? 0x03 : 0) :
 				  ((cmask & 1) ? 0xff0000 : 0) |
 				  ((cmask & 2) ? 0x00ff00 : 0) |
 				  ((cmask & 4) ? 0x0000ff : 0))) {
@@ -316,7 +319,7 @@ static GLboolean tgaBlit(tgaContextPtr tmesa,
 					 TGA_SUBMIT_BO_WRITE);
 	copy->dst_offset = 0;
 	copy->dst_pitch = dst->pitch;
-	copy->format = TGA_FMT_32;
+	copy->format = dst->cpp == 1 ? TGA_FMT_8 : TGA_FMT_32;
 	copy->src_x = srcx;
 	copy->src_y = srcy;
 	copy->dst_x = dstx;
