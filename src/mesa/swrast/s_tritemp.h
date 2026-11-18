@@ -102,11 +102,14 @@
  * Some code we unfortunately need to prevent negative interpolated colors.
  */
 #ifndef CLAMP_INTERPOLANT
+/* a constant channel (step 0, e.g. flat white) needs no end value multiply */
 #define CLAMP_INTERPOLANT(CHANNEL, CHANNELSTEP, LEN)		\
 do {								\
-   GLfixed endVal = span.CHANNEL + (LEN) * span.CHANNELSTEP;	\
-   if (endVal < 0) {						\
-      span.CHANNEL -= endVal;					\
+   if (span.CHANNELSTEP) {					\
+      GLfixed endVal = span.CHANNEL + (LEN) * span.CHANNELSTEP;	\
+      if (endVal < 0) {						\
+         span.CHANNEL -= endVal;				\
+      }								\
    }								\
    if (span.CHANNEL < 0) {					\
       span.CHANNEL = 0;						\

@@ -911,6 +911,7 @@ struct fasttex_info
    GLubyte env[4];
    GLboolean store;		/* the spans are stored here, not by swrast */
    GLuint blend;		/* FASTTEX_BLEND_* of the direct store */
+   GLuint fogc[3];		/* fog colour in 8 bits */
    struct fasttex_level level[MAX_TEXTURE_LEVELS];
 };
 
@@ -1044,9 +1045,15 @@ fasttex_lerp2(GLuint a, GLuint b, GLuint f)
 static inline GLint
 fasttex_step(GLint d, GLuint n)
 {
+   /* (65535 + n) / n without the divide (n <= FASTTEX_LOD_RUN) */
+   static const GLuint recip[FASTTEX_LOD_RUN + 1] = {
+      0, 65536, 32768, 21846, 16384, 13108, 10923, 9363, 8192, 7282, 6554, 5958, 5462,
+      5042, 4682, 4370, 4096
+   };
+
    if (n == FASTTEX_LOD_RUN)
       return d >> FASTTEX_LOD_SHIFT;
-   return (GLint) (((int64_t) d * ((65535 + n) / n)) >> 16);
+   return (GLint) (((int64_t) d * recip[n]) >> 16);
 }
 
 /*
@@ -1590,8 +1597,11 @@ fasttex_early_z(struct gl_context *ctx, SWspan *span)
 
    if (span->y < fb->_Ymin || span->y >= fb->_Ymax || i0 >= i1)
       return GL_FALSE;
-   memset(mask, 0, i0);
-   memset(mask + i1, 0, n - i1);
+   /* outside the clip, usually empty: no call */
+   if (i0)
+      memset(mask, 0, i0);
+   if (n > i1)
+      memset(mask + i1, 0, n - i1);
    if (!ctx->Depth.Test) {
       memset(mask + i0, 1, i1 - i0);
       return GL_TRUE;
@@ -1669,7 +1679,7 @@ fasttex_span(struct gl_context *ctx, SWspan *span, const struct fasttex_info *in
    const GLboolean fogSave = swrast->_FogEnabled;
    const GLboolean fog = fogSave;
    const GLboolean pixel_fog = swrast->_PreferPixelFog;
-   GLuint fogc[3] = { 0, 0, 0 };
+   const GLuint *fogc = info->fogc;
    const GLubyte *mask = NULL;
    GLuint *fbdst = NULL, keep = ~0u;
    GLboolean xbgr = GL_FALSE;
@@ -1696,11 +1706,6 @@ fasttex_span(struct gl_context *ctx, SWspan *span, const struct fasttex_info *in
 #else
          keep = 0x00ffffff;
 #endif
-   }
-   if (fog) {
-      fogc[0] = (GLuint) (CLAMP(ctx->Fog.Color[0], 0.0f, 1.0f) * 255.0f);
-      fogc[1] = (GLuint) (CLAMP(ctx->Fog.Color[1], 0.0f, 1.0f) * 255.0f);
-      fogc[2] = (GLuint) (CLAMP(ctx->Fog.Color[2], 0.0f, 1.0f) * 255.0f);
    }
 
 #ifdef FASTTEX_VIS
@@ -1898,6 +1903,9 @@ fasttex_usable(struct gl_context *ctx)
    if (info.max_lod > (GLfloat) (info.nlevels - 1) && info.mipmap)	\
       info.max_lod = (GLfloat) (info.nlevels - 1);			\
    info.store = fasttex_store_usable(ctx);					\
+   info.fogc[0] = (GLuint) (CLAMP(ctx->Fog.Color[0], 0.0f, 1.0f) * 255.0f);	\
+   info.fogc[1] = (GLuint) (CLAMP(ctx->Fog.Color[1], 0.0f, 1.0f) * 255.0f);	\
+   info.fogc[2] = (GLuint) (CLAMP(ctx->Fog.Color[2], 0.0f, 1.0f) * 255.0f);	\
    info.blend = fasttex_blend_mode(ctx);
 
 #define RENDER_SPAN( span )			\
