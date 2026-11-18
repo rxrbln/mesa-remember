@@ -641,11 +641,10 @@ _swrast_clear_depth_buffer(struct gl_context *ctx)
    width  = ctx->DrawBuffer->_Xmax - ctx->DrawBuffer->_Xmin;
    height = ctx->DrawBuffer->_Ymax - ctx->DrawBuffer->_Ymin;
 
+   /* the stencil bits of packed depth/stencil are kept, X8 bits are not */
    mapMode = GL_MAP_WRITE_BIT;
    if (rb->Format == MESA_FORMAT_Z24_UNORM_S8_UINT ||
-       rb->Format == MESA_FORMAT_Z24_UNORM_X8_UINT ||
-       rb->Format == MESA_FORMAT_S8_UINT_Z24_UNORM ||
-       rb->Format == MESA_FORMAT_X8_UINT_Z24_UNORM) {
+       rb->Format == MESA_FORMAT_S8_UINT_Z24_UNORM) {
       mapMode |= GL_MAP_READ_BIT;
    }
 
@@ -685,10 +684,7 @@ _swrast_clear_depth_buffer(struct gl_context *ctx)
          GLuint clearVal = 0;
          _mesa_pack_float_z_row(rb->Format, 1, &clear, &clearVal);
          for (i = 0; i < height; i++) {
-            GLuint *row = (GLuint *) map;
-            for (j = 0; j < width; j++) {
-               row[j] = clearVal;
-            }
+            _swrast_fill32((GLuint *) map, width, clearVal);
             map += rowStride;
          }
       }
@@ -709,6 +705,14 @@ _swrast_clear_depth_buffer(struct gl_context *ctx)
             mask = 0xff;
 
          _mesa_pack_float_z_row(rb->Format, 1, &clear, &clearVal);
+         if (!(mapMode & GL_MAP_READ_BIT)) {
+            /* X8: whole words */
+            for (i = 0; i < height; i++) {
+               _swrast_fill32((GLuint *) map, width, clearVal);
+               map += rowStride;
+            }
+            break;
+         }
          for (i = 0; i < height; i++) {
             GLuint *row = (GLuint *) map;
             for (j = 0; j < width; j++) {

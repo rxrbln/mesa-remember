@@ -365,6 +365,26 @@ CONST_SWRAST_CONTEXT(const struct gl_context *ctx)
  * For drivers that rely on swrast for fallback rendering, this is the
  * driver's opportunity to map renderbuffers and textures.
  */
+/* n 32-bit words of value v from row, 64-bit stores where aligned (clears) */
+static inline void
+_swrast_fill32(GLuint *row, GLuint n, GLuint v)
+{
+   if (n && ((uintptr_t) row & 7)) {
+      *row++ = v;
+      n--;
+   }
+   {
+      const uint64_t v2 = (uint64_t) v << 32 | v;
+      uint64_t *r2 = (uint64_t *) row;
+      GLuint k;
+
+      for (k = 0; k < n / 2; k++)
+         r2[k] = v2;
+   }
+   if (n & 1)
+      row[n - 1] = v;
+}
+
 static inline void
 swrast_render_start(struct gl_context *ctx)
 {

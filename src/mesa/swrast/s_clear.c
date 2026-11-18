@@ -215,6 +215,16 @@ clear_rgba_buffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
       MULTI_WORD_CLEAR(GLubyte, 3);
       break;
    case 4:
+      if (!doMasking) {
+         GLuint pixel;
+
+         _mesa_pack_float_rgba_row(rb->Format, 1, clearColor, &pixel);
+         for (i = 0; i < height; i++) {
+            _swrast_fill32((GLuint *) map, width, pixel);
+            map += rowStride;
+         }
+         break;
+      }
       SIMPLE_TYPE_CLEAR(GLuint);
       break;
    case 6:
