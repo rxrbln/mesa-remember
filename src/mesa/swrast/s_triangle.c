@@ -869,7 +869,7 @@ fast_persp_span(struct gl_context *ctx, SWspan *span,
  * allows approximating it), trilinear filters blend two levels.  Fog (per
  * pixel or the vertices' blend factors) is applied here; with depth only (Z24
  * or Z32) and an RGBA8 / RGBX8 colour buffer the span is stored here as well
- * (fasttex_store), otherwise the per fragment operations follow in
+ * (fasttex_early_z, then the texture loop into the colour row), otherwise the per fragment operations follow in
  * _swrast_write_rgba_span.
  */
 #if UTIL_ARCH_LITTLE_ENDIAN
@@ -906,7 +906,7 @@ struct fasttex_info
    GLint mag_thresh_fix;	/* 8.8 */
    GLint nlevels;
    GLubyte env[4];
-   GLboolean store;		/* fasttex_store draws the spans */
+   GLboolean store;		/* the spans are stored here, not by swrast */
    struct fasttex_level level[MAX_TEXTURE_LEVELS];
 };
 
@@ -1277,7 +1277,7 @@ static inline __attribute__((always_inline)) void
 fasttex_span_comps(struct gl_context *ctx, SWspan *span,
                    const struct fasttex_info *info, const GLuint comps,
                    const GLboolean vis, const GLboolean fog, const GLboolean pixel_fog,
-                   const GLuint fogc[3])
+                   const GLuint fogc[3], const GLubyte *mask, GLuint *fbdst, GLuint keep)
 {
    const GLfloat *start = span->attrStart[VARYING_SLOT_TEX0];
    const GLfloat *step = span->attrStepX[VARYING_SLOT_TEX0];
@@ -1287,7 +1287,8 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
    const GLfloat dw = span->attrStepX[VARYING_SLOT_POS][3];
    const GLfloat tw = info->level[0].width, th = info->level[0].height;
    const GLboolean need_lambda = info->mipmap || info->mag_linear != info->min_linear;
-   GLuint *restrict dest = (GLuint *) span->array->rgba[0];
+   /* fasttex_store_usable state: straight into the colour row */
+   GLuint *restrict dest = fbdst ? fbdst : (GLuint *) span->array->rgba[0];
    GLfixed red = span->red, green = span->green, blue = span->blue, alpha = span->alpha;
    const GLfixed dred = span->redStep, dgreen = span->greenStep;
    const GLfixed dblue = span->blueStep, dalpha = span->alphaStep;
@@ -1350,6 +1351,12 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
          GLint l1;
          GLboolean linear;
 
+         /* failed the early depth test: no texel work */
+         if (mask && !mask[i]) {
+            if (fog)
+               fogf += dfog;
+            goto next;
+         }
          fasttex_select(info, lambda, &l0, &l1, &f, &linear);
 #ifdef FASTTEX_VIS
          if (vis) {
@@ -1373,6 +1380,7 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
             /* RGB textures: the fragment alpha */
             if (!info->has_alpha)
                ((GLubyte *) dest)[3] = FixedToChan(alpha);
+            *dest &= keep;
             goto next;
          }
 #endif
@@ -1407,11 +1415,9 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
                o[2] = (rb >> 16) & 0xff;
                fogf += dfog;
             }
-            *dest = fasttex_pack(o[0], o[1], o[2], o[3]);
+            *dest = fasttex_pack(o[0], o[1], o[2], o[3]) & keep;
          }
-#ifdef FASTTEX_VIS
       next:
-#endif
          red += dred;
          green += dgreen;
          blue += dblue;
@@ -1430,35 +1436,31 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
 
 /*
  * The fragment operations of _swrast_write_rgba_span for the state
- * fasttex_store_usable admits: window / scissor clip, the depth test with
- * its write and the colour store, Z24 compared as the buffer word >> 8 as
- * swrast's unpack does
+ * fasttex_store_usable admits, in two parts: before texturing the window /
+ * scissor clip and the depth test with its write (no fragment operation
+ * after it depends on the colour), the pass mask in span->array->mask (Z24
+ * compared as the buffer word >> 8 as swrast's unpack does); the texture loop
+ * stores the passing pixels.  Returns whether any pixel passes.
  */
-static void
-fasttex_store(struct gl_context *ctx, SWspan *span)
+static GLboolean
+fasttex_early_z(struct gl_context *ctx, SWspan *span)
 {
    struct gl_framebuffer *fb = ctx->DrawBuffer;
-   struct gl_renderbuffer *crb = fb->_ColorDrawBuffers[0];
-   const GLubyte (*rgba)[4] = (const GLubyte (*)[4]) span->array->rgba8;
-   const GLboolean xbyte = crb->Format == FASTTEX_FORMAT_RGBX;
-   GLint x = span->x, n = span->end, skip = 0;
-   GLuint z = span->z, i;
-   GLubyte *dst;
+   GLubyte *mask = span->array->mask;
+   const GLint x = span->x, n = span->end;
+   const GLint i0 = MAX2(fb->_Xmin - x, 0), i1 = MIN2(fb->_Xmax - x, n);
+   GLuint z = span->z, any = 0;
+   GLint i;
 
-   if (span->y < fb->_Ymin || span->y >= fb->_Ymax || x + n <= fb->_Xmin || x >= fb->_Xmax)
-      return;
-   if (x < fb->_Xmin) {
-      skip = fb->_Xmin - x;
-      x = fb->_Xmin;
-      n -= skip;
-      z += skip * span->zStep;
+   if (span->y < fb->_Ymin || span->y >= fb->_Ymax || i0 >= i1)
+      return GL_FALSE;
+   memset(mask, 0, i0);
+   memset(mask + i1, 0, n - i1);
+   if (!ctx->Depth.Test) {
+      memset(mask + i0, 1, i1 - i0);
+      return GL_TRUE;
    }
-   if (x + n > fb->_Xmax)
-      n = fb->_Xmax - x;
-   rgba += skip;
-   dst = _swrast_pixel_address(crb, x, span->y);
-
-   if (ctx->Depth.Test) {
+   {
       struct gl_renderbuffer *drb = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
       const GLboolean z24 = drb->Format == MESA_FORMAT_X8_UINT_Z24_UNORM;
       const GLuint shift = z24 ? 8 : 0;
@@ -1466,7 +1468,8 @@ fasttex_store(struct gl_context *ctx, SWspan *span)
       const GLenum func = ctx->Depth.Func;
       GLuint *zrow = (GLuint *) _swrast_pixel_address(drb, x, span->y);
 
-      for (i = 0; i < (GLuint) n; i++, z += span->zStep, dst += 4) {
+      z += i0 * span->zStep;
+      for (i = i0; i < i1; i++, z += span->zStep) {
          const GLuint w = zrow[i], zb = w >> shift;
          GLboolean pass;
 
@@ -1480,26 +1483,18 @@ fasttex_store(struct gl_context *ctx, SWspan *span)
          case GL_ALWAYS: pass = GL_TRUE; break;
          default: pass = GL_FALSE; break;
          }
+         mask[i] = pass;
          if (!pass)
             continue;
          if (zw)
             zrow[i] = z24 ? (z << 8) | (w & 0xff) : z;
-         dst[0] = rgba[i][0];
-         dst[1] = rgba[i][1];
-         dst[2] = rgba[i][2];
-         dst[3] = xbyte ? 0 : rgba[i][3];
+         any = 1;
       }
-      return;
    }
-   for (i = 0; i < (GLuint) n; i++, dst += 4) {
-      dst[0] = rgba[i][0];
-      dst[1] = rgba[i][1];
-      dst[2] = rgba[i][2];
-      dst[3] = xbyte ? 0 : rgba[i][3];
-   }
+   return any;
 }
 
-/* Whether fasttex_store can stand for _swrast_write_rgba_span */
+/* Whether the direct store can stand for _swrast_write_rgba_span */
 static GLboolean
 fasttex_store_usable(struct gl_context *ctx)
 {
@@ -1538,7 +1533,25 @@ fasttex_span(struct gl_context *ctx, SWspan *span, const struct fasttex_info *in
    const GLboolean fog = fogSave;
    const GLboolean pixel_fog = swrast->_PreferPixelFog;
    GLuint fogc[3] = { 0, 0, 0 };
+   const GLubyte *mask = NULL;
+   GLuint *fbdst = NULL, keep = ~0u;
 
+   if (info->store) {
+      struct gl_renderbuffer *crb = ctx->DrawBuffer->_ColorDrawBuffers[0];
+
+      if (!fasttex_early_z(ctx, span))
+         return;
+      mask = span->array->mask;
+      /* pixel 0 of the span; only passing pixels (inside the clip) are stored */
+      fbdst = (GLuint *) _swrast_pixel_address(crb, 0, span->y) + span->x;
+      /* RGBX: the X byte as swrast's pack writes it */
+      if (crb->Format == FASTTEX_FORMAT_RGBX)
+#if UTIL_ARCH_LITTLE_ENDIAN
+         keep = 0x00ffffff;
+#else
+         keep = 0xffffff00;
+#endif
+   }
    if (fog) {
       fogc[0] = (GLuint) (CLAMP(ctx->Fog.Color[0], 0.0f, 1.0f) * 255.0f);
       fogc[1] = (GLuint) (CLAMP(ctx->Fog.Color[1], 0.0f, 1.0f) * 255.0f);
@@ -1549,22 +1562,20 @@ fasttex_span(struct gl_context *ctx, SWspan *span, const struct fasttex_info *in
    if (info->comps == 4 && info->base != GL_ALPHA &&
        (info->envmode == GL_MODULATE || info->envmode == GL_REPLACE)) {
       __builtin_vis_write_gsr(3 << 3);
-      fasttex_span_comps(ctx, span, info, 4, GL_TRUE, fog, pixel_fog, fogc);
+      fasttex_span_comps(ctx, span, info, 4, GL_TRUE, fog, pixel_fog, fogc, mask, fbdst, keep);
    } else
 #endif
    if (info->comps == 1)
-      fasttex_span_comps(ctx, span, info, 1, GL_FALSE, fog, pixel_fog, fogc);
+      fasttex_span_comps(ctx, span, info, 1, GL_FALSE, fog, pixel_fog, fogc, mask, fbdst, keep);
    else if (info->comps == 2)
-      fasttex_span_comps(ctx, span, info, 2, GL_FALSE, fog, pixel_fog, fogc);
+      fasttex_span_comps(ctx, span, info, 2, GL_FALSE, fog, pixel_fog, fogc, mask, fbdst, keep);
    else if (info->comps == 3)
-      fasttex_span_comps(ctx, span, info, 3, GL_FALSE, fog, pixel_fog, fogc);
+      fasttex_span_comps(ctx, span, info, 3, GL_FALSE, fog, pixel_fog, fogc, mask, fbdst, keep);
    else
-      fasttex_span_comps(ctx, span, info, 4, GL_FALSE, fog, pixel_fog, fogc);
+      fasttex_span_comps(ctx, span, info, 4, GL_FALSE, fog, pixel_fog, fogc, mask, fbdst, keep);
 
-   if (info->store) {
-      fasttex_store(ctx, span);
+   if (info->store)
       return;
-   }
    /* texture and fog are applied already */
    ctx->Texture._EnabledCoordUnits = 0;
    swrast->_FogEnabled = GL_FALSE;
