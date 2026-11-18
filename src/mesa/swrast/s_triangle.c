@@ -1309,6 +1309,8 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
       const GLfloat qb = start[3] + (i + n) * step[3];
       const GLfloat ib = qb != 0.0f ? 1.0f / qb : 1.0f;
       GLint s, t, ds, dt, lambda = 0, dlambda = 0, fogf = 256, dfog = 0;
+      GLint fr_rb = 0, fr_g = 0, dfr_rb = 0, dfr_g = 0;
+      GLboolean fog_lin = GL_FALSE;
       GLint sb, tb;
       GLuint k;
 
@@ -1348,6 +1350,13 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
          fogf = fog_e;
          dfog = fasttex_step(fb - fogf, n);
          fog_e = fb;
+         /* no clamp in the run: the fog colour terms step by additions */
+         fog_lin = fogf >= 0 && fogf <= 256 && fogf + (GLint) (n - 1) * dfog >= 0 &&
+                   fogf + (GLint) (n - 1) * dfog <= 256;
+         fr_rb = (GLint) fogrb * (256 - fogf);
+         fr_g = (GLint) fogc[1] * (256 - fogf);
+         dfr_rb = -(GLint) fogrb * dfog;
+         dfr_g = -(GLint) fogc[1] * dfog;
       }
 
       for (k = 0; k < n; k++, i++) {
@@ -1359,6 +1368,8 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
          if (mask && !mask[i]) {
             if (fog)
                fogf += dfog;
+               fr_rb += dfr_rb;
+               fr_g += dfr_g;
             goto next;
          }
          fasttex_select(info, lambda, &l0, &l1, &f, &linear);
@@ -1379,6 +1390,8 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
                c.u = fogc[0] << 24 | fogc[1] << 16 | fogc[2] << 8;
                tv = fasttex_vis_lerp(c.v, tv, CLAMP(fogf, 0, 256));
                fogf += dfog;
+               fr_rb += dfr_rb;
+               fr_g += dfr_g;
             }
             *(fasttex_v4qi *) dest = tv;
             /* RGB textures: the fragment alpha */
@@ -1412,12 +1425,15 @@ fasttex_span_comps(struct gl_context *ctx, SWspan *span,
             if (fog) {
                /* R | B in one lane word, G alone */
                const GLuint ff = CLAMP(fogf, 0, 256);
-               const GLuint rb = ((o[0] | o[2] << 16) * ff + fogrb * (256 - ff)) >> 8;
+               const GLuint rb = ((o[0] | o[2] << 16) * ff +
+                                  (fog_lin ? (GLuint) fr_rb : fogrb * (256 - ff))) >> 8;
 
-               o[1] = (o[1] * ff + fogc[1] * (256 - ff)) >> 8;
+               o[1] = (o[1] * ff + (fog_lin ? (GLuint) fr_g : fogc[1] * (256 - ff))) >> 8;
                o[0] = rb & 0xff;
                o[2] = (rb >> 16) & 0xff;
                fogf += dfog;
+               fr_rb += dfr_rb;
+               fr_g += dfr_g;
             }
             *dest = fasttex_pack(o[0], o[1], o[2], o[3], xbgr) & keep;
          }
