@@ -254,6 +254,7 @@ void tga_update_renderbuffers(__DRIcontext *context, __DRIdrawable *drawable)
 			tga_bo_unref(bo);
 			drb->pitch = pitch;
 			drb->cpp = 4;
+			drb->zgen = 0;
 		}
 	}
 

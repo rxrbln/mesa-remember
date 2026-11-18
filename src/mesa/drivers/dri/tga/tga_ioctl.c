@@ -160,6 +160,26 @@ static GLboolean tgaFillBuffer(tgaContextPtr tmesa, struct tga_renderbuffer *rb,
 	return GL_TRUE;
 }
 
+/* Every word in the current clear generation, before CPU access by swrast
+ * (which keeps the top byte of the Z24 words it writes) */
+void tgaResolveDepth(struct tga_renderbuffer *rb)
+{
+	const uint32_t tag = rb->zgen << 24, cleared = tag | rb->zclear;
+	uint32_t *map;
+	GLuint i, j;
+
+	if (!rb->zgen || rb->zresolved == rb->zgen || !(map = tga_bo_map(rb->bo)))
+		return;
+	for (j = 0; j < rb->base.Base.Height; j++) {
+		uint32_t *row = map + (size_t)j * (rb->pitch / 4);
+
+		for (i = 0; i < rb->base.Base.Width; i++)
+			if ((row[i] & 0xff000000) != tag)
+				row[i] = cleared;
+	}
+	rb->zresolved = rb->zgen;
+}
+
 /* The CPU clears a system memory Z buffer, the word's other bits kept */
 static void tgaClearCpuDepth(tgaContextPtr tmesa, struct tga_renderbuffer *rb,
 			     GLint x, GLint y, GLint w, GLint h, GLuint value,
@@ -173,12 +193,14 @@ static void tgaClearCpuDepth(tgaContextPtr tmesa, struct tga_renderbuffer *rb,
 	for (j = y; j < y + h; j++) {
 		uint32_t *row = map + (size_t)j * (rb->pitch / 4) + x;
 
-		if (mask == 0xffffffff)
-			for (i = 0; i < w; i++)
-				row[i] = value;
-		else
+		if (mask != 0xffffffff)
 			for (i = 0; i < w; i++)
 				row[i] = (row[i] & ~mask) | (value & mask);
+		else if (value == (value & 0xff) * 0x01010101)
+			memset(row, value & 0xff, (size_t)w * 4);
+		else
+			for (i = 0; i < w; i++)
+				row[i] = value;
 	}
 }
 
@@ -250,6 +272,30 @@ static void tgaClear(struct gl_context *ctx, GLbitfield mask)
 			    tgaFillBuffer(tmesa, drb, cx, cy, cw, ch, value, zmask))
 				mask &= ~(BUFFER_BIT_DEPTH | BUFFER_BIT_STENCIL);
 		} else {
+			const GLboolean whole = !cx && !cy &&
+				cw == (GLint)drb->base.Base.Width &&
+				ch == (GLint)drb->base.Base.Height;
+
+			/* without stencil the top byte is the clear generation: a
+			 * whole buffer clear only starts the next one (a memset at
+			 * the wrap), partial clears store tagged words */
+			if (zmask == 0x00ffffff && !fb->Visual.stencilBits && whole) {
+				if (!drb->zgen || drb->zgen == 255) {
+					tgaClearCpuDepth(tmesa, drb, 0, 0, cw, ch, 0,
+							 0xffffffff);
+					drb->zgen = 0;
+				}
+				drb->zgen++;
+				drb->zclear = value & 0xffffff;
+				drb->zresolved = 0;
+				zmask = 0;
+			} else if (zmask == 0x00ffffff && !fb->Visual.stencilBits) {
+				tgaResolveDepth(drb);
+				zmask = 0xffffffff;
+				value = (drb->zgen << 24) | (value & 0xffffff);
+			} else {
+				tgaResolveDepth(drb);
+			}
 			if (zmask)
 				tgaClearCpuDepth(tmesa, drb, cx, cy, cw, ch, value,
 						 zmask);

@@ -70,6 +70,11 @@ struct tga_renderbuffer {
 	unsigned int cpp;
 	unsigned int pitch;		/* bytes */
 	__DRIdrawable *dPriv;
+	/* CPU Z buffers without stencil: the word's top byte is a clear
+	 * generation, other generations read as zclear (0: no tags) */
+	GLuint zgen;
+	GLuint zclear;
+	GLuint zresolved;		/* generation all words carry */
 };
 
 struct tga_framebuffer {
@@ -172,6 +177,7 @@ const char *tgaGetRendererString(tgaScreenPtr screen);
 void tgaFlushCmdBuf(tgaContextPtr tmesa);
 uint32_t *tgaPrimPacket(tgaContextPtr tmesa, unsigned type, unsigned ndw);
 void tgaWaitRenderbuffer(tgaContextPtr tmesa, struct tga_renderbuffer *rb);
+void tgaResolveDepth(struct tga_renderbuffer *rb);
 
 struct tga_renderbuffer *tga_create_renderbuffer(mesa_format format,
 						 __DRIdrawable *driDrawPriv);

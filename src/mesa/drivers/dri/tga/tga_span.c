@@ -87,6 +87,7 @@ static void tga_map_renderbuffer(struct gl_context *ctx,
 	}
 
 	tgaWaitRenderbuffer(TGA_CONTEXT(ctx), trb);
+	tgaResolveDepth(trb);
 
 	map = tga_bo_map(trb->bo);
 	if (!map) {

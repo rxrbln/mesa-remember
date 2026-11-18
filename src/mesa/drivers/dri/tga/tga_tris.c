@@ -39,6 +39,7 @@ static const GLenum reduced_prim[GL_POLYGON + 1] = {
 #define TGA_COLOR_BIAS		(tmesa->dither ? 0x400 : 0x800)
 #define TGA_Z_ONE		4096.0
 #define TGA_Z_MAX		((int64_t)0xffffff << 12)
+#define TGA_FIX_ONE		4294967296.0	/* 32.32 edge positions */
 
 /* Flat colour register value of a 0xAARRGGBB vertex colour: 24-bit, or
  * 3/3/2 in every byte at 8 bpp */
@@ -170,82 +171,95 @@ static void tga_plane_setup(struct tga_plane *pl, const double x[3],
 	const double dady = (da2 * (x[1] - x[0]) - da1 * (x[2] - x[0])) * inv_d;
 	const double base = a[0] + dadx * (0.5 - x[0]) + dady * (0.5 - y[0]);
 
-	pl->base = llround(base * scale);
-	pl->dx = llround(dadx * scale);
-	pl->dy = llround(dady * scale);
+	pl->base = llrint(base * scale);
+	pl->dx = llrint(dadx * scale);
+	pl->dy = llrint(dady * scale);
 }
 
-static inline int64_t tga_plane_at(const struct tga_plane *pl, int x, int y)
-{
-	return pl->base + pl->dx * x + pl->dy * y;
-}
+/* pass bits of a span: one per pixel, from the span's first pixel */
+#define TGA_PASS_WORDS		(TGA_MAX_COORD / 32 + 2)
 
-static inline GLboolean tga_ztest(GLenum func, uint32_t z, uint32_t zb)
-{
-	switch (func) {
-	case GL_LESS:		return z < zb;
-	case GL_LEQUAL:		return z <= zb;
-	case GL_EQUAL:		return z == zb;
-	case GL_GREATER:	return z > zb;
-	case GL_GEQUAL:		return z >= zb;
-	case GL_NOTEQUAL:	return z != zb;
-	case GL_ALWAYS:		return GL_TRUE;
-	default:		return GL_FALSE;
+/* zv: the stored Z, zb's own or the clear value of an older generation */
+#define TGA_ZLOOP(test)							\
+	for (k = 0; k < n; k++, z8 += dz8) {				\
+		const uint32_t z = z8 >> 8, zb = zrow[k];		\
+		const uint32_t zv = !tag ? zb & 0xffffff :		\
+			(zb & 0xff000000) == tag ? zb & 0xffffff : zclear;\
+									\
+		if (!(test))						\
+			continue;					\
+		bits[k >> 5] |= 1u << (k & 31);				\
+		if (write)						\
+			zrow[k] = (tag ? tag : zb & 0xff000000) | z;	\
 	}
-}
 
 /*
- * CPU Z test of one span against the system memory Z buffer; trims the
- * span to its first and last passing pixel and returns the pass bits, or
- * 0 pixels when none passes.
+ * CPU Z test of one span against the system memory Z buffer, Z in 24.8
+ * (below an LSB per 256 pixels from the 24.12 plane), one loop per depth
+ * function.  Trims the span to its first and last passing pixel: returns
+ * the pixels left (0 when none passes) and in *first the bit of the new
+ * start.
  */
 static unsigned tga_cpu_z(tgaContextPtr tmesa, int *px, int y, unsigned n,
-			  int64_t zs, int64_t dz, uint8_t *pass)
+			  int64_t zs, int64_t dz, uint32_t *bits, unsigned *first)
 {
 	uint32_t *zrow = tmesa->zmap + (size_t)y * tmesa->zpitch + *px;
-	const GLenum func = tmesa->zfunc;
 	const GLboolean write = tmesa->depth_write;
-	int first = -1, last = -1;
-	unsigned k;
+	const uint32_t tag = tmesa->depth_rb->zgen << 24;
+	const uint32_t zclear = tmesa->depth_rb->zclear;
+	const unsigned words = n / 32 + 1;
+	uint32_t z8 = (uint32_t)(zs >> 4), dz8 = (uint32_t)(int32_t)(dz >> 4);
+	unsigned k, lo, hi;
 
-	for (k = 0; k < n; k++, zs += dz) {
-		const uint32_t z = (uint32_t)(zs >> 12);
-		const uint32_t zb = zrow[k];
-
-		pass[k] = tga_ztest(func, z, zb & 0xffffff);
-		if (!pass[k])
-			continue;
-		if (write)
-			zrow[k] = (zb & 0xff000000) | z;
-		if (first < 0)
-			first = k;
-		last = k;
+	memset(bits, 0, (words + 1) * 4);
+	switch (tmesa->zfunc) {
+	case GL_LESS:		TGA_ZLOOP(z < zv); break;
+	case GL_LEQUAL:		TGA_ZLOOP(z <= zv); break;
+	case GL_EQUAL:		TGA_ZLOOP(z == zv); break;
+	case GL_GREATER:	TGA_ZLOOP(z > zv); break;
+	case GL_GEQUAL:		TGA_ZLOOP(z >= zv); break;
+	case GL_NOTEQUAL:	TGA_ZLOOP(z != zv); break;
+	case GL_ALWAYS:		TGA_ZLOOP(1); break;
+	default:		return 0;
 	}
-	if (first < 0)
+
+	for (lo = 0; lo < words && !bits[lo]; lo++)
+		;
+	if (lo == words)
 		return 0;
-	if (first) {
-		memmove(pass, pass + first, last - first + 1);
-		*px += first;
-	}
-	return last - first + 1;
+	for (hi = words - 1; !bits[hi]; hi--)
+		;
+	lo = lo * 32 + __builtin_ctz(bits[lo]);
+	hi = hi * 32 + 31 - __builtin_clz(bits[hi]);
+	*px += lo;
+	*first = lo;
+	return hi - lo + 1;
+}
+
+/* len (<= 16) pass bits from bit off */
+static inline uint32_t tga_bits(const uint32_t *bits, unsigned off, unsigned len)
+{
+	const uint64_t v = ((uint64_t)bits[(off >> 5) + 1] << 32) | bits[off >> 5];
+
+	return (uint32_t)(v >> (off & 31)) & ((1u << len) - 1);
 }
 
 /* Pass bits into the chunk masks: the first chunk ((n - 1) & 15) + 1
  * pixels, every later one 16, two 16-bit masks per word */
-static unsigned tga_pack_masks(uint32_t *w, const uint8_t *pass, unsigned n)
+static unsigned tga_pack_masks(uint32_t *w, const uint32_t *bits,
+			       unsigned first, unsigned n)
 {
-	unsigned chunk = ((n - 1) & 15) + 1, k = 0, c = 0, i;
+	unsigned chunk = ((n - 1) & 15) + 1, k = 0, c = 0;
 
 	while (k < n) {
-		uint32_t m = 0;
+		const uint32_t m = tga_bits(bits, first + k, chunk);
 
-		for (i = 0; i < chunk; i++, k++)
-			m |= (uint32_t)pass[k] << i;
 		if (c & 1)
 			w[c / 2] |= m << 16;
 		else
 			w[c / 2] = m;
 		c++;
+		k += chunk;
 		chunk = 16;
 	}
 	return (c + 1) / 2;
@@ -257,13 +271,16 @@ static void tga_draw_triangle(tgaContextPtr tmesa, tgaVertex *v0,
 	const tgaVertex *v[3] = { v0, v1, v2 }, *t;
 	const GLuint pv = v2->v.color;
 	const GLboolean cpu_z = tmesa->depth_test && !tmesa->hw_z;
-	struct tga_plane pr, pg, pb, pz;
+	struct tga_plane pr = { 0 }, pg = { 0 }, pb = { 0 }, pz = { 0 };
 	struct tga_spans sp;
-	double x[3], y[3], a[3], d, area, ymid;
+	double x[3], y[3], a[3], d, area, ymid, yc;
 	double long_dxdy, top_dxdy = 0, bot_dxdy = 0;
+	int64_t xl_f, xs_f, dl_f, ds_f, zrow, rrow, grow, brow;
+	int iymid;
 	GLboolean smooth, long_left;
 	int iy, iy0, iy1, i;
-	uint8_t pass[TGA_MAX_COORD];
+	uint32_t bits[TGA_PASS_WORDS];
+	unsigned first = 0;
 
 	area = (v1->v.x - v0->v.x) * (v2->v.y - v0->v.y) -
 	       (v2->v.x - v0->v.x) * (v1->v.y - v0->v.y);
@@ -336,15 +353,37 @@ static void tga_draw_triangle(tgaContextPtr tmesa, tgaVertex *v0,
 		}
 	}
 
-	for (iy = iy0; iy < iy1; iy++) {
-		const double yc = iy + 0.5;
-		const double xl = x[0] + (yc - y[0]) * long_dxdy;
-		const double xs = yc < ymid ? x[0] + (yc - y[0]) * top_dxdy :
-					      x[1] + (yc - ymid) * bot_dxdy;
-		int ix0 = tga_iceil((long_left ? xl : xs) - 0.5);
-		int ix1 = tga_iceil((long_left ? xs : xl) - 0.5);
+	/* edges in 32.32 fixed point from the first scan line centre, stepped
+	 * per line as the vendor walks them; plane values per row by adding */
+	iymid = tga_iceil(ymid - 0.5);
+	yc = iy0 + 0.5;
+	xl_f = llrint((x[0] + (yc - y[0]) * long_dxdy) * TGA_FIX_ONE);
+	dl_f = llrint(long_dxdy * TGA_FIX_ONE);
+	if (iy0 < iymid) {
+		xs_f = llrint((x[0] + (yc - y[0]) * top_dxdy) * TGA_FIX_ONE);
+		ds_f = llrint(top_dxdy * TGA_FIX_ONE);
+	} else {
+		xs_f = llrint((x[1] + (yc - ymid) * bot_dxdy) * TGA_FIX_ONE);
+		ds_f = llrint(bot_dxdy * TGA_FIX_ONE);
+	}
+	zrow = pz.base + pz.dy * iy0;
+	rrow = pr.base + pr.dy * iy0;
+	grow = pg.base + pg.dy * iy0;
+	brow = pb.base + pb.dy * iy0;
+
+	for (iy = iy0; iy < iy1; iy++, xl_f += dl_f, xs_f += ds_f,
+	     zrow += pz.dy, rrow += pr.dy, grow += pg.dy, brow += pb.dy) {
+		int ix0, ix1;
 		unsigned n, ndw;
 		uint32_t *w;
+
+		if (iy == iymid && iy != iy0) {
+			xs_f = llrint((x[1] + (iy + 0.5 - ymid) * bot_dxdy) * TGA_FIX_ONE);
+			ds_f = llrint(bot_dxdy * TGA_FIX_ONE);
+		}
+		/* ceil(x - 0.5): the first pixel centre at or right of the edge */
+		ix0 = (int)(((long_left ? xl_f : xs_f) + 0x7fffffff) >> 32);
+		ix1 = (int)(((long_left ? xs_f : xl_f) + 0x7fffffff) >> 32);
 
 		ix0 = MAX2(ix0, tmesa->clip_x0);
 		ix1 = MIN2(ix1, tmesa->clip_x1);
@@ -353,8 +392,8 @@ static void tga_draw_triangle(tgaContextPtr tmesa, tgaVertex *v0,
 		n = ix1 - ix0;
 
 		if (cpu_z) {
-			n = tga_cpu_z(tmesa, &ix0, iy, n,
-				      tga_plane_at(&pz, ix0, iy), pz.dx, pass);
+			n = tga_cpu_z(tmesa, &ix0, iy, n, zrow + pz.dx * ix0,
+				      pz.dx, bits, &first);
 			if (!n)
 				continue;
 		}
@@ -366,7 +405,7 @@ static void tga_draw_triangle(tgaContextPtr tmesa, tgaVertex *v0,
 		w = sp.p;
 		*w++ = TGA_XY(ix0, iy);
 		if (sp.hdr.flags & TGA_SPANS_Z) {
-			const int64_t z = tga_span_start(tga_plane_at(&pz, ix0, iy),
+			const int64_t z = tga_span_start(zrow + pz.dx * ix0,
 							 pz.dx, n, TGA_Z_MAX);
 
 			*w++ = n | (uint32_t)((z >> 32) & 0xf) << 16;
@@ -375,15 +414,15 @@ static void tga_draw_triangle(tgaContextPtr tmesa, tgaVertex *v0,
 			*w++ = n;
 		}
 		if (smooth) {
-			*w++ = tga_span_start(tga_plane_at(&pr, ix0, iy), pr.dx, n,
+			*w++ = tga_span_start(rrow + pr.dx * ix0, pr.dx, n,
 					      TGA_COLOR_MAX);
-			*w++ = tga_span_start(tga_plane_at(&pg, ix0, iy), pg.dx, n,
+			*w++ = tga_span_start(grow + pg.dx * ix0, pg.dx, n,
 					      TGA_COLOR_MAX);
-			*w++ = tga_span_start(tga_plane_at(&pb, ix0, iy), pb.dx, n,
+			*w++ = tga_span_start(brow + pb.dx * ix0, pb.dx, n,
 					      TGA_COLOR_MAX);
 		}
 		if (cpu_z)
-			w += tga_pack_masks(w, pass, n);
+			w += tga_pack_masks(w, bits, first, n);
 		sp.p = w;
 		sp.count++;
 	}
@@ -470,9 +509,9 @@ static void tga_draw_line(tgaContextPtr tmesa, tgaVertexPtr v0, tgaVertexPtr v1)
 	*w++ = TGA_XY(x, y);
 	*w++ = ((uint32_t)dy << 16) | (dx & 0xffff);
 	if (z) {
-		const int64_t z0 = tga_clamp64(llround(v0->v.z * TGA_Z_ONE), 0,
+		const int64_t z0 = tga_clamp64(llrint(v0->v.z * TGA_Z_ONE), 0,
 					       TGA_Z_MAX);
-		const int64_t dz = llround((v1->v.z - v0->v.z) * TGA_Z_ONE / len);
+		const int64_t dz = llrint((v1->v.z - v0->v.z) * TGA_Z_ONE / len);
 
 		*w++ = (uint32_t)z0;
 		*w++ = (uint32_t)(z0 >> 32) & 0xf;
@@ -502,9 +541,10 @@ static void tga_draw_point(tgaContextPtr tmesa, tgaVertexPtr v0)
 	const GLboolean cpu_z = tmesa->depth_test && !tmesa->hw_z;
 	int ix0 = MAX2(x0, tmesa->clip_x0), ix1 = MIN2(x0 + size, tmesa->clip_x1);
 	int iy0 = MAX2(y0, tmesa->clip_y0), iy1 = MIN2(y0 + size, tmesa->clip_y1);
-	const int64_t z = tga_clamp64(llround(v0->v.z * TGA_Z_ONE), 0, TGA_Z_MAX);
+	const int64_t z = tga_clamp64(llrint(v0->v.z * TGA_Z_ONE), 0, TGA_Z_MAX);
 	struct tga_spans sp;
-	uint8_t pass[TGA_MAX_COORD];
+	uint32_t bits[TGA_PASS_WORDS];
+	unsigned first = 0;
 	int iy;
 
 	if (size > TGA_MAX_COORD) {
@@ -527,7 +567,7 @@ static void tga_draw_point(tgaContextPtr tmesa, tgaVertexPtr v0)
 		uint32_t *w;
 
 		if (cpu_z) {
-			n = tga_cpu_z(tmesa, &x, iy, n, z, 0, pass);
+			n = tga_cpu_z(tmesa, &x, iy, n, z, 0, bits, &first);
 			if (!n)
 				continue;
 		}
@@ -544,7 +584,7 @@ static void tga_draw_point(tgaContextPtr tmesa, tgaVertexPtr v0)
 			*w++ = n;
 		}
 		if (cpu_z)
-			w += tga_pack_masks(w, pass, n);
+			w += tga_pack_masks(w, bits, first, n);
 		sp.p = w;
 		sp.count++;
 	}
